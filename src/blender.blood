@@ -1,0 +1,131 @@
+namespace dxd_crimson
+
+@derive(std.Json)
+priv struct BlenderShotConfig {
+    pub headline: str,
+    pub subheadline: str,
+    pub primary_color: str,
+    pub accent_color: str,
+    pub bg_color: str,
+    pub image_path: str,
+    pub width: u64,
+    pub height: u64,
+    pub fps: u64,
+    pub frames: u64,
+    pub samples: u64,
+    pub engine: str,
+}
+
+/// Renders a 3D shot via stock Blender CLI (`blender -b --python bridges/blender/render_scene.py`).
+pub fn blender_render_shot(
+    root: str,
+    repo_root: str,
+    p: Project,
+    shot: Shot,
+    preview: bool,
+) -> (str, str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    let .Some(blender_bin) = resolve_blender_bin() else {
+        fail crimson_err("missing_blender", "Blender CLI not found (install Blender or set BLENDER_BIN)")
+    }
+    ensure_project_dirs(root, p.id)?
+    let renders_dir = project_subdir(root, p.id, "renders")?
+    let bridge_py = std.path.join(repo_root, "bridges/blender/render_scene.py")
+    let has_bridge = try { std.sys.Fs.exists(bridge_py)? } catch { std.sys.IoError { .. } => false }
+    if !has_bridge {
+        fail crimson_err("missing_bridge", "Blender bridge script missing at $bridge_py")
+    }
+
+    let base_w = if p.format.width == 0 { 1920 } else { p.format.width }
+    let base_h = if p.format.height == 0 { 1080 } else { p.format.height }
+    let (w, h): (u64, u64) = if preview {
+        if base_h > base_w { (360, 640) }
+        else if base_w == base_h { (512, 512) }
+        else { (640, 360) }
+    } else {
+        (base_w, base_h)
+    }
+    let fps = if p.format.fps == 0 { 30 } else { p.format.fps }
+    let dur_ms = if shot.duration_ms == 0 { 3000 } else { shot.duration_ms }
+    let full_frames = if (dur_ms * fps) / 1000 == 0 { 24 } else { (dur_ms * fps) / 1000 }
+    let frames = if preview { 12 } else { full_frames }
+    let samples = if preview { 8 } else { 24 }
+
+    let cfg = BlenderShotConfig {
+        headline: if !shot.headline.is_empty() { shot.headline.clone() } else { shot.name.clone() },
+        subheadline: if !shot.subheadline.is_empty() { shot.subheadline.clone() } else { p.brand.tagline.clone() },
+        primary_color: p.brand.primary_color.clone(),
+        accent_color: p.brand.accent_color.clone(),
+        bg_color: p.brand.bg_color.clone(),
+        image_path: shot.image_path.clone(),
+        width: w,
+        height: h,
+        fps,
+        frames,
+        samples,
+        engine: "CYCLES",
+    }
+
+    let cfg_path = std.path.join(renders_dir, "${shot.id}-blender-config.json")
+    try {
+        std.sys.write_text(cfg_path, std.json.encode(cfg))?
+    } catch {
+        e => fail crimson_err("fs_error", "failed writing blender config: $e"),
+    }
+
+    let out_mp4 = std.path.join(renders_dir, "${shot.id}-blender.mp4")
+    let save_blend = std.path.join(renders_dir, "${shot.id}.blend")
+    let template = if shot.template == "title_card" || shot.template == "image_card_3d" || shot.template == "product_hero" {
+        shot.template.clone()
+    } else if shot.template == "title_monolith" {
+        "title_card"
+    } else if shot.template == "device_showcase" {
+        "image_card_3d"
+    } else {
+        "product_hero"
+    }
+
+    // Only reuse an existing .blend if it is a user-supplied custom file (not our own auto-saved output)
+    let is_custom_blend = !shot.blend_path.is_empty() && shot.blend_path != save_blend
+    let has_existing_blend = is_custom_blend && (try { std.sys.Fs.exists(shot.blend_path)? } catch { std.sys.IoError { .. } => false })
+    let args: Vec<str> = if has_existing_blend {
+        [
+            "-b", "--disable-autoexec", shot.blend_path.clone(),
+            "--python", bridge_py,
+            "--",
+            "--mode", "render_blend",
+            "--config", cfg_path,
+            "--out", out_mp4.clone(),
+        ]
+    } else {
+        [
+            "-b", "--factory-startup",
+            "--python", bridge_py,
+            "--",
+            "--template", template,
+            "--config", cfg_path,
+            "--out", out_mp4.clone(),
+            "--save-blend", save_blend.clone(),
+        ]
+    }
+
+    let out = run_cmd(blender_bin, args, repo_root, 600)?
+    if exit_code_of(out.status) != 0 {
+        fail crimson_err("blender_error", "Blender render failed (exit ${exit_code_of(out.status)}):\n${out.stderr}\n${out.stdout}")
+    }
+    let final_blend = if has_existing_blend { shot.blend_path.clone() } else { save_blend }
+    let log = "Blender rendered ${w}x${h} (${frames} frames) -> $out_mp4\n${out.stdout}"
+    (out_mp4, final_blend, log)
+}
+
+/// Opens a `.blend` file in the interactive Blender desktop GUI on macOS.
+pub fn blender_open_gui(blend_path: str) -> str needs { std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    let exists = try { std.sys.Fs.exists(blend_path)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        fail crimson_err("not_found", "blend file not found: $blend_path")
+    }
+    let out = run_cmd("/usr/bin/open", ["-a", "Blender", blend_path.clone()], "", 10)?
+    if exit_code_of(out.status) != 0 {
+        fail crimson_err("open_failed", "failed launching Blender GUI: ${out.stderr}")
+    }
+    "Opened $blend_path in Blender"
+}

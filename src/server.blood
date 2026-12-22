@@ -1,0 +1,639 @@
+namespace dxd_crimson
+
+priv const R_INDEX: u32 = 1
+priv const R_STYLES: u32 = 2
+priv const R_APP_JS: u32 = 3
+priv const R_HEALTH: u32 = 10
+priv const R_PROJECTS_LIST: u32 = 11
+priv const R_PROJECTS_CREATE: u32 = 12
+priv const R_PROJECT_GET: u32 = 13
+priv const R_PROJECT_PUT: u32 = 14
+priv const R_PROJECT_DELETE: u32 = 15
+priv const R_SHOT_ADD: u32 = 20
+priv const R_SHOT_PUT: u32 = 21
+priv const R_SHOT_DELETE: u32 = 22
+priv const R_SHOT_RENDER: u32 = 23
+priv const R_PLAN: u32 = 30
+priv const R_RENDER_ALL: u32 = 31
+priv const R_ASSEMBLE: u32 = 32
+priv const R_RESOLVE_SYNC: u32 = 33
+priv const R_OPENCODE: u32 = 34
+priv const R_MEDIA: u32 = 40
+
+@derive(std.Json)
+priv struct ProjectsListBody {
+    pub projects: Vec<ProjectSummary>,
+}
+
+@derive(std.Json)
+priv struct DeleteBody {
+    pub deleted: bool,
+    pub id: str,
+}
+
+@derive(std.Json)
+priv struct CreateProjectReq {
+    pub id: str = "",
+    pub name: str = "Untitled Reel",
+    pub brief: str = "",
+    pub aspect: str = "16:9",
+    pub fps: u64 = 30,
+    pub brand_name: str = "DXD",
+    pub primary_color: str = "#ff2e4c",
+}
+
+@derive(std.Json)
+priv struct ShotInputReq {
+    pub id: str = "",
+    pub name: str = "New Shot",
+    pub kind: str = "title_card",
+    pub duration_ms: u64 = 3000,
+    pub prompt: str = "",
+    pub headline: str = "",
+    pub subheadline: str = "",
+    pub template: str = "product_turntable",
+    pub script_path: str = "",
+    pub blend_path: str = "",
+    pub image_path: str = "",
+    pub video_path: str = "",
+    pub transition: str = "crossfade",
+    pub transition_ms: u64 = 350,
+    pub camera_motion: str = "zoom_in",
+    pub status: str = "draft",
+}
+
+@derive(std.Json)
+priv struct PlanReq {
+    pub brief: str = "",
+    pub via: str = "gemini",
+    pub shot_count: u64 = 5,
+}
+
+@derive(std.Json)
+priv struct PlanResp {
+    pub ok: bool,
+    pub project: Project,
+    pub timeline: TimelineSummary,
+    pub log: str,
+}
+
+@derive(std.Json, Copy)
+priv struct RenderOptsReq {
+    pub preview: bool = false,
+}
+
+@derive(std.Json)
+priv struct AssembleReq {
+    pub aspect: str = "",
+}
+
+@derive(std.Json)
+priv struct AssembleResp {
+    pub ok: bool,
+    pub project: Project,
+    pub master_mp4: str,
+    pub contact_sheet: str,
+    pub log: str,
+}
+
+@derive(std.Json)
+priv struct ResolveReq {
+    pub mode: str = "sync",
+    pub lut: str = "",
+}
+
+@derive(std.Json)
+priv struct OpenCodeReq {
+    pub prompt: str = "",
+    pub model: str = "",
+}
+
+priv fn mime_for_filename(name: str) -> str {
+    if name.ends_with(".html") { "text/html; charset=utf-8" }
+    else if name.ends_with(".css") { "text/css; charset=utf-8" }
+    else if name.ends_with(".js") { "application/javascript; charset=utf-8" }
+    else if name.ends_with(".json") { "application/json; charset=utf-8" }
+    else if name.ends_with(".png") { "image/png" }
+    else if name.ends_with(".jpg") || name.ends_with(".jpeg") { "image/jpeg" }
+    else if name.ends_with(".webp") { "image/webp" }
+    else if name.ends_with(".svg") { "image/svg+xml" }
+    else if name.ends_with(".mp4") { "video/mp4" }
+    else if name.ends_with(".mov") { "video/quicktime" }
+    else if name.ends_with(".mp3") { "audio/mpeg" }
+    else if name.ends_with(".wav") { "audio/wav" }
+    else if name.ends_with(".fcpxml") || name.ends_with(".xml") { "application/xml; charset=utf-8" }
+    else if name.ends_with(".edl") { "text/plain; charset=utf-8" }
+    else { "application/octet-stream" }
+}
+
+priv fn serve_media_response(path: str, ct: str, range_hdr: Option<str>, sandbox_media: bool) -> http.Response needs { std.sys.Fs } {
+    let bytes: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(data) = bytes else {
+        return http.Response.error_json(404u16, "not_found", "file not found: $path")
+    }
+    let total = data.len()
+    if range_hdr is .Some(rh) {
+        let trimmed = rh.trim()
+        if trimmed.starts_with("bytes=") && total > 0 {
+            let spec = trimmed[6..trimmed.len()].clone()
+            let parts = spec.split("-")
+            if parts.len() == 2 {
+                let s_str = parts[0].trim()
+                let e_str = parts[1].trim()
+                let start_ok = true
+                let start: u64 = if s_str.is_empty() {
+                    let suffix = try { std.num.parse_u64(e_str)? } catch { std.Malformed { .. } => { start_ok = false; 0 }, std.Overflow { .. } => { start_ok = false; 0 } }
+                    if suffix >= total { 0 } else { total - suffix }
+                } else {
+                    try { std.num.parse_u64(s_str)? } catch { std.Malformed { .. } => { start_ok = false; 0 }, std.Overflow { .. } => { start_ok = false; 0 } }
+                }
+                let end: u64 = if s_str.is_empty() || e_str.is_empty() {
+                    total - 1
+                } else {
+                    let parsed_e = try { std.num.parse_u64(e_str)? } catch { std.Malformed { .. } => { start_ok = false; 0 }, std.Overflow { .. } => { start_ok = false; 0 } }
+                    if parsed_e >= total { total - 1 } else { parsed_e }
+                }
+                if start_ok && start <= end && start < total {
+                    let slice_vec = data.slice(start, end + 1)
+                    let r1 = http.Response.bytes(206u16, move slice_vec)
+                    let r2 = http.Response.with_content_type(move r1, ct)
+                    let r3 = http.Response.with_header(move r2, "Accept-Ranges", "bytes")
+                    let r4 = http.Response.with_header(move r3, "Content-Range", "bytes ${start}-${end}/${total}")
+                    let r5 = http.Response.with_header(move r4, "X-Content-Type-Options", "nosniff")
+                    let r6 = if sandbox_media {
+                        http.Response.with_header(move r5, "Content-Security-Policy", "sandbox")
+                    } else {
+                        move r5
+                    }
+                    return http.Response.with_header(move r6, "Cache-Control", "no-store")
+                }
+            }
+        }
+    }
+    let resp = http.Response.bytes(200u16, move data)
+    let resp2 = http.Response.with_content_type(move resp, ct)
+    let resp3 = http.Response.with_header(move resp2, "Accept-Ranges", "bytes")
+    let resp4 = http.Response.with_header(move resp3, "X-Content-Type-Options", "nosniff")
+    let resp5 = if sandbox_media {
+        http.Response.with_header(move resp4, "Content-Security-Policy", "sandbox")
+    } else {
+        move resp4
+    }
+    http.Response.with_header(move resp5, "Cache-Control", "no-store")
+}
+
+priv fn serve_file_response(path: str, ct: str) -> http.Response needs { std.sys.Fs } {
+    serve_media_response(path, ct, .None, false)
+}
+
+priv fn is_allowed_host(host_opt: Option<str>, port: u16) -> bool {
+    let .Some(h_raw) = host_opt else { return false }
+    let h = h_raw.trim()
+    h == "127.0.0.1:$port" || h == "localhost:$port" || (port == 80u16 && (h == "127.0.0.1" || h == "localhost"))
+}
+
+priv fn is_allowed_origin(origin_opt: Option<str>, port: u16) -> bool {
+    let .Some(o_raw) = origin_opt else { return true }
+    let o = o_raw.trim()
+    o == "http://127.0.0.1:$port" || o == "http://localhost:$port" || (port == 80u16 && (o == "http://127.0.0.1" || o == "http://localhost"))
+}
+
+priv fn is_json_content_type(ct_opt: Option<str>) -> bool {
+    let .Some(ct_raw) = ct_opt else { return false }
+    let ct = ct_raw.trim()
+    ct.starts_with("application/json") || ct.starts_with("APPLICATION/JSON")
+}
+
+priv fn parse_json_or_default<T: std.Json>(body: str, move default_val: T) -> T fails { CrimsonError } {
+    if body.trim().is_empty() {
+        return default_val
+    }
+    try {
+        std.json.decode<T>(body)?
+    } catch {
+        e => fail crimson_err("invalid_json", "Invalid JSON body: $e"),
+    }
+}
+
+priv fn percent_decode_str(s: str) -> str fails { CrimsonError } {
+    let raw = std.bytes.of_str(s)
+    let dec = try {
+        std.enc.percent_decode_bytes(raw)?
+    } catch {
+        std.Malformed { .. } => fail crimson_err("invalid_path", "Malformed percent-encoding in media filename"),
+    }
+    try {
+        std.text.from_utf8(dec)?
+    } catch {
+        std.Malformed { .. } => fail crimson_err("invalid_path", "Invalid UTF-8 in media filename"),
+    }
+}
+
+priv fn body_str_of(req: http.Request) -> str {
+    let raw = req.body_bytes()
+    std.text.from_utf8_slice(raw) ?? ""
+}
+
+priv fn err_resp(err: CrimsonError) -> http.Response {
+    let status: u16 = if err.code == "not_found" || err.code == "shot_not_found" {
+        404u16
+    } else if err.code == "already_exists" || err.code == "duplicate_shot_id" {
+        409u16
+    } else if err.code == "forbidden_script_path" || err.code == "forbidden_image_path" || err.code == "forbidden_bucket" {
+        403u16
+    } else if err.code == "invalid_id" || err.code == "invalid_shot_id" || err.code == "invalid_path" || err.code == "invalid_json" || err.code == "empty_prompt" || err.code == "openai_blocked" {
+        400u16
+    } else {
+        500u16
+    }
+    http.Response.error_json(status, err.code, err.message)
+}
+
+priv layer StudioExchange(work_root: str, repo_root: str, port: u16): http.Exchange needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/", R_INDEX)?
+        b.add(http.Method.Get, "/styles.css", R_STYLES)?
+        b.add(http.Method.Get, "/app.js", R_APP_JS)?
+
+        b.add(http.Method.Get, "/api/health", R_HEALTH)?
+        b.add(http.Method.Get, "/api/projects", R_PROJECTS_LIST)?
+        b.add(http.Method.Post, "/api/projects", R_PROJECTS_CREATE)?
+        b.add(http.Method.Get, "/api/projects/{id}", R_PROJECT_GET)?
+        b.add(http.Method.Put, "/api/projects/{id}", R_PROJECT_PUT)?
+        b.add(http.Method.Delete, "/api/projects/{id}", R_PROJECT_DELETE)?
+
+        b.add(http.Method.Post, "/api/projects/{id}/shots", R_SHOT_ADD)?
+        b.add(http.Method.Put, "/api/projects/{id}/shots/{shot_id}", R_SHOT_PUT)?
+        b.add(http.Method.Delete, "/api/projects/{id}/shots/{shot_id}", R_SHOT_DELETE)?
+        b.add(http.Method.Post, "/api/projects/{id}/shots/{shot_id}/render", R_SHOT_RENDER)?
+
+        b.add(http.Method.Post, "/api/projects/{id}/plan", R_PLAN)?
+        b.add(http.Method.Post, "/api/projects/{id}/render-all", R_RENDER_ALL)?
+        b.add(http.Method.Post, "/api/projects/{id}/assemble", R_ASSEMBLE)?
+        b.add(http.Method.Post, "/api/projects/{id}/resolve/sync", R_RESOLVE_SYNC)?
+        b.add(http.Method.Post, "/api/projects/{id}/opencode", R_OPENCODE)?
+
+        b.add(http.Method.Get, "/api/projects/{id}/media/{bucket}/{filename}", R_MEDIA)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        // Security gates: prevent DNS rebinding and cross-site request forgery
+        if !is_allowed_host(req.header("Host"), port) {
+            return http.Outcome.Reply(http.Response.error_json(403u16, "forbidden_host", "Host header must be 127.0.0.1:$port or localhost:$port"))
+        }
+        let method = req.method()
+        let is_mutating = method == http.Method.Post || method == http.Method.Put || method == http.Method.Delete || method == http.Method.Patch
+        if is_mutating {
+            if !is_allowed_origin(req.header("Origin"), port) {
+                return http.Outcome.Reply(http.Response.error_json(403u16, "forbidden_origin", "Cross-origin mutating requests are forbidden"))
+            }
+            if (method == http.Method.Post || method == http.Method.Put) && req.body_bytes().len() > 0 {
+                if !is_json_content_type(req.header("Content-Type")) {
+                    return http.Outcome.Reply(http.Response.error_json(415u16, "unsupported_media_type", "Content-Type must be application/json"))
+                }
+            }
+        }
+
+        let rid = meta.route_id
+        let resp: http.Response = if rid == R_INDEX {
+            serve_file_response(std.path.join(repo_root, "web/index.html"), "text/html; charset=utf-8")
+        } else if rid == R_STYLES {
+            serve_file_response(std.path.join(repo_root, "web/styles.css"), "text/css; charset=utf-8")
+        } else if rid == R_APP_JS {
+            serve_file_response(std.path.join(repo_root, "web/app.js"), "application/javascript; charset=utf-8")
+        } else if rid == R_HEALTH {
+            http.Response.json(200u16, run_doctor())
+        } else if rid == R_PROJECTS_LIST {
+            match (try list_projects(work_root)) {
+                .Ok(list) => http.Response.json(200u16, ProjectsListBody { projects: move list }),
+                .Err(e) => err_resp(e),
+            }
+        } else if rid == R_PROJECTS_CREATE {
+            let txt = body_str_of(req)
+            let action: Result<ProjectEnvelope, CrimsonError> = try {
+                let parsed = parse_json_or_default<CreateProjectReq>(txt, CreateProjectReq {})?
+                let p = create_project(work_root, parsed.id, parsed.name, parsed.brief, parsed.aspect, parsed.fps, parsed.brand_name, parsed.primary_color, true)?
+                let tl = compute_timeline(p)
+                ProjectEnvelope { project: move p, timeline: move tl }
+            }
+            match action {
+                .Ok(env) => http.Response.json(201u16, env),
+                .Err(e) => err_resp(e),
+            }
+        } else if rid == R_PROJECT_GET {
+            let pid = req.param(0) ?? ""
+            match (try load_project(work_root, pid)) {
+                .Ok(p) => {
+                    let tl = compute_timeline(p)
+                    http.Response.json(200u16, ProjectEnvelope { project: move p, timeline: move tl })
+                },
+                .Err(e) => err_resp(e),
+            }
+        } else if rid == R_PROJECT_PUT {
+            let pid = req.param(0) ?? ""
+            let txt = body_str_of(req)
+            let decoded: Result<Project, std.json.Bad> = try { std.json.decode<Project>(txt)? }
+            match decoded {
+                .Ok(proj) => {
+                    proj.id = pid
+                    match (try save_project(work_root, move proj)) {
+                        .Ok(saved) => {
+                            let tl = compute_timeline(saved)
+                            http.Response.json(200u16, ProjectEnvelope { project: move saved, timeline: move tl })
+                        },
+                        .Err(e) => err_resp(e),
+                    }
+                },
+                .Err(e) => http.Response.error_json(400u16, "invalid_json", "Invalid project JSON: $e"),
+            }
+        } else if rid == R_PROJECT_DELETE {
+            let pid = req.param(0) ?? ""
+            match (try delete_project(work_root, pid)) {
+                .Ok(()) => http.Response.json(200u16, DeleteBody { deleted: true, id: pid }),
+                .Err(e) => err_resp(e),
+            }
+        } else if rid == R_SHOT_ADD {
+            let pid = req.param(0) ?? ""
+            let txt = body_str_of(req)
+            let action: Result<ProjectEnvelope, CrimsonError> = try {
+                let inp = parse_json_or_default<ShotInputReq>(txt, ShotInputReq {})?
+                let p = load_project(work_root, pid)?
+                let sid = if !inp.id.is_empty() {
+                    if !is_safe_segment(inp.id) {
+                        fail crimson_err("invalid_shot_id", "shot id contains invalid path characters: ${inp.id}")
+                    }
+                    if find_shot_index(p, inp.id).is_some() {
+                        fail crimson_err("duplicate_shot_id", "shot '${inp.id}' already exists")
+                    }
+                    inp.id.clone()
+                } else {
+                    next_shot_id(p)
+                }
+                let sh = Shot {
+                    id: sid,
+                    name: inp.name,
+                    kind: inp.kind,
+                    duration_ms: if inp.duration_ms == 0 { 3000 } else { inp.duration_ms },
+                    prompt: inp.prompt,
+                    headline: inp.headline,
+                    subheadline: inp.subheadline,
+                    template: inp.template,
+                    script_path: inp.script_path,
+                    blend_path: inp.blend_path,
+                    image_path: inp.image_path,
+                    video_path: inp.video_path,
+                    transition: inp.transition,
+                    transition_ms: inp.transition_ms,
+                    camera_motion: inp.camera_motion,
+                    status: "draft",
+                }
+                p.shots.push(move sh)
+                let saved = save_project(work_root, move p)?
+                let tl = compute_timeline(saved)
+                ProjectEnvelope { project: move saved, timeline: move tl }
+            }
+            match action {
+                .Ok(env) => http.Response.json(201u16, env),
+                .Err(e) => err_resp(e),
+            }
+        } else if rid == R_SHOT_PUT {
+            let pid = req.param(0) ?? ""
+            let sid = req.param(1) ?? ""
+            let txt = body_str_of(req)
+            let decoded: Result<ShotInputReq, std.json.Bad> = try { std.json.decode<ShotInputReq>(txt)? }
+            match decoded {
+                .Ok(inp) => {
+                    match (try load_project(work_root, pid)) {
+                        .Ok(p) => {
+                            if find_shot_index(p, sid) is .Some(idx) {
+                                let existing_status = if p.shots.get_view(idx) is .Some(es) { es.status.clone() } else { "draft" }
+                                let existing_err = if p.shots.get_view(idx) is .Some(es) { es.last_error.clone() } else { "" }
+                                let updated = Shot {
+                                    id: sid,
+                                    name: inp.name,
+                                    kind: inp.kind,
+                                    duration_ms: if inp.duration_ms == 0 { 3000 } else { inp.duration_ms },
+                                    prompt: inp.prompt,
+                                    headline: inp.headline,
+                                    subheadline: inp.subheadline,
+                                    template: inp.template,
+                                    script_path: inp.script_path,
+                                    blend_path: inp.blend_path,
+                                    image_path: inp.image_path,
+                                    video_path: inp.video_path,
+                                    transition: inp.transition,
+                                    transition_ms: inp.transition_ms,
+                                    camera_motion: inp.camera_motion,
+                                    status: if inp.status.is_empty() { existing_status } else { inp.status },
+                                    last_error: existing_err,
+                                }
+                                replace_shot_at(mut p.shots, idx, move updated)
+                                match (try save_project(work_root, move p)) {
+                                    .Ok(saved) => {
+                                        let tl = compute_timeline(saved)
+                                        http.Response.json(200u16, ProjectEnvelope { project: move saved, timeline: move tl })
+                                    },
+                                    .Err(e) => err_resp(e),
+                                }
+                            } else {
+                                http.Response.error_json(404u16, "shot_not_found", "shot '$sid' not found")
+                            }
+                        },
+                        .Err(e) => err_resp(e),
+                    }
+                },
+                .Err(e) => http.Response.error_json(400u16, "invalid_json", "Invalid shot JSON: $e"),
+            }
+        } else if rid == R_SHOT_DELETE {
+            let pid = req.param(0) ?? ""
+            let sid = req.param(1) ?? ""
+            match (try load_project(work_root, pid)) {
+                .Ok(p) => {
+                    let kept: Vec<Shot> = []
+                    for s in move p.shots {
+                        if s.id != sid {
+                            kept.push(move s)
+                        }
+                    }
+                    p.shots = kept
+                    match (try save_project(work_root, move p)) {
+                        .Ok(saved) => {
+                            let tl = compute_timeline(saved)
+                            http.Response.json(200u16, ProjectEnvelope { project: move saved, timeline: move tl })
+                        },
+                        .Err(e) => err_resp(e),
+                    }
+                },
+                .Err(e) => err_resp(e),
+            }
+        } else if rid == R_PLAN {
+            let pid = req.param(0) ?? ""
+            let txt = body_str_of(req)
+            let action: Result<PlanResp, CrimsonError> = try {
+                let pr = parse_json_or_default<PlanReq>(txt, PlanReq {})?
+                let p = load_project(work_root, pid)?
+                let brief = if pr.brief.is_empty() { p.brief.clone() } else { pr.brief.clone() }
+                let gemini_tmp = std.path.join(work_root, "tmp")
+                if pr.via == "opencode" {
+                    let count = if pr.shot_count == 0 { 5 } else { pr.shot_count }
+                    let dir_prompt = "Plan a ${count}-shot marketing storyboard for this project based on the brief: ${brief}. Update project.json shots directly using crimson MCP tools or editing the project file."
+                    let oc = opencode_direct_project(work_root, repo_root, p, dir_prompt, "")?
+                    let reloaded = load_project(work_root, pid)?
+                    let tl = compute_timeline(reloaded)
+                    PlanResp { ok: oc.ok, project: move reloaded, timeline: move tl, log: "${oc.log}\n${oc.output}" }
+                } else {
+                    let (shots, msg) = if pr.via == "template" {
+                        (default_starter_shots(p.brand.name, brief), "Applied DXD Crimson marketing starter template.")
+                    } else {
+                        gemini_plan_storyboard(p, brief, pr.shot_count, gemini_tmp)?
+                    }
+                    p.brief = brief
+                    p.shots = shots
+                    let saved = save_project(work_root, move p)?
+                    let tl = compute_timeline(saved)
+                    PlanResp { ok: true, project: move saved, timeline: move tl, log: msg }
+                }
+            }
+            match action {
+                .Ok(body) => http.Response.json(200u16, body),
+                .Err(e) => err_resp(e),
+            }
+        } else if rid == R_SHOT_RENDER {
+            let pid = req.param(0) ?? ""
+            let sid = req.param(1) ?? ""
+            let txt = body_str_of(req)
+            let action: Result<ShotRenderResult, CrimsonError> = try {
+                let opts = parse_json_or_default<RenderOptsReq>(txt, RenderOptsReq {})?
+                let p = load_project(work_root, pid)?
+                render_single_shot(work_root, repo_root, move p, sid, opts.preview)?
+            }
+            match action {
+                .Ok(r) => http.Response.json(200u16, r),
+                .Err(e) => err_resp(e),
+            }
+        } else if rid == R_RENDER_ALL {
+            let pid = req.param(0) ?? ""
+            let txt = body_str_of(req)
+            let action: Result<FullRenderResult, CrimsonError> = try {
+                let opts = parse_json_or_default<RenderOptsReq>(txt, RenderOptsReq {})?
+                let p = load_project(work_root, pid)?
+                render_all_and_assemble(work_root, repo_root, move p, opts.preview)?
+            }
+            match action {
+                .Ok(r) => http.Response.json(200u16, r),
+                .Err(e) => err_resp(e),
+            }
+        } else if rid == R_ASSEMBLE {
+            let pid = req.param(0) ?? ""
+            let txt = body_str_of(req)
+            let action: Result<AssembleResp, CrimsonError> = try {
+                let opts = parse_json_or_default<AssembleReq>(txt, AssembleReq {})?
+                let p = load_project(work_root, pid)?
+                let (saved, asm_log) = ffmpeg_assemble_project(work_root, repo_root, move p, opts.aspect)?
+                let master = saved.exports.master_mp4.clone()
+                let sheet = saved.exports.contact_sheet.clone()
+                AssembleResp { ok: true, project: move saved, master_mp4: master, contact_sheet: sheet, log: asm_log }
+            }
+            match action {
+                .Ok(r) => http.Response.json(200u16, r),
+                .Err(e) => err_resp(e),
+            }
+        } else if rid == R_RESOLVE_SYNC {
+            let pid = req.param(0) ?? ""
+            let txt = body_str_of(req)
+            let action: Result<ResolveSyncResult, CrimsonError> = try {
+                let opts = parse_json_or_default<ResolveReq>(txt, ResolveReq {})?
+                let p = load_project(work_root, pid)?
+                let (_, res) = resolve_sync_project(work_root, repo_root, move p, opts.mode, opts.lut)?
+                res
+            }
+            match action {
+                .Ok(r) => http.Response.json(200u16, r),
+                .Err(e) => err_resp(e),
+            }
+        } else if rid == R_OPENCODE {
+            let pid = req.param(0) ?? ""
+            let txt = body_str_of(req)
+            let action: Result<OpenCodeResult, CrimsonError> = try {
+                let opts = parse_json_or_default<OpenCodeReq>(txt, OpenCodeReq {})?
+                let p = load_project(work_root, pid)?
+                opencode_direct_project(work_root, repo_root, p, opts.prompt, opts.model)?
+            }
+            match action {
+                .Ok(r) => http.Response.json(200u16, r),
+                .Err(e) => err_resp(e),
+            }
+        } else if rid == R_MEDIA {
+            let pid = req.param(0) ?? ""
+            let bucket = req.param(1) ?? ""
+            let raw_fname = req.param(2) ?? ""
+            if bucket != "assets" && bucket != "renders" && bucket != "exports" {
+                http.Response.error_json(403u16, "forbidden_bucket", "Media bucket must be assets, renders, or exports")
+            } else {
+                let decoded_res: Result<str, CrimsonError> = try { percent_decode_str(raw_fname)? }
+                match decoded_res {
+                    .Err(e) => err_resp(e),
+                    .Ok(fname) => {
+                        if !is_safe_segment(pid) || !is_safe_segment(fname) {
+                            http.Response.error_json(400u16, "invalid_path", "Invalid media path")
+                        } else {
+                            match (try project_subdir(work_root, pid, bucket)) {
+                                .Ok(dir) => {
+                                    let fpath = std.path.join(dir, fname)
+                                    serve_media_response(fpath, mime_for_filename(fname), req.header("Range"), true)
+                                },
+                                .Err(e) => err_resp(e),
+                            }
+                        }
+                    },
+                }
+            }
+        } else {
+            http.Response.error_json(404u16, "not_found", "Unknown route")
+        }
+
+        http.Outcome.Reply(move resp)
+    }
+}
+
+/// Starts the native Blood `pkg/http` local Web Studio server on `127.0.0.1:<port>`.
+pub fn run_studio_server(
+    work_root: str,
+    repo_root: str,
+    port: u16,
+    open_browser: bool,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { CrimsonError } {
+    let cfg = http.ServerConfig {
+        addr: http.LOOPBACK,
+        port,
+        max_conns: 128,
+    }
+    let (srv, handle) = try {
+        http.BoundServer.bind(move cfg)?
+    } catch {
+        e => fail crimson_err("bind_failed", "failed binding Crimson Studio on 127.0.0.1:$port: $e"),
+    }
+    defer http.ServerHandle.release(move handle)
+    let actual_port = handle.port()
+    let url = "http://127.0.0.1:$actual_port"
+    let _ = try std.sys.Stdio.write_out("CRIMSON // Powered by Blood\nWeb Studio listening on $url\nWorkspace: $work_root\nPress Ctrl+C to stop.\n")
+    if open_browser {
+        let _ = try {
+            run_cmd("/usr/bin/open", [url], "", 5)?
+        } catch {
+            CrimsonError { .. } => std.sys.Output { status: std.sys.Exit.Code { code: 0u8 }, stdout: "", stderr: "" },
+        }
+    }
+    try {
+        provide { StudioExchange(work_root, repo_root, actual_port), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+            http.BoundServer.run(move srv)?
+        }
+    } catch {
+        std.sys.IoError { .. } => fail crimson_err("server_io", "HTTP server I/O error"),
+        rc => fail crimson_err("route_conflict", "HTTP route registration conflict: $rc"),
+    }
+}

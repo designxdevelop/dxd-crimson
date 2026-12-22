@@ -1,0 +1,215 @@
+namespace dxd_crimson
+
+@derive(std.Json)
+priv struct BakuParams {
+    pub headline: str,
+    pub subheadline: str,
+    pub primary_color: str,
+    pub accent_color: str,
+    pub bg_color: str,
+    pub image_path: str,
+    pub width: u64,
+    pub height: u64,
+    pub fps: u64,
+    pub frames: u64,
+    pub samples: u64,
+}
+
+priv fn is_within_dir(path: str, allowed_dir: str) -> bool needs { std.sys.Fs } {
+    let resolved_p = std.sys.Fs.resolve(path) ?? ""
+    let resolved_d = std.sys.Fs.resolve(allowed_dir) ?? ""
+    if resolved_p.is_empty() || resolved_d.is_empty() {
+        return false
+    }
+    let prefix = if resolved_d.ends_with("/") { resolved_d } else { "${resolved_d}/" }
+    resolved_p.starts_with(prefix)
+}
+
+priv fn select_baku_template_file(root: str, repo_root: str, p: Project, shot: Shot) -> str needs { std.sys.Fs } fails { CrimsonError } {
+    if !shot.script_path.is_empty() {
+        let assets_dir = project_subdir(root, p.id, "assets")?
+        let baku_dir = std.path.join(repo_root, "bridges/baku")
+        if !is_within_dir(shot.script_path, assets_dir) && !is_within_dir(shot.script_path, baku_dir) {
+            fail crimson_err(
+                "forbidden_script_path",
+                "custom Baku script_path must reside inside the project's assets/ directory or bridges/baku/",
+            )
+        }
+        return shot.script_path.clone()
+    }
+    let fname = if shot.template == "title_monolith" || shot.template == "title_card" {
+        "title_monolith.js"
+    } else if shot.template == "device_showcase" || shot.template == "image_card_3d" {
+        "device_showcase.js"
+    } else {
+        "product_turntable.js"
+    }
+    std.path.join(repo_root, "bridges/baku/$fname")
+}
+
+/// Renders a 3D marketing shot using Baku (`ba`) headless Blender 5.3 + Psychoscript.
+/// Returns `(video_or_image_path, saved_blend_path, log)`.
+pub fn baku_render_shot(
+    root: str,
+    repo_root: str,
+    p: Project,
+    shot: Shot,
+    preview: bool,
+) -> (str, str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    let .Some(ba_bin) = resolve_ba_bin() else {
+        fail crimson_err("missing_baku", "Baku CLI (`ba`) not found. Install from https://trybaku.com or set BAKU_BIN")
+    }
+    ensure_project_dirs(root, p.id)?
+    let renders_dir = project_subdir(root, p.id, "renders")?
+
+    let tpl_path = select_baku_template_file(root, repo_root, p, shot)?
+    let tpl_src = try {
+        std.sys.Fs.read_text(tpl_path)?
+    } catch {
+        std.sys.IoError { .. } => fail crimson_err("missing_template", "failed reading Baku Psychoscript template at $tpl_path"),
+        std.Malformed { .. } => fail crimson_err("invalid_template", "Baku template at $tpl_path is not valid UTF-8"),
+    }
+
+    let base_w = if p.format.width == 0 { 1920 } else { p.format.width }
+    let base_h = if p.format.height == 0 { 1080 } else { p.format.height }
+    let (w, h): (u64, u64) = if preview {
+        if base_h > base_w { (360, 640) }
+        else if base_w == base_h { (512, 512) }
+        else { (640, 360) }
+    } else {
+        (base_w, base_h)
+    }
+    let fps = if p.format.fps == 0 { 30 } else { p.format.fps }
+    let dur_ms = if shot.duration_ms == 0 { 3000 } else { shot.duration_ms }
+    let full_frames = if (dur_ms * fps) / 1000 == 0 { 24 } else { (dur_ms * fps) / 1000 }
+    let frames = if preview { 12 } else { full_frames }
+    let samples = if preview { 8 } else { 16 }
+
+    let params = BakuParams {
+        headline: if !shot.headline.is_empty() { shot.headline.clone() } else { shot.name.clone() },
+        subheadline: if !shot.subheadline.is_empty() { shot.subheadline.clone() } else { p.brand.tagline.clone() },
+        primary_color: p.brand.primary_color.clone(),
+        accent_color: p.brand.accent_color.clone(),
+        bg_color: p.brand.bg_color.clone(),
+        image_path: shot.image_path.clone(),
+        width: w,
+        height: h,
+        fps,
+        frames,
+        samples,
+    }
+
+    let combined = "const PARAMS = ${std.json.encode(params)};\n\n"
+    combined.push(tpl_src)
+
+    let script_file = std.path.join(renders_dir, "${shot.id}-baku.js")
+    try {
+        std.sys.write_text(script_file, combined)?
+    } catch {
+        e => fail crimson_err("fs_error", "failed writing Baku script $script_file: $e"),
+    }
+
+    let session_name = "crimson-${p.id}-${shot.id}"
+    let log = std.bytes.Bytes.new()
+
+    // 1. Reset warm Baku Blender 5.3 session to exact dimensions/fps/samples
+    let reset_out = run_cmd(
+        ba_bin,
+        [
+            "--session", session_name.clone(),
+            "session.reset",
+            "--width", "$w",
+            "--height", "$h",
+            "--fps", "$fps",
+            "--samples", "$samples",
+        ],
+        renders_dir,
+        60,
+    )?
+    if exit_code_of(reset_out.status) != 0 {
+        fail crimson_err("baku_reset_failed", "ba session.reset failed: ${reset_out.stderr}\n${reset_out.stdout}")
+    }
+    log.push_str("[baku reset] ${first_line(reset_out.stdout)}\n")
+
+    // 2. Run Psychoscript template
+    let run_out = run_cmd(
+        ba_bin,
+        ["--session", session_name.clone(), "script.run", "--path", script_file.clone()],
+        renders_dir,
+        120,
+    )?
+    if exit_code_of(run_out.status) != 0 {
+        let _ = try { run_cmd(ba_bin, ["--session", session_name.clone(), "session.shutdown"], renders_dir, 15)? } catch { CrimsonError { .. } => std.sys.Output { status: std.sys.Exit.Code { code: 0u8 }, stdout: "", stderr: "" } }
+        fail crimson_err("baku_script_failed", "ba script.run failed: ${run_out.stderr}\n${run_out.stdout}")
+    }
+    log.push_str("[baku script] ${first_line(run_out.stdout)}\n")
+
+    // 3. Save reusable .blend handoff file (for opening in Blender GUI later!)
+    let blend_out_path = std.path.join(renders_dir, "${shot.id}-baku.blend")
+    remove_if_exists(blend_out_path)
+    let save_out = run_cmd(
+        ba_bin,
+        ["--session", session_name.clone(), "session.save", "--path", blend_out_path.clone()],
+        renders_dir,
+        60,
+    )?
+    if exit_code_of(save_out.status) == 0 {
+        log.push_str("[baku save] $blend_out_path\n")
+    }
+
+    // 4. Render animated sequence directly to MP4 (ba 0.6.1 uses snake_case flags!)
+    let seq_dir = std.path.join(renders_dir, "${shot.id}-frames")
+    try {
+        std.sys.Fs.make_dir_all(seq_dir)?
+    } catch {
+        e => fail crimson_err("fs_error", "failed creating frame output dir $seq_dir: $e"),
+    }
+    let out_mp4 = std.path.join(renders_dir, "${shot.id}-baku.mp4")
+    remove_if_exists(out_mp4)
+
+    let render_out = run_cmd(
+        ba_bin,
+        [
+            "--session", session_name.clone(),
+            "render.sequence",
+            "--out_dir", seq_dir.clone(),
+            "--frame_start", "1",
+            "--frame_end", "$frames",
+            "--encode_mp4", out_mp4.clone(),
+        ],
+        renders_dir,
+        600,
+    )?
+    if exit_code_of(render_out.status) != 0 {
+        // Fallback: render single hero frame PNG and animate smoothly with FFmpeg
+        let hero_png = std.path.join(renders_dir, "${shot.id}-baku-hero.png")
+        remove_if_exists(hero_png)
+        let frame_out = run_cmd(
+            ba_bin,
+            ["--session", session_name.clone(), "render.frame", "--path", hero_png.clone(), "--frame", "1", "--attach", "none"],
+            renders_dir,
+            180,
+        )?
+        if exit_code_of(frame_out.status) != 0 {
+            let _ = try { run_cmd(ba_bin, ["--session", session_name.clone(), "session.shutdown"], renders_dir, 15)? } catch { CrimsonError { .. } => std.sys.Output { status: std.sys.Exit.Code { code: 0u8 }, stdout: "", stderr: "" } }
+            fail crimson_err(
+                "baku_render_failed",
+                "ba render.sequence failed (${render_out.stderr}) and fallback render.frame failed (${frame_out.stderr})",
+            )
+        }
+        let anim_msg = ffmpeg_animate_image(repo_root, p, shot, hero_png, out_mp4)?
+        log.push_str("[baku fallback] sequence failed; rendered hero frame + animated: $anim_msg\n")
+    } else {
+        log.push_str("[baku render] ${first_line(render_out.stdout)}\n")
+    }
+
+    // 5. Shut down Baku session cleanly (`session.shutdown` in ba 0.6.1)
+    let _ = try {
+        run_cmd(ba_bin, ["--session", session_name, "session.shutdown"], renders_dir, 15)?
+    } catch {
+        CrimsonError { .. } => std.sys.Output { status: std.sys.Exit.Code { code: 0u8 }, stdout: "", stderr: "" },
+    }
+
+    let log_str = bytes_to_str_lossy(move log)
+    (out_mp4, blend_out_path, log_str)
+}

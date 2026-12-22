@@ -1,0 +1,325 @@
+namespace dxd_crimson
+
+/// Resolves the root workspace directory for Crimson projects (`$CRIMSON_HOME` or `./.crimson`).
+pub fn resolve_workspace_root() -> str needs { std.sys.Env, std.sys.Fs } {
+    let env_home = std.sys.Env.var("CRIMSON_HOME")
+    if env_home is .Some(h) {
+        if !h.is_empty() {
+            return h
+        }
+    }
+    let cwd = try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => "." }
+    std.path.join(cwd, ".crimson")
+}
+
+/// Resolves the directory containing `web/` and `bridges/` (checks `$CRIMSON_ROOT`, cwd, or binary parent).
+pub fn resolve_repo_root() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let env_root = std.sys.Env.var("CRIMSON_ROOT")
+    if env_root is .Some(r) {
+        if !r.is_empty() {
+            return r
+        }
+    }
+    let cwd = try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => "." }
+    let cwd_web = std.path.join(cwd, "web")
+    let has_cwd_web = try { std.sys.Fs.exists(cwd_web)? } catch { std.sys.IoError { .. } => false }
+    if has_cwd_web {
+        return cwd
+    }
+    let self_exe = std.sys.Process.self_path() ?? ""
+    if !self_exe.is_empty() {
+        let p1 = std.path.parent(self_exe) ?? ""
+        if !p1.is_empty() {
+            let p1_web = std.path.join(p1, "web")
+            let has_p1 = try { std.sys.Fs.exists(p1_web)? } catch { std.sys.IoError { .. } => false }
+            if has_p1 { return p1 }
+            let p2 = std.path.parent(p1) ?? ""
+            if !p2.is_empty() {
+                let p2_web = std.path.join(p2, "web")
+                let has_p2 = try { std.sys.Fs.exists(p2_web)? } catch { std.sys.IoError { .. } => false }
+                if has_p2 { return p2 }
+            }
+        }
+    }
+    cwd
+}
+
+pub fn is_safe_segment(s: str) -> bool {
+    if s.is_empty() || s == "." || s == ".." || s.len() > 120 {
+        return false
+    }
+    if s.contains("/") || s.contains("\\") || s.contains("..") {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 0u8 || b < 32u8 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn slugify(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let prev_dash = true
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b >= 97u8 && b <= 122u8 {
+            out.push_byte(b)
+            prev_dash = false
+        } else if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+            prev_dash = false
+        } else if b >= 48u8 && b <= 57u8 {
+            out.push_byte(b)
+            prev_dash = false
+        } else if b == 45u8 || b == 95u8 || b == 32u8 {
+            if !prev_dash {
+                out.push_byte(45u8)
+                prev_dash = true
+            }
+        }
+    }
+    let s = bytes_to_str_lossy(move out)
+    let trimmed = s.trim()
+    if trimmed.ends_with("-") && trimmed.len() > 1 {
+        let cut = trimmed[0..(trimmed.len() - 1)]
+        let c = cut.clone()
+        if c.is_empty() { "project" } else { c }
+    } else if trimmed.is_empty() {
+        "project"
+    } else {
+        trimmed
+    }
+}
+
+pub fn projects_dir(root: str) -> str {
+    std.path.join(root, "projects")
+}
+
+pub fn project_dir(root: str, id: str) -> str fails { CrimsonError } {
+    if !is_safe_segment(id) {
+        fail crimson_err("invalid_id", "project id contains invalid path characters: $id")
+    }
+    std.path.join(projects_dir(root), id)
+}
+
+pub fn project_json_path(root: str, id: str) -> str fails { CrimsonError } {
+    std.path.join(project_dir(root, id)?, "project.json")
+}
+
+pub fn project_subdir(root: str, id: str, bucket: str) -> str fails { CrimsonError } {
+    if bucket != "assets" && bucket != "renders" && bucket != "exports" && bucket != "logs" {
+        fail crimson_err("invalid_bucket", "unsupported project bucket: $bucket")
+    }
+    std.path.join(project_dir(root, id)?, bucket)
+}
+
+pub fn ensure_project_dirs(root: str, id: str) needs { std.sys.Fs } fails { CrimsonError } {
+    let dir = project_dir(root, id)?
+    let dirs = [
+        dir.clone(),
+        std.path.join(dir, "assets"),
+        std.path.join(dir, "renders"),
+        std.path.join(dir, "exports"),
+        std.path.join(dir, "logs"),
+    ]
+    for d in dirs {
+        try {
+            std.sys.Fs.make_dir_all(d)?
+        } catch {
+            e => fail crimson_err("fs_error", "failed creating directory $d: $e"),
+        }
+    }
+}
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000
+}
+
+pub fn validate_project(p: Project, expected_id: str) fails { CrimsonError } {
+    if !is_safe_segment(p.id) {
+        fail crimson_err("invalid_id", "project id contains invalid path characters: ${p.id}")
+    }
+    if !expected_id.is_empty() && p.id != expected_id {
+        fail crimson_err("id_mismatch", "project id '${p.id}' does not match directory '${expected_id}'")
+    }
+    let seen = Set.new<str>()
+    for s in p.shots {
+        if !is_safe_segment(s.id) {
+            fail crimson_err("invalid_shot_id", "shot id contains invalid path characters: ${s.id}")
+        }
+        if !seen.insert(s.id.clone()) {
+            fail crimson_err("duplicate_shot_id", "duplicate shot id '${s.id}' in project '${p.id}'")
+        }
+    }
+}
+
+pub fn save_project(root: str, move p: Project) -> Project needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    validate_project(p, p.id)?
+    ensure_project_dirs(root, p.id)?
+    p.updated_at_ms = now_ms()
+    let path = project_json_path(root, p.id)?
+    let raw = std.json.encode(p)
+    let pretty = try {
+        std.json.format_pretty(raw)?
+    } catch {
+        std.json.Bad { .. } => raw.clone(),
+    }
+    try {
+        std.sys.write_text(path, pretty)?
+    } catch {
+        e => fail crimson_err("fs_error", "failed saving $path: $e"),
+    }
+    p
+}
+
+pub fn load_project(root: str, id: str) -> Project needs { std.sys.Fs } fails { CrimsonError } {
+    let path = project_json_path(root, id)?
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail crimson_err("not_found", "project '$id' not found"),
+        std.Malformed { .. } => fail crimson_err("corrupt", "project '$id' contains invalid UTF-8"),
+    }
+    let proj = try {
+        std.json.decode<Project>(text)?
+    } catch {
+        e => fail crimson_err("invalid_json", "failed decoding project '$id': $e"),
+    }
+    validate_project(proj, id)?
+    proj
+}
+
+pub fn delete_project(root: str, id: str) needs { std.sys.Fs } fails { CrimsonError } {
+    let dir = project_dir(root, id)?
+    try {
+        std.sys.Fs.remove_tree(dir)?
+    } catch {
+        e => fail crimson_err("fs_error", "failed deleting project '$id': $e"),
+    }
+}
+
+pub fn list_projects(root: str) -> Vec<ProjectSummary> needs { std.sys.Fs } fails { CrimsonError } {
+    let pdir = projects_dir(root)
+    let has = try { std.sys.Fs.exists(pdir)? } catch { std.sys.IoError { .. } => false }
+    if !has {
+        return []
+    }
+    let entries = try {
+        std.sys.Fs.list(pdir)?
+    } catch {
+        e => fail crimson_err("fs_error", "failed listing projects: $e"),
+    }
+    let out: Vec<ProjectSummary> = []
+    for entry in entries {
+        if entry.kind == std.sys.FileKind.Dir && is_safe_segment(entry.name) {
+            let loaded: Option<Project> = try {
+                .Some(load_project(root, entry.name)?)
+            } catch {
+                CrimsonError { .. } => .None,
+            }
+            if loaded is .Some(p) {
+                out.push(summarize_project(p))
+            }
+        }
+    }
+    out
+}
+
+pub fn create_project(
+    root: str,
+    requested_id: str,
+    name: str,
+    brief: str,
+    aspect: str,
+    fps: u64,
+    brand_name: str,
+    primary_color: str,
+    with_starter_shots: bool,
+) -> Project needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    let id = if requested_id.is_empty() { slugify(name) } else { slugify(requested_id) }
+    let existing = project_json_path(root, id)?
+    let already = try { std.sys.Fs.exists(existing)? } catch { std.sys.IoError { .. } => false }
+    if already {
+        fail crimson_err("already_exists", "project '$id' already exists")
+    }
+    let bname = if brand_name.is_empty() { "DXD" } else { brand_name.clone() }
+    let pcolor = if primary_color.is_empty() { "#ff2e4c" } else { primary_color.clone() }
+    let shots = if with_starter_shots {
+        default_starter_shots(bname, brief)
+    } else {
+        []
+    }
+    let p = Project {
+        id,
+        name: if name.is_empty() { "Untitled Reel" } else { name.clone() },
+        brief: brief.clone(),
+        brand: Brand { name: bname, primary_color: pcolor },
+        format: format_for_aspect(aspect, fps),
+        shots: move shots,
+    }
+    save_project(root, move p)?
+}
+
+pub fn next_shot_id(p: Project) -> str {
+    let n = p.shots.len() + 1
+    let candidate = if n < 10 { "shot-0$n" } else { "shot-$n" }
+    let exists = false
+    for s in p.shots {
+        if s.id == candidate { exists = true }
+    }
+    if !exists {
+        return candidate
+    }
+    let k = n + 1
+    while k < 10000 {
+        let c = if k < 10 { "shot-0$k" } else { "shot-$k" }
+        let hit = false
+        for s in p.shots {
+            if s.id == c { hit = true }
+        }
+        if !hit { return c }
+        k += 1
+    }
+    "shot-extra"
+}
+
+pub fn find_shot_index(p: Project, shot_id: str) -> Option<u64> {
+    let idx: u64 = 0
+    for s in p.shots {
+        if s.id == shot_id {
+            return .Some(idx)
+        }
+        idx += 1
+    }
+    .None
+}
+
+test "store crud and safety" {
+    assert slugify("DXD Launch Video 2026!") == "dxd-launch-video-2026"
+    assert is_safe_segment("launch-01")
+    assert !is_safe_segment("../etc")
+    assert !is_safe_segment("a/b")
+    assert !is_safe_segment("")
+
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let root = "/mem/.crimson"
+        let p = create_project(root, "", "Launch Reel", "Fast DXD promo", "16:9", 30, "DXD", "#ff2e4c", true)?
+        assert p.id == "launch-reel"
+        assert p.shots.len() == 4
+
+        let loaded = load_project(root, "launch-reel")?
+        assert loaded.name == "Launch Reel"
+        assert loaded.shots.len() == 4
+
+        let all = list_projects(root)?
+        assert all.len() == 1
+        assert all[0].id == "launch-reel"
+
+        delete_project(root, "launch-reel")?
+        let after = list_projects(root)?
+        assert after.len() == 0
+    }
+}

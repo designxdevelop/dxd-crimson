@@ -1,0 +1,241 @@
+namespace dxd_crimson
+
+priv fn pad2(n: u64) -> str {
+    if n < 10 {
+        "0$n"
+    } else {
+        "$n"
+    }
+}
+
+pub fn format_timecode(frame: u64, fps: u64) -> str {
+    let f = if fps == 0 { 30 } else { fps }
+    let total_secs = frame / f
+    let rem_frames = frame % f
+    let hours = total_secs / 3600
+    let mins = (total_secs % 3600) / 60
+    let secs = total_secs % 60
+    "${pad2(hours)}:${pad2(mins)}:${pad2(secs)}:${pad2(rem_frames)}"
+}
+
+/// Computes exact drift-free timeline metrics using Blood's `pkg/timeline` rational timebase.
+pub fn compute_timeline(p: Project) -> TimelineSummary {
+    let fps_val = if p.format.fps == 0 || p.format.fps > 240 { 30 } else { p.format.fps }
+    let tb = try {
+        timeline.Timebase.new(fps_val, 1)?
+    } catch {
+        timeline.Error.Timeline { .. } => timeline.Timebase.NTSC_29_97,
+    }
+
+    let timings: Vec<ShotTiming> = []
+    let cursor_frame: u64 = 0
+    let cursor_ms: u64 = 0
+
+    for shot in p.shots {
+        let dur_ms = if shot.duration_ms == 0 { 1000 } else { shot.duration_ms }
+        let dur_ns = timeline.ms(dur_ms)
+        let frames = tb.total_frames_for(dur_ns)
+        let start_frame = cursor_frame
+        let end_frame = cursor_frame + frames
+        let start_ns = tb.frame_to_ns(start_frame)
+        let end_ns = tb.frame_to_ns(end_frame)
+        let start_ms = start_ns / timeline.NS_PER_MS
+        let end_ms = end_ns / timeline.NS_PER_MS
+
+        let st = ShotTiming {
+            id: shot.id.clone(),
+            start_ms,
+            end_ms,
+            start_frame,
+            end_frame,
+            frames,
+            start_tc: format_timecode(start_frame, fps_val),
+            end_tc: format_timecode(end_frame, fps_val),
+        }
+        timings.push(move st)
+        cursor_frame = end_frame
+        cursor_ms = end_ms
+    }
+
+    TimelineSummary {
+        fps: fps_val,
+        total_ms: cursor_ms,
+        total_frames: cursor_frame,
+        timecode: format_timecode(cursor_frame, fps_val),
+        shots: move timings,
+    }
+}
+
+priv fn xml_escape(s: str) -> str {
+    let r1 = s.replace("&", "&amp;")
+    let r2 = r1.replace("<", "&lt;")
+    let r3 = r2.replace(">", "&gt;")
+    let r4 = r3.replace("\"", "&quot;")
+    r4.replace("'", "&apos;")
+}
+
+priv fn file_url_escape(path: str) -> str {
+    let s1 = path.replace("%", "%25")
+    let s2 = s1.replace(" ", "%20")
+    let s3 = s2.replace("#", "%23")
+    let s4 = s3.replace("?", "%3F")
+    if s4.starts_with("/") {
+        "file://$s4"
+    } else {
+        "file:///$s4"
+    }
+}
+
+/// Generates a DaVinci Resolve-compatible FCPXML 1.11 timeline using exact rational frame durations.
+pub fn generate_fcpxml(p: Project) -> str {
+    let tl = compute_timeline(p)
+    let fps = tl.fps
+    let width = if p.format.width == 0 { 1920 } else { p.format.width }
+    let height = if p.format.height == 0 { 1080 } else { p.format.height }
+    let out = std.bytes.Bytes.new()
+
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    out.push_str("<!DOCTYPE fcpxml>\n")
+    out.push_str("<fcpxml version=\"1.11\">\n")
+    out.push_str("  <resources>\n")
+    out.push_str("    <format id=\"r1\" name=\"FFVideoFormat${width}x${height}p${fps}\" frameDuration=\"1/${fps}s\" width=\"${width}\" height=\"${height}\" colorSpace=\"1-1-1 (Rec. 709)\"/>\n")
+
+    let idx: u64 = 0
+    for shot in p.shots {
+        let st = tl.shots.get_view(idx)
+        let frames: u64 = if st is .Some(v) { v.frames } else { fps * 3 }
+        let media_path = if !shot.video_path.is_empty() {
+            shot.video_path.clone()
+        } else if !shot.image_path.is_empty() {
+            shot.image_path.clone()
+        } else {
+            ""
+        }
+        let asset_id = "r${idx + 2}"
+        let safe_name = xml_escape(shot.name)
+        let has_audio = if !shot.video_path.is_empty() { "1" } else { "0" }
+        if !media_path.is_empty() {
+            let src_url = xml_escape(file_url_escape(media_path))
+            out.push_str("    <asset id=\"${asset_id}\" name=\"${safe_name}\" start=\"0/${fps}s\" duration=\"${frames}/${fps}s\" hasVideo=\"1\" format=\"r1\" hasAudio=\"${has_audio}\">\n")
+            out.push_str("      <media-rep kind=\"original-media\" src=\"${src_url}\"/>\n")
+            out.push_str("    </asset>\n")
+        }
+        idx += 1
+    }
+
+    if !p.audio_track.is_empty() {
+        let audio_url = xml_escape(file_url_escape(p.audio_track))
+        let total_f = if tl.total_frames == 0 { fps } else { tl.total_frames }
+        out.push_str("    <asset id=\"r_audio\" name=\"Master Audio\" start=\"0/${fps}s\" duration=\"${total_f}/${fps}s\" hasVideo=\"0\" hasAudio=\"1\">\n")
+        out.push_str("      <media-rep kind=\"original-media\" src=\"${audio_url}\"/>\n")
+        out.push_str("    </asset>\n")
+    }
+
+    out.push_str("  </resources>\n")
+    out.push_str("  <library>\n")
+    out.push_str("    <event name=\"${xml_escape(p.name)}\">\n")
+    out.push_str("      <project name=\"${xml_escape(p.name)}\">\n")
+    out.push_str("        <sequence format=\"r1\" duration=\"${tl.total_frames}/${fps}s\" tcStart=\"0/1s\" tcFormat=\"NDF\" audioLayout=\"stereo\" audioRate=\"48k\">\n")
+    out.push_str("          <spine>\n")
+
+    let sidx: u64 = 0
+    for shot in p.shots {
+        let st_opt = tl.shots.get_view(sidx)
+        let start_f: u64 = if st_opt is .Some(v) { v.start_frame } else { 0 }
+        let frames: u64 = if st_opt is .Some(v) { v.frames } else { fps * 3 }
+        let asset_id = "r${sidx + 2}"
+        let safe_name = xml_escape(shot.name)
+        let has_media = !shot.video_path.is_empty() || !shot.image_path.is_empty()
+        if has_media {
+            out.push_str("            <asset-clip ref=\"${asset_id}\" offset=\"${start_f}/${fps}s\" name=\"${safe_name}\" start=\"0/${fps}s\" duration=\"${frames}/${fps}s\" format=\"r1\"/>\n")
+        } else {
+            out.push_str("            <gap name=\"${safe_name} (Unrendered)\" offset=\"${start_f}/${fps}s\" duration=\"${frames}/${fps}s\"/>\n")
+        }
+        sidx += 1
+    }
+
+    if !p.audio_track.is_empty() && tl.total_frames > 0 {
+        out.push_str("            <asset-clip ref=\"r_audio\" lane=\"-1\" offset=\"0/${fps}s\" name=\"Master Audio\" start=\"0/${fps}s\" duration=\"${tl.total_frames}/${fps}s\"/>\n")
+    }
+
+    out.push_str("          </spine>\n")
+    out.push_str("        </sequence>\n")
+    out.push_str("      </project>\n")
+    out.push_str("    </event>\n")
+    out.push_str("  </library>\n")
+    out.push_str("</fcpxml>\n")
+
+    bytes_to_str_lossy(move out)
+}
+
+priv fn pad3(n: u64) -> str {
+    if n < 10 {
+        "00$n"
+    } else if n < 100 {
+        "0$n"
+    } else {
+        "$n"
+    }
+}
+
+/// Generates a standard CMX 3600 EDL for DaVinci Resolve and other NLEs.
+pub fn generate_edl(p: Project) -> str {
+    let tl = compute_timeline(p)
+    let fps = tl.fps
+    let out = std.bytes.Bytes.new()
+    out.push_str("TITLE: ${p.name}\n")
+    out.push_str("FCM: NON-DROP FRAME\n\n")
+
+    let idx: u64 = 0
+    for shot in p.shots {
+        let st_opt = tl.shots.get_view(idx)
+        let start_f: u64 = if st_opt is .Some(v) { v.start_frame } else { 0 }
+        let end_f: u64 = if st_opt is .Some(v) { v.end_frame } else { fps * 3 }
+        let frames: u64 = if st_opt is .Some(v) { v.frames } else { fps * 3 }
+        let src_in = format_timecode(0, fps)
+        let src_out = format_timecode(frames, fps)
+        let rec_in = format_timecode(start_f, fps)
+        let rec_out = format_timecode(end_f, fps)
+        let ev = pad3(idx + 1)
+        out.push_str("${ev}  AX       V     C        ${src_in} ${src_out} ${rec_in} ${rec_out}\n")
+        out.push_str("* FROM CLIP NAME: ${shot.name}\n")
+        if !shot.video_path.is_empty() {
+            out.push_str("* SOURCE FILE: ${shot.video_path}\n")
+        } else if !shot.image_path.is_empty() {
+            out.push_str("* SOURCE FILE: ${shot.image_path}\n")
+        }
+        out.push_str("\n")
+        idx += 1
+    }
+
+    bytes_to_str_lossy(move out)
+}
+
+test "timeline and fcpxml math" {
+    let p = Project {
+        id: "demo",
+        name: "DXD Demo",
+        format: Format { width: 1920, height: 1080, fps: 30, aspect: "16:9" },
+        shots: [
+            Shot { id: "s1", name: "Opening", duration_ms: 2000, video_path: "/tmp/s1.mp4" },
+            Shot { id: "s2", name: "Hero & Close", duration_ms: 3500, image_path: "/tmp/s2.png" },
+        ],
+    }
+    let tl = compute_timeline(p)
+    assert tl.fps == 30
+    assert tl.total_frames == 165
+    assert tl.timecode == "00:00:05:15"
+    assert tl.shots.len() == 2
+    assert tl.shots[0].frames == 60
+    assert tl.shots[1].start_frame == 60
+    assert tl.shots[1].frames == 105
+
+    let xml = generate_fcpxml(p)
+    assert xml.contains("<fcpxml version=\"1.11\">")
+    assert xml.contains("duration=\"165/30s\"")
+    assert xml.contains("Hero &amp; Close")
+
+    let edl = generate_edl(p)
+    assert edl.contains("TITLE: DXD Demo")
+    assert edl.contains("00:00:02:00 00:00:05:15")
+}

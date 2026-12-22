@@ -1,0 +1,382 @@
+namespace dxd_crimson
+
+priv fn out_ln(s: str) needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.with_capacity(s.len() + 1)
+    buf.push_str(s)
+    buf.push_byte(10u8)
+    let _ = try std.sys.Stdio.write_out(buf.view_of())
+}
+
+priv fn flag_val(args: [str], name: str, fallback: str) -> str {
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == name && i + 1 < args.len() {
+            return args[i + 1].clone()
+        }
+        i += 1
+    }
+    fallback.clone()
+}
+
+priv fn has_flag(args: [str], name: str) -> bool {
+    for a in args {
+        if a == name { return true }
+    }
+    false
+}
+
+priv fn flag_u64(args: [str], name: str, fallback: u64) -> u64 {
+    let s = flag_val(args, name, "")
+    if s.is_empty() { return fallback }
+    try { std.num.parse_u64(s)? } catch { std.Malformed { .. } => fallback, std.Overflow { .. } => fallback }
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    let text = """
+CRIMSON // Powered by Blood (v0.1.0)
+Open-source DXD marketing & video creation engine
+Orchestrating OpenCode + Google Gemini + Baku + Blender + DaVinci Resolve + FFmpeg
+
+USAGE:
+  crimson <command> [options]
+
+CORE COMMANDS:
+  doctor [--json]                      Inspect Blood, OpenCode, Baku, Blender, Resolve, FFmpeg, Gemini
+  studio [--port 4310] [--open]        Launch the local Blood-served Web Studio UI
+  mcp                                  Start native stdio MCP server (JSON-RPC 2.0) for OpenCode
+  providers                            Show configured & planned AI generation providers
+
+PROJECT & TIMELINE:
+  init <name> [--id ID] [--brief TEXT] [--aspect 16:9|9:16|1:1] [--fps 30] [--brand DXD] [--color #ff2e4c]
+  list [--json]                        List all workspace projects
+  show <project_id> [--json]           Show project details & exact pkg/timeline SMPTE schedule
+  plan <project_id> [--brief TEXT] [--shots 5] [--template]
+  shot add <project_id> --name NAME --kind KIND [--duration-ms 3000] [--prompt TEXT] [--headline TEXT] [--template NAME]
+
+RENDERING & ENGINES:
+  render <project_id> [--shot ID] [--preview]
+  gemini image --prompt TEXT --out FILE [--model gemini-2.5-flash-image] [--aspect 16:9]
+  gemini veo --prompt TEXT --out FILE [--image FILE] [--model veo-3.0-generate-preview] [--aspect 16:9]
+  baku run <project_id> <shot_id> [--preview]
+  blender render <project_id> <shot_id> [--preview]
+  blender open <blend_file>
+  assemble <project_id> [--aspect 16:9|9:16|1:1]
+  resolve export <project_id>
+  resolve sync <project_id> [--mode sync|render|fcpxml] [--lut FILE]
+  opencode direct <project_id> --prompt TEXT [--model anthropic/claude-sonnet-5-6]
+"""
+    out_ln(text)
+}
+
+priv fn run_cli(args: [str]) -> u8 needs { std.sys.Host } {
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+        print_usage()
+        return 0u8
+    }
+    if args[0] == "-v" || args[0] == "--version" || args[0] == "version" {
+        out_ln("crimson 0.1.0 (DXD Crimson — Powered by Blood)")
+        return 0u8
+    }
+
+    let root = resolve_workspace_root()
+    let repo_root = resolve_repo_root()
+    let cmd = args[0]
+
+    if cmd == "doctor" {
+        let rep = run_doctor()
+        if has_flag(args, "--json") {
+            let raw = std.json.encode(rep)
+            let pretty = try { std.json.format_pretty(raw)? } catch { std.json.Bad { .. } => raw }
+            out_ln(pretty)
+            return 0u8
+        }
+        out_ln("CRIMSON // Powered by Blood — Toolchain Doctor")
+        out_ln("Workspace: ${rep.workspace}")
+        out_ln("  blood    : ${if rep.tools.blood.available { "OK" } else { "MISSING" }}  ${rep.tools.blood.detail}")
+        out_ln("  opencode : ${if rep.tools.opencode.available { "OK" } else { "MISSING" }}  ${rep.tools.opencode.detail}")
+        out_ln("  baku     : ${if rep.tools.baku.available { "OK" } else { "MISSING" }}  ${rep.tools.baku.detail}")
+        out_ln("  blender  : ${if rep.tools.blender.available { "OK" } else { "MISSING" }}  ${rep.tools.blender.detail}")
+        out_ln("  resolve  : ${if rep.tools.resolve.available { "OK" } else { "MISSING" }}  ${rep.tools.resolve.detail}")
+        out_ln("  ffmpeg   : ${if rep.tools.ffmpeg.available { "OK" } else { "MISSING" }}  ${rep.tools.ffmpeg.detail}")
+        out_ln("  gemini   : ${if rep.tools.gemini_configured { "READY (GEMINI_API_KEY set)" } else { "UNSET (export GEMINI_API_KEY=...)" }}")
+        out_ln("")
+        out_ln("Providers:")
+        for pv in rep.providers {
+            out_ln("  - [${pv.status}] ${pv.name}: ${pv.notes}")
+        }
+        return 0u8
+    }
+
+    if cmd == "providers" {
+        let list = provider_statuses()
+        if has_flag(args, "--json") {
+            out_ln(std.json.encode(list))
+        } else {
+            out_ln("CRIMSON Providers:")
+            for pv in list {
+                out_ln("  ${pv.id} [${pv.status}] — ${pv.name}")
+                out_ln("    ${pv.notes}")
+            }
+        }
+        return 0u8
+    }
+
+    if cmd == "mcp" {
+        match (try run_mcp_stdio(root, repo_root)) {
+            .Ok(()) => return 0u8,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("crimson mcp error: $e")
+                return 1u8
+            },
+        }
+    }
+
+    if cmd == "studio" {
+        let port_u64 = flag_u64(args, "--port", 4310)
+        let port: u16 = if port_u64 == 0 || port_u64 > 65535 { 4310u16 } else { port_u64.to_u16() }
+        let open_b = has_flag(args, "--open")
+        match (try run_studio_server(root, repo_root, port, open_b)) {
+            .Ok(()) => return 0u8,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("crimson studio error [${e.code}]: ${e.message}")
+                return 1u8
+            },
+        }
+    }
+
+    let action: Result<str, CrimsonError> = try {
+        if cmd == "init" {
+            if args.len() < 2 {
+                fail crimson_err("usage", "usage: crimson init <name> [--id ID] [--brief TEXT] [--aspect 16:9|9:16|1:1] [--fps 30]")
+            }
+            let name = args[1]
+            let id = flag_val(args, "--id", "")
+            let brief = flag_val(args, "--brief", "")
+            let aspect = flag_val(args, "--aspect", "16:9")
+            let fps = flag_u64(args, "--fps", 30)
+            let brand = flag_val(args, "--brand", "DXD")
+            let color = flag_val(args, "--color", "#ff2e4c")
+            let p = create_project(root, id, name, brief, aspect, fps, brand, color, true)?
+            let tl = compute_timeline(p)
+            if has_flag(args, "--json") {
+                std.json.encode(ProjectEnvelope { project: move p, timeline: move tl })
+            } else {
+                "Created project '${p.name}' (id: ${p.id})\nFormat: ${p.format.width}x${p.format.height} @ ${p.format.fps}fps (${p.format.aspect})\nShots: ${p.shots.len()} (${tl.timecode}, ${tl.total_frames} frames)"
+            }
+        } else if cmd == "list" {
+            let list = list_projects(root)?
+            if has_flag(args, "--json") {
+                std.json.encode(list)
+            } else if list.is_empty() {
+                "No Crimson projects yet. Run: crimson init \"My Launch Reel\""
+            } else {
+                let buf = std.bytes.Bytes.new()
+                for pr in list {
+                    buf.push_str("${pr.id}  |  ${pr.name}  (${pr.aspect} @ ${pr.fps}fps, ${pr.shot_count} shots)\n")
+                }
+                bytes_to_str_lossy(move buf)
+            }
+        } else if cmd == "show" {
+            if args.len() < 2 { fail crimson_err("usage", "usage: crimson show <project_id> [--json]") }
+            let p = load_project(root, args[1])?
+            let tl = compute_timeline(p)
+            if has_flag(args, "--json") {
+                let raw = std.json.encode(ProjectEnvelope { project: move p, timeline: move tl })
+                try { std.json.format_pretty(raw)? } catch { std.json.Bad { .. } => raw }
+            } else {
+                let buf = std.bytes.Bytes.new()
+                buf.push_str("${p.name} [${p.id}] — ${p.format.width}x${p.format.height} @ ${p.format.fps}fps (${tl.timecode} / ${tl.total_frames} frames)\n")
+                let idx: u64 = 0
+                for s in p.shots {
+                    let st = tl.shots.get_view(idx)
+                    let tc = if st is .Some(v) { "${v.start_tc} -> ${v.end_tc}" } else { "00:00:00:00" }
+                    buf.push_str("  ${s.id}  [${s.kind}]  [${s.status}]  ${tc}  ${s.name}\n")
+                    idx += 1
+                }
+                bytes_to_str_lossy(move buf)
+            }
+        } else if cmd == "plan" {
+            if args.len() < 2 { fail crimson_err("usage", "usage: crimson plan <project_id> [--brief TEXT] [--shots 5] [--template]") }
+            let p = load_project(root, args[1])?
+            let brief = flag_val(args, "--brief", p.brief)
+            let count = flag_u64(args, "--shots", 5)
+            let gemini_tmp = std.path.join(root, "tmp")
+            let (shots, msg) = if has_flag(args, "--template") {
+                (default_starter_shots(p.brand.name, brief), "Applied DXD starter template.")
+            } else {
+                gemini_plan_storyboard(p, brief, count, gemini_tmp)?
+            }
+            p.brief = brief
+            p.shots = shots
+            let saved = save_project(root, move p)?
+            "$msg\nSaved ${saved.shots.len()} shots to '${saved.id}'."
+        } else if cmd == "shot" {
+            if args.len() < 3 || args[1] != "add" {
+                fail crimson_err("usage", "usage: crimson shot add <project_id> --name NAME --kind KIND [--duration-ms 3000] ...")
+            }
+            let pid = args[2]
+            let p = load_project(root, pid)?
+            let sid = flag_val(args, "--id", next_shot_id(p))
+            if !is_safe_segment(sid) {
+                fail crimson_err("invalid_shot_id", "shot id contains invalid path characters: $sid")
+            }
+            if find_shot_index(p, sid).is_some() {
+                fail crimson_err("duplicate_shot_id", "shot '$sid' already exists in project '${p.id}'")
+            }
+            let sh = Shot {
+                id: sid.clone(),
+                name: flag_val(args, "--name", "New Shot"),
+                kind: flag_val(args, "--kind", "title_card"),
+                duration_ms: flag_u64(args, "--duration-ms", 3000),
+                prompt: flag_val(args, "--prompt", ""),
+                headline: flag_val(args, "--headline", ""),
+                subheadline: flag_val(args, "--subheadline", ""),
+                template: flag_val(args, "--template", "product_turntable"),
+                blend_path: flag_val(args, "--blend", ""),
+                image_path: flag_val(args, "--image", ""),
+                video_path: flag_val(args, "--video", ""),
+                camera_motion: flag_val(args, "--motion", "zoom_in"),
+                transition: flag_val(args, "--transition", "crossfade"),
+            }
+            p.shots.push(move sh)
+            let saved = save_project(root, move p)?
+            "Added shot '$sid' to '${saved.id}' (total shots: ${saved.shots.len()})"
+        } else if cmd == "render" {
+            if args.len() < 2 { fail crimson_err("usage", "usage: crimson render <project_id> [--shot SHOT_ID] [--preview]") }
+            let pid = args[1]
+            let preview = has_flag(args, "--preview")
+            let sid = flag_val(args, "--shot", "")
+            let p = load_project(root, pid)?
+            if !sid.is_empty() {
+                let r = render_single_shot(root, repo_root, move p, sid, preview)?
+                if !r.ok { fail crimson_err("render_failed", r.log) }
+                "Rendered ${sid} -> ${r.output_path}\n${r.log}"
+            } else {
+                let r = render_all_and_assemble(root, repo_root, move p, preview)?
+                if !r.ok {
+                    fail crimson_err("render_partial_failure", "One or more shots failed during render-all:\n${r.log}")
+                }
+                "Master MP4: ${r.master_mp4}\nFCPXML: ${r.fcpxml_path}\nEDL: ${r.edl_path}\n\n${r.log}"
+            }
+        } else if cmd == "gemini" {
+            if args.len() < 2 { fail crimson_err("usage", "usage: crimson gemini image|veo --prompt TEXT --out FILE") }
+            let sub = args[1]
+            let prompt = flag_val(args, "--prompt", "")
+            let out_p = flag_val(args, "--out", "")
+            let aspect = flag_val(args, "--aspect", "16:9")
+            let scratch = std.path.join(root, "tmp")
+            if prompt.is_empty() || out_p.is_empty() {
+                fail crimson_err("usage", "both --prompt and --out are required")
+            }
+            if sub == "image" {
+                let model = flag_val(args, "--model", "gemini-2.5-flash-image")
+                gemini_generate_image(prompt, model, aspect, scratch, out_p)?
+            } else if sub == "veo" {
+                let model = flag_val(args, "--model", "veo-3.0-generate-preview")
+                let img = flag_val(args, "--image", "")
+                gemini_generate_veo(prompt, model, img, aspect, scratch, out_p)?
+            } else {
+                fail crimson_err("usage", "unknown gemini subcommand: $sub (expected image or veo)")
+            }
+        } else if cmd == "baku" {
+            if args.len() < 4 || args[1] != "run" {
+                fail crimson_err("usage", "usage: crimson baku run <project_id> <shot_id> [--preview]")
+            }
+            let p = load_project(root, args[2])?
+            let sid = args[3]
+            if find_shot_index(p, sid) is .Some(idx) {
+                if p.shots.get_cloned(idx) is .Some(s) {
+                    s.kind = "baku_3d"
+                    replace_shot_at(mut p.shots, idx, move s)
+                }
+            }
+            let r = render_single_shot(root, repo_root, move p, sid, has_flag(args, "--preview"))?
+            if !r.ok { fail crimson_err("baku_failed", r.log) }
+            "Baku rendered $sid -> ${r.output_path}\n${r.log}"
+        } else if cmd == "blender" {
+            if args.len() < 3 { fail crimson_err("usage", "usage: crimson blender render <project_id> <shot_id> | crimson blender open <file.blend>") }
+            if args[1] == "open" {
+                blender_open_gui(args[2])?
+            } else if args[1] == "render" && args.len() >= 4 {
+                let p = load_project(root, args[2])?
+                let sid = args[3]
+                if find_shot_index(p, sid) is .Some(idx) {
+                    if p.shots.get_cloned(idx) is .Some(s) {
+                        s.kind = "blender_3d"
+                        replace_shot_at(mut p.shots, idx, move s)
+                    }
+                }
+                let r = render_single_shot(root, repo_root, move p, sid, has_flag(args, "--preview"))?
+                if !r.ok { fail crimson_err("blender_failed", r.log) }
+                "Blender rendered $sid -> ${r.output_path}\n${r.log}"
+            } else {
+                fail crimson_err("usage", "usage: crimson blender render <project_id> <shot_id> | crimson blender open <file.blend>")
+            }
+        } else if cmd == "assemble" {
+            if args.len() < 2 { fail crimson_err("usage", "usage: crimson assemble <project_id> [--aspect 16:9|9:16|1:1]") }
+            let p = load_project(root, args[1])?
+            let aspect = flag_val(args, "--aspect", "")
+            let (saved, asm_log) = ffmpeg_assemble_project(root, repo_root, move p, aspect)?
+            "Master MP4: ${saved.exports.master_mp4}\nContact Sheet: ${saved.exports.contact_sheet}\n${asm_log}"
+        } else if cmd == "resolve" {
+            if args.len() < 3 { fail crimson_err("usage", "usage: crimson resolve export|sync <project_id> [--mode sync|render|fcpxml] [--lut FILE]") }
+            let sub = args[1]
+            let p = load_project(root, args[2])?
+            if sub == "export" {
+                let (_, fcpxml, edl) = export_resolve_files(root, move p)?
+                "Exported DaVinci Resolve timelines:\n  FCPXML: $fcpxml\n  EDL   : $edl"
+            } else if sub == "sync" {
+                let mode = flag_val(args, "--mode", "sync")
+                let lut = flag_val(args, "--lut", "")
+                let (_, res) = resolve_sync_project(root, repo_root, move p, mode, lut)?
+                if !res.ok {
+                    fail crimson_err("resolve_sync_failed", "FCPXML: ${res.fcpxml_path}\nEDL: ${res.edl_path}\n${res.log}")
+                }
+                "FCPXML: ${res.fcpxml_path}\nEDL: ${res.edl_path}\nConnected to Resolve: ${res.resolve_connected}\n${res.log}"
+            } else {
+                fail crimson_err("usage", "unknown resolve subcommand: $sub")
+            }
+        } else if cmd == "opencode" {
+            if args.len() < 3 || args[1] != "direct" {
+                fail crimson_err("usage", "usage: crimson opencode direct <project_id> --prompt TEXT [--model MODEL]")
+            }
+            let p = load_project(root, args[2])?
+            let prompt = flag_val(args, "--prompt", "")
+            let model = flag_val(args, "--model", "")
+            let res = opencode_direct_project(root, repo_root, p, prompt, model)?
+            if !res.ok {
+                fail crimson_err("opencode_failed", "${res.log}\n\n${res.output}")
+            }
+            "${res.log}\n\n${res.output}"
+        } else {
+            fail crimson_err("unknown_command", "unknown command '$cmd'. Run `crimson --help` for usage.")
+        }
+    }
+
+    match action {
+        .Ok(text) => {
+            out_ln(text)
+            0u8
+        },
+        .Err(err) => {
+            std.sys.Stdio.eprintln("crimson error [${err.code}]: ${err.message}")
+            1u8
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli(args)
+    }
+}
+
+test "cli help and openai guardrail" {
+    assert is_openai_model("openai/gpt-5")
+    assert is_openai_model("gpt-4o")
+    assert is_openai_model("OpenRouter/OpenAI/o3")
+    assert is_openai_model("GPT-5")
+    assert !is_openai_model("anthropic/claude-sonnet-5-6")
+    assert !is_openai_model("google/gemini-2.5-pro")
+}

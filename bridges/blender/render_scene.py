@@ -1,0 +1,503 @@
+"""DXD Crimson: headless Blender 5.1+ renderer.
+
+  blender -b --factory-startup --python render_scene.py -- \
+      --config config.json --out shot.mp4 --template product_hero [--save-blend scene.blend]
+  blender -b existing.blend --python render_scene.py -- \
+      --config config.json --out shot.mp4 --mode render_blend
+
+Config keys (all optional): headline, subheadline, primary_color, accent_color, bg_color, image_path,
+width, height, fps, frames, samples, engine (BLENDER_EEVEE | CYCLES) and, for a PNG, frame.
+In render_blend mode only the keys that are present override the file's own settings.
+
+MP4 output is always a PNG sequence encoded by FFmpeg, so it depends neither on Blender's video
+output nor on a display. Prints one line prefixed CRIMSON_JSON: and exits non-zero on failure.
+Blender may print after that line: scan for the prefix instead of reading the last line.
+"""
+import argparse
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+import bpy
+from mathutils import Vector
+
+DEFAULTS = {
+    "headline": "", "subheadline": "", "image_path": "",
+    "primary_color": "#ff2e4c", "accent_color": "#f4f4f8", "bg_color": "#0b0b10",
+    "width": 1920, "height": 1080, "fps": 30, "frames": 90, "samples": 32,
+}
+FONTS = ("/System/Library/Fonts/Avenir Next.ttc", "/System/Library/Fonts/Supplemental/Arial Bold.ttf")
+LENS = 40.0
+HALF = 12 / LENS  # half of the frame's short side, per unit of distance
+
+
+# ---------- configuration ----------
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise ValueError(message)
+
+
+def parse_args(argv):
+    p = Parser(prog="render_scene.py", add_help=False)
+    p.add_argument("--config", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--mode", choices=("template", "render_blend"), default="template")
+    p.add_argument("--template", choices=sorted(TEMPLATES), default="product_hero")
+    p.add_argument("--save-blend", default="")
+    return p.parse_args(argv)
+
+
+def load_config(path):
+    with open(path, encoding="utf-8") as f:
+        cfg = json.load(f)
+    if not isinstance(cfg, dict):
+        raise ValueError("config must be a JSON object")
+    cfg = {k: v for k, v in cfg.items() if v is not None}
+    for key in ("width", "height", "fps", "frames", "samples"):
+        if key in cfg:
+            cfg[key] = int(cfg[key])
+            if cfg[key] < 1:
+                raise ValueError(f"config.{key} must be a positive integer")
+    return cfg
+
+
+def rgba(value):
+    """Brand hex is display sRGB; shader inputs are scene linear."""
+    m = re.fullmatch(r"#?([0-9a-fA-F]{6})", value or "")
+    if not m:
+        raise ValueError(f"bad colour {value!r}: expected #rrggbb")
+    srgb = [int(m[1][i:i + 2], 16) / 255 for i in (0, 2, 4)]
+    return (*(c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in srgb), 1.0)
+
+
+# ---------- scene helpers ----------
+
+class Rig:
+    """The config plus the helpers every template builds with."""
+
+    def __init__(self, cfg):
+        c = {**DEFAULTS, **cfg}
+        for key in ("primary_color", "accent_color", "bg_color"):
+            c[key] = c[key] or DEFAULTS[key]
+        self.headline, self.subheadline = str(c["headline"]).strip(), str(c["subheadline"]).strip()
+        self.image_path = c["image_path"]
+        self.primary, self.accent, self.bg = (rgba(c[k]) for k in ("primary_color", "accent_color", "bg_color"))
+        self.width, self.height = c["width"], c["height"]
+        self.aspect = self.width / self.height
+        self.landscape = self.aspect > 1.2
+        self.last = max(2, c["frames"])  # a one-frame shot still gets a valid two-key move
+
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        self.scene = s = bpy.context.scene
+        s.render.engine = "BLENDER_EEVEE"
+        s.eevee.use_raytracing = True
+        s.render.resolution_x, s.render.resolution_y = self.width, self.height
+        s.render.resolution_percentage = 100
+        s.render.fps, s.render.fps_base = c["fps"], 1.0
+        s.frame_start, s.frame_end = 1, c["frames"]
+        s.eevee.taa_render_samples = s.cycles.samples = c["samples"]
+        s.view_settings.view_transform = "Standard"  # AgX would shift brand colours and screenshots
+        self.font = None
+        for path in FONTS:
+            try:
+                self.font = bpy.data.fonts.load(path)
+                break
+            except RuntimeError:
+                pass  # last resort is Blender's built-in font
+
+    def world(self, strength):
+        w = self.scene.world = bpy.data.worlds.new("World")
+        node = w.node_tree.nodes["Background"]
+        node.inputs["Color"].default_value = self.bg
+        node.inputs["Strength"].default_value = strength
+
+    def material(self, name, **sockets):
+        m = bpy.data.materials.new(name)
+        node = m.node_tree.nodes["Principled BSDF"]
+        for key, value in sockets.items():
+            node.inputs[key.replace("_", " ")].default_value = value
+        return m
+
+    def emissive(self, name, color, strength=1.0):
+        return self.material(name, Base_Color=(0, 0, 0, 1), Roughness=1.0, Specular_IOR_Level=0.0,
+                             Emission_Color=color, Emission_Strength=strength)
+
+    def link(self, name, data, mat=None):
+        ob = bpy.data.objects.new(name, data)
+        self.scene.collection.objects.link(ob)
+        if mat:
+            data.materials.append(mat)
+        return ob
+
+    def mesh(self, name, verts, faces, mat, smooth=False):
+        me = bpy.data.meshes.new(name)
+        me.from_pydata(verts, [], faces)
+        me.polygons.foreach_set("use_smooth", [smooth] * len(faces))
+        me.update()
+        return self.link(name, me, mat)
+
+    def lathe(self, name, profile, mat, segments=128):
+        """Revolves (radius, z) points around z, then bevels the hard edges."""
+        n = segments
+        verts = [(r * math.cos(2 * math.pi * i / n), r * math.sin(2 * math.pi * i / n), z)
+                 for r, z in profile for i in range(n)]
+        faces = [(j * n + i, j * n + (i + 1) % n, (j + 1) * n + (i + 1) % n, (j + 1) * n + i)
+                 for j in range(len(profile) - 1) for i in range(n)]
+        faces += [tuple(range(n))[::-1], tuple(range((len(profile) - 1) * n, len(profile) * n))]
+        ob = self.mesh(name, verts, faces, mat, smooth=True)
+        mod = ob.modifiers.new("Bevel", "BEVEL")
+        mod.width, mod.segments, mod.harden_normals = 0.03, 4, True
+        return ob
+
+    def panel(self, name, w, h, mat):
+        """Upright quad facing -Y with full UVs."""
+        ob = self.mesh(name, [(-w / 2, 0, -h / 2), (w / 2, 0, -h / 2), (w / 2, 0, h / 2), (-w / 2, 0, h / 2)],
+                       [(0, 1, 2, 3)], mat)
+        ob.data.uv_layers.new(name="UVMap").data.foreach_set("uv", [0, 0, 1, 0, 1, 1, 0, 1])
+        return ob
+
+    def cyclorama(self, mat, back=7.0, radius=4.0):
+        arc = [(back - radius + math.sin(a) * radius, radius - math.cos(a) * radius)
+               for a in (i / 16 * math.pi / 2 for i in range(17))]
+        profile = [(-30, 0), *arc, (back, 30)]
+        verts = [(x, y, z) for y, z in profile for x in (-40, 40)]
+        faces = [(2 * i, 2 * i + 1, 2 * i + 3, 2 * i + 2) for i in range(len(profile) - 1)]
+        return self.mesh("Cyclorama", verts, faces, mat, smooth=True)
+
+    def image_material(self, strength=0.95):
+        """Emissive picture, or a brand gradient without one. Returns (material, aspect)."""
+        mat = self.emissive("Picture", self.primary, strength)
+        nodes, links = mat.node_tree.nodes, mat.node_tree.links
+        if self.image_path:
+            image = bpy.data.images.load(os.path.abspath(self.image_path))
+            if not image.size[1]:
+                raise RuntimeError(f"cannot decode image: {self.image_path}")
+            tex = nodes.new("ShaderNodeTexImage")
+            tex.image, tex.extension = image, "EXTEND"
+            color, aspect = tex.outputs["Color"], image.size[0] / image.size[1]
+        else:
+            coord, split = nodes.new("ShaderNodeTexCoord"), nodes.new("ShaderNodeSeparateXYZ")
+            ramp = nodes.new("ShaderNodeValToRGB")
+            low, high = ramp.color_ramp.elements
+            low.position, low.color = 0.1, self.primary
+            high.position, high.color = 0.85, self.bg
+            links.new(coord.outputs["UV"], split.inputs["Vector"])
+            links.new(split.outputs["Y"], ramp.inputs[0])
+            color, aspect = ramp.outputs["Color"], 1.5 if self.landscape else 0.8
+        links.new(color, nodes["Principled BSDF"].inputs["Emission Color"])
+        return mat, aspect
+
+    def area(self, name, loc, target, size, energy, color):
+        data = bpy.data.lights.new(name, "AREA")
+        data.shape, (data.size, data.size_y) = "RECTANGLE", size
+        data.energy, data.color = energy, color[:3]
+        ob = self.link(name, data)
+        ob.location = loc
+        ob.rotation_euler = (Vector(target) - ob.location).to_track_quat("-Z", "Y").to_euler()
+        return ob
+
+    def camera(self):
+        data = bpy.data.cameras.new("Camera")
+        data.sensor_width = data.sensor_height = 24
+        # The short side always sees the same span, so one layout serves 16:9, 9:16 and 1:1.
+        data.sensor_fit = "VERTICAL" if self.aspect >= 1 else "HORIZONTAL"
+        data.lens, data.clip_start = LENS, 0.05
+        cam = self.scene.camera = self.link("Camera", data)
+        return cam
+
+    def animate(self, ob, path, index, start, end, until=None):
+        for frame, value in ((1, start), (until or self.last, end)):
+            getattr(ob, path)[index] = value
+            ob.keyframe_insert(path, index=index, frame=frame)
+
+    def text(self, name, body, size, mat, wrap):
+        data = bpy.data.curves.new(name, "FONT")
+        data.body, data.size, data.space_line = body, size, 0.74
+        if self.font:
+            data.font = self.font
+        data.text_boxes[0].width = wrap
+        return self.link(name, data, mat)
+
+    def bounds(self, ob):
+        bpy.context.view_layer.update()
+        xs, ys, _ = zip(*(tuple(p) for p in ob.bound_box))
+        return min(xs), max(xs), min(ys), max(ys)
+
+    def type_block(self, cam, d, size, max_w, max_h, centered=False):
+        """Headline over subheadline in camera space at distance d, lower left or centred vertically.
+
+        Returns the placed objects with the block's left edge and top."""
+        short = HALF * d
+        half_w, half_h = short * max(1, self.aspect), short * max(1, 1 / self.aspect)
+        margin = short * 0.16
+        rows, total = [], 0.0
+        for name, body, em, color, limit in (
+            ("Subheadline", self.subheadline, size * 0.32, 0.55, max_h * 0.3),
+            ("Headline", self.headline, size, 1.0, max_h),
+        ):
+            if not body:
+                continue
+            ob = self.text(name, body, em, self.emissive(name, self.accent, color), max_w)
+            # Wrapped text can still overflow (one long word, many lines): shrink until it fits.
+            for _ in range(24):
+                x0, x1, y0, y1 = self.bounds(ob)
+                if x1 - x0 <= max_w * 1.001 and y1 - y0 <= limit:
+                    break
+                ob.data.size *= 0.92
+            x0, x1, y0, y1 = self.bounds(ob)
+            rows.append((ob, x0, y0, y1 - y0))
+            total += y1 - y0
+        gap = size * 0.34
+        total += gap * max(0, len(rows) - 1)
+        y = -total / 2 if centered else -half_h + margin
+        for ob, x0, y0, h in rows:
+            ob.parent = cam
+            ob.location = (-half_w + margin - x0, y - y0, -d)
+            ob.visible_shadow = ob.visible_glossy = ob.visible_diffuse = False
+            y += h + gap
+        return [r[0] for r in rows], -half_w + margin, y - gap
+
+    def lower_left(self, cam):
+        half_w = HALF * max(1, self.aspect)
+        margin = HALF * 0.16
+        self.type_block(cam, 1.0, HALF * (0.27 if self.landscape else 0.23),
+                        (half_w if self.landscape else 2 * half_w - margin) - margin,
+                        HALF * (1.1 if self.landscape else 0.5))
+
+
+# ---------- templates ----------
+
+def product_hero(r):
+    """Polished sphere seated on a stepped plinth, ringed by brand light."""
+    r.world(0.6)
+    r.cyclorama(r.material("Studio", Base_Color=r.bg, Roughness=0.6, Specular_IOR_Level=0.25))
+    stone = r.material("Plinth", Base_Color=(0.012, 0.012, 0.014, 1), Roughness=0.35)
+    chrome = r.material("Hero", Base_Color=(0.05, 0.05, 0.055, 1), Metallic=1.0, Roughness=0.14, Coat_Weight=1.0)
+    r.lathe("Plinth", [(1.75, 0), (1.75, 0.32), (1.3, 0.32), (1.3, 0.62)], stone)
+    radius = 0.98
+    n = 48
+    profile = [(max(1e-3, radius * math.sin(math.pi * i / n)), -radius * math.cos(math.pi * i / n)) for i in range(n + 1)]
+    hero = r.lathe("Hero", profile, chrome)
+    hero.modifiers.clear()
+    centre = (0, 0, 0.6 + radius)
+    hero.location = centre
+    bpy.ops.mesh.primitive_torus_add(major_radius=1.53, minor_radius=0.02, major_segments=192, minor_segments=16,
+                                     location=(0, 0, 0.36))
+    ring = bpy.context.object
+    ring.name = "Accent ring"
+    ring.data.materials.append(r.emissive("Glow", r.primary, 1.4))
+    if r.image_path:
+        mat, aspect = r.image_material()
+        h = min(2.4, 3.2 / aspect)
+        r.panel("Backdrop picture", h * aspect, h, mat).location = (0, 2.2, 1.9)
+    r.area("Key strip", (-3.4, -3.4, 3.8), centre, (0.6, 4), 260, r.accent)
+    r.area("Rim brand", (3.4, 2.2, 2.6), centre, (0.8, 5), 620, r.primary)
+    r.area("Rim cool", (-2.6, 2.4, 4.6), centre, (0.4, 3), 110, r.accent)
+    r.area("Backdrop glow", (0, 3.4, 0.4), (0, 7, 2.6), (4, 0.6), 130, r.primary)
+
+    cam, rig = r.camera(), r.link("Orbit", None)
+    cam.parent = rig
+    dist, tilt = 8.4, 0.14
+    cam.rotation_euler = (math.pi / 2 - tilt, 0, 0)
+    side = -0.42 * HALF * dist * max(1, r.aspect) if r.landscape else 0
+    drop = 0 if r.landscape else -0.34 * HALF * dist
+    cam.location = (side, -dist, 1.3 + dist * math.tan(tilt) + drop)
+    r.animate(cam, "location", 1, -dist * 1.12, -dist * 0.96)
+    r.animate(rig, "rotation_euler", 2, -0.3, 0.3)
+    r.lower_left(cam)
+
+
+def title_card(r):
+    """Flat kinetic type: rule draws on, headline settles, slow push. The fastest template."""
+    r.world(1.0)
+    cam = r.camera()
+    d, short = 4.0, HALF * 4.0
+    half_w = short * max(1, r.aspect)
+    margin = short * 0.16
+    backdrop = r.panel("Background", 40, 40, r.emissive("Background", r.bg))
+    backdrop.parent, backdrop.rotation_euler, backdrop.location = cam, (-math.pi / 2, 0, 0), (0, 0, -d - 1)
+    if r.image_path:
+        mat, aspect = r.image_material(0.18)  # dimmed so the type stays the subject
+        far = d + 0.5
+        w = 2.1 * HALF * far * max(1, r.aspect, aspect * max(1, 1 / r.aspect))
+        plate = r.panel("Picture", w, w / aspect, mat)
+        plate.parent, plate.rotation_euler, plate.location = cam, (-math.pi / 2, 0, 0), (0, 0, -far)
+    rows, left, top = r.type_block(cam, d, short * (0.46 if r.landscape else 0.32),
+                                   2 * half_w - 2 * margin, short * 1.1, centered=True)
+    settle = min(r.last, max(2, round(r.scene.render.fps * 0.6)))
+    for i, ob in enumerate(rows):
+        x, y, _ = ob.location
+        r.animate(ob, "location", 1, y - short * (0.05 + 0.03 * i), y, settle)
+        r.animate(ob, "location", 2, -d, -d * 0.96)
+    # Anchored at its left end so it draws left to right.
+    rule = r.mesh("Rule", [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)], [(0, 1, 2, 3)], r.emissive("Rule", r.primary))
+    rule.parent, rule.location = cam, (left, top + short * 0.16, -d)
+    rule.scale = (short * 0.1, short * 0.022, 1)
+    r.animate(rule, "scale", 0, short * 0.1, short * 0.5, settle)
+    r.animate(rule, "location", 2, -d, -d * 0.96)  # same push as the type, so they stay aligned
+
+
+def image_card_3d(r):
+    """A picture on a floating card, turning to camera over the studio floor."""
+    r.world(0.6)
+    r.cyclorama(r.material("Studio", Base_Color=r.bg, Roughness=0.6, Specular_IOR_Level=0.25))
+    mat, aspect = r.image_material()
+    w = min(3.9 if r.landscape else 3.1, 3.0 * aspect)
+    h = w / aspect
+    pivot = r.link("Card pivot", None)
+    pivot.location = (0, 0, h / 2 + 0.4)
+    edge = r.material("Card edge", Base_Color=(0.02, 0.02, 0.024, 1), Metallic=1.0, Roughness=0.3)
+    x, y, z = w / 2 + 0.03, 0.05, h / 2 + 0.03
+    card = r.mesh("Card", [(sx * x, sy * y, sz * z) for sz in (-1, 1) for sx, sy in ((-1, -1), (1, -1), (1, 1), (-1, 1))],
+                  [(0, 3, 2, 1), (4, 5, 6, 7), (0, 1, 5, 4), (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7)], edge, smooth=True)
+    mod = card.modifiers.new("Bevel", "BEVEL")
+    mod.width, mod.segments, mod.harden_normals = 0.02, 4, True
+    face = r.panel("Picture", w, h, mat)
+    face.location = (0, -0.052, 0)
+    card.parent = face.parent = pivot
+    mid = tuple(pivot.location)
+    r.area("Key", (-4, -5, 5), mid, (2.5, 2.5), 160, r.accent)
+    r.area("Edge brand", (3.8, 2.2, 3), mid, (0.6, 5), 620, r.primary)
+    r.area("Edge cool", (-3.6, 1.8, 3.6), mid, (0.4, 4), 150, r.accent)
+    r.area("Backdrop glow", (0, 3.2, 0.4), (0, 7, 2.6), (4, 0.6), 130, r.primary)
+
+    cam = r.camera()
+    dist, tilt = 8.6, 0.06
+    cam.rotation_euler = (math.pi / 2 - tilt, 0, 0)
+    cam.location = (-0.42 * HALF * dist * max(1, r.aspect) if r.landscape else 0, -dist,
+                    mid[2] + dist * math.tan(tilt) - (0 if r.landscape else 0.3 * HALF * dist))
+    r.animate(cam, "location", 1, -dist * 1.1, -dist)
+    r.animate(pivot, "rotation_euler", 2, 0.55, 0.16)
+    r.animate(pivot, "rotation_euler", 0, -0.14, -0.03)
+    r.lower_left(cam)
+
+
+TEMPLATES = {"product_hero": product_hero, "title_card": title_card, "image_card_3d": image_card_3d}
+
+
+# ---------- render ----------
+
+def find_ffmpeg():
+    path = shutil.which("ffmpeg") or next(
+        (p for p in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg") if os.access(p, os.X_OK)), None)
+    if not path:
+        raise RuntimeError("ffmpeg not found: MP4 output needs it (brew install ffmpeg)")
+    return path
+
+
+def apply_overrides(scene, cfg):
+    r = scene.render
+    if "width" in cfg or "height" in cfg:
+        r.resolution_percentage = 100
+    r.resolution_x = cfg.get("width", r.resolution_x)
+    r.resolution_y = cfg.get("height", r.resolution_y)
+    if "fps" in cfg:
+        r.fps, r.fps_base = cfg["fps"], 1.0
+    if "frames" in cfg:
+        scene.frame_end = scene.frame_start + cfg["frames"] - 1
+    if cfg.get("engine"):
+        r.engine = cfg["engine"]
+    if "samples" in cfg:
+        scene.eevee.taa_render_samples = scene.cycles.samples = cfg["samples"]
+
+
+def render_still(scene, path):
+    scene.render.filepath = path
+    try:
+        bpy.ops.render.render(write_still=True)
+    except RuntimeError as err:
+        if scene.render.engine == "CYCLES":
+            raise
+        print(f"{scene.render.engine} failed ({err}); falling back to Cycles", flush=True)
+        scene.render.engine = "CYCLES"
+        bpy.ops.render.render(write_still=True)
+    if not os.path.isfile(path):
+        raise RuntimeError(f"Blender wrote no image at frame {scene.frame_current}")
+
+
+def render(scene, cfg, out, default_frame):
+    r = scene.render
+    # A .blend saved for video output only offers movie formats until the media type changes.
+    r.image_settings.media_type = "IMAGE"
+    r.image_settings.file_format = "PNG"
+    r.image_settings.color_mode = "RGB"
+    r.image_settings.color_depth = "8"
+    r.use_file_extension = True
+    r.use_multiview = False
+    if not scene.camera:
+        raise RuntimeError("the scene has no active camera")
+    width, height = (n * r.resolution_percentage // 100 for n in (r.resolution_x, r.resolution_y))
+
+    with tempfile.TemporaryDirectory(prefix="crimson-") as tmp:
+        if out.lower().endswith(".png"):
+            count = 1
+            scene.frame_set(int(cfg.get("frame", default_frame)))
+            done = os.path.join(tmp, "still.png")
+            render_still(scene, done)
+        else:
+            ffmpeg = find_ffmpeg()
+            frames = range(scene.frame_start, scene.frame_end + 1)
+            count = len(frames)
+            if not count:
+                raise RuntimeError("the frame range is empty")
+            for i, frame in enumerate(frames):
+                scene.frame_set(frame)
+                render_still(scene, os.path.join(tmp, f"f{i:05d}.png"))
+            width, height = width // 2 * 2, height // 2 * 2  # yuv420p needs even sides
+            done = os.path.join(tmp, "clip.mp4")
+            run = subprocess.run(
+                [ffmpeg, "-v", "error", "-nostdin", "-y", "-framerate", f"{r.fps / r.fps_base:.6f}",
+                 "-i", os.path.join(tmp, "f%05d.png"),
+                 "-vf", f"crop={width}:{height}:0:0,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
+                 "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+                 "-c:v", "libx264", "-crf", "16", "-preset", "medium", "-movflags", "+faststart", done],
+                capture_output=True, text=True)
+            if run.returncode:
+                raise RuntimeError(f"ffmpeg failed: {run.stderr.strip()[-800:]}")
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        shutil.move(done, out)  # only a finished file ever replaces the previous render
+    return {"frames": count, "width": width, "height": height, "engine": r.engine}
+
+
+def main():
+    argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
+    args = parse_args(argv)
+    out = os.path.abspath(args.out)
+    if not out.lower().endswith((".png", ".mp4")):
+        raise ValueError("--out must end in .png or .mp4")
+    cfg = load_config(args.config)
+
+    if args.mode == "template":
+        TEMPLATES[args.template](Rig(cfg))
+        scene = bpy.context.scene
+        if cfg.get("engine"):
+            scene.render.engine = cfg["engine"]
+        default_frame = (scene.frame_start + scene.frame_end) // 2
+        blend = os.path.abspath(args.save_blend) if args.save_blend else ""
+    else:
+        if not bpy.data.filepath:
+            raise ValueError("render_blend needs a .blend: blender -b file.blend --python render_scene.py -- ...")
+        scene = bpy.context.scene
+        apply_overrides(scene, cfg)
+        default_frame = scene.frame_current
+        blend = os.path.abspath(args.save_blend) if args.save_blend else bpy.data.filepath
+    if args.save_blend:
+        os.makedirs(os.path.dirname(blend), exist_ok=True)
+        bpy.ops.wm.save_as_mainfile(filepath=blend, copy=True)
+    return {"ok": True, "out": out, "blend": blend, **render(scene, cfg, out, default_frame)}
+
+
+if __name__ == "__main__":
+    try:
+        result = main()
+    except Exception as err:  # the caller reads JSON, never a traceback
+        result = {"ok": False, "error": f"{type(err).__name__}: {err}"}
+    print("CRIMSON_JSON:" + json.dumps(result), flush=True)
+    if not result["ok"]:
+        sys.exit(1)

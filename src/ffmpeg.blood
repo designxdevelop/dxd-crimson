@@ -1,0 +1,433 @@
+namespace dxd_crimson
+
+@derive(std.Json)
+priv struct CardRenderConfig {
+    pub width: u64,
+    pub height: u64,
+    pub mode: str,
+    pub headline: str,
+    pub subheadline: str,
+    pub brand: str,
+    pub primary_color: str,
+    pub accent_color: str,
+    pub bg_color: str,
+}
+
+priv fn sanitize_hex_for_ffmpeg(hex: str, fallback: str) -> str {
+    let trimmed = hex.trim()
+    if trimmed.starts_with("#") && trimmed.len() == 7 {
+        let body = trimmed[1..7]
+        "0x${body.clone()}"
+    } else if trimmed.len() == 6 {
+        "0x$trimmed"
+    } else {
+        fallback.clone()
+    }
+}
+
+priv fn ms_to_secs_str(ms: u64) -> str {
+    let safe_ms = if ms == 0 { 1000 } else { ms }
+    let secs = safe_ms / 1000
+    let rem = safe_ms % 1000
+    let frac = if rem < 10 {
+        "00$rem"
+    } else if rem < 100 {
+        "0$rem"
+    } else {
+        "$rem"
+    }
+    "$secs.$frac"
+}
+
+/// Renders a crisp Retina marketing card or transparent lower-third PNG via macOS CoreText (`osascript`).
+priv fn try_render_card_png(
+    repo_root: str,
+    cfg: CardRenderConfig,
+    cfg_path: str,
+    out_png: str,
+) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let script = std.path.join(repo_root, "bridges/title_card/render_card.js")
+    let has_script = try { std.sys.Fs.exists(script)? } catch { std.sys.IoError { .. } => false }
+    let has_osa = try { std.sys.Fs.exists("/usr/bin/osascript")? } catch { std.sys.IoError { .. } => false }
+    if !has_script || !has_osa {
+        return false
+    }
+    let wrote = try {
+        std.sys.write_text(cfg_path, std.json.encode(cfg))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !wrote { return false }
+    defer remove_if_exists(cfg_path)
+
+    let out: Option<std.sys.Output> = try {
+        .Some(run_cmd("/usr/bin/osascript", ["-l", "JavaScript", script, cfg_path.clone(), out_png.clone()], "", 20)?)
+    } catch {
+        CrimsonError { .. } => .None,
+    }
+    if out is .Some(o) {
+        if exit_code_of(o.status) == 0 {
+            return try { std.sys.Fs.exists(out_png)? } catch { std.sys.IoError { .. } => false }
+        }
+    }
+    false
+}
+
+/// Renders a crisp marketing title card MP4 using CoreText Retina PNG + FFmpeg fade/encode (with pure-FFmpeg fallback).
+pub fn ffmpeg_render_title_card(
+    repo_root: str,
+    p: Project,
+    shot: Shot,
+    out_path: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    let .Some(ffmpeg) = resolve_ffmpeg_bin() else {
+        fail crimson_err("missing_ffmpeg", "ffmpeg is not installed")
+    }
+    let w = if p.format.width == 0 { 1920 } else { p.format.width }
+    let h = if p.format.height == 0 { 1080 } else { p.format.height }
+    let fps = if p.format.fps == 0 { 30 } else { p.format.fps }
+    let dur_ms = if shot.duration_ms == 0 { 2500 } else { shot.duration_ms }
+    let dur_s = ms_to_secs_str(dur_ms)
+    let fade_out_ms = if dur_ms > 450 { dur_ms - 400 } else { 0 }
+    let fade_out_s = ms_to_secs_str(fade_out_ms)
+
+    let headline = if !shot.headline.is_empty() {
+        shot.headline.clone()
+    } else if !shot.name.is_empty() {
+        shot.name.clone()
+    } else {
+        p.brand.name.clone()
+    }
+    let sub = if !shot.subheadline.is_empty() {
+        shot.subheadline.clone()
+    } else {
+        p.brand.tagline.clone()
+    }
+
+    let card_png = "${out_path}.card.png"
+    let card_cfg = "${out_path}.card.json"
+    let cfg = CardRenderConfig {
+        width: w,
+        height: h,
+        mode: "card",
+        headline: headline.clone(),
+        subheadline: sub.clone(),
+        brand: p.brand.name.clone(),
+        primary_color: p.brand.primary_color.clone(),
+        accent_color: p.brand.accent_color.clone(),
+        bg_color: p.brand.bg_color.clone(),
+    }
+
+    if try_render_card_png(repo_root, cfg, card_cfg, card_png) {
+        let vf = "fade=t=in:st=0:d=0.35,fade=t=out:st=${fade_out_s}:d=0.35,format=yuv420p"
+        let args = [
+            "-y",
+            "-loop", "1", "-framerate", "$fps", "-i", card_png.clone(),
+            "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
+            "-vf", vf,
+            "-t", dur_s.clone(),
+            "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k", "-shortest",
+            "-movflags", "+faststart",
+            out_path.clone(),
+        ]
+        let out = run_cmd(ffmpeg, args, "", 120)?
+        if exit_code_of(out.status) != 0 {
+            fail crimson_err("ffmpeg_error", "title card encode failed: ${out.stderr}")
+        }
+        return "Rendered CoreText Retina title card ${w}x${h}@${fps}fps (${dur_s}s) -> $out_path"
+    }
+
+    // Portable pure-FFmpeg geometric brand card fallback (requires zero libfreetype)
+    let bg = sanitize_hex_for_ffmpeg(p.brand.bg_color, "0x0b0b10")
+    let primary = sanitize_hex_for_ffmpeg(p.brand.primary_color, "0xff2e4c")
+    let bar_w = w / 6
+    let bar_h = if h / 140 < 6 { 6 } else { h / 140 }
+    let bar_x = (w - bar_w) / 2
+    let bar_y = (h - bar_h) / 2
+    let vf = "drawbox=x=${bar_x}:y=${bar_y}:w=${bar_w}:h=${bar_h}:color=${primary}:t=fill,fade=t=in:st=0:d=0.35,fade=t=out:st=${fade_out_s}:d=0.35,format=yuv420p"
+
+    let args = [
+        "-y",
+        "-f", "lavfi", "-i", "color=c=${bg}:s=${w}x${h}:r=${fps}:d=${dur_s}",
+        "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
+        "-vf", vf,
+        "-t", dur_s.clone(),
+        "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k", "-shortest",
+        "-movflags", "+faststart",
+        out_path.clone(),
+    ]
+    let out = run_cmd(ffmpeg, args, "", 120)?
+    if exit_code_of(out.status) != 0 {
+        fail crimson_err("ffmpeg_error", "title card render failed: ${out.stderr}")
+    }
+    "Rendered geometric title card ${w}x${h}@${fps}fps (${dur_s}s) -> $out_path"
+}
+
+/// Animates a still image (e.g. Gemini image gen) into a Ken Burns motion MP4 clip,
+/// optionally compositing a crisp lower-third headline overlay.
+pub fn ffmpeg_animate_image(
+    repo_root: str,
+    p: Project,
+    shot: Shot,
+    image_path: str,
+    out_path: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    let .Some(ffmpeg) = resolve_ffmpeg_bin() else {
+        fail crimson_err("missing_ffmpeg", "ffmpeg is not installed")
+    }
+    let w = if p.format.width == 0 { 1920 } else { p.format.width }
+    let h = if p.format.height == 0 { 1080 } else { p.format.height }
+    let fps = if p.format.fps == 0 { 30 } else { p.format.fps }
+    let dur_ms = if shot.duration_ms == 0 { 3000 } else { shot.duration_ms }
+    let dur_s = ms_to_secs_str(dur_ms)
+    let frames = if (dur_ms * fps) / 1000 == 0 { fps } else { (dur_ms * fps) / 1000 }
+
+    let scale_w = w * 2
+    let scale_h = h * 2
+
+    let zp = if shot.camera_motion == "zoom_out" {
+        "zoompan=z='max(1.18-0.0015*on,1.0)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=${frames}:s=${w}x${h}:fps=${fps}"
+    } else if shot.camera_motion == "pan_left" {
+        "zoompan=z='1.12':x='max(0,(iw-iw/zoom)*(1-on/${frames}))':y='ih/2-(ih/zoom/2)':d=${frames}:s=${w}x${h}:fps=${fps}"
+    } else if shot.camera_motion == "pan_right" {
+        "zoompan=z='1.12':x='min(iw-iw/zoom,(iw-iw/zoom)*(on/${frames}))':y='ih/2-(ih/zoom/2)':d=${frames}:s=${w}x${h}:fps=${fps}"
+    } else if shot.camera_motion == "static" {
+        "zoompan=z='1.0':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=${frames}:s=${w}x${h}:fps=${fps}"
+    } else {
+        "zoompan=z='min(zoom+0.0014,1.16)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=${frames}:s=${w}x${h}:fps=${fps}"
+    }
+
+    let base_vf = "scale=${scale_w}:${scale_h}:force_original_aspect_ratio=increase,crop=${scale_w}:${scale_h},${zp}"
+
+    // Optional CoreText lower-third transparent PNG overlay
+    let lt_png = "${out_path}.lt.png"
+    let lt_cfg = "${out_path}.lt.json"
+    let has_lt = if !shot.headline.is_empty() {
+        let cfg = CardRenderConfig {
+            width: w,
+            height: h,
+            mode: "lower_third",
+            headline: shot.headline.clone(),
+            subheadline: shot.subheadline.clone(),
+            brand: p.brand.name.clone(),
+            primary_color: p.brand.primary_color.clone(),
+            accent_color: p.brand.accent_color.clone(),
+            bg_color: p.brand.bg_color.clone(),
+        }
+        try_render_card_png(repo_root, cfg, lt_cfg, lt_png)
+    } else {
+        false
+    }
+    defer remove_if_exists(lt_png)
+
+    let out = if has_lt {
+        let fc = "[0:v]${base_vf}[bg];[bg][1:v]overlay=0:0,format=yuv420p[v]"
+        let args = [
+            "-y",
+            "-loop", "1", "-i", image_path.clone(),
+            "-i", lt_png.clone(),
+            "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
+            "-filter_complex", fc,
+            "-map", "[v]", "-map", "2:a:0",
+            "-t", dur_s,
+            "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k", "-shortest",
+            "-movflags", "+faststart",
+            out_path.clone(),
+        ]
+        run_cmd(ffmpeg, args, "", 180)?
+    } else {
+        let vf = "${base_vf},format=yuv420p"
+        let args = [
+            "-y",
+            "-loop", "1", "-i", image_path.clone(),
+            "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
+            "-vf", vf,
+            "-t", dur_s,
+            "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k", "-shortest",
+            "-movflags", "+faststart",
+            out_path.clone(),
+        ]
+        run_cmd(ffmpeg, args, "", 180)?
+    }
+
+    if exit_code_of(out.status) != 0 {
+        fail crimson_err("ffmpeg_error", "image animation failed: ${out.stderr}")
+    }
+    "Animated still ($image_path) with ${shot.camera_motion} -> $out_path"
+}
+
+/// Normalizes any video clip to match project format (resolution, fps, yuv420p, 48kHz stereo audio).
+pub fn ffmpeg_normalize_clip(
+    p: Project,
+    in_path: str,
+    dur_ms: u64,
+    out_path: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    let .Some(ffmpeg) = resolve_ffmpeg_bin() else {
+        fail crimson_err("missing_ffmpeg", "ffmpeg is not installed")
+    }
+    let w = if p.format.width == 0 { 1920 } else { p.format.width }
+    let h = if p.format.height == 0 { 1080 } else { p.format.height }
+    let fps = if p.format.fps == 0 { 30 } else { p.format.fps }
+    let dur_s = ms_to_secs_str(dur_ms)
+    let vf = "scale=${w}:${h}:force_original_aspect_ratio=increase,crop=${w}:${h},fps=${fps},format=yuv420p"
+
+    let args = [
+        "-y",
+        "-i", in_path.clone(),
+        "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
+        "-vf", vf,
+        "-map", "0:v:0",
+        "-map", "0:a:0?",
+        "-map", "1:a:0",
+        "-t", dur_s,
+        "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2", "-shortest",
+        "-movflags", "+faststart",
+        out_path.clone(),
+    ]
+    let out = run_cmd(ffmpeg, args, "", 180)?
+    if exit_code_of(out.status) != 0 {
+        fail crimson_err("ffmpeg_error", "clip normalization failed for $in_path: ${out.stderr}")
+    }
+    "Normalized $in_path -> $out_path"
+}
+
+/// Generates a 3x2 visual contact sheet PNG from an MP4 video.
+pub fn ffmpeg_contact_sheet(video_path: str, out_png: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    let .Some(ffmpeg) = resolve_ffmpeg_bin() else {
+        fail crimson_err("missing_ffmpeg", "ffmpeg is not installed")
+    }
+    let args = [
+        "-y",
+        "-i", video_path.clone(),
+        "-vf", "fps=1,scale=480:-1,tile=3x2:padding=8:margin=8:color=0x0b0b10",
+        "-frames:v", "1",
+        out_png.clone(),
+    ]
+    let out = run_cmd(ffmpeg, args, "", 60)?
+    if exit_code_of(out.status) != 0 {
+        let fb_args = [
+            "-y",
+            "-i", video_path.clone(),
+            "-vf", "scale=640:-1",
+            "-frames:v", "1",
+            out_png.clone(),
+        ]
+        let fb = run_cmd(ffmpeg, fb_args, "", 60)?
+        if exit_code_of(fb.status) != 0 {
+            fail crimson_err("ffmpeg_error", "contact sheet failed: ${fb.stderr}")
+        }
+    }
+    "Generated contact sheet -> $out_png"
+}
+
+/// Assembles all rendered shots in a project into a master MP4 + contact sheet.
+pub fn ffmpeg_assemble_project(
+    root: str,
+    repo_root: str,
+    move p: Project,
+    aspect_override: str,
+) -> (Project, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let .Some(ffmpeg) = resolve_ffmpeg_bin() else {
+        fail crimson_err("missing_ffmpeg", "ffmpeg is not installed")
+    }
+    ensure_project_dirs(root, p.id)?
+    let renders_dir = project_subdir(root, p.id, "renders")?
+    let exports_dir = project_subdir(root, p.id, "exports")?
+
+    let target_p = p
+    if !aspect_override.is_empty() {
+        target_p.format = format_for_aspect(aspect_override, p.format.fps)
+    }
+
+    let normalized: Vec<str> = []
+    let log = std.bytes.Bytes.new()
+    for shot in target_p.shots {
+        let norm_path = std.path.join(renders_dir, "${shot.id}-norm.mp4")
+        let has_vid = !shot.video_path.is_empty() && (try { std.sys.Fs.exists(shot.video_path)? } catch { std.sys.IoError { .. } => false })
+        let has_img = !shot.image_path.is_empty() && (try { std.sys.Fs.exists(shot.image_path)? } catch { std.sys.IoError { .. } => false })
+
+        if has_vid {
+            let msg = ffmpeg_normalize_clip(target_p, shot.video_path, shot.duration_ms, norm_path)?
+            log.push_str("$msg\n")
+            normalized.push(norm_path)
+        } else if has_img {
+            let msg = ffmpeg_animate_image(repo_root, target_p, shot, shot.image_path, norm_path)?
+            log.push_str("$msg\n")
+            normalized.push(norm_path)
+        } else {
+            let msg = ffmpeg_render_title_card(repo_root, target_p, shot, norm_path)?
+            log.push_str("[auto-card] $msg\n")
+            normalized.push(norm_path)
+        }
+    }
+
+    if normalized.is_empty() {
+        fail crimson_err("no_shots", "project '${p.id}' has no shots to assemble")
+    }
+
+    let concat_list_path = std.path.join(renders_dir, "concat-list.txt")
+    let list_buf = std.bytes.Bytes.new()
+    for clip in normalized {
+        let escaped = clip.replace("'", "'\\''")
+        list_buf.push_str("file '$escaped'\n")
+    }
+    let list_text = bytes_to_str_lossy(move list_buf)
+    try {
+        std.sys.write_text(concat_list_path, list_text)?
+    } catch {
+        e => fail crimson_err("fs_error", "failed writing concat list: $e"),
+    }
+
+    let suffix = if aspect_override.is_empty() { "master" } else { aspect_override.replace(":", "x") }
+    let master_path = std.path.join(exports_dir, "${p.id}-${suffix}.mp4")
+
+    let has_audio = !p.audio_track.is_empty() && (try { std.sys.Fs.exists(p.audio_track)? } catch { std.sys.IoError { .. } => false })
+    let args: Vec<str> = if has_audio {
+        [
+            "-y",
+            "-f", "concat", "-safe", "0", "-i", concat_list_path,
+            "-i", p.audio_track.clone(),
+            "-map", "0:v:0", "-map", "1:a:0",
+            "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k", "-shortest",
+            "-movflags", "+faststart",
+            master_path.clone(),
+        ]
+    } else {
+        [
+            "-y",
+            "-f", "concat", "-safe", "0", "-i", concat_list_path,
+            "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k",
+            "-movflags", "+faststart",
+            master_path.clone(),
+        ]
+    }
+
+    let out = run_cmd(ffmpeg, args, "", 300)?
+    if exit_code_of(out.status) != 0 {
+        fail crimson_err("ffmpeg_error", "assembly failed: ${out.stderr}")
+    }
+    log.push_str("Assembled master MP4 -> $master_path\n")
+
+    let sheet_path = std.path.join(exports_dir, "${p.id}-contact-sheet.png")
+    let sheet_msg = try {
+        ffmpeg_contact_sheet(master_path, sheet_path)?
+    } catch {
+        CrimsonError { message, .. } => "contact sheet warning: $message",
+    }
+    log.push_str("$sheet_msg\n")
+
+    p.exports.master_mp4 = master_path
+    p.exports.contact_sheet = sheet_path
+    let saved = save_project(root, move p)?
+    let log_str = bytes_to_str_lossy(move log)
+    (move saved, log_str)
+}
