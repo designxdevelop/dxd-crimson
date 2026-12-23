@@ -107,6 +107,8 @@ static double pqPeak(CVPixelBufferRef pb) {
     return 10000;
 }
 
+static id named(CFStringRef space) { return CFBridgingRelease(CGColorSpaceCreateWithName(space)); }
+
 static CIImage *toneMap(CIImage *image, double source, double target) {
     if (target <= 0 || source <= target) return image;
     CIFilter<CIToneMapHeadroom> *map = [CIFilter toneMapHeadroomFilter];
@@ -128,7 +130,7 @@ static CIImage *toneMap(CIImage *image, double source, double target) {
     AVURLAsset *_asset;
     CIImage *_current, *_next, *_still;
     double _time, _nextTime, _duration;
-    BOOL _hdr, _own;
+    BOOL _hdr;
     // A small window lets reverse play read each GOP forward, staying bounded even at UHD.
     NSMutableArray<CIImage *> *_reverseFrames;
     NSMutableArray<NSNumber *> *_reverseTimes;
@@ -150,7 +152,6 @@ static CIImage *toneMap(CIImage *image, double source, double target) {
     if ([_path isEqual:path] && _hdr == hdr && !_error) return;
     [self reset];
     _hdr = hdr; _path = path; _error = nil; _sourceSize = CGSizeZero;
-    _own = [path rangeOfString:@"/renders/[^/]+-(r|delivery-[0-9]+-)[0-9]{13}\\.mp4$" options:NSRegularExpressionSearch].location != NSNotFound;
     _still = nil; _track = nil; _asset = nil;
     if (!path.length) return;
     NSURL *url = [NSURL fileURLWithPath:path];
@@ -193,22 +194,25 @@ static CIImage *toneMap(CIImage *image, double source, double target) {
     BOOL p3 = [primaries isEqual:(id)kCVImageBufferColorPrimaries_P3_D65];
     BOOL rec709 = [primaries isEqual:(id)kCVImageBufferColorPrimaries_ITU_R_709_2];
 
-    // Always use matching profiles for decode and encode. The implicit Core Video Rec.709
-    // profile and CG's named Rec.709 space can apply different transfer curves on macOS.
-    // Clips Crimson makes are Rec.709. The ones made from a PNG can still carry its sRGB label: photos,
-    // and title cards and Blender shots from before 0.3.1.
-    CFStringRef name = NULL;
-    if (pq) name = p3 ? kCGColorSpaceDisplayP3_PQ : rec709 ? kCGColorSpaceITUR_709_PQ : kCGColorSpaceITUR_2100_PQ;
-    else if (hlg) name = p3 ? kCGColorSpaceDisplayP3_HLG : rec709 ? kCGColorSpaceITUR_709_HLG : kCGColorSpaceITUR_2100_HLG;
-    else if ((!primaries || rec709) && (!tf || [tf isEqual:(id)kCVImageBufferTransferFunction_ITU_R_709_2] ||
-             (_own && [tf isEqual:(id)kCVImageBufferTransferFunction_sRGB])))
-        name = kCGColorSpaceITUR_709;
+    // SDR keeps its numbers: video of any primaries is read with sRGB's curve, like photos, type and shapes,
+    // and written with it too. CG's own Rec.709 space has another curve, which made those lighter in a
+    // video, and video darker in a layered preview or a PNG.
+    id space = nil;
+    if (pq) space = named(p3 ? kCGColorSpaceDisplayP3_PQ : rec709 ? kCGColorSpaceITUR_709_PQ : kCGColorSpaceITUR_2100_PQ);
+    else if (hlg) space = named(p3 ? kCGColorSpaceDisplayP3_HLG : rec709 ? kCGColorSpaceITUR_709_HLG : kCGColorSpaceITUR_2100_HLG);
+    else if (!tf || [tf isEqual:(id)kCVImageBufferTransferFunction_ITU_R_709_2] || [tf isEqual:(id)kCVImageBufferTransferFunction_sRGB])
+        space = CFBridgingRelease(CVImageBufferCreateColorSpaceFromAttachments((__bridge CFDictionaryRef)@{
+            (id)kCVImageBufferColorPrimariesKey:primaries ?: (id)kCVImageBufferColorPrimaries_ITU_R_709_2,
+            (id)kCVImageBufferTransferFunctionKey:(id)kCVImageBufferTransferFunction_sRGB}));
     NSMutableDictionary *options = [@{kCIImageToneMapHDRtoSDR:@NO} mutableCopy];
-    if (name) options[kCIImageColorSpace] = CFBridgingRelease(CGColorSpaceCreateWithName(name));
+    if (space) options[kCIImageColorSpace] = space;
     CIImage *image = [CIImage imageWithCVPixelBuffer:pb options:options];
     if (pq || hlg) {
         double target = !_hdr ? 1 : _outputHLG ? hlgPeak / whiteNits : 0;
         if (target) image = toneMap(image, (pq ? pqPeak(pb) : hlgPeak) / whiteNits, target);
+        // Its light becomes SDR numbers by the curve of a Rec.709 screen.
+        if (!_hdr) image = [[image imageByColorMatchingWorkingSpaceToColorSpace:(__bridge CGColorSpaceRef)named(kCGColorSpaceITUR_709)]
+            imageByColorMatchingColorSpaceToWorkingSpace:(__bridge CGColorSpaceRef)named(kCGColorSpaceSRGB)];
     }
     // An encoded frame may include padding or non-square pixels. Normalize its
     // clean aperture before applying the track's top-down display transform.
@@ -441,7 +445,7 @@ static NSString *encodeVideo(NSDictionary *plan) {
         [writer startSessionAtSourceTime:kCMTimeZero];
     }
     id outputColor = CFBridgingRelease(CGColorSpaceCreateWithName(pq ? kCGColorSpaceITUR_2100_PQ :
-        hlg ? kCGColorSpaceITUR_2100_HLG : png ? kCGColorSpaceSRGB : kCGColorSpaceITUR_709));
+        hlg ? kCGColorSpaceITUR_2100_HLG : kCGColorSpaceSRGB));
     if (!outputColor) { [writer cancelWriting]; return @"Cannot create the export color space."; }
     CrimsonFrames *reader = [CrimsonFrames new];
     reader.outputHLG = hlg;

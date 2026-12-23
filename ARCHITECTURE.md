@@ -29,7 +29,7 @@ One [Blood](https://blood-lang.org/) 0.0.19 program runs the Mac editor, command
 
 1. A clip stores what it should show. `shot_render_key` in `src/model.blood` hashes everything that changes its picture, and the clip keeps the key of what was last made. A different key means it is out of date.
 2. Local clips can refresh in the background. Model choices apply to their own tasks. Existing generated assets can be reused across camera moves and export sizes. Provider rates vary.
-3. The editor prepares missing media before export. The native compositor applies framing and [layers](docs/motion.md) at delivery size. FFmpeg handles audio and muxing. The silent Motion preview uses the same scene in SDR. See [export settings](docs/exports.md).
+3. The editor prepares missing media before export. The native compositor applies framing and [layers](docs/motion.md) at delivery size. FFmpeg handles audio and muxing. The silent Motion preview uses the same scene in SDR. SDR keeps its numbers from end to end: the compositor reads video with sRGB's curve, like photos and type, and writes it the same way. See [export settings](docs/exports.md).
 
 ## Filming a page
 
@@ -54,12 +54,20 @@ The model keeps the tempo exactly but not always the lengths. `src/audio.blood` 
 
 An installed app asks GitHub for the newest release at start and once a day. The download is unpacked into `~/Library/Caches/com.designxdevelop.crimson/update` and kept only if `codesign` finds the identifier and team of Design X Develop and `spctl` finds Apple's notarization. It goes in when you restart from the message, or when the app closes, by two renames that are undone if the second fails. An app signed by anyone else never asks.
 
+The editor, the `crimson` command and the MCP server are one program, so one update serves all three:
+
+- At every start an app in an Applications folder sees to the `crimson` command in Terminal (`keep_command`). That is a link to the program inside the app. A `crimson` that is anything else stays.
+- `crimson update` and the `crimson_update` tool download and check a release the same way, then put it in at once. A lock on `update.lock` in the cache folder keeps two updates from getting in each other's way.
+- An open editor holds a shared lock on its own program file. An update from outside sees that, leaves the app alone and tells the editor with a distributed notification. The editor then shows the message to restart.
+- An MCP server looks at its program file whenever a request comes in. If an update has replaced it, it starts over as the new program, which answers that request.
+- Commands in a terminal window and answers to agents mention a new version. For that they ask GitHub at most once a day and keep the answer in `newest` in the cache folder. Output for scripts stays as it was: the mention goes to stderr, and for agents into a content block of its own.
+
 To publish a version:
 
 1. Change `VERSION` in `src/update.blood`, and the same number in `package.blood` and `macos/Info.plist`.
 2. `./scripts/build-macos-app.sh` builds and signs `dist/Crimson.app`.
 3. `./scripts/notarize.sh` sends it to Apple with the account signed in to Xcode, waits, and staples the ticket. A few minutes.
-4. `ditto -c -k --norsrc --keepParent dist/Crimson.app Crimson-macOS-arm64.zip`, then attach that file to a GitHub release tagged `v<version>`. Its name must stay the same.
+4. `ditto -c -k --norsrc --noextattr --noqtn --noacl --keepParent dist/Crimson.app Crimson-macOS-arm64.zip`, then attach that file to a GitHub release tagged `v<version>`. Its name must stay the same.
 
 ## Where projects live
 
@@ -142,7 +150,7 @@ JSON API:
   {
     "ok": true,
     "name": "dxd-crimson",
-    "version": "0.3.1",
+    "version": "0.3.2",
     "workspace": "/abs/path",
     "tools": {
       "blood": { "available": true, "path": "...", "detail": "..." },
@@ -198,7 +206,7 @@ JSON API:
 
 ## MCP (`crimson mcp`)
 
-JSON-RPC 2.0 over stdio. `tools/list` reports 21 tools. In addition to timeline editing and rendering, `crimson_models` lists account models, `crimson_provider` saves task choices, `crimson_canvas` and `crimson_motion` edit layout, `crimson_export_srt` writes local captions, and `crimson_assemble_video` accepts a batch of deliveries.
+JSON-RPC 2.0 over stdio. `tools/list` reports 22 tools. In addition to timeline editing and rendering, `crimson_models` lists account models, `crimson_provider` saves task choices, `crimson_canvas` and `crimson_motion` edit layout, `crimson_export_srt` writes local captions, and `crimson_assemble_video` accepts a batch of deliveries.
 
 The [Director](docs/providers.md) supports built-in model routes and an external OpenCode agent configured in `.opencode/agents/director.md`. Local SRT export never submits a transcription request.
 

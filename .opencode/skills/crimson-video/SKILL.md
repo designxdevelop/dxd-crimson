@@ -41,6 +41,7 @@ OpenCode adds the server name in front of each tool, so `crimson_doctor` is list
 | `crimson_motion` | **project_id**, motions, layers | Shot framing, keyframes and optional replacement of all timed layers |
 | `crimson_assemble_video` | **project_id**, aspect, deliveries | Up to 12 requested outputs using existing media |
 | `crimson_resolve_export` | **project_id**, mode (`fcpxml`, `sync`, `render`), lut | FCPXML 1.11, EDL, and the Resolve result |
+| `crimson_update` | none | The newest version of the app, the command and this server together. Ask the user first |
 
 `crimson_render_baku` and `crimson_render_blender` set the shot's `kind` to their own engine first.
 
@@ -53,7 +54,7 @@ Use Crimson tools to update projects. Do not write `project.json` directly while
 ### Values
 
 - `kind`: `website`, `title_card`, `baku_3d`, `blender_3d`, `gemini_image`, `gemini_veo`, `media`
-- `prompt` of a `website`: the address. Several addresses with spaces between them make a wall
+- `prompt` of a `website`: the address. Several addresses with spaces between them make a wall. With one address a wall shows that site's own pages
 - `camera_motion` of a `website`: `static` holds the top of the page, `fly` swings it in, `wall` is a tilted wall of pages, anything else scrolls
 - `camera_motion` of an AI picture: `zoom_in`, `zoom_out`, `pan_left`, `pan_right`, `static`
 - `template` of a `title_card`: `title_card` stands still, `slam` throws one word after the other, `stack` builds a sentence line by line, `rows` runs words past each other, `quote` lights up word by word. `title_accent`, `slam_accent` and so on put the brand color behind them
@@ -94,6 +95,7 @@ crimson doctor [--json]
 crimson app
 crimson studio [--port 4310] [--open]
 crimson mcp
+crimson update
 crimson providers
 crimson models [--provider zen]
 crimson captions <project_id> [--import FILE.srt | --transcribe] [--layers]

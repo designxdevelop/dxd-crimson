@@ -131,6 +131,56 @@ class WebsiteMotion(unittest.TestCase):
         output = subprocess.check_output(["node"], input=script, text=True, timeout=10)
         self.assertEqual(json.loads(output), [[600, 1400, [[390, 80], "invalid", "missing"]], [450, 1000, [[278, 80]]]])
 
+    @unittest.skipUnless(shutil.which("node"), "Node.js needed for the wall of pages")
+    def test_a_wall_of_pages_stays_full(self):
+        # The scene itself, on a DOM that only remembers what was asked of it. Every point of the screen is
+        # followed back onto the tilted wall, where a page or the gap next to one has to be.
+        page = (Path(web.__file__).parent / "scene.html").read_text()
+        script = "const scene = " + json.dumps(page.split("<script>")[1].split("</script>")[0]) + """;
+          const node = () => ({ style: {}, children: [], append(d) { this.children.push(d); }, decode: async () => {},
+                                getContext: () => ({ measureText: () => ({ width: 1 }) }) });
+          const px = v => parseFloat(v || 0), deg = Math.PI / 180, problems = new Set();
+          async function check(width, height, seconds, pages) {
+            const document = { createElement: node, documentElement: node(), body: node(), images: [] };
+            const window = { PARAMS: { look: "wall", width, height, seconds, bg: "#000000", ink: "#ffffff", accent: "#ff0000",
+                                       pictures: Array.from({ length: pages }, (_, i) => `page ${i}`) } };
+            new Function("window", "document", scene)(window, document);
+            await window.start(1);
+            const say = what => problems.add(`${what}: ${width}x${height}, ${seconds} s, ${pages} pages`), shown = new Set();
+            for (let i = 0, last = Math.round(seconds * 30) - 1; i <= last; i += i < last && i + 7 > last ? last - i : 7) {
+              window.frame(i / 30, 1 / 30);
+              const plane = document.body.children[0].children[0], [D, z, a, b] = plane.style.transform.match(/-?[\\d.]+(?=px|deg)/g).map(Number);
+              const middle = [px(plane.style.left) + px(plane.style.width) / 2, px(plane.style.top) + px(plane.style.height) / 2];
+              const stacks = plane.children.map(s => s.children.map(img => ({
+                w: px(img.style.width), h: px(img.style.height), src: img.src,
+                x: px(plane.style.left) + px(s.style.left) + px(img.style.width) / 2 - middle[0],
+                y: px(plane.style.top) + px(img.style.top) + px(s.style.transform.split("(")[1]) + px(img.style.height) / 2 - middle[1],
+              })).sort((p, q) => p.y - q.y));
+              const { w, h } = stacks[0][0], gap = w * 0.055;
+              for (let u = 0; u <= 8; u++) for (let v = 0; v <= 8; v++) {
+                const sx = (u / 8 - 0.5) * width, sy = (v / 8 - 0.5) * height;
+                const y1 = sy * (D - z) / (D * Math.cos(a * deg) + sy * Math.sin(a * deg)), x1 = sx * (D - z - y1 * Math.sin(a * deg)) / D;
+                const x = x1 * Math.cos(b * deg) + y1 * Math.sin(b * deg), y = y1 * Math.cos(b * deg) - x1 * Math.sin(b * deg);
+                const at = stacks.flat().find(p => Math.abs(p.x - x) <= (w + gap) / 2 + 1 && Math.abs(p.y - y) <= (h + gap) / 2 + 1);
+                if (at) shown.add(at.src); else say("bare ground");
+              }
+              // A page is never next to itself: not in its stack, and with four or more not beside it either.
+              stacks.forEach((s, c) => s.forEach((p, r) => {
+                if (r && s[r - 1].src === p.src) say("a page under itself");
+                if (pages > 3 && c && stacks[c - 1].some(q => q.src === p.src && Math.abs(q.y - p.y) < h)) say("a page beside itself");
+              }));
+            }
+            if (shown.size < pages) say(`only ${shown.size} pages shown`);
+          }
+          (async () => {
+            for (const [w, h] of [[1920, 1080], [1920, 970], [1080, 1920], [1080, 1350], [1080, 1080]])
+              for (const seconds of [1.9, 3, 5, 8, 60]) for (const pages of [2, 3, 4, 7, 8, 10]) await check(w, h, seconds, pages);
+            console.log(JSON.stringify([...problems]));
+          })();
+        """
+        output = subprocess.check_output(["node"], input=script, text=True, timeout=60)
+        self.assertEqual(json.loads(output), [])
+
     def test_cli_validates_before_starting_capture(self):
         film = ["film", "https://example.invalid", "out.mp4", "3840x2160", "60", "180"]
         with tempfile.TemporaryDirectory() as folder, mock.patch.object(web, "Chrome") as chrome:

@@ -207,31 +207,91 @@ def verify(home):
     near([frame[WIDTH * y + 192] for y in (10, 118)], [940, 64])
     print("Anamorphic and portrait fit verified")
 
-    # A PNG says it is sRGB. Clips made from one are Rec.709, so the brand's black must come out as it
-    # went in: 24 of 255, here in 10 bits, also in another shape. That goes for title cards made before
-    # 0.3.1, which still say sRGB, and not for somebody's own sRGB footage, which is converted.
-    dark = f"color=0x090909:s={WIDTH}x{HEIGHT}:d=0.2:r=30,setparams=color_trc=iec61966-2-1:color_primaries=bt709"
-    picture = assets / "dark.png"
-    command("ffmpeg", "-v", "error", "-f", "lavfi", "-i", dark, "-frames:v", "1", "-pix_fmt", "rgb24", picture)
-    state["brand"]["bg_color"] = "#090909"
-    state["layers"] = []
-    for shot in ({"kind": "title_card", "headline": "Black"}, {"kind": "media", "image_path": str(picture)}):
-        state["shots"] = [{"id": "still", "name": "Still", "duration_ms": 200, **shot}]
+    # SDR keeps its numbers: a photo, a shape, a title card or footage of any label comes out of a video and a
+    # PNG as it went in, with motion or without. The brand's black, 9, used to come out of a video as 22 when
+    # it was a photo with motion or a shape, and out of a PNG as 1 when it was footage.
+    grays = [9, 32, 64, 128, 200, 245]
+    expected = [64 + 876 * gray / 255 for gray in grays]  # within 2 of 255
+    photo, jpeg, heic, red = [assets / name for name in ("photo.png", "wide.jpg", "phone.heic", "red.jpg")]
+    command("ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{WIDTH}x{HEIGHT}", "-i", "-",
+            "-vf", "setparams=color_trc=iec61966-2-1:color_primaries=bt709", photo,
+            data=bytes(gray for gray in grays for _ in range(WIDTH // 2)) * HEIGHT)
+    # As a phone saves them: in Display P3, and a HEIC of this size in tiles, of which ffmpeg shows one.
+    wide = "/System/Library/ColorSync/Profiles/Display P3.icc"
+    command("sips", "-m", wide, "-s", "format", "jpeg", "-s", "formatOptions", "best", photo, "--out", jpeg)
+    command("sips", "-m", wide, "-z", str(HEIGHT * 4), str(WIDTH * 4), "-s", "format", "heic", photo, "--out", heic)
+    command("ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"color=0xd95940:s={WIDTH}x{HEIGHT}", "-frames:v", "1", assets / "red.png")
+    command("sips", "-e", wide, "-s", "format", "jpeg", "-s", "formatOptions", "best", assets / "red.png", "--out", red)
+    sources = {path.name: {"image_path": str(path)} for path in (photo, jpeg, heic)}
+    for name, primaries, transfer, matrix in [("Rec.709", "bt709", "bt709", "bt709"), ("sRGB", "bt709", "iec61966-2-1", "bt709"),
+                                              ("P3", "smpte432", "bt709", "bt709"), ("601", "smpte170m", "smpte170m", "smpte170m")]:
+        clip = assets / f"{name}.mp4"
+        command("ffmpeg", "-v", "error", "-loop", "1", "-i", photo, "-t", "0.2", "-r", "30", "-vf",
+                f"scale=out_color_matrix={matrix}:out_range=tv,format=yuv420p,"
+                f"setparams=color_primaries={primaries}:color_trc={transfer}:colorspace={matrix}", "-c:v", "libx264", "-qp", "0", clip)
+        sources[f"{name} footage"] = {"video_path": str(clip)}
+    # One after the other in one video: each without and with motion, and shapes that hide the last one.
+    clips = [{**shot, "name": name, "motion": motion} for name, shot in sources.items() for motion in ({}, {"scale": 100})]
+    clips += [{"image_path": str(red), "name": "red", "motion": motion} for motion in ({}, {"scale": 100})]
+    clips.append({**sources["Rec.709 footage"], "name": "shapes"})
+    state["shots"] = [{"kind": "media", "id": f"s{i}", "duration_ms": 200, **clip} for i, clip in enumerate(clips)]
+    state["layers"] = [{"type": "shape", "id": f"g{gray}", "x": (i + .5) * 100 / 6, "y": 50, "width": 100 / 6, "height": 100,
+                        "color": f"#{gray:02x}{gray:02x}{gray:02x}", "start_ms": 200 * (len(clips) - 1), "duration_ms": 200}
+                       for i, gray in enumerate(grays)]
+    project.write_text(json.dumps(state))
+    command(BINARY, "render", "bars", env=env)
+    for color, codec in [("sdr", "h264"), ("sdr", "png"), ("hlg", "hevc")]:
+        command(BINARY, "assemble", "bars", "--codec", codec, "--color-space", color, env=env)
+        output = Path(json.loads(project.read_text())["exports"]["master_mp4"])
+        data = pixels(output.with_name("frame-%07d.png") if codec == "png" else output, "yuv444p10le", 6 * len(clips))
+        where = [WIDTH * (HEIGHT * 3 * (6 * i + 3) + 64) + 32 for i in range(len(clips))]
+        found = [data[at:at + WIDTH:64] for at in where]
+        for clip, values in zip(clips, found):
+            if clip["name"] != "red":
+                near(values, expected if color == "sdr" else found[0], 8)
+        # This red of Display P3 is 235, 77, 52 in sRGB. Without motion it came out as pale as its numbers say.
+        # ffmpeg turns the RGB of a PNG into the YUV of Rec.601.
+        reds = [data[at:at + WIDTH * HEIGHT * 3:WIDTH * HEIGHT] for at in where[-3:-1]]
+        near(reds[0], {"h264": [438, 404, 794], "png": [481, 374, 797]}.get(codec, reds[1]), 8)
+        near(reds[1], reds[0], 8)
+        print("SDR of", len(clips), "kinds keeps its numbers in", color, codec)
+
+    def finish(shot, *args):
+        """Makes the only clip of the video, exports it, and says where both are."""
+        state["shots"] = [{"kind": "media", "id": "still", "name": "Still", "duration_ms": 200, **shot}]
+        state["layers"] = []
         project.write_text(json.dumps(state))
         command(BINARY, "render", "bars", env=env)
+        command(BINARY, "assemble", "bars", *args, env=env)
         done = json.loads(project.read_text())
-        label = probe(done["shots"][0]["video_path"])["streams"][0]["color_transfer"]
-        assert label == ("bt709" if shot["kind"] == "title_card" else "iec61966-2-1"), (shot, label)
-        near([pixels(done["exports"]["master_mp4"], "yuv444p10le")[WIDTH * 8 + 8]], [96])
-        command(BINARY, "assemble", "bars", "--aspect", "1:1", env=env)
-        near([pixels(json.loads(project.read_text())["exports"]["master_mp4"], "yuv444p10le")[8]], [96])
-    old, footage = project.parent / "renders" / "bars-r1700000000000.mp4", assets / "bars-r1700000000000.mp4"
-    command("ffmpeg", "-v", "error", "-f", "lavfi", "-i", dark, "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
-            "-colorspace", "bt709", old)
-    shutil.copyfile(old, footage)
-    assert probe(old)["streams"][0]["color_transfer"] == "iec61966-2-1"
-    near([pixels(export(clip, "hevc", "sdr"), "yuv444p10le")[WIDTH * 8 + 8] for clip in (old, footage)], [96, 140])
-    print("Blacks of stills, older clips and sRGB footage verified")
+        return Path(done["exports"]["master_mp4"]), Path(done["shots"][0]["video_path"])
+
+    # The clip of a PNG must not say sRGB either, or the player would show it darker than the export. A
+    # square takes the middle of the picture, from its third gray on.
+    state["brand"]["bg_color"] = "#090909"
+    for shot, first in [({"kind": "title_card", "headline": "Black"}, expected[0]), (sources["photo.png"], expected[2])]:
+        master, clip = finish(shot, "--aspect", "1:1")
+        assert probe(clip)["streams"][0]["color_transfer"] == "bt709", (shot, clip)
+        near([pixels(master, "yuv444p10le")[8]], [first])
+    print("Title cards and photos verified, also in another shape")
+
+    # A picture that has gone, or is broken, stops the clip and keeps the last one. A title card came out
+    # blank, and a photo that was cut off took three minutes to fail.
+    logo = assets / "logo"
+    for kind, picture, broken in [("title_card", photo, b"no picture"), ("title_card", photo, None), ("media", photo, b"no picture"),
+                                  ("media", photo, photo.read_bytes()[:200]), ("media", jpeg, b"no picture"), ("media", photo, None)]:
+        path = logo.with_suffix(picture.suffix)
+        shutil.copyfile(picture, path)
+        clip = finish({"kind": kind, "image_path": str(path)})[1]
+        path.unlink() if broken is None else path.write_bytes(broken)
+        try:
+            command(BINARY, "render", "bars", "--shot", "still", env=env)
+        except RuntimeError:
+            pass
+        after = json.loads(project.read_text())["shots"][0]
+        assert after["status"] == "error" and str(path) in after["last_error"], after
+        assert after["video_path"] == str(clip) and clip.exists(), after
+    print("Missing and broken pictures stop a clip")
 
 
 if __name__ == "__main__":

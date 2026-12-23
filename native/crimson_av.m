@@ -7,8 +7,13 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreVideo/CoreVideo.h>
 #import <ImageIO/ImageIO.h>
+#include <crt_externs.h>
 #include <fcntl.h>
+#include <mach-o/dyld.h>
+#include <poll.h>
 #include <stdatomic.h>
+#include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #pragma clang diagnostic ignored "-Wdeprecated-declarations" // the synchronous AVAsset getters: local files only
@@ -66,6 +71,7 @@ static AVAssetTrack *track_of(NSString *path, AVMediaType type) {
 // The toolkit's own menu hides and quits. A Mac app also says there what it is and has its settings.
 
 static uint64_t g_picked; // PULL_ flags
+static NSNotificationName const UPDATE_NOTE = @"com.designxdevelop.crimson.update";
 
 @interface CrimsonMenu : NSObject
 @end
@@ -101,6 +107,42 @@ static void fill_app_menu(void) {
     [menu insertItem:NSMenuItem.separatorItem atIndex:2];
     [menu insertItemWithTitle:@"Settings…" action:@selector(settings:) keyEquivalent:@"," atIndex:3].target = target;
     [menu insertItem:NSMenuItem.separatorItem atIndex:4];
+    [NSDistributedNotificationCenter.defaultCenter addObserver:target selector:@selector(update:) name:UPDATE_NOTE object:nil suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
+}
+
+// ---- Updates --------------------------------------------------------------------------------
+// The editor, the `crimson` command and the MCP server are the same program in different processes.
+
+uint64_t crimson_av_is_app(void) {
+    return NSBundle.mainBundle.bundleIdentifier != nil;
+}
+
+uint64_t crimson_av_tell(void) {
+    @autoreleasepool {
+        [NSDistributedNotificationCenter.defaultCenter postNotificationName:UPDATE_NOTE object:nil userInfo:nil deliverImmediately:YES];
+        return 1;
+    }
+}
+
+// Lasts as long as the editor. `crimson update` sees it and leaves the app alone.
+static void hold_program(void) {
+    char me[PATH_MAX];
+    uint32_t size = sizeof me;
+    int fd = _NSGetExecutablePath(me, &size) == 0 ? open(me, O_RDONLY | O_CLOEXEC) : -1;
+    if (fd >= 0) flock(fd, LOCK_SH | LOCK_NB);
+}
+
+// An MCP server runs for days. The request it waited for stays unread, so the new program answers it.
+uint64_t crimson_av_follow(void) {
+    static char me[PATH_MAX];
+    static struct stat was;
+    struct stat now;
+    uint32_t size = sizeof me;
+    if (!was.st_ino && (_NSGetExecutablePath(me, &size) != 0 || stat(me, &was) != 0)) return 0;
+    struct pollfd in = { .fd = STDIN_FILENO, .events = POLLIN };
+    poll(&in, 1, -1);
+    if (stat(me, &now) == 0 && now.st_ino != was.st_ino) execv(me, *_NSGetArgv());
+    return 0;
 }
 
 #import "crimson_documents.h"
@@ -143,6 +185,7 @@ uint64_t crimson_av_open(uint64_t host) {
             fcntl(g_pipe[i], F_SETFL, O_NONBLOCK);
             fcntl(g_pipe[i], F_SETFD, FD_CLOEXEC);
         }
+        hold_program();
     }
     @autoreleasepool {
         CrimsonInstallDocuments(^(NSString *action, NSString *path) { send_document(action, path); });
