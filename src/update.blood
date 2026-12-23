@@ -1,0 +1,138 @@
+namespace dxd_crimson
+
+// Keeps an installed Crimson.app current. A job looks for a newer release on GitHub and brings it to this
+// Mac, where it counts only if macOS agrees that it is ours: signed by Design X Develop and cleared by
+// Apple. The editor then offers to restart into it, or puts it in place when it closes.
+
+pub const VERSION: str = "0.2.0"
+
+pub const RELEASES: str = "https://github.com/designxdevelop/dxd-crimson/releases"
+priv const ASSET: str = "Crimson-macOS-arm64.zip"
+priv const OURS: str = r#"=identifier "com.designxdevelop.crimson" and anchor apple generic and certificate leaf[subject.OU] = "2CKK5ZNTJG""#
+
+/// The app this program runs in, or None when it was built from source.
+pub fn app_bundle() -> Option<str> needs { std.sys.Process } {
+    let me = std.sys.Process.self_path() ?? ""
+    let inside = "/Contents/MacOS/Crimson"
+    if me.ends_with(".app$inside") { .Some(me[0..me.len() - inside.len()].clone()) } else { .None }
+}
+
+/// A number that grows with the version: "0.10.0" comes after "0.9.2". None for anything else.
+priv fn rank(version: str) -> Option<u64> {
+    let parts: Vec<str> = version.split(".").map(|p| p.clone())
+    if parts.len() != 3 { return .None }
+    let n: u64 = 0
+    for part in parts {
+        let k = try { std.num.parse_u64(part)? } catch { _ => return .None }
+        if k > 9_999 { return .None }
+        n = n * 10_000 + k
+    }
+    .Some(n)
+}
+
+pub fn is_newer(version: str, than: str) -> bool {
+    let .Some(a) = rank(version) else { return false }
+    let .Some(b) = rank(than) else { return false }
+    a > b
+}
+
+priv fn says_yes(program: str, args: [str]) -> bool needs { std.sys.Process } {
+    let out = try { run_cmd(program, args, "", 60)? } catch { CrimsonError { .. } => return false }
+    exit_code_of(out.status) == 0
+}
+
+priv fn signed_by_us(app: str) -> bool needs { std.sys.Process } {
+    says_yes("/usr/bin/codesign", ["--verify", "--deep", "--strict", "-R", OURS, app.clone()])
+}
+
+priv fn is_release(app: str, version: str) -> bool needs { std.sys.Process } {
+    let plist = std.path.join(app, "Contents/Info.plist")
+    let out = try { run_cmd("/usr/bin/plutil", ["-extract", "CFBundleShortVersionString", "raw", plist], "", 10)? } catch { CrimsonError { .. } => return false }
+    out.stdout.trim() == version && signed_by_us(app) && says_yes("/usr/sbin/spctl", ["--assess", "--type", "execute", app.clone()])
+}
+
+priv fn update_dir() -> str needs { std.sys.Env } {
+    std.path.join(std.sys.Env.var("HOME") ?? "/tmp", "Library/Caches/com.designxdevelop.crimson/update")
+}
+
+/// Brings the newest release here and returns its version, or "" when this is the newest.
+pub fn fetch_update() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    let .Some(app) = app_bundle() else { return "" }
+    // Whoever builds and signs Crimson themselves keeps their own.
+    if !signed_by_us(app) { return "" }
+    // GitHub answers with the address of the newest release, which ends in its tag.
+    let asked = run_cmd("/usr/bin/curl", ["-sS", "--proto", "=https", "--max-time", "20", "-o", "/dev/null", "-w", "%{redirect_url}", "$RELEASES/latest"], "", 30)?
+    if exit_code_of(asked.status) != 0 { fail crimson_err("update_check", "GitHub did not answer: ${first_line(asked.stderr)}") }
+    let version = asked.stdout.trim().replace("$RELEASES/tag/v", "")
+    let dir = update_dir()
+    let next = std.path.join(dir, "Crimson.app")
+    if is_newer(version, VERSION) && is_release(next, version) { return version }
+    if std.sys.Fs.exists(dir) ?? false { let _ = try std.sys.Fs.remove_tree(dir) }
+    if !is_newer(version, VERSION) { return "" }
+
+    if !says_yes("/bin/mkdir", ["-p", dir.clone()]) { fail crimson_err("update_dir", "There is no room for the update in $dir") }
+    let zip = std.path.join(dir, ASSET)
+    let got = run_cmd("/usr/bin/curl", ["-fsSL", "--proto", "=https", "--proto-redir", "=https", "--max-time", "900", "-o", zip.clone(), "$RELEASES/download/v$version/$ASSET"], "", 930)?
+    if exit_code_of(got.status) != 0 { fail crimson_err("update_download", "The new version did not download: ${first_line(got.stderr)}") }
+    let unpacked = says_yes("/usr/bin/ditto", ["-x", "-k", zip.clone(), dir.clone()])
+    remove_if_exists(zip)
+    if !unpacked || !is_release(next, version) {
+        let _ = try std.sys.Fs.remove_tree(dir)
+        fail crimson_err("update_refused", "The new version did not pass Apple's check, so it was thrown away")
+    }
+    version
+}
+
+/// Puts the version that is waiting in this app's place. What runs now goes on from the old one, which the
+/// next check clears away.
+pub fn swap_update(app: str, version: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let dir = update_dir()
+    let next = std.path.join(dir, "Crimson.app")
+    // It may have waited for days.
+    is_release(next, version) && trade_places(app, next, std.path.join(dir, "old.app"))
+}
+
+/// ponytail: two renames, so an app on another disk than the home folder is refused, not updated
+priv fn trade_places(app: str, next: str, old: str) -> bool needs { std.sys.Fs } {
+    if std.sys.Fs.exists(old) ?? false { let _ = try std.sys.Fs.remove_tree(old) }
+    if (try std.sys.Fs.rename(app, old)) is .Err(_) { return false }
+    if (try std.sys.Fs.rename(next, app)) is .Ok(_) { return true }
+    let _ = try std.sys.Fs.rename(old, app)
+    false
+}
+
+/// Opens the app again as soon as this one has closed.
+pub fn reopen_after_quit(app: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    for a in ["-c", "while kill -0 \"$$1\" 2>/dev/null; do sleep 0.1; done; exec /usr/bin/open \"$$2\"", "crimson", "${std.sys.Process.pid()}", app.clone()] {
+        std.sys.arg(mut cmd, a)
+    }
+    let waiting = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true })? } catch { _ => return }
+    match move waiting.detach() {
+        .Ok(_) => {},
+        .Err(std.sys.IoDetachError { child, .. }) => { child.abort() },
+    }
+}
+
+test "only a higher version counts as an update" {
+    assert is_newer("0.10.0", "0.9.2") && is_newer("1.0.0", "0.99.99") && is_newer("0.2.1", "0.2.0")
+    assert !is_newer("0.2.0", "0.2.0") && !is_newer("0.1.9", "0.2.0")
+    for odd in ["", "0.3", "0.3.0-beta", "https://github.com/x/releases", "0.3.99999"] { assert !is_newer(odd, "0.2.0") }
+}
+
+test "an update takes the app's place, or leaves everything as it was" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/crimson-update-test-${std.sys.Process.pid()}"
+        let _ = try std.sys.Fs.create_dir(dir)
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        for name in ["app", "next"] {
+            std.sys.Fs.create_dir("$dir/$name")?
+            std.sys.Fs.write_atomic("$dir/$name/who", std.bytes.of_str(name))?
+        }
+        assert trade_places("$dir/app", "$dir/next", "$dir/old")
+        assert std.sys.Fs.read_text("$dir/app/who")? == "next" && std.sys.Fs.read_text("$dir/old/who")? == "app"
+        // Nothing is waiting now, so the app has to stay.
+        assert !trade_places("$dir/app", "$dir/next", "$dir/old")
+        assert std.sys.Fs.read_text("$dir/app/who")? == "next"
+    }
+}

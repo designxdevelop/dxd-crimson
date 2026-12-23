@@ -1,150 +1,122 @@
-# DXD Crimson — Powered by Blood
+# Crimson
 
-**An open-source, agent-native marketing & video creation engine written in [Blood](https://blood-lang.org/).**
+**A video editor for your Mac that turns a web address into a finished video.** Give it a site and a sentence. It writes the storyboard, films the pages, sets the titles, records the voice, makes the music and cuts everything to the beat. Then you change whatever you like on the timeline.
 
-Crimson orchestrates the full modern creative pipeline from a single compiled Blood binary (`crimson`), a native **Model Context Protocol (MCP)** server for **OpenCode**, and a **Blood-served local Web Studio UI**:
+![Crimson with a launch video open: a large preview, the timeline with film strips, a voice track and a music track](docs/crimson.png)
 
-- **Core Engine, Native Metal Desktop UI & HTTP/MCP Server** — Pure [Blood](https://blood-lang.org/) (`0.0.19`) with typed effects (`needs` / `fails`), `pkg/ui` + `pkg/ui/desktop` + `pkg/image` for a **100% native macOS Metal GPU desktop app (`Crimson.app`)** with macOS Keychain secret storage, `pkg/timeline` exact rational frame math, `pkg/http` local Web Studio server, and JSON-RPC 2.0 stdio MCP.
-- **OpenCode Creative Director** — Ships with `opencode.json`, `.opencode/agents/director.md`, and `.opencode/skills/crimson-video/SKILL.md` wiring both `crimson mcp` and `ba mcp` (defaults to non-OpenAI models).
-- **Google Gemini (Active AI Provider)** — Image generation (`gemini-2.5-flash-image` / `imagen-*`), Veo motion video generation (`veo-3.0-generate-preview`), and AI storyboard planning (`gemini-2.5-flash`) via `GEMINI_API_KEY`.
-- **Baku (Headless Blender 5.3 + Psychoscript)** — Warm in-memory 3D marketing templates (`product_turntable`, `title_monolith`, `device_showcase`) with snapshots, `.blend` export, and MP4 rendering.
-- **Blender 5.1+ CLI** — Direct headless `.blend` and procedural Python 3D rendering (`product_hero`, `title_card`, `image_card_3d`), plus one-command GUI handoff (`crimson blender open`).
-- **DaVinci Resolve 21+** — Pure-Blood **FCPXML 1.11** and **CMX 3600 EDL** export (works in Free & Studio), plus live/headless **`ResolvePython`** scripting bridge (`sync`, LUT copy & application, and Deliver `render`).
-- **FFmpeg Assembly** — Automated Ken Burns motion from still keyframes, format normalization (`16:9`, `9:16`, `1:1`, `4k`), kinetic title cards, audio muxing, master MP4 export, and visual contact sheets.
+[Download for Mac](https://github.com/designxdevelop/dxd-crimson/releases/latest/download/Crimson-macOS-arm64.zip) · [designxdevelop.com/crimson](https://designxdevelop.com/crimson/) · MIT license
 
----
+By [Design X Develop](https://designxdevelop.com). Powered by [Blood](https://blood-lang.org/) 🩸
 
-## Quickstart
+## What it does
 
-### 1. Prerequisites
+- **Films real websites.** A page can scroll, hold still, fly in, or join a tilted wall of pages. Cookie banners and chat bubbles stay out of the shot.
+- **Moves type.** Words slam in one by one, stack up line by line, run past each other, or light up like a quote. In your brand's colors and typeface.
+- **Writes the storyboard.** One sentence with a web address in it is enough for shots, voice lines and a music brief. It works from what the page says.
+- **Makes the voice and the music.** Pick a voice and direct it like an actor. Ask for a tempo and a drop, and the track is cut so the drop lands on your cut. Music steps back while someone speaks.
+- **Edits like an editor.** Trim, split, reorder and snap. Scroll to scrub. J, K, L and Space do what you expect. Undo works for everything.
+- **Renders 3D.** Lettering, products and screens that show your page or picture, through Baku or Blender.
+- **Hands off.** Export 16:9, 9:16 and 1:1, or send the timeline to DaVinci Resolve.
+- **Takes direction.** Tell the Director what to change in your own words, or let any MCP agent work on the same project.
 
-| Tool | Purpose | Required? |
+## Get started
+
+1. [Download Crimson](https://github.com/designxdevelop/dxd-crimson/releases/latest/download/Crimson-macOS-arm64.zip), unzip it and move it to Applications. It needs a Mac with Apple silicon and macOS 15 or later.
+2. Install FFmpeg, which makes and exports the clips. With [Homebrew](https://brew.sh): `brew install ffmpeg`
+3. Open Crimson. Websites and titles work right away, if you have Google Chrome.
+4. For storyboards, voices, music, pictures and video, paste a [Gemini API key](https://aistudio.google.com/apikey) under Settings.
+
+Crimson updates itself. It asks GitHub once a day, downloads a new version in the background, and offers to restart. It installs only builds that are signed by Design X Develop and notarized by Apple.
+
+### What it works with
+
+| | For | |
 | --- | --- | --- |
-| [Blood](https://blood-lang.org/) (`0.0.19+`) | Compiles `bin/crimson` | Yes |
-| `ffmpeg` | Video assembly, Ken Burns, title cards, contact sheets | Yes |
-| [Baku](https://trybaku.com) (`ba`) | Fast headless Blender 5.3 Psychoscript 3D renders | Recommended |
-| [Blender](https://www.blender.org/) (`5.1+`) | Custom `.blend` / Cycles / EEVEE renders & GUI handoff | Recommended |
-| [DaVinci Resolve](https://www.blackmagicdesign.com/products/davinciresolve) (`21+`) | FCPXML import (Free/Studio) & `ResolvePython` live sync (Studio) | Optional |
-| [OpenCode](https://opencode.ai/) | Agent-driven creative direction via MCP | Optional |
-| `GEMINI_API_KEY` | Google Gemini Image Gen, Veo Video, Storyboard Planner | Optional |
+| [FFmpeg](https://formulae.brew.sh/formula/ffmpeg) | Every clip and export | Required |
+| [Google Chrome](https://www.google.com/chrome/) | Websites and moving titles. Chromium, Brave and Edge work too | Recommended |
+| [Gemini API key](https://aistudio.google.com/apikey) | Storyboards, voices, music, pictures, video | Optional |
+| [Baku](https://trybaku.com) | Quick 3D scenes | Optional |
+| [Blender](https://www.blender.org/download/) 5.1 or later | Cinematic 3D scenes | Optional |
+| [DaVinci Resolve](https://www.blackmagicdesign.com/products/davinciresolve) 21 | Finishing. Live sync needs Studio; the timeline file works in both | Optional |
+| [OpenCode](https://opencode.ai) | The Director | Optional |
 
-### 2. Build & Verify
+### What it costs
 
-```sh
-./scripts/build.sh
-./bin/crimson doctor
-```
+Crimson is free. Google bills your own key for what its models make. Prices at the time of writing, in US dollars:
 
-Optionally symlink `crimson` into `~/.local/bin`:
+| | Model | About |
+| --- | --- | --- |
+| A storyboard | `gemini-4-neon` | $0.10 |
+| A voice line | `gemini-3.8-flash-tts` | under $0.01 |
+| A piece of music | `lyria-4` | $0.10 |
+| A picture | `gemini-3.1-flash-lite-image` | $0.03 |
+| A second of video | `gemini-omni-1.2-flash` | $0.07 |
 
-```sh
-./scripts/install-local.sh
-```
+Websites, titles, 3D and exports are made on your Mac and cost nothing. The app shows the price before it makes something that costs money.
 
-### 3. Build & Install Native macOS App (`Crimson.app` in Dock)
+### What leaves your Mac
 
-Crimson ships a **100% pure Blood native Metal GPU macOS app** (zero Electron, zero WebView) that bundles the Blood binary, bridges, web studio, and OpenCode config, signs with your Apple `Developer ID Application` certificate (hardened runtime + timestamp), installs to `/Applications/Crimson.app`, and optionally pins to your Dock:
+- Your key stays in the macOS Keychain.
+- What you ask Gemini for goes to Google: prompts, voice lines, and for a storyboard the text of the page you name.
+- Pages are filmed in a Chrome of their own, with an empty profile.
+- The update check asks GitHub for the newest version. A build of your own never checks.
 
-```sh
-./scripts/build-macos-app.sh --pin-dock
-```
+Your videos live in `~/Movies/Crimson`.
 
-Or launch the native Metal GPU window straight from your terminal:
+## See a finished project
 
-```sh
-./bin/crimson app
-```
+[examples/dxd-buzz-reel](examples/dxd-buzz-reel) is a 30-second reel for a real studio: 24 clips on 64 beats, three voice lines and a drop. Copy the folder into `~/Movies/Crimson/projects`, then pick it from the list of videos in Crimson. The clips film themselves again on your Mac.
 
-You can store `GEMINI_API_KEY` either in your shell environment or directly in **macOS Keychain** via the in-app **Settings** panel (`Cmd+,`).
+## Without the window
 
-### 4. Launch the Local Web Studio UI (Optional Browser Mode)
-
-```sh
-export GEMINI_API_KEY="your-key-here"   # optional for local 3D/FFmpeg runs
-./bin/crimson studio --port 4310 --open
-```
-
-The Studio UI is served directly from the compiled Blood `pkg/http` binary at `http://127.0.0.1:4310` with zero Node/Electron build step.
-
-### 4. CLI Workflow Example
+The app is also a command line tool and an MCP server.
 
 ```sh
-# Create a new 16:9 launch reel project
-crimson init "DXD Launch Reel" --id launch-01 --brief "Bold 15-second launch trailer" --aspect 16:9 --fps 30
+alias crimson=/Applications/Crimson.app/Contents/MacOS/Crimson
 
-# Expand the brief into a multi-shot marketing storyboard (Gemini or offline starter template)
-crimson plan launch-01
-
-# Render individual shots (Baku 3D, Blender 3D, Gemini image/Veo, or FFmpeg title card)
-crimson baku run launch-01 shot-01 --preview
-crimson render launch-01 --shot shot-04
-
-# Or render all shots, assemble final MP4 + contact sheet, and export Resolve FCPXML/EDL
-crimson render launch-01 --preview
-
-# Sync timeline directly into DaVinci Resolve (or import exports/launch-01.fcpxml)
-crimson resolve sync launch-01 --mode sync
-
-# Ask OpenCode's Creative Director agent for pacing/copy feedback
-crimson opencode direct launch-01 --prompt "Tighten shot durations for a punchier 10s X/Twitter cut"
+crimson init "Launch reel" --id launch --brief "A 20 second launch video for https://example.com. Hype, EDM."
+crimson plan launch                                        # storyboard, voice lines, music brief
+crimson render launch                                      # makes what is missing, then exports
+crimson assemble launch --aspect 9:16                      # the same cut, upright
+crimson opencode direct launch --prompt "Open on the logo"  # the Director
+crimson doctor                                             # what is installed
 ```
 
----
+`crimson --help` lists everything. Installed, the command works in `~/Movies/Crimson` like the app; from a checkout it works in `.crimson`. `--workspace DIR` picks another folder.
 
-## OpenCode + MCP Integration
-
-`opencode.json` is pre-configured to expose both **Crimson** (`./bin/crimson mcp`) and **Baku** (`ba mcp`) as local MCP servers:
-
-- **12 Native MCP Tools:** `crimson_doctor`, `crimson_list_projects`, `crimson_create_project`, `crimson_get_project`, `crimson_add_shot`, `crimson_generate_storyboard`, `crimson_generate_image`, `crimson_generate_video`, `crimson_render_baku`, `crimson_render_blender`, `crimson_assemble_video`, `crimson_resolve_export`.
-- **MCP Resources:** `crimson://projects/<id>`
-- **MCP Prompts:** `launch_reel`
-- **Included OpenCode Agent & Skill:** `.opencode/agents/director.md` and `.opencode/skills/crimson-video/SKILL.md`.
-
----
-
-## Architecture
-
-See [ARCHITECTURE.md](ARCHITECTURE.md) for the canonical `project.json` schema, HTTP Studio API contract, Baku/Blender/Resolve bridge specifications, and MCP tool definitions.
-
-```
-dxd-crimson/
-├── src/                # Pure Blood 0.0.19 CLI, timeline engine, HTTP Studio server, MCP server
-├── bridges/
-│   ├── baku/           # Blender 5.3 Psychoscript templates (product_turntable, title_monolith, device_showcase)
-│   ├── blender/        # Headless Blender 5.1+ Python scene builder & renderer
-│   └── resolve/        # DaVinci Resolve 21+ ResolvePython live/headless bridge
-├── web/                # Local Web Studio UI (served directly by Blood pkg/http)
-├── .opencode/          # OpenCode Director agent & Crimson skill
-├── scripts/            # Build & local install scripts
-└── tests/              # Blood unit tests, Python bridge tests, and full E2E pipeline script
-```
-
-## Provider Roadmap
-
-- **Google Gemini (`gemini`)** — Active: Image generation, Veo video generation, Creative Director storyboarding (`GEMINI_API_KEY`).
-- **Local 3D + NLE (`local_3d`)** — Active: Baku, Blender, DaVinci Resolve, FFmpeg (zero API usage).
-- **Login with ChatGPT (`chatgpt_oauth`)** — Planned: Reserved provider slot for future OAuth sign-in.
-
-## Testing
+To let an agent make videos, start `crimson mcp` as a local MCP server. For Claude Code:
 
 ```sh
-# Blood typecheck, unit tests, and lint
-blood check && blood test && blood lint
-
-# Bridge suite (Baku, Blender, Resolve)
-python3 -m unittest -v tests/test_bridges.py
-
-# Full end-to-end smoke test (CLI + Baku + Blender + FFmpeg + Resolve + MCP + HTTP Studio)
-./tests/test_e2e.sh
+claude mcp add crimson -- /Applications/Crimson.app/Contents/MacOS/Crimson mcp
 ```
 
-## Security & Known Limitations
+It has 16 tools, from `crimson_generate_storyboard` to `crimson_assemble_video`. [The skill](.opencode/skills/crimson-video/SKILL.md) explains them all.
 
-- **Localhost Studio Hardening:** `crimson studio` binds exclusively to `127.0.0.1`, enforces `Host` and `Origin` checks against DNS rebinding and CSRF, requires `application/json` on mutating requests, sandboxes served media (`nosniff` + `CSP: sandbox`), confines custom Baku scripts and Veo reference images to project/bridge directories, disables Blender `--disable-autoexec` on custom `.blend` files, and keeps `GEMINI_API_KEY` out of process arguments and redirect requests.
-- **Known Limitations:**
-  - `crimson studio` runs renders synchronously on the HTTP loop (background worker-lane concurrency is planned).
-  - FFmpeg master assembly currently uses crisp hard cuts between shots; use the exported FCPXML 1.11 / DaVinci Resolve sync for NLE transitions, color grading, and finishing.
+## Build it yourself
+
+You need [Blood](https://blood-lang.org/) 0.0.19 and Xcode's command line tools.
+
+```sh
+./scripts/build.sh                      # checks, tests, lints, builds bin/crimson
+./bin/crimson app                       # the editor
+./scripts/build-macos-app.sh --install  # Crimson.app in /Applications, signed with your own identity
+```
+
+```sh
+blood check && blood test               # the program
+python3 tests/test_bridges.py           # Chrome, Blender, Baku and Resolve
+./tests/test_e2e.sh                     # everything together
+```
+
+[ARCHITECTURE.md](ARCHITECTURE.md) describes the project file, the parts and how they talk to each other.
+
+## Good to know
+
+- Cuts are hard cuts. A clip can punch or flash in; for dissolves, finish in Resolve.
+- There is one video track, one for voices and one for music.
+- The browser version (`crimson studio`) is an older, plainer way into the same projects and has no timeline editing.
+- The Director works with Anthropic and Google models.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+[MIT](LICENSE). Crimson is not affiliated with Google, Blackmagic Design, the Blender Foundation, Baku or OpenCode.

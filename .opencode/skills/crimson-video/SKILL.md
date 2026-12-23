@@ -1,6 +1,6 @@
 ---
 name: crimson-video
-description: Create, edit, render and deliver DXD marketing videos with DXD Crimson. Use for storyboards, filmed web pages, moving titles, 3D shots, AI pictures and video, voiceovers, music, MP4 export, and DaVinci Resolve handoff through the crimson_* MCP tools or the crimson CLI.
+description: Create, edit, render and deliver marketing videos with Crimson. Use for storyboards, filmed web pages, moving titles, 3D shots, AI pictures and video, voiceovers, music, MP4 export, and DaVinci Resolve handoff through the crimson_* MCP tools or the crimson CLI.
 ---
 
 # Crimson video
@@ -74,7 +74,7 @@ crimson studio [--port 4310] [--open]
 crimson mcp
 crimson providers
 
-crimson init "Launch Reel" [--id ID] [--brief TEXT] [--aspect 16:9|9:16|1:1] [--fps 30] [--brand DXD] [--color "#ff2e4c"]
+crimson init "Launch Reel" [--id ID] [--brief TEXT] [--aspect 16:9|9:16|1:1] [--fps 30] [--brand NAME] [--color "#ff2e4c"]
 crimson list [--json]
 crimson show <project_id> [--json]
 crimson plan <project_id> [--brief TEXT] [--shots 12] [--template]

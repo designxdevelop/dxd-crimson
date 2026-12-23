@@ -1,10 +1,12 @@
 'use strict';
 
 const DEFAULT_MODEL = 'anthropic/claude-sonnet-5-6';
-const KIND_CODE = { gemini_image: 'IMAGE', gemini_veo: 'VIDEO', baku_3d: 'BAKU', blender_3d: 'BLENDER', title_card: 'TITLE', media: 'MEDIA' };
-const BAKU_TEMPLATES = ['product_turntable', 'title_monolith', 'device_showcase'];
-const BLENDER_TEMPLATES = ['product_hero', 'title_card', 'image_card_3d'];
-const TEMPLATES = { baku_3d: BAKU_TEMPLATES, blender_3d: BLENDER_TEMPLATES, title_card: ['title_card'] };
+const KIND_CODE = { website: 'WEBSITE', gemini_image: 'IMAGE', gemini_veo: 'VIDEO', baku_3d: 'BAKU', blender_3d: 'BLENDER', title_card: 'TITLE', media: 'MEDIA' };
+const TEMPLATES = {
+  baku_3d: ['product_turntable', 'title_monolith', 'device_showcase'],
+  blender_3d: ['product_hero', 'title_card', 'image_card_3d'],
+  title_card: ['title_card', 'title_accent', ...['slam', 'stack', 'rows', 'quote'].flatMap((look) => [look, `${look}_accent`])],
+};
 const SIZES = { '16:9': [1920, 1080], '9:16': [1080, 1920], '1:1': [1080, 1080] };
 const CHIPS = [
   ['Tighten pacing for 9:16 Reels', 'Tighten the pacing for 9:16 Reels: open on the strongest visual, keep every shot under two seconds, and cut anything that repeats.'],
@@ -287,6 +289,7 @@ function paintInspector() {
   $('inspector-empty').hidden = Boolean(shot);
   if (!shot) return;
   const form = $('shot-form');
+  form.elements.template.replaceChildren(...(TEMPLATES[shot.kind] || []).map((t) => new Option(t.replaceAll('_', ' '), t)));
   fill(form, (name) => shot[name]);
   for (const el of form.querySelectorAll('[data-for]')) el.hidden = !el.dataset.for.split(' ').includes(shot.kind);
   const [state, label] = shotState(shot);
@@ -411,8 +414,9 @@ function paintTimeline() {
     clip.style.width = pct(t.end_frame - t.start_frame);
     nodes.push(clip);
     if (i < tl.shots.length - 1) {
-      const cut = !shot.transition || shot.transition === 'cut';
-      const badge = h('span', { className: `xfade${cut ? ' cut' : ''}` }, cut ? 'cut' : `${shot.transition === 'crossfade' ? 'xfade' : shot.transition} ${shot.transition_ms}`);
+      const enters = viewShot(tl.shots[i + 1].id)?.transition;
+      const cut = enters !== 'punch' && enters !== 'flash';
+      const badge = h('span', { className: `xfade${cut ? ' cut' : ''}` }, cut ? 'cut' : enters);
       badge.style.left = pct(t.end_frame);
       nodes.push(badge);
     }
@@ -609,7 +613,7 @@ async function loadHealth() {
   const pill = (label, state, title) => h('li', { className: `pill ${state}`, title }, label);
   try {
     const { tools = {}, providers = [] } = await api('GET', '/api/health');
-    const names = { blood: 'Blood', opencode: 'OpenCode', baku: 'Baku', blender: 'Blender', resolve: 'Resolve', ffmpeg: 'FFmpeg' };
+    const names = { chrome: 'Google Chrome', opencode: 'OpenCode', baku: 'Baku', blender: 'Blender', resolve: 'Resolve', ffmpeg: 'FFmpeg' };
     $('doctor').replaceChildren(
       ...Object.entries(names).map(([id, label]) => {
         const t = tools[id] || {};
@@ -640,10 +644,6 @@ function onShotInput({ target }) {
   if (target.name === 'kind') {
     const allowed = TEMPLATES[draft.kind];
     if (allowed && !allowed.includes(viewShot(store.shotId).template)) draft.template = allowed[0];
-  }
-  if (target.name === 'template') { // a template belongs to one engine
-    const { kind, template } = viewShot(store.shotId);
-    if (!TEMPLATES[kind]?.includes(template)) draft.kind = BAKU_TEMPLATES.includes(template) ? 'baku_3d' : 'blender_3d';
   }
   paint();
 }
@@ -677,7 +677,7 @@ function wire() {
   $('btn-render-shot').onclick = renderShot;
   $('btn-add-shot').onclick = () => job('Add shot', async (pid) => {
     await flush(pid);
-    await createShot(pid, { name: `Shot ${shots().length + 1}`, kind: 'title_card', template: 'title_card', duration_ms: 2000, headline: store.project.brand?.name || '', transition: 'crossfade', transition_ms: 350, camera_motion: 'zoom_in' });
+    await createShot(pid, { name: `Shot ${shots().length + 1}`, kind: 'title_card', template: 'title_card', duration_ms: 2000, headline: store.project.brand?.name || '', camera_motion: 'zoom_in' });
   });
 
   $('project-form').oninput = ({ target }) => {

@@ -92,6 +92,11 @@ pub enum StudioMsg {
     OpenBlender(str),
     SaveKey,
     ForgetKey,
+    /// Looks for a newer Crimson; `asked` when someone wants to hear the answer.
+    CheckUpdate { asked: bool },
+    /// Closes and comes back as the new version.
+    Restart,
+    Later,
 }
 
 /// What a drag on the timeline has hold of.
@@ -180,6 +185,13 @@ pub struct Studio {
     /// Pictures of the 3D looks, in the order of LOOKS.
     pub looks: Vec<ui.ImageId> = [],
 
+    /// The Crimson.app this window belongs to; empty when it was built from source.
+    pub app: str = "",
+    /// The version waiting to go in, if any.
+    pub update: str = "",
+    /// The message about it was put off. It goes in when the window closes.
+    pub later: bool = false,
+
     // Below: what the event loop still has to do, or already did.
     pub now: u64 = 0,
     pub host: u64 = 0,
@@ -195,6 +207,7 @@ pub struct Studio {
     pub save_at: u64 = 0,
     pub make_at: u64 = 0,
     pub note_until: u64 = 0,
+    pub update_at: u64 = 0,
     /// When project.json was last written or read by this window.
     pub disk_ns: i64 = 0,
     /// Renders that failed, so automatic ones are not tried over and over.
@@ -202,6 +215,7 @@ pub struct Studio {
 }
 
 priv const MS: u64 = 1_000_000
+priv const DAY: u64 = 86_400_000 * MS
 
 pub fn new_studio(root: str, repo_root: str, move p: Project) -> Studio {
     let tl = compute_timeline(p)
@@ -378,6 +392,9 @@ pub fn Studio.locked(s: Studio) -> bool { s.jobs.any(|j| j.kind == "direct" && j
 pub fn Studio.big_job(s: Studio) -> Option<u64> {
     s.jobs.find_index(|j| j.kind == "export" || j.kind == "resolve" || j.kind == "plan" || j.kind == "direct")
 }
+
+/// Something for the video is being made. Looking for tools and updates does not count.
+pub fn Studio.busy(s: Studio) -> bool { !s.queue.is_empty() || s.jobs.any(|j| j.kind != "doctor" && j.kind != "update") }
 
 /// What the storyboard is waiting for right now.
 pub fn Studio.plan_step(s: Studio) -> str {
@@ -1009,6 +1026,15 @@ priv fn on_event(mut s: Studio, j: Job, e: JobEvent) needs { std.sys.Fs, std.sys
         s.zoom = 0.0
     }
     if !e.done || j.kind == "doctor" { return }
+    if j.kind == "update" {
+        if !e.update.is_empty() {
+            if e.update != s.update { s.later = false }
+            s.update = e.update.clone()
+        } else if j.target == "asked" {
+            say(mut s, if e.error.is_empty() { "You have the newest Crimson" } else { first_line(e.error) }, !e.error.is_empty())
+        }
+        return
+    }
     if !e.error.is_empty() {
         let why = first_line(e.error)
         if j.project == s.p.id && find_shot_index(s.p, j.target) is .Some(ix) {
@@ -1122,10 +1148,39 @@ pub fn first_project(root: str) -> Project needs { std.sys.Fs, std.sys.Clock } {
 pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: StudioMsg, mut cmds: ui.Cmds<StudioMsg>) needs { ui.desktop.Host, ui.desktop.CredentialHost, Av, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     // Typing keeps the keyboard in its field. Anything else hands it back to the timeline, so that
     // Space plays instead of pressing the last button again.
-    let background = msg is .Wake | .Tick | .Save | .AutoMake | .CheckDisk | .HideNote | .Edge(_) | .Volume(_) | .Scrub(_) | .Wheel { .. }
+    let background = msg is .Wake | .Tick | .Save | .AutoMake | .CheckDisk | .HideNote | .CheckUpdate { asked: false } | .Edge(_) | .Volume(_) | .Scrub(_) | .Wheel { .. }
     let in_field = msg is .Write(_) | .Set { field: .Name | .Headline | .Sub | .Length | .Delivery | .Address | .VideoName | .BrandName | .Tagline | .Typeface | .Color | .Back | .Ink | .NewName | .Key, .. }
     match move msg {
-        .Started => start(mut s, mut pool, JobSpec { kind: "doctor", project: Project { id: "", name: "" } }, "Checking tools", 0),
+        .Started => {
+            start(mut s, mut pool, JobSpec { kind: "doctor", project: Project { id: "", name: "" } }, "Checking tools", 0)
+            cmds.send(.CheckUpdate { asked: false })
+        },
+        .CheckUpdate { asked } => {
+            s.update_at = s.now + DAY
+            if s.app.is_empty() || s.jobs.any(|j| j.kind == "update") { return }
+            start(mut s, mut pool, JobSpec { kind: "update", target: if asked { "asked" } else { "" }, project: Project { id: "", name: "" } }, "Updates", 0)
+        },
+        .Later => { s.later = true },
+        .Restart => {
+            s.later = true
+            if s.busy() {
+                say(mut s, "Crimson is still making something. The new version goes in when you close it.", false)
+                return
+            }
+            drop_drag(mut s, false)
+            s.note = .None
+            save_now(mut s)
+            // Could not save, and says so.
+            if s.note.is_some() { return }
+            if !swap_update(s.app, s.update) {
+                s.update = ""
+                say(mut s, "Crimson could not replace itself. Get the new version at designxdevelop.com/crimson", true)
+                return
+            }
+            s.update = ""
+            reopen_after_quit(s.app)
+            cmds.send(.Quit)
+        },
         .Wake => {
             let got = unpack_pull(Av.pull())
             if got.media { s.painted = "" }
@@ -1161,6 +1216,7 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
             save_now(mut s)
             while pool.try_pop() is .Some(c) { c.abort() }
             s.jobs = []
+            if !s.update.is_empty() { let _ = swap_update(s.app, s.update) }
             cmds.quit()
         },
         .Press { x, y } => press(mut s, x, y),
@@ -1526,6 +1582,7 @@ pub fn run_desktop_app(work_root: str, repo_root: str) -> u8 needs { ui.WindowHo
     let pool = Vec.new_linear<std.sys.IoChild>()
     defer { pool.drain_with({ move c => c.abort() }) }
     let s = new_studio(work_root, repo_root, first_project(work_root))
+    s.app = app_bundle() ?? ""
     s.disk_ns = disk_time(s.root, s.p.id)
     if s.p.shots.len() > 0 { select(mut s, s.p.shots[0].id.clone()) }
     let started = false
@@ -1551,6 +1608,7 @@ pub fn run_desktop_app(work_root: str, repo_root: str) -> u8 needs { ui.WindowHo
         if s.save_at != 0 { r.sh.at("save", s.save_at, .Save) }
         if s.make_at != 0 { r.sh.at("make", s.make_at, .AutoMake) }
         if s.note.is_some() { r.sh.at("note", s.note_until, .HideNote) }
+        if s.update_at != 0 { r.sh.at("update", s.update_at, .CheckUpdate { asked: false }) }
         if !started && s.host != 0 {
             started = true
             r.sh.at("start", s.now, .Started)
