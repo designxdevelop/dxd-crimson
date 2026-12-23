@@ -131,7 +131,9 @@ The store resolves project-managed paths when opening a package, including neste
 
 ### `transition`, how a clip comes in
 
-`cut`, `punch` (lands too large and snaps to size) or `flash`. Moving pages and moving type land by themselves, and footage always cuts.
+`cut`, `punch` (lands too large and snaps to size), `flash`, or `fade`. Punch and flash are part of the clip's own media. Moving pages and moving type land by themselves, and footage takes neither.
+
+A `fade` works for every clip, footage too. The player and the export draw it over the picture of the clip before, in linear light, so changing it makes no clip again. It takes `transition_ms`, or half a second when that is 0, and never more than half of the clip. The clip before runs on past its cut while its media lasts, then holds its last frame. The first clip fades in from the background. Layers stay above a fade, and the sound cuts. The browser version plays a cut there and exports the fade.
 
 ## The browser version (`crimson studio`, `127.0.0.1:4310`)
 

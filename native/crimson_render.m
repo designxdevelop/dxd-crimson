@@ -50,22 +50,29 @@ BOOL CrimsonRetimed(NSDictionary *motion) {
     return speed(motion[@"speed"], 1) != 1 || speed(motion[@"endSpeed"], 1) != 1 || [motion[@"reverse"] isEqual:@YES];
 }
 
+// Project durations are stored in whole milliseconds (rounded down) and trim
+// offsets are rounded up. Reconstruct the original frame boundaries before
+// integrating a speed ramp. A 166 ms, 30 fps shot must reverse from frame 4.
+static double wholeFrames(NSDictionary *clip, double ms) {
+    double frameMS = 1000.0 / MAX(1, [clip[@"fps"] doubleValue]);
+    return MAX(1, ceil(ms / frameMS - 1e-8)) * frameMS;
+}
+
 // The area below the speed curve is the distance into the source. Holding the final source
-// frame, rather than wrapping, also covers footage shorter than the requested edit.
-static double sourceTime(NSDictionary *clip, NSDictionary *m, double localMS) {
+// frame, rather than wrapping, also covers footage shorter than the requested edit. `past` is for a clip that
+// runs on below a fade: it keeps the speed it ended with.
+static double sourceTime(NSDictionary *clip, NSDictionary *m, double localMS, BOOL past) {
     double a = speed(m[@"speed"], 1), b = speed(m[@"endSpeed"], a);
     double offset = [clip[@"motion_offset_ms"] doubleValue];
     double span = [clip[@"motion_span_ms"] doubleValue];
     if (!CrimsonRetimed(m)) return ([clip[@"in_ms"] doubleValue] + localMS) / 1000.0;
-    // Project durations are stored in whole milliseconds (rounded down) and trim
-    // offsets are rounded up. Reconstruct the original frame boundaries before
-    // integrating a speed ramp. A 166 ms, 30 fps shot must reverse from frame 4.
     double frameMS = 1000.0 / MAX(1, [clip[@"fps"] doubleValue]);
-    double ms = span > 0 ? span : [clip[@"len_ms"] doubleValue];
-    double len = MAX(1, ceil(ms / frameMS - 1e-8)) * frameMS;
-    double t = MIN(len, MAX(0, localMS + round(offset / frameMS) * frameMS));
-    if ([m[@"reverse"] isEqual:@YES]) t = MAX(0, len - t - frameMS);
-    return (MAX(0, [clip[@"in_ms"] doubleValue] - offset) + t * (a + (b - a) * t / (2 * len))) / 1000.0;
+    double len = wholeFrames(clip, span > 0 ? span : [clip[@"len_ms"] doubleValue]);
+    double t = localMS + round(offset / frameMS) * frameMS;
+    if (!past) t = MIN(len, MAX(0, t));
+    if ([m[@"reverse"] isEqual:@YES]) t = len - t - frameMS;
+    double on = MIN(len, MAX(0, t)), beyond = past ? (t - on) * (t > len ? b : a) : 0;
+    return MAX(0, MAX(0, [clip[@"in_ms"] doubleValue] - offset) + on * (a + (b - a) * on / (2 * len)) + beyond) / 1000.0;
 }
 
 static NSString *string(id value) {
@@ -137,6 +144,7 @@ static CIImage *toneMap(CIImage *image, double source, double target) {
     NSUInteger _reverseCapacity;
     OSType _decodeFormat;
     CGAffineTransform _orientation;
+    CrimsonFrames *_other;
 }
 
 - (void)reset {
@@ -297,7 +305,7 @@ static CIImage *toneMap(CIImage *image, double source, double target) {
     return _current;
 }
 
-- (CIImage *)picture:(NSDictionary *)clip layers:(NSArray *)layers size:(CGSize)size
+- (CIImage *)picture:(NSDictionary *)clip past:(BOOL)past layers:(NSArray *)layers size:(CGSize)size
                local:(double)localMS global:(double)globalMS hdr:(BOOL)hdr
                alpha:(BOOL)alpha graphicsOnly:(BOOL)graphicsOnly {
     NSDictionary *m = object(clip[@"motion"]);
@@ -305,8 +313,35 @@ static CIImage *toneMap(CIImage *image, double source, double target) {
     if (![path isKindOfClass:NSString.class] || !path.length) path = clip[@"still"];
     if (![path isKindOfClass:NSString.class] || graphicsOnly) path = @"";
     [self open:path hdr:hdr];
-    CIImage *source = [self frame:sourceTime(clip, m, localMS) reverse:[m[@"reverse"] isEqual:@YES]];
+    CIImage *source = [self frame:sourceTime(clip, m, localMS, past) reverse:[m[@"reverse"] isEqual:@YES]];
     return CrimsonComposite(source, size, graphicsOnly ? @{} : m, layers, localMS + [clip[@"motion_offset_ms"] doubleValue], globalMS, alpha || graphicsOnly);
+}
+
+- (CIImage *)picture:(NSArray<NSDictionary *> *)clips at:(NSUInteger)index layers:(NSArray *)layers size:(CGSize)size
+               local:(double)localMS global:(double)globalMS hdr:(BOOL)hdr
+               alpha:(BOOL)alpha graphicsOnly:(BOOL)graphicsOnly {
+    // Two decoders take turns at every fade, so the clip before is still open where it ended.
+    BOOL turn = NO;
+    for (NSUInteger i = 1; i <= index; i++) turn ^= [clips[i][@"fade_ms"] doubleValue] > 0;
+    if (!_other) { _other = [CrimsonFrames new]; _other.outputHLG = _outputHLG; }
+    CrimsonFrames *reader = turn ? _other : self, *below = turn ? self : _other;
+    NSDictionary *clip = clips[index], *before = index ? clips[index - 1] : nil;
+    double fade = graphicsOnly ? 0 : [clip[@"fade_ms"] doubleValue];
+    BOOL fading = localMS < fade;
+    CIImage *scene = [reader picture:clip past:NO layers:fading ? nil : layers size:size local:localMS global:globalMS
+                                 hdr:hdr alpha:alpha graphicsOnly:graphicsOnly];
+    if (fading) {
+        CIImage *under = before ? [below picture:before past:YES layers:nil size:size
+            local:localMS + wholeFrames(before, [before[@"len_ms"] doubleValue]) global:globalMS hdr:hdr alpha:alpha graphicsOnly:NO]
+            : CrimsonComposite(nil, size, object(clip[@"motion"]), nil, localMS, globalMS, alpha);
+        // Counted from the middle of a frame: the first one shows a little of this clip, the last a little of the one before.
+        double amount = MIN(1, (localMS + 500 / MAX(1, [clip[@"fps"] doubleValue])) / fade);
+        scene = [under imageByApplyingFilter:@"CIDissolveTransition" withInputParameters:@{
+            kCIInputTargetImageKey:scene, kCIInputTimeKey:@(amount)}];
+        scene = CrimsonComposite(scene, size, @{}, layers, localMS, globalMS, alpha);
+    }
+    if (turn || fading) _error = _error ?: _other.error;
+    return scene;
 }
 
 - (NSDictionary *)preview:(NSDictionary *)request clip:(NSDictionary *)clip {
@@ -319,7 +354,7 @@ static CIImage *toneMap(CIImage *image, double source, double target) {
     double frameMS = 1000.0 / MAX(1, [clip[@"fps"] doubleValue]);
     double nearest = round(local / frameMS) * frameMS;
     if (fabs(local - nearest) < 1) local = nearest;
-    CIImage *picture = [self picture:c layers:request[@"layers"] ?: @[] size:CGSizeMake(round(w),round(h))
+    CIImage *picture = [self picture:@[c] at:0 layers:request[@"layers"] ?: @[] size:CGSizeMake(round(w),round(h))
                                  local:local global:global hdr:NO alpha:NO graphicsOnly:NO];
     if (!picture) return @{@"error":_error ?: @"The frame could not be drawn."};
     CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
@@ -341,7 +376,7 @@ static void carryHDR10(NSMutableDictionary *compression, NSDictionary *plan) {
     if (clips.count != 1 || [plan[@"layers"] count] || [plan[@"delivery"][@"graphics_only"] boolValue]) return;
     NSDictionary *clip = clips.firstObject;
     NSString *path = string(clip[@"path"]);
-    if (!path.length || object(clip[@"motion"]).count || [clip[@"in_ms"] doubleValue] != 0) return;
+    if (!path.length || object(clip[@"motion"]).count || [clip[@"in_ms"] doubleValue] != 0 || [clip[@"fade_ms"] doubleValue] > 0) return;
     AVURLAsset *asset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:path] options:nil];
     AVAssetTrack *track = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
     CMFormatDescriptionRef format = (__bridge CMFormatDescriptionRef)track.formatDescriptions.firstObject;
@@ -455,7 +490,7 @@ static NSString *encodeVideo(NSDictionary *plan) {
         double projectFrame = (double)i * den * fps / num;
         while (index + 1 < clips.count && projectFrame >= start + [clips[index][@"frames"] longLongValue])
             start += [clips[index++][@"frames"] longLongValue];
-        CIImage *picture = [reader picture:clips[index] layers:plan[@"layers"] size:size
+        CIImage *picture = [reader picture:clips at:index layers:plan[@"layers"] size:size
             local:(projectFrame - start) * 1000 / fps global:projectFrame * 1000 / fps hdr:hdr
             alpha:[settings[@"alpha"] boolValue] graphicsOnly:[settings[@"graphics_only"] boolValue]];
         if (reader.error || !picture) {
