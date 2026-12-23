@@ -5,8 +5,7 @@ set -euo pipefail
 dnf -y -q install dnf-plugins-core epel-release
 dnf config-manager --set-enabled crb
 dnf -y -q install --allowerasing clang lld glibc-devel git curl unzip xz which findutils procps-ng python3 patchelf \
-  wayland-devel freetype-devel harfbuzz-devel fontconfig-devel libxkbcommon-devel libxcb-devel dbus-devel \
-  vulkan-loader mesa-vulkan-drivers
+  wayland-devel freetype-devel harfbuzz-devel fontconfig-devel libxkbcommon-devel libxcb-devel dbus-devel
 
 case "$(uname -m)" in
   x86_64) SHA=95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a BLOOD=linux-x86_64 ;;

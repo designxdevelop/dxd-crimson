@@ -1,0 +1,29 @@
+// The C compiler for Blood on Windows (BLOOD_CC). Blood refuses inline assembly in fetched packages, but <wchar.h> of
+// current Windows SDKs brings some in through Clang's own <intrin.h> (anomalyco/blood#214). Blood's desktop package
+// needs nothing from that header, so leave it out for that one file.
+//   clang scripts/blood-cc.c -o blood-cc.exe
+#include <windows.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <wchar.h>
+
+int main(void) {
+    const wchar_t *rest = GetCommandLineW();
+    int quoted = 0;
+    while (*rest && (quoted || (*rest != ' ' && *rest != '\t'))) quoted ^= *rest++ == '"';
+    size_t room = wcslen(rest) + 128;
+    wchar_t *line = malloc(room * sizeof *line);
+    const wchar_t *named = _wgetenv(L"CRIMSON_CLANG");
+    if (!line) return 1;
+    swprintf(line, room, L"\"%ls\"%ls%ls", named && wcslen(named) < 90 ? named : L"clang.exe", wcsstr(rest, L"desktop_win.c") ? L" -D_INC_WCHAR" : L"", rest);
+    STARTUPINFOW start = { .cb = sizeof start };
+    PROCESS_INFORMATION child;
+    if (!CreateProcessW(NULL, line, NULL, NULL, TRUE, 0, NULL, NULL, &start, &child)) {
+        fprintf(stderr, "blood-cc: clang.exe did not start (%lu)\n", GetLastError());
+        return 1;
+    }
+    DWORD code = 1;
+    WaitForSingleObject(child.hProcess, INFINITE);
+    GetExitCodeProcess(child.hProcess, &code);
+    return (int)code;
+}
