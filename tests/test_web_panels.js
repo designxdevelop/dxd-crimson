@@ -47,7 +47,8 @@ async function studio(t, prepare = () => {}) {
   mockWindow(w);
   t.after(() => w.close());
   const win = events(w), { el, click } = win;
-  const calls = [], errors = [], raf = [];
+  const calls = [], errors = [], raf = new Map();
+  let nextFrame = 1;
   const onError = e => { errors.push(e.error || Error(e.message)); };
   w.addEventListener('error', onError);
   const project = {
@@ -104,8 +105,13 @@ async function studio(t, prepare = () => {}) {
     for (let i = 0; i < 12; i++) {
       await tick();
       if (errors.length) throw errors[0];
-      if (!raf.length) return;
-      for (const next of raf.splice(0)) next(0);
+      if (!raf.size) return;
+      // One display tick. Newly requested frames belong to the next tick.
+      for (const id of [...raf.keys()]) {
+        const next = raf.get(id);
+        raf.delete(id);
+        next?.(0);
+      }
     }
     throw Error('Editor did not settle');
   }
@@ -122,8 +128,16 @@ async function studio(t, prepare = () => {}) {
     child.document.close();
     mockWindow(child);
     child.addEventListener('error', onError);
-    child.requestAnimationFrame = fn => raf.push(fn);
-    child.cancelAnimationFrame = () => {};
+    // Browsers discard a document's callbacks when its iframe is removed.
+    // The mock queue outlives the editor, even after jsdom destroys its globals.
+    child.requestAnimationFrame = fn => {
+      const id = nextFrame++;
+      raf.set(id, time => {
+        if (frame.isConnected && frame.contentWindow === child) fn(time);
+      });
+      return id;
+    };
+    child.cancelAnimationFrame = id => raf.delete(id);
     // jsdom does not provide MessageEvent.source for nested windows.
     w.postMessage = (data, origin) => {
       assert.equal(origin, w.location.origin);
@@ -137,6 +151,25 @@ async function studio(t, prepare = () => {}) {
   }
   return { ...win, w, calls, config, project, open, flush, last: suffix => calls.findLast(c => c.url.endsWith(suffix))?.data };
 }
+
+test('closing Motion discards pending frames and a new panel can render', { skip }, async t => {
+  const app = await studio(t);
+  const first = await app.open('motion', 'motion');
+  let stale = false;
+  first.child.requestAnimationFrame(() => { stale = true; });
+  first.click('[data-op=cancel]');
+  await app.flush();
+  assert.equal(app.el('#dlg-editor').open, false);
+  assert.equal(stale, false);
+
+  const second = await app.open('motion', 'motion');
+  const calls = [];
+  const id = second.child.requestAnimationFrame(() => calls.push('cancelled'));
+  second.child.cancelAnimationFrame(id);
+  second.child.requestAnimationFrame(() => calls.push('active'));
+  await app.flush();
+  assert.deepEqual(calls, ['active']);
+});
 
 test('Studio embeds Canvas, preserves short edge and persists project size', { skip }, async t => {
   const app = await studio(t);
