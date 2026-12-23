@@ -1,0 +1,542 @@
+// The video part of a delivery. Decode in source colour, composite in extended linear Rec.2020,
+// then let Core Image encode into the target colour space. FFmpeg muxes the existing audio mix
+// with the resulting video without a second picture encode.
+#import "crimson_render.h"
+#import "crimson_motion.h"
+#import <VideoToolbox/VideoToolbox.h>
+#import <CoreImage/CIFilterBuiltins.h>
+#import <ImageIO/ImageIO.h>
+#import <AppKit/AppKit.h>
+
+#pragma clang diagnostic ignored "-Wdeprecated-declarations" // synchronous local asset access, off the UI thread
+
+// A translucent ProRes 4444 export should retain straight RGB at partially transparent
+// edges. Context creation and the shader cache are shared by all frames in each mode.
+static CIContext *renderContext(BOOL straight) {
+    CGColorSpaceRef working = CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearITUR_2020);
+    if (!working) return nil;
+    CIContext *ctx = [CIContext contextWithOptions:@{kCIContextWorkingColorSpace:(__bridge id)working,
+        kCIContextWorkingFormat:@(kCIFormatRGBAh), kCIContextCacheIntermediates:@NO,
+        kCIContextOutputPremultiplied:@(!straight)}];
+    CGColorSpaceRelease(working);
+    return ctx;
+}
+
+static CIContext *straightContext(void) {
+    static CIContext *ctx;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ ctx = renderContext(YES); });
+    return ctx;
+}
+
+CIContext *CrimsonContext(void) {
+    static CIContext *ctx;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ ctx = renderContext(NO); });
+    return ctx;
+}
+
+static NSDictionary *object(id v) {
+    return [v isKindOfClass:NSDictionary.class] ? v : @{};
+}
+
+static double speed(id value, double fallback) {
+    if (![value isKindOfClass:NSNumber.class]) return fallback;
+    return MIN(16, MAX(0, [value doubleValue] / 100.0));
+}
+
+BOOL CrimsonRetimed(NSDictionary *motion) {
+    motion = object(motion);
+    return speed(motion[@"speed"], 1) != 1 || speed(motion[@"endSpeed"], 1) != 1 || [motion[@"reverse"] isEqual:@YES];
+}
+
+// The area below the speed curve is the distance into the source. Holding the final source
+// frame, rather than wrapping, also covers footage shorter than the requested edit.
+static double sourceTime(NSDictionary *clip, NSDictionary *m, double localMS) {
+    double a = speed(m[@"speed"], 1), b = speed(m[@"endSpeed"], a);
+    double offset = [clip[@"motion_offset_ms"] doubleValue];
+    double span = [clip[@"motion_span_ms"] doubleValue];
+    if (!CrimsonRetimed(m)) return ([clip[@"in_ms"] doubleValue] + localMS) / 1000.0;
+    // Project durations are stored in whole milliseconds (rounded down) and trim
+    // offsets are rounded up. Reconstruct the original frame boundaries before
+    // integrating a speed ramp. A 166 ms, 30 fps shot must reverse from frame 4.
+    double frameMS = 1000.0 / MAX(1, [clip[@"fps"] doubleValue]);
+    double ms = span > 0 ? span : [clip[@"len_ms"] doubleValue];
+    double len = MAX(1, ceil(ms / frameMS - 1e-8)) * frameMS;
+    double t = MIN(len, MAX(0, localMS + round(offset / frameMS) * frameMS));
+    if ([m[@"reverse"] isEqual:@YES]) t = MAX(0, len - t - frameMS);
+    return (MAX(0, [clip[@"in_ms"] doubleValue] - offset) + t * (a + (b - a) * t / (2 * len))) / 1000.0;
+}
+
+static NSString *string(id value) {
+    return [value isKindOfClass:NSString.class] ? value : @"";
+}
+
+NSDictionary *CrimsonClip(NSDictionary *shot) {
+    NSString *video = string(shot[@"video_path"]), *still = string(shot[@"image_path"]);
+    NSDictionary *m = object(shot[@"motion"]);
+    BOOL photo = still.length && ([shot[@"kind"] isEqual:@"media"] || [shot[@"kind"] isEqual:@"gemini_image"]) &&
+        !string(shot[@"headline"]).length && !string(shot[@"subheadline"]).length;
+    // Match motion_source in player.blood. Keep both choices for a live first edit or reset.
+    return @{@"path":photo && m.count ? still : video.length ? video : still, @"still":still,
+             @"original":photo ? still : @"", @"rendered":video,
+             @"motion_offset_ms":shot[@"motion_offset_ms"] ?: @0, @"motion_span_ms":shot[@"motion_span_ms"] ?: @0,
+             @"in_ms":shot[@"trim_in_ms"] ?: @0, @"len_ms":shot[@"duration_ms"] ?: @0,
+             @"fps":shot[@"fps"] ?: @30, @"motion":m};
+}
+
+// Core Image uses 203 nits for normalized HDR reference white. Prefer the measured maximum
+// (MaxCLL), then the mastering display peak. Unlabelled PQ can extend all the way to 10,000
+// nits. Assuming 1,000 there would clip highlights on higher-peak masters.
+static const double whiteNits = 203;
+static const double hlgPeak = 1000;
+static double pqPeak(CVPixelBufferRef pb) {
+    NSData *light = CFBridgingRelease(CVBufferCopyAttachment(pb, kCVImageBufferContentLightLevelInfoKey, NULL));
+    if ([light isKindOfClass:NSData.class] && light.length == 4) {
+        const uint8_t *bytes = light.bytes;
+        double peak = (bytes[0] << 8) | bytes[1];
+        if (peak >= whiteNits && peak <= 10000) return peak;
+    }
+    NSData *master = CFBridgingRelease(CVBufferCopyAttachment(pb, kCVImageBufferMasteringDisplayColorVolumeKey, NULL));
+    if ([master isKindOfClass:NSData.class] && master.length == 24) {
+        uint32_t peakBE;
+        [master getBytes:&peakBE range:NSMakeRange(16, 4)];
+        double peak = CFSwapInt32BigToHost(peakBE) / 10000.;
+        if (peak >= whiteNits && peak <= 10000) return peak;
+    }
+    return 10000;
+}
+
+static CIImage *toneMap(CIImage *image, double source, double target) {
+    if (target <= 0 || source <= target) return image;
+    CIFilter<CIToneMapHeadroom> *map = [CIFilter toneMapHeadroomFilter];
+    map.inputImage = image;
+    map.sourceHeadroom = source;
+    map.targetHeadroom = target;
+    return map.outputImage;
+}
+
+@interface CrimsonFrames ()
+@property(nonatomic) BOOL outputHLG;
+@end
+
+@implementation CrimsonFrames {
+    NSString *_path;
+    AVAssetReader *_reader;
+    AVAssetReaderTrackOutput *_output;
+    AVAssetTrack *_track;
+    AVURLAsset *_asset;
+    CIImage *_current, *_next, *_still;
+    double _time, _nextTime, _duration;
+    BOOL _hdr;
+    // A small window lets reverse play read each GOP forward, staying bounded even at UHD.
+    NSMutableArray<CIImage *> *_reverseFrames;
+    NSMutableArray<NSNumber *> *_reverseTimes;
+    NSUInteger _reverseCapacity;
+    OSType _decodeFormat;
+    CGAffineTransform _orientation;
+}
+
+- (void)reset {
+    [_reader cancelReading];
+    _reader = nil; _output = nil; _current = nil; _next = nil;
+    _time = -1; _nextTime = INFINITY;
+    _reverseTimes = nil; _reverseFrames = nil;
+}
+
+- (void)dealloc { [_reader cancelReading]; }
+
+- (void)open:(NSString *)path hdr:(BOOL)hdr {
+    if ([_path isEqual:path] && _hdr == hdr && !_error) return;
+    [self reset];
+    _hdr = hdr; _path = path; _error = nil; _sourceSize = CGSizeZero;
+    _still = nil; _track = nil; _asset = nil;
+    if (!path.length) return;
+    NSURL *url = [NSURL fileURLWithPath:path];
+    _asset = [AVURLAsset URLAssetWithURL:url options:@{AVURLAssetPreferPreciseDurationAndTimingKey:@YES}];
+    _track = [_asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
+    if (!_track) {
+        _still = [CIImage imageWithContentsOfURL:url options:@{kCIImageApplyOrientationProperty:@YES, kCIImageToneMapHDRtoSDR:@(!hdr), kCIImageExpandToHDR:@(hdr)}];
+        if (!_still) _error = [NSString stringWithFormat:@"Cannot read %@. Use a QuickTime-compatible video or image.", path.lastPathComponent];
+        if (hdr && _outputHLG) _still = toneMap(_still, _still.contentHeadroom, hlgPeak / whiteNits);
+        _sourceSize = _still ? _still.extent.size : CGSizeZero;
+        return;
+    }
+    _duration = CMTimeGetSeconds(CMTimeRangeGetEnd(_track.timeRange));
+    if (!isfinite(_duration) || _duration <= 0) _error = @"The video has no readable duration.";
+    _orientation = _track.preferredTransform;
+    _sourceSize = CGRectApplyAffineTransform((CGRect){CGPointZero, _track.naturalSize}, _orientation).size;
+    CMFormatDescriptionRef format = (__bridge CMFormatDescriptionRef)_track.formatDescriptions.firstObject;
+    OSType type = format ? CMFormatDescriptionGetMediaSubType(format) : 0;
+    BOOL alpha = [_track hasMediaCharacteristic:AVMediaCharacteristicContainsAlphaChannel] ||
+                 type == kCMVideoCodecType_AppleProRes4444 || type == kCMVideoCodecType_AppleProRes4444XQ;
+    BOOL prores422 = type == kCMVideoCodecType_AppleProRes422HQ || type == kCMVideoCodecType_AppleProRes422 ||
+                     type == kCMVideoCodecType_AppleProRes422LT || type == kCMVideoCodecType_AppleProRes422Proxy;
+    NSNumber *depth = format ? (__bridge NSNumber *)CMFormatDescriptionGetExtension(format,
+        kCMFormatDescriptionExtension_BitsPerComponent) : nil;
+    BOOL eight = [depth isKindOfClass:NSNumber.class] && depth.intValue == 8;
+    _decodeFormat = alpha ? kCVPixelFormatType_64RGBAHalf :
+        prores422 ? kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange :
+        eight ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
+    // Nine UHD half-float frames alone cost 570 MiB. Retain a shorter backwards
+    // window for large frames and account for the denser ProRes formats.
+    double bytes = _sourceSize.width * _sourceSize.height * (alpha ? 8 : prores422 ? 4 : eight ? 1.5 : 3);
+    _reverseCapacity = MAX(1, MIN(9, floor(160 * 1024 * 1024 / MAX(1, bytes))));
+}
+
+- (CIImage *)image:(CVPixelBufferRef)pb {
+    id tf = CFBridgingRelease(CVBufferCopyAttachment(pb, kCVImageBufferTransferFunctionKey, NULL));
+    id primaries = CFBridgingRelease(CVBufferCopyAttachment(pb, kCVImageBufferColorPrimariesKey, NULL));
+    BOOL pq = [tf isEqual:(id)kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ];
+    BOOL hlg = [tf isEqual:(id)kCVImageBufferTransferFunction_ITU_R_2100_HLG];
+    BOOL p3 = [primaries isEqual:(id)kCVImageBufferColorPrimaries_P3_D65];
+    BOOL rec709 = [primaries isEqual:(id)kCVImageBufferColorPrimaries_ITU_R_709_2];
+
+    // Always use matching profiles for decode and encode. The implicit Core Video Rec.709
+    // profile and CG's named Rec.709 space can apply different transfer curves on macOS.
+    CFStringRef name = NULL;
+    if (pq) name = p3 ? kCGColorSpaceDisplayP3_PQ : rec709 ? kCGColorSpaceITUR_709_PQ : kCGColorSpaceITUR_2100_PQ;
+    else if (hlg) name = p3 ? kCGColorSpaceDisplayP3_HLG : rec709 ? kCGColorSpaceITUR_709_HLG : kCGColorSpaceITUR_2100_HLG;
+    else if ((!primaries || rec709) && (!tf || [tf isEqual:(id)kCVImageBufferTransferFunction_ITU_R_709_2]))
+        name = kCGColorSpaceITUR_709;
+    NSMutableDictionary *options = [@{kCIImageToneMapHDRtoSDR:@NO} mutableCopy];
+    if (name) options[kCIImageColorSpace] = CFBridgingRelease(CGColorSpaceCreateWithName(name));
+    CIImage *image = [CIImage imageWithCVPixelBuffer:pb options:options];
+    if (pq || hlg) {
+        double target = !_hdr ? 1 : _outputHLG ? hlgPeak / whiteNits : 0;
+        if (target) image = toneMap(image, (pq ? pqPeak(pb) : hlgPeak) / whiteNits, target);
+    }
+    // An encoded frame may include padding or non-square pixels. Normalize its
+    // clean aperture before applying the track's top-down display transform.
+    CGRect clean = CVImageBufferGetCleanRect(pb);
+    CGSize display = CVImageBufferGetDisplaySize(pb);
+    if (!CGRectIsEmpty(clean) && display.width > 0 && display.height > 0 &&
+        CGRectContainsRect(image.extent, clean) && (!CGRectEqualToRect(clean, image.extent) || !CGSizeEqualToSize(clean.size, display))) {
+        CGAffineTransform resize = CGAffineTransformMakeScale(display.width / clean.size.width, display.height / clean.size.height);
+        image = [[image imageByCroppingToRect:clean] imageByApplyingTransform:
+            CGAffineTransformTranslate(resize, -clean.origin.x, -clean.origin.y)];
+    }
+    // Convert a top-down display transform to Core Image's lower-left coordinates.
+    CGAffineTransform t = _orientation;
+    if (!CGAffineTransformIsIdentity(t)) {
+        image = [image imageByApplyingTransform:CGAffineTransformMake(t.a, -t.b, -t.c, t.d, 0, 0)];
+        image = [image imageByApplyingTransform:CGAffineTransformMakeTranslation(-image.extent.origin.x, -image.extent.origin.y)];
+    }
+    if (image) _sourceSize = image.extent.size;
+    return image;
+}
+
+- (void)readNext {
+    _next = nil; _nextTime = INFINITY;
+    CMSampleBufferRef sample = [_output copyNextSampleBuffer];
+    if (sample) {
+        CVPixelBufferRef pb = CMSampleBufferGetImageBuffer(sample);
+        @try {
+            _nextTime = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample));
+            if (pb && isfinite(_nextTime)) _next = [self image:pb];
+            if (!_next) _error = @"A video frame could not be decoded.";
+        } @finally { CFRelease(sample); }
+    }
+    if (_reader.status == AVAssetReaderStatusFailed) _error = _reader.error.localizedDescription ?: @"Video decoding failed.";
+}
+
+- (void)startAt:(double)t {
+    [self reset];
+    NSError *error = nil;
+    _reader = [[AVAssetReader alloc] initWithAsset:_asset error:&error];
+    if (!_reader) { _error = error.localizedDescription ?: @"Cannot open video."; return; }
+    _output = [[AVAssetReaderTrackOutput alloc] initWithTrack:_track outputSettings:@{(id)kCVPixelBufferPixelFormatTypeKey:@(_decodeFormat),
+        (id)kCVPixelBufferIOSurfacePropertiesKey:@{}}];
+    _output.alwaysCopiesSampleData = NO;
+    if (![_reader canAddOutput:_output]) { _error = @"Cannot decode this source format."; return; }
+    [_reader addOutput:_output];
+    if (t > 0) _reader.timeRange = CMTimeRangeMake(CMTimeMakeWithSeconds(t, 60000), kCMTimePositiveInfinity);
+    if (![_reader startReading]) { _error = _reader.error.localizedDescription ?: @"Cannot start video decoder."; return; }
+    [self readNext];
+}
+
+- (CIImage *)frame:(double)seconds reverse:(BOOL)back {
+    if (_error || !_track) return _still;
+    double t = MAX(0, MIN(seconds, _duration - .00001));
+    if (back && _reverseTimes.count && t >= _reverseTimes.firstObject.doubleValue && t <= _time) {
+        for (NSInteger i = (NSInteger)_reverseTimes.count - 1; i >= 0; --i)
+            if (_reverseTimes[i].doubleValue <= t + .000001) return _reverseFrames[i];
+    }
+    if (!_reader || t + .000001 < _time || (_next && t >= _nextTime && t > _time + 1.5)) {
+        // Sparse screen captures can pause between samples for seconds. Widen
+        // a seek until it includes the frame under the playhead, instead of
+        // displaying the next change early or decoding a long video from zero.
+        double preroll = back ? MAX(1, _reverseCapacity - 1) / MAX(_track.nominalFrameRate, 24) : .08;
+        for (;;) {
+            double begin = MAX(0, t - preroll);
+            [self startAt:begin];
+            if (_error || begin == 0 || (_next && _nextTime <= t + .000001)) break;
+            preroll *= 4;
+        }
+        if (back) { _reverseTimes = [NSMutableArray new]; _reverseFrames = [NSMutableArray new]; }
+    }
+    while (_next && (!_current || _nextTime <= t + .000001)) {
+        @autoreleasepool {
+            _current = _next; _time = _nextTime;
+            if (back) {
+                if (_reverseTimes.count >= _reverseCapacity) { [_reverseTimes removeObjectAtIndex:0]; [_reverseFrames removeObjectAtIndex:0]; }
+                [_reverseTimes addObject:@(_time)]; [_reverseFrames addObject:_current];
+            }
+            [self readNext];
+        }
+    }
+    if (!_current && !_error) _error = [NSString stringWithFormat:@"No video frames in %@.", _path.lastPathComponent];
+    return _current;
+}
+
+- (CIImage *)picture:(NSDictionary *)clip layers:(NSArray *)layers size:(CGSize)size
+               local:(double)localMS global:(double)globalMS hdr:(BOOL)hdr
+               alpha:(BOOL)alpha graphicsOnly:(BOOL)graphicsOnly {
+    NSDictionary *m = object(clip[@"motion"]);
+    NSString *path = clip[@"path"];
+    if (![path isKindOfClass:NSString.class] || !path.length) path = clip[@"still"];
+    if (![path isKindOfClass:NSString.class] || graphicsOnly) path = @"";
+    [self open:path hdr:hdr];
+    CIImage *source = [self frame:sourceTime(clip, m, localMS) reverse:[m[@"reverse"] isEqual:@YES]];
+    return CrimsonComposite(source, size, graphicsOnly ? @{} : m, layers, localMS + [clip[@"motion_offset_ms"] doubleValue], globalMS, alpha || graphicsOnly);
+}
+
+- (NSDictionary *)preview:(NSDictionary *)request clip:(NSDictionary *)clip {
+    double w = [request[@"width"] doubleValue], h = [request[@"height"] doubleValue];
+    if (!isfinite(w) || !isfinite(h) || w < 1 || h < 1 || w > 2048 || h > 2048) return @{@"error":@"Choose a preview up to 2048 pixels."};
+    NSMutableDictionary *c = [clip mutableCopy];
+    c[@"motion"] = object(request[@"motion"] ?: clip[@"motion"]);
+    if ([clip[@"original"] length]) c[@"path"] = [c[@"motion"] count] ? clip[@"original"] : clip[@"rendered"];
+    double local = [request[@"localMS"] doubleValue], global = [request[@"timeMS"] doubleValue];
+    double frameMS = 1000.0 / MAX(1, [clip[@"fps"] doubleValue]);
+    double nearest = round(local / frameMS) * frameMS;
+    if (fabs(local - nearest) < 1) local = nearest;
+    CIImage *picture = [self picture:c layers:request[@"layers"] ?: @[] size:CGSizeMake(round(w),round(h))
+                                 local:local global:global hdr:NO alpha:NO graphicsOnly:NO];
+    if (!picture) return @{@"error":_error ?: @"The frame could not be drawn."};
+    CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (!srgb) return @{@"error":@"Cannot create the preview color space."};
+    NSData *jpeg = [CrimsonContext() JPEGRepresentationOfImage:picture colorSpace:srgb options:@{(id)kCGImageDestinationLossyCompressionQuality:@.86}];
+    CGColorSpaceRelease(srgb);
+    if (!jpeg) return @{@"error":@"The preview could not be encoded."};
+    return @{@"sourceWidth":@(_sourceSize.width ?: w), @"sourceHeight":@(_sourceSize.height ?: h),
+             @"dataURL":[@"data:image/jpeg;base64," stringByAppendingString:[jpeg base64EncodedStringWithOptions:0]],
+             @"note":_error ?: (_path.length ? @"" : @"Make this clip to see the picture.")};
+}
+@end
+
+/// Only carry mastering metadata across an ungraded, unaltered PQ source. Once a layer,
+/// grade, crop or cut changes the program, the old light measurements no longer describe it.
+/// Never invent display coordinates or MaxCLL/MaxFALL for a composition.
+static void carryHDR10(NSMutableDictionary *compression, NSDictionary *plan) {
+    NSArray *clips = plan[@"clips"];
+    if (clips.count != 1 || [plan[@"layers"] count] || [plan[@"delivery"][@"graphics_only"] boolValue]) return;
+    NSDictionary *clip = clips.firstObject;
+    NSString *path = string(clip[@"path"]);
+    if (!path.length || object(clip[@"motion"]).count || [clip[@"in_ms"] doubleValue] != 0) return;
+    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:path] options:nil];
+    AVAssetTrack *track = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
+    CMFormatDescriptionRef format = (__bridge CMFormatDescriptionRef)track.formatDescriptions.firstObject;
+    if (!format) return;
+    NSDictionary *ext = (__bridge NSDictionary *)CMFormatDescriptionGetExtensions(format);
+    if (![ext[(id)kCMFormatDescriptionExtension_TransferFunction] isEqual:(id)kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ] ||
+        ![ext[(id)kCMFormatDescriptionExtension_ColorPrimaries] isEqual:(id)kCVImageBufferColorPrimaries_ITU_R_2020]) return;
+    NSData *display = ext[(id)kCMFormatDescriptionExtension_MasteringDisplayColorVolume];
+    if ([display isKindOfClass:NSData.class] && display.length == 24)
+        compression[(id)kVTCompressionPropertyKey_MasteringDisplayColorVolume] = display;
+    CGSize natural = CGRectApplyAffineTransform((CGRect){CGPointZero, track.naturalSize}, track.preferredTransform).size;
+    double seconds = [plan[@"frames"] doubleValue] / [plan[@"fps"] doubleValue];
+    if (natural.width != [plan[@"width"] doubleValue] || natural.height != [plan[@"height"] doubleValue] ||
+        fabs(CMTimeGetSeconds(track.timeRange.duration) - seconds) > .001 ||
+        fabs(track.nominalFrameRate - [plan[@"num"] doubleValue] / [plan[@"den"] doubleValue]) > .001) return;
+    NSData *light = ext[(id)kCMFormatDescriptionExtension_ContentLightLevelInfo];
+    if ([light isKindOfClass:NSData.class] && light.length == 4)
+        compression[(id)kVTCompressionPropertyKey_ContentLightLevelInfo] = light;
+}
+
+// The adaptor normally infers the final sample duration from its neighbour. With
+// only one picture there is no neighbour, so pass the exact duration explicitly.
+static BOOL appendSingle(AVAssetWriterInput *input, CVPixelBufferRef buffer, CMTime duration) {
+    CMVideoFormatDescriptionRef description = NULL;
+    CMSampleBufferRef frame = NULL;
+    CMSampleTimingInfo timing = {duration, kCMTimeZero, kCMTimeInvalid};
+    if (CMVideoFormatDescriptionCreateForImageBuffer(NULL, buffer, &description) != noErr) return NO;
+    @try {
+        if (CMSampleBufferCreateReadyWithImageBuffer(NULL, buffer, description, &timing, &frame) != noErr) return NO;
+        return [input appendSampleBuffer:frame];
+    } @finally {
+        if (frame) CFRelease(frame);
+        CFRelease(description);
+    }
+}
+
+static NSString *encodeVideo(NSDictionary *plan) {
+    NSDictionary *settings = plan[@"delivery"];
+    int width = [plan[@"width"] intValue], height = [plan[@"height"] intValue];
+    int fps = [plan[@"fps"] intValue], num = [plan[@"num"] intValue], den = [plan[@"den"] intValue];
+    int64_t frames = [plan[@"frames"] longLongValue];
+    NSString *color = settings[@"color"], *codec = settings[@"codec"];
+    BOOL pq = [color isEqual:@"pq"], hlg = [color isEqual:@"hlg"], hdr = pq || hlg;
+    BOOL png = [codec isEqual:@"png"], h264 = [codec isEqual:@"h264"], hevc = [codec isEqual:@"hevc"];
+    BOOL rgba = [codec isEqual:@"prores4444"];
+    BOOL alpha = [settings[@"alpha"] boolValue] || [settings[@"graphics_only"] boolValue];
+    CIContext *context = rgba && alpha ? straightContext() : CrimsonContext();
+    if (!context) return @"Core Image is unavailable. Check that macOS can access the GPU.";
+    NSArray *clips = plan[@"clips"];
+    if (!clips.count || width < 2 || height < 2 || fps < 1 || num < 1 || den < 1 || frames < 1)
+        return @"No frames to encode.";
+    CGSize size = CGSizeMake(width, height);
+    int64_t count = MAX(1, llround((double)frames * num / (fps * den)));
+    NSURL *out = [NSURL fileURLWithPath:plan[@"path"]];
+    NSError *err = nil;
+    AVAssetWriter *writer = nil;
+    AVAssetWriterInput *input = nil;
+    AVAssetWriterInputPixelBufferAdaptor *adaptor = nil;
+    NSString *primaries = hdr ? AVVideoColorPrimaries_ITU_R_2020 : AVVideoColorPrimaries_ITU_R_709_2;
+    NSString *transfer = pq ? AVVideoTransferFunction_SMPTE_ST_2084_PQ : hlg ? AVVideoTransferFunction_ITU_R_2100_HLG : AVVideoTransferFunction_ITU_R_709_2;
+    NSString *matrix = hdr ? AVVideoYCbCrMatrix_ITU_R_2020 : AVVideoYCbCrMatrix_ITU_R_709_2;
+    NSDictionary *tags = @{AVVideoColorPrimariesKey:primaries, AVVideoTransferFunctionKey:transfer, AVVideoYCbCrMatrixKey:matrix};
+    if (png) {
+        if (![NSFileManager.defaultManager createDirectoryAtURL:out withIntermediateDirectories:NO attributes:nil error:&err])
+            return err.localizedDescription;
+    } else {
+        writer = [[AVAssetWriter alloc] initWithURL:out fileType:AVFileTypeQuickTimeMovie error:&err];
+        if (!writer) return err.localizedDescription ?: @"Could not create the output file.";
+        AVVideoCodecType format = hevc ? AVVideoCodecTypeHEVC : h264 ? AVVideoCodecTypeH264 :
+                                  rgba ? AVVideoCodecTypeAppleProRes4444 : AVVideoCodecTypeAppleProRes422HQ;
+        NSMutableDictionary *video = [@{AVVideoCodecKey:format, AVVideoWidthKey:@(width), AVVideoHeightKey:@(height),
+                                          AVVideoColorPropertiesKey:tags} mutableCopy];
+        if (hevc || h264) {
+            double bpp = [@{@"draft":@.042,@"standard":@.085,@"high":@.16,@"maximum":@.32}[settings[@"quality"]] doubleValue];
+            double rate = (double)num / den;
+            double target = [settings[@"mbps"] doubleValue] * 1000000;
+            if (!target) target = MIN(250000000, MAX(500000, round(width * height * rate * bpp * (hevc ? .75 : 1))));
+            NSString *profile = h264 ? AVVideoProfileLevelH264HighAutoLevel : (__bridge NSString *)kVTProfileLevel_HEVC_Main10_AutoLevel;
+            NSMutableDictionary *compression = [@{AVVideoAverageBitRateKey:@((NSInteger)target), AVVideoProfileLevelKey:profile,
+                AVVideoExpectedSourceFrameRateKey:@(rate), AVVideoMaxKeyFrameIntervalDurationKey:@2} mutableCopy];
+            // Very short movies can leave reordered samples with DTS later than
+            // PTS, causing a copy-only mux to drop frames. Keep those in display order.
+            if (count < 6) compression[AVVideoAllowFrameReorderingKey] = @NO;
+            if (hevc && pq) carryHDR10(compression, plan);
+            video[AVVideoCompressionPropertiesKey] = compression;
+        }
+        if (![writer canApplyOutputSettings:video forMediaType:AVMediaTypeVideo])
+            return @"This Mac cannot encode the chosen format at this size. Try HEVC, or reduce the dimensions.";
+        input = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo outputSettings:video];
+        writer.movieTimeScale = num;
+        input.mediaTimeScale = num;
+        OSType pixel = rgba ? kCVPixelFormatType_64RGBAHalf : h264 ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange :
+            hevc ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange;
+        adaptor = [AVAssetWriterInputPixelBufferAdaptor assetWriterInputPixelBufferAdaptorWithAssetWriterInput:input
+            sourcePixelBufferAttributes:@{(id)kCVPixelBufferPixelFormatTypeKey:@(pixel), (id)kCVPixelBufferWidthKey:@(width),
+                                          (id)kCVPixelBufferHeightKey:@(height), (id)kCVPixelBufferIOSurfacePropertiesKey:@{},
+                                          (id)kCVPixelBufferMetalCompatibilityKey:@YES}];
+        if (![writer canAddInput:input]) return @"Cannot add this codec to the movie.";
+        [writer addInput:input];
+        if (![writer startWriting]) return writer.error.localizedDescription ?: @"Could not start the encoder.";
+        [writer startSessionAtSourceTime:kCMTimeZero];
+    }
+    id outputColor = CFBridgingRelease(CGColorSpaceCreateWithName(pq ? kCGColorSpaceITUR_2100_PQ :
+        hlg ? kCGColorSpaceITUR_2100_HLG : png ? kCGColorSpaceSRGB : kCGColorSpaceITUR_709));
+    if (!outputColor) { [writer cancelWriting]; return @"Cannot create the export color space."; }
+    CrimsonFrames *reader = [CrimsonFrames new];
+    reader.outputHLG = hlg;
+    NSUInteger index = 0;
+    int64_t start = 0;
+    for (int64_t i = 0; i < count; i++) @autoreleasepool {
+        double projectFrame = (double)i * den * fps / num;
+        while (index + 1 < clips.count && projectFrame >= start + [clips[index][@"frames"] longLongValue])
+            start += [clips[index++][@"frames"] longLongValue];
+        CIImage *picture = [reader picture:clips[index] layers:plan[@"layers"] size:size
+            local:(projectFrame - start) * 1000 / fps global:projectFrame * 1000 / fps hdr:hdr
+            alpha:[settings[@"alpha"] boolValue] graphicsOnly:[settings[@"graphics_only"] boolValue]];
+        if (reader.error || !picture) {
+            [writer cancelWriting];
+            return reader.error ?: @"Failed to draw a frame.";
+        }
+        if (png) {
+            NSString *file = [NSString stringWithFormat:@"frame-%07lld.png", i+1];
+            if (![context writePNGRepresentationOfImage:picture toURL:[out URLByAppendingPathComponent:file]
+                 format:kCIFormatRGBA16 colorSpace:(__bridge CGColorSpaceRef)outputColor options:@{} error:&err])
+                return err.localizedDescription ?: @"Could not save PNG frame.";
+        } else {
+            // Backpressure matters at 4K. Never let unconsumed decoded frames accumulate.
+            NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 60;
+            while (!input.readyForMoreMediaData && writer.status == AVAssetWriterStatusWriting &&
+                   NSProcessInfo.processInfo.systemUptime < deadline) [NSThread sleepForTimeInterval:.002];
+            if (writer.status != AVAssetWriterStatusWriting || !input.readyForMoreMediaData) {
+                NSString *error = writer.error.localizedDescription ?: @"The video encoder stopped accepting frames.";
+                [writer cancelWriting];
+                return error;
+            }
+            CVPixelBufferRef buffer = NULL;
+            if (!adaptor.pixelBufferPool || CVPixelBufferPoolCreatePixelBuffer(NULL, adaptor.pixelBufferPool, &buffer) != kCVReturnSuccess) {
+                [writer cancelWriting];
+                return @"Could not allocate a video frame. Try a smaller output.";
+            }
+            BOOL written = NO;
+            @try {
+                CVBufferSetAttachment(buffer, kCVImageBufferColorPrimariesKey, (__bridge CFStringRef)primaries, kCVAttachmentMode_ShouldPropagate);
+                CVBufferSetAttachment(buffer, kCVImageBufferTransferFunctionKey, (__bridge CFStringRef)transfer, kCVAttachmentMode_ShouldPropagate);
+                if (!rgba) CVBufferSetAttachment(buffer, kCVImageBufferYCbCrMatrixKey, (__bridge CFStringRef)matrix, kCVAttachmentMode_ShouldPropagate);
+                if (rgba && alpha) CVBufferSetAttachment(buffer, kCVImageBufferAlphaChannelModeKey, kCVImageBufferAlphaChannelMode_StraightAlpha, kCVAttachmentMode_ShouldPropagate);
+                [context render:picture toCVPixelBuffer:buffer bounds:(CGRect){CGPointZero, size} colorSpace:(__bridge CGColorSpaceRef)outputColor];
+                written = count == 1 ? appendSingle(input, buffer, CMTimeMake(den, num)) :
+                    [adaptor appendPixelBuffer:buffer withPresentationTime:CMTimeMake(i * den, num)];
+            } @finally { CVPixelBufferRelease(buffer); }
+            if (!written) {
+                NSString *error = writer.error.localizedDescription ?: @"Unable to encode video frame.";
+                [writer cancelWriting];
+                return error;
+            }
+        }
+        if ([plan[@"live"] boolValue] && (i % 6 == 0 || i + 1 == count)) {
+            printf("frame=%lld\n", (i + 1) * frames / count);
+            fflush(stdout);
+        }
+    }
+    if (png) return nil;
+    [writer endSessionAtSourceTime:CMTimeMake(count * den, num)];
+    [input markAsFinished];
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    [writer finishWritingWithCompletionHandler:^{ dispatch_semaphore_signal(done); }];
+    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_SEC)) != 0) {
+        [writer cancelWriting];
+        return @"The encoder did not finish writing the file.";
+    }
+    return writer.status == AVAssetWriterStatusCompleted ? nil : writer.error.localizedDescription ?: @"Video encode failed.";
+}
+
+static uint64_t reply(NSData *data, uint8_t *dst, size_t cap) {
+    size_t n = MIN(data.length, cap);
+    if (n) memcpy(dst, data.bytes, n);
+    return n;
+}
+
+uint64_t crimson_av_encode(const uint8_t *plan, size_t n, uint8_t *dst, size_t cap) {
+    @autoreleasepool {
+        NSString *error;
+        @try {
+            NSDictionary *spec = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:plan length:n] options:0 error:nil];
+            error = spec ? encodeVideo(spec) : @"Invalid delivery settings.";
+        } @catch (NSException *e) { error = e.reason ?: @"Export failed."; }
+        return reply([error dataUsingEncoding:NSUTF8StringEncoding], dst, cap);
+    }
+}
+
+// Browser previews use a single serial exchange. Keep the decoder between adjacent frames.
+uint64_t crimson_av_preview(const uint8_t *json, size_t n, uint8_t *dst, size_t cap) {
+    @autoreleasepool {
+        static CrimsonFrames *reader;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{ reader = [CrimsonFrames new]; });
+        NSDictionary *result;
+        @try {
+            NSDictionary *p = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:json length:n] options:0 error:nil];
+            @synchronized (reader) { result = [reader preview:p[@"request"] clip:p[@"clip"]]; }
+        } @catch (NSException *e) { result = @{@"error":e.reason ?: @"Preview failed."}; }
+        NSData *data = [NSJSONSerialization dataWithJSONObject:result options:0 error:nil];
+        if (data.length > cap) data = [@"{\"error\":\"Reduce preview size.\"}" dataUsingEncoding:NSUTF8StringEncoding];
+        return reply(data, dst, cap);
+    }
+}

@@ -3,6 +3,11 @@ namespace dxd_crimson
 priv const R_INDEX: u32 = 1
 priv const R_STYLES: u32 = 2
 priv const R_APP_JS: u32 = 3
+priv const R_MOTION: u32 = 4
+priv const R_OUTPUT: u32 = 5
+priv const R_PREVIEW: u32 = 6
+priv const R_IMAGE: u32 = 7
+priv const R_MODELS: u32 = 8
 priv const R_HEALTH: u32 = 10
 priv const R_PROJECTS_LIST: u32 = 11
 priv const R_PROJECTS_CREATE: u32 = 12
@@ -18,6 +23,8 @@ priv const R_RENDER_ALL: u32 = 31
 priv const R_ASSEMBLE: u32 = 32
 priv const R_RESOLVE_SYNC: u32 = 33
 priv const R_OPENCODE: u32 = 34
+priv const R_SEQUENCE: u32 = 41
+priv const R_ESTIMATE: u32 = 42
 priv const R_MEDIA: u32 = 40
 
 @derive(std.Json)
@@ -59,6 +66,7 @@ priv struct ShotInputReq {
     pub transition: str = "cut",
     pub transition_ms: u64 = 0,
     pub camera_motion: str = "zoom_in",
+    pub motion: std.json.Value = .Null,
     pub status: str = "draft",
 }
 
@@ -85,6 +93,9 @@ priv struct RenderOptsReq {
 
 @derive(std.Json)
 priv struct AssembleReq {
+    pub make: bool = false,
+    pub preview: bool = false,
+    pub deliveries: Vec<Delivery> = [],
     pub aspect: str = "",
 }
 
@@ -123,20 +134,15 @@ priv fn mime_for_filename(name: str) -> str {
     else if name.ends_with(".mp3") { "audio/mpeg" }
     else if name.ends_with(".wav") { "audio/wav" }
     else if name.ends_with(".fcpxml") || name.ends_with(".xml") { "application/xml; charset=utf-8" }
+    else if name.ends_with(".srt") { "application/x-subrip" }
     else if name.ends_with(".edl") { "text/plain; charset=utf-8" }
     else { "application/octet-stream" }
 }
 
 priv fn serve_media_response(path: str, ct: str, range_hdr: Option<str>, sandbox_media: bool) -> http.Response needs { std.sys.Fs } {
-    let bytes: Option<Vec<u8>> = try {
-        .Some(std.sys.Fs.read(path)?)
-    } catch {
-        std.sys.IoError { .. } => .None,
-    }
-    let .Some(data) = bytes else {
-        return http.Response.error_json(404u16, "not_found", "file not found: $path")
-    }
-    let total = data.len()
+    let .Ok(file) = try std.sys.Fs.lstat(path) else { return http.Response.error_json(404u16, "not_found", "File not found") }
+    if file.kind != .File { return http.Response.error_json(404u16, "not_found", "File not found") }
+    let total = file.len
     if range_hdr is .Some(rh) {
         let trimmed = rh.trim()
         if trimmed.starts_with("bytes=") && total > 0 {
@@ -159,7 +165,10 @@ priv fn serve_media_response(path: str, ct: str, range_hdr: Option<str>, sandbox
                     if parsed_e >= total { total - 1 } else { parsed_e }
                 }
                 if start_ok && start <= end && start < total {
-                    let slice_vec = data.slice(start, end + 1)
+                    let end = std.num.min(end, start + 4_194_303)
+                    let .Some(slice_vec) = media_read(path, file, start, end - start + 1) else {
+                        return http.Response.error_json(409u16, "changed_file", "Reopen the updated export.")
+                    }
                     let r1 = http.Response.bytes(206u16, move slice_vec)
                     let r2 = http.Response.with_content_type(move r1, ct)
                     let r3 = http.Response.with_header(move r2, "Accept-Ranges", "bytes")
@@ -174,6 +183,10 @@ priv fn serve_media_response(path: str, ct: str, range_hdr: Option<str>, sandbox
                 }
             }
         }
+        return http.Response.with_header(http.Response.status(416u16), "Content-Range", "bytes */$total")
+    }
+    let .Some(data) = media_read(path, file, 0, total) else {
+        return http.Response.error_json(404u16, "not_found", "Cannot open this file.")
     }
     let resp = http.Response.bytes(200u16, move data)
     let resp2 = http.Response.with_content_type(move resp, ct)
@@ -246,7 +259,7 @@ priv fn err_resp(err: CrimsonError) -> http.Response {
         409u16
     } else if err.code == "forbidden_script_path" || err.code == "forbidden_image_path" || err.code == "forbidden_bucket" {
         403u16
-    } else if err.code == "invalid_id" || err.code == "invalid_shot_id" || err.code == "invalid_path" || err.code == "invalid_json" || err.code == "empty_prompt" || err.code == "openai_blocked" {
+    } else if err.code.starts_with("invalid_") || err.code.starts_with("bad_") || err.code.starts_with("empty_") || err.code.starts_with("unsupported_") {
         400u16
     } else {
         500u16
@@ -254,12 +267,29 @@ priv fn err_resp(err: CrimsonError) -> http.Response {
     http.Response.error_json(status, err.code, err.message)
 }
 
-priv layer StudioExchange(work_root: str, repo_root: str, port: u16): http.Exchange needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+priv layer StudioExchange(work_root: str, repo_root: str, port: u16): http.Exchange needs { Av, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let downloads: std.sync.Mutex<Downloads> = new_downloads()
+
+    fn pull(meta: http.RequestMeta, _flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        next_chunk(downloads, meta.request_id, mut out)
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        std.sync.Mutex.with<Downloads, ()>(downloads, |mut state: Downloads| {
+            let _ = state.streams.remove(meta.request_id)
+        })
+    }
+
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(http.Method.Get, "/", R_INDEX)?
         b.add(http.Method.Get, "/styles.css", R_STYLES)?
         b.add(http.Method.Get, "/app.js", R_APP_JS)?
+        b.add(http.Method.Get, "/motion/{file}", R_MOTION)?
+        b.add(http.Method.Get, "/output/{file}", R_OUTPUT)?
+        b.add(http.Method.Post, "/api/projects/{id}/preview", R_PREVIEW)?
+        b.add(http.Method.Post, "/api/projects/{id}/motion-image", R_IMAGE)?
 
+        b.add(http.Method.Post, "/api/models", R_MODELS)?
         b.add(http.Method.Get, "/api/health", R_HEALTH)?
         b.add(http.Method.Get, "/api/projects", R_PROJECTS_LIST)?
         b.add(http.Method.Post, "/api/projects", R_PROJECTS_CREATE)?
@@ -278,7 +308,9 @@ priv layer StudioExchange(work_root: str, repo_root: str, port: u16): http.Excha
         b.add(http.Method.Post, "/api/projects/{id}/resolve/sync", R_RESOLVE_SYNC)?
         b.add(http.Method.Post, "/api/projects/{id}/opencode", R_OPENCODE)?
 
+        b.add(http.Method.Get, "/api/projects/{id}/estimate", R_ESTIMATE)?
         b.add(http.Method.Get, "/api/projects/{id}/media/{bucket}/{filename}", R_MEDIA)?
+        b.add(http.Method.Get, "/api/projects/{id}/media/{bucket}/{filename}/{frame}", R_SEQUENCE)?
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -306,6 +338,32 @@ priv layer StudioExchange(work_root: str, repo_root: str, port: u16): http.Excha
             serve_file_response(std.path.join(repo_root, "web/styles.css"), "text/css; charset=utf-8")
         } else if rid == R_APP_JS {
             serve_file_response(std.path.join(repo_root, "web/app.js"), "application/javascript; charset=utf-8")
+        } else if rid == R_MOTION || rid == R_OUTPUT {
+            let file = req.param(0) ?? ""
+            let area = if rid == R_MOTION { "motion" } else { "output" }
+            if "index.html style.css editor.js model.js imports.js output.js".split(" ").contains(file) {
+                serve_file_response(std.path.join(repo_root, "web/$area/$file"), mime_for_filename(file))
+            } else { http.Response.error_json(404u16, "not_found", "Unknown editor resource") }
+        } else if rid == R_PREVIEW || rid == R_IMAGE {
+            let pid = req.param(0) ?? ""
+            let text = body_str_of(req)
+            let action: Result<std.json.Value, CrimsonError> = try {
+                let p = load_project(work_root, pid)?
+                let assets = project_subdir(work_root, pid, "assets")?
+                let data = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => fail crimson_err("bad_request", "Invalid editor message.") }
+                if rid == R_PREVIEW { browser_frame(p, data, assets)? } else { browser_image(data, assets)? }
+            }
+            match action {
+                .Ok(reply) => http.Response.json(200u16, reply),
+                .Err(e) => err_resp(e),
+            }
+        } else if rid == R_ESTIMATE {
+            match (try load_project(work_root, req.param(0) ?? "")) {
+                .Ok(p) => http.Response.json(200u16, estimate_project(p)),
+                .Err(e) => err_resp(e),
+            }
+        } else if rid == R_MODELS {
+            http.Response.json(200u16, model_catalog())
         } else if rid == R_HEALTH {
             http.Response.json(200u16, run_doctor())
         } else if rid == R_PROJECTS_LIST {
@@ -341,7 +399,11 @@ priv layer StudioExchange(work_root: str, repo_root: str, port: u16): http.Excha
             match decoded {
                 .Ok(proj) => {
                     proj.id = pid
-                    match (try save_project(work_root, move proj)) {
+                    let checked: Result<Project, CrimsonError> = try {
+                        validate_providers(proj.provider)?
+                        save_project(work_root, move proj)?
+                    }
+                    match move checked {
                         .Ok(saved) => {
                             let tl = compute_timeline(saved)
                             http.Response.json(200u16, ProjectEnvelope { project: move saved, timeline: move tl })
@@ -390,6 +452,7 @@ priv layer StudioExchange(work_root: str, repo_root: str, port: u16): http.Excha
                     transition: inp.transition,
                     transition_ms: inp.transition_ms,
                     camera_motion: inp.camera_motion,
+                    motion: inp.motion,
                     status: "draft",
                 }
                 p.shots.push(move sh)
@@ -482,7 +545,7 @@ priv layer StudioExchange(work_root: str, repo_root: str, port: u16): http.Excha
                 if pr.via == "opencode" {
                     let size = if pr.shot_count == 0 { "" } else { "${pr.shot_count}-shot " }
                     let dir_prompt = "Plan a ${size}marketing storyboard for this project based on the brief: ${brief}. Update project.json shots directly using crimson MCP tools or editing the project file."
-                    let oc = opencode_direct_project(work_root, repo_root, p, dir_prompt, "")?
+                    let oc = opencode_direct_project(work_root, repo_root, p, dir_prompt, p.provider.opencode_model)?
                     let reloaded = load_project(work_root, pid)?
                     let tl = compute_timeline(reloaded)
                     PlanResp { ok: oc.ok, project: move reloaded, timeline: move tl, log: "${oc.log}\n${oc.output}" }
@@ -534,7 +597,19 @@ priv layer StudioExchange(work_root: str, repo_root: str, port: u16): http.Excha
             let action: Result<AssembleResp, CrimsonError> = try {
                 let opts = parse_json_or_default<AssembleReq>(txt, AssembleReq {})?
                 let p = load_project(work_root, pid)?
-                let (saved, asm_log) = ffmpeg_assemble_project(work_root, repo_root, move p, opts.aspect)?
+                if !opts.deliveries.is_empty() { validate_batch(opts.deliveries, p.format)? }
+                if opts.make && opts.deliveries.any(|d| !d.graphics_only) {
+                    resolve_media_lengths(mut p)
+                    let clips = shots_to_render(p, opts.preview)
+                    for sid in clips {
+                        let result = render_single_shot(work_root, repo_root, move p, sid, opts.preview)?
+                        if !result.ok { fail crimson_err("render_failed", result.log) }
+                        p = result.project
+                    }
+                }
+                let (saved, asm_log) = if opts.deliveries.is_empty() {
+                    ffmpeg_assemble_project(work_root, repo_root, move p, opts.aspect)?
+                } else { save_versions(work_root, repo_root, move p, opts.deliveries)? }
                 let master = saved.exports.master_mp4.clone()
                 let sheet = saved.exports.contact_sheet.clone()
                 AssembleResp { ok: true, project: move saved, master_mp4: master, contact_sheet: sheet, log: asm_log }
@@ -568,10 +643,11 @@ priv layer StudioExchange(work_root: str, repo_root: str, port: u16): http.Excha
                 .Ok(r) => http.Response.json(200u16, r),
                 .Err(e) => err_resp(e),
             }
-        } else if rid == R_MEDIA {
+        } else if rid == R_MEDIA || rid == R_SEQUENCE {
             let pid = req.param(0) ?? ""
             let bucket = req.param(1) ?? ""
-            let raw_fname = req.param(2) ?? ""
+            let raw_fname = req.param(if rid == R_SEQUENCE { 3 } else { 2 }) ?? ""
+            let folder = if rid == R_SEQUENCE { percent_decode_str(req.param(2) ?? "") ?? "" } else { "" }
             if bucket != "assets" && bucket != "renders" && bucket != "exports" {
                 http.Response.error_json(403u16, "forbidden_bucket", "Media bucket must be assets, renders, or exports")
             } else {
@@ -579,13 +655,21 @@ priv layer StudioExchange(work_root: str, repo_root: str, port: u16): http.Excha
                 match decoded_res {
                     .Err(e) => err_resp(e),
                     .Ok(fname) => {
-                        if !is_safe_segment(pid) || !is_safe_segment(fname) {
+                        let bad_frame = rid == R_SEQUENCE && (bucket != "exports" || !is_safe_segment(folder) || !fname.starts_with("frame-") || !fname.ends_with(".png"))
+                        if bad_frame || !is_safe_segment(pid) || !is_safe_segment(fname) {
                             http.Response.error_json(400u16, "invalid_path", "Invalid media path")
                         } else {
                             match (try project_subdir(work_root, pid, bucket)) {
                                 .Ok(dir) => {
-                                    let fpath = std.path.join(dir, fname)
-                                    serve_media_response(fpath, mime_for_filename(fname), req.header("Range"), true)
+                                    let base = if rid == R_SEQUENCE { std.path.join(dir, folder) } else { dir.clone() }
+                                    let fpath = std.path.join(base, fname)
+                                    if is_within_dir(fpath, dir) {
+                                        let range = req.header("Range")
+                                        if range.is_none() && (try std.sys.Fs.lstat(fpath)) is .Ok(file) && file.kind == .File && file.len > 2_097_152 {
+                                            return stream_media(downloads, meta.request_id, fpath, file, mime_for_filename(fname))
+                                        }
+                                        serve_media_response(fpath, mime_for_filename(fname), range, true)
+                                    } else { http.Response.error_json(404u16, "not_found", "Media file not found.") }
                                 },
                                 .Err(e) => err_resp(e),
                             }
@@ -607,11 +691,12 @@ pub fn run_studio_server(
     repo_root: str,
     port: u16,
     open_browser: bool,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { CrimsonError } {
+) needs { Av, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { CrimsonError } {
     let cfg = http.ServerConfig {
         addr: http.LOOPBACK,
         port,
         max_conns: 128,
+        config: http.Config { max_body: 16_777_216 },
     }
     let (srv, handle) = try {
         http.BoundServer.bind(move cfg)?
@@ -637,4 +722,36 @@ pub fn run_studio_server(
         std.sys.IoError { .. } => fail crimson_err("server_io", "HTTP server I/O error"),
         rc => fail crimson_err("route_conflict", "HTTP route registration conflict: $rc"),
     }
+}
+
+@derive(std.Json)
+priv struct FrameMessage { request: std.json.Value, clip: PictureClip }
+
+/// The browser specifies a shot ID, never a decoder path. Only local project graphics are loaded.
+priv fn browser_frame(p: Project, data: std.json.Value, assets: str) -> std.json.Value needs { Av, std.sys.Fs } fails { CrimsonError } {
+    let sid = mcp_arg_str(data, "shotId", "")
+    let .Some(ix) = find_shot_index(p, sid) else { fail crimson_err("shot_not_found", "Choose a clip.") }
+    if data.get_view("layers") is .Some(layers) { check_layers(layers, assets, 0)? }
+    let s = p.shots[ix].clone()
+    if data.get_view("motion") is .Some(motion) { s.motion = motion.to_owned() }
+    let path = motion_source(s)
+    let clip = PictureClip { path, in_ms: s.trim_in_ms, motion_offset_ms: s.motion_offset_ms, motion_span_ms: s.motion_span_ms, len_ms: s.duration_ms, frames: 0, fps: p.format.fps, motion: s.motion.clone() }
+    let request = std.json.encode(FrameMessage { request: data.clone(), clip })
+    let room: u64 = 4_194_304
+    let raw: buf<u8> = std.buf.filled<u8>(room, 0u8)
+    let n = {
+        let dst = std.buf.slice_u8_mut(mut raw, 0u64, room)
+        Av.preview(std.bytes.of_str(request), mut dst)
+    }
+    if n == 0 || n > room { fail crimson_err("preview_failed", "Try a smaller preview.") }
+    let body = std.buf.slice_u8(raw, 0u64, n)
+    try { std.json.Value.parse(std.text.from_utf8_slice(body) ?? "")? } catch { std.json.Bad { .. } => fail crimson_err("preview_failed", "Could not draw this frame.") }
+}
+
+priv fn browser_image(data: std.json.Value, assets: str) -> std.json.Value needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    let png = mcp_arg_str(data, "png", "")
+    if png.len() > 12_000_000 || !png.starts_with("iVBORw0KGgo") { fail crimson_err("bad_image", "Choose a PNG up to 9 MB.") }
+    let path = std.path.join(assets, "graphic-${now_ms()}-${std.hash.xxh64(std.bytes.of_str(png), 0u64)}.png")
+    if !(std.sys.Fs.exists(path) ?? false) { write_base64(png, path)? }
+    try { std.json.Value.parse("{\"path\":${std.json.encode(path)}}")? } catch { std.json.Bad { .. } => fail crimson_err("bad_image", "Could not add the image.") }
 }

@@ -1,0 +1,282 @@
+// Standalone native regression tests. Run ./tests/test_motion.sh on macOS. Uses synthetic
+// linear-light source pixels, no desktop, captured media, network or project workspace.
+#import "../native/crimson_motion.h"
+#import "../native/crimson_render.h"
+#import <assert.h>
+#import <stdio.h>
+
+typedef struct { float r, g, b, a; } Pixel;
+static CIContext *context;
+static CGColorSpaceRef linear;
+static CGSize canvas = { 200, 100 };
+
+static CIImage *source(CGSize size, float red, float green, float blue, float alpha) {
+    CIColor *color = [CIColor colorWithRed:red green:green blue:blue alpha:alpha colorSpace:linear];
+    return [[CIImage imageWithColor:color] imageByCroppingToRect:(CGRect){CGPointZero, size}];
+}
+
+static Pixel pixel(CIImage *image, int x, int y) {
+    assert(CGRectEqualToRect(image.extent, (CGRect){CGPointZero, canvas}));
+    Pixel p = {};
+    [context render:image toBitmap:&p rowBytes:sizeof(p) bounds:CGRectMake(x, canvas.height - y - 1, 1, 1)
+              format:kCIFormatRGBAf colorSpace:linear];
+    return p;
+}
+
+#define near(a, b) do { \
+    double got = (a), want = (b); \
+    if (!(fabs(got - want) < .025)) { \
+        fprintf(stderr, "line %d: expected %s ≈ %.3f, got %.3f\n", __LINE__, #a, want, got); \
+        abort(); \
+    } \
+} while (0)
+
+static CIImage *layers(NSArray *items, double ms) { return CrimsonComposite(nil, canvas, @{}, items, 0, ms, YES); }
+
+static void testFraming(void) {
+    CIImage *square = source(CGSizeMake(100, 100), 1, 0, 0, 1);
+    CIImage *fill = CrimsonComposite(square, canvas, @{}, nil, 0, 0, NO);
+    near(pixel(fill, 20, 30).r, 1);
+    CIImage *fit = CrimsonComposite(square, canvas, @{@"fit":@"fit", @"background":@"#0f0"}, nil, 0, 0, NO);
+    near(pixel(fit, 20, 30).g, 1);
+    near(pixel(fit, 60, 30).r, 1);
+    CIImage *anchor = CrimsonComposite(square, canvas, @{@"fit":@"fit", @"x":@10, @"y":@20,
+        @"anchorX":@0, @"anchorY":@0, @"scale":@40, @"rotation":@90}, nil, 0, 0, YES);
+    near(pixel(anchor, 10, 30).r, 1);
+    near(pixel(anchor, 10, 15).a, 0);
+    near(pixel(anchor, 30, 30).a, 0);
+    CIImage *half = [source(CGSizeMake(50,100), 0, 1, 0, 1) imageByCompositingOverImage:square];
+    CIImage *crop = CrimsonComposite(half, canvas, @{@"cropLeft":@50, @"fit":@"stretch"}, nil, 0, 0, YES);
+    near(pixel(crop, 15, 40).r, 1);
+    near(pixel(crop, 185, 80).r, 1);
+    near(pixel(CrimsonComposite(half, canvas, @{@"cropLeft":@100}, nil, 0, 0, YES), 100, 50).a, 0);
+}
+
+static void testHDR(void) {
+    CIImage *hdr = source(canvas, 4, .5, 1.5, 1);
+    CIImage *frame = CrimsonComposite(hdr, canvas, @{}, nil, 0, 0, NO);
+    near(pixel(frame, 100, 50).r, 4);
+    near(pixel(frame, 100, 50).b, 1.5);
+    CIImage *opaque = CrimsonComposite(hdr, canvas, @{@"opacity":@50}, nil, 0, 0, NO);
+    near(pixel(opaque, 100, 50).r, 2);
+    near(pixel(opaque, 100, 50).a, 1);
+    CIImage *transparent = CrimsonComposite(hdr, canvas, @{@"opacity":@50}, nil, 0, 0, YES);
+    near(pixel(transparent, 100, 50).a, .5);
+    near(pixel(transparent, 100, 50).r, 2);
+    CIImage *text = CrimsonComposite(hdr, canvas, @{}, @[@{@"type":@"shape", @"color":@"#0f0", @"opacity":@50}], 0, 0, NO);
+    near(pixel(text, 100, 50).r, 2);
+    near(pixel(text, 100, 50).g, .75);
+    near(pixel(text, 10, 5).r, 4);
+}
+
+static void testTiming(void) {
+    NSDictionary *block = @{@"type":@"shape", @"width":@10, @"height":@10, @"start_ms":@200, @"duration_ms":@2000,
+        @"keyframes":@[@{@"property":@"x", @"time":@1000, @"value":@75},
+                       @{@"property":@"opacity", @"time":@0, @"value":@100, @"easing":@"hold"},
+                       @{@"property":@"x", @"time":@0, @"value":@25, @"easing":@"easeIn"},
+                       @{@"property":@"opacity", @"time":@1000, @"value":@30}]};
+    near(pixel(layers(@[block], 199), 50, 50).a, 0);
+    near(pixel(layers(@[block], 200), 50, 50).a, 1);
+    near(pixel(layers(@[block], 700), 75, 50).a, 1);
+    near(pixel(layers(@[block], 1200), 150, 50).a, .3);
+    near(pixel(layers(@[block], 2199), 150, 50).a, .3);
+    near(pixel(layers(@[block], 2200), 150, 50).a, 0);
+    NSDictionary *clip = @{@"keyframes":@[@{@"property":@"opacity", @"time":@0, @"value":@0,
+        @"easing":@"bezier", @"curve":@[@0,@0,@1,@1]}, @{@"property":@"opacity", @"time":@100, @"value":@100}]};
+    near(pixel(CrimsonComposite(source(canvas, 1, 0, 0, 1), canvas, clip, nil, 25, 70, YES), 80, 50).a, .25);
+    NSDictionary *beat = @{@"type":@"shape", @"opacity":@50, @"beat":@{@"bpm":@120, @"property":@"opacity", @"amount":@50}};
+    near(pixel(layers(@[beat], 500), 100, 50).a, 1);
+    near(pixel(layers(@[beat], 495), 100, 50).a, .5);
+}
+
+static void testGroups(void) {
+    NSDictionary *group = @{@"type":@"group", @"start_ms":@150, @"width":@50, @"height":@50, @"x":@25,
+        @"layers":@[@{@"type":@"shape", @"start_ms":@50, @"color":@"#0000ff", @"x":@30,
+            @"overrides":@{@"2:1":@{@"x":@70}}, @"keyframes":@[@{@"property":@"x", @"time":@0, @"value":@5}]}]};
+    near(pixel(layers(@[group], 199), 70, 50).a, 0);
+    near(pixel(layers(@[group], 200), 70, 50).b, 1);
+    near(pixel(layers(@[group], 200), 30, 50).a, 0);
+    NSArray *stack = @[group, @{@"type":@"camera", @"x":@75}, @{@"type":@"shape",@"x":@35,@"color":@"#ff0000"}];
+    near(pixel(layers(stack, 200), 120, 50).b, 1);
+    near(pixel(layers(stack, 200), 70, 50).r, 1);
+}
+
+static void testMask(void) {
+    NSArray *masked = @[@{@"type":@"shape", @"color":@"#ffffff", @"mask":@"ellipse", @"width":@50, @"height":@60}];
+    near(pixel(layers(masked, 0), 53, 24).a, 0);
+    near(pixel(layers(masked, 0), 100, 50).a, 1);
+    CIImage *under = source(canvas, 2, 0, 0, 1);
+    NSArray *fx = @[@{@"type":@"adjustment", @"exposure":@-1, @"mask":@"rect", @"maskWidth":@40,
+                      @"maskInvert":@YES, @"opacity":@50}];
+    CIImage *adjusted = CrimsonComposite(under, canvas, @{}, fx, 0, 0, YES);
+    near(pixel(adjusted, 100, 50).r, 2);
+    near(pixel(adjusted, 20, 50).r, 1.5);
+}
+
+static void testPaths(void) {
+    NSDictionary *line = @{@"type":@"shape", @"shape":@"path", @"points":@[@[@0,@50],@[@10,@50],@[@100,@50]],
+        @"width":@80, @"height":@60, @"strokeWidth":@10, @"trim":@50};
+    near(pixel(layers(@[line], 0), 78, 50).a, 1);
+    near(pixel(layers(@[line], 0), 130, 50).a, 0);
+    NSDictionary *polygon = @{@"type":@"shape", @"shape":@"path", @"closed":@YES, @"trim":@50,
+        @"points":@[@[@0,@0],@[@0,@100],@[@100,@100],@[@100,@0]], @"color":@"#f00"};
+    near(pixel(layers(@[polygon], 0), 90, 50).r, 1);
+    near(pixel(layers(@[polygon], 0), 110, 50).a, 0);
+    NSDictionary *cursor = @{@"type":@"cursor",@"width":@30,@"height":@75,@"anchorX":@0,@"anchorY":@0,
+        @"x":@20,@"y":@10,@"pulse":@50};
+    near(pixel(layers(@[cursor], 0), 52, 38).r, 1);
+}
+
+static void testText(void) {
+    NSMutableDictionary *text = [@{@"type":@"text", @"text":@"Two-word caption", @"fontSize":@17,
+        @"width":@98, @"height":@60, @"highlight":@"#00ff00", @"wordTimes":@[@0,@500],
+        @"font":@"Helvetica Neue", @"weight":@700, @"color":@"#f00"} mutableCopy];
+    Pixel *pixels = calloc((size_t)(canvas.width * canvas.height), sizeof(Pixel));
+    assert(pixels);
+    for (int i = 0; i < 3; i++) {
+        if (i == 2) text[@"reveal"] = @0;
+        [context render:layers(@[text], i * 500) toBitmap:pixels rowBytes:sizeof(Pixel) * canvas.width
+            bounds:(CGRect){CGPointZero, canvas} format:kCIFormatRGBAf colorSpace:linear];
+        int greenL = 0, greenR = 0, redL = 0, redR = 0;
+        for (int y = 0; y < canvas.height; y++) {
+            for (int x = 0; x < canvas.width; x++) {
+                Pixel p = pixels[(int)(y * canvas.width + x)];
+                if (p.g > .8) { if (x < canvas.width / 2) greenL++; else greenR++; }
+                if (p.r > .8) { if (x < canvas.width / 2) redL++; else redR++; }
+            }
+        }
+        if (i == 0) assert(greenL > 30 && redR > 30);
+        if (i == 1) assert(redL > 30 && greenR > 30);
+        if (i == 2) assert(redL + redR + greenL + greenR == 0);
+    }
+    free(pixels);
+}
+
+static void testImages(NSString *directory) {
+    NSURL *url = [NSURL fileURLWithPath:[directory stringByAppendingPathComponent:@"logo.png"]];
+    NSError *err = nil;
+    assert([context writePNGRepresentationOfImage:source(CGSizeMake(100, 100), 0, 0, 1, 1)
+        toURL:url format:kCIFormatRGBA8 colorSpace:linear options:@{} error:&err]);
+    NSDictionary *logo = @{@"type":@"image", @"path":url.path, @"width":@80, @"height":@60};
+    near(pixel(layers(@[logo], 0), 100, 50).b, 1);
+    near(pixel(layers(@[logo], 0), 30, 50).a, 0);
+    NSString *file = [directory stringByAppendingPathComponent:@"shape.svg"];
+    NSString *svg = @"<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'><circle cx='50' cy='50' r='49' fill='red'/></svg>";
+    assert([svg writeToFile:file atomically:YES encoding:NSUTF8StringEncoding error:&err]);
+    NSDictionary *vector = @{@"type":@"image", @"path":file, @"width":@80, @"height":@60};
+    near(pixel(layers(@[vector], 0), 100, 50).r, 1);
+    near(pixel(layers(@[vector], 0), 72, 22).a, 0);
+}
+
+static void testPreview(NSString *directory) {
+    // A rendered photo has already been cropped to the project aspect ratio. Selecting
+    // Fit must go back to the photo, including on the first unsaved edit in the panel.
+    NSString *original = [directory stringByAppendingPathComponent:@"logo.png"];
+    NSURL *render = [NSURL fileURLWithPath:[directory stringByAppendingPathComponent:@"cropped.png"]];
+    NSError *err = nil;
+    assert([context writePNGRepresentationOfImage:source(canvas, 1, 0, 0, 1)
+        toURL:render format:kCIFormatRGBA8 colorSpace:linear options:@{} error:&err]);
+    NSMutableDictionary *shot = [@{@"kind":@"media", @"video_path":render.path,
+        @"image_path":original, @"duration_ms":@500, @"fps":@60} mutableCopy];
+    NSDictionary *clip = CrimsonClip(shot);
+    assert([clip[@"path"] isEqual:render.path] && [clip[@"fps"] isEqual:@60]);
+    CrimsonFrames *reader = [CrimsonFrames new];
+    NSDictionary *fit = @{@"fit":@"fit"};
+    NSDictionary *preview = [reader preview:@{@"width":@200, @"height":@100, @"motion":fit} clip:clip];
+    assert(!preview[@"error"] && ![preview[@"note"] length]);
+    assert([preview[@"sourceWidth"] intValue] == 100 && [preview[@"sourceHeight"] intValue] == 100);
+    assert([preview[@"dataURL"] hasPrefix:@"data:image/jpeg;base64,"]);
+    shot[@"motion"] = fit;
+    clip = CrimsonClip(shot);
+    assert([clip[@"path"] isEqual:original]);
+    CIImage *image = [reader picture:clip layers:nil size:canvas local:0 global:0 hdr:NO alpha:YES graphicsOnly:NO];
+    near(pixel(image, 20, 20).a, 0);
+    near(pixel(image, 100, 50).b, 1);
+    preview = [reader preview:@{@"width":@200, @"height":@100, @"motion":@{}} clip:clip];
+    assert([preview[@"sourceWidth"] intValue] == 200);
+    shot[@"headline"] = @"Important title";
+    assert([CrimsonClip(shot)[@"path"] isEqual:render.path]);
+    assert(([reader preview:@{@"width":@0, @"height":@100} clip:clip][@"error"]));
+    assert(([reader preview:@{@"width":@2049, @"height":@100} clip:clip][@"error"]));
+}
+
+static void testEffects(void) {
+    CIImage *hdr = source(canvas, 2, .5, 1.5, .5);
+    CIImage *a = CrimsonComposite(hdr, canvas, @{@"grain":@100}, nil, 0, 0, YES);
+    CIImage *b = CrimsonComposite(hdr, canvas, @{@"grain":@100}, nil, 0, 0, YES);
+    CIImage *c = CrimsonComposite(hdr, canvas, @{@"grain":@100}, nil, 500, 0, YES);
+    near(pixel(a, 30, 35).a, .5);
+    near(pixel(a, 30, 35).r, pixel(b, 30, 35).r);
+    assert(fabs(pixel(a, 30, 35).r - pixel(c, 30, 35).r) > .001);
+    assert(pixel(a, 30, 35).r > .73 && pixel(a, 30, 35).r < 1.27);
+    CIImage *fx = CrimsonComposite(hdr, canvas, @{@"vignette":@50, @"contrast":@130,
+        @"glow":@35, @"blur":@20, @"saturation":@75, @"brightness":@4}, nil, 0, 0, NO);
+    Pixel p = pixel(fx, 100, 50);
+    assert(isfinite(p.r) && p.r > .1 && p.a == 1);
+}
+
+static void testSizing(void) {
+    CGSize original = canvas;
+    canvas = CGSizeMake(3840, 2160);
+    CIImage *input = source(CGSizeMake(640, 360), 4, 0, 0, 1);
+    NSDictionary *badge = @{@"type":@"shape", @"color":@"#ffffff", @"x":@25, @"y":@20,
+        @"width":@10, @"height":@10, @"overrides":@{@"9:16":@{@"x":@75}}};
+    CIImage *wide = CrimsonComposite(input, canvas, @{}, @[badge], 0, 0, NO);
+    near(pixel(wide, 960, 432).g, 1);
+    near(pixel(wide, 1280, 432).r, 4);
+    near(pixel(wide, 0, 0).r, 4);
+    near(pixel(wide, 3839, 2159).r, 4);
+    canvas = CGSizeMake(2160, 3840);
+    CIImage *tall = CrimsonComposite(input, canvas, @{}, @[badge], 0, 0, NO);
+    near(pixel(tall, 1620, 768).g, 1);
+    near(pixel(tall, 540, 768).r, 4);
+    canvas = original;
+}
+
+static void testConcurrentFrames(void) {
+    // UI scrub requests and playback can ask for the same artwork at once.
+    dispatch_apply(24, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+        @autoreleasepool {
+            NSDictionary *label = @{@"type":@"text", @"text":@"Hello, motion", @"weight":@600,
+                @"width":@80, @"y":@80, @"fontSize":@9};
+            CIImage *frame = CrimsonComposite(source(canvas, 1, 0, 0, 1), canvas, @{}, @[label], 0, i*10, NO);
+            near(pixel(frame, 100, 10).r, 1);
+        }
+    });
+}
+
+static void testBadData(void) {
+    NSArray *list = @[NSNull.null, @{}, @42, @{@"type":@"image", @"path":NSNull.null},
+        @{@"type":@"group", @"layers":@"bad"},
+        @{@"type":@"text", @"text":NSNull.null, @"width":@0},
+        @{@"type":@"shape", @"shape":@"path", @"points":@[@1,@2], @"width":@(-10)},
+        @{@"type":@"shape", @"hidden":@YES}, @{@"type":@"image", @"path":@"https://localhost/example.png"}];
+    NSDictionary *motion = @{@"overrides":@{@"bad":@{@"x":@1}}, @"keyframes":@[NSNull.null, @{}, @3]};
+    CIImage *scene = CrimsonComposite(nil, canvas, motion, list, 0, 0, YES);
+    near(pixel(scene, 100, 50).a, 0);
+}
+
+int main(int argc, const char *argv[]) {
+    @autoreleasepool {
+        linear = CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearSRGB);
+        context = [CIContext contextWithOptions:@{ kCIContextWorkingColorSpace:(__bridge id)linear,
+            kCIContextWorkingFormat:@(kCIFormatRGBAh) }];
+        assert(context != nil && "A working Core Image context is required to verify rendered pixels.");
+        testFraming();
+        testHDR();
+        testTiming();
+        testGroups();
+        testMask();
+        testPaths();
+        testText();
+        assert(argc == 2);
+        testImages([NSString stringWithUTF8String:argv[1]]);
+        testPreview([NSString stringWithUTF8String:argv[1]]);
+        testEffects();
+        testSizing();
+        testConcurrentFrames();
+        testBadData();
+        CGColorSpaceRelease(linear);
+        puts("Crimson compositor tests passed");
+    }
+}

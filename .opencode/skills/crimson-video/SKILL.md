@@ -1,6 +1,6 @@
 ---
 name: crimson-video
-description: Create, edit, render and deliver marketing videos with Crimson. Use for storyboards, filmed web pages, moving titles, 3D shots, AI pictures and video, voiceovers, music, MP4 export, and DaVinci Resolve handoff through the crimson_* MCP tools or the crimson CLI.
+description: Create, edit, render and deliver marketing videos with Crimson. Use for storyboards, filmed web pages, moving titles, 3D shots, AI pictures and video, voiceovers, music, keyframes, timed graphics, 4K HDR delivery, and DaVinci Resolve handoff through the crimson_* MCP tools or the crimson CLI.
 ---
 
 # Crimson video
@@ -9,11 +9,11 @@ Crimson keeps each video as a project: a `project.json` plus `assets/`, `renders
 
 ## Usual order
 
-1. `crimson_doctor`: see which engines are installed and whether Gemini has a key.
+1. `crimson_doctor`: check engines and key availability for the selected providers.
 2. `crimson_create_project`, or `crimson_list_projects` then `crimson_get_project`.
 3. `crimson_generate_storyboard`: one sentence with a web address in it is enough for a whole plan with shots, voice and music. Or `crimson_add_shot` once per shot.
 4. `crimson_make_clip` for each clip. `crimson render <project_id>` makes everything that is missing or out of date, sound included, and exports.
-5. `crimson_assemble_video`: master MP4 and contact sheet.
+5. Use `crimson_canvas` and `crimson_motion` for sizing, framing, animation and graphics. For delivery, call `crimson_assemble_video` with the requested formats.
 6. `crimson_resolve_export`: FCPXML and EDL, with an optional live sync.
 
 ## MCP tools
@@ -23,20 +23,23 @@ OpenCode adds the server name in front of each tool, so `crimson_doctor` is list
 | Tool | Arguments | Result |
 | --- | --- | --- |
 | `crimson_doctor` | none | Tool versions, paths and provider status |
+| `crimson_provider` | **project_id**, active, model, director, director_model, images, image_model, voices, voice_model, videos, video_model, image_video, image_video_model, caption_model, music_model | Inspect or change independent providers and models. Never send credentials |
 | `crimson_list_projects` | none | Every project in the workspace |
-| `crimson_create_project` | **name**, id, brief, aspect (`16:9`, `9:16`, `1:1`, `4k`), fps, brand_name, primary_color | A new project |
+| `crimson_create_project` | **name**, id, brief, aspect (`16:9`, `9:16`, `1:1`, `4:5`, `3:2`, `21:9`, `4k`), fps, brand_name, primary_color | A new project |
 | `crimson_get_project` | **project_id** | The project, with exact frames and timecodes |
 | `crimson_add_shot` | **project_id**, **name**, **kind**, duration_ms, prompt, headline, subheadline, template, camera_motion, transition, image_path, video_path, blend_path | One shot added at the end |
 | `crimson_edit_clip` | **project_id**, **clip_id**, set, position, delete | One shot or sound changed, moved or deleted |
 | `crimson_make_clip` | **project_id**, **clip_id**, preview | That clip filmed, rendered or generated |
 | `crimson_generate_storyboard` | **project_id**, brief, shot_count | Shots, voice lines and a music brief. They replace the current ones |
-| `crimson_generate_image` | **project_id**, **prompt**, filename, model, aspect | A Gemini still in `assets/` |
+| `crimson_generate_image` | **project_id**, **prompt**, filename, model, aspect | A generated still in `assets/` |
 | `crimson_generate_video` | **project_id**, **prompt**, filename, image_path, model, aspect, duration_ms | 3 to 15 seconds of AI video. `image_path` becomes its first frame |
 | `crimson_add_voiceover` | **project_id**, **text**, voice, style, start_ms, volume | A spoken line on the voice track |
 | `crimson_add_music` | **project_id**, **prompt**, start_ms, volume | An instrumental on the music track |
 | `crimson_render_baku` | **project_id**, **shot_id**, preview | A Baku render and a reusable `.blend` |
 | `crimson_render_blender` | **project_id**, **shot_id**, preview | A render from stock Blender |
-| `crimson_assemble_video` | **project_id**, aspect | Master MP4 and contact sheet |
+| `crimson_canvas` | **project_id**, **size**, fps | Project canvas in even pixels or a preset such as `4k` |
+| `crimson_motion` | **project_id**, motions, layers | Shot framing, keyframes and optional replacement of all timed layers |
+| `crimson_assemble_video` | **project_id**, aspect, deliveries | Up to 12 requested outputs using existing media |
 | `crimson_resolve_export` | **project_id**, mode (`fcpxml`, `sync`, `render`), lut | FCPXML 1.11, EDL, and the Resolve result |
 
 `crimson_render_baku` and `crimson_render_blender` set the shot's `kind` to their own engine first.
@@ -45,7 +48,7 @@ OpenCode adds the server name in front of each tool, so `crimson_doctor` is list
 
 `crimson_edit_clip` changes one shot (`shot-03`) or sound (`audio-02`). `set` holds only the fields that change, under the names `crimson_get_project` shows. A clip whose words, prompt or voice changed has to be made again: `crimson_make_clip`. A new length, place or volume needs nothing.
 
-Don't edit `project.json` by hand while the app is open or a render is running: both save the whole project. For what no tool covers, such as the brand or the format, close them first. `format.aspect` goes with its size: 1920x1080, 1080x1920 or 1080x1080.
+Use Crimson tools to update projects. Do not write `project.json` directly while the editor or a render can save it.
 
 ### Values
 
@@ -63,6 +66,25 @@ Don't edit `project.json` by hand while the app is open or a render is running: 
 - `prompt` of a voice is spoken word for word. `style` directs it like an actor: who this is, attitude, pace, one habit. A key makes ten lines a minute; Crimson waits when there are more.
 - The brief of a piece of music names the tempo ("128 BPM"), and changes get lines of their own that begin with their time in the video: `0:03.750 Drop: kick on every beat`, `0:26.250 Final hit: one impact, then echo`. The track is cut so that its drop and its last hit land there, and pictures pump on its beat.
 
+## Framing and delivery
+
+1. Read `crimson_get_project`. Keep the canvas unchanged for alternate export sizes. Use `crimson_canvas` to resize the working composition only when requested.
+2. Use `crimson_motion`. Its `motions` keys are existing shot IDs. A supplied `layers` array replaces the whole stack, so merge it with the current layers first. Omit `layers` to preserve the stack. Keep image sources inside the project assets folder.
+3. Position and scale use percentages. Rotation uses clockwise degrees. Key times are local milliseconds. Text, captions, shapes, callouts, images, cursors, adjustments, groups and cameras can span cuts. See `docs/motion.md`.
+4. Use `crimson_assemble_video` with `deliveries` for alternate sizes. H.264 and PNG require SDR. PQ and HLG require HEVC or ProRes. Transparency and graphics-only output require ProRes 4444 or PNG. An HDR output does not recover clipped highlights from an SDR recording.
+
+A 600 ms push into a shot can use this motion request.
+
+```json
+{"project_id":"reel","motions":{"shot-02":{"fit":"fill","keyframes":[{"property":"scale","time":0,"value":100,"easing":"easeInOut"},{"property":"scale","time":600,"value":135}]}}}
+```
+
+An HDR master and a portrait SDR cut can share one export request.
+
+```json
+{"project_id":"reel","deliveries":[{"width":3840,"height":2160,"codec":"hevc","color":"pq","rate":"29.97","quality":"high"},{"width":1080,"height":1920,"codec":"h264","color":"sdr","rate":"29.97"}]}
+```
+
 ## CLI
 
 Run it as `./bin/crimson` from the repository. `crimson --help` is the authority if this list and the binary disagree.
@@ -73,8 +95,11 @@ crimson app
 crimson studio [--port 4310] [--open]
 crimson mcp
 crimson providers
+crimson models [--provider zen]
+crimson captions <project_id> [--import FILE.srt | --transcribe] [--layers]
+crimson provider <project_id> [--active gemini|openai|anthropic|zen] [--model ID] [--director ID] [--director-model ID] [--images openai|gemini|zen] [--voices openai|gemini|zen] [--videos zen|gemini] [--image-video zen|gemini|auto]
 
-crimson init "Launch Reel" [--id ID] [--brief TEXT] [--aspect 16:9|9:16|1:1] [--fps 30] [--brand NAME] [--color "#ff2e4c"]
+crimson init "Launch Reel" [--id ID] [--brief TEXT] [--provider ID] [--aspect 16:9|9:16|1:1|4:5|3:2|21:9] [--size 4k|WxH] [--fps 30] [--brand NAME] [--color "#ff2e4c"]
 crimson list [--json]
 crimson show <project_id> [--json]
 crimson plan <project_id> [--brief TEXT] [--shots 12] [--template]
@@ -91,13 +116,17 @@ crimson audio voices
 crimson baku run <project_id> <shot_id> [--preview]
 crimson blender render <project_id> <shot_id> [--preview]
 crimson blender open <blend_file>
-crimson assemble <project_id> [--aspect 16:9|9:16|1:1]
+crimson canvas <project_id> --size 3840x2160 [--fps 30]
+crimson motion <project_id> --file motion.json
+crimson assemble <project_id> [--size 4k|WxH] [--rate 23.976|29.97|59.94|FPS]
+    [--codec h264|hevc|prores422hq|prores4444|png] [--color-space sdr|pq|hlg]
+    [--alpha|--graphics-only] [--quality draft|standard|high|maximum] [--mbps N] [--preset NAME|--batch]
 crimson resolve export <project_id>
 crimson resolve sync <project_id> [--mode sync|render|fcpxml] [--lut FILE]
 crimson opencode direct <project_id> --prompt TEXT [--model MODEL]
 ```
 
-`crimson plan --template` writes the starter storyboard offline, with no Gemini key.
+`crimson plan <project_id> --template` writes the starter storyboard offline without a key.
 
 ## Baku and Psychoscript
 
@@ -143,10 +172,11 @@ Render the shots before you export. A shot with no render has no clip to link, s
 
 ## When something fails
 
-- **The MCP tools show the wrong workspace or no Gemini key**: OpenCode's background service starts `crimson mcp` with the service's own environment, not your shell's. Export `CRIMSON_HOME` and `GEMINI_API_KEY`, then run OpenCode with `--standalone`.
-- **Gemini key missing**: save it in the app under Settings, or set `GEMINI_API_KEY` in the environment that starts Crimson. Web pages, titles, 3D and media work without it.
+- For a missing provider, have the user save the appropriate API key in Settings or set `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENCODE_API_KEY` or `GEMINI_API_KEY` in the process starting Crimson. Never inspect credentials or paste keys into project data, chat or tool arguments. For an incorrect workspace, check `CRIMSON_HOME` and launch OpenCode with `--standalone`.
+- Respect each task's selected provider and model. OpenAI, Anthropic, Gemini and Zen support built-in Director edits and storyboards. The automatic Director follows the planner except on Gemini projects, which keep the external CLI unless Gemini is explicitly chosen for Director. A qualified command-line model override uses OpenCode and its existing authentication. See `docs/providers.md`.
+- A Zen key covers its own text, image, video, speech and timed transcription routes, including Gemini and Nano Banana models. Inspect accessible IDs using `crimson models --provider zen`. The project kind names `gemini_image` and `gemini_veo` also apply when another provider generates the media.
+- Import a local SRT with `crimson captions ID --import FILE.srt`. Only use `crimson captions ID --transcribe` when the user authorizes paid transcription of the exported audio through Zen.
 - **A web page does not film**: that needs Google Chrome. Without it `slam`, `stack` and `rows` become still cards.
 - **A shot has `status: "error"`**: read its `last_error`, fix the cause, and render that shot again.
 - **Titles**: still ones are set with macOS CoreText (`bridges/title_card/render_card.js`), moving ones are filmed in Chrome (`bridges/web/scene.html`). For extruded 3D typography, use `baku_3d` (`title_monolith`) or `blender_3d` (`title_card`).
 - **A Baku error**: it returns `code`, `message` and `fix_hint`. Apply the hint before you change anything else.
-- **Models**: use Anthropic or Google. Crimson refuses OpenAI models.

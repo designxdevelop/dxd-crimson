@@ -1,0 +1,95 @@
+namespace dxd_crimson
+
+/// OpenAI Realtime voices. Prefer the project's previous selection if it is still supported.
+pub const OPENAI_VOICES: [str; 10] = ["marin", "cedar", "alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse"]
+
+pub fn voice_for(voices: str, picked: str) -> str {
+    if voices == "openai" {
+        for name in OPENAI_VOICES { if name == std.text.lower(picked) { return name.clone() } }
+        return "marin"
+    }
+    for (name, _) in VOICES { if name == picked { return name.clone() } }
+    "Kore"
+}
+
+@derive(std.Json)
+priv struct OpenAIImage {
+    model: str,
+    prompt: str,
+    size: str,
+    output_format: str = "png",
+    n: u64 = 1,
+}
+
+priv fn image_size(f: Format) -> str {
+    if f.width > f.height { "1536x1024" }
+    else if f.height > f.width { "1024x1536" }
+    else { "1024x1024" }
+}
+
+priv fn image_payload(body: str) -> str fails { CrimsonError } {
+    let value = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => fail crimson_err("bad_image", "OpenAI returned unreadable image data.") }
+    if value.get_view("data") is .Some(items) && items.at_view(0) is .Some(item) {
+        let b64 = mcp_arg_str(item, "b64_json", "")
+        if b64.starts_with("iVBORw0KGgo") { return b64 }
+    }
+    fail crimson_err("bad_image", "OpenAI returned no PNG image. Check the model and prompt.")
+}
+
+pub fn project_image(config: ProviderConfig, prompt: str, model: str, format: Format, tmp: str, path: str) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    if config.images == "zen" { return zen_image(config, prompt, model, format, path)? }
+    if config.images == "gemini" {
+        let name = if model.is_empty() { config.gemini_image_model.clone() } else { model.clone() }
+        return gemini_generate_image(prompt, name, format.aspect, tmp, path)?
+    }
+    if config.images != "openai" { fail crimson_err("unsupported_provider", "Choose Zen, OpenAI or Gemini for still images.") }
+    if prompt.trim().is_empty() { fail crimson_err("empty_prompt", "Describe the picture to generate.") }
+    let id = if model.is_empty() { config.openai_image_model.clone() } else { model.clone() }
+    if !valid_provider_model(id) || !id.starts_with("gpt-image-") { fail crimson_err("invalid_model", "Choose an OpenAI image model.") }
+    let key = require_provider_key("openai")?
+    if id.contains(key) { fail crimson_err("invalid_model", "Check the model ID.") }
+    let body = std.json.encode(OpenAIImage { model: id.clone(), prompt: prompt.clone(), size: image_size(format) })
+    let data = provider_post("openai", "https://api.openai.com/v1/images/generations", key, body)?
+    write_base64(image_payload(data)?, path)?
+    "Generated image ($id) -> $path"
+}
+
+@derive(std.Json)
+priv struct VoiceRequest {
+    model: str,
+    voice: str,
+    style: str,
+    text: str,
+    path: str,
+}
+
+pub fn openai_voice(clip: AudioClip, model: str, path: str) -> str needs { Av, std.sys.Env, std.sys.Process } fails { CrimsonError } {
+    if clip.prompt.trim().is_empty() { fail crimson_err("empty_script", "Write what the voice should say first.") }
+    if !valid_provider_model(model) || !model.starts_with("gpt-realtime") { fail crimson_err("invalid_model", "Choose an OpenAI Realtime model.") }
+    let key = require_provider_key("openai")?
+    if model.contains(key) { fail crimson_err("invalid_model", "Check the model ID.") }
+    let voice = voice_for("openai", clip.voice)
+    let request = VoiceRequest { model: model.clone(), voice: voice.clone(), style: clip.style.clone(), text: clip.prompt.trim(), path: path.clone() }
+    let raw: buf<u8> = std.buf.filled<u8>(1024, 0u8)
+    let n = {
+        let dst = std.buf.slice_u8_mut(mut raw, 0u64, 1024)
+        Av.voice(std.bytes.of_str(std.json.encode(request)), std.bytes.of_str(key), mut dst)
+    }
+    if n != 0 {
+        let bytes = std.buf.slice_u8(raw, 0, std.num.min(n, 1024u64))
+        fail crimson_err("voice_failed", std.text.from_utf8_slice(bytes) ?? "Could not generate narration.")
+    }
+    "Generated voiceover ($model, $voice) -> $path"
+}
+
+test "OpenAI image and voice routing handles older Gemini projects" {
+    assert voice_for("openai", "Kore") == "marin"
+    assert voice_for("openai", "Cedar") == "cedar"
+    assert voice_for("gemini", "cedar") == "Kore"
+    assert voice_for("gemini", "Puck") == "Puck"
+    assert image_size(format_for_aspect("4k", 30)) == "1536x1024"
+    assert image_size(format_for_aspect("4:5", 30)) == "1024x1536"
+    assert image_size(format_for_aspect("1:1", 30)) == "1024x1024"
+    assert image_payload(r#"{"data":[{"b64_json":"iVBORw0KGgo="}]}"#)? == "iVBORw0KGgo="
+    assert (try image_payload(r#"{"data":[{"url":"https://example.com/a.png"}]}"#)).is_err()
+}

@@ -1,0 +1,259 @@
+namespace dxd_crimson
+
+/// Output only. A zero size or empty rate follows the canvas or project clock.
+@derive(std.Json, std.Eq)
+pub struct Delivery {
+    pub name: str = "",
+    pub graphics_only: bool = false,
+    pub width: u64 = 0,
+    pub height: u64 = 0,
+    pub rate: str = "",
+    pub codec: str = "h264",
+    pub color: str = "sdr",
+    pub quality: str = "high",
+    pub mbps: u64 = 0,
+    pub alpha: bool = false,
+}
+
+
+test "Motion JSON round trips through older projects" {
+    let raw = r#"{"id":"test","name":"Demo","shots":[{"name":"Source","id":"s","motion":{"scale":124.5}}],"layers":[{"type":"text","x":22.5}]}"#
+    let p = std.json.decode<Project>(raw)?
+    assert p.shots[0].motion.encode() == r#"{"scale":124.5}"#
+    assert std.json.decode<Project>(std.json.encode(p))? == p
+}
+
+/// Match a landscape/tall/square choice to the project's current short edge.
+pub fn reshape(f: Format, aspect: str) -> Format {
+    if aspect.is_empty() || aspect == f.aspect { return f.clone() }
+    let next = format_for_aspect(aspect, f.fps)
+    if aspect == "4k" || aspect == "4K" { return next }
+    let short = std.num.min(f.width, f.height)
+    if short > 0 {
+        next.width = (next.width * short + 1080) / 2160 * 2
+        next.height = (next.height * short + 1080) / 2160 * 2
+    }
+    next
+}
+
+pub fn canvas_format(w: u64, h: u64, fps: u64) -> Format fails { CrimsonError } {
+    if w < 64 || h < 64 || w > 8192 || h > 8192 || w % 2 != 0 || h % 2 != 0 || w * h > 35_389_440 {
+        fail crimson_err("bad_size", "Choose even dimensions from 64 to 8192 pixels, up to 8192 × 4320.")
+    }
+    if fps == 0 || fps > 240 { fail crimson_err("bad_fps", "Choose 1 to 240 frames per second.") }
+    let a = w
+    let b = h
+    while b > 0 {
+        let next = a % b
+        a = b
+        b = next
+    }
+    let shape = if w * 9 == h * 21 { "21:9" } else { "${w / a}:${h / a}" }
+    Format { width: w, height: h, fps, aspect: shape }
+}
+
+pub fn parse_size(size: str, f: Format) -> Format fails { CrimsonError } {
+    if size.is_empty() || size == "project" { return f.clone() }
+    let s = std.text.lower(size)
+    let short: u64 = if s == "720p" { 720 } else if s == "1080p" { 1080 } else if s == "1440p" { 1440 } else if s == "4k" || s == "2160p" { 2160 } else { 0 }
+    let base = std.num.min(f.width, f.height)
+    if short > 0 && base > 0 {
+        return canvas_format((f.width * short + base) / (2 * base) * 2, (f.height * short + base) / (2 * base) * 2, f.fps)?
+    }
+    let sides = s.replace("×", "x").split("x")
+    if sides.len() != 2 { fail crimson_err("bad_size", "Use a size like 3840x2160, 720p, 1080p, 1440p or 4K.") }
+    canvas_format(std.num.parse_u64(sides[0]) ?? 0, std.num.parse_u64(sides[1]) ?? 0, f.fps)?
+}
+
+/// Fractional rates are exact on the output clock. Never round the edit clock to a decimal.
+pub fn delivery_rate(rate: str, fps: u64) -> (u64, u64) fails { CrimsonError } {
+    if rate == "23.976" || rate == "24000/1001" { return (24000, 1001) }
+    if rate == "29.97" || rate == "30000/1001" { return (30000, 1001) }
+    if rate == "59.94" || rate == "60000/1001" { return (60000, 1001) }
+    let n = if rate.is_empty() || rate == "project" { fps } else { std.num.parse_u64(rate) ?? 0 }
+    if n < 1 || n > 240 { fail crimson_err("bad_rate", "Use 1–240 fps, 23.976, 29.97 or 59.94.") }
+    (n, 1)
+}
+
+pub fn delivery_format(d: Delivery, f: Format) -> Format fails { CrimsonError } {
+    if !"h264 hevc prores422hq prores4444 png".split(" ").contains(d.codec) {
+        fail crimson_err("bad_codec", "Choose H.264, HEVC, ProRes 422 HQ, ProRes 4444 or PNG.")
+    }
+    if !"sdr pq hlg".split(" ").contains(d.color) || (d.color != "sdr" && (d.codec == "h264" || d.codec == "png")) {
+        fail crimson_err("bad_color", "HDR needs HEVC or ProRes. Use SDR for H.264 and PNG.")
+    }
+    if (d.alpha || d.graphics_only) && d.codec != "prores4444" && d.codec != "png" {
+        fail crimson_err("bad_alpha", "Transparency needs ProRes 4444 or PNG.")
+    }
+    if !"draft standard high maximum".split(" ").contains(d.quality) || d.mbps > 500 || (d.mbps != 0 && d.codec != "h264" && d.codec != "hevc") {
+        fail crimson_err("bad_quality", "Choose a quality preset or 1–500 Mbps for H.264 or HEVC.")
+    }
+    let _ = delivery_rate(d.rate, f.fps)?
+    let out = if d.width == 0 && d.height == 0 { canvas_format(f.width, f.height, f.fps)? } else { canvas_format(d.width, d.height, f.fps)? }
+    if d.codec == "h264" && (out.width > 4096 || out.height > 4096 || out.width * out.height > 9_437_184) {
+        fail crimson_err("bad_size", "For frames larger than 4096 × 2304 choose HEVC or ProRes.")
+    }
+    out
+}
+
+pub fn retimed(m: std.json.Value) -> bool {
+    if m.get_view("reverse") is .Some(r) && r.as_bool() == .Some(true) { return true }
+    for key in ["speed", "endSpeed"] {
+        if m.get_view(key) is .Some(n) && n.as_f64() != .Some(100.0) { return true }
+    }
+    false
+}
+
+/// Load external image layers only from the project's media. Includes nested groups and overrides.
+pub fn check_layers(v: std.json.Value, assets: str, depth: u64) needs { std.sys.Fs } fails { CrimsonError } {
+    if depth > 24 { fail crimson_err("bad_layer", "A graphics group is nested too deeply.") }
+    match v {
+        .List { items } => {
+            for i in 0..items.len() { check_layers(items[i], assets, depth + 1)? }
+        },
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == "path" && values[i] is .Str { value } && !value.is_empty() && !is_within_dir(value, assets) {
+                    fail crimson_err("bad_layer", "Choose an image from this project's assets folder.")
+                }
+                check_layers(values[i], assets, depth + 1)?
+            }
+        },
+        _ => {},
+    }
+}
+
+test "Resolution follows orientation, output changes never alter the edit clock" {
+    let wide = format_for_aspect("4k", 30)
+    assert reshape(wide, "16:9") == wide
+    assert reshape(wide, "9:16") == canvas_format(2160, 3840, 30)?
+    assert reshape(wide, "4:5") == canvas_format(2160, 2700, 30)?
+    assert parse_size("1440p", wide)? == canvas_format(2560, 1440, 30)?
+    assert parse_size("1080x1350", wide)?.aspect == "4:5"
+    assert delivery_rate("23.976", 30)? == (24000u64, 1001u64)
+    assert (try delivery_format(Delivery { color: "pq" }, wide)) is .Err(_)
+    assert (try delivery_format(Delivery { width: 1, height: 2160 }, wide)) is .Err(_)
+    assert (try delivery_format(Delivery { alpha: true }, wide)) is .Err(_)
+    assert (try delivery_format(Delivery { codec: "hevc", color: "hlg" }, wide)) is .Ok(_)
+}
+
+@derive(std.Json)
+pub struct PictureClip {
+    pub path: str,
+    pub frames: u64,
+    pub in_ms: u64,
+    pub motion_offset_ms: u64,
+    pub motion_span_ms: u64,
+    pub len_ms: u64,
+    pub fps: u64,
+    pub motion: std.json.Value,
+}
+
+@derive(std.Json)
+pub struct PicturePlan {
+    pub fps: u64,
+    pub num: u64,
+    pub den: u64,
+    pub frames: u64,
+    pub width: u64,
+    pub height: u64,
+    pub path: str,
+    pub clips: Vec<PictureClip>,
+    pub delivery: Delivery,
+    pub layers: Vec<std.json.Value>,
+    pub live: bool,
+}
+
+pub fn encode_picture(plan: PicturePlan) needs { Av } fails { CrimsonError } {
+    let raw: buf<u8> = std.buf.filled<u8>(8192, 0u8)
+    let n = {
+        let dst = std.buf.slice_u8_mut(mut raw, 0u64, 8192)
+        Av.encode(std.bytes.of_str(std.json.encode(plan)), mut dst)
+    }
+    if n > 0 {
+        let message = Vec.with_capacity<u8>(n)
+        for i in 0..n { message.push(raw.get(i)) }
+        fail crimson_err("encode_failed", std.text.from_utf8_lossy(message))
+    }
+}
+
+pub fn output_name(d: Delivery, f: Format) -> str fails { CrimsonError } {
+    let out = delivery_format(d, f)?
+    if d == (Delivery {}) { return "master" }
+    let (num, den) = delivery_rate(d.rate, f.fps)?
+    let fps = if den == 1 { "$num" } else { "${num}-${den}" }
+    let quality = if d.mbps == 0 { d.quality.clone() } else { "${d.mbps}mbps" }
+    let transparent = if d.graphics_only { "-graphics" } else if d.alpha { "-alpha" } else { "" }
+    "${out.width}x${out.height}-$fps-${d.codec}-${d.color}-$quality$transparent"
+}
+
+pub fn export_versions(root: str, repo_root: str, p: Project, deliveries: Vec<Delivery>, live: bool) -> (Exports, str) needs { Av, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    validate_batch(deliveries, p.format)?
+    export_batch(root, repo_root, p, deliveries, live)?
+}
+
+pub fn validate_batch(deliveries: Vec<Delivery>, format: Format) fails { CrimsonError } {
+    if deliveries.is_empty() || deliveries.len() > 12 { fail crimson_err("bad_batch", "Choose 1 to 12 versions to export.") }
+    let names = Set.new<str>()
+    for d in deliveries {
+        if !names.insert(output_name(d, format)?) { fail crimson_err("duplicate_delivery", "Two exports would write the same file. Change a setting or remove one.") }
+    }
+}
+
+priv fn export_batch(root: str, repo_root: str, p: Project, deliveries: Vec<Delivery>, live: bool) -> (Exports, str) needs { Av, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let log = ""
+    let batch = p.exports.clone()
+    batch.files = []
+    for i in 0..deliveries.len() {
+        let version = p.clone()
+        version.delivery = deliveries[i].clone()
+        let (x, text) = export_media(root, repo_root, version, "", live)?
+        if i == 0 {
+            batch.master_mp4 = x.master_mp4.clone()
+            batch.contact_sheet = x.contact_sheet.clone()
+        }
+        batch.files.push(x.master_mp4.clone())
+        log.push(text)
+    }
+    (move batch, move log)
+}
+
+/// Studio, CLI and MCP apply the same patch. Unmentioned shots and any concurrently finished
+/// renders are left intact. Supplying layers replaces the stack; an empty list clears it.
+@derive(std.Json)
+pub struct MotionPatch {
+    pub motions: std.json.Value = .Null,
+    pub layers: Option<Vec<std.json.Value>> = .None,
+}
+
+pub fn apply_motion(mut project: Project, patch: MotionPatch) fails { CrimsonError } {
+    if patch.motions is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let .Some(ix) = find_shot_index(project, keys[i]) else { fail crimson_err("shot_not_found", "No clip named ${keys[i]}") }
+            if !(values[i] is .Object { .. } | .Null) { fail crimson_err("bad_motion", "Each clip expects a motion object.") }
+            project.shots[ix].motion = values[i].clone()
+        }
+    } else if !(patch.motions is .Null) { fail crimson_err("bad_motion", "Use an object keyed by clip ID.") }
+    if patch.layers is .Some(layers) { project.layers = layers.clone() }
+}
+
+pub fn motion_from_json(text: str) -> MotionPatch fails { CrimsonError } {
+    try { std.json.decode<MotionPatch>(text)? } catch { e => fail crimson_err("bad_motion", "Invalid motion JSON: $e") }
+}
+
+pub fn save_versions(root: str, repo_root: str, move p: Project, deliveries: Vec<Delivery>) -> (Project, str) needs { Av, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let (exports, log) = export_versions(root, repo_root, p, deliveries, false)?
+    p.exports = exports
+    (save_project(root, move p)?, move log)
+}
+
+test "Motion patch retains original assets and serializes plain objects" {
+    let p = Project { id: "p", name: "P", shots: [Shot { id: "s", name: "Title", video_path: "old.mov" }] }
+    apply_motion(mut p, motion_from_json(r#"{"motions":{"s":{"speed":50}},"layers":[{"type":"shape"}]}"#)?)?
+    assert p.shots[0].video_path == "old.mov" && retimed(p.shots[0].motion)
+    assert p.layers.len() == 1
+    apply_motion(mut p, motion_from_json(r#"{"layers":[]}"#)?)?
+    assert p.layers.is_empty() && retimed(p.shots[0].motion)
+    apply_motion(mut p, motion_from_json(r#"{"motions":{"s":null}}"#)?)?
+    assert !retimed(p.shots[0].motion)
+}

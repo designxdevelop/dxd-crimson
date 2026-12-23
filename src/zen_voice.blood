@@ -1,0 +1,85 @@
+namespace dxd_crimson
+
+/// OpenCode Console exposes speech through the OpenAI speech wire format,
+/// even for Gemini and other vendors. All supported models can return WAV.
+pub fn zen_voices(model: str) -> Vec<str> {
+    if model == "grok-voice-tts-1.0" { return ["eve", "ara", "rex", "sal", "leo"] }
+    if model == "sonic-3" { return ["helpful woman"] }
+    if model == "kokoro-82m" { return ["af_heart", "af_bella", "am_adam", "am_michael", "bf_emma", "bm_george"] }
+    if model == "voxtral-tts-3" { return ["en_paul_neutral", "en_paul_happy", "en_paul_confident", "en_paul_excited"] }
+    []
+}
+
+pub fn zen_voice_model(model: str) -> bool {
+    !zen_voices(model).is_empty() || (model.starts_with("gemini-") && model.ends_with("-tts") && valid_provider_model(model))
+}
+
+pub fn project_voice(config: ProviderConfig, picked: str) -> str {
+    if config.voices != "zen" || config.zen_voice_model.starts_with("gemini-") { return voice_for(config.voices, picked) }
+    let voices = zen_voices(config.zen_voice_model)
+    if voices.is_empty() { return "" }
+    for name in voices { if std.text.lower(picked) == name { return name.clone() } }
+    voices[0].clone()
+}
+
+@derive(std.Json)
+priv struct SpeechBody {
+    model: str,
+    voice: str,
+    input: str,
+    instructions: str,
+    response_format: str = "wav",
+}
+
+priv fn zen_speech_input(config: ProviderConfig, clip: AudioClip, key: str) -> str fails { CrimsonError } {
+    if clip.prompt.trim().is_empty() || clip.prompt.len() > 60000 {
+        fail crimson_err("empty_script", "Provide a nonempty script up to 60,000 UTF-8 bytes.")
+    }
+    let model = config.zen_voice_model
+    let voice = project_voice(config, clip.voice)
+    if voice.is_empty() || !zen_voice_model(model) {
+        fail crimson_err("invalid_model", "Choose a supported Zen speech model.")
+    }
+    let payload = std.json.encode(SpeechBody { model: model.clone(), voice, input: clip.prompt.trim(), instructions: clip.style.clone() })
+    if !is_provider_key(key) || payload.contains(key) { fail crimson_err("invalid_key", "Check the Zen API key and script.") }
+    let auth = "Authorization: Bearer $key"
+    "url = \"https://opencode.ai/inference/openai/v1/audio/speech\"\nheader = ${std.json.encode(auth)}\n${provider_json_config(payload)?}"
+}
+
+priv fn is_speech_wave(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(fd) = try std.sys.Fs.open(path, .ReadNonBlockNoFollow) else { return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Ok(stat) = try std.sys.Fs.stat_fd(fd) else { return false }
+    if stat.kind != .File || stat.len <= 44 || stat.len > 134_217_728 { return false }
+    let .Ok(riff) = try std.sys.Fs.read_exact_at(fd, 0, 4) else { return false }
+    let .Ok(wave) = try std.sys.Fs.read_exact_at(fd, 8, 4) else { return false }
+    riff == std.bytes.of_str("RIFF") && wave == std.bytes.of_str("WAVE")
+}
+
+pub fn zen_voice(config: ProviderConfig, clip: AudioClip, path: str) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { CrimsonError } {
+    let key = require_provider_key("zen")?
+    let input = zen_speech_input(config, clip, key)?
+    let cmd = provider_curl(300, 134_217_728)
+    let partial = "$path.${std.sys.Process.pid()}.part"
+    defer remove_if_exists(partial)
+    for a in ["--output", partial.clone(), "--write-out", "speech\n%{http_code}"] { std.sys.arg(mut cmd, a) }
+    let result = provider_pipe(cmd, input)?
+    let _ = provider_http_body("zen", key, exit_code_of(result.status), result.stdout)?
+    if !is_speech_wave(partial) { fail crimson_err("invalid_audio", "Zen did not return playable WAV audio.") }
+    try { std.sys.Fs.rename(partial, path)? } catch { _ => fail crimson_err("fs_error", "Could not save the voiceover.") }
+    "Generated voiceover on Zen (${config.zen_voice_model}, ${clip.voice}) -> $path"
+}
+
+test "Zen speech uses the chosen model and a matching voice, with credentials confined to the header" {
+    let c = ProviderConfig { voices: "zen" }
+    assert project_voice(c, "Kore") == "Kore"
+    let clip = AudioClip { id: "v", name: "Test", track: "voice", voice: "Kore", prompt: "Line one.\nLine two.", style: "Quiet" }
+    for (id, who) in [("sonic-3", "helpful woman"), ("grok-voice-tts-1.0", "eve"), ("kokoro-82m", "af_heart"), ("voxtral-tts-3", "en_paul_neutral")] {
+        c.zen_voice_model = id.clone()
+        let input = zen_speech_input(c, clip, "oc_sk_fake_key")?
+        assert input.contains("https://opencode.ai/inference/openai/v1/audio/speech") && input.contains(who)
+        assert input.contains(id) && input.contains("wav") && input.split("oc_sk_fake_key").len() == 2
+    }
+    c.zen_voice_model = "not-a-speech-model"
+    assert (try zen_speech_input(c, clip, "oc_sk_fake_key")).is_err()
+}

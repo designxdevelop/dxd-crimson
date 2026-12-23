@@ -1,6 +1,7 @@
 // Crimson's playback engine. Builds an AVFoundation composition from the edit list, hands frames
 // to Blood's Metal window as external textures, and draws filmstrips and waveforms for the timeline.
 // Everything runs on the UI thread except media decoding, which wakes the UI through a pipe.
+#import "crimson_viewer.h"
 #import <AVFoundation/AVFoundation.h>
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
@@ -17,11 +18,12 @@ extern uint64_t blood_mac_set_external_texture(uint64_t host, uint64_t slot, uin
 enum { SLOT_VIEWER = 1, SLOT_TIMELINE = 2, KIND_PIXEL_BUFFER = 1 };
 
 // crimson_av_pull(): the playhead frame in the low 32 bits, these flags above it.
-static const uint64_t PULL_PLAYING = 1uLL << 32, PULL_ENDED = 1uLL << 33, PULL_MEDIA = 1uLL << 34, PULL_TYPED = 1uLL << 35, PULL_LEFT = 1uLL << 36, PULL_SETTINGS = 1uLL << 37, PULL_UPDATE = 1uLL << 38;
+static const uint64_t PULL_PLAYING = 1uLL << 32, PULL_ENDED = 1uLL << 33, PULL_MEDIA = 1uLL << 34, PULL_TYPED = 1uLL << 35, PULL_LEFT = 1uLL << 36, PULL_SETTINGS = 1uLL << 37, PULL_UPDATE = 1uLL << 38, PULL_REPLY = 1uLL << 39;
 
 static uint64_t g_host;
 static int g_pipe[2] = { -1, -1 };
 static AVPlayer *g_player;
+static CrimsonViewer *g_viewer;
 static AVPlayerItemVideoOutput *g_out;
 static id g_ticker, g_end_note;
 static int32_t g_fps = 30;
@@ -101,6 +103,37 @@ static void fill_app_menu(void) {
     [menu insertItem:NSMenuItem.separatorItem atIndex:4];
 }
 
+#import "crimson_documents.h"
+
+static void enqueue_reply(NSDictionary *reply);
+static void send_document(NSString *action, NSString *path) {
+    enqueue_reply(@{@"type":@"document", @"action":action, @"path":path ?: @""});
+}
+
+uint64_t crimson_av_document(const uint8_t *json, size_t len) {
+    @autoreleasepool {
+        NSDictionary *request = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:json length:len] options:0 error:nil];
+        if (!request) return 0;
+        NSString *action = request[@"action"];
+        if ([action isEqual:@"note"]) {
+            CrimsonNoteDocument(request[@"path"], request[@"name"]);
+        } else {
+            CrimsonPickProject(action, request[@"path"], request[@"name"], ^(NSString *selection) {
+                if (selection.length) send_document(action, selection);
+            });
+        }
+        return 1;
+    }
+}
+
+uint64_t crimson_av_recent(uint8_t *out, size_t cap) {
+    @autoreleasepool {
+        NSData *paths = [NSJSONSerialization dataWithJSONObject:CrimsonRecentDocuments() options:0 error:nil];
+        if (paths && paths.length <= cap) memcpy(out, paths.bytes, paths.length);
+        return paths.length;
+    }
+}
+
 uint64_t crimson_av_open(uint64_t host) {
     g_host = host;
     @autoreleasepool { fill_app_menu(); }
@@ -110,6 +143,9 @@ uint64_t crimson_av_open(uint64_t host) {
             fcntl(g_pipe[i], F_SETFL, O_NONBLOCK);
             fcntl(g_pipe[i], F_SETFD, FD_CLOEXEC);
         }
+    }
+    @autoreleasepool {
+        CrimsonInstallDocuments(^(NSString *action, NSString *path) { send_document(action, path); });
     }
     return (uint64_t)g_pipe[0];
 }
@@ -192,6 +228,7 @@ uint64_t crimson_av_load(const uint8_t *json, size_t len) {
         CGSize size = CGSizeMake([e[@"w"] doubleValue], [e[@"h"] doubleValue]);
         g_fps = MAX(1, [e[@"fps"] intValue]);
         g_frames = [e[@"frames"] longLongValue];
+        g_viewer = [CrimsonViewer viewerForEdit:e wake:^{ poke(); }];
         g_rate = 0;
         [g_player pause];
         if (g_frames <= 0 || size.width < 2 || size.height < 2) {
@@ -215,11 +252,13 @@ uint64_t crimson_av_load(const uint8_t *json, size_t len) {
             ins.timeRange = CMTimeRangeMake(start, dur);
             ins.layerInstructions = @[];
             AVAssetTrack *v = track_of(c[@"path"], AVMediaTypeVideo);
-            if (v) {
+            if (v && !g_viewer) {
                 lay(vt, v, in, start, dur, true);
                 AVMutableVideoCompositionLayerInstruction *l = [AVMutableVideoCompositionLayerInstruction videoCompositionLayerInstructionWithAssetTrack:vt];
                 [l setTransform:fill_transform(v, size) atTime:start];
                 ins.layerInstructions = @[ l ];
+            }
+            if (v && [c[@"gain"] doubleValue] > 0) {
                 AVAssetTrack *a = track_of(c[@"path"], AVMediaTypeAudio);
                 if (a) {
                     lay(at, a, in, start, dur, false);
@@ -271,14 +310,14 @@ uint64_t crimson_av_load(const uint8_t *json, size_t len) {
         mix.inputParameters = gains;
 
         AVPlayerItem *item = [AVPlayerItem playerItemWithAsset:comp];
-        if (instructions.count) item.videoComposition = vc;
+        if (instructions.count && !g_viewer) item.videoComposition = vc;
         item.audioMix = mix;
-        g_out = [[AVPlayerItemVideoOutput alloc] initWithPixelBufferAttributes:@{
+        g_out = g_viewer ? nil : [[AVPlayerItemVideoOutput alloc] initWithPixelBufferAttributes:@{
             (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
             (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
             (id)kCVPixelBufferMetalCompatibilityKey: @YES,
         }];
-        [item addOutput:g_out];
+        if (g_out) [item addOutput:g_out];
 
         if (!g_player) {
             g_player = [AVPlayer new];
@@ -346,7 +385,15 @@ uint64_t crimson_av_pull(void) {
             if (!g_seeking && g_rate != 0) g_player.rate = g_rate;
         }
         CMTime now = g_player ? g_player.currentTime : kCMTimeZero;
-        if (g_out && [g_out hasNewPixelBufferForItemTime:now]) {
+        if (g_viewer && CMTIME_IS_NUMERIC(now) && !g_seeking) {
+            int64_t index = CMTimeConvertScale(now, g_fps, kCMTimeRoundingMethod_RoundTowardZero).value;
+            CVPixelBufferRef pb = [g_viewer copyFrameAt:MAX(0, MIN(index, g_frames - 1))];
+            if (pb) {
+                blood_mac_set_external_texture(g_host, SLOT_VIEWER, KIND_PIXEL_BUFFER, (uint64_t)(uintptr_t)pb, 0);
+                CVPixelBufferRelease(pb);
+                g_retries = 0;
+            }
+        } else if (g_out && [g_out hasNewPixelBufferForItemTime:now]) {
             CVPixelBufferRef pb = [g_out copyPixelBufferForItemTime:now itemTimeForDisplay:NULL];
             if (pb) {
                 blood_mac_set_external_texture(g_host, SLOT_VIEWER, KIND_PIXEL_BUFFER, (uint64_t)(uintptr_t)pb, 0);
@@ -718,5 +765,55 @@ uint64_t crimson_text_read(uint8_t *out, size_t cap) {
             g_typed = false;
         }
         return d.length;
+    }
+}
+
+// A single notification pipe services playback, recording and editor sheets. Keep the replies
+// queued until Blood has read them; a capture can finish while a different sheet is open.
+#import "crimson_capture.h"
+#import "crimson_panel.h"
+
+static NSMutableArray<NSData *> *g_replies;
+
+static void enqueue_reply(NSDictionary *reply) {
+    NSData *data = [NSJSONSerialization dataWithJSONObject:reply options:0 error:nil];
+    if (!data) return;
+    if (!g_replies) g_replies = [NSMutableArray new];
+    [g_replies addObject:data];
+    g_picked |= PULL_REPLY;
+    poke();
+}
+
+uint64_t crimson_av_panel(const uint8_t *json, size_t len) {
+    @autoreleasepool {
+        NSDictionary *payload = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:json length:len] options:0 error:nil];
+        if (!payload) return 0;
+        NSString *project = payload[@"project"][@"id"];
+        if ([payload[@"kind"] isEqual:@"capture"]) {
+            if (CrimsonIsCapturing()) { CrimsonStopCapture(); return 1; }
+            NSString *name = [NSString stringWithFormat:@"Recording %@.mp4", NSUUID.UUID.UUIDString];
+            NSString *path = [payload[@"assets"] stringByAppendingPathComponent:name];
+            CrimsonStartCapture(path, ^(NSString *file, NSString *message) {
+                enqueue_reply(@{@"type":@"capture", @"project_id":project, @"path":file ?: @"", @"error":message ?: @""});
+            });
+        } else {
+            CrimsonOpenPanel(payload, ^(NSDictionary *changes) {
+                NSMutableDictionary *result = [changes mutableCopy];
+                result[@"project_id"] = project;
+                enqueue_reply(result);
+            });
+        }
+        return 1;
+    }
+}
+
+uint64_t crimson_av_reply(uint8_t *out, size_t cap) {
+    @autoreleasepool {
+        NSData *data = g_replies.firstObject;
+        if (data.length > cap || !data) return data.length;
+        memcpy(out, data.bytes, data.length);
+        [g_replies removeObjectAtIndex:0];
+        if (g_replies.count) { g_picked |= PULL_REPLY; poke(); }
+        return data.length;
     }
 }

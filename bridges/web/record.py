@@ -3,10 +3,11 @@
 
     record.py read  URL [--logo OUT.png]            what the page says: words, links, colors, as JSON
     record.py still URL OUT.png WxH [--dark]
-    record.py film  URL OUT.mp4 WxH FPS FRAMES [--dark] [--hold] [--words STRIP.png --ground #rrggbb] [--ffmpeg PATH]
+    record.py film  URL OUT.mp4 WxH FPS FRAMES [--dark] [--hold] [--web-motion PLAN.json --web-start-ms MS] [--words STRIP.png --ground #rrggbb] [--ffmpeg PATH]
     record.py scene LOOK.json OUT.mp4 WxH FPS FRAMES [--dark] [--words STRIP.png --ground #rrggbb] [--ffmpeg PATH]
 
-Filming scrolls down from the top, or from the #part the address names; --hold stays put. The strip with
+Filming scrolls down from the top, or from the #part the address names. --hold stays put.
+--web-motion replaces that default with a measured path (see docs/website-motion.md). The strip with
 the words goes under the page, which gets the rest of the picture. A scene is moving type or moving
 pages, drawn by scene.html; its "pages" are photographed first. While it films, the page's clock only
 moves between two pictures, so animation comes out smooth however long a picture takes. Chrome runs with an empty profile of its own, declines cookies, and is gone afterwards.
@@ -14,6 +15,7 @@ moves between two pictures, so animation comes out smooth however long a picture
 import base64, json, os, re, select, shutil, struct, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from typing import NamedTuple, Optional
 
 CHROMES = [
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -123,6 +125,25 @@ window.__page = {
     if (d.scrollHeight > innerHeight + 40) return d;
     const inner = [...document.querySelectorAll('body *')].filter(e => e.scrollHeight > e.clientHeight + 40 && e.clientHeight > innerHeight / 2 && /auto|scroll/.test(getComputedStyle(e).overflowY));
     return inner[0] || d;
+  },
+  // Measure in the scroll container's coordinates, including its current scroll
+  // position. Keep CSS selectors as values passed to querySelector.
+  layout(selectors) {
+    const scroll = this.scroller();
+    const root = scroll === (document.scrollingElement || document.documentElement);
+    const height = root ? innerHeight : scroll.clientHeight;
+    const origin = root ? 0 : scroll.getBoundingClientRect().top + scroll.clientTop;
+    const targets = selectors.map(selector => {
+      let node;
+      try { node = document.querySelector(selector); } catch { return 'invalid'; }
+      if (!node) return 'missing';
+      if (!scroll.contains(node)) return 'outside';
+      const rect = node.getBoundingClientRect(), style = getComputedStyle(node);
+      if (!rect.width || !rect.height || ['hidden', 'collapse'].includes(style.visibility)) return 'hidden';
+      if (style.position === 'fixed') return 'fixed';
+      return [scroll.scrollTop + rect.top - origin, rect.height];
+    });
+    return [height, Math.max(0, scroll.scrollHeight - height), targets];
   },
   // Says no to cookies the way a visitor would, and hides the question when there is no such button.
   decline() {
@@ -327,6 +348,22 @@ class Chrome:
             raise Problem("the page failed: " + r["exceptionDetails"].get("exception", {}).get("description", "?").split("\n")[0])
         return r["result"].get("value")
 
+    def layout(self, selectors):
+        # No selector is ever inserted into executable source. The recorder only
+        # receives an array of strings as a structured argument.
+        page = self.do("Runtime.evaluate", expression="window.__page")["result"].get("objectId")
+        if not page:
+            raise Problem("The website could not be measured.")
+        try:
+            result = self.do("Runtime.callFunctionOn", objectId=page, returnByValue=True,
+                             functionDeclaration="function(selectors) { return this.layout(selectors); }",
+                             arguments=[{"value": selectors}])
+            if "exceptionDetails" in result:
+                raise Problem("The website could not be measured.")
+            return result["result"].get("value")
+        finally:
+            self.do("Runtime.releaseObject", objectId=page)
+
     def wait_for(self, name, seconds):
         until = time.time() + seconds
         while True:
@@ -342,7 +379,7 @@ class Chrome:
             if "method" in m:
                 self.events.append(m)
 
-    def open(self, url, css, w, h, dark):
+    def open(self, url, css, w, h, dark, directed=False):
         k = w / css
         self.do("Page.enable")
         self.do("Page.setLifecycleEventsEnabled", enabled=True)
@@ -357,10 +394,11 @@ class Chrome:
         self.events = [m for m in self.events if m["params"].get("loaderId") == loader] if loader else self.events
         self.wait_for("load", 25)
         self.wait_for("networkAlmostIdle", 8)
-        self.js("document.querySelectorAll('img[loading=lazy], iframe[loading=lazy]').forEach(e => { e.loading = 'eager'; })")
+        if not directed:
+            self.js("document.querySelectorAll('img[loading=lazy], iframe[loading=lazy]').forEach(e => { e.loading = 'eager'; })")
         self.js("Promise.race([document.fonts.ready.then(() => 1), new Promise(d => setTimeout(d, 4000))])")
         time.sleep(1.0)
-        if self.js("__page.decline()"):
+        if not directed and self.js("__page.decline()"):
             time.sleep(0.8)
 
     def picture(self, **more):
@@ -391,8 +429,142 @@ def ease(u):
     return 0.4 * u + 0.6 * (3 * u * u - 2 * u * u * u)
 
 
-def film(chrome, fps, frames, hold):
+class WebStop(NamedTuple):
+    time: int
+    selector: str
+    position: Optional[float]
+    align: float
+    offset: float
+    easing: str
+
+
+class ScrollPoint(NamedTuple):
+    time: int
+    y: float
+    easing: str
+
+
+def _number(value, name, minimum, maximum):
+    # Exclude booleans and non-finite JSON extensions as well as out-of-range values.
+    if type(value) not in (int, float) or not minimum <= value <= maximum:
+        raise Problem(f"Website {name} must be a number from {minimum} to {maximum}.")
+    return value
+
+
+def _selector(value):
+    if not isinstance(value, str) or not value.strip() or len(value) > 512 or "\0" in value:
+        raise Problem("Use a non-empty CSS selector up to 512 characters long.")
+    return value.strip()
+
+
+def web_stops(plan):
+    """Validate before opening Chrome. An empty plan preserves the original camera."""
+    if plan is None:
+        return []
+    if not isinstance(plan, dict) or plan.keys() - {"selector", "align", "offset", "stops"}:
+        raise Problem("Website motion accepts a selector, align, offset and stops.")
+    align = _number(plan.get("align", 50), "alignment", 0, 100)
+    offset = _number(plan.get("offset", 0), "offset", -100000, 100000)
+    raw = plan.get("stops", [])
+    if not isinstance(raw, list) or len(raw) > 64:
+        raise Problem("Use a list of up to 64 website stops.")
+    if not raw:
+        selector = _selector(plan["selector"]) if "selector" in plan else ""
+        return [WebStop(0, selector, None, align, offset, "hold")] if selector else []
+    stops = []
+    times = set()
+    for i, stop in enumerate(raw, 1):
+        if not isinstance(stop, dict) or stop.keys() - {"time", "selector", "position", "align", "offset", "easing"}:
+            raise Problem(f"Invalid website stop {i}. Use time, selector or position, align, offset and easing.")
+        at = _number(stop.get("time"), f"stop {i} time", 0, 86400000)
+        if at != int(at) or at in times:
+            raise Problem("Use a unique whole millisecond for each website stop.")
+        times.add(at)
+        if ("selector" in stop) == ("position" in stop):
+            raise Problem(f"Choose either a CSS selector or a scroll percentage for website stop {i}.")
+        target = _selector(stop["selector"]) if "selector" in stop else ""
+        position = None if target else _number(stop["position"], f"stop {i} position", 0, 100)
+        easing = stop.get("easing", "easeInOut")
+        if easing not in ("linear", "easeIn", "easeOut", "easeInOut", "hold"):
+            raise Problem(f"Choose linear, easeIn, easeOut, easeInOut or hold for website stop {i}.")
+        stops.append(WebStop(int(at), target, position,
+                             _number(stop.get("align", align), f"stop {i} alignment", 0, 100),
+                             _number(stop.get("offset", offset), f"stop {i} offset", -100000, 100000), easing))
+    return sorted(stops, key=lambda stop: stop.time)
+
+
+def load_web_motion(path):
+    try:
+        with open(path, "rb") as f:
+            raw = f.read(262145)
+        if len(raw) > 262144:
+            raise Problem("Website motion must fit in 256 KiB.")
+        return web_stops(json.loads(raw))
+    except (OSError, ValueError, RecursionError) as exc:
+        raise Problem("Could not read website motion. Use a valid JSON file.") from exc
+
+
+def scroll_points(stops, layout):
+    """Translate relative stops to absolute CSS pixels once per output viewport."""
+    if not isinstance(layout, list) or len(layout) != 3:
+        raise Problem("The website could not be measured.")
+    height = _number(layout[0], "viewport height", 1, 1000000)
+    end = _number(layout[1], "scroll range", 0, 1000000000)
+    if not isinstance(layout[2], list) or len(layout[2]) != sum(bool(s.selector) for s in stops):
+        raise Problem("The page did not return all the requested targets.")
+    targets = iter(layout[2])
+    points = []
+    for stop in stops:
+        if stop.selector:
+            box = next(targets)
+            if not isinstance(box, list) or len(box) != 2:
+                reason = {"invalid": "Invalid CSS selector", "missing": "No element matches this selector",
+                          "hidden": "The target is hidden", "outside": "The target is outside the scroll area",
+                          "fixed": "A fixed target cannot be scrolled into place"}.get(box if isinstance(box, str) else "", "Unavailable target")
+                raise Problem(f"{reason} at {stop.time} ms: {stop.selector}")
+            top = _number(box[0], "target location", -1000000000, 1000000000)
+            size = _number(box[1], "target height", 0, 1000000000)
+            y = top + (size - height) * stop.align / 100
+        else:
+            y = end * stop.position / 100
+        points.append(ScrollPoint(stop.time, max(0, min(end, y + stop.offset)), stop.easing))
+    return points
+
+
+def scroll_position(points, ms):
+    """Time comes from the output frame index, independent of capture speed."""
+    left = points[0]
+    if ms <= left.time:
+        return left.y
+    for right in points[1:]:
+        if ms < right.time:
+            t = (ms - left.time) / (right.time - left.time)
+            if left.easing == "hold":
+                return left.y
+            if left.easing == "easeIn":
+                t *= t
+            elif left.easing == "easeOut":
+                t = 1 - (1 - t) ** 2
+            elif left.easing == "easeInOut":
+                t = t * t * (3 - 2 * t)
+            return left.y + (right.y - left.y) * t
+        left = right
+    return left.y
+
+
+def film(chrome, fps, frames, hold, stops=None, start_ms=0):
     """Sets the page up and returns what brings it to a frame."""
+    if stops:
+        # Explicit paths follow the page as rendered. Skip the automatic hero
+        # crop and header cleanup so the user's chosen target remains present.
+        chrome.js("__crimson.hold()")
+        points = scroll_points(stops, chrome.layout([s.selector for s in stops if s.selector]))
+
+        def directed(i):
+            y = scroll_position(points, i * 1000 / fps - start_ms)
+            chrome.js("__crimson.step(%.4f, %.2f)" % (1000 / fps if i else 0, y))
+        return directed
+
     chrome.js("__page.tidy(%s)" % json.dumps(hold))
     more = None if hold else chrome.js("__page.only()")
     if more is not None:
@@ -501,14 +673,29 @@ def write(chrome, step, out, w, h, fps, frames, words, band, ground, ffmpeg):
 
 def main(argv):
     def option(name, default=None):
-        return argv.pop(argv.index(name) + 1) if name in argv else default
+        if name not in argv:
+            return default
+        i = argv.index(name) + 1
+        if i >= len(argv) or argv[i].startswith("--") or argv.count(name) > 1:
+            raise Problem(f"Supply one value for {name}.")
+        return argv.pop(i)
     words, ground, ffmpeg, logo = option("--words"), option("--ground", "#000000"), option("--ffmpeg", "ffmpeg"), option("--logo")
+    plan, start = option("--web-motion"), option("--web-start-ms")
     # A page is read as it looks in the dark, if it can: that is how it will look best on a screen full of video.
     dark, hold = "--dark" in argv or argv[:1] == ["read"], "--hold" in argv
     a = [x for x in argv if not x.startswith("--")]
     if len(a) < 2 or len(a) != {"read": 2, "still": 4, "film": 6, "scene": 6}.get(a[0]):
         raise Problem(__doc__)
+    if (plan is not None and a[0] != "film") or (start is not None and plan is None):
+        raise Problem("Use --web-motion and its optional --web-start-ms only on a website film.")
+    if start is not None and not re.fullmatch(r"-?[0-9]{1,12}", start):
+        raise Problem("Use whole milliseconds for --web-start-ms.")
+    stops = load_web_motion(plan) if plan is not None else []
     url = "" if a[0] == "scene" else address(a[1])
+    if len(a) > 3 and not re.fullmatch(r"[1-9][0-9]{0,4}x[1-9][0-9]{0,4}", a[3]):
+        raise Problem("Set the website frame size as WIDTHxHEIGHT.")
+    if len(a) == 6 and any(not re.fullmatch(r"[1-9][0-9]{0,8}", n) for n in a[4:]):
+        raise Problem("Use a positive whole frame rate and frame count.")
     w, h = map(int, a[3].split("x")) if len(a) > 3 else (1440, 900)
     band = 0
     if words:
@@ -521,7 +708,7 @@ def main(argv):
                 step = scene(chrome, json.load(f), w, h - band, int(a[4]), dark, folder)
             write(chrome, step, a[2], w, h, int(a[4]), int(a[5]), words, band, ground, ffmpeg)
             return
-        chrome.open(url, view(w, h), w, h - band, dark)
+        chrome.open(url, view(w, h), w, h - band, dark, directed=bool(stops))
         if a[0] == "read":
             before = chrome.picture()
             site = chrome.js("__page.read('%s')" % base64.b64encode(before).decode())
@@ -540,7 +727,9 @@ def main(argv):
             with open(a[2], "wb") as f:
                 f.write(chrome.picture())
         else:
-            write(chrome, film(chrome, int(a[4]), int(a[5]), hold), a[2], w, h, int(a[4]), int(a[5]), words, band, ground, ffmpeg)
+            fps, frames = int(a[4]), int(a[5])
+            step = film(chrome, fps, frames, hold, stops, int(start or 0))
+            write(chrome, step, a[2], w, h, fps, frames, words, band, ground, ffmpeg)
     finally:
         chrome.close()
         shutil.rmtree(folder, ignore_errors=True)

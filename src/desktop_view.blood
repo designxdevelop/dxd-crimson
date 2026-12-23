@@ -76,6 +76,27 @@ priv fn symbol(mut v: ui.View<StudioMsg>, key: str, name: str, size: f32, hex: u
 priv fn cents_text(c: u64) -> str { if c < 100 { "$c¢" } else { "$$${c / 100}.${pad2(c % 100)}" } }
 
 /// "Make image · 3¢", or just "Make image" when it is free.
+priv fn story_price(p: Project, label: str) -> str {
+    if p.provider.active == "gemini" { return priced(label, PLAN_CENTS) }
+    "$label · ${provider_label(p.provider.active)}"
+}
+
+priv fn variable_provider(p: Project, id: str) -> str {
+    let source = ""
+    if find_shot_index(p, id) is .Some(ix) {
+        let shot = p.shots[ix]
+        if shot.kind == "gemini_image" && shot_cents(p, shot) > 0 { source = p.provider.images.clone() }
+        if shot.kind == "gemini_veo" { let (id, _) = video_route(p.provider, !shot.image_path.is_empty()); source = id }
+    }
+    if find_audio_index(p, id) is .Some(ix) && p.audio_clips[ix].track == "voice" { source = p.provider.voices.clone() }
+    if source == "zen" { "Zen" } else if source == "openai" { "OpenAI" } else { "" }
+}
+
+priv fn clip_price(p: Project, id: str, label: str, cents: u64) -> str {
+    let vendor = variable_provider(p, id)
+    if vendor.is_empty() { priced(label, cents) } else { "$label · $vendor" }
+}
+
 priv fn priced(label: str, cents: u64) -> str { if cents == 0 { label.clone() } else { "$label · ${cents_text(cents)}" } }
 
 @derive(Eq, Copy)
@@ -153,7 +174,6 @@ pub fn prompt_id(f: Field) -> ui.Id {
     let frame = ui.Id.root().child("frame")
     let body = frame.child("window").child("body")
     if f is .Pitch { return body.child("viewer").child("stage").child("welcome").child("$f") }
-    if f is .NewBrief { return card_id().child("$f") }
     body.child("side").child("fields").child("$f")
 }
 
@@ -222,18 +242,99 @@ priv fn percent(part: Option<f32>) -> str { if part is .Some(p) { "${std.f32.rou
 pub fn draw_studio(s: Studio, mut v: ui.View<StudioMsg>) {
     let st = v.style(ui.Style { bg: .Some(rgb(ROOT)) })
     v.stack("frame", ui.Box { h: .Fill, style: st }) { mut v =>
-        shortcuts(mut v)
-        v.col("window", ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
-            top_bar(s, mut v)
-            v.row("body", ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
-                rail(s, mut v)
-                viewer(s, mut v)
-                side_panel(s, mut v)
+        if s.home {
+            v.key(ui.KeyIn.Char { ch: 44u32 }, ui.Mods { cmd: true }, StudioMsg.Open(.Settings))
+            project_home(s, mut v)
+        } else {
+            shortcuts(mut v)
+            v.col("window", ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
+                top_bar(s, mut v)
+                v.row("body", ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
+                    rail(s, mut v)
+                    viewer(s, mut v)
+                    side_panel(s, mut v)
+                }
+                timeline_panel(s, mut v)
             }
-            timeline_panel(s, mut v)
         }
         if s.note is .Some(n) { toast(mut v, n) } else if !s.update.is_empty() && !s.later && s.sheet is .None { update_card(s, mut v) }
         if !(s.sheet is .None) { sheet_layer(s, mut v) }
+    }
+}
+
+priv fn modified_label(now: u64, then: u64) -> str {
+    if then == 0 { return "" }
+    if now <= then + 60000 { return "Just now" }
+    let mins = (now - then) / 60000
+    if mins < 60 { return "${mins}m ago" }
+    if mins < 1440 { return "${mins / 60}h ago" }
+    if mins < 2880 { return "Yesterday" }
+    "${mins / 1440} days ago"
+}
+
+priv fn project_home(s: Studio, mut v: ui.View<StudioMsg>) {
+    let w = std.f32.min(878.0, s.w - 150.0)
+    let space = std.f32.min(150.0, s.h * 0.16)
+    v.col("home", ui.Box { h: .Fill, align: .Center }) { mut v =>
+        v.spacer("above", pt(1.0), pt(space))
+        v.col("content", ui.Box { w: pt(w), h: .Fill }) { mut v =>
+            v.row("header", ui.Box { h: pt(56.0), align: .Center, gap: 10.0 }) { mut v =>
+                symbol(mut v, "mark", "drop.fill", 32.0, CRIMSON)
+                txt(mut v, "name", "Crimson", 39.0, ui.FACE_USER, TEXT)
+                v.space()
+                btn(mut v, "open", "folder", "Open Project…", Face { h: 38.0 }, StudioMsg.Document { action: "open", path: "" })
+                btn(mut v, "new", "plus", "New Project…", Face { tone: .Main, h: 38.0 }, StudioMsg.Document { action: "new", path: "" })
+            }
+            v.spacer("gap", pt(1.0), pt(54.0))
+            v.row("recent", ui.Box { h: pt(42.0), align: .Center, gap: 8.0 }) { mut v =>
+                txt(mut v, "heading", "Recent Projects", 18.0, ui.FACE_SEMIBOLD, TEXT)
+                v.space()
+                icon_btn(mut v, "reload", "Refresh recent projects", "arrow.clockwise", 28.0, 12.0, false, StudioMsg.Document { action: "refresh", path: "" })
+            }
+            let line = v.style(ui.Style { bg: .Some(rgb(LINE)) })
+            v.rect("rule", ui.Box { h: pt(1.0), style: line })
+            v.spacer("gap2", pt(1.0), pt(8.0))
+            if s.recents.is_empty() {
+                v.col("empty", ui.Box { h: pt(176.0), align: .Center, justify: .Center, gap: 10.0 }) { mut v =>
+                    symbol(mut v, "still", "film.stack", 26.0, FAINT)
+                    txt(mut v, "label", "No recent projects", 15.0, ui.FACE_SEMIBOLD, TEXT)
+                    txt(mut v, "hint", "Create a project or open an existing one to see it here.", 13.0, ui.FACE_REGULAR, MUTED)
+                }
+                v.space()
+            } else {
+                v.scroll("list", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+                    let row = v.style(ui.Style { hover_bg: .Some(rgb(RAISED)), radius: 6.0, pad: ui.Insets.xy(12.0, 0.0) })
+                    for i in 0..s.recents.len() {
+                        let r = s.recents[i]
+                        let p = r.info
+                        v.row("p$i", ui.Box { h: pt(66.0), align: .Center, gap: 16.0, style: row }) { mut v =>
+                            v.on_click(StudioMsg.Document { action: "path", path: r.path.clone() })
+                            symbol(mut v, "icon", if p.aspect == "9:16" { "rectangle.portrait" } else if p.aspect == "1:1" { "square" } else { "rectangle" }, 21.0, MUTED)
+                            v.col("project", ui.Box { gap: 5.0 }) { mut v =>
+                                txt(mut v, "title", clipped(p.name, 48), 15.0, ui.FACE_SEMIBOLD, TEXT)
+                                txt(mut v, "path", clipped(r.path, 65), 12.0, ui.FACE_REGULAR, FAINT)
+                            }
+                            v.col("format", ui.Box { w: pt(128.0), gap: 5.0 }) { mut v =>
+                                txt(mut v, "ratio", "${p.aspect}  ·  ${p.fps} fps", 12.0, ui.FACE_MEDIUM, MUTED)
+                                txt(mut v, "count", "${p.shot_count} ${if p.shot_count == 1 { "clip" } else { "clips" }}", 12.0, ui.FACE_REGULAR, FAINT)
+                            }
+                            v.col("date", ui.Box { w: pt(94.0) }) { mut v =>
+                                txt(mut v, "edited", modified_label(s.wall_ms, p.updated_at_ms), 12.0, ui.FACE_REGULAR, MUTED)
+                            }
+                            icon_btn(mut v, "finder", "Show ${p.name} in Finder", "folder", 30.0, 13.0, false, StudioMsg.Reveal(r.path.clone()))
+                        }
+                    }
+                }
+            }
+            v.rect("bottom", ui.Box { h: pt(1.0), style: line })
+            v.row("actions", ui.Box { h: pt(58.0), align: .Center, gap: 4.0 }) { mut v =>
+                btn(mut v, "settings", "gearshape", "Settings", Face { tone: .Quiet }, StudioMsg.Open(.Settings))
+                btn(mut v, "models", "slider.horizontal.3", "Default models", Face { tone: .Quiet }, StudioMsg.Tool("providers"))
+                v.space()
+                txt(mut v, "version", "Crimson $VERSION", 12.0, ui.FACE_REGULAR, FAINT)
+            }
+        }
+        v.spacer("below", pt(1.0), pt(std.f32.max(30.0, (s.h - 640.0) * 0.38)))
     }
 }
 
@@ -242,10 +343,8 @@ priv fn shortcuts(mut v: ui.View<StudioMsg>) {
     v.key(ui.KeyIn.Char { ch: 122u32 }, cmd, StudioMsg.Do(.Undo))
     v.key(ui.KeyIn.Char { ch: 122u32 }, ui.Mods { cmd: true, shift: true }, StudioMsg.Do(.Redo))
     v.key(ui.KeyIn.Char { ch: 100u32 }, cmd, StudioMsg.Do(.Duplicate))
-    v.key(ui.KeyIn.Char { ch: 101u32 }, cmd, StudioMsg.Open(.Export))
+    v.key(ui.KeyIn.Char { ch: 101u32 }, cmd, StudioMsg.Tool("output"))
     v.key(ui.KeyIn.Char { ch: 105u32 }, cmd, StudioMsg.Import)
-    v.key(ui.KeyIn.Char { ch: 110u32 }, cmd, StudioMsg.Open(.NewVideo))
-    v.key(ui.KeyIn.Char { ch: 111u32 }, cmd, StudioMsg.Open(.Projects))
     v.key(ui.KeyIn.Char { ch: 44u32 }, cmd, StudioMsg.Open(.Settings))
     v.key(ui.KeyIn.Char { ch: 61u32 }, cmd, StudioMsg.Do(.ZoomIn))
     v.key(ui.KeyIn.Char { ch: 45u32 }, cmd, StudioMsg.Do(.ZoomOut))
@@ -259,9 +358,9 @@ priv fn top_bar(s: Studio, mut v: ui.View<StudioMsg>) {
         symbol(mut v, "mark", "drop.fill", 15.0, CRIMSON)
         let name_st = v.style(ui.Style { hover_bg: .Some(rgb(RAISED)), radius: 5.0, pad: ui.Insets.xy(8.0, 0.0) })
         v.row("project", ui.Box { w: .Hug, h: pt(32.0), gap: 6.0, align: .Center, style: name_st }) { mut v =>
-            v.on_click(StudioMsg.Open(.Projects))
-            txt(mut v, "name", s.p.name, 15.0, ui.FACE_USER, TEXT)
-            symbol(mut v, "more", "chevron.down", 9.0, MUTED)
+            v.on_click(StudioMsg.Document { action: "close", path: "" })
+            symbol(mut v, "home", "house", 12.0, MUTED)
+            txt(mut v, "name", clipped(s.p.name, 36), 15.0, ui.FACE_USER, TEXT)
         }
         // The empty part is the window's title bar.
         v.col("bar", ui.Box { h: .Fill }) { mut v => v.decorative() }
@@ -277,7 +376,7 @@ priv fn top_bar(s: Studio, mut v: ui.View<StudioMsg>) {
         icon_btn(mut v, "redo", "Redo", "arrow.uturn.forward", 32.0, 13.0, s.hist.redo.is_empty(), StudioMsg.Do(.Redo))
         icon_btn(mut v, "settings", "Settings", "gearshape", 32.0, 14.0, false, StudioMsg.Open(.Settings))
         v.spacer("gap", pt(6.0), pt(1.0))
-        btn(mut v, "export", "", "Export", Face { tone: .Main, off: s.p.shots.is_empty() }, StudioMsg.Open(.Export))
+        btn(mut v, "export", "", "Export", Face { tone: .Main, off: s.p.shots.is_empty() }, StudioMsg.Tool("output"))
     }
 }
 
@@ -314,6 +413,8 @@ priv fn rail(s: Studio, mut v: ui.View<StudioMsg>) {
     v.scroll("rail", ui.Box { w: pt(RAIL_W), h: .Fill, gap: 2.0, style: st }) { mut v =>
         tile(mut v, "ideas", "Ideas", "sparkles", s.panel is .Ideas, StudioMsg.Show(.Ideas))
         rule(mut v, "r1")
+        tile(mut v, "record", if s.recording { "Stop" } else { "Record" }, if s.recording { "stop.circle.fill" } else { "record.circle" }, s.recording, StudioMsg.Tool("capture"))
+        tile(mut v, "motion", "Motion", "point.topleft.down.curvedto.point.bottomright.up", false, StudioMsg.Tool("motion"))
         tile(mut v, "website", "Website", "globe", false, StudioMsg.Add("website"))
         tile(mut v, "image", "Image", "photo", false, StudioMsg.Add("gemini_image"))
         tile(mut v, "video", "Video", "video", false, StudioMsg.Add("gemini_veo"))
@@ -392,7 +493,7 @@ priv fn slate(s: Studio, mut v: ui.View<StudioMsg>, sh: Shot, w: f32, h: f32) {
             },
             .Waiting => txt(mut v, "state", "Next in line", 12.5, ui.FACE_MEDIUM, MUTED),
             .No => if sh.kind != "title_card" {
-                btn(mut v, "make", "", priced("Make ${kind_word(sh)}", shot_cents(s.p, sh)), Face { tone: .Main }, StudioMsg.Make(sh.id.clone()))
+                btn(mut v, "make", "", clip_price(s.p, sh.id, "Make ${kind_word(sh)}", shot_cents(s.p, sh)), Face { tone: .Main }, StudioMsg.Make(sh.id.clone()))
             },
         }
     }
@@ -442,7 +543,7 @@ priv fn welcome(s: Studio, mut v: ui.View<StudioMsg>) {
                 ui.kit.spinner(mut v, "spin", 16.0, rgb(CRIMSON))
                 txt(mut v, "wait", s.plan_step(), 13.0, ui.FACE_MEDIUM, TEXT)
             } else {
-                btn(mut v, "plan", "sparkles", priced("Create storyboard", PLAN_CENTS), Face { tone: .Main, h: 36.0 }, StudioMsg.Plan)
+                btn(mut v, "plan", "sparkles", story_price(s.p, "Create storyboard"), Face { tone: .Main, h: 36.0 }, StudioMsg.Plan)
                 txt(mut v, "or", "or add your first clip from the left", 13.0, ui.FACE_REGULAR, MUTED)
             }
         }
@@ -464,7 +565,9 @@ priv fn transport(s: Studio, mut v: ui.View<StudioMsg>) {
         }
         v.row("shape", ui.Box { justify: .End, align: .Center }) { mut v =>
             if s.speed != 0 && s.speed != 100 { txt(mut v, "speed", "${s.speed / 100}×", 13.0, ui.FACE_MEDIUM, CRIMSON); v.spacer("sg", pt(12.0), pt(1.0)) }
-            txt(mut v, "format", s.p.format.aspect, 13.0, ui.FACE_MEDIUM, FAINT)
+            let f = s.p.format
+            let size = if s.w > 1180.0 { "${f.width} × ${f.height}  ·  ${f.fps} fps" } else { f.aspect.clone() }
+            btn(mut v, "format", "aspectratio", size, Face { tone: .Quiet, h: 30.0 }, StudioMsg.Tool("canvas"))
         }
     }
 }
@@ -531,7 +634,16 @@ priv fn shot_panel(s: Studio, mut v: ui.View<StudioMsg>, sh: Shot) {
             air(mut v, "a1")
         }
         if sh.kind == "gemini_veo" {
-            if !sh.image_path.is_empty() { label(mut v, "from", "Starts from your picture") }
+            let (id, model) = video_route(s.p.provider, !sh.image_path.is_empty())
+            if id == "zen" {
+                let desc = match (try zen_video_seconds(model, sh.duration_ms)) {
+                    .Ok(sec) => "Zen · $model · ${sec}s billed per take",
+                    .Err(e) => e.message,
+                }
+                para(mut v, "zen", desc, 12.0, ui.FACE_MEDIUM, MUTED, false)
+            }
+            picture_row(mut v, sh.image_path, "first frame")
+            if !sh.image_path.is_empty() { label(mut v, "from", "Sent with your prompt when you make this clip") }
             prompt_box(s, mut v, .Prompt, 118.0)
             air(mut v, "a1")
         }
@@ -696,10 +808,10 @@ priv fn clip_foot(s: Studio, mut v: ui.View<StudioMsg>, id: str, needs_making: b
                 if !error.is_empty() { para(mut v, "error", error, 12.5, ui.FACE_REGULAR, WARN, false) }
                 if needs_making && (!instant || !error.is_empty()) {
                     if made && error.is_empty() { txt(mut v, "t", "Changed since it was made", 12.5, ui.FACE_REGULAR, MUTED) }
-                    btn(mut v, "make", "", priced(if made { "Make it again" } else { "Make $noun" }, cents), Face { tone: .Main, wide: true, h: 38.0 }, StudioMsg.Make(id.clone()))
+                    btn(mut v, "make", "", clip_price(s.p, id, if made { "Make it again" } else { "Make $noun" }, cents), Face { tone: .Main, wide: true, h: 38.0 }, StudioMsg.Make(id.clone()))
                 } else if made && !instant {
                     if draft { txt(mut v, "t", "Draft quality until you export", 12.5, ui.FACE_REGULAR, MUTED) }
-                    if cents > 0 { btn(mut v, "make", "", priced("Another take", cents), Face { wide: true, h: 36.0 }, StudioMsg.Make(id.clone())) }
+                    if cents > 0 { btn(mut v, "make", "", clip_price(s.p, id, "Another take", cents), Face { wide: true, h: 36.0 }, StudioMsg.Make(id.clone())) }
                 }
             },
         }
@@ -736,7 +848,15 @@ priv fn sound_panel(s: Studio, mut v: ui.View<StudioMsg>, c: AudioClip) {
             line_field(s, mut v, "style", "Or say how, like: hushed, close to the mic", .Delivery, c.style, .Fill)
             air(mut v, "a4")
             label(mut v, "who", "Voice")
-            for (name, sound) in VOICES { voice_row(mut v, name, sound, c.voice == name) }
+            let pick = project_voice(s.p.provider, c.voice)
+            if s.p.provider.voices == "openai" {
+                for name in OPENAI_VOICES { voice_row(mut v, name, "OpenAI", pick == name) }
+            } else if s.p.provider.voices == "zen" && !s.p.provider.zen_voice_model.starts_with("gemini-") {
+                for name in zen_voices(s.p.provider.zen_voice_model) { voice_row(mut v, name, "Zen", pick == name) }
+            } else {
+                for (name, sound) in VOICES { voice_row(mut v, name, sound, pick == name) }
+            }
+            para(mut v, "notice", "Review the take and disclose AI-generated speech to your audience.", 12.5, ui.FACE_REGULAR, MUTED, false)
         }
     }
     if own { return }
@@ -768,6 +888,7 @@ priv fn style_panel(s: Studio, mut v: ui.View<StudioMsg>) {
             air(mut v, "a2")
         }
         label(mut v, "l3", "Shape")
+        btn(mut v, "canvas", "aspectratio", "Canvas   ${s.p.format.width} × ${s.p.format.height}", Face { h: 32.0 }, StudioMsg.Tool("canvas"))
         shape_tiles(mut v, "shape", s.p.format.aspect, .Shape)
         air(mut v, "a3")
         label(mut v, "l4", "Frames per second")
@@ -833,7 +954,7 @@ priv fn ideas_panel(s: Studio, mut v: ui.View<StudioMsg>) {
         if kind == "plan" {
             busy_row(mut v, "planning", s.plan_step(), "plan")
         } else {
-            btn(mut v, "plan", "sparkles", priced(if s.p.shots.is_empty() { "Create storyboard" } else { "New storyboard" }, PLAN_CENTS), Face { wide: true, h: 36.0, off: busy.is_some() }, StudioMsg.Plan)
+            btn(mut v, "plan", "sparkles", story_price(s.p, if s.p.shots.is_empty() { "Create storyboard" } else { "New storyboard" }), Face { wide: true, h: 36.0, off: busy.is_some() }, StudioMsg.Plan)
             if !s.p.shots.is_empty() { para(mut v, "warn", "Replaces the clips you have. You can undo it.", 12.0, ui.FACE_REGULAR, FAINT, false) }
         }
         air(mut v, "a1")
@@ -898,7 +1019,7 @@ priv fn tools(s: Studio, mut v: ui.View<StudioMsg>) {
         let waiting: u64 = 0
         for id in ids { if s.making(id) is .No { waiting += 1 } }
         if waiting > 0 {
-            btn(mut v, "make", "", priced(if waiting == 1 { "Make 1 clip" } else { "Make $waiting clips" }, cents), Face { h: 30.0 }, StudioMsg.MakeAll)
+            btn(mut v, "make", "", if ids.any(|id| !variable_provider(s.p, id).is_empty()) { "Make $waiting · API rates" } else { priced(if waiting == 1 { "Make 1 clip" } else { "Make $waiting clips" }, cents) }, Face { h: 30.0 }, StudioMsg.MakeAll)
             v.spacer("mg", pt(12.0), pt(1.0))
         }
         btn(mut v, "snap", if s.snapping { "checkmark" } else { "circle" }, "Snap", quiet, StudioMsg.Do(.Snap))
@@ -1112,7 +1233,9 @@ priv fn toast(mut v: ui.View<StudioMsg>, n: Note) {
             symbol(mut v, "icon", if n.bad { "exclamationmark.triangle.fill" } else { "checkmark" }, 12.0, if n.bad { WARN } else { TEXT })
             txt(mut v, "text", clipped(n.text, 140), 13.0, ui.FACE_MEDIUM, TEXT)
             if !n.path.is_empty() {
-                btn(mut v, "play", "play.fill", "Play", Face { tone: .Main, h: 28.0 }, StudioMsg.PlayFile(n.path.clone()))
+                if !n.path.ends_with(".srt") {
+                    btn(mut v, "play", "play.fill", "Play", Face { tone: .Main, h: 28.0 }, StudioMsg.PlayFile(n.path.clone()))
+                }
                 btn(mut v, "show", "", "Show in Finder", Face { h: 28.0 }, StudioMsg.Reveal(n.path.clone()))
             }
             icon_btn(mut v, "hide", "Hide this message", "xmark", 24.0, 9.0, false, StudioMsg.HideNote)
@@ -1154,12 +1277,10 @@ priv fn sheet_layer(s: Studio, mut v: ui.View<StudioMsg>) {
                 v.col("card", ui.Box { w: pt(520.0), gap: 10.0, style: card }) { mut v =>
                     v.describe_dialog()
                     v.key(.Escape, ui.Mods {}, close.clone())
-                    match s.sheet {
-                        .Projects => projects_sheet(s, mut v),
-                        .NewVideo => new_video_sheet(s, mut v),
-                        .Export => export_sheet(s, mut v),
-                        .Settings => settings_sheet(s, mut v),
-                        .None => {},
+                    sheet_title(mut v, "Settings")
+                    let height = if s.health.is_some() { 608.0 } else { 340.0 }
+                    v.scroll("settings", ui.Box { h: pt(std.f32.min(height, s.h - 134.0)), gap: 10.0 }) { mut v =>
+                        settings_sheet(s, mut v)
                     }
                 }
                 v.spacer("after", .Fill, pt(0.0))
@@ -1177,93 +1298,23 @@ priv fn sheet_title(mut v: ui.View<StudioMsg>, title: str) {
     }
 }
 
-priv fn projects_sheet(s: Studio, mut v: ui.View<StudioMsg>) {
-    sheet_title(mut v, "Your videos")
-    v.scroll("list", ui.Box { h: pt(std.f32.min(380.0, std.f32.max(1.0, s.projects.len().to_f32()) * 56.0)), gap: 2.0 }) { mut v =>
-        for p in s.projects {
-            let on = p.id == s.p.id
-            let st = v.style(ui.Style { bg: .Some(if on { rgb(RAISED) } else { ui.Color.clear() }), hover_bg: .Some(rgb(RAISED)), radius: 5.0, pad: ui.Insets.xy(12.0, 0.0) })
-            v.row(p.id, ui.Box { h: pt(54.0), gap: 12.0, align: .Center, style: st }) { mut v =>
-                v.on_click(if on { StudioMsg.Open(.None) } else { StudioMsg.OpenProject(p.id.clone()) })
-                v.col("what", ui.Box { gap: 3.0 }) { mut v =>
-                    txt(mut v, "name", p.name, 14.0, ui.FACE_SEMIBOLD, TEXT)
-                    txt(mut v, "info", "${p.shot_count} ${if p.shot_count == 1 { "clip" } else { "clips" }}, ${p.aspect}", 12.0, ui.FACE_REGULAR, FAINT)
-                }
-                if on { txt(mut v, "open", "Open now", 12.0, ui.FACE_MEDIUM, MUTED) }
-                icon_btn(mut v, "copy", "Duplicate ${p.name}", "plus.square.on.square", 32.0, 13.0, false, StudioMsg.CopyProject(p.id.clone()))
-            }
-        }
-    }
-    v.row("foot", ui.Box { pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
-        btn(mut v, "new", "plus", "New video", Face { tone: .Main, h: 36.0 }, StudioMsg.Open(.NewVideo))
-    }
-}
-
-priv fn new_video_sheet(s: Studio, mut v: ui.View<StudioMsg>) {
-    sheet_title(mut v, "New video")
-    line_field(s, mut v, "name", "Name", .NewName, s.new_name, .Fill)
-    v.on_key(.Enter, ui.Mods {}, StudioMsg.Write(.NewBrief))
-    prompt_box(s, mut v, .NewBrief, 100.0)
-    shape_tiles(mut v, "shape", s.new_shape, .NewShape)
-    v.row("foot", ui.Box { gap: 8.0, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
-        btn(mut v, "plan", "sparkles", "Create storyboard", Face { tone: .Main, h: 36.0, off: s.new_brief.trim().is_empty() }, StudioMsg.CreateVideo { storyboard: true })
-        btn(mut v, "empty", "", "Start empty", Face { h: 36.0 }, StudioMsg.CreateVideo { storyboard: false })
-    }
-}
-
-priv fn export_sheet(s: Studio, mut v: ui.View<StudioMsg>) {
-    sheet_title(mut v, "Export")
-    let busy = s.busy()
-    shape_tiles(mut v, "shape", s.export_shape, .ExportShape)
-    if s.export_shape != s.p.format.aspect { para(mut v, "crop", "Fills the new shape and trims what falls outside.", 12.5, ui.FACE_REGULAR, MUTED, false) }
-    let shots = shots_to_render(s.p, false)
-    let cents: u64 = 0
-    for id in shots { if find_shot_index(s.p, id) is .Some(ix) { cents += shot_cents(s.p, s.p.shots[ix]) } }
-    let silent: u64 = 0
-    for c in s.p.audio_clips { if c.path.is_empty() { silent += 1 } }
-    if shots.len() > 0 {
-        let n = shots.len()
-        para(mut v, "first", "${if n == 1 { "1 clip is" } else { "$n clips are" }} made first${if cents > 0 { ", for about ${cents_text(cents)}" } else { "" }}.", 12.5, ui.FACE_REGULAR, MUTED, false)
-    }
-    if silent > 0 { para(mut v, "silent", "${if silent == 1 { "1 sound has" } else { "$silent sounds have" }} not been made and will be left out.", 12.5, ui.FACE_REGULAR, WARN, false) }
-    v.row("go", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
-        btn(mut v, "export", "", "Export video", Face { tone: .Main, h: 38.0, off: busy }, StudioMsg.Export { draft: false })
-        btn(mut v, "draft", "", "Quick draft", Face { h: 38.0, off: busy }, StudioMsg.Export { draft: true })
-        v.space()
-        btn(mut v, "resolve", "", "Send to DaVinci Resolve", Face { tone: .Quiet, h: 38.0, off: busy }, StudioMsg.SendToResolve)
-    }
-    if busy { para(mut v, "busy", "Something is still being made. Export is ready once that is done.", 12.5, ui.FACE_REGULAR, MUTED, false) }
-    let x = s.p.exports
-    if !x.master_mp4.is_empty() {
-        v.row("last", ui.Box { gap: 4.0, align: .Center, pad: ui.Insets { left: 0.0, top: 10.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
-            txt(mut v, "t", "Last export", 13.0, ui.FACE_MEDIUM, MUTED)
-            v.space()
-            btn(mut v, "play", "play.fill", "Play", Face { tone: .Quiet }, StudioMsg.PlayFile(x.master_mp4.clone()))
-            btn(mut v, "show", "folder", "Show in Finder", Face { tone: .Quiet }, StudioMsg.Reveal(x.master_mp4.clone()))
-            if !x.contact_sheet.is_empty() { btn(mut v, "sheet", "square.grid.2x2", "Contact sheet", Face { tone: .Quiet }, StudioMsg.PlayFile(x.contact_sheet.clone())) }
-        }
-    }
-}
-
 priv fn settings_sheet(s: Studio, mut v: ui.View<StudioMsg>) {
-    sheet_title(mut v, "Settings")
-    let known = s.health.is_some()
-    label(mut v, "l1", "Google Gemini key")
-    if known && s.has_key() {
-        v.row("key", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            symbol(mut v, "ok", "checkmark", 12.0, TEXT)
-            txt(mut v, "t", "Connected", 13.0, ui.FACE_MEDIUM, TEXT)
+    v.row("ai", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        label(mut v, "l1", "API keys")
+        v.space()
+        btn(mut v, "models", "slider.horizontal.3", "Choose providers & models", Face { h: 30.0 }, StudioMsg.Tool("providers"))
+    }
+    for id in ["openai", "anthropic", "zen", "gemini"] {
+        let active = s.health.is_some() && s.connected(id)
+        v.row(id, ui.Box { gap: 8.0, h: pt(29.0), align: .Center }) { mut v =>
+            txt(mut v, "name", provider_label(id), 13.0, ui.FACE_MEDIUM, TEXT)
+            if s.p.provider.active == id { txt(mut v, "role", "Storyboard", 12.0, ui.FACE_REGULAR, MUTED) }
             v.space()
-            btn(mut v, "forget", "", "Forget key", Face { h: 30.0 }, StudioMsg.ForgetKey)
-        }
-    } else {
-        v.row("key", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            // ponytail: shown as typed, the toolkit has no hidden field
-            line_field(s, mut v, "secret", "Paste your key", .Key, s.key_text, .Fill)
-            btn(mut v, "save", "", "Save", Face { tone: .Main, h: 34.0, off: s.key_text.trim().is_empty() }, StudioMsg.SaveKey)
+            if active { symbol(mut v, "ok", "checkmark", 12.0, MUTED) }
+            btn(mut v, "edit", "", if active { "Manage" } else { "Add key" }, Face { h: 26.0 }, StudioMsg.ManageKey(id.clone()))
         }
     }
-    para(mut v, "why", "Pays for pictures, video, voices, music and storyboards. It is kept in your Mac's Keychain.", 12.5, ui.FACE_REGULAR, FAINT, false)
+    para(mut v, "why", "One Zen key covers text, images, video and speech. Keys stay in this Mac’s Keychain.", 12.5, ui.FACE_REGULAR, MUTED, false)
     if s.health is .Some(h) {
         air(mut v, "a1")
         label(mut v, "l2", "Apps Crimson works with")
@@ -1272,8 +1323,8 @@ priv fn settings_sheet(s: Studio, mut v: ui.View<StudioMsg>) {
         app_row(mut v, "Google Chrome", "websites and moving titles", t.chrome.available, "https://www.google.com/chrome/")
         app_row(mut v, "Baku", "quick 3D scenes", t.baku.available, "https://trybaku.com")
         app_row(mut v, "Blender", "cinematic 3D scenes", t.blender.available, "https://www.blender.org/download/")
-        app_row(mut v, "DaVinci Resolve", "finishing and grading", t.resolve.available, "https://www.blackmagicdesign.com/products/davinciresolve")
-        app_row(mut v, "OpenCode", "the Director", t.opencode.available, "https://opencode.ai")
+        app_row(mut v, "DaVinci Resolve", "timeline, subtitles and grading", t.resolve.available, "https://www.blackmagicdesign.com/products/davinciresolve")
+        app_row(mut v, "OpenCode", "external Director", t.opencode.available, "https://opencode.ai")
     }
     air(mut v, "a2")
     label(mut v, "l3", "Crimson $VERSION")

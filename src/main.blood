@@ -35,7 +35,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     let text = """
 CRIMSON, powered by Blood
 A video editor that films websites, writes storyboards, and makes the voice and the music.
-Works with FFmpeg, Google Chrome, Google Gemini, Blender, Baku, DaVinci Resolve and OpenCode.
+Works with FFmpeg, Chrome, Blender, Baku, DaVinci Resolve, OpenAI, Anthropic, Gemini and OpenCode Zen.
 
 USAGE:
   crimson <command> [options]
@@ -46,10 +46,16 @@ CORE COMMANDS:
   doctor [--json]                      Inspect Blood, OpenCode, Baku, Blender, Resolve, FFmpeg, Gemini
   studio [--port 4310] [--open]        Launch the local Blood-served Web Studio UI
   mcp                                  Start native stdio MCP server (JSON-RPC 2.0) for OpenCode
-  providers                            Show configured & planned AI generation providers
+  providers                            Show credential status for each AI provider
+  models [--provider zen]              Refresh linked model lists, without generating content
+  provider <project_id> [--active openai|anthropic|zen|gemini] [--model ID]
+                      [--director openai|anthropic|zen|gemini|opencode|auto] [--director-model ID]
+                      [--images openai|gemini|zen] [--image-model ID] [--voices openai|gemini|zen] [--voice-model ID]
+                      [--videos gemini|zen] [--video-model ID] [--music-model ID] [--caption-model ID]
+                      [--image-video gemini|zen|auto] [--image-video-model ID]
 
 PROJECT & TIMELINE:
-  init <name> [--id ID] [--brief TEXT] [--aspect 16:9|9:16|1:1] [--fps 30] [--brand NAME] [--color #ff2e4c]
+  init <name> [--id ID] [--brief TEXT] [--aspect 16:9|9:16|1:1|4:5|3:2|21:9] [--size 4k|WxH] [--fps 30] [--brand NAME] [--color #ff2e4c]
   copy <project_id> [--aspect 16:9|9:16|1:1]   A second video that starts out as this one, in another shape if you like
   list [--json]                        List all workspace projects
   show <project_id> [--json]           Show project details & exact pkg/timeline SMPTE schedule
@@ -65,12 +71,17 @@ RENDERING & ENGINES:
   baku run <project_id> <shot_id> [--preview]
   blender render <project_id> <shot_id> [--preview]
   blender open <blend_file>
-  assemble <project_id> [--aspect 16:9|9:16|1:1]
+  captions <project_id> [--transcribe | --import FILE.srt] [--layers]   Save SRT, optionally add a Motion group
+  canvas <project_id> [--size 4k|WxH] [--fps 30]
+  motion <project_id> --file FILE      Apply {motions: {shot_id: {...}}, layers: [...]} from JSON
+  assemble <project_id> [--aspect RATIO] [--size 720p|1080p|1440p|4k|WxH] [--rate 23.976|29.97|59.94|FPS]
+           [--codec h264|hevc|prores422hq|prores4444|png] [--color-space sdr|pq|hlg] [--alpha|--graphics-only]
+           [--quality draft|standard|high|maximum] [--mbps N] [--preset NAME|--batch]
   resolve export <project_id>
   resolve sync <project_id> [--mode sync|render|fcpxml] [--lut FILE]
   opencode direct <project_id> --prompt TEXT [--model anthropic/claude-sonnet-5-6]
 
-VOICEOVER & MUSIC (Gemini; music ducks under voices by itself):
+VOICEOVER & MUSIC (OpenAI or Gemini voice, Gemini music):
   audio voice <project_id> --text TEXT [--voice Kore] [--style "warm, unhurried"] [--at MS] [--volume 100]
   audio music <project_id> --prompt TEXT [--at MS] [--volume 70]
   audio import <project_id> --file FILE [--track music|voice] [--at MS] [--volume 100]
@@ -78,6 +89,18 @@ VOICEOVER & MUSIC (Gemini; music ducks under voices by itself):
   audio voices                         List the voices
 """
     out_ln(text)
+}
+
+priv fn cli_models(args: [str], current: ProviderConfig) -> ProviderConfig fails { CrimsonError } {
+    select_models(current, ModelChoices {
+        active: flag_val(args, "--active", flag_val(args, "--provider", "")), model: flag_val(args, "--model", ""),
+        director: flag_val(args, "--director", ""), director_model: flag_val(args, "--director-model", ""),
+        images: flag_val(args, "--images", ""), image_model: flag_val(args, "--image-model", ""),
+        voices: flag_val(args, "--voices", ""), voice_model: flag_val(args, "--voice-model", ""),
+        image_video: flag_val(args, "--image-video", ""), image_video_model: flag_val(args, "--image-video-model", ""),
+        caption_model: flag_val(args, "--caption-model", ""),
+        videos: flag_val(args, "--videos", ""), video_model: flag_val(args, "--video-model", ""), music_model: flag_val(args, "--music-model", ""),
+    })?
 }
 
 priv fn run_cli(args: [str]) -> u8 needs { std.sys.Host, ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, Av } {
@@ -107,7 +130,7 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Host, ui.WindowHost, ui.deskt
     if cmd == "app" || cmd == "ui" {
         let headless_out = flag_val(args, "--headless-render", "")
         if !headless_out.is_empty() {
-            return run_desktop_headless_render(root, repo_root, headless_out)
+            return run_desktop_headless_render(root, repo_root, headless_out, flag_val(args, "--panel", "home"))
         }
         return run_desktop_app(root, repo_root)
     }
@@ -129,18 +152,27 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Host, ui.WindowHost, ui.deskt
         for (name, what, ok) in [
             ("FFmpeg", "every clip and export", t.ffmpeg.available),
             ("Google Chrome", "websites and moving titles", t.chrome.available),
-            ("Gemini key", "storyboards, voices, music, pictures and video", t.gemini_configured),
             ("Baku", "quick 3D scenes", t.baku.available),
             ("Blender", "cinematic 3D scenes", t.blender.available),
             ("DaVinci Resolve", "finishing and grading", t.resolve.available),
-            ("OpenCode", "the Director", t.opencode.available),
+            ("OpenCode", "external Director", t.opencode.available),
         ] {
             out_ln("${if ok { "ready  " } else { "missing" }}  $name: $what")
         }
-        if !t.gemini_configured { out_ln("\nAdd a Gemini key in the app's settings, or set GEMINI_API_KEY.") }
+        for provider in rep.providers { out_ln("  ${provider.name} · ${provider.status}") }
         return 0u8
     }
 
+    if cmd == "models" {
+        let id = flag_val(args, "--provider", "")
+        if id.is_empty() { out_ln(std.json.encode(model_catalog())) }
+        else {
+            let row = provider_catalog(id)
+            out_ln(std.json.encode(row))
+            if !row.error.is_empty() { return 1u8 }
+        }
+        return 0u8
+    }
     if cmd == "providers" {
         let list = provider_statuses()
         if has_flag(args, "--json") {
@@ -181,7 +213,7 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Host, ui.WindowHost, ui.deskt
     let action: Result<str, CrimsonError> = try {
         if cmd == "init" {
             if args.len() < 2 {
-                fail crimson_err("usage", "usage: crimson init <name> [--id ID] [--brief TEXT] [--aspect 16:9|9:16|1:1] [--fps 30]")
+                fail crimson_err("usage", "usage: crimson init <name> [--id ID] [--brief TEXT] [--aspect 16:9|9:16|1:1|4:5|3:2|21:9] [--size 4k|WxH] [--fps 30]")
             }
             let name = args[1]
             let id = flag_val(args, "--id", "")
@@ -190,7 +222,14 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Host, ui.WindowHost, ui.deskt
             let fps = flag_u64(args, "--fps", 30)
             let brand = flag_val(args, "--brand", Brand {}.name)
             let color = flag_val(args, "--color", "#ff2e4c")
+            let format = parse_size(flag_val(args, "--size", ""), format_for_aspect(aspect, fps))?
+            let provider = cli_models(args, model_defaults(root))?
             let p = create_project(root, id, name, brief, aspect, fps, brand, color, true)?
+            if p.format != format || p.provider != provider {
+                p.provider = provider
+                p.format = format
+                p = save_project(root, p.clone())?
+            }
             let tl = compute_timeline(p)
             if has_flag(args, "--json") {
                 std.json.encode(ProjectEnvelope { project: move p, timeline: move tl })
@@ -295,7 +334,7 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Host, ui.WindowHost, ui.deskt
                 if !r.ok {
                     fail crimson_err("render_partial_failure", "One or more shots failed during render-all:\n${r.log}")
                 }
-                "Master MP4: ${r.master_mp4}\nFCPXML: ${r.fcpxml_path}\nEDL: ${r.edl_path}\n\n${r.log}"
+                "Master: ${r.master_mp4}\nFCPXML: ${r.fcpxml_path}\nEDL: ${r.edl_path}\n\n${r.log}"
             }
         } else if cmd == "gemini" {
             if args.len() < 2 { fail crimson_err("usage", "usage: crimson gemini image|video --prompt TEXT --out FILE") }
@@ -318,7 +357,9 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Host, ui.WindowHost, ui.deskt
         } else if cmd == "audio" {
             let sub = if args.len() > 1 { args[1] } else { "" }
             if sub == "voices" {
-                let list = ""
+                let list = "OpenAI Realtime\n"
+                for name in OPENAI_VOICES { list.push("$name\n") }
+                list.push("\nGoogle Gemini\n")
                 for (name, sound) in VOICES { list.push("$name  $sound\n") }
                 list.trim()
             } else if args.len() < 3 {
@@ -329,7 +370,7 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Host, ui.WindowHost, ui.deskt
                 if sub == "voice" {
                     clip.track = "voice"
                     clip.prompt = flag_val(args, "--text", "")
-                    clip.voice = flag_val(args, "--voice", "Kore")
+                    clip.voice = flag_val(args, "--voice", project_voice(p.provider, ""))
                     clip.style = flag_val(args, "--style", "")
                     clip.volume = flag_u64(args, "--volume", 100)
                     let (_, log) = add_generated_audio(root, move p, move clip)?
@@ -389,12 +430,47 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Host, ui.WindowHost, ui.deskt
             } else {
                 fail crimson_err("usage", "usage: crimson blender render <project_id> <shot_id> | crimson blender open <file.blend>")
             }
-        } else if cmd == "assemble" {
-            if args.len() < 2 { fail crimson_err("usage", "usage: crimson assemble <project_id> [--aspect 16:9|9:16|1:1]") }
+        } else if cmd == "captions" {
+            if args.len() < 2 { fail crimson_err("usage", "usage: crimson captions PROJECT [--transcribe | --import FILE.srt] [--layers]") }
             let p = load_project(root, args[1])?
-            let aspect = flag_val(args, "--aspect", "")
-            let (saved, asm_log) = ffmpeg_assemble_project(root, repo_root, move p, aspect)?
-            "Master MP4: ${saved.exports.master_mp4}\nContact Sheet: ${saved.exports.contact_sheet}\n${asm_log}"
+            let file = flag_val(args, "--import", "")
+            let paid = has_flag(args, "--transcribe")
+            if !paid && file.is_empty() && has_flag(args, "--layers") { fail crimson_err("usage", "Use --layers with --import or --transcribe.") }
+            let (path, cues) = caption_export(root, p, paid, file)?
+            if has_flag(args, "--layers") { add_caption_layers(mut p, cues)? }
+            p.exports.subtitles = path.clone()
+            let _ = save_project(root, move p)?
+            path
+        } else if cmd == "provider" {
+            if args.len() < 2 { fail crimson_err("usage", "usage: crimson provider <project_id> --active openai|anthropic|zen|gemini") }
+            let p = load_project(root, args[1])?
+            let next = cli_models(args, p.provider)?
+            if p.provider != next {
+                p.provider = next.clone()
+                let _ = save_project(root, move p)?
+            }
+            std.json.encode(next)
+        } else if cmd == "canvas" {
+            if args.len() < 2 { fail crimson_err("usage", "usage: crimson canvas <project_id> [--size 4k|WxH] [--fps 30]") }
+            let p = load_project(root, args[1])?
+            let f = parse_size(flag_val(args, "--size", ""), p.format)?
+            p.format = canvas_format(f.width, f.height, flag_u64(args, "--fps", f.fps))?
+            let saved = save_project(root, move p)?
+            std.json.encode(saved.format)
+        } else if cmd == "motion" {
+            let path = flag_val(args, "--file", "")
+            if args.len() < 2 || path.is_empty() { fail crimson_err("usage", "usage: crimson motion <project_id> --file FILE") }
+            let p = load_project(root, args[1])?
+            let raw = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => fail crimson_err("bad_motion", "Could not read $path"), std.Malformed { .. } => fail crimson_err("bad_motion", "Use UTF-8 JSON") }
+            apply_motion(mut p, motion_from_json(raw)?)?
+            let saved = save_project(root, move p)?
+            "Saved ${saved.layers.len()} layers in ${saved.name}."
+        } else if cmd == "assemble" {
+            if args.len() < 2 { fail crimson_err("usage", "usage: crimson assemble <project_id> [--size 4k] [--codec hevc] [--color-space pq]") }
+            let p = load_project(root, args[1])?
+            let versions: Vec<Delivery> = if has_flag(args, "--batch") { p.presets.clone() } else { [cli_delivery(args, p)?] }
+            let (saved, asm_log) = save_versions(root, repo_root, move p, versions)?
+            "Master: ${saved.exports.master_mp4}\nContact Sheet: ${saved.exports.contact_sheet}\n${asm_log}"
         } else if cmd == "resolve" {
             if args.len() < 3 { fail crimson_err("usage", "usage: crimson resolve export|sync <project_id> [--mode sync|render|fcpxml] [--lut FILE]") }
             let sub = args[1]
@@ -449,11 +525,29 @@ pub fn main() -> u8 {
     }
 }
 
-test "cli help and openai guardrail" {
-    assert is_openai_model("openai/gpt-5")
-    assert is_openai_model("gpt-4o")
-    assert is_openai_model("OpenRouter/OpenAI/o3")
-    assert is_openai_model("GPT-5")
-    assert !is_openai_model("anthropic/claude-sonnet-5-6")
-    assert !is_openai_model("google/gemini-3.5-flash-lite")
+priv fn cli_delivery(args: [str], p: Project) -> Delivery fails { CrimsonError } {
+    let d = p.delivery.clone()
+    if has_flag(args, "--preset") {
+        let name = flag_val(args, "--preset", "")
+        let .Some(i) = p.presets.find_index(|preset| preset.name == name) else { fail crimson_err("bad_preset", "No saved preset named '$name'.") }
+        d = p.presets[i].clone()
+    }
+    let aspect = flag_val(args, "--aspect", "")
+    if !aspect.is_empty() && !"4k 4K 16:9 9:16 1:1 4:5 21:9 3:2".split(" ").contains(aspect) {
+        fail crimson_err("bad_aspect", "Use --size for custom dimensions.")
+    }
+    if has_flag(args, "--size") || !aspect.is_empty() {
+        let target = parse_size(flag_val(args, "--size", "project"), reshape(p.format, aspect))?
+        d.width = target.width
+        d.height = target.height
+    }
+    d.codec = flag_val(args, "--codec", d.codec)
+    d.color = flag_val(args, "--color-space", d.color)
+    d.rate = flag_val(args, "--rate", d.rate)
+    d.quality = flag_val(args, "--quality", d.quality)
+    if has_flag(args, "--mbps") { d.mbps = flag_u64(args, "--mbps", 501) }
+    if has_flag(args, "--alpha") { d.alpha = true }
+    if has_flag(args, "--graphics-only") { d.graphics_only = true }
+    let _ = delivery_format(d, p.format)?
+    d
 }

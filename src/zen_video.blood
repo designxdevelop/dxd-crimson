@@ -1,0 +1,439 @@
+namespace dxd_crimson
+
+// https://opencode.ai/docs/console/api/videos/
+// Console routes these models through four different, asynchronous APIs. All
+// authenticated paths come from this list and a checked, single job ID.
+priv const ZV_GOOGLE: str = "https://opencode.ai/inference/google/v1beta/interactions"
+priv const ZV_ROUTER: str = "https://opencode.ai/inference/openrouter/api/v1/videos"
+priv const ZV_GROK: str = "https://opencode.ai/inference/xai/v1/videos"
+priv const ZV_MINIMAX: str = "https://opencode.ai/inference/minimax/v2/video_generation"
+priv const ZV_MM_POLL: str = "https://opencode.ai/inference/minimax/v2/query/video_generation"
+
+priv fn zen_video_endpoint(model: str) -> str {
+    if model == "gemini-omni-1.2-flash" { ZV_GOOGLE }
+    else if model == "veo-3.1" || model == "veo-3.1-fast" || model == "seedance-2.5" || model == "seedance-2.5-flash" { ZV_ROUTER }
+    else if model == "minimax-h3-video" || model == "minimax-h3-highspeed" || model == "minimax-h3-lite" { ZV_MINIMAX }
+    else if model == "grok-imagine-video-1.5" || model == "grok-imagine-video-1.5-lite" { "$ZV_GROK/generations" }
+    else { "" }
+}
+
+pub fn zen_video_model(model: str) -> bool {
+    !zen_video_endpoint(model).is_empty()
+}
+
+/// Round to the shortest supported take that covers this shot. A longer
+/// timeline clip must be split before a charge can be made.
+pub fn zen_video_seconds(model: str, duration_ms: u64) -> u64 fails { CrimsonError } {
+    let api = zen_video_endpoint(model)
+    if api.is_empty() { fail crimson_err("unsupported_model", "Choose a supported Zen video model in Settings.") }
+    if duration_ms == 0 { fail crimson_err("video_length", "Set a positive clip length before generating video.") }
+    let veo = model.starts_with("veo-")
+    let min_s: u64 = if api == ZV_GOOGLE { 3 } else if api == ZV_ROUTER || api == ZV_MINIMAX { 4 } else { 1 }
+    let max_s: u64 = if veo { 8 } else if model.starts_with("seedance-") { 30 } else { 15 }
+    if duration_ms > max_s * 1000 {
+        let allowed = if veo { "4, 6 or 8 seconds" } else { "$min_s to $max_s seconds" }
+        fail crimson_err("video_length", "$model generates $allowed per take. Shorten this clip or split it before generating video.")
+    }
+    let whole = std.num.max(min_s, (duration_ms + 999) / 1000)
+    if veo && whole % 2 == 1 { whole + 1 } else { whole }
+}
+
+// Choose a supported source frame for a freeform canvas. The compositor
+// applies the user's exact crop and output size after generation.
+priv fn zen_video_shape(model: str, aspect: str) -> str {
+    let api = zen_video_endpoint(model)
+    let grok = model.starts_with("grok-")
+    let wide = grok || api == ZV_MINIMAX || model.starts_with("seedance-")
+    if wide && (aspect == "21:9" || aspect == "4:3" || aspect == "1:1" || aspect == "3:4") { return aspect.clone() }
+    if grok && (aspect == "3:2" || aspect == "2:3" || aspect == "5:2") { return aspect.clone() }
+    let pair = aspect.split(":")
+    if pair.len() != 2 { return "16:9" }
+    let w = std.num.parse_u64(pair[0]) ?? 0
+    let h = std.num.parse_u64(pair[1]) ?? 0
+    if w == 0 || h == 0 || w > 8192 || h > 8192 { return "16:9" }
+    if wide {
+        if w * 100 > h * 205 { return "21:9" }
+        if w * 100 >= h * 65 && w * 100 < h * 87 { return "3:4" }
+        if w * 100 >= h * 87 && w * 100 <= h * 115 { return "1:1" }
+        if w * 100 > h * 115 && w * 100 <= h * 154 { return "4:3" }
+    }
+    if w < h { "9:16" } else { "16:9" }
+}
+
+// An explicit image must actually be usable. Never silently buy a text-only
+// video when an imported image has gone missing.
+priv fn zen_first_frame(path: str) -> (str, str) needs { std.sys.Fs } fails { CrimsonError } {
+    if path.is_empty() { return ("", "") }
+    let invalid = crimson_err("invalid_image", "Choose a local PNG, JPEG or WebP reference image up to 20 MiB.")
+    let .Ok(fd) = try std.sys.Fs.open(path, .ReadNonBlockNoFollow) else { fail invalid }
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Ok(info) = try std.sys.Fs.stat_fd(fd) else { fail invalid }
+    if info.kind != .File || info.len == 0 || info.len > 20_971_520 { fail invalid }
+    let .Ok(raw) = try std.sys.Fs.read_exact_at(fd, 0, info.len) else { fail invalid }
+    let .Some(mime) = sniff_image_mime(raw) else { fail invalid }
+    (mime, std.enc.base64_str(raw, std.enc.Base64.Standard))
+}
+
+priv fn zen_video_request(model: str, prompt: str, shape: str, seconds: u64, mime: str, frame: str) -> str {
+    let w = std.json.Writer.new()
+    let api = zen_video_endpoint(model)
+    w.begin_object()
+    w.field_str("model", model)
+    if api == ZV_GOOGLE || api == ZV_MINIMAX {
+        w.key(if api == ZV_GOOGLE { "input" } else { "content" })
+        w.begin_array()
+        if !frame.is_empty() {
+            w.begin_object()
+            if api == ZV_GOOGLE {
+                w.field_str("type", "image")
+                w.field_str("mime_type", mime)
+                w.field_str("data", frame)
+            } else {
+                w.field_str("type", "image_url")
+                w.key("image_url")
+                w.begin_object()
+                w.field_str("url", "data:$mime;base64,$frame")
+                w.end_object()
+                w.field_str("role", "first_frame")
+            }
+            w.end_object()
+        }
+        w.begin_object()
+        w.field_str("type", "text")
+        w.field_str("text", prompt)
+        w.end_object()
+        w.end_array()
+        if api == ZV_GOOGLE {
+            w.key("response_format")
+            w.begin_object()
+            w.field_str("type", "video")
+            w.field_str("duration", "${seconds}s")
+            w.field_str("resolution", "720p")
+            w.field_str("aspect_ratio", shape)
+            w.end_object()
+            if !frame.is_empty() {
+                w.key("generation_config")
+                w.begin_object()
+                w.key("video_config")
+                w.begin_object()
+                w.field_str("task", "image_to_video")
+                w.end_object()
+                w.end_object()
+            }
+        } else {
+            w.field("duration", seconds)
+            w.field_str("resolution", "768P")
+            w.field_str("ratio", shape)
+        }
+    } else {
+        w.field_str("prompt", prompt)
+        w.field("duration", seconds)
+        w.field_str("resolution", "720p")
+        w.field_str("aspect_ratio", shape)
+        if !frame.is_empty() {
+            if api == ZV_ROUTER {
+                w.key("frame_images")
+                w.begin_array()
+                w.begin_object()
+                w.field_str("type", "image_url")
+                w.field_str("frame_type", "first_frame")
+                w.key("image_url")
+            } else {
+                w.key("image")
+            }
+            w.begin_object()
+            w.field_str("url", "data:$mime;base64,$frame")
+            w.end_object()
+            if api == ZV_ROUTER {
+                w.end_object()
+                w.end_array()
+            }
+        }
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn zen_video_id_valid(id: str) -> bool {
+    if id.is_empty() || id.len() > 512 { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+            || c == 45u8 || c == 95u8 { continue }
+        return false
+    }
+    true
+}
+
+priv fn zen_video_job(api: str, body: str) -> str fails { CrimsonError } {
+    let invalid = crimson_err("video_job", "Zen did not return a usable video ID. Check the Console before retrying.")
+    let .Ok(answer) = try std.json.Value.parse(body) else { fail invalid }
+    let property = if api == ZV_MINIMAX { "task_id" } else if api == "$ZV_GROK/generations" { "request_id" } else { "id" }
+    let id = api_str(answer, property)
+    if !zen_video_id_valid(id) { fail invalid }
+    id
+}
+
+// Authentication is only possible for a checked OpenCode poll or content URL.
+// Never round-trip a provider-supplied URL into this function.
+priv fn zen_poll_config(api: str, id: str, key: str, content: bool) -> str fails { CrimsonError } {
+    let invalid = crimson_err("invalid_video_job", "Could not verify the video job address.")
+    if !is_provider_key(key) || !zen_video_id_valid(id) || id.contains(key) { fail invalid }
+    let base = if api == ZV_ROUTER { ZV_ROUTER } else if content { fail invalid }
+        else if api == ZV_MINIMAX { ZV_MM_POLL }
+        else if api == "$ZV_GROK/generations" { ZV_GROK }
+        else if api == ZV_GOOGLE { ZV_GOOGLE } else { fail invalid }
+    let suffix = if content { "/content?index=0" } else { "" }
+    let url = "$base/$id$suffix"
+    let header = "Authorization: Bearer $key"
+    "url = ${std.json.encode(url)}\nheader = ${std.json.encode(header)}\n"
+}
+
+// Signed xAI and MiniMax outputs live on their own CDNs and must never get the
+// Console key. Validate the entire path, leave signed queries untouched and
+// keep the URL on stdin. Redirects are deliberately disabled on every request.
+priv fn zen_cdn_config(api: str, url: str, key: str) -> str fails { CrimsonError } {
+    let invalid = crimson_err("invalid_download_url", "Zen returned an unrecognized video download address.")
+    let prefix = if api == ZV_MINIMAX { "https://video-product.cdn.minimax.io/inference_output/" }
+        else if api == "$ZV_GROK/generations" { "https://vidgen.x.ai/" }
+        else { fail invalid }
+    if !url.starts_with(prefix) || url.len() > 32_768 || url.contains(key) || url.contains("#") { fail invalid }
+    let path = url[prefix.len()..url.len()].clone().split("?")[0].clone()
+    if path.starts_with("/") || path.contains("//") || path.contains("..") || !path.ends_with(".mp4") { fail invalid }
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+            || c == 45u8 || c == 46u8 || c == 47u8 || c == 95u8 { continue }
+        fail invalid
+    }
+    for i in 0..url.len() {
+        let c = url.byte(i)
+        if c < 33u8 || c > 126u8 || c == 34u8 || c == 92u8 { fail invalid }
+    }
+    "url = ${std.json.encode(url)}\n"
+}
+
+priv enum ZenVideoStep {
+    Waiting,
+    Download { input: str },
+    Inline { data: str },
+}
+
+priv fn zen_video_status(api: str, id: str, key: str, job: std.json.Value) -> ZenVideoStep fails { CrimsonError } {
+    let invalid = crimson_err("video_result", "Could not verify this Zen video. Check the job in OpenCode Console before retrying.")
+    let status = api_str(job, "status")
+    if status == "queued" || status == "running" || status == "in_progress" || status == "pending" { return .Waiting }
+    if status == "failed" || status == "cancelled" || status == "expired" || status == "incomplete" {
+        fail crimson_err("video_failed", "The Zen video job ended with status ‘$status’. Check the prompt and job details in OpenCode Console.")
+    }
+    if api == ZV_GOOGLE && (status == "completed" || status == "requires_action") {
+        let .Some(steps) = job.get_view("steps") else { fail invalid }
+        for i in 0..steps.len() {
+            let .Some(step) = steps.at_view(steps.len() - i - 1) else { continue }
+            if api_str(step, "type") != "model_output" { continue }
+            let .Some(items) = step.get_view("content") else { continue }
+            for j in 0..items.len() {
+                let .Some(block) = items.at_view(j) else { continue }
+                if api_str(block, "type") != "video" { continue }
+                let mime = api_str(block, "mime_type")
+                if !mime.is_empty() && mime != "video/mp4" { fail invalid }
+                let data = api_str(block, "data")
+                if data.is_empty() { fail invalid }
+                return .Inline { data }
+            }
+        }
+        fail invalid
+    }
+    if api == ZV_ROUTER && status == "completed" {
+        let .Some(urls) = job.get_view("unsigned_urls") else { fail invalid }
+        let .Some(first) = urls.at_view(0) else { fail invalid }
+        if first.as_str() != .Some("$ZV_ROUTER/$id/content?index=0") { fail invalid }
+        return .Download { input: zen_poll_config(api, id, key, true)? }
+    }
+    if api == ZV_MINIMAX && status == "succeeded" {
+        let .Some(content) = job.get_view("content") else { fail invalid }
+        return .Download { input: zen_cdn_config(api, api_str(content, "url"), key)? }
+    }
+    if api == "$ZV_GROK/generations" && status == "done" {
+        let .Some(video) = job.get_view("video") else { fail invalid }
+        if video.get_view("respect_moderation") is .Some(ok) && ok.as_bool() == .Some(false) {
+            fail crimson_err("video_blocked", "The video provider blocked this output. Try a different prompt.")
+        }
+        return .Download { input: zen_cdn_config(api, api_str(video, "url"), key)? }
+    }
+    fail invalid
+}
+
+priv fn zen_video_step(api: str, id: str, key: str, body: str) -> ZenVideoStep fails { CrimsonError } {
+    let .Ok(v) = try std.json.Value.parse(body) else {
+        fail crimson_err("video_status", "Zen returned an unreadable video job status.")
+    }
+    if api == ZV_MINIMAX && v.get_view("task") is .Some(nested) {
+        return zen_video_status(api, id, key, nested)?
+    }
+    zen_video_status(api, id, key, v)?
+}
+
+priv fn zen_video_poll(api: str, id: str, key: str) -> ZenVideoStep needs { std.sys.Process } fails { CrimsonError } {
+    let input = zen_poll_config(api, id, key, false)?
+    let cmd = provider_curl(120, if api == ZV_GOOGLE { 201_326_592 } else { 4_194_304 })
+    std.sys.arg(mut cmd, "--write-out")
+    std.sys.arg(mut cmd, "\n%{http_code}")
+    let out = provider_pipe(cmd, input)?
+    let body = provider_http_body("zen", key, exit_code_of(out.status), out.stdout)?
+    zen_video_step(api, id, key, body)?
+}
+
+/// The gateway can report completion before the content endpoint is ready.
+/// Retry reads only. Reposting a generation request could charge twice.
+priv fn zen_video_download(input: str, path: str) needs { std.sys.Process } fails { CrimsonError } {
+    let cmd = provider_curl(300, 536_870_912)
+    for arg in ["--fail", "--output", path.clone(), "--write-out", "%{http_code}"] { std.sys.arg(mut cmd, arg) }
+    let out = provider_pipe(cmd, input)?
+    let code = exit_code_of(out.status)
+    if code == 0 && out.stdout == "200" { return }
+    if out.stdout == "404" || out.stdout == "429" || out.stdout.starts_with("5") || code == 28 || code == 18 {
+        fail crimson_err("video_not_ready", "Zen has not finished delivering the video. Check the job before generating another take.")
+    }
+    fail crimson_err("video_download", "Could not download the Zen video. Check the job in OpenCode Console before generating another take.")
+}
+
+priv fn zen_verified_mp4(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(fd) = try std.sys.Fs.open(path, .ReadNonBlockNoFollow) else { return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Ok(stat) = try std.sys.Fs.stat_fd(fd) else { return false }
+    if stat.kind != .File || stat.len < 24 || stat.len > 536_870_912 { return false }
+    let .Ok(tag) = try std.sys.Fs.read_exact_at(fd, 4, 4) else { return false }
+    tag == std.bytes.of_str("ftyp")
+}
+
+priv fn zen_video_collect(api: str, id: str, key: str, path: str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CrimsonError } {
+    let timer = std.time.Timer.start()
+    let interruptions: u64 = 0
+    let downloads: u64 = 0
+    for attempt in 0..360 {
+        if attempt != 0 { std.sys.Clock.sleep(std.time.seconds(5)) }
+        if timer.elapsed_ms() >= 1_800_000 { break }
+        let result = try zen_video_poll(api, id, key)
+        if result is .Err(e) {
+            if interruptions < 3 && (e.code == "provider_network" || e.code == "provider_timeout" ||
+                e.code == "provider_limit" || e.code == "provider_http") {
+                interruptions += 1
+                continue
+            }
+            fail crimson_err(e.code, "${e.message} A Zen video was requested. Check the job in OpenCode Console before retrying.")
+        }
+        interruptions = 0
+        let .Ok(step) = result else { break }
+        match step {
+            .Waiting => continue,
+            .Inline { data } => { write_base64(data, path)?; return },
+            .Download { input } => {
+                if (try zen_video_download(input, path)) is .Err(e) {
+                    if e.code != "video_not_ready" || downloads >= 5 { fail e }
+                    downloads += 1
+                    continue
+                }
+                return
+            },
+        }
+    }
+    fail crimson_err("video_timeout", "Zen is still processing this video after 30 minutes. Check the job in OpenCode Console before requesting another take.")
+}
+
+/// Submit exactly one text-to-video or image-to-video job. Only replace the
+/// destination once the response has a valid MP4 header, including on retries.
+/// Staging beside the output keeps the final rename on the same filesystem.
+pub fn zen_generate_video(
+    prompt: str, model: str, image_path: str, aspect: str, duration_ms: u64, _tmp: str, out_path: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let seconds = zen_video_seconds(model, duration_ms)?
+    if prompt.trim().is_empty() { fail crimson_err("missing_prompt", "Describe the video before generating it.") }
+    if out_path.is_empty() || out_path == image_path { fail crimson_err("invalid_output", "Choose a separate output path for the video.") }
+    let api = zen_video_endpoint(model)
+    let shape = zen_video_shape(model, aspect)
+    let (mime, image) = zen_first_frame(image_path)?
+    let key = require_provider_key("zen")?
+    let body = zen_video_request(model, prompt, shape, seconds, mime, image)
+    let job = zen_video_job(api, zen_post(api, body, 120)?)?
+    let staged = "${out_path}.${std.sys.Process.pid()}-${now_ms()}.part"
+    defer remove_if_exists(staged)
+    zen_video_collect(api, job, key, staged)?
+    if !zen_verified_mp4(staged) { fail crimson_err("video_format", "Zen did not deliver a valid MP4. Check the job in OpenCode Console.") }
+    try { std.sys.Fs.rename(staged, out_path)? } catch {
+        std.sys.IoError { .. } => fail crimson_err("fs_error", "Could not save the generated video."),
+    }
+    "Generated ${seconds}s of video with OpenCode Zen ($model, $shape) -> $out_path"
+}
+
+test "Zen video preflights charged seconds, model IDs and canvas orientation" {
+    for name in ["veo-3.1", "veo-3.1-fast"] {
+        assert zen_video_seconds(name, 1)? == 4
+        assert zen_video_seconds(name, 4001)? == 6
+        assert zen_video_seconds(name, 6001)? == 8
+        assert (try zen_video_seconds(name, 8001)).is_err()
+    }
+    for name in ["seedance-2.5", "seedance-2.5-flash"] {
+        assert zen_video_model(name) && zen_video_seconds(name, 15001)? == 16
+        assert zen_video_seconds(name, 30_000)? == 30
+        assert (try zen_video_seconds(name, 30001)).is_err()
+        assert zen_video_shape(name, "21:9") == "21:9"
+    }
+    for name in ["minimax-h3-video", "minimax-h3-highspeed", "minimax-h3-lite"] {
+        assert zen_video_seconds(name, 3120)? == 4
+        assert (try zen_video_seconds(name, 15001)).is_err()
+        assert zen_video_shape(name, "4:5") == "3:4"
+    }
+    for name in ["grok-imagine-video-1.5", "grok-imagine-video-1.5-lite"] {
+        assert zen_video_seconds(name, 900)? == 1
+        assert zen_video_shape(name, "3:2") == "3:2"
+    }
+    let omni = "gemini-omni-1.2-flash"
+    assert zen_video_seconds(omni, 20)? == 3
+    assert zen_video_seconds(omni, 15000)? == 15
+    assert zen_video_shape(omni, "4:5") == "9:16"
+    assert zen_video_shape(omni, "1600:900") == "16:9"
+    assert (try zen_video_seconds(omni, 0)).is_err()
+    assert (try zen_video_seconds(omni, 15001)).is_err()
+    assert (try zen_video_seconds("veo-3.1/../bad", 6000)).is_err()
+}
+
+test "Zen video credentials never enter CDN, redirect or supplied job URLs" {
+    let key = "synthetic-key"
+    for id in ["", "../123", "abc#key", "abc%2fdef", "job?url=x", "a/b", "x\\y", "abc\n", key.clone()] {
+        assert (try zen_poll_config(ZV_ROUTER, id, key, false)).is_err()
+        assert (try zen_poll_config(ZV_ROUTER, id, key, true)).is_err()
+    }
+    assert (try zen_poll_config("https://example.org", "abc", key, false)).is_err()
+    assert (try zen_poll_config(ZV_GOOGLE, "abc", key, true)).is_err()
+    assert (try zen_poll_config(ZV_MINIMAX, "abc", "not\na\nkey", false)).is_err()
+    let api = "$ZV_GROK/generations"
+    let signed = "https://vidgen.x.ai/xai-vidgen-bucket/file.mp4?sig=A%2FB%2BC%3D"
+    let input = zen_cdn_config(api, signed, key)?
+    assert !input.contains(key) && !input.contains("header") && input.contains(signed)
+    assert (try zen_cdn_config(ZV_MINIMAX, signed, key)).is_err()
+    for url in ["http://vidgen.x.ai/file.mp4", "https://vidgen.x.ai.example.org/file.mp4",
+        "https://vidgen.x.ai@evil.example/file.mp4", "https://vidgen.x.ai/../x.mp4",
+        "file:///private/tmp/x.mp4", "https://vidgen.x.ai:444/file.mp4",
+        "https://vidgen.x.ai/file.mp4?key=$key", "https://vidgen.x.ai/x.mp4?x=1\nurl=https://example.org",
+        "https://vidgen.x.ai/%2E%2E/x.mp4", "https://vidgen.x.ai/file.mp4#fake"] {
+        assert (try zen_cdn_config(api, url, key)).is_err()
+    }
+    let forged = "{\"status\":\"completed\",\"unsigned_urls\":[\"$ZV_ROUTER/other/content?index=0\"]}"
+    assert (try zen_video_step(ZV_ROUTER, "id", key, forged)).is_err()
+}
+
+test "Zen video handles all terminal job states without logging provider output" {
+    let key = "synthetic-key"
+    for status in ["failed", "expired", "cancelled", "incomplete", "unknown"] {
+        let body = "{\"status\":\"$status\",\"error\":\"private upstream response\"}"
+        let .Err(e) = try zen_video_step(ZV_ROUTER, "abc", key, body) else { assert false; return }
+        assert !e.message.contains("private") && !e.message.contains(key)
+    }
+    assert zen_video_step(ZV_MINIMAX, "job", key, "{\"task\":{\"status\":\"running\"}}")? is .Waiting
+    assert zen_video_step(ZV_GOOGLE, "job", key, "{\"status\":\"queued\"}")? is .Waiting
+    let image = "{\"type\":\"video\",\"uri\":\"https://example.org/file.mp4\"}"
+    let result = "{\"status\":\"completed\",\"steps\":[{\"type\":\"model_output\",\"content\":[$image]}]}"
+    assert (try zen_video_step(ZV_GOOGLE, "job", key, result)).is_err()
+    assert (try zen_video_step(ZV_GOOGLE, "job", key, "{}")).is_err()
+}

@@ -1,6 +1,6 @@
 # How Crimson is built
 
-One program written in [Blood](https://blood-lang.org/) 0.0.19 is the editor, the command line, the MCP server and the browser version. Everything it cannot do itself runs in another process: FFmpeg, Chrome, Blender, Baku, DaVinci Resolve, OpenCode, and `curl` for Gemini.
+One [Blood](https://blood-lang.org/) 0.0.19 program runs the Mac editor, command line, MCP server and loopback Web Studio. It calls Objective-C for AppKit, WebKit, ScreenCaptureKit, AVFoundation and the Core Image compositor. Other processes include FFmpeg, Chrome, Blender, Baku, DaVinci Resolve, OpenCode and provider clients.
 
 | File | What it does |
 | --- | --- |
@@ -10,11 +10,17 @@ One program written in [Blood](https://blood-lang.org/) 0.0.19 is the editor, th
 | `src/player.blood`, `native/crimson_av.m` | Playback, film strips and wave forms through AVFoundation, and the text view for prompts |
 | `src/edit.blood` | Trim, split, reorder, undo, and the fields an agent may change |
 | `src/model.blood`, `src/store.blood`, `src/timing.blood` | The project, its file, exact frames and timecode |
-| `src/storyboard.blood` | Reads a site, asks Gemini for a plan in beats, and turns it into clips, voice lines and music |
+| `src/storyboard.blood` | Optionally reads a site, asks the selected planner for a plan in beats and creates clips, voice lines and a music brief |
 | `src/website.blood`, `bridges/web/` | Films pages and moving type in Chrome |
 | `src/audio.blood` | Voices and music: ducking, cue points, and cutting a track so its drop lands on the cut |
 | `src/ffmpeg.blood` | Stills with camera moves, punch and flash, the export, contact sheets |
-| `src/gemini.blood` | Every call to Google |
+| `src/providers.blood`, `src/catalog.blood`, `src/provider_settings.blood` | Provider selection, model discovery, direct writing and Director routes |
+| `src/gemini.blood`, `src/openai.blood`, `src/zen_video.blood`, `src/zen_voice.blood` | Generated media |
+| `src/documents.blood`, `native/crimson_documents.m` | Home, recent projects, menus, Finder and package access |
+| `native/crimson_capture.m` | Window and display recording with optional sound |
+| `src/panels.blood`, `native/crimson_panel.m`, `web/motion/`, `web/output/` | Motion, canvas, export and model panels |
+| `src/captions.blood`, `src/transcribe.blood` | Local subtitle files and optional Zen transcription |
+| `src/delivery.blood`, `native/crimson_motion.m`, `native/crimson_render.m` | Output validation, layers, color conversion and rendering |
 | `src/baku.blood`, `src/blender.blood`, `src/resolve.blood`, `src/opencode.blood` | The other apps |
 | `src/mcp.blood`, `src/server.blood` | MCP over stdio, and the browser version on `127.0.0.1` |
 | `src/update.blood` | Keeps an installed app current |
@@ -22,10 +28,8 @@ One program written in [Blood](https://blood-lang.org/) 0.0.19 is the editor, th
 ## How a clip gets made
 
 1. A clip stores what it should show. `shot_render_key` in `src/model.blood` hashes everything that changes its picture, and the clip keeps the key of what was last made. A different key means it is out of date.
-2. The editor makes free clips again by itself shortly after a change. Anything that costs money waits for a click and shows its price.
-3. An export first makes what is missing, then joins the clips with FFmpeg. Length and place on the timeline need no new render.
-
-Pictures and sound from Gemini have keys of their own, so a new camera move over a picture never pays for the picture again.
+2. Local clips can refresh in the background. Model choices apply to their own tasks. Existing generated assets can be reused across camera moves and export sizes. Provider rates vary.
+3. The editor prepares missing media before export. The native compositor applies framing and [layers](docs/motion.md) at delivery size. FFmpeg handles audio and muxing. The silent Motion preview uses the same scene in SDR. See [export settings](docs/exports.md).
 
 ## Filming a page
 
@@ -59,20 +63,20 @@ To publish a version:
 
 ## Where projects live
 
-The installed app and its command line use `~/Movies/Crimson/projects/<project_id>/`. From a checkout it is `.crimson/projects/<project_id>/`. `$CRIMSON_HOME` or `--workspace` picks another place.
+Finder projects are `.crimson` packages containing `project.json` and the folders below. The Mac app also opens earlier project folders and their JSON files. The installed workspace defaults to `~/Movies/Crimson`. Checkouts default to `.crimson`. Use `CRIMSON_HOME` or `--workspace` to override it. Workspace projects use this layout.
 
 ```
 projects/<id>/
 ├── project.json
 ├── assets/         # AI pictures, voices, music, logos
 ├── renders/        # Every made clip, and the .blend files of 3D ones
-├── exports/        # MP4, FCPXML 1.11, EDL, contact sheet, other shapes (9:16, 1:1)
+├── exports/        # Movies, PNG sequences, SRT, FCPXML, EDL and contact sheets
 └── logs/
 ```
 
 ## `project.json`
 
-Paths are absolute. A path that begins with `assets/` or `renders/` is read from the project's own folder, so a project can travel: see `examples/`. Fields with a default can be left out; `src/model.blood` has them all.
+The store resolves project-managed paths when opening a package, including nested Motion layers and layout overrides. References outside the project stay linked. Missing optional fields take their defaults. `provider` contains model IDs and task choices. The workspace keeps model defaults and personal kits separately. Keys live in Keychain or the process environment.
 
 ```json
 {
@@ -109,12 +113,12 @@ Paths are absolute. A path that begins with `assets/` or `renders/` is read from
 
 ### `kind`, what a clip is
 
-- `website`: real pages. `prompt` is the address. `camera_motion` is `static`, `fly`, or `wall` with several addresses; anything else scrolls
+- `website`: real pages with optional [selector targets and scroll timing](docs/website-motion.md). `prompt` is the address. `camera_motion` is `static`, `fly`, or `wall` with several addresses; anything else scrolls
 - `title_card`: type. `template` is `title_card` (still), `slam`, `stack`, `rows` or `quote`; `title_accent`, `slam_accent` and so on put the brand's color behind it. A logo in `image_path` makes it an end card
 - `baku_3d`: Baku, with `bridges/baku/<template>.js` or a script of your own in `script_path`
 - `blender_3d`: Blender, with `bridges/blender/render_scene.py` or your own `blend_path`
-- `gemini_image`: an AI picture with a camera move (`zoom_in`, `zoom_out`, `pan_left`, `pan_right`, `static`)
-- `gemini_veo`: AI video, from `prompt` and an optional first frame in `image_path`
+- `gemini_image`: a generated still from the selected provider with a camera move (`zoom_in`, `zoom_out`, `pan_left`, `pan_right`, `static`)
+- `gemini_veo`: generated video from the selected video provider, from `prompt` and an optional first frame in `image_path`
 - `media`: a picture or video you imported
 
 ### `transition`, how a clip comes in
@@ -130,13 +134,15 @@ Static UI files:
 - `GET /styles.css` -> `web/styles.css`
 - `GET /app.js` -> `web/app.js`
 
+Shared panels load from `/motion/` and `/output/`. `POST /api/models` requests available IDs for linked accounts. The project routes `POST /api/projects/:id/preview` and `POST /api/projects/:id/motion-image` handle a composited preview and a local layer asset respectively.
+
 JSON API:
 - `GET /api/health` ->
   ```json
   {
     "ok": true,
     "name": "dxd-crimson",
-    "version": "0.2.2",
+    "version": "0.3.0",
     "workspace": "/abs/path",
     "tools": {
       "blood": { "available": true, "path": "...", "detail": "..." },
@@ -192,9 +198,9 @@ JSON API:
 
 ## MCP (`crimson mcp`)
 
-JSON-RPC 2.0 over stdio, with 16 tools: `crimson_doctor`, `crimson_list_projects`, `crimson_create_project`, `crimson_get_project`, `crimson_generate_storyboard`, `crimson_add_shot`, `crimson_edit_clip`, `crimson_make_clip`, `crimson_add_voiceover`, `crimson_add_music`, `crimson_generate_image`, `crimson_generate_video`, `crimson_render_baku`, `crimson_render_blender`, `crimson_assemble_video` and `crimson_resolve_export`. Projects are also resources at `crimson://projects/<id>`. [The skill](.opencode/skills/crimson-video/SKILL.md) has their arguments.
+JSON-RPC 2.0 over stdio. `tools/list` reports 21 tools. In addition to timeline editing and rendering, `crimson_models` lists account models, `crimson_provider` saves task choices, `crimson_canvas` and `crimson_motion` edit layout, `crimson_export_srt` writes local captions, and `crimson_assemble_video` accepts a batch of deliveries.
 
-The Director is OpenCode with the agent in `.opencode/agents/director.md` and these tools. It never gets an OpenAI model.
+The [Director](docs/providers.md) supports built-in model routes and an external OpenCode agent configured in `.opencode/agents/director.md`. Local SRT export never submits a transcription request.
 
 ## The bridges to other apps
 

@@ -1,0 +1,298 @@
+namespace dxd_crimson
+
+/// Returned only on a user's explicit model refresh. Never expose provider
+/// metadata, workspace names, base URLs, account IDs, credentials or raw errors.
+@derive(std.Json, std.Eq)
+pub struct ModelList {
+    pub id: str,
+    pub models: Vec<str>,
+    pub images: Vec<str> = [],
+    pub videos: Vec<str> = [],
+    pub voices: Vec<str> = [],
+    pub captions: Vec<str> = [],
+    pub error: str = "",
+}
+
+priv const CATALOG_PAGES: u64 = 2
+priv const CATALOG_LIMIT: u64 = 2000
+
+/// Fixed list endpoints, with no inference calls. Each cursor is an encoded
+/// query value, never a URL, link, command-line option or file argument.
+priv fn catalog_input(id: str, key: str, cursor: str) -> str fails { CrimsonError } {
+    let endpoint = if id == "openai" { "https://api.openai.com/v1/models?limit=1000" }
+        else if id == "anthropic" { "https://api.anthropic.com/v1/models?limit=1000" }
+        else if id == "zen" { "https://opencode.ai/inference/v1/models" }
+        else if id == "gemini" { "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000" }
+        else { fail crimson_err("unknown_provider", "Select a provider.") }
+    if !is_provider_key(key) { fail crimson_err("invalid_key", "Check the API key.") }
+    let header = if id == "gemini" { "x-goog-api-key: $key" } else { "Authorization: Bearer $key" }
+    let input = "url = ${std.json.encode(endpoint)}\nheader = ${std.json.encode(header)}\n"
+    if id == "anthropic" { input.push("header = \"anthropic-version: 2026-10-21\"\n") }
+    if !cursor.is_empty() {
+        if id == "zen" || !is_provider_key(cursor) || cursor.len() > 2048 || cursor.contains(key) {
+            fail crimson_err("invalid_page", "Could not continue listing models.")
+        }
+        let param = if id == "gemini" { "pageToken" } else if id == "anthropic" { "after_id" } else { "after" }
+        let pair = "$param=$cursor"
+        input.push("url-query = ${std.json.encode(pair)}\n")
+    }
+    input
+}
+
+priv fn catalog_fetch(id: str, key: str, cursor: str) -> str needs { std.sys.Process } fails { CrimsonError } {
+    let cmd = provider_curl(4, 8_388_608)
+    std.sys.arg(mut cmd, "--write-out")
+    std.sys.arg(mut cmd, "\n%{http_code}")
+    let result = provider_pipe(cmd, catalog_input(id, key, cursor)?)?
+    catalog_response(id, key, exit_code_of(result.status), result.stdout)?
+}
+
+priv fn catalog_response(id: str, key: str, code: i64, body: str) -> str fails { CrimsonError } {
+    if code == 0 && body.ends_with("\n401") { fail crimson_err("catalog_unauthorized", "The provider rejected the API key.") }
+    if code == 0 && body.ends_with("\n403") { fail crimson_err("catalog_forbidden", "Model list access was denied.") }
+    provider_http_body(id, key, code, body)?
+}
+
+/// Use only the advertised capability names. In particular, never copy or
+/// request a URL returned in a workspace or model's metadata.
+priv fn zen_catalog_kind(item: std.json.Value, model: str) -> str {
+    let kind = api_str(item, "type")
+    if zen_caption_model(model) { return "transcription" }
+    if item.get_view("api") is .Some(api) {
+        if api.get_view("embeddings").is_some() || api.get_view("transcriptions").is_some() || api.get_view("systemone").is_some() { return "" }
+        if kind.is_empty() {
+            if api.get_view("images").is_some() { kind = "image" }
+            else if api.get_view("videos").is_some() { kind = "video" }
+            else if api.get_view("speech").is_some() { kind = "speech" }
+        }
+    }
+    // A list can lose the optional models.dev fields. Keep the native model
+    // families usable from the bare OpenAI-style ID in that case.
+    if zen_video_model(model) { return "video" }
+    if zen_voice_model(model) { return "speech" }
+    if (try zen_image_endpoint(model)).is_ok() { return "image" }
+    if !kind.is_empty() && kind != "chat" && kind != "text" { return "" }
+    if model.starts_with("whisper-") || model.starts_with("voyage-") || model.contains("-embed") || model == "bge-m3" { return "" }
+    if (try text_endpoint("zen", model)).is_ok() { return "text" }
+    ""
+}
+
+priv fn catalog_kind(provider: str, model: str, item: std.json.Value) -> str {
+    if !valid_provider_model(model) || model.contains("..") || model.contains("embedding") { return "" }
+    if provider == "zen" { return zen_catalog_kind(item, model) }
+    if provider == "openai" {
+        if model.contains("transcribe") || model.contains("-audio") || model.ends_with("-tts") || model.contains("moderation") { return "" }
+        if model.starts_with("gpt-image-") { return "image" }
+        if model.starts_with("gpt-realtime") { return "speech" }
+        if model.starts_with("gpt-") || model.starts_with("o1") || model.starts_with("o3") || model.starts_with("o4") { return "text" }
+    }
+    if provider == "anthropic" && model.starts_with("claude-") { return "text" }
+    if provider == "gemini" {
+        if model.starts_with("lyria-") { return "music" }
+        if !model.starts_with("gemini-") || model.contains("-transcribe") || model.contains("-decision") { return "" }
+        if model.contains("nano-banana") || model.contains("-image") { return "image" }
+        if model.contains("-omni-") { return "video" }
+        if model.contains("-tts") { return "speech" }
+        return "text"
+    }
+    ""
+}
+
+priv fn catalog_page(id: str, key: str, body: str) -> (ModelList, str) fails { CrimsonError } {
+    let invalid = crimson_err("invalid_catalog", "Could not read the provider's model list.")
+    let root = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => fail invalid }
+    let google = id == "gemini"
+    let .Some(items) = root.get_view(if google { "models" } else { "data" }) else { fail invalid }
+    if !(items is .List { .. }) || items.len() > CATALOG_LIMIT { fail invalid }
+    let list = ModelList { id: id.clone(), models: [] }
+    for i in 0..items.len() {
+        let .Some(item) = items.at_view(i) else { continue }
+        let name = api_str(item, if google { "name" } else { "id" })
+        let model = if google && name.starts_with("models/") { name[7..name.len()].clone() } else { name }
+        if model.contains(key) { continue }
+        let kind = catalog_kind(id, model, item)
+        if kind.is_empty() { continue }
+        if kind == "image" { list.images.push(model.clone()) }
+        if kind == "video" { list.videos.push(model.clone()) }
+        if kind == "speech" { list.voices.push(model.clone()) }
+        if kind == "transcription" { list.captions.push(model.clone()) }
+        list.models.push(model)
+    }
+    let cursor = ""
+    if google {
+        cursor = api_str(root, "nextPageToken")
+    } else if id != "zen" && root.get_view("has_more") is .Some(more) && more.as_bool() == .Some(true) {
+        cursor = api_str(root, "last_id")
+        if cursor.is_empty() { fail invalid }
+    }
+    (list, cursor)
+}
+
+priv fn catalog_message(code: str) -> str {
+    let reason = if code == "catalog_unauthorized" { "The provider rejected this key (401). Replace it in Settings or check the environment override." }
+        else if code == "catalog_forbidden" { "Access denied (403). Grant this key permission to list models." }
+        else if code == "provider_auth" || code == "invalid_key" { "Check the key and its permission to list models." }
+        else if code == "provider_limit" { "The provider is rate limited. Try again later." }
+        else if code == "provider_timeout" || code == "provider_network" { "Could not reach the provider. Check your connection." }
+        else if code == "empty_catalog" { "No compatible model IDs were returned." }
+        else if code == "invalid_page" { "The model list is incomplete." }
+        else { "Could not read the provider’s model list." }
+    "$reason You can enter a model ID manually."
+}
+
+priv fn linked_catalog(id: str, key: str) -> ModelList needs { std.sys.Process } {
+    let result = ModelList { id: id.clone(), models: [] }
+    let seen = Set.new<str>()
+    let cursor = ""
+    for page in 0..CATALOG_PAGES {
+        let (batch, next) = try {
+            catalog_page(id, key, catalog_fetch(id, key, cursor)?)?
+        } catch {
+            e => {
+                result.error = catalog_message(e.code)
+                break
+            }
+        }
+        for model in batch.models {
+            if result.models.len() >= CATALOG_LIMIT { result.error = catalog_message("invalid_page"); break }
+            if !seen.insert(model.clone()) { continue }
+            result.models.push(model.clone())
+            if batch.images.contains(model) { result.images.push(model.clone()) }
+            if batch.videos.contains(model) { result.videos.push(model.clone()) }
+            if batch.voices.contains(model) { result.voices.push(model.clone()) }
+            if batch.captions.contains(model) { result.captions.push(model.clone()) }
+        }
+        if next.is_empty() || !result.error.is_empty() { break }
+        if cursor == next || page + 1 == CATALOG_PAGES {
+            result.error = catalog_message("invalid_page")
+            break
+        }
+        cursor = next
+    }
+    if result.models.is_empty() && result.error.is_empty() { result.error = catalog_message("empty_catalog") }
+    result.models.sort()
+    result.images.sort()
+    result.videos.sort()
+    result.voices.sort()
+    result.captions.sort()
+    result
+}
+
+pub fn provider_catalog(id: str) -> ModelList needs { std.sys.Process, std.sys.Env } {
+    if provider_account(id).is_empty() { return ModelList { id: "", models: [], error: "Choose OpenAI, Anthropic, Zen or Gemini." } }
+    let .Some(key) = provider_key(id) else {
+        return ModelList { id: id.clone(), models: [], error: "No key found. Add a key in Settings or set ${provider_env(id)}." }
+    }
+    linked_catalog(id, key)
+}
+
+pub fn model_catalog() -> Vec<ModelList> needs { std.sys.Process, std.sys.Env } {
+    let lists: Vec<ModelList> = []
+    for id in ["gemini", "openai", "anthropic", "zen"] {
+        if provider_key(id) is .Some(key) { lists.push(linked_catalog(id, key)) }
+    }
+    lists
+}
+
+test "provider model refresh uses fixed credentials and encoded pagination values" {
+    let key = "synthetic-catalog-key"
+    let openai = catalog_input("openai", key, "gpt-example")?
+    assert openai.contains("https://api.openai.com/v1/models?limit=1000")
+    assert openai.contains("Authorization: Bearer $key") && openai.contains("url-query = \"after=gpt-example\"")
+    let claude = catalog_input("anthropic", key, "claude-older")?
+    assert claude.contains("https://api.anthropic.com/v1/models") && claude.contains("anthropic-version: 2026-10-21")
+    assert claude.contains("after_id=claude-older")
+    let google = catalog_input("gemini", key, "cursor+/=")?
+    assert google.contains("v1beta/models?pageSize=1000") && google.contains("x-goog-api-key: $key")
+    assert google.contains("url-query = \"pageToken=cursor+/=\"")
+    let zen = catalog_input("zen", key, "")?
+    assert zen.contains("https://opencode.ai/inference/v1/models") && zen.contains("Authorization: Bearer $key")
+    for input in [openai, claude, google, zen] {
+        assert !input.lines()[0].contains(key)
+        assert !input.contains("json = ") && !input.contains("data-binary")
+    }
+    assert (try catalog_input("unknown", key, "")).is_err()
+    assert (try catalog_input("zen", key, "unexpected")).is_err()
+    assert (try catalog_input("gemini", key, "token\nurl = https://ignored.invalid")).is_err()
+    assert (try catalog_input("openai", key, key)).is_err()
+    assert (try catalog_input("anthropic", key, std.text.repeat("a", 2049))).is_err()
+    assert (try catalog_input("openai", "bad\nheader", "")).is_err()
+}
+
+test "provider catalogs expose only usable IDs and consume each provider's cursor" {
+    let key = "synthetic-key"
+    let (openai, after) = catalog_page("openai", key, r#"{"data":[{"id":"gpt-image-2.5-flare"},{"id":"gpt-realtime-2.1-mini"},{"id":"text-embedding-3-small"},{"id":"gpt-6.3-astra","owned_by":"private"},{"id":"gpt-synthetic-key"},{"id":"gpt-test\nfake"}],"has_more":true,"last_id":"gpt-last"}"#)?
+    assert openai.models == ["gpt-image-2.5-flare", "gpt-realtime-2.1-mini", "gpt-6.3-astra"]
+    assert after == "gpt-last"
+    let (claude, _) = catalog_page("anthropic", key, r#"{"data":[{"id":"claude-sonnet-5-6","display_name":"private"},{"id":"bad/id"}],"has_more":false}"#)?
+    assert claude.models == ["claude-sonnet-5-6"]
+    let (google, token) = catalog_page("gemini", key, r#"{"models":[{"name":"models/gemini-4-neon"},{"name":"models/lyria-4"},{"name":"models/gemini-embedding-001"},{"name":"models/../../file"}],"nextPageToken":"abc+/="}"#)?
+    assert google.models == ["gemini-4-neon", "lyria-4"] && token == "abc+/="
+    let (zen, _) = catalog_page("zen", key, r#"{"data":[{"id":"gpt-5.4-mini","type":"chat"},{"id":"claude-opus-5-6"},{"id":"gemini-4-neon"},{"id":"test","type":"decision"},{"id":"oc_sk_fake"},{"id":"../etc"},{"id":"kimi-k3","api":{"base_url":"https://ignored.invalid"}}]}"#)?
+    assert zen.models == ["gpt-5.4-mini", "claude-opus-5-6", "gemini-4-neon", "kimi-k3"]
+    assert (try catalog_page("gemini", key, "{}")).is_err()
+    assert (try catalog_page("openai", key, "{\"data\":{},\"has_more\":false}")).is_err()
+    assert (try catalog_page("anthropic", key, "{\"data\":[],\"has_more\":true}")).is_err()
+    assert !catalog_message("synthetic-key").contains(key)
+    assert catalog_message("provider_auth").contains("manually")
+}
+
+test "provider refresh skips unlinked accounts and cannot run inference" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.Process.Test } {
+        assert model_catalog().is_empty()
+    }
+    // Process.Test refuses native pipes. A linked account is included with a
+    // sanitized, recoverable error, without contacting a network or Keychain.
+    let env = std.sys.EnvMap.empty().set("OPENCODE_API_KEY", "synthetic-value")?
+    provide { std.sys.Env.Fixed(move env), std.sys.Process.Test } {
+        let result = model_catalog()
+        assert result.len() == 1 && result[0].id == "zen" && result[0].models.is_empty()
+        assert result[0].error.contains("manually") && !std.json.encode(result).contains("synthetic-value")
+    }
+}
+
+test "provider Zen catalog groups each media type and never exposes upstream metadata" {
+    let key = "oc_sk_synthetic"
+    let body = r#"{"data":[
+        {"id":"gemini-4-neon","type":"chat","api":{"generate_content":{"base_url":"https://ignored.invalid"}}},
+        {"id":"gemini-nano-banana-3","type":"image","api":{"generate_content":{}}},
+        {"id":"gemini-nano-banana-2.1","api":{"images":{}}},
+        {"id":"gpt-image-2.5-sunburst"},{"id":"grok-imagine-image-2.0"},
+        {"id":"minimax-h3-image"},{"id":"seedream-5.5"},
+        {"id":"gemini-omni-1.2-flash","type":"video"},{"id":"veo-3.1","api":{"videos":{}}},
+        {"id":"minimax-h3-highspeed"},{"id":"seedance-2.5"},{"id":"grok-imagine-video-1.5"},
+        {"id":"gemini-3.8-flash-tts","type":"speech"},{"id":"grok-voice-tts-1.0","api":{"speech":{}}},
+        {"id":"sonic-3"},{"id":"kokoro-82m"},{"id":"voxtral-tts-3"},
+        {"id":"zen-secret","api":{"embeddings":{}}},{"id":"opaque","api":{"systemone":{}}},
+        {"id":"hidden","api":{"transcriptions":{}}},{"id":"unavailable","type":"speech"},
+        {"id":"gpt-transcribe"},{"id":"voyage-4"},{"id":"codestral-embed"},{"id":"whisper-large-v3"},
+        {"id":"whisper-large-v3-turbo","type":"transcription","api":{"transcriptions":{}}},
+        {"id":"bge-m3"},{"id":"gpt-6-luna-decision"},{"id":"oc_sk_synthetic"},{"id":"ignored","type":"image"}
+    ]}"#
+    let (result, next) = catalog_page("zen", key, body)?
+    assert next.is_empty() && result.models.len() == 19 && result.models.contains("gemini-4-neon")
+    assert result.images == ["gemini-nano-banana-3", "gemini-nano-banana-2.1", "gpt-image-2.5-sunburst", "grok-imagine-image-2.0", "minimax-h3-image", "seedream-5.5"]
+    assert result.videos == ["gemini-omni-1.2-flash", "veo-3.1", "minimax-h3-highspeed", "seedance-2.5", "grok-imagine-video-1.5"]
+    assert result.voices == ["gemini-3.8-flash-tts", "grok-voice-tts-1.0", "sonic-3", "kokoro-82m", "voxtral-tts-3"]
+    assert result.captions == ["whisper-large-v3", "whisper-large-v3-turbo"]
+    let safe = std.json.encode(result)
+    assert !safe.contains("ignored") && !safe.contains(key) && !safe.contains("base_url")
+    let previous = std.json.decode<ModelList>(r#"{"id":"zen","models":["gpt-5.4-mini"]}"#)?
+    assert previous.images.is_empty() && previous.videos.is_empty() && previous.voices.is_empty()
+}
+
+test "provider catalog diagnostics distinguish a rejected credential from missing permissions" {
+    let key = "fixture-api-key"
+    for status in ["401", "403"] {
+        let .Err(e) = try catalog_response("zen", key, 0, "private $key\n$status") else { assert false; return }
+        let public = catalog_message(e.code)
+        assert public.contains(status) && public.contains("manually")
+        assert !public.contains(key) && !public.contains("private")
+        assert !e.message.contains(key) && !e.message.contains("private")
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.Process.Test } {
+        assert provider_catalog("zen").error.contains("OPENCODE_API_KEY")
+        let unknown = provider_catalog("untrusted")
+        assert unknown.id.is_empty() && !unknown.error.is_empty()
+    }
+}

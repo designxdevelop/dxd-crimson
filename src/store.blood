@@ -122,8 +122,33 @@ pub fn project_subdir(root: str, id: str, bucket: str) -> str fails { CrimsonErr
     std.path.join(project_dir(root, id)?, bucket)
 }
 
+/// A document must not redirect reads or writes through a substituted workspace
+/// directory. Links to external footage remain ordinary absolute paths in JSON.
+priv fn check_document_dirs(root: str, dir: str) needs { std.sys.Fs } fails { CrimsonError } {
+    if !is_document(root) { return }
+    for path in [root.clone(), projects_dir(root), dir.clone(), "$dir/assets", "$dir/renders", "$dir/exports", "$dir/logs"] {
+        if (try std.sys.Fs.stat(path)) is .Ok(meta) && meta.kind != .Dir {
+            fail crimson_err("invalid_document", "Expected a directory inside the Crimson package: $path")
+        }
+    }
+    if (try std.sys.Fs.stat("$dir/project.json")) is .Ok(file) && file.kind != .File {
+        fail crimson_err("invalid_document", "The package needs a regular project.json file.")
+    }
+}
+
 pub fn ensure_project_dirs(root: str, id: str) needs { std.sys.Fs } fails { CrimsonError } {
     let dir = project_dir(root, id)?
+    check_document_dirs(root, dir)?
+    // CLI and Studio accept a package as their workspace. Adding a second
+    // manifest there would make the document ambiguous the next time it opens.
+    if is_document(root) && !(std.sys.Fs.exists("$dir/project.json") ?? false) {
+        let parent = projects_dir(root)
+        for entry in std.sys.Fs.list(parent) ?? [] {
+            if entry.kind == .Dir && entry.name != id && (std.sys.Fs.exists("$parent/${entry.name}/project.json") ?? false) {
+                fail crimson_err("already_exists", "This package already contains a project. Choose a new .crimson file.")
+            }
+        }
+    }
     let dirs = [
         dir.clone(),
         std.path.join(dir, "assets"),
@@ -153,6 +178,12 @@ pub fn validate_project(p: Project, expected_id: str) fails { CrimsonError } {
     if !expected_id.is_empty() && p.id != expected_id {
         fail crimson_err("id_mismatch", "project id '${p.id}' does not match directory '${expected_id}'")
     }
+    if p.format.width > 0 && p.format.height > 0 {
+        let _ = canvas_format(p.format.width, p.format.height, p.format.fps)?
+    }
+    for layer in p.layers {
+        if !(layer is .Object { .. }) { fail crimson_err("bad_layer", "Each layer must be an object.") }
+    }
     let seen = Set.new<str>()
     for c in p.audio_clips {
         if !is_safe_segment(c.id) || !seen.insert(c.id.clone()) {
@@ -172,9 +203,16 @@ pub fn validate_project(p: Project, expected_id: str) fails { CrimsonError } {
 pub fn save_project(root: str, move p: Project) -> Project needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
     validate_project(p, p.id)?
     ensure_project_dirs(root, p.id)?
+    let assets = project_subdir(root, p.id, "assets")?
+    for layer in p.layers { check_layers(layer, assets, 0)? }
     p.updated_at_ms = now_ms()
     let path = project_json_path(root, p.id)?
-    let raw = std.json.encode(p)
+    let raw = if is_document(root) {
+        // Keep the editor's active paths absolute. Only the durable copy travels.
+        let packed = p.clone()
+        relocate_project(mut packed, project_dir(root, p.id)?, "")?
+        std.json.encode(packed)
+    } else { std.json.encode(p) }
     let pretty = try {
         std.json.format_pretty(raw)?
     } catch {
@@ -193,6 +231,8 @@ pub fn save_project(root: str, move p: Project) -> Project needs { std.sys.Fs, s
 
 pub fn load_project(root: str, id: str) -> Project needs { std.sys.Fs } fails { CrimsonError } {
     let path = project_json_path(root, id)?
+    let home = project_dir(root, id)?
+    check_document_dirs(root, home)?
     let text = try {
         std.sys.Fs.read_text(path)?
     } catch {
@@ -205,15 +245,11 @@ pub fn load_project(root: str, id: str) -> Project needs { std.sys.Fs } fails { 
         e => fail crimson_err("invalid_json", "failed decoding project '$id': $e"),
     }
     validate_project(proj, id)?
-    // A project that was packed to travel names its files from its own folder.
-    let home = std.path.parent(path) ?? ""
-    for ix in 0..proj.shots.len() {
-        find_from(mut proj.shots[ix].image_path, home)
-        find_from(mut proj.shots[ix].video_path, home)
-        find_from(mut proj.shots[ix].blend_path, home)
-        find_from(mut proj.shots[ix].script_path, home)
+    relocate_project(mut proj, "", home)?
+    if is_document(root) {
+        let assets = project_subdir(root, id, "assets")?
+        for layer in proj.layers { check_layers(layer, assets, 0)? }
     }
-    for ix in 0..proj.audio_clips.len() { find_from(mut proj.audio_clips[ix].path, home) }
     // The first version's placeholder brand, never touched.
     let old = Brand { name: "DXD" }
     if proj.brand == old { proj.brand = Brand {} }
@@ -224,8 +260,8 @@ pub fn load_project(root: str, id: str) -> Project needs { std.sys.Fs } fails { 
             if c.path == path { known = true }
         }
         if !known {
-            let id = next_audio_id(proj)
-            proj.audio_clips.push(AudioClip { id, name: "Music", path, status: "ready" })
+            let audio_id = next_audio_id(proj)
+            proj.audio_clips.push(AudioClip { id: audio_id, name: "Music", path, status: "ready" })
         }
     }
     // Media from before fingerprints counts as matching. 3D may have been a draft, so the next final
@@ -245,8 +281,113 @@ pub fn load_project(root: str, id: str) -> Project needs { std.sys.Fs } fails { 
     proj
 }
 
-priv fn find_from(mut path: str, home: str) {
-    if path.starts_with("assets/") || path.starts_with("renders/") { path = std.path.join(home, path) }
+/// Move only file fields. A prompt, title, CSS selector or other user text may
+/// happen to contain the same directory and must stay byte-for-byte unchanged.
+priv struct MediaRoots { prefix: str, canonical: str, target: str }
+
+priv fn relocate_file(path: str, dirs: MediaRoots) -> str fails { CrimsonError } {
+    if path.is_empty() { return "" }
+    let rel = if dirs.prefix.is_empty() { path.clone() }
+        else if path.starts_with(dirs.prefix) { path[dirs.prefix.len()..path.len()].clone() }
+        else if !dirs.canonical.is_empty() && path.starts_with(dirs.canonical) { path[dirs.canonical.len()..path.len()].clone() }
+        else { return path.clone() }
+    if !rel.starts_with("assets/") && !rel.starts_with("renders/") && !rel.starts_with("exports/") {
+        return path.clone()
+    }
+    for component in rel.split("/") {
+        if component == ".." || component == "." || component.is_empty() {
+            fail crimson_err("invalid_path", "Use a path inside the project for $rel.")
+        }
+    }
+    // A delivery re-imported as footage is a link. Duplicating a project only
+    // copies assets and renders, so keep the link to the existing delivery.
+    if rel.starts_with("exports/") && !dirs.prefix.is_empty() && !dirs.target.is_empty() { return path.clone() }
+    if dirs.target.is_empty() { rel } else { std.path.join(dirs.target, rel) }
+}
+
+priv fn relocate_layer(move node: std.json.Value, dirs: MediaRoots, depth: u64) -> std.json.Value fails { CrimsonError } {
+    if depth > 24 { fail crimson_err("bad_layer", "A graphics group is nested too deeply.") }
+    match move node {
+        .List { items } => {
+            for i in 0..items.len() {
+                let item = std.mem.replace(mut items[i], .Null)
+                items[i] = relocate_layer(move item, dirs, depth + 1)?
+            }
+            .List { items }
+        },
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == "path" && values[i] is .Str { value } {
+                    let adjusted = relocate_file(value, dirs)?
+                    values[i] = .Str { value: adjusted }
+                } else {
+                    let item = std.mem.replace(mut values[i], .Null)
+                    values[i] = relocate_layer(move item, dirs, depth + 1)?
+                }
+            }
+            .Object { keys, values }
+        },
+        other => other,
+    }
+}
+
+priv fn relocate_project(mut p: Project, source: str, target: str) needs { std.sys.Fs } fails { CrimsonError } {
+    let resolved = if source.is_empty() { "" } else { std.sys.Fs.resolve(source) ?? "" }
+    let dirs = MediaRoots {
+        prefix: if source.is_empty() { "" } else { "$source/" },
+        canonical: if resolved.is_empty() || resolved == source { "" } else { "$resolved/" },
+        target: target.clone(),
+    }
+    for i in 0..p.shots.len() {
+        // Hash the same spelling as the paths on each side of the boundary.
+        // Do not bless stale edits as current, or lose a draft marker.
+        let shot = p.shots[i].clone()
+        let matched = !shot.render_key.is_empty() && shot.render_key.replace("-draft", "") == shot_render_key(p, shot)
+        p.shots[i].image_path = relocate_file(shot.image_path, dirs)?
+        p.shots[i].video_path = relocate_file(shot.video_path, dirs)?
+        p.shots[i].blend_path = relocate_file(shot.blend_path, dirs)?
+        p.shots[i].script_path = relocate_file(shot.script_path, dirs)?
+        let motion = std.mem.replace(mut p.shots[i].motion, .Null)
+        p.shots[i].motion = relocate_layer(move motion, dirs, 0)?
+        if matched {
+            let key = shot_render_key(p, p.shots[i])
+            p.shots[i].render_key = if shot_is_draft(shot) { "$key-draft" } else { key }
+        }
+    }
+    for i in 0..p.layers.len() {
+        let item = std.mem.replace(mut p.layers[i], .Null)
+        p.layers[i] = relocate_layer(move item, dirs, 0)?
+    }
+    p.audio_track = relocate_file(p.audio_track, dirs)?
+    for i in 0..p.audio_clips.len() { p.audio_clips[i].path = relocate_file(p.audio_clips[i].path, dirs)? }
+    p.exports.master_mp4 = relocate_file(p.exports.master_mp4, dirs)?
+    p.exports.contact_sheet = relocate_file(p.exports.contact_sheet, dirs)?
+    p.exports.fcpxml_path = relocate_file(p.exports.fcpxml_path, dirs)?
+    p.exports.edl_path = relocate_file(p.exports.edl_path, dirs)?
+    p.exports.subtitles = relocate_file(p.exports.subtitles, dirs)?
+    for i in 0..p.exports.files.len() { p.exports.files[i] = relocate_file(p.exports.files[i], dirs)? }
+}
+
+/// A duplicate is a new package, preserving the project id and source media.
+/// The picker has already reserved a fresh, empty destination directory.
+pub fn duplicate_document(root: str, id: str, dest: str, name: str) -> Project needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let original = load_project(root, id)?
+    let source = project_dir(root, id)?
+    if !is_document(dest) || is_within_dir(dest, source) || (is_document(root) && is_within_dir(dest, root)) {
+        fail crimson_err("invalid_document", "Choose a new .crimson file outside the original project.")
+    }
+    let projects = projects_dir(dest)
+    try {
+        if std.sys.Fs.stat(dest)?.kind != .Dir || !std.sys.Fs.list(dest)?.is_empty() {
+            fail crimson_err("copy_failed", "Choose an empty, newly created project package.")
+        }
+        std.sys.Fs.create_dir(projects)?
+    } catch {
+        std.sys.IoError { .. } => fail crimson_err("copy_failed", "Cannot create the project copy in $dest."),
+        e => fail e,
+    }
+    errdefer { let _ = try std.sys.Fs.remove_tree(projects) }
+    copy_media(move original, source, dest, id, name, "")?
 }
 
 /// An id nobody uses yet, made from a name.
@@ -266,29 +407,37 @@ pub fn copy_project(root: str, id: str, aspect: str) -> Project needs { std.sys.
     let from = load_project(root, id)?
     let name = "${from.name} copy"
     let new_id = free_id(root, name)
+    copy_media(move from, project_dir(root, id)?, root, new_id, name, aspect)?
+}
+
+priv fn copy_media(move p: Project, source: str, root: str, new_id: str, name: str, aspect: str) -> Project needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
     ensure_project_dirs(root, new_id)?
-    let (a, b) = (project_dir(root, id)?, project_dir(root, new_id)?)
-    // -c clones the files where the disk can, so a copy takes no space.
-    let out = run_cmd("/bin/cp", ["-cR", "$a/assets", "$a/renders", "$b/"], "", 300)?
-    if exit_code_of(out.status) != 0 { fail crimson_err("copy_failed", "The video could not be copied: ${out.stderr.trim()}") }
-    let p = try { std.json.decode<Project>(std.json.encode(from).replace("$a/", "$b/"))? } catch {
-        e => fail crimson_err("copy_failed", "The video could not be copied: $e"),
-    }
-    p.id = new_id
-    p.name = name
-    p.exports = Exports {}
-    // Where a picture lives is part of a clip's fingerprint. What matched before still matches.
-    for i in 0..p.shots.len() {
-        if !p.shots[i].render_key.is_empty() && !shot_needs_render(from, from.shots[i]) {
-            p.shots[i].render_key = "${shot_render_key(p, p.shots[i])}${if shot_is_draft(from.shots[i]) { "-draft" } else { "" }}"
+    let dest = project_dir(root, new_id)?
+    // Clone on APFS when possible. Do not follow symbolic links or copy
+    // delivery history. A legacy project can be missing an unused bucket.
+    let args: Vec<str> = ["-cRP"]
+    for path in ["$source/assets", "$source/renders"] {
+        if (try std.sys.Fs.stat(path)) is .Ok(info) {
+            if info.kind != .Dir { fail crimson_err("copy_failed", "Expected a media directory at $path.") }
+            args.push(path.clone())
         }
     }
-    if !aspect.is_empty() { p.format = format_for_aspect(aspect, p.format.fps) }
+    if args.len() > 1 {
+        args.push("$dest/")
+        let out = run_cmd("/bin/cp", args, "", 300)?
+        if exit_code_of(out.status) != 0 { fail crimson_err("copy_failed", "The video could not be copied: ${out.stderr.trim()}") }
+    }
+    p.exports = Exports {}
+    relocate_project(mut p, source, dest)?
+    p.id = new_id.clone()
+    p.name = name.clone()
+    if !aspect.is_empty() { p.format = reshape(p.format, aspect) }
     save_project(root, move p)?
 }
 
 pub fn delete_project(root: str, id: str) needs { std.sys.Fs } fails { CrimsonError } {
     let dir = project_dir(root, id)?
+    check_document_dirs(root, dir)?
     try {
         std.sys.Fs.remove_tree(dir)?
     } catch {
@@ -353,6 +502,7 @@ pub fn create_project(
     let p = Project {
         id,
         name: if name.is_empty() { "Untitled Reel" } else { name.clone() },
+        provider: model_defaults(root),
         brief: brief.clone(),
         brand: move brand,
         format: format_for_aspect(aspect, fps),

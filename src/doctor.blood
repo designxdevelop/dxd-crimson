@@ -176,58 +176,107 @@ priv fn probe_version(bin_opt: Option<str>, ver_arg: str) -> ToolStatus needs { 
 pub const KEYCHAIN_SERVICE: str = "com.designxdevelop.crimson"
 pub const KEYCHAIN_GEMINI_ACCOUNT: str = "gemini_api_key"
 
-pub fn gemini_api_key() -> Option<str> needs { std.sys.Env, std.sys.Process } {
-    if std.sys.Env.var("GEMINI_API_KEY") is .Some(k) {
-        if !k.is_empty() { return .Some(k) }
+pub fn provider_label(id: str) -> str {
+    if id == "gemini" { "Google Gemini" }
+    else if id == "openai" { "OpenAI" }
+    else if id == "anthropic" { "Anthropic" }
+    else if id == "zen" { "OpenCode Zen" }
+    else { "" }
+}
+
+pub fn provider_account(id: str) -> str {
+    if id == "gemini" { KEYCHAIN_GEMINI_ACCOUNT }
+    else if id == "openai" { "openai_api_key" }
+    else if id == "anthropic" { "anthropic_api_key" }
+    else if id == "zen" { "zen_api_key" }
+    else { "" }
+}
+
+pub fn provider_env(id: str) -> str {
+    if id == "gemini" { "GEMINI_API_KEY" }
+    else if id == "openai" { "OPENAI_API_KEY" }
+    else if id == "anthropic" { "ANTHROPIC_API_KEY" }
+    else if id == "zen" { "OPENCODE_API_KEY" }
+    else { "" }
+}
+
+/// Credentials must be a single header value. The app may trim surrounding whitespace at entry.
+pub fn is_provider_key(key: str) -> bool {
+    if key.is_empty() || key.len() > 4096 { return false }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if b < 33u8 || b > 126u8 || b == 34u8 || b == 92u8 { return false }
     }
-    if std.sys.Env.var("GOOGLE_API_KEY") is .Some(k) {
-        if !k.is_empty() { return .Some(k) }
-    }
-    // Check macOS Keychain via `security find-generic-password` so Dock-launched Crimson.app & CLI share the saved key
-    let out: Option<std.sys.Output> = try {
-        .Some(run_cmd("/usr/bin/security", ["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_GEMINI_ACCOUNT, "-w"], "", 3)?)
-    } catch {
-        CrimsonError { .. } => .None,
-    }
-    if out is .Some(o) {
-        if exit_code_of(o.status) == 0 {
-            let k = first_line(o.stdout)
-            if !k.is_empty() {
-                return .Some(k)
-            }
+    true
+}
+
+/// Only a known account can be queried. Never borrow another provider's credential.
+pub fn provider_key(id: str) -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    let account = provider_account(id)
+    if account.is_empty() { return .None }
+    let vars: Vec<str> = [provider_env(id)]
+    if id == "gemini" { vars.push("GOOGLE_API_KEY") }
+    if id == "zen" { vars.push("OPENCODE_ZEN_API_KEY"); vars.push("ZEN_API_KEY") }
+    for name in vars {
+        if std.sys.Env.var(name) is .Some(raw) {
+            let key = raw.trim()
+            if !key.is_empty() { return if is_provider_key(key) { .Some(key) } else { .None } }
         }
     }
-    .None
+    // The CLI and the app share the same per-provider macOS Keychain entries.
+    let out = try {
+        run_cmd("/usr/bin/security", ["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", account, "-w"], "", 20)?
+    } catch { CrimsonError { .. } => return .None }
+    if exit_code_of(out.status) != 0 { return .None }
+    let key = out.stdout.trim()
+    if is_provider_key(key) { .Some(key) } else { .None }
+}
+
+pub fn gemini_api_key() -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    provider_key("gemini")
+}
+
+priv fn key_status(id: str, configured: bool) -> ProviderStatus {
+    let notes = if !configured { "Add a key in Settings or set ${provider_env(id)}" }
+        else if id == "gemini" { "Storyboards, Director, pictures, video, voices and music" }
+        else if id == "zen" { "Storyboards, Director, pictures, video, voices and timed captions" }
+        else if id == "openai" { "Storyboards, Director, pictures and voices" }
+        else { "Storyboards and Director" }
+    ProviderStatus {
+        id: id.clone(),
+        name: provider_label(id),
+        status: if configured { "ready" } else { "needs_api_key" },
+        notes,
+    }
 }
 
 pub fn provider_statuses() -> Vec<ProviderStatus> needs { std.sys.Env, std.sys.Process } {
-    let has_gemini = gemini_api_key().is_some()
-    let g_status = if has_gemini { "ready" } else { "needs_api_key" }
-    let g_notes = if has_gemini {
-        "Storyboards, pictures, video, voices and music"
-    } else {
-        "Add a key in the app's settings, or set GEMINI_API_KEY"
+    let statuses: Vec<ProviderStatus> = []
+    for id in ["gemini", "openai", "anthropic", "zen"] {
+        statuses.push(key_status(id, provider_key(id).is_some()))
     }
-    [
-        ProviderStatus {
-            id: "gemini",
-            name: "Google Gemini",
-            status: g_status,
-            notes: g_notes,
-        },
-        ProviderStatus {
-            id: "chatgpt_oauth",
-            name: "Login with ChatGPT (Planned)",
-            status: "planned",
-            notes: "Not available yet",
-        },
-        ProviderStatus {
-            id: "local_3d",
-            name: "Websites, titles and 3D on this Mac",
-            status: "ready",
-            notes: "Free, no key needed",
-        },
-    ]
+    statuses.push(ProviderStatus {
+        id: "local_3d",
+        name: "Websites, titles and 3D on this Mac",
+        status: "ready",
+        notes: "Free, no key needed",
+    })
+    statuses
+}
+
+test "provider key names are distinct and statuses expose no credentials" {
+    let accounts = Set.new<str>()
+    for id in ["gemini", "openai", "anthropic", "zen"] {
+        assert accounts.insert(provider_account(id))
+        assert !provider_env(id).is_empty()
+        assert key_status(id, true).status == "ready"
+        assert key_status(id, false).status == "needs_api_key"
+    }
+    assert provider_account("other").is_empty()
+    provide { std.sys.Host } { assert provider_key("other").is_none() }
+    assert is_provider_key("abc-DEF_123==")
+    assert !is_provider_key("") && !is_provider_key("a b") && !is_provider_key("a\nheader")
+    assert !is_provider_key("a\"b") && !is_provider_key("a\\b")
 }
 
 pub fn run_doctor() -> HealthReport needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
@@ -241,7 +290,8 @@ pub fn run_doctor() -> HealthReport needs { std.sys.Env, std.sys.Fs, std.sys.Pro
     // Asking Chrome for its version would open it.
     let browser = resolve_chrome_bin() ?? ""
     let chrome = ToolStatus { available: !browser.is_empty(), path: browser.clone(), detail: if browser.is_empty() { "not found" } else { std.path.file_name(browser) ?? "installed" } }
-    let has_gemini = gemini_api_key().is_some()
+    let providers = provider_statuses()
+    let has_gemini = providers.any(|it| it.id == "gemini" && it.status == "ready")
 
     HealthReport {
         ok: true,
@@ -259,6 +309,6 @@ pub fn run_doctor() -> HealthReport needs { std.sys.Env, std.sys.Fs, std.sys.Pro
             chrome,
             gemini_configured: has_gemini,
         },
-        providers: provider_statuses(),
+        providers,
     }
 }

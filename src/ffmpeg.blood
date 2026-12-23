@@ -64,24 +64,22 @@ priv fn secs(ms: u64) -> str {
 const TO_709: str = "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p"
 const SILENCE: str = "anullsrc=channel_layout=stereo:sample_rate=48000"
 
-/// Encodes with ffmpeg. `live` sends its progress to our own stdout, for whoever started this process.
-priv fn run_ffmpeg(args: Vec<str>, out_path: str, timeout_s: u64, live: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+/// Local intermediates use H.264. The final mux already has an encoded picture.
+priv fn run_ffmpeg(args: Vec<str>, out_path: str, timeout_s: u64, mux: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
     let .Some(ffmpeg) = resolve_ffmpeg_bin() else {
         fail crimson_err("missing_ffmpeg", "ffmpeg is not installed. Get it with: brew install ffmpeg")
     }
     let cmd = std.sys.command(ffmpeg)
     for a in ["-hide_banner", "-nostdin", "-v", "error", "-y"] { std.sys.arg(mut cmd, a) }
-    if live {
-        for a in ["-nostats", "-progress", "pipe:1"] { std.sys.arg(mut cmd, a) }
-        cmd.stdout = .Inherit
-    }
     for a in args { std.sys.arg(mut cmd, a) }
+    if !mux {
     for a in [
         "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-g", "15", "-pix_fmt", "yuv420p",
         "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
         "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart",
     ] {
         std.sys.arg(mut cmd, a)
+    }
     }
     std.sys.arg(mut cmd, out_path)
     std.sys.timeout(mut cmd, timeout_s * 1_000_000_000)
@@ -248,6 +246,7 @@ priv struct ProbeStream {
     pub codec_type: str = "",
     pub duration: str = "",
     pub color_space: str = "",
+    pub codec_tag_string: str = "",
     pub color_transfer: str = "",
     pub disposition: ProbeDisposition = ProbeDisposition {},
 }
@@ -270,6 +269,7 @@ pub struct MediaInfo {
     /// Says which colour matrix it uses.
     pub tagged: bool = false,
     pub hdr: bool = false,
+    pub hev1: bool = false,
 }
 
 priv fn read_probe(json: str) -> Option<MediaInfo> {
@@ -282,6 +282,7 @@ priv fn read_probe(json: str) -> Option<MediaInfo> {
         if s.codec_type == "video" && s.disposition.attached_pic == 0 && !info.video {
             info.video = true
             info.tagged = !s.color_space.is_empty() && s.color_space != "unknown"
+            info.hev1 = s.codec_tag_string == "hev1"
             info.hdr = s.color_transfer == "arib-std-b67" || s.color_transfer == "smpte2084"
             if !s.duration.is_empty() { length = s.duration.clone() }
         }
@@ -299,7 +300,7 @@ pub fn probe_media(path: str) -> Option<MediaInfo> needs { std.sys.Env, std.sys.
     let out = try {
         run_cmd(ffprobe, [
             "-v", "error", "-of", "json",
-            "-show_entries", "stream=codec_type,duration,color_space,color_transfer:stream_disposition=attached_pic:format=duration",
+            "-show_entries", "stream=codec_type,codec_tag_string,duration,color_space,color_transfer:stream_disposition=attached_pic:format=duration",
             path.clone(),
         ], "", 20)?
     } catch {
@@ -407,34 +408,31 @@ priv struct Cut {
     volume: u64,
 }
 
-/// Every clip cut to its exact frame count and every sound on its gain curve, in one pass.
-priv fn export_args(p: Project, cuts: Vec<Cut>, total_ms: u64) -> Vec<str> {
-    let (w, h, fps) = (p.format.width, p.format.height, p.format.fps)
+/// Keep the encoded picture intact. Trim the clip sound, then mix the voice and music envelopes.
+priv fn mix_args(p: Project, cuts: Vec<Cut>, total_ms: u64, movie: str) -> Vec<str> {
+    let fps = p.format.fps
     let args: Vec<str> = []
     let g = std.bytes.Bytes.new()
     let joined = ""
+    let inputs: u64 = 0
     let at: u64 = 0
     for i in 0..cuts.len() {
         let c = cuts[i]
-        // Without accurate seek the frame under the in point survives, so the cut starts on it.
-        if c.trim_ms > 0 { args.append_cloned(["-noaccurate_seek", "-ss", secs(c.trim_ms)]) }
-        args.append_cloned(["-i", c.path.clone()])
-
-        let assume = if c.info.tagged { "" } else { "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709," }
-        let hdr = if c.info.hdr { ":out_primaries=bt709:out_transfer=bt709" } else { "" }
-        g.push_str("[$i:v:0]${assume}fps=fps=${fps}:round=up:start_time=0,scale=${w}:${h}:force_original_aspect_ratio=increase:out_color_matrix=bt709:out_range=tv${hdr},crop=${w}:${h},setsar=1,format=yuv420p,tpad=stop_mode=clone:stop=-1,trim=end_frame=${c.frames},setpts=PTS-STARTPTS[v$i];")
-
         // Sample counts come from the running total, so rounding never adds up.
         let samples = (at + c.frames) * 48000 / fps - at * 48000 / fps
         if c.info.audio && c.volume > 0 {
-            g.push_str("[$i:a:0]atrim=start=0,aresample=48000:async=1:first_pts=0,aformat=sample_fmts=fltp:channel_layouts=stereo,apad,volume=${c.volume.to_f64() / 100.0},atrim=end_sample=${samples},asetpts=PTS-STARTPTS[a$i];")
+            if c.trim_ms > 0 { args.append_cloned(["-ss", secs(c.trim_ms)]) }
+            args.append_cloned(["-i", c.path.clone()])
+            let index = inputs
+            inputs += 1
+            g.push_str("[$index:a:0]atrim=start=0,aresample=48000:async=1:first_pts=0,aformat=sample_fmts=fltp:channel_layouts=stereo,apad,volume=${c.volume.to_f64() / 100.0},atrim=end_sample=${samples},asetpts=PTS-STARTPTS[a$i];")
         } else {
             g.push_str("$SILENCE,aformat=sample_fmts=fltp,atrim=end_sample=${samples}[a$i];")
         }
-        joined.push("[v$i][a$i]")
+        joined.push("[a$i]")
         at += c.frames
     }
-    g.push_str("${joined}concat=n=${cuts.len()}:v=1:a=1[v][clips]")
+    g.push_str("${joined}concat=n=${cuts.len()}:v=0:a=1[clips]")
 
     let mix = "[clips]"
     let voices: u64 = 1
@@ -442,7 +440,7 @@ priv fn export_args(p: Project, cuts: Vec<Cut>, total_ms: u64) -> Vec<str> {
         let c = p.audio_clips[ix]
         let env = audio_envelope(p, ix, total_ms)
         if env.is_empty() { continue }
-        let input = cuts.len() + voices - 1
+        let input = inputs + voices - 1
         args.append_cloned(["-ss", secs(c.trim_in_ms), "-t", secs(env[env.len() - 1].ms - c.start_ms), "-i", c.path.clone()])
         g.push_str(";[$input:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,adelay=${c.start_ms}:all=1,asetnsamples=n=256,volume=eval=frame:volume='${gain_expr(env)}'[m$ix]")
         mix.push("[m$ix]")
@@ -453,7 +451,14 @@ priv fn export_args(p: Project, cuts: Vec<Cut>, total_ms: u64) -> Vec<str> {
     } else {
         g.push_str(";[clips]anull[out]")
     }
-    args.append_cloned(["-filter_complex", bytes_to_str_lossy(move g), "-map", "[v]", "-map", "[out]"])
+    let picture = inputs + voices - 1
+    args.append_cloned(["-i", movie.clone(), "-filter_complex", bytes_to_str_lossy(move g), "-map", "$picture:v:0", "-map", "[out]", "-c:v", "copy", "-map_metadata", "-1"])
+    if p.delivery.codec.starts_with("prores") {
+        args.append_cloned(["-c:a", "pcm_s24le"])
+    } else {
+        args.append_cloned(["-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart"])
+        if p.delivery.codec == "hevc" { args.append_cloned(["-tag:v", "hvc1"]) }
+    }
     args
 }
 
@@ -473,84 +478,127 @@ pub fn ffmpeg_contact_sheet(video_path: str, frames: u64, out_png: str) needs { 
     }
 }
 
-/// Cuts the timeline into one MP4 and a contact sheet. Files only: saving the project is the caller's.
+/// Exports are built from a copy. A larger canvas refilms local graphics without replacing the
+/// project's working media. Paid footage stays put. A failed mix never replaces the last master.
 pub fn export_media(
     root: str,
     repo_root: str,
     p: Project,
     aspect_override: str,
     live: bool,
-) -> (Exports, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
-    if p.shots.is_empty() {
-        fail crimson_err("no_shots", "project '${p.id}' has no shots to assemble")
+) -> (Exports, str) needs { Av, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    if p.shots.is_empty() { fail crimson_err("no_shots", "Add at least one clip before exporting.") }
+    if !aspect_override.is_empty() && !"4K 4k 16:9 9:16 1:1 4:5 3:2 21:9".split(" ").contains(aspect_override) {
+        fail crimson_err("bad_aspect", "Choose a supported shape, or specify a width and height.")
     }
-    ensure_project_dirs(root, p.id)?
-    let renders_dir = project_subdir(root, p.id, "renders")?
-    let exports_dir = project_subdir(root, p.id, "exports")?
-
     let cut = p.clone()
-    let ratio = if aspect_override.is_empty() { p.format.aspect.clone() } else { aspect_override.clone() }
-    if !aspect_override.is_empty() || p.format.width == 0 || p.format.height == 0 {
-        cut.format = format_for_aspect(ratio, p.format.fps)
+    if !aspect_override.is_empty() {
+        cut.format = reshape(p.format, aspect_override)
+        cut.delivery.width = cut.format.width
+        cut.delivery.height = cut.format.height
     }
+    let d = cut.delivery.clone()
+    let output = delivery_format(d, cut.format)?
+    let (num, den) = delivery_rate(d.rate, cut.format.fps)?
     let tl = compute_timeline(cut)
-    cut.format.fps = tl.fps
-    resolve_media_lengths(mut cut)
-
+    if tl.total_frames == 0 { fail crimson_err("empty_video", "There are no frames in this video.") }
+    ensure_project_dirs(root, p.id)?
+    let assets = project_subdir(root, p.id, "assets")?
+    for layer in p.layers { check_layers(layer, assets, 0)? }
+    let renders = project_subdir(root, p.id, "renders")?
+    let dir = project_subdir(root, p.id, "exports")?
+    let stamp = "${std.sys.Process.pid()}-${now_ms()}"
+    let suffix = output_name(d, cut.format)?
+    let file = "${p.id}-$suffix"
+    let png = d.codec == "png"
+    let ext = if d.codec.starts_with("prores") { "mov" } else { "mp4" }
+    let master = std.path.join(dir, if png { "$file-$stamp" } else { "$file.$ext" })
+    let part = std.path.join(dir, ".$file-$stamp.part.$ext")
+    let video = std.path.join(dir, ".$file-$stamp.video.mov")
     let log = std.bytes.Bytes.new()
     let made: Vec<str> = []
+    defer {
+        for path in made.clone() { remove_if_exists(path) }
+        remove_if_exists(part)
+        if png { let _ = try std.sys.Fs.remove_tree(video) } else { remove_if_exists(video) }
+    }
+    let pictures: Vec<PictureClip> = []
     let cuts: Vec<Cut> = []
+    resolve_media_lengths(mut cut)
+    let target = cut.clone()
+    target.format = output.clone()
+    // For 59.94 delivery, generate new local frames at 60. Fractional timing belongs to the mux.
+    target.format.fps = std.num.max(tl.fps, (num + den - 1) / den)
+    let reframe = target.format.width * p.format.height != target.format.height * p.format.width
+    let redraw = reframe || target.format.width > p.format.width || target.format.height > p.format.height || target.format.fps > tl.fps
     for i in 0..cut.shots.len() {
-        let s = cut.shots[i]
+        let s = cut.shots[i].clone()
         let frames = tl.shots[i].frames
         if frames == 0 { continue }
-        if !s.video_path.is_empty() && probe_media(s.video_path) is .Some(info) {
-            if info.video {
-                cuts.push(Cut { path: s.video_path.clone(), info: info.clone(), trim_ms: s.trim_in_ms, frames, volume: s.volume })
-                continue
+        let path = s.video_path.clone()
+        let temp = std.path.join(renders, "${s.id}-delivery-$stamp")
+        let generated = s.kind == "title_card" || s.kind == "website" || s.kind == "baku_3d" || s.kind == "blender_3d"
+        let photo = !s.image_path.is_empty() && (s.kind == "media" || s.kind == "gemini_image")
+        let use_original = photo && s.motion.len() > 0 && s.headline.is_empty() && s.subheadline.is_empty()
+        if d.graphics_only {
+            path = ""
+        } else if use_original {
+            path = s.image_path.clone()
+        } else if redraw && generated && !path.is_empty() && d.quality != "draft" {
+            let (rendered, _) = render_shot_media(root, repo_root, target, s, false)?
+            path = rendered.video_path.clone()
+            if path != s.video_path && path.starts_with("$renders/") { made.push(path.clone()) }
+        } else if (photo && redraw) || path.is_empty() || !(std.sys.Fs.exists(path) ?? false) {
+            path = "$temp.mp4"
+            made.push(path.clone())
+            if photo {
+                let _ = ffmpeg_animate_image(repo_root, target, s, s.image_path, path)?
+            } else if s.kind == "media" {
+                fail crimson_err("missing_media", "The original footage for ${s.name} is missing.")
+            } else {
+                let _ = ffmpeg_render_title_card(repo_root, target, s, path)?
+                log.push_str("${s.name}: used a title card because the clip was not made.\n")
             }
         }
-        // Nothing rendered yet: the still if there is one, a title card if not.
-        let stand_in = std.path.join(renders_dir, "${s.id}-stand-in.mp4")
-        let has_img = !s.image_path.is_empty() && (try { std.sys.Fs.exists(s.image_path)? } catch { std.sys.IoError { .. } => false })
-        if has_img {
-            let _ = ffmpeg_animate_image(repo_root, cut, s, s.image_path, stand_in)?
-        } else {
-            let _ = ffmpeg_render_title_card(repo_root, cut, s, stand_in)?
+        let info = if d.graphics_only { MediaInfo {} } else { probe_media(path) ?? MediaInfo {} }
+        if !d.graphics_only && !info.video { fail crimson_err("missing_media", "Cannot read ${s.name}.") }
+        let picture = path.clone()
+        if info.hev1 {
+            let .Some(ffmpeg) = resolve_ffmpeg_bin() else { fail crimson_err("missing_ffmpeg", "Install FFmpeg to read this clip.") }
+            picture = "$temp.mov"
+            made.push(picture.clone())
+            let r = run_cmd(ffmpeg, ["-v", "error", "-nostdin", "-i", path.clone(), "-map", "0:v:0", "-c:v", "copy", "-tag:v", "hvc1", picture.clone()], "", 600)?
+            if exit_code_of(r.status) != 0 { fail crimson_err("remux_failed", "Cannot open HEVC clip ${s.name}: ${r.stderr}") }
         }
-        log.push_str("${s.name}: not rendered, used a ${if has_img { "still" } else { "title card" }} in its place\n")
-        cuts.push(Cut { path: stand_in.clone(), info: MediaInfo { video: true, tagged: true }, trim_ms: 0, frames, volume: 100 })
-        made.push(stand_in)
+        let gain = if retimed(s.motion) { 0u64 } else { s.volume }
+        cuts.push(Cut { path, info, trim_ms: s.trim_in_ms, frames, volume: gain })
+        pictures.push(PictureClip { path: picture, frames, in_ms: s.trim_in_ms, motion_offset_ms: s.motion_offset_ms, motion_span_ms: s.motion_span_ms, len_ms: frames_to_ms(frames, tl.fps), fps: tl.fps, motion: s.motion.clone() })
     }
     for ix in 0..cut.audio_clips.len() {
         let c = cut.audio_clips[ix]
-        let there = !c.path.is_empty() && (try { std.sys.Fs.exists(c.path)? } catch { std.sys.IoError { .. } => false })
-        if !there {
-            if !c.path.is_empty() { log.push_str("${c.name}: ${c.path} is missing, left out\n") }
+        if !c.path.is_empty() && !(std.sys.Fs.exists(c.path) ?? false) {
+            log.push_str("${c.name}: ${c.path} is missing, left out\n")
             cut.audio_clips[ix].path = ""
         }
     }
-
-    let suffix = if aspect_override.is_empty() { "master" } else { aspect_override.replace(":", "x") }
-    let master = std.path.join(exports_dir, "${p.id}-${suffix}.mp4")
-    // Written beside and moved into place, so a cancelled export leaves the last good one alone.
-    let part = std.path.join(exports_dir, "${p.id}-${suffix}.part.mp4")
-    defer {
-        remove_if_exists(part)
-        for path in made.clone() { remove_if_exists(path) }
-    }
-    run_ffmpeg(export_args(cut, cuts, tl.total_ms), part, 3600, live)?
-    try { std.sys.Fs.rename(part, master)? } catch { e => fail crimson_err("fs_error", "failed finishing $master: $e") }
-    log.push_str("Exported ${tl.total_frames} frames (${tl.timecode}) -> $master\n")
-
-    let sheet = std.path.join(exports_dir, "${p.id}-contact-sheet.png")
-    try {
-        ffmpeg_contact_sheet(master, tl.total_frames, sheet)?
-    } catch {
-        CrimsonError { message, .. } => log.push_str("$message\n"),
+    encode_picture(PicturePlan {
+        fps: tl.fps, num, den, frames: tl.total_frames, width: output.width, height: output.height,
+        path: video.clone(), clips: pictures, delivery: d.clone(), layers: cut.layers.clone(), live,
+    })?
+    if !png && !d.graphics_only { run_ffmpeg(mix_args(cut, cuts, tl.total_ms, video), part, 3600, true)? }
+    let ready = if png || d.graphics_only { video.clone() } else { part.clone() }
+    try { std.sys.Fs.rename(ready, master)? } catch { e => fail crimson_err("fs_error", "failed finishing $master: $e") }
+    let count = std.num.max(1u64, (tl.total_frames * num + tl.fps * den / 2) / (tl.fps * den))
+    log.push_str("Exported $count frames, ${output.width}×${output.height} at $num/$den fps -> $master\n")
+    let sheet = if png { std.path.join(master, "frame-0000001.png") } else { std.path.join(dir, if suffix == "master" { "${p.id}-contact-sheet.png" } else { "$file-contact-sheet.png" }) }
+    if !png {
+        try { ffmpeg_contact_sheet(master, count, sheet)? } catch {
+            CrimsonError { message, .. } => { log.push_str("$message\n"); sheet = "" },
+        }
     }
     let done = p.exports.clone()
-    done.master_mp4 = master
+    done.master_mp4 = if png { sheet.clone() } else { master.clone() }
+    done.files = [done.master_mp4.clone()]
     done.contact_sheet = sheet
     (done, bytes_to_str_lossy(move log))
 }
@@ -561,7 +609,7 @@ pub fn ffmpeg_assemble_project(
     repo_root: str,
     move p: Project,
     aspect_override: str,
-) -> (Project, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+) -> (Project, str) needs { Av, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
     let (exports, log) = export_media(root, repo_root, p, aspect_override, false)?
     p.exports = move exports
     let saved = save_project(root, move p)?

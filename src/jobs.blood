@@ -18,6 +18,7 @@ pub struct JobSpec {
     pub text: str = "",
     /// Another shape to export in ("9:16"); empty for the project's own.
     pub aspect: str = "",
+    pub deliveries: Vec<Delivery> = [],
 }
 
 /// One line from the child. Only the fields that carry news are set.
@@ -31,6 +32,8 @@ pub struct JobEvent {
     pub plan: Option<Plan> = .None,
     pub exports: Option<Exports> = .None,
     pub health: Option<HealthReport> = .None,
+    pub catalog: Vec<ModelList> = [],
+    pub captions: Vec<Caption> = [],
     /// A newer version of Crimson that is ready to go in.
     pub update: str = "",
     pub log: str = "",
@@ -43,7 +46,7 @@ priv fn report(e: JobEvent) needs { std.sys.Stdio } {
 }
 
 /// `crimson job`: the child's side.
-pub fn run_job() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+pub fn run_job() -> u8 needs { Av, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let raw = try { bytes_to_str_lossy(std.sys.Stdio.read_all_bytes(64_000_000)?) } catch {
         e => {
             report(JobEvent { error: "could not read the job: $e", done: true })
@@ -63,8 +66,16 @@ pub fn run_job() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys
     }
 }
 
-priv fn do_job(spec: JobSpec) -> JobEvent needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { CrimsonError } {
+priv fn do_job(spec: JobSpec) -> JobEvent needs { Av, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { CrimsonError } {
     let p = spec.project
+    if spec.kind == "captions" {
+        let (path, cues) = caption_export(spec.root, p, spec.target != "write", "")?
+        return JobEvent { log: path, captions: if spec.target == "layers" { cues } else { [] }, done: true }
+    }
+    if spec.kind == "models" {
+        let rows: Vec<ModelList> = if spec.target == "zen" { [provider_catalog("zen")] } else { model_catalog() }
+        return JobEvent { catalog: rows, done: true }
+    }
     if spec.kind == "doctor" { return JobEvent { health: .Some(run_doctor()), done: true } }
     if spec.kind == "update" { return JobEvent { update: fetch_update()?, done: true } }
     if spec.kind == "shot" {
@@ -93,7 +104,8 @@ priv fn do_job(spec: JobSpec) -> JobEvent needs { std.sys.Env, std.sys.Fs, std.s
     let cut = p.clone()
     let log = ""
     resolve_media_lengths(mut cut)
-    let todo = shots_to_render(cut, spec.preview)
+    let graphics = !spec.deliveries.is_empty() && !spec.deliveries.any(|d| !d.graphics_only)
+    let todo: Vec<str> = if graphics { [] } else { shots_to_render(cut, spec.preview) }
     for n in 0..todo.len() {
         let .Some(ix) = find_shot_index(cut, todo[n]) else { continue }
         let s = cut.shots[ix].clone()
@@ -121,8 +133,11 @@ priv fn do_job(spec: JobSpec) -> JobEvent needs { std.sys.Env, std.sys.Fs, std.s
         log.push(if r.resolve_connected { "The timeline is open in DaVinci Resolve." } else { r.log })
         return JobEvent { exports: .Some(ex), log, done: true }
     }
+    if !spec.preview && !log.is_empty() { fail crimson_err("render_failed", log) }
     report(JobEvent { step: "Exporting" })
-    let (ex, export_log) = export_media(spec.root, spec.repo_root, cut, spec.aspect, true)?
+    let (ex, export_log) = if spec.deliveries.is_empty() {
+        export_media(spec.root, spec.repo_root, cut, spec.aspect, true)?
+    } else { export_versions(spec.root, spec.repo_root, cut, spec.deliveries, true)? }
     let (fcpxml, edl) = write_resolve_files(spec.root, cut)?
     ex.fcpxml_path = fcpxml
     ex.edl_path = edl

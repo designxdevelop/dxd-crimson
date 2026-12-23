@@ -1,0 +1,157 @@
+namespace dxd_crimson
+
+/// SubRip sidecars stay separate from the master. Visible Motion captions
+/// can also be handed off as editable cues using the same project clock.
+priv fn srt_clock(ms: u64) -> str {
+    let part = ms % 1000
+    let millis = if part < 10 { "00$part" } else if part < 100 { "0$part" } else { "$part" }
+    "${pad2(ms / 3600000)}:${pad2((ms / 60000) % 60)}:${pad2((ms / 1000) % 60)},$millis"
+}
+
+priv fn parse_srt_clock(stamp: str) -> u64 fails { CrimsonError } {
+    let invalid = crimson_err("bad_srt", "Use subtitle timecodes like 00:01:23,450.")
+    let values = stamp.trim().replace(",", ":").replace(".", ":").split(":")
+    if values.len() != 4 { fail invalid }
+    let h = std.num.parse_u64(values[0]) ?? 1000
+    let m = std.num.parse_u64(values[1]) ?? 60
+    let s = std.num.parse_u64(values[2]) ?? 60
+    let ms = std.num.parse_u64(values[3]) ?? 1000
+    if h > 999 || m > 59 || s > 59 || ms > 999 || values[3].len() != 3 { fail invalid }
+    h * 3600000 + m * 60000 + s * 1000 + ms
+}
+
+priv fn read_subrip(raw: str, duration: u64) -> Vec<Caption> fails { CrimsonError } {
+    let cues: Vec<Caption> = []
+    if raw.len() > 2_097_152 { fail crimson_err("bad_srt", "Choose an SRT file smaller than 2 MB.") }
+    for block in raw.trim().replace("\r\n", "\n").replace("\r", "\n").split("\n\n") {
+        let lines = block.trim().split("\n")
+        if lines.len() < 2 { continue }
+        let n: u64 = if lines[0].contains("-->") { 0 } else { 1 }
+        let span = lines[n].split("-->")
+        if span.len() != 2 { fail crimson_err("bad_srt", "A caption is missing its time range.") }
+        let start = parse_srt_clock(span[0])?
+        let end = std.num.min(duration, parse_srt_clock(span[1])?)
+        let text = ""
+        for i in n+1..lines.len() {
+            if !text.is_empty() { text.push("\n") }
+            text.push(lines[i].trim())
+        }
+        if end > start && !text.is_empty() { cues.push(Caption { start_ms: start, end_ms: end, text }) }
+    }
+    if cues.is_empty() { fail crimson_err("bad_srt", "No SRT cues fall inside the timeline.") }
+    cues
+}
+
+priv fn collect_captions(layer: std.json.Value, offset: u64, limit: u64, depth: u64, mut cues: Vec<Caption>) {
+    if depth > 24 || mcp_arg_bool(layer, "hidden", false) || offset >= limit { return }
+    let start = offset + std.num.min(limit - offset, mcp_arg_u64(layer, "start_ms", 0))
+    let length = mcp_arg_u64(layer, "duration_ms", 0)
+    let end = if length == 0 { limit } else { start + std.num.min(length, limit - start) }
+    if start >= end { return }
+    let kind = mcp_arg_str(layer, "type", "")
+    if kind == "group" && layer.get_view("layers") is .Some(children) {
+        for i in 0..children.len() {
+            if children.at_view(i) is .Some(child) { collect_captions(child, start, end, depth+1, mut cues) }
+        }
+    }
+    if kind == "caption" {
+        let text = mcp_arg_str(layer, "text", "").trim()
+        if !text.is_empty() { cues.push(Caption { start_ms: start, end_ms: end, text }) }
+    }
+}
+
+pub fn visible_captions(p: Project) -> Vec<Caption> {
+    let cues: Vec<Caption> = []
+    let duration = compute_timeline(p).total_ms
+    for layer in p.layers { collect_captions(layer, 0, duration, 0, mut cues) }
+    cues.sort_by(|a,b| a.start_ms.cmp(b.start_ms))
+    cues
+}
+
+pub fn add_caption_layers(mut p: Project, cues: Vec<Caption>) needs { std.sys.Clock } fails { CrimsonError } {
+    if cues.is_empty() || cues.len() > 1000 { fail crimson_err("bad_srt", "Use 1–1,000 captions per Motion group.") }
+    let w = std.json.Writer.new()
+    let stamp = now_ms()
+    w.begin_object()
+    w.field_str("type", "group")
+    w.field_str("id", "subtitles-$stamp")
+    w.field_str("name", "Captions")
+    w.field_u64("start_ms", 0)
+    w.field_u64("duration_ms", compute_timeline(p).total_ms)
+    w.key("layers")
+    w.begin_array()
+    for i in 0..cues.len() {
+        let c = cues[i]
+        w.begin_object()
+        w.field_str("id", "subtitle-$stamp-$i")
+        w.field_str("type", "caption")
+        w.field_str("text", c.text)
+        w.field_u64("start_ms", c.start_ms)
+        w.field_u64("duration_ms", c.end_ms - c.start_ms)
+        w.field_u64("x", 50)
+        w.field_u64("y", 83)
+        w.field_u64("width", 84)
+        w.field_u64("height", 20)
+        w.field_u64("fontSize", 4)
+        w.field_u64("weight", 650)
+        w.field_str("color", "#ffffff")
+        w.field_str("background", "#0c0c0ec0")
+        w.field_str("highlight", p.brand.primary_color)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    let group = try { std.json.Value.parse(w.finish())? } catch { _ => fail crimson_err("bad_srt", "Could not make caption layers.") }
+    p.layers.push(group)
+}
+
+priv fn subrip(cues: Vec<Caption>) -> str fails { CrimsonError } {
+    if cues.is_empty() { fail crimson_err("no_captions", "Add visible captions in Motion, import SRT, or transcribe the last export first.") }
+    let body = std.bytes.Bytes.new()
+    for i in 0..cues.len() {
+        let c = cues[i]
+        if c.start_ms >= c.end_ms { fail crimson_err("bad_srt", "Review the duration of cue ${i+1}.") }
+        let text = c.text.trim().replace("\r", "").replace("\n\n", "\n")
+        body.push_str("${i+1}\n${srt_clock(c.start_ms)} --> ${srt_clock(c.end_ms)}\n$text\n\n")
+    }
+    bytes_to_str_lossy(move body)
+}
+
+pub fn caption_export(root: str, p: Project, paid: bool, file: str) -> (str, Vec<Caption>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let dir = project_subdir(root, p.id, "exports")?
+    let duration = compute_timeline(p).total_ms
+    if duration == 0 { fail crimson_err("empty", "Add a video clip first.") }
+    let cues = if paid {
+        if !file.is_empty() { fail crimson_err("bad_srt", "Choose either import or transcription.") }
+        let video = p.exports.master_mp4
+        if video.is_empty() || !is_within_dir(video, dir) {
+            fail crimson_err("missing_export", "Export this project with audio first.")
+        }
+        zen_transcribe(video, p.provider.zen_caption_model, duration)?
+    } else if !file.is_empty() {
+        let raw = try {
+            if std.sys.Fs.stat(file)?.len > 2097152 { fail crimson_err("bad_srt", "Choose a subtitle file under 2 MB.") }
+            std.sys.Fs.read_text(file)?
+        } catch { _ => fail crimson_err("bad_srt", "Choose a readable UTF-8 SRT file under 2 MB.") }
+        read_subrip(raw, duration)?
+    } else { visible_captions(p) }
+    let path = std.path.join(dir, "${p.id}-captions-${now_ms()}.srt")
+    let text = subrip(cues)?
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+    } catch { _ => fail crimson_err("fs_error", "Could not write the SRT in $dir.") }
+    (path, cues)
+}
+
+test "SRT round trips nested clips and clamps the last cue to the edit" {
+    let srt = "1\r\n00:00:00,014 --> 00:00:01,000\r\nLine A\r\nLine B\r\n\r\n2\r\n00:00:01,052 --> 00:00:05,100\r\n剪辑"
+    let cues = read_subrip(srt, 4000)?
+    assert cues.len() == 2 && cues[1].end_ms == 4000
+    assert read_subrip(subrip(cues)?, 4000)? == cues
+    assert (try parse_srt_clock("00:72:00,001")).is_err()
+    let group = std.json.Value.parse(r#"{"type":"group","start_ms":25,"duration_ms":1200,"layers":[{"type":"caption","text":"Hello","start_ms":450,"duration_ms":1000},{"type":"caption","text":"Hidden","hidden":true}]}"#)?
+    let rows: Vec<Caption> = []
+    collect_captions(group, 0, 9000, 0, mut rows)
+    assert rows.len() == 1 && rows[0].start_ms == 475 && rows[0].end_ms == 1225
+}

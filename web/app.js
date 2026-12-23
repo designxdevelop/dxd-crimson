@@ -1,13 +1,12 @@
 'use strict';
 
-const DEFAULT_MODEL = 'anthropic/claude-sonnet-5-6';
+const DEFAULT_MODEL = ''; // Use the project's Director route unless a one-time CLI model is supplied.
 const KIND_CODE = { website: 'WEBSITE', gemini_image: 'IMAGE', gemini_veo: 'VIDEO', baku_3d: 'BAKU', blender_3d: 'BLENDER', title_card: 'TITLE', media: 'MEDIA' };
 const TEMPLATES = {
   baku_3d: ['product_turntable', 'title_monolith', 'device_showcase'],
   blender_3d: ['product_hero', 'title_card', 'image_card_3d'],
   title_card: ['title_card', 'title_accent', ...['slam', 'stack', 'rows', 'quote'].flatMap((look) => [look, `${look}_accent`])],
 };
-const SIZES = { '16:9': [1920, 1080], '9:16': [1080, 1920], '1:1': [1080, 1080] };
 const CHIPS = [
   ['Tighten pacing for 9:16 Reels', 'Tighten the pacing for 9:16 Reels: open on the strongest visual, keep every shot under two seconds, and cut anything that repeats.'],
   ['Write a Baku 3D hero shot', 'Write a Baku 3D hero shot for this project: pick the best Baku template, or write a custom Psychoscript, then set its prompt, headline and camera motion.'],
@@ -21,7 +20,7 @@ const store = {
   projectDraft: {}, // dotted path -> value not saved yet
   outputs: {},      // newest export paths reported by the server
   shotOut: {},      // shot id -> output_path of the last render
-  videoUrl: '', busy: null, rev: Date.now(), loadSeq: 0,
+  providers: [], opencodeReady: false, batchIndex: 0, busy: null, rev: Date.now(), loadSeq: 0,
 };
 
 /* ---------- helpers ---------- */
@@ -38,6 +37,10 @@ function h(tag, props = {}, ...children) {
 
 /** Turns any stored path holding assets/, renders/ or exports/ into a servable URL, or '' when it cannot be served. */
 function mediaUrl(projectId, pathStr) {
+  const frame = /(?:^|[\\/])exports[\\/]([^\\/]+)[\\/](frame-\d+\.png)$/.exec(pathStr || '');
+  if (projectId && frame && !frame[1].includes('..')) {
+    return projectPath(projectId, '/media/exports/' + encodeURIComponent(frame[1]) + '/' + frame[2] + '?t=' + store.rev);
+  }
   const m = /(?:^|[\\/])(assets|renders|exports)[\\/]([^\\/]+)$/.exec(String(pathStr || '').trim());
   if (!projectId || !m || m[2].includes('..')) return '';
   return `/api/projects/${encodeURIComponent(projectId)}/media/${m[1]}/${encodeURIComponent(m[2])}?t=${store.rev}`;
@@ -73,6 +76,20 @@ const savedShot = (id) => shots().find((s) => s.id === id);
 const viewShot = (id) => { const s = savedShot(id); return s && { ...s, ...store.shotDrafts[id] }; };
 const timing = (id) => store.timeline?.shots?.find((t) => t.id === id);
 const exportsNow = () => ({ ...store.project?.exports, ...store.outputs });
+function exportPaths() {
+  const x = exportsNow();
+  return [...new Set([x.master_mp4, ...(x.files || [])].filter(Boolean))];
+}
+function reshape(format, aspect) {
+  const [a, b] = aspect.split(':').map(Number);
+  const side = Math.min(format.width, format.height);
+  const even = n => Math.round(n * side / Math.min(a, b) / 2) * 2;
+  const width = even(a), height = even(b);
+  if (!(a > 0 && b > 0) || Math.min(width, height) < 64 || Math.max(width, height) > 8192 || width * height > 35389440) {
+    throw Error('That aspect would exceed the canvas limits. Choose a smaller canvas first.');
+  }
+  return { ...format, width, height, aspect };
+}
 const hasDrafts = () => Object.keys(store.shotDrafts).length + Object.keys(store.projectDraft).length > 0;
 
 function shotState(shot) {
@@ -89,7 +106,7 @@ function shotState(shot) {
 
 async function api(method, path, body) {
   const init = { method };
-  if (method === 'POST' || method === 'PUT') {
+  if ((method === 'POST' || method === 'PUT') && body !== undefined) {
     init.headers = { 'content-type': 'application/json' };
     init.body = JSON.stringify(body ?? {});
   }
@@ -111,7 +128,7 @@ const shotPath = (pid, sid, rest = '') => projectPath(pid, `/shots/${encodeURICo
 /** Takes a server response into the store, unless the user has moved to another project meanwhile. */
 function accept(pid, res) {
   if (store.project?.id !== pid || !res) return;
-  if (res.project?.shots) store.project = res.project;
+  if (res.project?.shots) { store.project = res.project; store.outputs = {}; }
   if (res.timeline) store.timeline = res.timeline;
   for (const k of ['master_mp4', 'contact_sheet', 'fcpxml_path', 'edl_path']) if (res[k]) store.outputs[k] = res[k];
   for (const id of Object.keys(store.shotDrafts)) if (!savedShot(id)) delete store.shotDrafts[id];
@@ -141,9 +158,14 @@ async function flush(pid) {
   }
   if (!Object.keys(store.projectDraft).length) return;
   const draft = store.projectDraft;
-  const body = structuredClone(store.project);
+  // Preserve settings and rendered assets changed by the Mac app or Director
+  // since this form was opened. Apply only the fields this form edited.
+  const { project: body } = await api('GET', projectPath(pid));
+  const oldAspect = body.format.aspect;
   for (const [path, value] of Object.entries(draft)) setPath(body, path, value);
-  if (draft['format.aspect']) [body.format.width, body.format.height] = SIZES[draft['format.aspect']];
+  if (draft['format.aspect'] && draft['format.aspect'] !== oldAspect) {
+    body.format = reshape(body.format, draft['format.aspect']);
+  }
   store.projectDraft = {};
   try {
     accept(pid, await api('PUT', projectPath(pid), body));
@@ -151,6 +173,17 @@ async function flush(pid) {
   } catch (e) {
     store.projectDraft = { ...draft, ...store.projectDraft };
     throw e;
+  }
+}
+
+// Rendering, planning and the built-in Director use the provider saved on the
+// server. Do not charge a different account than the one the user just saw.
+async function beforeGeneration(pid) {
+  const reviewed = JSON.stringify(store.project.provider);
+  await flush(pid);
+  await refetch(pid);
+  if (JSON.stringify(store.project.provider) !== reviewed) {
+    throw Error('The providers changed in another window. Review the updated models before retrying.');
   }
 }
 
@@ -223,6 +256,7 @@ function paint() {
   paintInspector();
   paintViewer();
   paintTimeline();
+  paintProvider();
 }
 
 function paintControls() {
@@ -235,7 +269,8 @@ function paintControls() {
   const select = $('project-select');
   select.replaceChildren(...store.projects.map((p) => h('option', { value: p.id }, p.name || p.id)));
   if (!store.projects.length) select.append(h('option', { value: '' }, 'No projects'));
-  select.disabled = !store.projects.length;
+  select.disabled = busy || !store.projects.length;
+  $('btn-new').disabled = busy;
   select.value = store.project?.id || '';
 }
 
@@ -250,7 +285,10 @@ function fill(form, valueOf) {
 
 function paintProjectForm() {
   const p = store.project;
-  $('format-readout').textContent = p ? `${p.format.aspect} ${p.format.fps}fps` : '';
+  $('format-readout').textContent = p ? `${p.format.width}×${p.format.height} · ${p.format.fps}fps` : '';
+  $('btn-canvas').textContent = p ? `Canvas · ${p.format.width} × ${p.format.height}` : 'Canvas…';
+  const count = p?.layers?.length || 0;
+  $('btn-layers').textContent = count ? `Motion · ${count} layer${count === 1 ? '' : 's'}` : 'Motion & layers…';
   $('brand-panel').hidden = !p;
   if (p) fill($('project-form'), (name) => (name in store.projectDraft ? store.projectDraft[name] : getPath(p, name)));
 }
@@ -292,6 +330,7 @@ function paintInspector() {
   form.elements.template.replaceChildren(...(TEMPLATES[shot.kind] || []).map((t) => new Option(t.replaceAll('_', ' '), t)));
   fill(form, (name) => shot[name]);
   for (const el of form.querySelectorAll('[data-for]')) el.hidden = !el.dataset.for.split(' ').includes(shot.kind);
+  if (shot.kind === 'gemini_veo') paintFirstFrame(shot);
   const [state, label] = shotState(shot);
   $('inspector-id').textContent = shot.id;
   $('inspector-status').textContent = label;
@@ -300,6 +339,34 @@ function paintInspector() {
   $('shot-error').textContent = shot.last_error || '';
   const t = timing(shot.id);
   $('shot-tc').textContent = t ? `${t.start_tc} to ${t.end_tc}, ${t.frames} frames` : '';
+}
+
+function paintFirstFrame(shot) {
+  const select = $('video-reference');
+  const refs = new Map([['', 'None · Text to video']]);
+  const asset = (path, name) => {
+    if (!/\.(png|jpe?g|webp)$/i.test(path || '') || refs.has(path)) return;
+    const local = path.replaceAll('\\', '/');
+    if (!/^(assets|renders)\//.test(local) && !local.includes('/' + store.project.id + '/assets/') &&
+        !local.includes('/' + store.project.id + '/renders/')) return;
+    refs.set(path, name || local.split('/').at(-1));
+  };
+  for (const clip of shots()) if (clip.id !== shot.id) asset(viewShot(clip.id).image_path, clip.name);
+  function images(layers) {
+    for (const layer of layers || []) {
+      if (layer.type === 'image') asset(layer.path, layer.name);
+      if (Array.isArray(layer.layers)) images(layer.layers);
+    }
+  }
+  images(store.project.layers);
+  asset(savedShot(shot.id).image_path);
+  if (shot.image_path && !refs.has(shot.image_path)) refs.set(shot.image_path, shot.image_path.split(/[\\/]/).at(-1));
+  const signature = JSON.stringify([...refs]);
+  if (select.dataset.options !== signature) {
+    select.replaceChildren(...[...refs].map(([path, name]) => h('option', { value: path, title: path }, name)));
+    select.dataset.options = signature;
+  }
+  select.value = shot.image_path || '';
 }
 
 function slate(shot, note) {
@@ -315,8 +382,8 @@ function slate(shot, note) {
 
 /** What the stage shows: candidate paths, newest first, and the text used when none can be played. */
 function stageContent() {
-  if (store.tab === 'master') return { paths: [exportsNow().master_mp4], empty: 'No master yet. Assemble MP4 joins the rendered shots.' };
-  if (store.tab === 'sheet') return { paths: [exportsNow().contact_sheet], empty: 'No contact sheet yet. Assemble MP4 creates one.' };
+  if (store.tab === 'master') return { paths: [exportPaths()[store.batchIndex] || exportsNow().master_mp4], empty: 'Use Export to make your first video or image sequence.' };
+  if (store.tab === 'sheet') return { paths: [exportsNow().contact_sheet], empty: 'Your contact sheet will appear after export.' };
   const shot = viewShot(store.shotId);
   if (!shot) return { paths: [], empty: 'Add a shot to see it here.' };
   return { shot, paths: [store.shotOut[shot.id], shot.video_path, shot.image_path] };
@@ -359,10 +426,10 @@ function paintViewer() {
   if (stage.dataset.key === key) return; // keeps a playing video running through repaints
   stage.dataset.key = key;
   if (!url) { stage.replaceChildren(fallback('Not rendered yet')); return; }
-  const onerror = () => stage.replaceChildren(shot ? slate(shot, 'File could not be loaded') : h('p', { className: 'empty' }, 'File could not be loaded. Assemble again to replace it.'));
+  const onerror = () => stage.replaceChildren(shot ? slate(shot, 'File could not be loaded') : h('p', { className: 'empty' }, 'This browser could not preview the file. Download it to open it on your Mac.'));
   stage.replaceChildren(isVideo(path)
     ? loadVideo(h('video', { controls: true, playsInline: true, onerror, ontimeupdate: paintPlayhead }), url)
-    : h('img', { src: url, alt: shot ? `Render of ${shot.name}` : 'Contact sheet', onerror }));
+    : h('img', { src: url, alt: shot ? `Render of ${shot.name}` : store.tab === 'master' ? 'First frame of PNG sequence' : 'Contact sheet', onerror }));
 }
 
 function loadVideo(video, url) {
@@ -372,9 +439,23 @@ function loadVideo(video, url) {
 
 function paintDownloads(pid) {
   const x = exportsNow();
-  const links = [['MP4', x.master_mp4], ['FCPXML', x.fcpxml_path], ['EDL', x.edl_path]]
+  const files = exportPaths();
+  if (store.batchIndex >= files.length) store.batchIndex = 0;
+  const path = files[store.batchIndex] || '';
+  const sequence = isImage(path);
+  const format = sequence ? 'First PNG' : /\.mov$/i.test(path) ? 'MOV' : 'MP4';
+  const links = [[format, path], ['FCPXML', x.fcpxml_path], ['EDL', x.edl_path]]
     .map(([label, path]) => [label, path, mediaUrl(pid, path)]).filter(([, , url]) => url)
     .map(([label, path, url]) => h('a', { href: url, download: path.split(/[\\/]/).pop() }, label));
+  if (files.length > 1) {
+    const picker = h('select', { 'aria-label': 'Export to preview and download' },
+      ...files.map((file, i) => h('option', { value: String(i) }, (i + 1) + '. ' +
+        (isImage(file) ? file.split('/').at(-2) + ' (PNG)' : file.split('/').at(-1)))));
+    picker.value = String(store.batchIndex);
+    picker.onchange = () => { store.batchIndex = Number(picker.value); paintViewer(); };
+    links.unshift(picker);
+  }
+  if (sequence) links.push(h('span', { className: 'sequence' }, 'PNG sequence on this Mac', h('code', {}, path.slice(0, path.lastIndexOf('/')))));
   $('downloads').replaceChildren(...links);
 }
 
@@ -445,8 +526,11 @@ async function loadProjects() {
 }
 
 function openProject(res) {
-  Object.assign(store, { project: res.project, timeline: res.timeline || null, shotId: res.project.shots?.[0]?.id || '', shotDrafts: {}, projectDraft: {}, outputs: {}, shotOut: {}, rev: Date.now() });
+  Object.assign(store, { project: res.project, timeline: res.timeline || null, shotId: res.project.shots?.[0]?.id || '', shotDrafts: {}, projectDraft: {}, outputs: {}, shotOut: {}, batchIndex: 0, rev: Date.now() });
   history.replaceState(null, '', `#${encodeURIComponent(res.project.id)}`);
+  $('director-form').reset();
+  $('director-form').elements.model.setCustomValidity('');
+  $('plan-form').elements.via.value = 'provider';
   $('transcript').replaceChildren(h('p', { className: 'dim' }, 'Ask for changes to pacing, copy, or shots. The Director works on the open project.'));
   if (store.tab !== 'console') store.tab = 'shot';
   paint();
@@ -526,7 +610,7 @@ const renderShot = () => {
   const form = $('shot-form');
   if (!form.reportValidity()) return;
   return job(`Render ${viewShot(id).name}`, async (pid) => {
-    await flush(pid);
+    await beforeGeneration(pid);
     const res = await api('POST', shotPath(pid, id, '/render'), { preview: $('preview-quality').checked });
     if (store.project?.id === pid) {
       store.rev = Date.now();
@@ -541,25 +625,248 @@ const renderShot = () => {
 function newMedia(pid) {
   if (store.project?.id !== pid) return;
   store.rev = Date.now();
+  store.batchIndex = 0;
   store.shotOut = {};
 }
 
 const renderAll = () => job('Render all shots', async (pid) => {
-  await flush(pid);
+  await beforeGeneration(pid);
   const res = await api('POST', projectPath(pid, '/render-all'), { preview: $('preview-quality').checked });
   newMedia(pid);
   if (res.master_mp4 && store.project?.id === pid) store.tab = 'master';
   finish(pid, res, 'Render all', res.master_mp4 && 'Some shots failed to render, so the master is incomplete.');
 }, { poll: true });
 
-const assemble = (aspect) => job('Assemble MP4', async (pid) => {
-  await flush(pid);
-  const res = await api('POST', projectPath(pid, '/assemble'), aspect ? { aspect } : {});
-  newMedia(pid);
-  if (res.ok !== false && res.master_mp4 && store.project?.id === pid) store.tab = 'master';
-  finish(pid, res, 'Assemble');
-  await refetch(pid);
-});
+/* ---------- shared Motion, output, canvas and provider panels ---------- */
+
+// The browser hosts the Mac editor's local panels in same-origin iframes. A
+// preview asks for a project clip by ID, never an arbitrary filesystem path.
+let panel = null;
+function closePanel() {
+  if (!panel) return;
+  clearTimeout(panel.timeout);
+  panel.frame.remove();
+  panel = null;
+  $('dlg-editor').close();
+}
+
+function showPanel(kind) {
+  if (panel || store.busy || !store.project) return;
+  const motion = kind === 'motion';
+  const name = { canvas: 'Canvas size', output: 'Export', providers: 'Providers', motion: 'Motion & layers' }[kind];
+  const video = $('stage').querySelector('video');
+  const cursorMS = Math.round((video?.currentTime || 0) * 1000);
+  if (video && !video.paused) video.pause();
+  return job(name, async pid => {
+    await flush(pid);
+    const fresh = await api('GET', projectPath(pid));
+    accept(pid, fresh);
+    const estimate = kind === 'output' ? await api('GET', projectPath(pid, '/estimate')) : {};
+    if (store.project?.id !== pid) return;
+    const { project, timeline } = fresh;
+    const master = store.tab === 'master' && video;
+    const clip = master
+      ? timeline?.shots.find(t => t.start_ms <= cursorMS && t.end_ms > cursorMS) || timeline?.shots.at(-1)
+      : timing(store.shotId);
+    const headMS = master ? cursorMS : (clip?.start_ms || 0) + (store.tab === 'shot' ? cursorMS : 0);
+    const frame = h('iframe', { src: motion ? '/motion/index.html' : '/output/index.html', title: name });
+    const dialog = $('dlg-editor');
+    dialog.className = kind;
+    dialog.setAttribute('aria-label', name);
+    $('panel-error').hidden = true;
+    const p = panel = { pid, frame, kind, payload: { project, timeline, kind, selectedId: clip?.id || store.shotId, headMS,
+      native: false, busy: false, providers: store.providers, opencodeReady: store.opencodeReady, ...estimate } };
+    p.timeout = setTimeout(() => panelError(p, 'This editor did not load. Press Escape to close it and try again.'), 8000);
+    dialog.append(frame);
+    dialog.showModal();
+    frame.focus();
+  });
+}
+
+function editorAPI(p) {
+  const child = p.frame.contentWindow;
+  return p.kind === 'motion' ? child.CrimsonMotion : child.CrimsonOutput;
+}
+function panelError(p, message) {
+  if (p !== panel) return;
+  if (p.ready && editorAPI(p)?.receive) editorAPI(p).receive({ type: 'error', error: message });
+  else {
+    $('panel-error').replaceChildren(h('button', {
+      type: 'button', onclick: () => { if (p.ready) $('panel-error').hidden = true; else closePanel(); },
+    }, p.ready ? 'Dismiss' : 'Close'), message);
+    $('panel-error').hidden = false;
+  }
+}
+
+async function importImage(file) {
+  if (file.size > 24 * 1024 * 1024) throw Error('Choose an image under 24 MB.');
+  const url = URL.createObjectURL(file);
+  try {
+    const image = new Image();
+    image.src = url;
+    await image.decode();
+    const canvas = document.createElement('canvas');
+    const width = image.naturalWidth, height = image.naturalHeight;
+    if (!width || !height) throw Error('The image has no dimensions.');
+    const scale = Math.min(1, 4096 / Math.max(width, height));
+    canvas.width = Math.max(1, Math.round(width * scale));
+    canvas.height = Math.max(1, Math.round(height * scale));
+    canvas.getContext('2d').drawImage(image, 0, 0, canvas.width, canvas.height);
+    const png = canvas.toDataURL('image/png').split(',')[1];
+    if (!png || png.length > 12000000) throw Error('Choose a smaller image. The PNG must be under 9 MB.');
+    return { png, width: canvas.width, height: canvas.height, name: file.name };
+  } finally { URL.revokeObjectURL(url); }
+}
+
+async function panelMessage(event) {
+  const p = panel;
+  if (!p || event.origin !== location.origin || event.source !== p.frame.contentWindow) return;
+  const msg = event.data;
+  if (!msg || p.pid !== store.project?.id) return;
+  const host = editorAPI(p);
+  if (msg.type === 'ready') {
+    if (p.ready) return;
+    clearTimeout(p.timeout);
+    $('panel-error').hidden = true;
+    host.open(structuredClone(p.payload));
+    p.ready = true;
+    return;
+  }
+  if (msg.type === 'cancel') { if (!store.busy) closePanel(); return; }
+  if (!p.ready) return;
+  // Model discovery may contact external providers. Run only on demand, and
+  // keep both the requested model list and its errors in this panel instance.
+  if (p.kind === 'providers' && msg.type === 'models') {
+    if (p.findingModels) return;
+    p.findingModels = true;
+    let rows = [], error = '';
+    try {
+      const result = await api('POST', '/api/models');
+      if (!Array.isArray(result)) throw Error('The server did not return a model list.');
+      rows = result;
+    } catch (e) { error = e.message; }
+    finally { p.findingModels = false; }
+    if (p === panel) host.onModels(rows, error);
+    return;
+  }
+  if (p.kind === 'motion' && msg.type === 'preview') {
+    let result;
+    try { result = await api('POST', projectPath(p.pid, '/preview'), msg); }
+    catch (e) { result = { error: e.message }; }
+    if (p === panel) host.receive({ ...result, type: 'preview', id: msg.id });
+    return;
+  }
+  if (p.kind === 'motion' && msg.type === 'pickImage') {
+    $('motion-image').value = '';
+    $('motion-image').click();
+    return;
+  }
+
+  // Persist only the fields owned by this panel. A concurrently finished
+  // render or a change in another panel stays on disk.
+  if (store.busy) return;
+  if (p.kind === 'output' && msg.type === 'resolve') { closePanel(); $('dlg-resolve').showModal(); return; }
+  if (p.kind === 'output' && ['last', 'sheet'].includes(msg.type)) {
+    closePanel();
+    $(msg.type === 'last' ? 'tab-master' : 'tab-sheet').click();
+    return;
+  }
+  const exporting = p.kind === 'output' && ['export', 'draft'].includes(msg.type);
+  const saved = await job(exporting ? 'Export' : 'Save changes', async pid => {
+    const { project } = await api('GET', projectPath(pid));
+    if (p.kind === 'motion' && msg.type === 'apply') {
+      const old = p.payload.project;
+      const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+      if (!same(project.layers, old.layers)) throw Error('The layers changed elsewhere. Reopen Motion to edit the latest version.');
+      project.layers = msg.layers;
+      for (const [id, edit] of Object.entries(msg.motions || {})) {
+        const before = old.shots.find(c => c.id === id);
+        const shot = project.shots.find(c => c.id === id);
+        if (!before || !shot || !same(shot.motion, before.motion) || shot.motion_offset_ms !== before.motion_offset_ms) {
+          throw Error('The clip changed elsewhere. Reopen Motion to edit the latest version.');
+        }
+        shot.motion = edit;
+      }
+    } else if (p.kind === 'canvas' && msg.type === 'canvas') {
+      const { width, height, fps } = msg;
+      if (![width, height].every(n => Number.isInteger(n) && n >= 64 && n <= 8192 && n % 2 === 0) ||
+          width * height > 35389440 || !Number.isInteger(fps) || fps < 1 || fps > 240) {
+        throw Error('Choose even dimensions up to 8192 × 4320 and 1–240 frames per second.');
+      }
+      const gcd = (a, b) => b ? gcd(b, a % b) : a;
+      const n = gcd(width, height);
+      const aspect = width * 9 === height * 21 ? '21:9' : (width / n) + ':' + (height / n);
+      project.format = { ...project.format, width, height, fps, aspect };
+    } else if (p.kind === 'providers' && msg.type === 'providers') {
+      if (JSON.stringify(project.provider) !== JSON.stringify(p.payload.project.provider)) {
+        throw Error('The models changed elsewhere. Reopen Providers to review the new settings.');
+      }
+      project.provider = msg.provider;
+    } else if (p.kind === 'output' && (msg.type === 'save' || exporting)) {
+      if (exporting && (project.updated_at_ms !== p.payload.project.updated_at_ms ||
+          JSON.stringify(project.provider) !== JSON.stringify(p.payload.project.provider))) {
+        throw Error('The project changed elsewhere. Reopen Export to review the new estimate.');
+      }
+      project.delivery = msg.delivery;
+      project.presets = msg.presets;
+    } else throw Error('Unrecognized editor action.');
+    accept(pid, await api('PUT', projectPath(pid), project));
+    closePanel();
+    if (p.kind === 'providers') {
+      const override = $('director-form').elements.model;
+      override.value = '';
+      override.setCustomValidity('');
+      $('plan-form').elements.via.value = 'provider';
+      paintProvider();
+    }
+    if (p.kind === 'motion') {
+      const clip = store.timeline?.shots?.find(t => msg.headMS >= t.start_ms && msg.headMS < t.end_ms);
+      if (clip) select(clip.id);
+    }
+    if (p.kind === 'canvas') await loadProjects();
+    if (exporting) {
+      const deliveries = msg.deliveries?.length ? msg.deliveries : [msg.delivery];
+      const res = await api('POST', projectPath(pid, '/assemble'), { deliveries, preview: msg.type === 'draft', make: true });
+      newMedia(pid);
+      if (res.ok !== false && res.master_mp4) store.tab = 'master';
+      finish(pid, res, 'Export');
+      await refetch(pid);
+    }
+  });
+  if (!saved && p === panel) panelError(p, $('status-text').textContent);
+}
+
+function wirePanels() {
+  addEventListener('message', event => {
+    const p = panel;
+    panelMessage(event).catch(err => { if (p) panelError(p, err.message); });
+  });
+  $('dlg-editor').addEventListener('cancel', e => {
+    e.preventDefault();
+    if (!panel || store.busy) return;
+    const api = editorAPI(panel);
+    if (panel.ready && api?.cancel) api.cancel();
+    else closePanel();
+  });
+  $('motion-image').addEventListener('cancel', () => {
+    if (panel?.kind === 'motion') editorAPI(panel).receive({ type: 'pickImage', path: '' });
+  });
+  $('motion-image').addEventListener('change', async e => {
+    const p = panel;
+    const file = e.target.files?.[0];
+    if (p?.kind !== 'motion' || !file) return;
+    try {
+      const { png, width, height, name } = await importImage(file);
+      if (panel !== p) return;
+      const image = await api('POST', projectPath(p.pid, '/motion-image'), { png });
+      if (panel === p) editorAPI(p).receive({ type: 'pickImage', path: image.path, width, height, name });
+    } catch (err) { panelError(p, err.message); }
+  });
+  $('btn-assemble').onclick = $('btn-assemble-variant').onclick = () => showPanel('output');
+  $('btn-motion').onclick = $('btn-layers').onclick = () => showPanel('motion');
+  $('btn-canvas').onclick = $('btn-resize').onclick = () => showPanel('canvas');
+  $('btn-providers').onclick = $('btn-project-providers').onclick = () => showPanel('providers');
+}
 
 const syncResolve = (body) => job('Sync Resolve', async (pid) => {
   await flush(pid);
@@ -573,7 +880,8 @@ const syncResolve = (body) => job('Sync Resolve', async (pid) => {
 });
 
 const plan = (body) => job('AI Plan', async (pid) => {
-  await flush(pid);
+  if (body.via === 'template') await flush(pid);
+  else await beforeGeneration(pid);
   const res = await api('POST', projectPath(pid, '/plan'), body);
   newMedia(pid);
   finish(pid, res, 'AI Plan');
@@ -588,26 +896,85 @@ function turn(who, text, { log: detail, error } = {}) {
 
 async function direct(prompt, model) {
   turn('You', prompt);
+  const label = model || directorName();
   let answered = false;
-  const done = await job('OpenCode Director', async (pid) => {
-    await flush(pid);
+  const done = await job('Director', async (pid) => {
+    if (model) await flush(pid);
+    else await beforeGeneration(pid);
     const res = await api('POST', projectPath(pid, '/opencode'), { prompt, model });
     const { text, tools } = readOpencode(res.output);
     const failed = res.ok === false;
     if (store.project?.id === pid) {
-      turn(model, text || (failed ? 'OpenCode failed without output.' : 'Finished without a written reply.'), { log: [...tools, res.log].filter(Boolean).join('\n'), error: failed });
+      turn(res.model || label, text || (failed ? 'The Director failed without output.' : 'Finished without a written reply.'), { log: [...tools, res.log].filter(Boolean).join('\n'), error: failed });
       answered = true;
     }
-    log('OpenCode Director', [text, ...tools, res.log].filter(Boolean).join('\n'), failed);
+    log('Director', [text, ...tools, res.log].filter(Boolean).join('\n'), failed);
     newMedia(pid);
     await refetch(pid); // the Director may have edited shots through MCP
-    if (failed) throw Object.assign(new Error('OpenCode Director failed. See the console for the output.'), { logged: true });
+    if (failed) throw Object.assign(new Error('Director failed. See the console for the output.'), { logged: true });
   });
-  if (!done && !answered) turn(model, $('status-text').textContent, { error: true });
+  if (!done && !answered) turn(label, $('status-text').textContent, { error: true });
   return done;
 }
 
 /* ---------- doctor ---------- */
+
+function directorRoute() {
+  const settings = store.project?.provider || {};
+  return settings.director?.trim() || (!settings.active || settings.active === 'gemini' ? 'opencode' : settings.active);
+}
+const providerName = id => store.providers.find(p => p.id === id)?.name ||
+  ({ zen: 'OpenCode Zen', gemini: 'Google Gemini', openai: 'OpenAI', anthropic: 'Anthropic', opencode: 'OpenCode CLI' })[id] || id;
+function directorName() {
+  return providerName(directorRoute());
+}
+
+function mediaProvider(kind, image, settings) {
+  const video = kind === 'gemini_veo';
+  const id = (video ? (image && settings.image_video) || settings.videos : settings.images) || 'gemini';
+  const selected = video && image && settings.image_video ? settings.image_video_model : '';
+  const name = selected || settings[id + (video ? '_video_model' : '_image_model')];
+  return { id, name, label: providerName(id) + (name ? ' · ' + name : '') };
+}
+
+function paintMediaProvider() {
+  const shot = viewShot(store.shotId);
+  const note = $('shot-provider');
+  note.hidden = !['gemini_veo', 'gemini_image'].includes(shot?.kind);
+  if (note.hidden) return;
+  const route = mediaProvider(shot.kind, shot.image_path, store.project.provider || {});
+  const info = store.providers.find(provider => provider.id === route.id);
+  const missing = info && info.status !== 'ready';
+  const use = shot.kind === 'gemini_image' ? 'Image' : shot.image_path ? 'Image to video' : 'Text to video';
+  note.classList.toggle('warn', Boolean(missing));
+  note.textContent = use + ' · ' + route.label + '. ' + (missing
+    ? 'Add this key in Mac Settings or configure it on the Studio server.'
+    : 'Provider charges may apply, even at preview quality.');
+}
+
+function paintProvider() {
+  const settings = store.project?.provider || {};
+  const id = settings.active || 'gemini';
+  const info = store.providers.find(provider => provider.id === id);
+  const el = $('active-provider');
+  el.hidden = !store.project;
+  el.className = 'pill ' + (info?.status === 'ready' ? 'ok' : 'warn');
+  el.textContent = 'Planner · ' + providerName(id) + (!info || info.status === 'ready' ? '' : ' · key needed');
+  el.title = ['Planner · ' + providerName(id), 'Director · ' + directorName(),
+    'Images · ' + mediaProvider('gemini_image', false, settings).label,
+    'Text to video · ' + mediaProvider('gemini_veo', false, settings).label,
+    'Image to video · ' + mediaProvider('gemini_veo', true, settings).label,
+    'Voices · ' + providerName(settings.voices || 'gemini'),
+    settings.zen_caption_model && 'Captions · OpenCode Zen · ' + settings.zen_caption_model].filter(Boolean).join('\n');
+  paintMediaProvider();
+  $('plan-form').elements.via.options[0].textContent = info?.name || 'Selected provider';
+  const override = $('director-form').elements.model;
+  override.placeholder = 'Use ' + directorName();
+  $('director-default').textContent = override.value.trim()
+    ? 'This request will use the OpenCode CLI override.'
+    : directorRoute() === 'opencode' ? 'Director uses the project’s OpenCode CLI model.'
+      : 'Director uses ' + directorName() + '. Provider charges may apply.';
+}
 
 async function loadHealth() {
   const pill = (label, state, title) => h('li', { className: `pill ${state}`, title }, label);
@@ -618,13 +985,10 @@ async function loadHealth() {
       ...Object.entries(names).map(([id, label]) => {
         const t = tools[id] || {};
         return pill(t.available ? label : `${label} missing`, t.available ? 'ok' : 'warn', [t.detail, t.path].filter(Boolean).join('\n') || 'Not found');
-      }),
-      pill(tools.gemini_configured ? 'Gemini key' : 'Gemini key missing', tools.gemini_configured ? 'ok' : 'warn', tools.gemini_configured ? 'Gemini API key found' : 'Set a Gemini API key and restart Crimson'));
-    const gemini = providers.find((p) => p.id === 'gemini');
-    const active = gemini?.status === 'ready';
-    $('provider-gemini').className = `pill ${active ? 'ok' : 'warn'}`;
-    $('provider-gemini').textContent = active ? 'Google Gemini active' : 'Google Gemini needs a key';
-    $('provider-gemini').title = gemini?.name || '';
+      }));
+    store.providers = providers;
+    store.opencodeReady = Boolean(tools.opencode?.available);
+    paintProvider();
   } catch (e) {
     $('doctor').replaceChildren(pill('Server offline', 'warn', e.message));
     log('Doctor', e.message, true);
@@ -671,8 +1035,7 @@ function wire() {
     $('dlg-plan').showModal();
   };
   $('btn-render-all').onclick = renderAll;
-  $('btn-assemble').onclick = () => assemble();
-  $('btn-assemble-variant').onclick = () => assemble($('assemble-aspect').value);
+  wirePanels();
   $('btn-resolve').onclick = () => $('dlg-resolve').showModal();
   $('btn-render-shot').onclick = renderShot;
   $('btn-add-shot').onclick = () => job('Add shot', async (pid) => {
@@ -686,6 +1049,26 @@ function wire() {
   $('project-form').onsubmit = (e) => { e.preventDefault(); job('Save project', flush); };
   $('shot-form').oninput = onShotInput;
   $('shot-form').onsubmit = (e) => { e.preventDefault(); job('Save shot', flush); };
+  $('video-reference').onchange = e => {
+    const input = $('shot-form').elements.image_path;
+    input.value = e.target.value;
+    onShotInput({ target: input });
+  };
+  $('btn-first-frame').onclick = () => {
+    $('first-frame-file').value = '';
+    $('first-frame-file').click();
+  };
+  $('first-frame-file').onchange = e => {
+    const file = e.target.files?.[0];
+    const id = store.shotId;
+    if (!file || viewShot(id)?.kind !== 'gemini_veo') return;
+    job('Import first frame', async pid => {
+      const { png } = await importImage(file);
+      const image = await api('POST', projectPath(pid, '/motion-image'), { png });
+      if (pid !== store.project?.id || viewShot(id)?.kind !== 'gemini_veo') return;
+      (store.shotDrafts[id] ??= {}).image_path = image.path;
+    });
+  };
 
   $('new-form').onsubmit = async (e) => {
     e.preventDefault();
@@ -741,14 +1124,28 @@ function wire() {
   $('btn-director').onclick = () => toggleDirector(drawer.inert);
   $('btn-director-close').onclick = () => toggleDirector(false);
   const directorForm = $('director-form');
+  directorForm.elements.model.addEventListener('input', paintProvider);
+  const input = directorForm.elements.model;
+  input.autocomplete = 'off';
+  input.spellcheck = false;
+  input.addEventListener('input', () => {
+    const value = input.value.trim();
+    const segments = value.split(/[\/:#]/);
+    const valid = !value || (value.length <= 192 && !value.includes('sk-') &&
+      segments.every(s => !['.', '..'].includes(s) && /^(?!oc_|sk_|AIza|-)[\w.-]{1,160}$/.test(s)));
+    input.setCustomValidity(valid ? '' : 'Enter a model ID. Manage credentials in the Mac app’s Settings.');
+  });
   directorForm.elements.model.value = DEFAULT_MODEL;
   $('chips').append(...CHIPS.map(([label, prompt]) => h('button', { type: 'button', onclick: () => { directorForm.elements.prompt.value = prompt; directorForm.elements.prompt.focus(); } }, label)));
   directorForm.onsubmit = async (e) => {
     e.preventDefault();
     const { prompt, model } = formBody(directorForm);
-    directorForm.reset(); // also clears the required-field error state
-    directorForm.elements.model.value = model;
-    if (!(await direct(prompt, model.trim())) && !directorForm.elements.prompt.value) directorForm.elements.prompt.value = prompt;
+    directorForm.reset();
+    if (!(await direct(prompt, model.trim())) && !directorForm.elements.prompt.value) {
+      directorForm.elements.prompt.value = prompt;
+      directorForm.elements.model.value = model;
+      paintProvider();
+    }
   };
   directorForm.elements.prompt.onkeydown = (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); if (!store.busy) directorForm.requestSubmit(); } };
 
@@ -757,7 +1154,7 @@ function wire() {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') { e.preventDefault(); if (hasDrafts()) job('Save edits', flush); }
   });
   addEventListener('resize', paintTimeline);
-  addEventListener('beforeunload', (e) => { if (hasDrafts() || store.busy) e.preventDefault(); });
+  addEventListener('beforeunload', (e) => { if (hasDrafts() || store.busy || panel) e.preventDefault(); });
 }
 
 async function boot() {

@@ -1,0 +1,210 @@
+namespace dxd_crimson
+
+/// A .crimson package is a single-project workspace. Older project folders can
+/// still be opened in place, including from their project.json in Finder.
+pub struct RecentProject {
+    pub path: str,
+    pub info: ProjectSummary,
+}
+
+@derive(std.Json)
+priv struct DocumentRequest { action: str, path: str, name: str }
+
+priv fn document_request(action: str, path: str, name: str) needs { Av } {
+    let req = DocumentRequest { action: action.clone(), path: path.clone(), name: name.clone() }
+    let _ = Av.document(std.bytes.of_str(std.json.encode(req)))
+}
+
+pub fn is_document(path: str) -> bool {
+    let name = std.path.file_name(path) ?? ""
+    name.len() > 8 && std.text.lower(name).ends_with(".crimson")
+}
+
+priv fn document_location(path: str) -> (str, str) needs { std.sys.Fs } fails { CrimsonError } {
+    if is_document(path) {
+        let infos = list_projects(path)?
+        if infos.len() != 1 { fail crimson_err("invalid_document", "This package must contain one readable Crimson project.") }
+        return (path.clone(), infos[0].id.clone())
+    }
+    let folder = if path.ends_with("/project.json") { std.path.parent(path) ?? "" } else { path.clone() }
+    let parent = std.path.parent(folder) ?? ""
+    let id = std.path.file_name(folder) ?? ""
+    let root = std.path.parent(parent) ?? ""
+    if !parent.ends_with("/projects") || root.is_empty() || !is_safe_segment(id) {
+        fail crimson_err("invalid_document", "Choose a .crimson package or a project folder in a Crimson workspace.")
+    }
+    (root, id)
+}
+
+priv fn recent_paths() -> Vec<str> needs { Av } {
+    let room: u64 = 16384
+    while room <= 8388608 {
+        let raw: buf<u8> = std.buf.filled<u8>(room, 0u8)
+        let n = {
+            let dst = std.buf.slice_u8_mut(mut raw, 0, room)
+            Av.recent(mut dst)
+        }
+        if n <= room {
+            let bytes = std.buf.slice_u8(raw, 0, n)
+            let json = std.text.from_utf8_slice(bytes) ?? "[]"
+            return std.json.decode<Vec<str>>(json) ?? []
+        }
+        room = n
+    }
+    []
+}
+
+priv fn add_recent(mut items: Vec<RecentProject>, path: str, info: ProjectSummary) {
+    if items.len() >= 60 || items.any(|r| r.path == path) { return }
+    items.push(RecentProject { path: path.clone(), info: info.clone() })
+}
+
+priv fn gather_recent(workspace: str, recent: [str]) -> Vec<RecentProject> needs { std.sys.Fs } {
+    let items: Vec<RecentProject> = []
+    for path in recent {
+        if items.len() >= 60 { break }
+        if (try document_location(path)) is .Ok(pair) {
+            let (root, id) = pair
+            if (try load_project(root, id)) is .Ok(p) {
+                let loc = if is_document(root) { root.clone() } else { project_dir(root, id) ?? path.clone() }
+                add_recent(mut items, loc, summarize_project(p))
+            }
+        }
+    }
+    let roots: Vec<str> = [workspace.clone()]
+    if workspace.ends_with("/Movies/Crimson") { roots.push("$workspace Preview") }
+    for root in roots {
+        let all = list_projects(root) ?? []
+        if is_document(root) && all.len() == 1 { add_recent(mut items, root, all[0]); continue }
+        for p in all {
+            let path = project_dir(root, p.id) ?? ""
+            if !path.is_empty() { add_recent(mut items, path, p) }
+        }
+    }
+    items
+}
+
+pub fn refresh_home(mut s: Studio) needs { std.sys.Fs, std.sys.Clock, Av } {
+    let paths = recent_paths()
+    s.recents = gather_recent(s.workspace, paths)
+    s.wall_ms = now_ms()
+}
+
+/// No document is created or chosen until the user requests one.
+pub fn home_studio(workspace: str, repo: str) -> Studio needs { std.sys.Fs } {
+    let p = Project { id: "", name: "Crimson", provider: model_defaults(workspace) }
+    let s = new_studio(workspace, repo, move p)
+    s.home = true
+    s
+}
+
+priv fn new_document(s: Studio, path: str, duplicate: bool) -> Project needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    if !is_document(path) || !path.starts_with("/") || (duplicate && s.home) {
+        fail crimson_err("invalid_document", "Give the new project a .crimson filename.")
+    }
+    let file = std.path.file_name(path) ?? ""
+    let name = file[0..file.len() - 8].trim()
+    if name.is_empty() { fail crimson_err("invalid_document", "Give the project a name.") }
+    // A save sheet is asynchronous. Even after a successful picker validation
+    // creating the directory must still fail if somebody else got there first.
+    try { std.sys.Fs.create_dir(path)? } catch {
+        _ => fail crimson_err("not_created", "Could not create $file. Choose an unused name in a writable folder."),
+    }
+    if duplicate { return duplicate_document(s.root, s.p.id, path, name)? }
+    let id = slugify(name)
+    let p = Project { id: if is_safe_segment(id) { id } else { "project" }, name,
+        provider: model_defaults(s.workspace), brand: s.p.brand.clone() }
+    save_project(path, move p)?
+}
+
+pub fn document_action(mut s: Studio, action: str, path: str, mut cmds: ui.Cmds<StudioMsg>) needs { Av, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    if action == "reveal" && !s.home { cmds.send(.Reveal(s.document.clone())); return }
+    if action == "refresh" && s.home { refresh_home(mut s); return }
+    if (action == "close" || action == "duplicate" || action == "save") && s.home { return }
+    if (action != "save" && s.busy()) || s.locked() || s.gesture.is_some() {
+        fail crimson_err("busy", "Finish the current recording, render or edit before switching projects.")
+    }
+    s.writing = .None
+    s.speed = 0
+    if s.save_at != 0 {
+        save_now(mut s)
+        if s.save_at != 0 { return }
+    }
+    if action == "save" {
+        say(mut s, "Project saved.", false)
+        return
+    }
+    if action == "close" {
+        s.root = s.workspace.clone()
+        s.document = ""
+        s.home = true
+        let empty = Project { id: "", name: "Crimson", provider: model_defaults(s.workspace) }
+        enter(mut s, move empty)
+        s.make_at = 0
+        document_request("note", "", "")
+        refresh_home(mut s)
+        return
+    }
+    if action != "open" && action != "path" && action != "duplicate" && action != "new" { return }
+    if path.is_empty() {
+        // Displaying an Open panel must also work on a read-only workspace.
+        let _ = try std.sys.Fs.make_dir_all(s.workspace)
+        document_request(action, s.workspace, if action == "duplicate" { s.p.name.clone() } else { "Untitled" })
+        return
+    }
+    let (root, project) = if action == "new" || action == "duplicate" {
+        (path.clone(), new_document(s, path, action == "duplicate")?)
+    } else {
+        let (root, id) = document_location(path)?
+        let p = load_project(root, id)?
+        (root, p)
+    }
+    s.document = if is_document(root) { root.clone() } else { project_dir(root, project.id)? }
+    s.root = root
+    s.home = false
+    enter(mut s, move project)
+    document_request("note", s.document, s.p.name)
+}
+
+
+test "Crimson starts at Home without creating an untitled project, and creates only the file selected" {
+    provide { std.sys.Host } {
+        let parent = "/tmp/crimson-home-${std.sys.Process.pid()}-${now_ms()}"
+        std.sys.Fs.create_dir(parent)?
+        defer { let _ = try std.sys.Fs.remove_tree(parent) }
+        let root = "$parent/Movies/Crimson"
+        let s = home_studio(root, parent)
+        assert s.home && s.p.id.is_empty() && !std.sys.Fs.exists(root)?
+        let config = ProviderConfig { active: "zen", images: "zen", voices: "zen", videos: "zen",
+            image_video: "zen", image_video_model: "veo-3.1-fast" }
+        save_defaults(root, config)?
+        let kit = ModelKit { name: "My demo", provider: config.clone() }
+        let kits: Vec<ModelKit> = [kit.clone()]
+        save_kits(root, kits)?
+        assert load_kits(root) == kits
+        assert (try save_kits(root, [kit.clone(), kit.clone()])).is_err()
+        let path = "$root/First Edit.crimson"
+        let new = new_document(s, path, false)?
+        assert new.id == "first-edit" && new.name == "First Edit" && new.provider == config
+        assert (try new_document(s, path, false)).is_err()
+        assert (try new_document(s, "$root/untitled", false)).is_err()
+        assert document_location(path)? == (path.clone(), "first-edit")
+        assert list_projects(root)?.is_empty()
+        assert load_project(path, new.id)? == new
+        let old = create_project(root, "old", "First Edit", "", "1:1", 24, "", "", false)?
+        let legacy = project_dir(root, old.id)?
+        assert document_location("$legacy/project.json")? == (root.clone(), old.id.clone())
+        let rows = gather_recent(root, [path.clone(), legacy.clone(), "/missing", path.clone()])
+        assert rows.len() == 2 && rows[0].path == path && rows[1].path == legacy
+        assert rows[1].info.aspect == "1:1"
+        assert (try document_location("$root/unrelated.json")).is_err()
+    }
+}
+
+test "Home presents New, Open and Settings without mounting the timeline" {
+    let s = new_studio("/no/workspace", "", Project { id: "", name: "Crimson" })
+    s.home = true
+    assert !on_screen(s, [timeline_id()])
+    let base = ui.Id.root().child("frame").child("home").child("content")
+    assert on_screen(s, [base.child("header").child("new"), base.child("header").child("open"), base.child("actions").child("settings")])
+}

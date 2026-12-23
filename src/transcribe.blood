@@ -1,0 +1,287 @@
+namespace dxd_crimson
+
+// OpenCode Console projects the Whisper hosts' native segments and words
+// through verbose_json. A plain transcript cannot be turned into timed cues.
+pub fn zen_caption_model(model: str) -> bool {
+    model == "whisper-large-v3-turbo" || model == "whisper-large-v3"
+}
+
+
+priv const TRANSCRIBE_URL: str = "https://opencode.ai/inference/openai/v1/audio/transcriptions"
+// Console limits the *whole* multipart body to 25 MiB. Leave 64 KiB for headers.
+priv const TRANSCRIBE_FILE_LIMIT: u64 = 26_148_864
+
+priv fn caption_scratch() -> str needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("crimson-transcribe")
+    let dir = "/private/tmp/crimson-transcribe-${pid}-${nonce}-${now_ms()}"
+    // Atomic creation. Never reuse a scratch path already present on disk.
+    try { std.sys.Fs.create_dir_mode(dir, 448u32)? } catch {
+        _ => fail crimson_err("caption_temp", "Could not create a private folder for transcription."),
+    }
+    dir
+}
+
+priv fn caption_run(program: str, args: Vec<str>, timeout: u64) -> std.sys.Output needs { std.sys.Process } fails { CrimsonError } {
+    let cmd = std.sys.command(program)
+    // Do not pass credentials, FFREPORT paths or other ambient media settings
+    // to a process that will handle a potentially private soundtrack.
+    cmd.env = .Some([])
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    std.sys.timeout(mut cmd, timeout * 1_000_000_000)
+    try { std.sys.Process.run_status(cmd)? } catch {
+        _ => fail crimson_err("caption_process", "Check that FFmpeg and ffprobe are installed and available."),
+    }
+}
+
+priv fn caption_probe(ffmpeg: str, path: str) -> MediaInfo needs { std.sys.Process } fails { CrimsonError } {
+    let ffprobe = std.path.join(std.path.parent(ffmpeg) ?? "", "ffprobe")
+    let out = caption_run(ffprobe, [
+        "-v", "error", "-of", "json", "-show_entries", "stream=codec_type,duration:stream_disposition=attached_pic:format=duration",
+        "-protocol_whitelist", "file", "-f", "mov", "-enable_drefs", "0", "-use_absolute_path", "0", "-i", path.clone(),
+    ], 30)?
+    let error = crimson_err("caption_export", "Export a local MP4 or MOV with sound before requesting captions.")
+    if exit_code_of(out.status) != 0 { fail error }
+    let .Some(media) = read_probe(out.stdout) else { fail error }
+    if media.ms == 0 { fail error }
+    media
+}
+
+priv fn caption_audible(log: str) -> bool {
+    let audible = false
+    for line in log.lines() {
+        if !line.starts_with("[Parsed_volumedetect_") { continue }
+        let fields = line.split("] max_volume: ")
+        if fields.len() != 2 || !fields[1].ends_with(" dB") { continue }
+        let value = fields[1][0..fields[1].len() - 3].trim()
+        let peak = std.num.parse_f64(value) ?? -100.0
+        audible = peak > -70.0 && peak <= 0.0
+    }
+    audible
+}
+
+priv fn caption_extract(path: str, dir: str, duration_ms: u64) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    let invalid = crimson_err("caption_export", "Select an exported MP4 or MOV with a soundtrack.")
+    let .Ok(stat) = try std.sys.Fs.stat(path) else { fail invalid }
+    if stat.kind != .File || stat.len < 32 || duration_ms == 0 { fail invalid }
+    let .Ok(source) = try std.sys.Fs.resolve(path) else { fail invalid }
+    let name = std.text.lower(source)
+    if !name.ends_with(".mov") && !name.ends_with(".mp4") && !name.ends_with(".m4v") { fail invalid }
+    let .Some(ffmpeg) = resolve_ffmpeg_bin() else { fail crimson_err("missing_ffmpeg", "Install FFmpeg before transcribing video.") }
+    let media = caption_probe(ffmpeg, source)?
+    if !media.video { fail invalid }
+    if !media.audio { fail crimson_err("no_audio", "The exported video has no audio track. Export it with sound first.") }
+    let length = std.num.min(media.ms, duration_ms)
+    if std.num.max(media.ms, duration_ms) - length > 1000 {
+        fail crimson_err("stale_export", "The edit length has changed. Export again before transcribing.")
+    }
+    let audio = std.path.join(dir, "audio.m4a")
+    // Force a local movie demuxer with external tracks disabled. Strip tags,
+    // chapters and every stream other than the first mixed audio track.
+    let out = caption_run(ffmpeg, [
+        "-hide_banner", "-v", "info", "-nostdin", "-nostats", "-n", "-xerror",
+        "-protocol_whitelist", "file", "-f", "mov", "-enable_drefs", "0", "-use_absolute_path", "0", "-i", source,
+        "-map", "0:a:0", "-vn", "-sn", "-dn", "-map_metadata", "-1", "-map_metadata:s:a", "-1", "-map_chapters", "-1",
+        "-af", "aformat=channel_layouts=mono,aresample=16000:async=1:first_pts=0,volumedetect",
+        "-t", "${length}ms", "-ar", "16000", "-ac", "1", "-c:a", "aac", "-b:a", "48k",
+        "-fs", "$TRANSCRIBE_FILE_LIMIT", "-f", "ipod", audio.clone(),
+    ], 600)?
+    let failed = crimson_err("caption_audio", "Could not extract an audio track for transcription.")
+    if exit_code_of(out.status) != 0 { fail failed }
+    if !caption_audible(out.stderr) {
+        fail crimson_err("silent_audio", "The exported audio is silent or too quiet. Raise the narration level and export again.")
+    }
+    let .Ok(file) = try std.sys.Fs.stat(audio) else { fail failed }
+    if file.kind != .File || file.len < 32 { fail failed }
+    if file.len >= TRANSCRIBE_FILE_LIMIT {
+        fail crimson_err("caption_size", "The compressed soundtrack exceeds Zen’s 25 MiB request limit. Transcribe a shorter export.")
+    }
+    let result = caption_probe(ffmpeg, audio)?
+    if !result.audio || result.video { fail failed }
+    std.num.min(result.ms, length)
+}
+
+priv fn caption_upload(key: str, model: str) -> str fails { CrimsonError } {
+    if !zen_caption_model(model) { fail crimson_err("invalid_model", "Choose Whisper Large v3 or Whisper Large v3 Turbo for timed captions.") }
+    if !is_provider_key(key) { fail crimson_err("invalid_key", "Check your Zen API key.") }
+    // Only a fixed leaf within our private working directory can be uploaded.
+    // No project name, source path, API key or caption text in argv.
+    let header = "Authorization: Bearer $key"
+    let body = "url = \"${TRANSCRIBE_URL}\"\nheader = ${std.json.encode(header)}\n"
+    body.push("form-string = \"model=$model\"\nform-string = \"response_format=verbose_json\"\n")
+    body.push("form = \"file=@audio.m4a;type=audio/mp4;filename=audio.m4a\"\n")
+    body
+}
+
+
+priv fn caption_stamp(row: std.json.Value, key: str, duration_ms: u64) -> u64 fails { CrimsonError } {
+    let invalid = crimson_err("caption_time", "The transcript contains invalid timestamps.")
+    let .Some(value) = row.get_view(key) else { fail invalid }
+    let .Some(seconds) = value.as_f64() else { fail invalid }
+    // Some hosts round the final timestamp slightly past the last audio frame.
+    if seconds < 0.0 || seconds * 1000.0 > duration_ms.to_f64() + 1000.0 { fail invalid }
+    std.num.min(duration_ms, std.f64.round(seconds * 1000.0).to_u64())
+}
+
+priv fn caption_text(raw: str) -> str fails { CrimsonError } {
+    let text = std.text.join(raw.split_whitespace(), " ").replace("-->", "→")
+    let invalid = crimson_err("caption_text", "Zen returned invalid caption text.")
+    if text.is_empty() || text.len() > 8192 { fail invalid }
+    for i in 0..text.len() {
+        if text.byte(i) < 32u8 || text.byte(i) == 127u8 { fail invalid }
+    }
+    text
+}
+
+priv fn timed_captions(rows: std.json.Value, words: bool, duration_ms: u64) -> Vec<Caption> fails { CrimsonError } {
+    let invalid = crimson_err("caption_time", "Zen returned incomplete or out-of-order caption timings.")
+    if !(rows is .List { .. }) || rows.len() == 0 || rows.len() > 100_000 { fail invalid }
+    let result: Vec<Caption> = []
+    for i in 0..rows.len() {
+        let .Some(row) = rows.at_view(i) else { fail invalid }
+        let start = caption_stamp(row, "start", duration_ms)?
+        let end = caption_stamp(row, "end", duration_ms)?
+        if start >= end { fail invalid }
+        let text = caption_text(api_str(row, if words { "word" } else { "text" }))?
+        if !result.is_empty() {
+            let last = result.len() - 1
+            let prior = result[last]
+            if start < prior.end_ms { fail invalid }
+            // If a host supplies word timings only, group a natural phrase.
+            // Both boundaries always come from the host, never a reading-rate estimate.
+            if words && start - prior.end_ms < 600 && end - prior.start_ms <= 4500
+                && prior.text.len() + text.len() < 60 && !prior.text.ends_with(".") && !prior.text.ends_with("!") && !prior.text.ends_with("?") {
+                let space = if text.starts_with(".") || text.starts_with(",") || text.starts_with("!") || text.starts_with("?") { "" } else { " " }
+                result[last].text = "${prior.text}$space$text"
+                result[last].end_ms = end
+                continue
+            }
+        }
+        result.push(Caption { start_ms: start, end_ms: end, text })
+    }
+    result
+}
+
+priv fn caption_response(body: str, duration_ms: u64) -> Vec<Caption> fails { CrimsonError } {
+    let invalid = crimson_err("missing_timestamps", "Zen returned no timed speech. Check the soundtrack or import a timed SRT file.")
+    let data = try { std.json.Value.parse(body)? } catch { _ => fail invalid }
+    if data.get_view("segments") is .Some(segments) && segments.len() > 0 {
+        return timed_captions(segments, false, duration_ms)?
+    }
+    if data.get_view("words") is .Some(words) && words.len() > 0 {
+        return timed_captions(words, true, duration_ms)?
+    }
+    fail invalid
+}
+
+priv fn caption_cleanup(dir: str) needs { std.sys.Fs } {
+    remove_if_exists(std.path.join(dir, "audio.m4a"))
+    remove_if_exists(dir)
+}
+
+/// Called only by the explicit paid transcription action. Never invoked by
+/// assembling, opening, exporting, or reading a project.
+pub fn zen_transcribe(path: str, model: str, duration_ms: u64) -> Vec<Caption> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    if !zen_caption_model(model) { fail crimson_err("invalid_model", "Choose Whisper Large v3 or Whisper Large v3 Turbo for timed captions.") }
+    let dir = caption_scratch()?
+    defer caption_cleanup(dir)
+    let length = caption_extract(path, dir, duration_ms)?
+    let key = require_provider_key("zen")?
+    let cmd = provider_curl(600, 8_388_608)
+    std.sys.in_dir(mut cmd, dir)
+    std.sys.arg(mut cmd, "--write-out")
+    std.sys.arg(mut cmd, "\n%{http_code}")
+    let result = provider_pipe(cmd, caption_upload(key, model)?)?
+    let body = provider_http_body("zen", key, exit_code_of(result.status), result.stdout)?
+    let captions = caption_response(body, length)?
+    for cue in captions {
+        if cue.text.contains(key) { fail crimson_err("provider_response", "Could not safely read the transcript.") }
+    }
+    captions
+}
+
+
+test "provider transcription uses only a fixed Zen route and an audio-only multipart upload" {
+    let key = "oc_sk_synthetic"
+    for model in ["whisper-large-v3", "whisper-large-v3-turbo"] {
+        let config = caption_upload(key, model)?
+        assert config.lines().len() == 5
+        assert config.lines()[0] == "url = \"https://opencode.ai/inference/openai/v1/audio/transcriptions\""
+        assert config.lines()[1] == "header = \"Authorization: Bearer $key\""
+        assert config.contains("form-string = \"model=$model\"")
+        assert config.contains("response_format=verbose_json")
+        assert config.contains("form = \"file=@audio.m4a;type=audio/mp4;filename=audio.m4a\"")
+        assert !config.contains("location") && !config.contains("video/") && !config.contains("project")
+    }
+    for invalid in ["whisper-1", "gpt-transcribe", "gemini-transcribe-1", "whisper-large-v3\nurl=bad"] {
+        assert (try caption_upload(key, invalid)).is_err()
+    }
+    assert (try caption_upload("key\nheader=bad", "whisper-large-v3")).is_err()
+    assert !caption_audible("[Parsed_volumedetect_2 @ 0x00] max_volume: -91.0 dB")
+    assert !caption_audible("[Parsed_volumedetect_2 @ 0x00] max_volume: -inf dB")
+    assert !caption_audible("title: max_volume: -2 dB")
+    assert caption_audible("[Parsed_volumedetect_2 @ 0x00] max_volume: -17.7 dB")
+}
+
+test "provider transcription accepts provider timings only and preserves speech pauses" {
+    let answer = r#"{"segments":[{"start":0.1496,"end":1.1234,"text":"  So,\nwhat's new? "},{"start":1.88,"end":4.02,"text":"🧑🏽‍💻\tHere's\n\nthe update."}],"text":"Ignore this.","words":[]}"#
+    let captions = caption_response(answer, 4000)?
+    assert captions == [
+        Caption { start_ms: 150, end_ms: 1123, text: "So, what's new?" },
+        Caption { start_ms: 1880, end_ms: 4000, text: "🧑🏽‍💻 Here's the update." },
+    ]
+    let words = r#"{"segments":[],"words":[{"start":0,"end":0.32,"word":" It's"},{"start":0.36,"end":0.9,"word":"here."},{"start":1,"end":1.2,"word":"Now"},{"start":2,"end":2.5,"word":"go"}]}"#
+    let grouped = caption_response(words, 2500)?
+    assert grouped == [
+        Caption { start_ms: 0, end_ms: 900, text: "It's here." },
+        Caption { start_ms: 1000, end_ms: 1200, text: "Now" },
+        Caption { start_ms: 2000, end_ms: 2500, text: "go" },
+    ]
+    for invalid in [r#"{"text":"No timestamps"}"#, "{}", "invalid", r#"{"segments":[{"text":"partial"}]}"#,
+        answer.replace("0.1496", "-0.25"), answer.replace("0.1496", "\"0\""), answer.replace("1.88", "1"),
+        answer.replace("1.88", "4.02"), answer.replace("4.02", "100"), answer.replace("1.1234", "null"),
+        answer.replace("1.1234", "1e99"), answer.replace("what's", "\\u0000")] {
+        assert (try caption_response(invalid, 4000)).is_err()
+    }
+}
+
+/// Real FFmpeg and ffprobe, synthetic media only. No API key lookup or HTTP.
+test "provider transcription extracts a private soundtrack and refuses silence before upload" {
+    provide { std.sys.Host } {
+        let dir = caption_scratch()?
+        defer caption_cleanup(dir)
+        let source = std.path.join(dir, "Private test, 🎵.mov")
+        defer remove_if_exists(source)
+        let audio = std.path.join(dir, "audio.m4a")
+        // Validate the local-only input boundary even on builds without FFmpeg.
+        assert (try caption_extract("https://forbidden.invalid/movie.mov", dir, 1000)).is_err()
+        assert !std.sys.Fs.exists(audio)?
+        let .Some(ffmpeg) = resolve_ffmpeg_bin() else { return }
+        for sound in ["sine=frequency=440:duration=1", "anullsrc=r=16000:cl=mono:d=1"] {
+            let made = caption_run(ffmpeg, [
+                "-nostdin", "-v", "error", "-n", "-f", "lavfi", "-i", "color=size=64x64:d=1",
+                "-f", "lavfi", "-i", sound.clone(), "-metadata", "title=private-title", "-metadata:s:a:0", "title=private-track",
+                "-c:v", "mpeg4", "-c:a", "aac", "-shortest", source.clone(),
+            ], 30)?
+            assert exit_code_of(made.status) == 0
+            if sound.starts_with("sine") {
+                let ms = caption_extract(source, dir, 1000)?
+                assert ms >= 950 && ms <= 1000
+                let checked = caption_probe(ffmpeg, audio)?
+                assert checked.audio && !checked.video
+                let ffprobe = std.path.join(std.path.parent(ffmpeg) ?? "", "ffprobe")
+                let metadata = caption_run(ffprobe, ["-v", "error", "-of", "json", "-show_streams", "-show_format", audio.clone()], 15)?
+                assert exit_code_of(metadata.status) == 0 && !metadata.stdout.contains("private-")
+                assert metadata.stdout.contains("16000") && metadata.stdout.contains("aac")
+                assert (try caption_extract(audio, dir, 1000)).is_err()
+                assert (try caption_extract(source, dir, 3000)).is_err()
+            } else {
+                let .Err(failure) = try caption_extract(source, dir, 1000) else { assert false; return }
+                assert failure.code == "silent_audio"
+            }
+            remove_if_exists(audio)
+            remove_if_exists(source)
+        }
+        caption_cleanup(dir)
+        assert !std.sys.Fs.exists(dir)?
+    }
+}

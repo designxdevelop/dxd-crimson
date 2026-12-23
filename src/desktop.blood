@@ -25,7 +25,7 @@ pub enum Panel { Clip, Style, Ideas }
 
 /// What floats over the editor.
 @derive(Eq, Copy)
-pub enum Sheet { None, Projects, NewVideo, Export, Settings }
+pub enum Sheet { None, Settings }
 
 @derive(Eq, Copy)
 pub enum Act {
@@ -43,7 +43,7 @@ pub enum Field {
     /// The picture a clip is built around: the logo of a title, what a 3D screen shows.
     Picture,
     VideoName, Brief, BrandName, Tagline, Typeface, Color, Back, Ink, Shape, Fps,
-    NewName, NewBrief, NewShape, Ask, Key, ExportShape,
+    Ask,
     /// The brief again, where an empty video asks for it.
     Pitch,
 }
@@ -83,18 +83,15 @@ pub enum StudioMsg {
     Make(str),
     MakeAll,
     Stop(str),
-    OpenProject(str),
-    CopyProject(str),
-    CreateVideo { storyboard: bool },
+    Document { action: str, path: str },
     Plan,
     Direct,
-    Export { draft: bool },
+    Tool(str),
     SendToResolve,
     Reveal(str),
     PlayFile(str),
     OpenBlender(str),
-    SaveKey,
-    ForgetKey,
+    ManageKey(str),
     /// Looks for a newer Crimson; `asked` when someone wants to hear the answer.
     CheckUpdate { asked: bool },
     /// Closes and comes back as the new version.
@@ -139,7 +136,11 @@ pub struct Studio {
     pub repo_root: str,
     pub p: Project,
     pub tl: TimelineSummary,
-    pub projects: Vec<ProjectSummary> = [],
+    pub workspace: str = "",
+    pub home: bool = false,
+    pub document: str = "",
+    pub recents: Vec<RecentProject> = [],
+    pub wall_ms: u64 = 0,
     pub health: Option<HealthReport> = .None,
     pub hist: History = History {},
     /// The selected clip, or empty.
@@ -166,14 +167,10 @@ pub struct Studio {
     pub sheet: Sheet = .None,
     pub note: Option<Note> = .None,
     pub typing: Option<Typing> = .None,
-    pub new_name: str = "",
-    pub new_brief: str = "",
-    pub new_shape: str = "16:9",
     pub ask: str = "",
     pub answer: str = "",
-    pub key_text: str = "",
-    /// The shape to export in.
-    pub export_shape: str = "",
+    pub recording: bool = false,
+    pub quit_after_capture: bool = false,
     /// The prompt being written, if any.
     pub writing: Option<Field> = .None,
     /// The keyboard goes to the address field next.
@@ -222,7 +219,7 @@ priv const DAY: u64 = 86_400_000 * MS
 
 pub fn new_studio(root: str, repo_root: str, move p: Project) -> Studio {
     let tl = compute_timeline(p)
-    Studio { root: root.clone(), repo_root: repo_root.clone(), p, tl }
+    Studio { root: root.clone(), workspace: root.clone(), repo_root: repo_root.clone(), p, tl }
 }
 
 // ---- What things are called ----------------------------------------------------------------
@@ -282,7 +279,7 @@ pub fn shot_cents(p: Project, s: Shot) -> u64 {
     }
     if s.kind != "gemini_veo" { return 0 }
     let secs = (s.duration_ms + 999) / 1000
-    (if secs < 3 { 3 } else if secs > 10 { 10 } else { secs }) * 7
+    (if secs < 3 { 3 } else if secs > 15 { 15 } else { secs }) * 7
 }
 
 pub fn audio_cents(c: AudioClip) -> u64 { if c.track == "voice" { 1 } else { 10 } }
@@ -397,7 +394,7 @@ pub fn Studio.big_job(s: Studio) -> Option<u64> {
 }
 
 /// Something for the video is being made. Looking for tools and updates does not count.
-pub fn Studio.busy(s: Studio) -> bool { !s.queue.is_empty() || s.jobs.any(|j| j.kind != "doctor" && j.kind != "update") }
+pub fn Studio.busy(s: Studio) -> bool { s.recording || !s.queue.is_empty() || s.jobs.any(|j| j.kind != "doctor" && j.kind != "update" && j.kind != "models") }
 
 /// What the storyboard is waiting for right now.
 pub fn Studio.plan_step(s: Studio) -> str {
@@ -405,7 +402,7 @@ pub fn Studio.plan_step(s: Studio) -> str {
 }
 
 pub fn Studio.has_key(s: Studio) -> bool {
-    if s.health is .Some(h) { h.tools.gemini_configured } else { true }
+    s.connected(s.p.provider.active)
 }
 
 /// Something that nobody has described yet, so there is nothing to make it from.
@@ -739,7 +736,7 @@ priv fn show_clip(mut s: Studio, id: str) {
 }
 
 /// Where a new clip goes: after the selected one, or at the cut nearest to the playhead.
-priv fn Studio.insert_at(s: Studio) -> u64 {
+pub fn Studio.insert_at(s: Studio) -> u64 {
     if s.shot() is .Some(ix) { ix + 1 } else { drop_index(s.tl, s.head) }
 }
 
@@ -751,7 +748,7 @@ pub fn add_clip(mut s: Studio, kind: str) {
         let voice = kind == "voice"
         s.p.audio_clips.push(AudioClip {
             id: id.clone(), track: kind.clone(), name: if voice { "Voiceover" } else { "Music" },
-            start_ms: if voice { frames_to_ms(s.head, s.tl.fps) } else { 0 }, volume: if voice { 100 } else { 70 },
+            voice: project_voice(s.p.provider, ""), start_ms: if voice { frames_to_ms(s.head, s.tl.fps) } else { 0 }, volume: if voice { 100 } else { 70 },
         })
         touched(mut s)
         select(mut s, id)
@@ -779,12 +776,7 @@ pub fn add_clip(mut s: Studio, kind: str) {
 
 pub fn set_field(mut s: Studio, field: Field, text: str) {
     match field {
-        .NewName => { s.new_name = text.clone(); return },
-        .NewBrief => { s.new_brief = text.clone(); return },
-        .NewShape => { s.new_shape = text.clone(); return },
         .Ask => { s.ask = text.clone(); return },
-        .Key => { s.key_text = text.clone(); return },
-        .ExportShape => { s.export_shape = text.clone(); return },
         _ => {},
     }
     if s.locked() { return }
@@ -801,7 +793,7 @@ pub fn set_field(mut s: Studio, field: Field, text: str) {
         .Color => { s.p.brand.primary_color = said_color(text, s.p.brand.primary_color); value = s.p.brand.primary_color.clone() },
         .Back => { s.p.brand.bg_color = said_color(text, s.p.brand.bg_color); value = s.p.brand.bg_color.clone() },
         .Ink => { s.p.brand.accent_color = said_color(text, s.p.brand.accent_color); value = s.p.brand.accent_color.clone() },
-        .Shape => { s.p.format = format_for_aspect(text, s.p.format.fps) },
+        .Shape => { s.p.format = reshape(s.p.format, text) },
         .Fps => { s.p.format.fps = try { std.num.parse_u64(text)? } catch { std.Malformed { .. } => s.p.format.fps, std.Overflow { .. } => s.p.format.fps } },
         _ => if s.shot() is .Some(ix) {
             value = set_shot_field(mut s.p, ix, s.tl.fps, field, text)
@@ -831,7 +823,7 @@ priv fn set_shot_field(mut p: Project, ix: u64, fps: u64, field: Field, text: st
             return if p.shots[ix].kind == "website" { text.clone() } else { address_of(p.shots[ix]) }
         },
         .Picture => {
-            if p.shots[ix].kind != "title_card" { p.shots[ix].prompt = "" }
+            if p.shots[ix].kind != "title_card" && p.shots[ix].kind != "gemini_veo" { p.shots[ix].prompt = "" }
             p.shots[ix].image_path = text.clone()
             p.shots[ix].image_key = ""
         },
@@ -929,21 +921,29 @@ priv fn run_queue(mut s: Studio, mut pool: Vec<std.sys.IoChild>) needs { std.sys
 
 priv fn want(mut s: Studio, id: str) {
     if !(s.making(id) is .No) { return }
-    let paid = false
+    let provider = ""
     if find_shot_index(s.p, id) is .Some(ix) {
         let c = s.p.shots[ix].clone()
         if wordless(c.kind, c.prompt) { return ask_words(mut s, id, c.kind) }
-        paid = c.kind == "gemini_image" || c.kind == "gemini_veo"
+        if c.kind == "gemini_image" { provider = s.p.provider.images.clone() }
+        if c.kind == "gemini_veo" {
+            let (id, model) = video_route(s.p.provider, !c.image_path.is_empty())
+            provider = id
+            if provider == "zen" && (try zen_video_seconds(model, c.duration_ms)) is .Err(e) {
+                say(mut s, e.message, true)
+                return
+            }
+        }
         s.p.shots[ix].last_error = ""
     } else if find_audio_index(s.p, id) is .Some(ix) {
         let c = s.p.audio_clips[ix].clone()
         if wordless(c.track, c.prompt) { return ask_words(mut s, id, c.track) }
-        paid = true
+        provider = if c.track == "voice" { s.p.provider.voices.clone() } else { "gemini" }
         s.p.audio_clips[ix].last_error = ""
     }
-    if paid && !s.has_key() {
+    if !provider.is_empty() && !s.connected(provider) {
         s.sheet = .Settings
-        say(mut s, "Add your Gemini key to make pictures, video, voices and music", false)
+        say(mut s, "Add a ${provider_label(provider)} key for this clip.", false)
         return
     }
     s.queue.push(id.clone())
@@ -1049,6 +1049,20 @@ priv fn on_event(mut s: Studio, j: Job, e: JobEvent) needs { std.sys.Fs, std.sys
             touched(mut s)
         }
         say(mut s, "${j.label}: $why", true)
+    } else if j.kind == "captions" && j.project == s.p.id {
+        s.p.exports.subtitles = e.log.clone()
+        let message = "SRT ready for Resolve"
+        if !e.captions.is_empty() {
+            let next = s.p.clone()
+            if (try add_caption_layers(mut next, e.captions)) is .Ok(_) {
+                s.hist.mark(s.p, s.sel, "")
+                s.p = next
+                message = "Captions added to Motion. SRT ready for Resolve."
+            } else { message = "SRT saved. Split into groups of 1,000 cues for Motion." }
+        }
+        touched(mut s)
+        say_file(mut s, message, false, e.log)
+        save_now(mut s)
     } else if j.kind == "export" {
         let file = if e.exports is .Some(x) { x.master_mp4.clone() } else { "" }
         say_file(mut s, "Your video is ready", false, file)
@@ -1068,7 +1082,7 @@ priv fn disk_time(root: str, id: str) -> i64 needs { std.sys.Fs } {
 }
 
 pub fn save_now(mut s: Studio) needs { std.sys.Fs, std.sys.Clock } {
-    if s.save_at == 0 { return }
+    if s.home || s.save_at == 0 { return }
     if s.gesture.is_some() || s.locked() {
         s.save_at = s.now + 400 * MS
         return
@@ -1079,13 +1093,16 @@ pub fn save_now(mut s: Studio) needs { std.sys.Fs, std.sys.Clock } {
             s.p.updated_at_ms = saved.updated_at_ms
             s.disk_ns = disk_time(s.root, s.p.id)
         },
-        .Err(e) => say(mut s, "This could not be saved: ${e.message}", true),
+        .Err(e) => {
+            s.save_at = s.now + 3000 * MS
+            say(mut s, "This could not be saved: ${e.message}", true)
+        },
     }
 }
 
 /// Picks up changes someone else made: the Director, the command line, another agent.
 priv fn check_disk(mut s: Studio) needs { std.sys.Fs } {
-    if s.save_at != 0 || s.gesture.is_some() { return }
+    if s.home || s.save_at != 0 || s.gesture.is_some() { return }
     let t = disk_time(s.root, s.p.id)
     if t == 0 || t == s.disk_ns { return }
     s.disk_ns = t
@@ -1105,14 +1122,6 @@ priv fn check_disk(mut s: Studio) needs { std.sys.Fs } {
     go(mut s, s.head)
 }
 
-priv fn open_project(mut s: Studio, id: str) needs { std.sys.Fs, std.sys.Clock } {
-    save_now(mut s)
-    match (try load_project(s.root, id)) {
-        .Ok(p) => enter(mut s, move p),
-        .Err(e) => say(mut s, e.message, true),
-    }
-}
-
 priv fn enter(mut s: Studio, move p: Project) needs { std.sys.Fs } {
     s.p = p
     s.tl = compute_timeline(s.p)
@@ -1121,7 +1130,12 @@ priv fn enter(mut s: Studio, move p: Project) needs { std.sys.Fs } {
     s.gesture = .None
     s.typing = .None
     s.writing = .None
+    s.ask = ""
+    s.asking = false
     s.answer = ""
+    s.failed = []
+    s.on_edge = false
+    s.note = .None
     s.speed = 0
     s.zoom = 0.0
     s.scroll = 0.0
@@ -1136,25 +1150,21 @@ priv fn enter(mut s: Studio, move p: Project) needs { std.sys.Fs } {
     if s.p.shots.len() > 0 { select(mut s, s.p.shots[0].id.clone()) }
 }
 
-/// The video worked on last, or an empty one.
-pub fn first_project(root: str) -> Project needs { std.sys.Fs, std.sys.Clock } {
-    let all = list_projects(root) ?? []
-    let fallback = Project { id: "untitled", name: "Untitled video" }
-    if all.is_empty() {
-        return create_project(root, "untitled", "Untitled video", "", "16:9", 30, "", "", false) ?? fallback
-    }
-    load_project(root, all[0].id) ?? fallback
-}
-
 // ---- Messages ------------------------------------------------------------------------------
 
 pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: StudioMsg, mut cmds: ui.Cmds<StudioMsg>) needs { ui.desktop.Host, ui.desktop.CredentialHost, Av, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     // Typing keeps the keyboard in its field. Anything else hands it back to the timeline, so that
     // Space plays instead of pressing the last button again.
     let background = msg is .Wake | .Tick | .Save | .AutoMake | .CheckDisk | .HideNote | .CheckUpdate { asked: false } | .Edge(_) | .Volume(_) | .Scrub(_) | .Wheel { .. }
-    let in_field = msg is .Write(_) | .Set { field: .Name | .Headline | .Sub | .Length | .Delivery | .Address | .VideoName | .BrandName | .Tagline | .Typeface | .Color | .Back | .Ink | .NewName | .Key, .. }
+    let in_field = msg is .Write(_) | .Set { field: .Name | .Headline | .Sub | .Length | .Delivery | .Address | .VideoName | .BrandName | .Tagline | .Typeface | .Color | .Back | .Ink, .. }
+    if s.home && !(msg is .Started | .Wake | .Tick | .HideNote | .CheckUpdate { .. } | .Open(_) | .Tool(_) | .ManageKey(_) | .Restart | .Later | .Quit | .Document { .. } | .PlayFile(_) | .Reveal(_) | .FillWindow) { return }
+    if s.recording && msg is .Direct {
+        say(mut s, "Stop recording before changing projects or using the Director.", false)
+        return
+    }
     match move msg {
         .Started => {
+            if s.home { refresh_home(mut s) }
             start(mut s, mut pool, JobSpec { kind: "doctor", project: Project { id: "", name: "" } }, "Checking tools", 0)
             cmds.send(.CheckUpdate { asked: false })
         },
@@ -1188,6 +1198,10 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
         },
         .Wake => {
             let got = unpack_pull(Av.pull())
+            if got.reply {
+                if (try finish_tool(mut s, mut pool, mut cmds)) is .Err(e) { say(mut s, e.message, true); s.quit_after_capture = false }
+                if s.quit_after_capture && !s.recording && s.save_at == 0 { cmds.send(.Quit) }
+            }
             if got.media { s.painted = "" }
             if got.typed && s.writing is .Some(f) {
                 let text = read_text_box()
@@ -1219,8 +1233,16 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
         .Edge(on) => { s.on_edge = on },
         .Write(f) => { s.writing = .Some(f) },
         .Quit => {
+            if s.recording {
+                if !s.quit_after_capture {
+                    s.quit_after_capture = true
+                    cmds.send(.Tool("capture"))
+                }
+                return
+            }
             drop_drag(mut s, false)
             save_now(mut s)
+            if s.save_at != 0 { return }
             while pool.try_pop() is .Some(c) { c.abort() }
             s.jobs = []
             if !s.update.is_empty() { let _ = swap_update(s.app, s.update) }
@@ -1255,23 +1277,23 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
         .Open(sheet) => {
             s.sheet = if s.sheet == sheet { .None } else { sheet }
             s.writing = .None
-            s.export_shape = s.p.format.aspect.clone()
-            if sheet is .Projects { s.projects = list_projects(s.root) ?? [] }
-            if sheet is .NewVideo {
-                s.new_name = ""
-                s.new_brief = ""
-                s.new_shape = s.p.format.aspect.clone()
-                cmds.focus(card_id().child("name"))
-            }
-            if sheet is .Settings && !s.has_key() { cmds.focus(card_id().child("key").child("secret")) }
         },
         .Add(kind) => add_clip(mut s, kind),
         .Import => import_files(mut s),
         .PickPicture => {
+            let first_frame = if find_shot_index(s.p, s.sel) is .Some(i) { s.p.shots[i].kind == "gemini_veo" } else { false }
             let picked = try ui.desktop.Host.open_files(ui.desktop.OpenFileOptions {
-                title: .Some("Choose a picture"), prompt: .Some("Choose"), allows_multiple: false, allowed_extensions: ["png", "jpg", "jpeg", "heic", "webp", "svg"],
+                title: .Some(if first_frame { "Choose the first frame for this video" } else { "Choose a picture" }), prompt: .Some("Choose"), allows_multiple: false,
+                allowed_extensions: if first_frame { ["png", "jpg", "jpeg", "heic", "webp"] } else { ["png", "jpg", "jpeg", "heic", "webp", "svg"] },
             })
-            if picked is .Ok(.Some(paths)) && !paths.is_empty() { set_field(mut s, .Picture, paths[0]) }
+            if picked is .Ok(.Some(paths)) && !paths.is_empty() {
+                if first_frame {
+                    match (try import_reference(s.root, s.p.id, paths[0])) {
+                        .Ok(path) => set_field(mut s, .Picture, path),
+                        .Err(e) => say(mut s, e.message, true),
+                    }
+                } else { set_field(mut s, .Picture, paths[0]) }
+            }
         },
         .Set { field, text } => set_field(mut s, field, text),
         .Volume(v) => set_volume(mut s, v),
@@ -1281,15 +1303,9 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
             for id in ids { want(mut s, id) }
         },
         .Stop(id) => stop(mut s, mut pool, id),
-        .OpenProject(id) => open_project(mut s, id),
-        .CopyProject(id) => {
-            save_now(mut s)
-            match (try copy_project(s.root, id, "")) {
-                .Ok(p) => enter(mut s, move p),
-                .Err(e) => say(mut s, e.message, true),
-            }
+        .Document { action, path } => {
+            if (try document_action(mut s, action, path, mut cmds)) is .Err(e) { say(mut s, e.message, true) }
         },
-        .CreateVideo { storyboard } => create_video(mut s, mut pool, storyboard),
         .Plan => plan(mut s, mut pool),
         .Direct => {
             if s.ask.trim().is_empty() || s.locked() { return }
@@ -1298,12 +1314,8 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
             let spec = JobSpec { kind: "direct", project: s.p.clone(), text: s.ask.clone() }
             start(mut s, mut pool, move spec, "The Director", 0)
         },
-        .Export { draft } => {
-            if !all_described(mut s) { return }
-            save_now(mut s)
-            let own = s.export_shape.is_empty() || s.export_shape == s.p.format.aspect
-            let spec = JobSpec { kind: "export", project: s.p.clone(), preview: draft, aspect: if own { "" } else { s.export_shape.clone() } }
-            start(mut s, mut pool, move spec, "Export", s.tl.total_frames)
+        .Tool(kind) => {
+            if (try open_tool(mut s, kind)) is .Err(e) { say(mut s, e.message, true) }
         },
         .SendToResolve => {
             if !all_described(mut s) { return }
@@ -1314,18 +1326,14 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
         .Reveal(path) => if (try ui.desktop.Host.reveal_file(path)) is .Err(_) { say(mut s, "That file is no longer there: $path", true) },
         .PlayFile(path) => { let _ = try run_cmd("/usr/bin/open", [path], "", 5) },
         .OpenBlender(path) => if (try blender_open_gui(path)) is .Err(e) { say(mut s, e.message, true) },
-        .SaveKey => save_key(mut s, mut pool),
-        .ForgetKey => {
-            let _ = try ui.desktop.CredentialHost.delete(KEYCHAIN_SERVICE, KEYCHAIN_GEMINI_ACCOUNT)
-            start(mut s, mut pool, JobSpec { kind: "doctor", project: Project { id: "", name: "" } }, "Checking tools", 0)
-        },
+        .ManageKey(id) => manage_key(mut s, mut pool, id),
     }
     run_queue(mut s, mut pool)
-    if !background && !in_field && s.sheet is .None { cmds.focus(if s.asking { address_id() } else { timeline_id() }) }
+    if !s.home && !background && !in_field && s.sheet is .None { cmds.focus(if s.asking { address_id() } else { timeline_id() }) }
     if !background { s.asking = false }
 }
 
-priv fn tick(mut s: Studio, mut pool: Vec<std.sys.IoChild>) needs { ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn tick(mut s: Studio, mut pool: Vec<std.sys.IoChild>) needs { Av, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let i: u64 = 0
     while i < s.jobs.len() {
         let over = false
@@ -1337,7 +1345,10 @@ priv fn tick(mut s: Studio, mut pool: Vec<std.sys.IoChild>) needs { ui.desktop.H
                 // Off the list first: a finished Director no longer locks the project.
                 s.jobs[i].kind = ""
             }
-            on_event(mut s, j, e)
+            if j.kind == "models" && e.done {
+                let data = CatalogPanel { catalog: e.catalog.clone(), error: e.error.clone() }
+                let _ = Av.panel(std.bytes.of_str(std.json.encode(data)))
+            } else { on_event(mut s, j, e) }
             if e.done && j.kind == "direct" && ran { check_disk(mut s) }
             if e.done && j.kind == "export" && e.error.is_empty() {
                 let _ = try ui.desktop.notify(ui.desktop.Notification { title: "Your video is ready", body: s.p.name.clone() })
@@ -1376,41 +1387,26 @@ priv fn plan(mut s: Studio, mut pool: Vec<std.sys.IoChild>) needs { std.sys.Env,
     }
     if !s.has_key() {
         s.sheet = .Settings
-        say(mut s, "Add your Gemini key to get storyboards", false)
+        say(mut s, "Add a ${provider_label(s.p.provider.active)} key for storyboards.", false)
         return
     }
     let spec = JobSpec { kind: "plan", project: s.p.clone(), text: s.p.brief.clone() }
     start(mut s, mut pool, move spec, "Storyboard", 0)
 }
 
-priv fn create_video(mut s: Studio, mut pool: Vec<std.sys.IoChild>, storyboard: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let name = if s.new_name.trim().is_empty() { "Untitled video" } else { s.new_name.trim() }
-    save_now(mut s)
-    let id = free_id(s.root, name)
-    let brand = s.p.brand.clone()
-    match (try create_project(s.root, id, name, s.new_brief, s.new_shape, 30, brand.name, brand.primary_color, false)) {
-        .Ok(p) => {
-            // The next video is usually for the same brand.
-            p.brand = brand
-            enter(mut s, move p)
-            touched(mut s)
-            if storyboard { plan(mut s, mut pool) }
-        },
-        .Err(e) => say(mut s, e.message, true),
-    }
-}
-
-priv fn save_key(mut s: Studio, mut pool: Vec<std.sys.IoChild>) needs { ui.desktop.CredentialHost, std.sys.Env, std.sys.Process } {
-    let key = s.key_text.trim()
-    if key.is_empty() { return }
-    match (try ui.desktop.CredentialHost.set(KEYCHAIN_SERVICE, KEYCHAIN_GEMINI_ACCOUNT, std.bytes.of_str(key))) {
-        .Ok(()) => {
-            s.key_text = ""
-            say(mut s, "Key saved in your Mac's Keychain", false)
-            start(mut s, mut pool, JobSpec { kind: "doctor", project: Project { id: "", name: "" } }, "Checking tools", 0)
-        },
-        .Err(e) => say(mut s, "The key could not be saved: $e", true),
-    }
+/// A selected first frame becomes a local project image. Preserve the original
+/// outside the project and strip metadata before the chosen service receives it.
+priv fn import_reference(root: str, id: str, path: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { CrimsonError } {
+    let dir = project_subdir(root, id, "assets")?
+    let dest = "$dir/reference-${now_ms()}-${std.sys.Process.pid()}.png"
+    let bad = crimson_err("bad_frame", "Could not import the first frame. Try a PNG or JPEG under 20 MB.")
+    let out = run_cmd("/usr/bin/sips", ["-s", "format", "png", "-Z", "2048", path.clone(), "--out", dest.clone()], "", 30)?
+    if exit_code_of(out.status) != 0 || !is_within_dir(dest, dir) { fail bad }
+    let raw = try { std.sys.Fs.read(dest)? } catch { _ => fail bad }
+    let pixels = try { image.decode(raw, image.Caps {})? } catch { _ => fail bad }
+    let png = try { image.png_encode(pixels)? } catch { _ => fail bad }
+    try { std.sys.Fs.write_atomic(dest, png)? } catch { _ => fail bad }
+    dest.clone()
 }
 
 priv fn import_files(mut s: Studio) needs { ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Process } {
@@ -1542,7 +1538,6 @@ priv fn sync_text(mut s: Studio, at: Option<ui.Rect>) needs { Av } {
 pub fn Studio.written(s: Studio, field: Field) -> str {
     match field {
         .Brief | .Pitch => s.p.brief.clone(),
-        .NewBrief => s.new_brief.clone(),
         .Ask => s.ask.clone(),
         _ => if s.shot() is .Some(ix) { s.p.shots[ix].prompt.clone() } else if s.sound() is .Some(ix) { s.p.audio_clips[ix].prompt.clone() } else { "" },
     }
@@ -1552,7 +1547,6 @@ pub fn Studio.written(s: Studio, field: Field) -> str {
 pub fn Studio.hint(s: Studio, field: Field) -> str {
     match field {
         .Pitch => "A 15 second teaser for our spring launch. Fast cuts, one bold claim, end on the logo.",
-        .NewBrief => "What is it about? Who is it for? How should it feel?",
         .Ask => "Tell the Director what to change, in your own words.",
         .Prompt => if s.shot() is .Some(ix) {
             if s.p.shots[ix].kind == "gemini_veo" { "Describe the shot: what happens, how the camera moves, what you hear." } else { "Describe the picture: the subject, the light, the mood." }
@@ -1590,10 +1584,8 @@ pub fn run_desktop_app(work_root: str, repo_root: str) -> u8 needs { ui.WindowHo
     defer r.close()
     let pool = Vec.new_linear<std.sys.IoChild>()
     defer { pool.drain_with({ move c => c.abort() }) }
-    let s = new_studio(work_root, repo_root, first_project(work_root))
+    let s = home_studio(work_root, repo_root)
     s.app = app_bundle() ?? ""
-    s.disk_ns = disk_time(s.root, s.p.id)
-    if s.p.shots.len() > 0 { select(mut s, s.p.shots[0].id.clone()) }
     let started = false
     let opened = false
     let clean = true
@@ -1613,7 +1605,7 @@ pub fn run_desktop_app(work_root: str, repo_root: str) -> u8 needs { ui.WindowHo
         r.sh.on_quit(.Quit)
         if s.fd != 0 { r.sh.fd(s.fd.to_i32(), .Wake) }
         if !s.jobs.is_empty() { r.sh.every("jobs", std.time.millis(150), .Tick) }
-        r.sh.every("disk", std.time.seconds(2), .CheckDisk)
+        if !s.home { r.sh.every("disk", std.time.seconds(2), .CheckDisk) }
         if s.save_at != 0 { r.sh.at("save", s.save_at, .Save) }
         if s.make_at != 0 { r.sh.at("make", s.make_at, .AutoMake) }
         if s.note.is_some() { r.sh.at("note", s.note_until, .HideNote) }
@@ -1662,7 +1654,7 @@ pub fn run_desktop_app(work_root: str, repo_root: str) -> u8 needs { ui.WindowHo
                         s.inset = Av.inset().to_f32()
                         let _ = lw.sh.set_cursor(if s.on_edge { .ResizeEW } else { .Default })
                         sync_player(mut s)
-                        paint_strip(mut s)
+                        if !s.home { paint_strip(mut s) }
                         draw_studio(s, mut lw.session.scene.draft)
                     }
                     pump = r.after_draw()
@@ -1690,17 +1682,27 @@ pub fn run_desktop_app(work_root: str, repo_root: str) -> u8 needs { ui.WindowHo
 }
 
 /// Draws the window offscreen into a PNG, for looking at the layout without opening it.
-pub fn run_desktop_headless_render(work_root: str, repo_root: str, out_png: str) -> u8 needs { ui.WindowHost, Av, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+pub fn run_desktop_headless_render(work_root: str, repo_root: str, out_png: str, panel: str) -> u8 needs { ui.WindowHost, Av, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let sh = ui.Window.open(WIN_W, WIN_H, "Crimson", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
     if !sh.is_open() {
         std.sys.Stdio.eprintln("crimson: no offscreen window")
         return 2u8
     }
     defer sh.close()
-    let s = new_studio(work_root, repo_root, first_project(work_root))
+    let s = home_studio(work_root, repo_root)
     attach(mut s, mut sh)
-    if s.p.shots.len() > 0 { select(mut s, s.p.shots[0].id.clone()) }
-    paint_strip(mut s)
+    s.recents = gather_recent(work_root, [])
+    s.wall_ms = now_ms()
+    if panel == "settings" { s.sheet = .Settings; s.health = .Some(run_doctor()) }
+    if panel == "editor" || panel == "style" {
+        let all = list_projects(work_root) ?? []
+        if !all.is_empty() && (try load_project(work_root, all[0].id)) is .Ok(p) {
+            s.home = false
+            enter(mut s, move p)
+            if panel == "style" { s.panel = .Style }
+            paint_strip(mut s)
+        }
+    }
     let scene = ui.Scene.open<StudioMsg>(2048u64, WIN_W, WIN_H)
     scene.prefer(.Instant)
     let kind = scene.step_host_with(s, mut sh, draw_studio)
@@ -1838,7 +1840,6 @@ test "the timeline and every prompt can be found on screen" {
     s.panel = .Style
     assert on_screen(s, [prompt_id(.Brief)])
     s.panel = .Ideas
-    s.sheet = .NewVideo
-    assert on_screen(s, [prompt_id(.Ask), prompt_id(.NewBrief)])
+    assert on_screen(s, [prompt_id(.Ask)])
     assert on_screen(new_studio("/nowhere", "/nowhere", Project { id: "e", name: "E" }), [timeline_id(), prompt_id(.Pitch)])
 }

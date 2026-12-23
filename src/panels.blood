@@ -1,0 +1,254 @@
+namespace dxd_crimson
+
+/// The web tools receive the project and its timing. Keys are not part of either.
+@derive(std.Json)
+priv struct ToolPanel {
+    kind: str,
+    project: Project,
+    selectedId: str,
+    headMS: u64,
+    timeline: TimelineSummary,
+    repo_root: str,
+    assets: str,
+    busy: bool,
+    unmade: u64,
+    cents: u64,
+    silent: u64,
+    variable: bool,
+    native: bool = true,
+    providers: Vec<ProviderStatus>,
+    opencodeReady: bool,
+    home: bool,
+    kits: Vec<ModelKit>,
+    captionCount: u64,
+}
+
+@derive(std.Json)
+pub struct CatalogPanel {
+    pub kind: str = "catalog",
+    pub catalog: Vec<ModelList>,
+    pub error: str,
+}
+
+@derive(std.Json)
+pub struct Estimate {
+    pub unmade: u64,
+    pub cents: u64,
+    pub silent: u64,
+    pub variable: bool,
+}
+
+pub fn estimate_project(p: Project) -> Estimate {
+    let todo = shots_to_render(p, false)
+    let cents: u64 = 0
+    let variable = false
+    for id in todo {
+        if find_shot_index(p, id) is .Some(ix) {
+            let cost = shot_cents(p, p.shots[ix])
+            let (route, _) = video_route(p.provider, !p.shots[ix].image_path.is_empty())
+            if cost > 0 && ((p.provider.images != "gemini" && p.shots[ix].kind == "gemini_image") ||
+                (route != "gemini" && p.shots[ix].kind == "gemini_veo")) { variable = true }
+            else { cents += cost }
+        }
+    }
+    Estimate { unmade: todo.len(), cents, silent: p.audio_clips.count(|c| c.path.is_empty()), variable }
+}
+
+pub fn open_tool(mut s: Studio, kind: str) needs { Av, std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    if s.locked() && !(kind == "capture" && s.recording) { fail crimson_err("busy", "Wait for the Director to finish first.") }
+    if (kind == "motion" || kind == "output") && s.tl.total_frames == 0 {
+        fail crimson_err("empty", "Add a clip before opening this tool.")
+    }
+    if s.home && kind != "providers" { fail crimson_err("empty", "Open a project first.") }
+    if !s.home { ensure_project_dirs(s.root, s.p.id)? }
+    let estimate = estimate_project(s.p)
+    s.speed = 0
+    s.sheet = .None
+    s.writing = .None
+    save_now(mut s)
+    let payload = ToolPanel {
+        kind: kind.clone(), project: s.p.clone(), timeline: s.tl.clone(), headMS: frames_to_ms(s.head, s.tl.fps),
+        selectedId: s.sel.clone(), repo_root: s.repo_root.clone(), assets: if s.home { "" } else { project_subdir(s.root, s.p.id, "assets")? },
+        providers: if s.health is .Some(h) { h.providers.clone() } else { [] }, home: s.home,
+        opencodeReady: if s.health is .Some(h) { h.tools.opencode.available } else { false },
+        captionCount: if kind == "output" { visible_captions(s.p).len() } else { 0 },
+        kits: if kind == "providers" { load_kits(s.workspace) } else { [] },
+        busy: s.busy(), unmade: estimate.unmade, cents: estimate.cents, silent: estimate.silent, variable: estimate.variable,
+    }
+    if Av.panel(std.bytes.of_str(std.json.encode(payload))) == 0 { fail crimson_err("panel", "Could not open the editor.") }
+    if kind == "capture" { s.recording = true }
+}
+
+priv fn read_reply() -> str needs { Av } {
+    let room: u64 = 8192
+    loop {
+        let raw: buf<u8> = std.buf.filled<u8>(room, 0u8)
+        let n = {
+            let dst = std.buf.slice_u8_mut(mut raw, 0u64, room)
+            Av.reply(mut dst)
+        }
+        if n <= room {
+            let bytes = Vec.with_capacity<u8>(n)
+            for i in 0..n { bytes.push(raw.get(i)) }
+            return std.text.from_utf8_lossy(bytes)
+        }
+        room = n
+    }
+}
+
+@derive(std.Json)
+priv struct OutputChanges {
+    pub delivery: Delivery,
+    pub deliveries: Vec<Delivery> = [],
+    pub presets: Vec<Delivery> = [],
+}
+
+pub fn finish_tool(mut s: Studio, mut pool: Vec<std.sys.IoChild>, mut cmds: ui.Cmds<StudioMsg>) needs { Av, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let text = read_reply()
+    let reply = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => fail crimson_err("bad_reply", "The editor returned unreadable changes.") }
+    let action = mcp_arg_str(reply, "type", "")
+    let error = mcp_arg_str(reply, "error", "")
+    if action == "capture" { s.recording = false }
+    if !error.is_empty() { fail crimson_err("editor", error) }
+    if action == "cancel" { return }
+    if action == "document" {
+        cmds.send(.Document { action: mcp_arg_str(reply, "action", ""), path: mcp_arg_str(reply, "path", "") })
+        return
+    }
+    if mcp_arg_str(reply, "project_id", "") != s.p.id { fail crimson_err("changed_project", "The original project is no longer open.") }
+    if action == "models" {
+        if !s.jobs.any(|j| j.kind == "models") {
+            start(mut s, mut pool, JobSpec { kind: "models", target: mcp_arg_str(reply, "provider", ""), project: Project { id: "", name: "" } }, "Checking models", 0)
+        }
+        return
+    }
+    if action == "capture" {
+        let file = mcp_arg_str(reply, "path", "")
+        if file.is_empty() { return }
+        let .Some(info) = probe_media(file) else {
+            say_file(mut s, "Recording saved, but Crimson could not read it.", true, file)
+            return
+        }
+        if !info.video || info.ms == 0 {
+            say_file(mut s, "This recording has no playable video.", true, file)
+            return
+        }
+        s.hist.mark(s.p, s.sel, "")
+        let id = next_shot_id(s.p)
+        let shot = Shot { id: id.clone(), name: "Screen recording", kind: "media", video_path: file, duration_ms: info.ms, source_ms: info.ms, status: "ready",
+                          motion: std.json.Value.parse(r#"{"fit":"fit"}"#) ?? .Null }
+        let _ = try s.p.shots.insert(s.insert_at(), move shot)
+        touched(mut s)
+        show_clip(mut s, id)
+        save_now(mut s)
+        say(mut s, "Recording added. Open Motion to frame it or add a zoom.", false)
+        return
+    }
+    if action == "xml" { cmds.send(.Reveal(s.p.exports.fcpxml_path.clone())); return }
+    if action == "subtitles" { cmds.send(.Reveal(s.p.exports.subtitles.clone())); return }
+    if action == "srt" || action == "transcribe" {
+        if s.busy() { fail crimson_err("busy", "Let the current job finish before making subtitles.") }
+        if action == "transcribe" && !s.connected("zen") {
+            s.sheet = .Settings
+            fail crimson_err("missing_zen_key", "Add an OpenCode Zen key for transcription.")
+        }
+        let target = if action == "srt" { "write" } else if mcp_arg_bool(reply, "layers", false) { "layers" } else { "transcribe" }
+        let spec = JobSpec { kind: "captions", target, project: s.p.clone() }
+        start(mut s, mut pool, move spec, "Captions", 0)
+        return
+    }
+    if action == "resolve" { cmds.send(.SendToResolve); return }
+    if action == "last" { cmds.send(.PlayFile(s.p.exports.master_mp4.clone())); return }
+    if action == "reveal" { cmds.send(.Reveal(s.p.exports.master_mp4.clone())); return }
+    if action == "sheet" { cmds.send(.PlayFile(s.p.exports.contact_sheet.clone())); return }
+    if action == "apply" {
+        let p = s.p.clone()
+        apply_motion(mut p, motion_from_json(text)?)?
+        let assets = project_subdir(s.root, s.p.id, "assets")?
+        for layer in p.layers { check_layers(layer, assets, 0)? }
+        s.hist.mark(s.p, s.sel, "")
+        s.p = p
+        touched(mut s)
+        go(mut s, ms_to_nearest_frame(mcp_arg_u64(reply, "headMS", 0), s.tl.fps))
+        follow(mut s)
+    } else if action == "canvas" {
+        let format = canvas_format(mcp_arg_u64(reply, "width", 0), mcp_arg_u64(reply, "height", 0), mcp_arg_u64(reply, "fps", 0))?
+        s.hist.mark(s.p, s.sel, "")
+        let at = frames_to_ms(s.head, s.tl.fps)
+        s.p.format = format
+        touched(mut s)
+        go(mut s, ms_to_nearest_frame(at, s.p.format.fps))
+        follow(mut s)
+    } else if action == "providers" {
+        let .Some(settings) = reply.get_view("provider") else { return }
+        let provider = try { std.json.decode<ProviderConfig>(settings.encode())? } catch { std.json.Bad { .. } => fail crimson_err("bad_provider", "Invalid provider settings.") }
+        validate_providers(provider)?
+        if reply.get_view("kits") is .Some(raw) {
+            let kits = try { std.json.decode<Vec<ModelKit>>(raw.encode())? } catch { _ => fail crimson_err("invalid_kit", "Check your saved model kits.") }
+            if kits != load_kits(s.workspace) { save_kits(s.workspace, kits)? }
+        }
+        if s.home || mcp_arg_bool(reply, "defaults", false) {
+            save_defaults(s.workspace, provider)?
+        }
+        if s.home {
+            s.p.provider = provider
+            say(mut s, "Model choices saved for new projects.", false)
+            return
+        }
+        s.hist.mark(s.p, s.sel, "")
+        s.p.provider = provider
+        touched(mut s)
+        say(mut s, "AI settings saved for this video.", false)
+    } else if action == "export" || action == "draft" || action == "save" {
+        let change = try { std.json.decode<OutputChanges>(text)? } catch { std.json.Bad { .. } => fail crimson_err("bad_export", "Invalid export settings.") }
+        let _ = delivery_format(change.delivery, s.p.format)?
+        if action != "save" { validate_batch(change.deliveries, s.p.format)? }
+        s.p.delivery = change.delivery
+        s.p.presets = change.presets
+        touched(mut s)
+        save_now(mut s)
+        if action == "save" { say(mut s, "Export settings saved.", false); return }
+        if s.busy() { fail crimson_err("busy", "Wait for the current job to finish, then export.") }
+        if change.deliveries.any(|d| !d.graphics_only) && !all_described(mut s) { return }
+        let spec = JobSpec { kind: "export", project: s.p.clone(), preview: action == "draft", deliveries: change.deliveries }
+        start(mut s, mut pool, move spec, "Export", s.tl.total_frames)
+        return
+    }
+    save_now(mut s)
+}
+
+@derive(std.Json)
+priv struct KeyPrompt { name: str, ready: bool }
+
+pub fn Studio.connected(s: Studio, id: str) -> bool {
+    if s.health is .Some(h) { h.providers.any(|p| p.id == id && p.status == "ready") } else { true }
+}
+
+pub fn manage_key(mut s: Studio, mut pool: Vec<std.sys.IoChild>, id: str) needs { Av, ui.desktop.CredentialHost, std.sys.Env, std.sys.Process } {
+    if !"openai anthropic zen gemini".split(" ").contains(id) { return }
+    let info = std.json.encode(KeyPrompt { name: provider_label(id), ready: s.connected(id) })
+    let raw: buf<u8> = std.buf.filled<u8>(4096, 0u8)
+    let n = {
+        let dst = std.buf.slice_u8_mut(mut raw, 0u64, 4096)
+        Av.key(std.bytes.of_str(info), mut dst)
+    }
+    if n == 0 { return }
+    if n == 1 {
+        if (try ui.desktop.CredentialHost.delete(KEYCHAIN_SERVICE, provider_account(id))) is .Err(_) {
+            say(mut s, "No saved key could be removed. Environment keys are managed separately.", true)
+            return
+        }
+        say(mut s, "Removed the saved key.", false)
+    } else {
+        if n > 4096 { say(mut s, "Paste a valid API key.", true); return }
+        let bytes = Vec.with_capacity<u8>(n)
+        for i in 0..n { bytes.push(raw.get(i)) }
+        if !is_provider_key(std.text.from_utf8_lossy(bytes)) { say(mut s, "Paste a key without spaces or quotes.", true); return }
+        if (try ui.desktop.CredentialHost.set(KEYCHAIN_SERVICE, provider_account(id), bytes)) is .Err(_) {
+            say(mut s, "Keychain could not save this key.", true)
+            return
+        }
+        say(mut s, "Saved in Keychain.", false)
+    }
+    start(mut s, mut pool, JobSpec { kind: "doctor", project: Project { id: "", name: "" } }, "Checking tools", 0)
+}

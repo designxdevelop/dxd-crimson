@@ -1,0 +1,55 @@
+namespace dxd_crimson
+
+// Opening a 4K master must not allocate the size of the file for each seek.
+// A stream retains a filename and identity, with one descriptor per read. A concurrent
+// atomic replacement ends the old stream instead of splicing two different files together.
+priv struct MediaStream {
+    path: str,
+    file: std.sys.Stat,
+    next: u64 = 0,
+}
+
+priv struct Downloads { streams: Map<u64, MediaStream> }
+priv fn new_downloads() -> std.sync.Mutex<Downloads> {
+    std.sync.Mutex.new(Downloads { streams: Map.new<u64, MediaStream>() })
+}
+
+priv fn media_read(path: str, file: std.sys.Stat, offset: u64, len: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let fd = try { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? } catch { std.sys.IoError { .. } => return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Ok(actual) = try std.sys.Fs.stat_fd(fd) else { return .None }
+    if actual != file { return .None }
+    try { .Some(std.sys.Fs.read_exact_at(fd, offset, len)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn next_chunk(downloads: std.sync.Mutex<Downloads>, id: u64, mut out: std.bytes.Bytes) -> http.PullStep needs { std.sys.Fs } {
+    let result = std.sync.Mutex.with<Downloads, Option<MediaStream>>(downloads, |mut state: Downloads| -> Option<MediaStream> {
+        state.streams.remove(id)
+    })
+    let .Some(stream) = result else { return .Abort }
+    let len = std.num.min(131072u64, stream.file.len - stream.next)
+    let .Some(data) = media_read(stream.path, stream.file, stream.next, len) else { return .Abort }
+    out.push_bytes(data)
+    stream.next += len
+    if stream.next == stream.file.len { return .Done }
+    start_download(downloads, id, stream)
+    .More
+}
+
+priv fn start_download(downloads: std.sync.Mutex<Downloads>, id: u64, stream: MediaStream) {
+    std.sync.Mutex.with<Downloads, ()>(downloads, |mut state: Downloads| {
+        let _ = state.streams.insert(id, stream.clone())
+    })
+}
+
+priv fn stream_media(downloads: std.sync.Mutex<Downloads>, id: u64, path: str, file: std.sys.Stat, ct: str) -> http.Outcome {
+    let head = try {
+        http.ResponseHead.ok().with_content_type(ct)?
+          .with_header("X-Content-Type-Options", "nosniff")?
+          .with_header("Content-Security-Policy", "sandbox")?
+          .with_header("Accept-Ranges", "bytes")?
+          .with_header("Cache-Control", "no-store")?
+    } catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => return .Abort }
+    start_download(downloads, id, MediaStream { path: path.clone(), file })
+    .Pull { head, flight: http.FlightId.new(id) }
+}

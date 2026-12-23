@@ -1,0 +1,148 @@
+namespace dxd_crimson
+
+priv fn document_example(home: str) -> Project needs { std.sys.Fs } fails { CrimsonError } {
+    let paths = r#"{"type":"group","layers":[{"type":"image","path":"HOME/assets/logo.png","overrides":{"9:16":{"path":"HOME/assets/tall.png"}}},{"type":"text","text":"HOME/assets/logo.png"}]}"#
+    let group = try { std.json.Value.parse(paths.replace("HOME", home))? } catch { _ => fail crimson_err("test", "invalid fixture") }
+    let p = Project {
+        id: "tour", name: "Walkthrough", brief: "Keep $home/assets/logo.png as text.",
+        shots: [
+            Shot { id: "s1", name: "Generated", kind: "gemini_veo", image_path: "$home/assets/logo.png", video_path: "$home/renders/paid.mov", motion: group.clone() },
+            Shot { id: "s2", name: "Model", kind: "baku_3d", script_path: "$home/assets/tour.js", blend_path: "$home/renders/scene.blend", video_path: "$home/renders/model.mov" },
+            Shot { id: "s3", name: "Stale", kind: "media", image_path: "$home/assets/tall.png", video_path: "$home/renders/old.mov", render_key: "stale" },
+            Shot { id: "s4", name: "Linked", kind: "media", video_path: "/Volumes/Media/camera.mov" },
+            Shot { id: "s5", name: "Portrait", kind: "gemini_image", image_path: "$home/assets/tall.png", video_path: "$home/renders/image.mp4" },
+            Shot { id: "s6", name: "Reimported", kind: "media", video_path: "$home/exports/main.mp4" },
+        ],
+        layers: [group],
+        audio_clips: [AudioClip { id: "song", path: "$home/assets/music.wav" }, AudioClip { id: "external", path: "/Volumes/Media/voice.wav" }],
+        exports: Exports {
+            master_mp4: "$home/exports/main.mp4", contact_sheet: "$home/exports/sheet.png",
+            files: ["$home/exports/main.mp4", "$home/exports/frames/frame-0000001.png"],
+            fcpxml_path: "$home/exports/tour.fcpxml", edl_path: "$home/exports/tour.edl",
+            subtitles: "$home/exports/tour.srt",
+        },
+    }
+    p.shots[0].render_key = shot_render_key(p, p.shots[0])
+    p.shots[1].render_key = "${shot_render_key(p, p.shots[1])}-draft"
+    p.shots[4].image_key = shot_image_key(p, p.shots[4])
+    p.shots[4].render_key = shot_render_key(p, p.shots[4])
+    for file in ["assets/logo.png", "assets/tall.png", "assets/music.wav", "assets/tour.js", "renders/paid.mov", "renders/scene.blend", "exports/main.mp4"] {
+        try { std.sys.write_text("$home/$file", file)? } catch { _ => fail crimson_err("test", "cannot write fixture") }
+    }
+    p
+}
+
+priv fn check_document_example(p: Project, home: str, original: str) {
+    assert p.id == "tour" && p.brief == "Keep $original/assets/logo.png as text."
+    assert p.shots[0].image_path == "$home/assets/logo.png" && p.shots[0].video_path == "$home/renders/paid.mov"
+    assert !shot_needs_render(p, p.shots[0]) && !shot_needs_render(p, p.shots[1]) && shot_is_draft(p.shots[1])
+    assert p.shots[1].script_path == "$home/assets/tour.js" && p.shots[1].blend_path == "$home/renders/scene.blend"
+    assert shot_needs_render(p, p.shots[2]) && p.shots[2].render_key == "stale"
+    assert p.shots[3].video_path == "/Volumes/Media/camera.mov"
+    assert p.shots[4].image_key == shot_image_key(p, p.shots[4]) && !shot_needs_render(p, p.shots[4])
+    assert p.audio_clips[0].path == "$home/assets/music.wav" && p.audio_clips[1].path == "/Volumes/Media/voice.wav"
+    let text = p.layers[0].encode()
+    assert text.contains("\"path\":\"$home/assets/tall.png\"") && text.contains("\"path\":\"$home/assets/logo.png\"")
+    assert text.contains("\"text\":\"$original/assets/logo.png\"") && p.shots[0].motion == p.layers[0]
+}
+
+test "portable document saves relative media and survives a folder move" {
+    provide { std.sys.Host } {
+        let scratch = "/tmp/crimson-portable-${std.sys.Process.pid()}-${now_ms()}"
+        std.sys.Fs.create_dir(scratch)?
+        defer { let _ = try std.sys.Fs.remove_tree(scratch) }
+        let root = "$scratch/Tour.crimson"
+        let home = project_dir(root, "tour")?
+        ensure_project_dirs(root, "tour")?
+        let saved = save_project(root, document_example(home)?)?
+        check_document_example(saved, home, home)
+        let packed = std.json.decode<Project>(std.sys.Fs.read_text("$home/project.json")?)?
+        assert packed.shots[0].image_path == "assets/logo.png" && packed.shots[0].video_path == "renders/paid.mov"
+        assert packed.shots[1].script_path == "assets/tour.js" && packed.shots[1].blend_path == "renders/scene.blend"
+        assert packed.audio_clips[0].path == "assets/music.wav" && packed.exports.master_mp4 == "exports/main.mp4"
+        assert packed.exports.files[1] == "exports/frames/frame-0000001.png"
+        assert packed.exports.subtitles == "exports/tour.srt"
+        assert packed.shots[5].video_path == packed.exports.master_mp4
+        assert packed.layers[0].encode().contains("\"path\":\"assets/tall.png\"")
+        assert !shot_needs_render(packed, packed.shots[0]) && shot_is_draft(packed.shots[1])
+        let moved = "$scratch/Moved Tour.crimson"
+        std.sys.Fs.rename(root, moved)?
+        let reopened = load_project(moved, "tour")?
+        let there = project_dir(moved, "tour")?
+        check_document_example(reopened, there, home)
+        assert reopened.exports.master_mp4 == "$there/exports/main.mp4"
+        assert reopened.shots[5].video_path == reopened.exports.master_mp4
+        assert reopened.exports.contact_sheet == "$there/exports/sheet.png"
+        assert reopened.exports.files[1] == "$there/exports/frames/frame-0000001.png"
+        assert reopened.exports.subtitles == "$there/exports/tour.srt"
+        assert reopened.exports.fcpxml_path == "$there/exports/tour.fcpxml" && reopened.exports.edl_path == "$there/exports/tour.edl"
+        assert save_project(moved, reopened.clone())?.shots == reopened.shots
+        assert (try copy_project(moved, "tour", "")) is .Err(_)
+        assert (try save_project(moved, Project { id: "other", name: "Other" })) is .Err(_)
+        assert list_projects(moved)?.len() == 1
+        let copy = "$scratch/Another.crimson"
+        std.sys.Fs.create_dir(copy)?
+        let duplicate = duplicate_document(moved, "tour", copy, "Another")?
+        check_document_example(duplicate, project_dir(copy, "tour")?, home)
+        assert duplicate.exports == (Exports {})
+        assert duplicate.shots[5].video_path == reopened.exports.master_mp4
+    }
+}
+
+test "portable document duplication owns media and never overwrites or recurses" {
+    provide { std.sys.Host } {
+        let scratch = "/tmp/crimson-document-copy-${std.sys.Process.pid()}-${now_ms()}"
+        std.sys.Fs.create_dir(scratch)?
+        defer { let _ = try std.sys.Fs.remove_tree(scratch) }
+        let root = "$scratch/.crimson"
+        let home = project_dir(root, "tour")?
+        ensure_project_dirs(root, "tour")?
+        let original = save_project(root, document_example(home)?)?
+        let before = std.sys.Fs.read_text("$home/project.json")?
+        assert std.json.decode<Project>(before)?.shots[0].image_path == "$home/assets/logo.png"
+        let copy = "$scratch/Second.crimson"
+        std.sys.Fs.create_dir(copy)?
+        let duplicate = duplicate_document(root, original.id, copy, "Second")?
+        let there = project_dir(copy, "tour")?
+        check_document_example(duplicate, there, home)
+        assert duplicate.name == "Second" && duplicate.exports == (Exports {})
+        assert load_project(copy, "tour")? == duplicate
+        assert std.sys.Fs.read_text("$there/renders/paid.mov")? == "renders/paid.mov"
+        assert !std.sys.Fs.exists("$there/exports/main.mp4")?
+        std.sys.write_text("$there/assets/logo.png", "changed")?
+        assert std.sys.Fs.read_text("$home/assets/logo.png")? == "assets/logo.png"
+        assert std.sys.Fs.read_text("$home/project.json")? == before
+        assert (try duplicate_document(root, original.id, copy, "Overwritten")) is .Err(_)
+        assert std.sys.Fs.read_text("$there/assets/logo.png")? == "changed"
+        let inside = "$home/assets/Inside.crimson"
+        std.sys.Fs.create_dir(inside)?
+        assert (try duplicate_document(root, original.id, inside, "Inside")) is .Err(_)
+        assert std.sys.Fs.list(inside)?.is_empty()
+        let alias = "$scratch/Alias.crimson"
+        std.sys.Fs.symlink(inside, alias)?
+        assert (try duplicate_document(root, original.id, alias, "Alias")) is .Err(_)
+        assert std.sys.Fs.list(inside)?.is_empty()
+    }
+}
+
+test "portable documents reject escaping paths and foreign image layers" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let root = "/mem/Demo.crimson"
+        ensure_project_dirs(root, "tour")?
+        let path = project_json_path(root, "tour")?
+        for json in [
+            r#"{"id":"tour","name":"Bad","shots":[{"id":"s","name":"x","video_path":"renders/../../private.mov"}]}"#,
+            r#"{"id":"tour","name":"Bad","layers":[{"type":"group","layers":[{"type":"image","path":"/outside.png"}]}]}"#,
+            r#"{"id":"tour","name":"Bad","layers":[{"type":"image","overrides":{"9:16":{"path":"assets/../outside.png"}}}]}"#,
+        ] {
+            std.sys.write_text(path, json)?
+            assert (try load_project(root, "tour")) is .Err(_)
+        }
+        std.sys.Fs.remove(path)?
+        std.sys.write_text("/mem/external.json", r#"{"id":"tour","name":"External"}"#)?
+        std.sys.Fs.symlink("/mem/external.json", path)?
+        assert (try load_project(root, "tour")) is .Err(_)
+        assert (try save_project(root, Project { id: "tour", name: "Fresh" })) is .Err(_)
+        assert std.sys.Fs.read_text("/mem/external.json")? == r#"{"id":"tour","name":"External"}"#
+    }
+}

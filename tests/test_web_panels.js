@@ -1,0 +1,664 @@
+// Optional integration test. Run with jsdom on the Node module path.
+// No installed Crimson app, server, media files or provider accounts are used.
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { readFileSync } = require('node:fs');
+const { join } = require('node:path');
+let JSDOM;
+try { ({ JSDOM } = require('jsdom')); }
+catch (err) { if (err.code !== 'MODULE_NOT_FOUND') throw err; }
+
+const read = file => readFileSync(join(__dirname, '../web', file), 'utf8');
+const skip = !JSDOM && 'Install jsdom to exercise the optional Web Studio integration checks.';
+const object = v => JSON.parse(JSON.stringify(v));
+const tick = () => new Promise(resolve => setImmediate(resolve));
+function mockWindow(w) {
+  w.HTMLElement.prototype.scrollIntoView = () => {};
+  w.HTMLElement.prototype.showPopover = function () { this.hidden = false; };
+  w.HTMLElement.prototype.hidePopover = function () { this.hidden = true; };
+  w.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+  w.HTMLDialogElement.prototype.close = function () { this.open = false; };
+  w.ResizeObserver = class { observe() {} };
+  w.structuredClone = structuredClone;
+  Object.defineProperty(w.HTMLElement.prototype, 'clientWidth', { get() { return this.id === 'scroller' ? 900 : 800; } });
+  Object.defineProperty(w.HTMLElement.prototype, 'clientHeight', { get() { return 460; } });
+  w.HTMLElement.prototype.getBoundingClientRect = () => ({ top: 0, left: 0, width: 800, height: 450, right: 800, bottom: 450 });
+}
+function events(w) {
+  const el = selector => {
+    const found = w.document.querySelector(selector);
+    assert.ok(found, 'Missing ' + selector);
+    return found;
+  };
+  return {
+    el, click: selector => el(selector).click(),
+    change(selector, value, type = 'input') {
+      const target = el(selector);
+      target.value = value;
+      target.dispatchEvent(new w.Event(type, { bubbles: true }));
+    },
+  };
+}
+
+async function studio(t, prepare = () => {}) {
+  const dom = new JSDOM(read('index.html'), { url: 'http://localhost:4040/', runScripts: 'outside-only' });
+  const w = dom.window;
+  mockWindow(w);
+  t.after(() => w.close());
+  const win = events(w), { el, click } = win;
+  const calls = [], errors = [], raf = [];
+  const onError = e => { errors.push(e.error || Error(e.message)); };
+  w.addEventListener('error', onError);
+  const project = {
+    id: 'sample', name: 'Synthetic cut', updated_at_ms: 1, brand: {},
+    format: { width: 3840, height: 2160, aspect: '16:9', fps: 30 },
+    provider: { active: 'gemini', opencode_model: 'example/demo', openai_model: 'demo', gemini_text_model: 'example' },
+    shots: [{ id: 'intro', name: 'Intro', kind: 'title_card', duration_ms: 4000, motion_offset_ms: 1000, motion: null }],
+    layers: [], delivery: {}, presets: [], exports: {},
+  };
+  const timeline = { fps: 30, total_frames: 120, total_ms: 4000, shots: [
+    { id: 'intro', start_frame: 0, end_frame: 120, frames: 120, start_ms: 0, end_ms: 4000 },
+  ] };
+  prepare(project);
+  const path = '/api/projects/sample';
+  const config = {
+    models: [{ id: 'gemini', models: ['gemini-synthetic'], error: '' }],
+    estimate: { cents: 125, unmade: 2, silent: 1, variable: false },
+  };
+  w.fetch = async (url, { method, body }) => {
+    const data = body ? JSON.parse(body) : null;
+    calls.push({ url, method, data });
+    const reply = result => ({ ok: true, text: async () => JSON.stringify(result) });
+    if (url === '/api/health') return reply({ tools: {}, providers: [
+      { id: 'gemini', status: 'ready', name: 'Google Gemini' },
+      { id: 'openai', status: 'needs_api_key', name: 'OpenAI' },
+      { id: 'zen', status: 'ready', name: 'OpenCode Zen' },
+      { id: 'anthropic', status: 'needs_api_key', name: 'Anthropic' },
+    ] });
+    if (url === '/api/projects') return reply({ projects: [project] });
+    if (url === '/api/models') return reply(config.models);
+    if (url === path) {
+      if (method === 'PUT') Object.assign(project, data, { updated_at_ms: project.updated_at_ms + 1 });
+      return reply({ project, timeline });
+    }
+    if (url === path + '/shots/intro' && method === 'PUT') {
+      project.shots[0] = data;
+      project.updated_at_ms++;
+      return reply({ project, timeline });
+    }
+    if (url === path + '/motion-image') return reply({ path: '/tmp/projects/sample/assets/imported.png' });
+    if (url === path + '/estimate') return reply(config.estimate);
+    if (url === path + '/assemble') {
+      const files = ['/tmp/exports/version.mov', '/tmp/exports/graphics/frame-0000001.png', '/tmp/exports/version.mp4'];
+      project.exports = { files, master_mp4: files[0] };
+      return reply({ ok: true, project, ...project.exports });
+    }
+    if (url === path + '/preview') return reply({ sourceWidth: 1920, sourceHeight: 1080, dataURL: 'data:image/jpeg;base64,/9j/4AAQ' });
+    if (url === path + '/opencode') return reply({ ok: true, output: 'Synthetic response' });
+    errors.push(Error('Unexpected ' + method + ' ' + url));
+    return { ok: false, text: async () => '{"message":"Unexpected request"}' };
+  };
+  w.eval(read('app.js'));
+  async function flush() {
+    for (let i = 0; i < 12; i++) {
+      await tick();
+      if (errors.length) throw errors[0];
+      if (!raf.length) return;
+      for (const next of raf.splice(0)) next(0);
+    }
+    throw Error('Editor did not settle');
+  }
+  await flush();
+
+  async function open(button, kind = 'output') {
+    click('#btn-' + button);
+    await flush();
+    const frame = el('#dlg-editor iframe');
+    assert.ok(frame.src.endsWith('/' + kind + '/index.html'));
+    const child = frame.contentWindow;
+    child.document.open();
+    child.document.write(read(kind + '/index.html'));
+    child.document.close();
+    mockWindow(child);
+    child.addEventListener('error', onError);
+    child.requestAnimationFrame = fn => raf.push(fn);
+    child.cancelAnimationFrame = () => {};
+    // jsdom does not provide MessageEvent.source for nested windows.
+    w.postMessage = (data, origin) => {
+      assert.equal(origin, w.location.origin);
+      w.dispatchEvent(new w.MessageEvent('message', { source: child, origin, data: object(data) }));
+    };
+    const scripts = kind === 'motion' ? ['model.js', 'imports.js', 'editor.js'] : ['output.js'];
+    child.eval(scripts.map(script => read(kind + '/' + script)).join('\n'));
+    await flush();
+    assert.equal(el('#panel-error').hidden, true, el('#panel-error').textContent);
+    return { ...events(child), child };
+  }
+  return { ...win, w, calls, config, project, open, flush, last: suffix => calls.findLast(c => c.url.endsWith(suffix))?.data };
+}
+
+test('Studio embeds Canvas, preserves short edge and persists project size', { skip }, async t => {
+  const app = await studio(t);
+  app.change('[name="format.aspect"]', '9:16');
+  const view = await app.open('canvas');
+  assert.equal(app.project.format.width, 2160);
+  assert.equal(app.project.format.height, 3840);
+  assert.equal(view.el('#height').value, '3840');
+  view.click('#swap');
+  view.change('#rate', '60');
+  view.click('#apply');
+  await app.flush();
+  assert.deepEqual(app.project.format, { width: 3840, height: 2160, fps: 60, aspect: '16:9' });
+  assert.equal(app.el('#dlg-editor').open, false);
+});
+
+test('Studio saves settings before paid export, previews batch outputs and submits a separate draft', { skip }, async t => {
+  const app = await studio(t);
+  const view = await app.open('assemble');
+  assert.match(view.el('#info').textContent, /\$1\.25/);
+  assert.equal(view.el('#resolve').hidden, true);
+  view.change('#preset', '1', 'change');
+  assert.equal(view.el('#color').value, 'pq');
+  view.click('#add');
+  view.change('#codec', 'png', 'change');
+  view.click('#add');
+  view.click('#apply');
+  await app.flush();
+  const exportRequest = app.last('/assemble');
+  assert.equal(exportRequest.make, true);
+  assert.equal(exportRequest.preview, false);
+  assert.deepEqual(exportRequest.deliveries.map(d => [d.codec, d.color]), [['hevc', 'pq'], ['png', 'sdr']]);
+  assert.equal(app.calls.at(-3).method, 'PUT');
+  assert.equal(app.project.delivery.codec, 'png');
+  assert.match(app.el('#downloads a').href, /\/exports\/version.mov/);
+  app.change('#downloads select', '1', 'change');
+  assert.match(app.el('#downloads a').href, /\/exports\/graphics\/frame-0000001.png/);
+  assert.match(app.el('#stage img').src, /frame-0000001\.png/);
+  app.change('#downloads select', '2', 'change');
+  assert.match(app.el('#downloads a').href, /\/exports\/version.mp4/);
+  const draft = await app.open('assemble-variant');
+  draft.change('#preset', '2', 'change');
+  draft.click('#draft');
+  await app.flush();
+  assert.equal(app.last('/assemble').preview, true);
+  assert.equal(app.last('/assemble').deliveries[0].height, 720);
+  assert.equal(app.project.delivery.color, 'hlg');
+});
+
+test('Studio provider defaults and explicit CLI overrides survive the browser bridge', { skip }, async t => {
+  const app = await studio(t);
+  assert.match(app.el('#director-default').textContent, /OpenCode CLI/);
+  const view = await app.open('providers');
+  view.change('#active', 'openai', 'change');
+  assert.match(view.el('#keyHint').textContent, /OPENAI_API_KEY/);
+  view.change('#model', 'demo', 'change');
+  view.click('#apply');
+  await app.flush();
+  assert.equal(app.project.provider.active, 'openai');
+  assert.match(app.el('#active-provider').textContent, /OpenAI · key needed/);
+  for (const override of ['', 'provider/model']) {
+    app.change('#director-form [name="model"]', override);
+    app.change('#director-form [name="prompt"]', 'Describe the timeline');
+    app.el('#director-form').requestSubmit();
+    await app.flush();
+    assert.equal(app.last('/opencode').model, override);
+  }
+});
+
+test('Studio opens the Motion editor and applies only confirmed edits', { skip }, async t => {
+  const app = await studio(t);
+  const view = await app.open('motion', 'motion');
+  assert.equal(app.last('/preview').localMS, 0);
+  view.change('[data-number=x]', '20');
+  view.click('[data-diamond=x]');
+  view.click('[data-menu=text]');
+  view.click('#menu [title="Title"]');
+  view.change('#words', 'A <i>test</i>');
+  view.change('[aria-label="Layout to edit"]', '9:16', 'change');
+  view.change('[data-number=x]', '32');
+  await app.flush();
+  assert.equal(app.last('/preview').layers[0].x, 32);
+  assert.equal(app.project.layers.length, 0);
+  app.el('#dlg-editor').dispatchEvent(new app.w.Event('cancel', { cancelable: true }));
+  assert.equal(view.el('#discard').open, true);
+  view.click('#discard [data-op=closeDialog]');
+  view.click('[data-op=apply]');
+  await app.flush();
+  assert.equal(app.project.layers[0].text, 'A <i>test</i>');
+  assert.equal(app.project.layers[0].overrides['9:16'].x, 32);
+  assert.equal(app.project.shots[0].motion.keyframes[0].time, 1000);
+  assert.equal(app.el('#dlg-editor').open, false);
+});
+
+test('Motion rounds screen corners and edits positions in canvas pixels', { skip }, async t => {
+  const app = await studio(t);
+  const view = await app.open('layers', 'motion');
+  view.click('[title="Inset screen"]');
+  view.change('[aria-label="Position, size and type units"]', 'px', 'change');
+  assert.equal(view.el('[data-number=x]').value, '1920');
+  view.change('[data-number=x]', '1000');
+  await app.flush();
+  const spec = app.last('/preview').motion;
+  assert.ok(Math.abs(spec.x * 3840 / 100 - 1000) < .001);
+  assert.equal(spec.fit, 'fit');
+  assert.equal(spec.mask, 'rect');
+  assert.ok(spec.maskRadius > 0);
+  view.click('[data-op=undo]');
+  assert.equal(view.el('[data-number=x]').value, '1920');
+});
+
+test('Motion applies direct website stops once across aspect layouts and preserves existing takes', { skip }, async t => {
+  const app = await studio(t);
+  const shot = app.project.shots[0];
+  Object.assign(shot, { kind: 'website', camera_motion: 'hold', video_path: '/tmp/renders/example.mov' });
+  const view = await app.open('motion', 'motion');
+  view.change('[aria-label="Layout to edit"]', '9:16', 'change');
+  view.change('[aria-label="Website motion"]', 'section', 'change');
+  view.click('[data-op=apply]');
+  assert.ok(app.el('#dlg-editor').open);
+  assert.match(view.el('#toast').textContent, /CSS selector/);
+  view.change('#web-selector', '#pricing');
+  view.change('[aria-label="Section alignment"]', '0', 'change');
+  view.change('[aria-label="Website motion"]', 'stops', 'change');
+  assert.equal(view.child.document.querySelectorAll('.web-stop').length, 2);
+  view.change('[aria-label="Scroll easing"]', 'hold', 'change');
+  view.change('#time', '1.50', 'change');
+  view.click('[title="Add at playhead"]');
+  view.change('#web-position', '55', 'change');
+  view.click('[data-op=apply]');
+  await app.flush();
+  const current = app.project.shots[0];
+  assert.equal(current.video_path, shot.video_path);
+  assert.equal(current.camera_motion, 'hold');
+  assert.equal(current.motion.overrides, undefined);
+  assert.deepEqual(current.motion.web.stops.map(k => k.time), [1000, 2500, 4967]);
+  assert.equal(current.motion.web.stops[0].selector, '#pricing');
+  assert.equal(current.motion.web.stops[0].align, 0);
+  assert.equal(current.motion.web.stops[0].easing, 'hold');
+  assert.equal(current.motion.web.stops[1].position, 55);
+  assert.equal(app.last('/assemble'), undefined);
+});
+
+test('Motion keyframes can be repositioned directly on canvas and undone', { skip }, async t => {
+  const app = await studio(t);
+  app.project.shots[0].motion = { keyframes: [
+    { property: 'x', time: 1000, value: 20, easing: 'linear' },
+    { property: 'x', time: 2000, value: 70, easing: 'linear' },
+  ] };
+  const view = await app.open('layers', 'motion');
+  view.click('[data-op=animate]');
+  view.change('[aria-label="Animated property"]', 'x', 'change');
+  const target = view.el('[data-motion-time="2000"]');
+  const startX = +target.getAttribute('cx'), startY = +target.getAttribute('cy');
+  for (const name of ['pointerdown', 'pointermove', 'pointerup']) {
+    const down = name === 'pointerdown';
+    (down ? view.el('#stage') : view.child).dispatchEvent(new view.child.MouseEvent(name, {
+      bubbles: true, clientX: startX + (down ? 0 : 30), clientY: startY + (down ? 0 : 30),
+    }));
+  }
+  await app.flush();
+  const moved = app.last('/preview');
+  assert.equal(moved.timeMS, 1000);
+  assert.ok(moved.motion.keyframes.find(k => k.property === 'x' && k.time === 2000).value > 70);
+  assert.ok(moved.motion.keyframes.find(k => k.property === 'y' && k.time === 2000).value > 50);
+  view.click('[data-op=undo]');
+  await app.flush();
+  assert.equal(app.last('/preview').motion.keyframes.length, 2);
+});
+
+test('Studio blocks a stale export estimate before any paid requests', { skip }, async t => {
+  const app = await studio(t);
+  const view = await app.open('assemble');
+  app.project.updated_at_ms++;
+  view.click('#apply');
+  await app.flush();
+  assert.equal(app.last('/assemble'), undefined);
+  assert.equal(app.el('#dlg-editor').open, true);
+  assert.match(app.el('#panel-error').textContent, /Reopen Export/);
+  assert.equal(app.calls.some(c => c.method === 'PUT'), false);
+});
+
+test('Motion preserves concurrent clip framing during a layers-only edit and warns about a conflicting trim', { skip }, async t => {
+  const app = await studio(t);
+  const view = await app.open('motion', 'motion');
+  view.click('[data-menu=text]');
+  view.click('#menu [title="Title"]');
+  app.project.shots[0].motion = { x: 27 };
+  view.click('[data-op=apply]');
+  await app.flush();
+  assert.equal(app.project.shots[0].motion.x, 27);
+  assert.equal(app.project.layers.length, 1);
+  const edit = await app.open('motion', 'motion');
+  edit.change('[data-number=x]', '10');
+  app.project.shots[0].motion_offset_ms += 200;
+  edit.click('[data-op=apply]');
+  await app.flush();
+  assert.equal(app.project.shots[0].motion.x, 27);
+  assert.match(edit.el('#toast').textContent, /changed elsewhere/);
+  assert.equal(edit.el('[data-op=apply]').disabled, false);
+  assert.equal(app.el('#dlg-editor').open, true);
+});
+
+test('direct Gemini Director is distinct from a one-request CLI override', { skip }, async t => {
+  const app = await studio(t);
+  app.project.provider.director = 'gemini';
+  const view = await app.open('providers');
+  view.click('#cancel');
+  await app.flush();
+  assert.match(app.el('#director-default').textContent, /Google Gemini/);
+  app.change('#director-form [name="model"]', 'provider/once');
+  assert.match(app.el('#director-default').textContent, /CLI override/);
+  app.change('#director-form [name="prompt"]', 'Describe the timeline');
+  app.el('#director-form').requestSubmit();
+  await app.flush();
+  assert.equal(app.last('/opencode').model, 'provider/once');
+  assert.equal(app.el('#director-form [name="model"]').value, '');
+  assert.match(app.el('#director-default').textContent, /Google Gemini/);
+});
+
+test('model discovery is opt-in and sends neither project data nor a provider key', { skip }, async t => {
+  const app = await studio(t);
+  const view = await app.open('providers');
+  assert.equal(app.last('/api/models'), undefined);
+  let discovered;
+  view.child.CrimsonOutput.onModels = (rows, error) => { discovered = { rows, error }; };
+  app.w.postMessage({ type: 'models' }, app.w.location.origin);
+  app.w.postMessage({ type: 'models' }, app.w.location.origin);
+  await app.flush();
+  assert.deepEqual(app.calls.filter(c => c.url === '/api/models'), [{ url: '/api/models', method: 'POST', data: null }]);
+  assert.deepEqual(object(discovered), { rows: [{ id: 'gemini', models: ['gemini-synthetic'], error: '' }], error: '' });
+});
+
+test('first frames from project assets switch the active video provider without rendering', { skip }, async t => {
+  const url = '/tmp/projects/sample/assets/reference.png';
+  const app = await studio(t, project => {
+    Object.assign(project.provider, {
+      videos: 'gemini', gemini_video_model: 'gemini-omni-1.2-flash',
+      image_video: 'zen', image_video_model: 'veo-3.1-fast', zen_caption_model: 'whisper-large-v3-turbo',
+    });
+    project.shots[0].kind = 'gemini_veo';
+    project.layers = [{ type: 'group', layers: [
+      { type: 'image', path: url, name: 'Cover image' },
+      { type: 'image', path: '/tmp/projects/other/assets/private.png' },
+    ] }];
+  });
+  assert.match(app.el('#shot-provider').textContent, /Text to video · Google Gemini/);
+  assert.equal(app.el('#video-reference').options.length, 2);
+  app.change('#video-reference', url, 'change');
+  assert.equal(app.el('#shot-form [name=image_path]').value, url);
+  assert.match(app.el('#shot-provider').textContent, /Image to video · OpenCode Zen · veo-3.1-fast/);
+  assert.match(app.el('#active-provider').title, /Captions · OpenCode Zen · whisper-large-v3-turbo/);
+  assert.equal(app.calls.some(c => c.method === 'POST'), false);
+  app.el('#shot-form').requestSubmit();
+  await app.flush();
+  assert.equal(app.project.shots[0].image_path, url);
+  app.change('#video-reference', '', 'change');
+  assert.match(app.el('#shot-provider').textContent, /Text to video · Google Gemini/);
+});
+
+test('browser image import uses only a normalized PNG and the server-owned project path', { skip }, async t => {
+  const app = await studio(t, project => {
+    project.shots[0].kind = 'gemini_veo';
+    Object.assign(project.provider, { videos: 'zen', zen_video_model: 'seedance-2.5' });
+  });
+  app.w.URL.createObjectURL = () => 'blob:synthetic';
+  app.w.URL.revokeObjectURL = () => {};
+  app.w.Image = class {
+    naturalWidth = 8192;
+    naturalHeight = 4096;
+    async decode() {}
+  };
+  let dimensions;
+  app.w.HTMLCanvasElement.prototype.getContext = () => ({
+    drawImage: (_, x, y, width, height) => { dimensions = [width, height]; },
+  });
+  app.w.HTMLCanvasElement.prototype.toDataURL = () => 'data:image/png;base64,cG5n';
+  const field = app.el('#first-frame-file');
+  Object.defineProperty(field, 'files', { value: [{ name: 'example.jpeg', size: 23 }] });
+  field.dispatchEvent(new app.w.Event('change', { bubbles: true }));
+  await app.flush();
+  assert.deepEqual(dimensions, [4096, 2048]);
+  assert.deepEqual(app.last('/motion-image'), { png: 'cG5n' });
+  assert.equal(app.el('#video-reference').value, '/tmp/projects/sample/assets/imported.png');
+  assert.match(app.el('#shot-provider').textContent, /Image to video · OpenCode Zen · seedance-2.5/);
+  assert.equal(app.last('/assemble'), undefined);
+});
+
+test('one-time model input refuses keys before a request, and brand edits preserve newer settings', { skip }, async t => {
+  const app = await studio(t);
+  const model = '#director-form [name=model]';
+  for (const invalid of ['oc_sk_example', 'sk_example', 'sk-example', 'provider/../name']) {
+    app.change(model, invalid);
+    assert.equal(app.el(model).validity.valid, false);
+  }
+  app.change(model, 'provider/demo');
+  assert.equal(app.el(model).validity.valid, true);
+  app.project.provider.active = 'zen';
+  app.change('#project-form [name=name]', 'New name');
+  app.el('#project-form').requestSubmit();
+  await app.flush();
+  assert.equal(app.project.provider.active, 'zen');
+  assert.equal(app.project.name, 'New name');
+  assert.equal(app.last('/opencode'), undefined);
+});
+
+test('Studio refetches model choices before a render can charge another provider', { skip }, async t => {
+  const app = await studio(t, project => {
+    project.shots[0].kind = 'gemini_veo';
+    Object.assign(project.provider, { videos: 'gemini', gemini_video_model: 'gemini-omni-1.2-flash' });
+  });
+  assert.match(app.el('#shot-provider').textContent, /Google Gemini/);
+  Object.assign(app.project.provider, { videos: 'zen', zen_video_model: 'veo-3.1' });
+  app.click('#btn-render-shot');
+  await app.flush();
+  assert.equal(app.last('/render'), undefined);
+  assert.match(app.el('#status-text').textContent, /providers changed/);
+  assert.match(app.el('#shot-provider').textContent, /OpenCode Zen · veo-3.1/);
+});
+
+const options = (view, id) => [...view.el(id).options].map(o => o.value);
+const select = (view, id, value) => {
+  assert.ok(options(view, id).includes(value), 'Missing ' + id + ' choice ' + value);
+  view.change(id, value, 'change');
+  assert.equal(view.el(id).value, value);
+};
+
+test('one Zen key covers planner, Director, stills, both video routes, voice and captions while Gemini music stays separate', { skip }, async t => {
+  const app = await studio(t, p => {
+    p.shots[0].kind = 'gemini_veo';
+    p.shots[0].video_path = '/tmp/projects/sample/renders/existing.mp4';
+  });
+  const view = await app.open('providers');
+  assert.equal(view.el('#defaultsBox').hidden, true);
+  view.click('#allZen');
+  assert.match(view.el('#kitReason').textContent, /music/i);
+  for (const key of ['active', 'director', 'images', 'videos', 'image_video', 'voices', 'captions']) {
+    assert.equal(view.el('#' + key).value, 'zen', key);
+  }
+  for (const [id, value] of [
+    ['#model', 'gpt-5.4-mini'], ['#directorModel', 'claude-sonnet-5-6'],
+    ['#imagesModel', 'gpt-image-2.5-sunburst'], ['#videosModel', 'veo-3.1-fast'],
+    ['#image_videoModel', 'seedance-2.5-flash'], ['#voicesModel', 'grok-voice-tts-1.0'],
+    ['#captionsModel', 'whisper-large-v3'], ['#musicModel', 'lyria-4'],
+  ]) select(view, id, value);
+  assert.equal(view.el('#music').value, 'gemini');
+  assert.equal(view.el('#apply').disabled, false);
+  view.click('#apply');
+  await app.flush();
+  const p = app.project.provider;
+  assert.equal(p.active, 'zen');
+  assert.equal(p.zen_model, 'gpt-5.4-mini');
+  assert.equal(p.director_model, 'claude-sonnet-5-6');
+  assert.equal(p.zen_image_model, 'gpt-image-2.5-sunburst');
+  assert.equal(p.zen_video_model, 'veo-3.1-fast');
+  assert.equal(p.image_video_model, 'seedance-2.5-flash');
+  assert.equal(p.zen_voice_model, 'grok-voice-tts-1.0');
+  assert.equal(p.zen_caption_model, 'whisper-large-v3');
+  assert.equal(p.gemini_music_model, 'lyria-4');
+  assert.match(app.el('#shot-provider').textContent, /OpenCode Zen · veo-3.1-fast/);
+  assert.match(app.el('#director-default').textContent, /OpenCode Zen/);
+  assert.equal(app.project.shots[0].video_path, '/tmp/projects/sample/renders/existing.mp4');
+  assert.equal(app.calls.filter(c => c.method === 'POST').length, 0);
+});
+
+test('cross-vendor task choices stay independent and automatic routes track their parent model', { skip }, async t => {
+  const app = await studio(t);
+  const view = await app.open('project-providers');
+  select(view, '#active', 'anthropic');
+  select(view, '#model', 'claude-opus-5-6');
+  assert.equal(view.el('#directorModel').disabled, true);
+  assert.match(view.el('#directorModel').textContent, /claude-opus-5-6/);
+  select(view, '#director', 'opencode');
+  select(view, '#directorModel', 'openai/gpt-6.3-astra');
+  select(view, '#images', 'openai');
+  select(view, '#voices', 'zen');
+  select(view, '#videos', 'zen');
+  select(view, '#videosModel', 'seedance-2.5');
+  assert.equal(view.el('#image_videoModel').disabled, true);
+  assert.match(view.el('#image_videoModel').textContent, /seedance-2.5/);
+  select(view, '#image_video', 'gemini');
+  assert.equal(view.el('#image_videoModel').value, 'gemini-omni-1.2-flash');
+  assert.match(view.el('#keyHint').textContent, /ANTHROPIC_API_KEY/);
+  assert.match(view.el('#keyHint').textContent, /OPENAI_API_KEY/);
+  view.click('#apply');
+  await app.flush();
+  assert.equal(app.project.provider.anthropic_model, 'claude-opus-5-6');
+  assert.equal(app.project.provider.director_model, 'openai/gpt-6.3-astra');
+  assert.equal(app.project.provider.images, 'openai');
+  assert.equal(app.project.provider.voices, 'zen');
+  assert.equal(app.project.provider.videos, 'zen');
+  assert.equal(app.project.provider.image_video, 'gemini');
+  assert.match(app.el('#director-default').textContent, /OpenCode CLI/);
+  const reopen = await app.open('providers');
+  select(reopen, '#director', 'auto');
+  select(reopen, '#image_video', 'auto');
+  reopen.click('#apply');
+  await app.flush();
+  for (const key of ['director', 'director_model', 'image_video', 'image_video_model']) assert.equal(app.project.provider[key], '');
+  assert.match(app.el('#director-default').textContent, /Anthropic/);
+});
+
+test('typed discovery limits media and text menus to their matching models and preserves a custom draft', { skip }, async t => {
+  const app = await studio(t);
+  const view = await app.open('providers');
+  const catalog = { id: 'zen', error: '', images: ['seedream-5.5'], videos: ['veo-3.1-fast'],
+    voices: ['kokoro-82m'], captions: ['whisper-large-v3'] };
+  catalog.models = ['claude-sonnet-5-6', ...catalog.images, ...catalog.videos, ...catalog.voices, ...catalog.captions];
+  app.config.models = [catalog, { id: 'gemini', models: ['gemini-4-neon', 'lyria-4'], error: '' }];
+  view.click('#refreshModels');
+  assert.equal(view.el('#refreshModels').disabled, true);
+  await app.flush();
+  assert.equal(view.el('#refreshModels').disabled, false);
+  view.click('#allZen');
+  for (const [id, allowed] of [
+    ['#model', 'claude-sonnet-5-6'], ['#directorModel', 'claude-sonnet-5-6'], ['#imagesModel', 'seedream-5.5'],
+    ['#videosModel', 'veo-3.1-fast'], ['#image_videoModel', 'veo-3.1-fast'],
+    ['#voicesModel', 'kokoro-82m'], ['#captionsModel', 'whisper-large-v3'], ['#musicModel', 'lyria-4'],
+  ]) assert.deepEqual(options(view, id).filter(Boolean), [allowed], id);
+  select(view, '#directorModel', '');
+  view.change('#directorCustom', 'oc_sk_synthetic');
+  assert.equal(view.el('#apply').disabled, true);
+  view.change('#directorCustom', 'demo-custom-model');
+  assert.equal(view.el('#apply').disabled, false);
+  app.config.models = [{ id: 'zen', error: 'Access denied', models: [] }];
+  view.click('#refreshModels');
+  await app.flush();
+  assert.match(view.el('#catalogStatus').textContent, /Access denied/);
+  assert.equal(view.el('#directorCustom').value, 'demo-custom-model');
+  assert.equal(view.el('#videosModel').value, 'veo-3.1-fast');
+  view.click('#apply');
+  await app.flush();
+  assert.equal(app.project.provider.director_model, 'demo-custom-model');
+  assert.deepEqual(app.calls.filter(c => c.method === 'POST').map(c => c.url), ['/api/models', '/api/models']);
+});
+
+test('recommended kits, local custom kits and deletion survive a Web Studio panel reopen', { skip }, async t => {
+  const app = await studio(t);
+  const view = await app.open('providers');
+  for (const [index, model] of ['grok-imagine-video-1.5-lite', 'gemini-omni-1.2-flash', 'seedance-2.5-flash', 'veo-3.1'].entries()) {
+    select(view, '#kit', 'kit-' + index);
+    assert.equal(view.el('#videosModel').value, model);
+    assert.equal(view.el('#apply').disabled, false);
+  }
+  select(view, '#voicesModel', 'kokoro-82m');
+  assert.equal(view.el('#kit').value, '');
+  view.click('#saveKit');
+  view.change('#kitName', 'Launch');
+  view.click('#storeKit');
+  assert.equal(view.el('#kit').value, 'saved-0');
+  view.click('#apply');
+  await app.flush();
+  const stored = JSON.parse(app.w.localStorage.getItem('crimson.kits.v1'));
+  assert.equal(stored.length, 1);
+  assert.deepEqual(Object.keys(stored[0]).sort(), ['name', 'provider']);
+  const back = await app.open('providers');
+  select(back, '#kit', 'kit-0');
+  select(back, '#kit', 'saved-0');
+  assert.equal(back.el('#voicesModel').value, 'kokoro-82m');
+  back.click('#removeKit');
+  back.click('#apply');
+  await app.flush();
+  assert.deepEqual(JSON.parse(app.w.localStorage.getItem('crimson.kits.v1')), []);
+  assert.ok(!app.project.kits);
+});
+
+test('Zen export replaces fixed prices with variable charges and invalidates a model change even with the same timestamp', { skip }, async t => {
+  const app = await studio(t, p => {
+    p.shots[0].kind = 'gemini_veo';
+    Object.assign(p.provider, { videos: 'zen', zen_video_model: 'veo-3.1' });
+  });
+  app.config.estimate.variable = true;
+  const view = await app.open('assemble');
+  assert.match(view.el('#info').textContent, /charges vary/);
+  assert.doesNotMatch(view.el('#info').textContent, /\$/);
+  app.project.provider.zen_video_model = 'seedance-2.5';
+  view.click('#apply');
+  await app.flush();
+  assert.equal(app.last('/assemble'), undefined);
+  assert.match(app.el('#panel-error').textContent, /Reopen Export/);
+});
+
+test('custom text and video model names immediately update both inherited selections', { skip }, async t => {
+  const app = await studio(t);
+  const view = await app.open('providers');
+  select(view, '#active', 'zen');
+  select(view, '#model', '');
+  view.change('#activeCustom', 'claude-demo');
+  assert.equal(view.el('#directorModel').options[0].textContent, 'claude-demo');
+  select(view, '#videos', 'zen');
+  select(view, '#videosModel', '');
+  view.change('#videosCustom', 'veo-demo');
+  assert.equal(view.el('#image_videoModel').options[0].textContent, 'veo-demo');
+  view.click('#refreshModels');
+  await app.flush();
+  assert.equal(view.el('#image_videoModel').options[0].textContent, 'veo-demo');
+  view.click('#apply');
+  await app.flush();
+  assert.equal(app.project.provider.zen_model, 'claude-demo');
+  assert.equal(app.project.provider.zen_video_model, 'veo-demo');
+  assert.equal(app.project.provider.director_model, '');
+  assert.equal(app.project.provider.image_video_model, '');
+});
+
+test('invalid custom IDs stay out of inherited labels, stored kits and project settings after switching providers', { skip }, async t => {
+  const app = await studio(t, p => { p.provider.zen_model = 'gpt-5.4-mini'; });
+  const view = await app.open('providers');
+  const fake = 'oc_sk_synthetic';
+  select(view, '#active', 'zen');
+  select(view, '#model', '');
+  view.change('#activeCustom', fake);
+  assert.equal(view.el('#apply').disabled, true);
+  assert.equal(view.el('#saveKit').disabled, true);
+  assert.ok(!view.el('#directorModel').textContent.includes(fake));
+  select(view, '#active', 'gemini');
+  assert.equal(view.el('#apply').disabled, false);
+  view.click('#saveKit');
+  view.change('#kitName', 'Restored');
+  view.click('#storeKit');
+  view.click('#apply');
+  await app.flush();
+  assert.equal(app.project.provider.zen_model, 'gpt-5.4-mini');
+  assert.ok(!app.w.localStorage.getItem('crimson.kits.v1').includes(fake));
+  assert.ok(!JSON.stringify(app.calls).includes(fake));
+});

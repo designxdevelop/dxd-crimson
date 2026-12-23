@@ -1,0 +1,38 @@
+# Export a cut
+
+Choose **Canvas** to change the project's working size or frame rate. **Export** sets the size and encoding for an individual delivery. Use **Motion** to adjust the crop or position for one aspect ratio before making several versions.
+
+| What you need | Format | Color | Notes |
+| --- | --- | --- | --- |
+| Web or social clip | H.264 MP4 | SDR | Start at 1920 × 1080 or 1080 × 1920 |
+| 4K HDR playback | HEVC Main 10 | PQ or HLG | Set 3840 × 2160 for UHD widescreen |
+| Editing master | ProRes 422 HQ MOV | SDR, PQ or HLG | Allow space for a larger file |
+| Graphics with transparency | ProRes 4444 MOV | SDR, PQ or HLG | Enable alpha or render graphics only |
+| Individual frames | PNG sequence | SDR | Supports transparency, no audio |
+
+For several versions, add each configuration to the batch. You can render up to 12 versions of one cut. Save a preset to reuse a configuration. The project keeps its exports in `exports/`. **Copy to folder…** on Mac creates a new folder for the last batch and any available subtitle and timeline files, keeping earlier copies intact.
+
+## Sizing and color
+
+- The `4k` shortcut sets the short edge to 2160 pixels, preserving the aspect ratio. Specify `3840x2160` to force that exact size. Use even dimensions from 64 through 8192 and at most 35,389,440 pixels per frame. H.264 is limited to 4096 per side and 9,437,184 pixels. Actual hardware limits vary.
+- Use an integer frame rate from 1 through 240, or select 23.976, 29.97 or 59.94 for the corresponding exact fractional rate. The export clock can differ from the edit clock.
+- H.264 and HEVC accept a quality preset or a bitrate from 1 to 500 Mbps. For quick reviews, start with a small SDR draft.
+- Choose PQ or HLG with HEVC or ProRes to carry HDR. Preserve the original color metadata on imported media. Native screen recordings are SDR. Output size and transfer function cannot restore missing source detail. Check the finished file on an HDR display.
+
+## Captions and Resolve
+
+1. In Motion, choose **Text → Import SRT or VTT…** and apply your edits. For transcription, export a movie with speech first, then choose the explicit Zen audio upload in Export. [Provider limits and costs](providers.md) apply.
+2. Export an SRT for editable subtitles in Resolve. The file carries timing and text. Keep a rendered version if you need the exact typography or word animation.
+3. Import the timeline and SRT separately into Resolve. Check the start time and frame rate against the cut. Use a clean picture when adding a separate subtitle track, so visible Motion captions do not appear twice. A flattened master preserves effects that a timeline interchange file cannot represent.
+
+## Command line
+
+These examples use the [sample study](../examples/motion-study/create.py). Run one command at a time from the same workspace.
+
+```sh
+crimson assemble motion-study --size 3840x2160 --rate 29.97 --codec hevc --color-space pq
+crimson assemble motion-study --aspect 9:16 --size 1080p --codec h264 --mbps 12
+crimson assemble motion-study --codec prores4444 --graphics-only
+crimson assemble motion-study --preset "4K HDR"
+crimson assemble motion-study --batch
+```

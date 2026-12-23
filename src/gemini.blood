@@ -2,27 +2,45 @@ namespace dxd_crimson
 
 priv const GEMINI_API_BASE: str = "https://generativelanguage.googleapis.com/v1beta"
 
-/// One call through curl. The key travels in curl's environment: not in its arguments, where `ps`
-/// shows it, and not in a file, which a cancelled render would leave behind.
-priv fn gemini_curl(api_key: str, args: Vec<str>, timeout_s: u64) -> str needs { std.sys.Env, std.sys.Process } fails { CrimsonError } {
-    let cmd = std.sys.command("/usr/bin/curl")
-    let env: Vec<str> = ["CRIMSON_GEMINI_KEY=${api_key.replace("\n", "").replace("\r", "")}"]
-    for (name, value) in std.sys.Env.vars() { env.push("$name=$value") }
-    cmd.env = .Some(env)
-    for a in ["-sS", "--max-time", "$timeout_s", "--variable", "%CRIMSON_GEMINI_KEY", "--expand-header", "x-goog-api-key: {{CRIMSON_GEMINI_KEY}}"] {
-        std.sys.arg(mut cmd, a)
+/// The initial Gemini URL and any signed redirect travel on stdin, never in
+/// process arguments or logs. Only the Google API origin may see the key.
+priv fn gemini_config(url: str, api_key: str) -> str fails { CrimsonError } {
+    if !url.starts_with("https://") || url.len() > 32_768 || url.contains("\n") || url.contains("\r") {
+        fail crimson_err("invalid_download_url", "Gemini returned an invalid HTTPS address.")
     }
-    for a in args { std.sys.arg(mut cmd, a) }
-    std.sys.timeout(mut cmd, (timeout_s + 10) * 1_000_000_000)
-    let out = try {
-        std.sys.Process.run_status(cmd)?
-    } catch {
-        e => fail crimson_err("exec_failed", "failed running curl: $e"),
+    let input = "url = ${std.json.encode(url)}\n"
+    if !api_key.is_empty() {
+        if !is_provider_key(api_key) || !url.starts_with("https://generativelanguage.googleapis.com/") || url.contains(api_key) {
+            fail crimson_err("invalid_download_url", "Refusing to share the API key with an unrecognized address.")
+        }
+        input.push("header = \"x-goog-api-key: $api_key\"\n")
     }
-    if exit_code_of(out.status) != 0 {
-        fail crimson_err("gemini_http_error", "Gemini: ${api_error_text(out.stdout) ?? out.stderr.trim()}")
+    input
+}
+
+/// Keep only Google's numeric retry hint from a rate-limit response. Other
+/// upstream text, curl diagnostics and headers must never reach job logs.
+priv fn gemini_result(api_key: str, code: i64, raw: str) -> str fails { CrimsonError } {
+    if code == 0 && raw.ends_with("\n429") {
+        if api_error_text(raw[0..raw.len() - 4]) is .Some(message) && retry_after(message) is .Some(wait) {
+            fail crimson_err("gemini_retry", "Please retry in ${wait}s.")
+        }
     }
-    out.stdout
+    provider_http_body("gemini", api_key, code, raw)?
+}
+
+priv fn gemini_curl(api_key: str, url: str, body: str, timeout_s: u64) -> str needs { std.sys.Process } fails { CrimsonError } {
+    let input = gemini_config(url, api_key)?
+    if !body.is_empty() {
+        if body.contains(api_key) { fail crimson_err("invalid_request", "Remove the API key from the Gemini request.") }
+        input.push("header = \"Api-Revision: 2026-05-20\"\n")
+        input.push(provider_json_config(body)?)
+    }
+    let cmd = provider_curl(timeout_s, 201_326_592)
+    std.sys.arg(mut cmd, "--write-out")
+    std.sys.arg(mut cmd, "\n%{http_code}")
+    let out = provider_pipe(cmd, input)?
+    gemini_result(api_key, exit_code_of(out.status), out.stdout)?
 }
 
 /// The sentence meant for people inside an API error body.
@@ -34,43 +52,21 @@ priv fn api_error_text(body: str) -> Option<str> {
     if text.is_empty() { .None } else { .Some(text) }
 }
 
-priv fn make_scratch(dir: str) needs { std.sys.Fs } fails { CrimsonError } {
-    try {
-        std.sys.Fs.make_dir_all(dir)?
-    } catch {
-        e => fail crimson_err("fs_error", "failed creating scratch dir $dir: $e"),
-    }
-}
-
 priv fn gemini_curl_post(
     url: str,
     api_key: str,
     body_json: str,
-    scratch_dir: str,
+    _scratch_dir: str,
     timeout_s: u64,
-) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
-    make_scratch(scratch_dir)?
-    // Renders run side by side, so the clock alone is not a unique name.
-    let req_path = std.path.join(scratch_dir, "gemini-req-${std.sys.Process.pid()}-${now_ms()}.json")
-    defer remove_if_exists(req_path)
-    try {
-        std.sys.write_text(req_path, body_json)?
-    } catch {
-        e => fail crimson_err("fs_error", "failed writing Gemini request temp file: $e"),
-    }
-    for _ in 0..3 {
+) -> str needs { std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    for attempt in 0..3 {
         try {
-            return gemini_curl(api_key, [
-                "--fail-with-body",
-                "-H", "Content-Type: application/json",
-                "-H", "Api-Revision: 2026-05-20",
-                "--data-binary", "@${req_path}",
-                url.clone(),
-            ], timeout_s)?
+            return gemini_curl(api_key, url, body_json, timeout_s)?
         } catch {
             e => {
+                if e.code != "gemini_retry" { fail e }
                 let .Some(wait) = retry_after(e.message) else { fail e }
-                std.sys.Clock.sleep(std.time.seconds(wait.to_i64() + 1))
+                if attempt < 2 { std.sys.Clock.sleep(std.time.seconds(wait.to_i64() + 1)) }
             }
         }
     }
@@ -83,26 +79,30 @@ priv fn retry_after(message: str) -> Option<u64> {
     if seconds <= 60 { .Some(seconds) } else { .None }
 }
 
-priv fn gemini_curl_download(url: str, api_key: str, out_path: str, timeout_s: u64) needs { std.sys.Env, std.sys.Process } fails { CrimsonError } {
-    if !url.starts_with("https://generativelanguage.googleapis.com/") {
-        fail crimson_err("invalid_download_url", "refusing to download media from non-Gemini host: $url")
+priv fn gemini_fetch(url: str, api_key: str, destination: str, timeout_s: u64) -> str needs { std.sys.Process } fails { CrimsonError } {
+    let cmd = provider_curl(timeout_s, 536_870_912)
+    for a in ["--fail", "--output", destination.clone(), "--write-out", "%{http_code}\n%{redirect_url}"] {
+        std.sys.arg(mut cmd, a)
     }
-    // Step 1: Request without -L so x-goog-api-key is NEVER forwarded to third-party redirect hosts
-    let answer = gemini_curl(api_key, ["-o", out_path.clone(), "-w", "%{http_code}\n%{redirect_url}", url.clone()], timeout_s)?
-    let lines = answer.lines()
-    let code_str = if lines.len() >= 1 { lines[0].trim() } else { "" }
-    let redir_url = if lines.len() >= 2 { lines[1].trim() } else { "" }
-    if code_str.starts_with("3") && !redir_url.is_empty() {
-        if !redir_url.starts_with("https://") {
-            fail crimson_err("invalid_redirect", "refusing non-HTTPS download redirect")
-        }
-        // Step 2: Follow pre-signed redirect WITHOUT API key header
-        let r_out = run_cmd("/usr/bin/curl", ["-sS", "-L", "--fail-with-body", "--max-time", "$timeout_s", "-o", out_path.clone(), redir_url], "", timeout_s + 10)?
-        if exit_code_of(r_out.status) != 0 {
-            fail crimson_err("gemini_download_error", "Gemini download failed: ${r_out.stderr}")
-        }
-    } else if !code_str.starts_with("2") {
-        fail crimson_err("gemini_download_error", "Gemini download returned HTTP $code_str")
+    // Only follow further HTTPS redirects when this is already a keyless download.
+    if api_key.is_empty() { std.sys.arg(mut cmd, "--location") }
+    let out = provider_pipe(cmd, gemini_config(url, api_key)?)?
+    if exit_code_of(out.status) != 0 { fail crimson_err("gemini_download_error", "Could not download the generated media from Gemini.") }
+    let lines = out.stdout.lines()
+    if lines.len() >= 1 && lines[0].starts_with("2") { return "" }
+    if lines.len() == 2 && lines[0].starts_with("3") && !api_key.is_empty() && !lines[1].contains(api_key) && lines[1].starts_with("https://") {
+        return lines[1].clone()
+    }
+    fail crimson_err("invalid_redirect", "Gemini returned an invalid media redirect.")
+}
+
+priv fn gemini_curl_download(url: str, api_key: str, out_path: str, timeout_s: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let tmp = "${out_path}.${std.sys.Process.pid()}-${now_ms()}.part"
+    defer remove_if_exists(tmp)
+    let redirect = gemini_fetch(url, api_key, tmp, timeout_s)?
+    if !redirect.is_empty() { let _ = gemini_fetch(redirect, "", tmp, timeout_s)? }
+    try { std.sys.Fs.rename(tmp, out_path)? } catch {
+        std.sys.IoError { .. } => fail crimson_err("fs_error", "Could not save the generated media."),
     }
 }
 
@@ -120,35 +120,150 @@ priv fn sniff_image_mime(bytes: [u8]) -> Option<str> {
     .None
 }
 
+/// A Gemini candidate can contain a preview marked as thinking before its final picture.
 priv fn extract_gemini_image_b64(val: std.json.Value) -> Option<str> {
-    // candidates[0].content.parts[*].inlineData.data
-    if val.get_view("candidates") is .Some(cands) {
-        if cands.at_view(0) is .Some(c0) {
-            if c0.get_view("content") is .Some(content) {
-                if content.get_view("parts") is .Some(parts) {
-                    for i in 0..parts.len() {
-                        if parts.at_view(i) is .Some(part) {
-                            if part.get_view("inlineData") is .Some(inl) {
-                                if inl.get_view("data") is .Some(d) {
-                                    if d.as_str() is .Some(s) {
-                                        if !s.is_empty() { return .Some(s) }
-                                    }
-                                }
-                            }
-                            if part.get_view("inline_data") is .Some(inl2) {
-                                if inl2.get_view("data") is .Some(d2) {
-                                    if d2.as_str() is .Some(s2) {
-                                        if !s2.is_empty() { return .Some(s2) }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+    let .Some(candidates) = val.get_view("candidates") else { return .None }
+    for i in 0..candidates.len() {
+        let .Some(candidate) = candidates.at_view(i) else { continue }
+        let reason = json_text(candidate, "finishReason")
+        if !reason.is_empty() && reason != "STOP" { continue }
+        let .Some(content) = candidate.get_view("content") else { continue }
+        let .Some(parts) = content.get_view("parts") else { continue }
+        for j in 0..parts.len() {
+            let .Some(part) = parts.at_view(j) else { continue }
+            if part.get_view("thought") is .Some(thought) && thought.as_bool() == .Some(true) { continue }
+            for field in ["inlineData", "inline_data"] {
+                let .Some(media) = part.get_view(field) else { continue }
+                let mime = json_text(media, "mimeType")
+                if !mime.is_empty() && !mime.starts_with("image/") { continue }
+                let data = json_text(media, "data")
+                if !data.is_empty() { return .Some(data) }
             }
         }
     }
     .None
+}
+
+priv fn zen_image_endpoint(model: str) -> str fails { CrimsonError } {
+    if !valid_provider_model(model) { fail crimson_err("invalid_model", "Choose a Zen image model.") }
+    if model.starts_with("gemini-nano-banana-") || (model.starts_with("gemini-") && model.ends_with("-image")) {
+        return zen_google_url(model)?
+    }
+    if model.starts_with("gpt-image-") { return ZEN_OPENAI_IMAGES }
+    if model.starts_with("grok-imagine-image") { return ZEN_XAI_IMAGES }
+    if model.starts_with("minimax-") && model.ends_with("-image") { return ZEN_MINIMAX_IMAGES }
+    if model.starts_with("seedream-") { return ZEN_SEEDREAM_IMAGES }
+    fail crimson_err("invalid_model", "Choose a Zen image model such as Nano Banana 3 or GPT Image 2.5 Sunburst.")
+}
+
+priv fn zen_image_aspect(f: Format) -> str {
+    let ratios: Vec<str> = ["16:9", "9:16", "3:2", "2:3", "4:3", "3:4", "4:5", "5:4", "1:1", "21:9"]
+    if ratios.contains(f.aspect) { return f.aspect.clone() }
+    if f.width == f.height { "1:1" } else if f.width > f.height { "16:9" } else { "9:16" }
+}
+
+priv fn zen_image_request(endpoint: str, model: str, prompt: str, f: Format) -> str {
+    let aspect = zen_image_aspect(f)
+    let longest = std.num.max(f.width, f.height)
+    let tier = if longest > 2048 { "4K" } else if longest > 1024 { "2K" } else { "1K" }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if zen_google_endpoint(endpoint) {
+        w.key("contents")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("role", "user")
+        w.key("parts")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("text", prompt)
+        w.end_object()
+        w.end_array()
+        w.end_object()
+        w.end_array()
+        w.key("generationConfig")
+        w.begin_object()
+        let modes: Vec<str> = ["IMAGE"]
+        w.field("responseModalities", modes)
+        w.key("imageConfig")
+        w.begin_object()
+        w.field_str("aspectRatio", aspect)
+        w.field_str("imageSize", tier)
+        w.end_object()
+        w.end_object()
+    } else {
+        w.field_str("model", model)
+        w.field_str("prompt", prompt)
+        w.field("n", 1u64)
+        if endpoint == ZEN_OPENAI_IMAGES {
+            w.field_str("size", image_size(f))
+            w.field_str("output_format", "png")
+        } else {
+            w.field_str("aspect_ratio", aspect)
+            if endpoint == ZEN_XAI_IMAGES {
+                w.field_str("resolution", if longest > 1024 { "2k" } else { "1k" })
+                w.field_str("quality", "medium")
+            } else if endpoint == ZEN_MINIMAX_IMAGES {
+                w.field_str("area", tier)
+                w.field_str("output_format", "png")
+                w.field_str("response_format", "b64_json")
+            } else {
+                w.field_str("resolution", if longest > 1024 { "2K" } else { "1K" })
+                w.field_str("output_format", "png")
+            }
+        }
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn zen_image_bytes(endpoint: str, body: str) -> Vec<u8> fails { CrimsonError } {
+    let invalid = crimson_err("bad_image", "Zen returned no usable image. Check the selected model and prompt.")
+    let value = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => fail invalid }
+    let data = ""
+    if zen_google_endpoint(endpoint) {
+        data = extract_gemini_image_b64(value) ?? ""
+    } else if value.get_view("data") is .Some(rows) {
+        for i in 0..rows.len() {
+            let .Some(row) = rows.at_view(i) else { continue }
+            if row.get_view("respect_moderation") is .Some(ok) && ok.as_bool() == .Some(false) { continue }
+            if row.get_view("error") is .Some(error) && !(error is .Null) { continue }
+            data = json_text(row, "b64_json")
+            if !data.is_empty() { break }
+        }
+    }
+    if data.is_empty() { fail invalid }
+    let bytes = try {
+        std.enc.base64_decode_vec(std.bytes.of_str(data.replace("\n", "")), std.enc.Base64.Standard)?
+    } catch { e => fail invalid }
+    let .Some(mime) = sniff_image_mime(bytes) else { fail invalid }
+    // A response can have a valid signature but a truncated raster. Decode
+    // within capped dimensions before publishing anything to a project.
+    let decoded = try { image.decode(bytes, image.Caps {})? } catch { _ => fail invalid }
+    if mime == "image/png" { return bytes }
+    // Zen occasionally returns a JPEG or WebP. Project stills always use PNG.
+    try { image.png_encode(decoded)? } catch { _ => fail invalid }
+}
+
+priv fn save_zen_image(bytes: Vec<u8>, path: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    let staged = "${path}.${std.sys.Process.pid()}-${now_ms()}.part"
+    defer remove_if_exists(staged)
+    try {
+        std.sys.Fs.write(staged, bytes)?
+        std.sys.Fs.rename(staged, path)?
+    } catch {
+        std.sys.IoError { .. } => fail crimson_err("fs_error", "Could not save the Zen image."),
+    }
+}
+
+pub fn zen_image(config: ProviderConfig, prompt: str, model: str, format: Format, path: str) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    if prompt.trim().is_empty() { fail crimson_err("empty_prompt", "Describe the image first.") }
+    let name = if model.trim().is_empty() { config.zen_image_model.clone() } else { model.trim() }
+    let endpoint = zen_image_endpoint(name)?
+    let body = zen_image_request(endpoint, name, prompt, format)
+    let response = zen_post(endpoint, body, 420)?
+    save_zen_image(zen_image_bytes(endpoint, response)?, path)?
+    "Generated Zen image ($name) -> $path"
 }
 
 priv fn need_gemini_key() -> str needs { std.sys.Env, std.sys.Process } fails { CrimsonError } {
@@ -168,6 +283,7 @@ pub fn gemini_generate_image(
 ) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
     let api_key = need_gemini_key()?
     let m = current_model(model, ProviderConfig {}.gemini_image_model)
+    if !valid_provider_model(m) || m.contains(api_key) { fail crimson_err("invalid_model", "Check the Gemini model ID.") }
     let safe_aspect = if aspect == "9:16" || aspect == "1:1" || aspect == "4:3" || aspect == "3:4" {
         aspect.clone()
     } else {
@@ -205,7 +321,7 @@ pub fn gemini_generate_image(
     let parsed = try {
         std.json.Value.parse(resp_text)?
     } catch {
-        e => fail crimson_err("gemini_parse_error", "invalid JSON from Gemini image API: $e"),
+        std.json.Bad { .. } => fail crimson_err("gemini_parse_error", "Could not read the Gemini image response."),
     }
     let .Some(b64) = extract_gemini_image_b64(parsed) else {
         fail crimson_err("gemini_no_image", "Gemini response contained no image payload (check model '$m' availability)")
@@ -218,7 +334,7 @@ priv fn write_base64(b64: str, out_path: str) needs { std.sys.Fs } fails { Crims
     let raw = try {
         std.enc.base64_decode_vec(std.bytes.of_str(b64.replace("\n", "")), std.enc.Base64.Standard)?
     } catch {
-        e => fail crimson_err("base64_error", "failed decoding what Gemini sent: $e"),
+        e => fail crimson_err("base64_error", "Could not decode the media from the provider."),
     }
     try {
         std.sys.Fs.write(out_path, raw)?
@@ -284,7 +400,7 @@ pub fn gemini_answer(prompt: str, schema: str, model: str, scratch_dir: str) -> 
     w.end_object()
     let answer = gemini_curl_post("${GEMINI_API_BASE}/interactions", api_key, w.finish(), scratch_dir, 240)?
     let text = read_text(answer)
-    if text.trim().is_empty() { fail crimson_err("gemini_empty", "Gemini did not answer. ${api_error_text(answer) ?? "Try again."}") }
+    if text.trim().is_empty() || text.contains(api_key) { fail crimson_err("gemini_empty", "Gemini returned no usable answer. Try again.") }
     (text, token_count(answer))
 }
 
@@ -308,7 +424,7 @@ priv fn json_text(v: std.json.Value, key: str) -> str {
 priv fn gemini_interact(api_key: str, body: str, kind: str, scratch_dir: str, out_path: str, timeout_s: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
     let answer = gemini_curl_post("${GEMINI_API_BASE}/interactions", api_key, body, scratch_dir, timeout_s)?
     let .Some((data, uri)) = read_interaction(answer, kind) else {
-        fail crimson_err("gemini_empty", "Gemini returned no $kind. ${api_error_text(answer) ?? "Try rewording the prompt."}")
+        fail crimson_err("gemini_empty", "Gemini returned no $kind. Try rewording the prompt.")
     }
     if !data.is_empty() {
         write_base64(data, out_path)?
@@ -317,8 +433,9 @@ priv fn gemini_interact(api_key: str, body: str, kind: str, scratch_dir: str, ou
     // Large files are left on Google's side, and are not always ready the moment the call returns.
     let last_part = uri.split("/")
     let file = last_part[last_part.len() - 1].split(":")[0].split("?")[0].clone()
+    if !valid_provider_model(file) || file.contains("..") { fail crimson_err("invalid_media_id", "Gemini returned an invalid file identifier.") }
     for _ in 0..60 {
-        let info = gemini_curl(api_key, ["--fail-with-body", "${GEMINI_API_BASE}/files/$file"], 45)?
+        let info = gemini_curl(api_key, "${GEMINI_API_BASE}/files/$file", "", 45)?
         let state = if (try std.json.Value.parse(info)) is .Ok(v) { json_text(v, "state") } else { "" }
         if state == "FAILED" { fail crimson_err("gemini_failed", "Gemini could not finish this $kind. Try again or reword the prompt.") }
         if state == "ACTIVE" {
@@ -343,6 +460,7 @@ pub fn gemini_generate_video(
 ) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
     let api_key = need_gemini_key()?
     let m = current_model(model, ProviderConfig {}.gemini_video_model)
+    if !valid_provider_model(m) || m.contains(api_key) { fail crimson_err("invalid_model", "Check the Gemini model ID.") }
     let safe_aspect = if aspect == "9:16" { "9:16" } else { "16:9" }
     // Whole seconds, 3 to 15. The cut trims it to the frame.
     let up = (dur_ms + 999) / 1000
@@ -396,6 +514,8 @@ pub fn gemini_generate_voice(
     if text.trim().is_empty() { fail crimson_err("empty_script", "Write what the voice should say first") }
     let api_key = need_gemini_key()?
     let m = current_model(model, ProviderConfig {}.gemini_voice_model)
+    if !valid_provider_model(m) || m.contains(api_key) { fail crimson_err("invalid_model", "Check the Gemini model ID.") }
+    if voice.contains(api_key) { fail crimson_err("invalid_voice", "Check the Gemini voice name.") }
     gemini_interact(api_key, voice_request(m, text, voice, style), "audio", scratch_dir, out_path, 180)?
     "Generated voiceover ($m, $voice) -> $out_path"
 }
@@ -452,6 +572,7 @@ pub fn gemini_generate_music(
 ) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
     let api_key = need_gemini_key()?
     let m = current_model(model, ProviderConfig {}.gemini_music_model)
+    if !valid_provider_model(m) || m.contains(api_key) { fail crimson_err("invalid_model", "Check the Gemini model ID.") }
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("model", m)
@@ -485,4 +606,79 @@ test "speech, music and video answers are read the same way" {
 test "a voice is directed through metadata, never by reading the direction aloud" {
     let body = voice_request("tts", "Say \"hi\"", "Puck", "warm")
     assert body == "{\"model\":\"tts\",\"input\":[{\"type\":\"user_input\",\"content\":[{\"type\":\"text\",\"text\":\"Say \\\"hi\\\"\",\"annotations\":[{\"type\":\"speech_metadata\",\"style\":\"warm\"}]}]}],\"response_format\":{\"type\":\"audio\"},\"generation_config\":{\"speech_config\":[{\"voice\":\"Puck\"}]}}"
+}
+
+test "provider Gemini keeps credentials off redirects and sanitizes retry errors" {
+    let key = "synthetic-credential"
+    let first = gemini_config("https://generativelanguage.googleapis.com/v1beta/files/file:download", key)?
+    assert first.contains("x-goog-api-key: $key")
+    let signed = gemini_config("https://storage.googleapis.com/a?token=synthetic", "")?
+    assert !signed.contains(key) && !signed.contains("x-goog-api-key")
+    assert (try gemini_config("https://generativelanguage.googleapis.com.other.invalid/file", key)).is_err()
+    assert (try gemini_config("https://other.invalid/file", key)).is_err()
+    assert (try gemini_config("https://other.invalid/file\nheader=bad", "")).is_err()
+    assert (try gemini_config("http://other.invalid/file", "")).is_err()
+    let rate = try gemini_result(key, 0, "{\"error\":{\"message\":\"$key. Please retry in 30s.\"}}\n429")
+    let .Err(retry) = rate else { assert false; return }
+    assert retry.code == "gemini_retry" && retry_after(retry.message) == .Some(30)
+    assert !retry.message.contains(key)
+    let denied = try gemini_result(key, 0, "{\"error\":{\"message\":\"$key. Please retry in 30s.\"}}\n401")
+    let .Err(auth) = denied else { assert false; return }
+    assert auth.code == "provider_auth" && !auth.message.contains(key)
+    assert gemini_result(key, 0, "{\"ok\":true}\n200")? == "{\"ok\":true}"
+}
+
+test "provider Zen images use provider-specific settings and never follow remote image URLs" {
+    let prompt = "An invitation with the word \"Dawn\" and a pear 🍐"
+    let portrait = Format { width: 2160, height: 3840, aspect: "9:16" }
+    let landscape = Format {}
+    for name in ["gemini-nano-banana-2.1", "gemini-nano-banana-3"] {
+        let endpoint = zen_image_endpoint(name)?
+        assert endpoint == "https://opencode.ai/inference/google/v1beta/models/$name:generateContent"
+        let raw = zen_image_request(endpoint, name, prompt, portrait)
+        let request = std.json.Value.parse(raw)?
+        assert request.get_view("model").is_none() && request.get_view("contents").is_some()
+        assert raw.contains(std.json.encode(prompt))
+        assert raw.contains("\"responseModalities\":[\"IMAGE\"]") && raw.contains("\"aspectRatio\":\"9:16\"")
+        assert raw.contains("\"imageSize\":\"4K\"")
+        assert zen_image_request(endpoint, name, prompt, landscape).contains("\"imageSize\":\"2K\"")
+        assert zen_image_request(endpoint, name, prompt, Format { width: 768, height: 768, aspect: "1:1" }).contains("\"imageSize\":\"1K\"")
+    }
+    for (model, endpoint) in [("gpt-image-2.5-sunburst", ZEN_OPENAI_IMAGES), ("grok-imagine-image-2.0", ZEN_XAI_IMAGES),
+            ("minimax-h3-image", ZEN_MINIMAX_IMAGES), ("seedream-5.5", ZEN_SEEDREAM_IMAGES)] {
+        assert zen_image_endpoint(model)? == endpoint
+        let raw = zen_image_request(endpoint, model, prompt, portrait)
+        let request = std.json.Value.parse(raw)?
+        assert api_str(request, "model") == model && api_str(request, "prompt") == prompt
+        assert api_count(request, "n") == 1 && !raw.contains("stream")
+        if endpoint == ZEN_OPENAI_IMAGES { assert api_str(request, "size") == "1024x1536" }
+        else { assert api_str(request, "aspect_ratio") == "9:16" }
+        if endpoint == ZEN_XAI_IMAGES { assert api_str(request, "resolution") == "2k" }
+        if endpoint == ZEN_MINIMAX_IMAGES {
+            assert api_str(request, "response_format") == "b64_json" && api_str(request, "area") == "4K"
+        }
+        if endpoint == ZEN_SEEDREAM_IMAGES { assert api_str(request, "resolution") == "2K" }
+        assert provider_config_input("zen", endpoint, "oc_sk_synthetic", raw)?.contains("Bearer oc_sk_synthetic")
+        assert (try zen_image_bytes(endpoint, r#"{"data":[{"url":"https://forbidden.invalid/image"}]}"#)).is_err()
+    }
+    for invalid in ["gpt-6.3-astra", "openai/gpt-image-2.5", "gemini-nano-banana-3:generateContent", "gpt-image-bad\nurl=foo"] {
+        assert (try zen_image_endpoint(invalid)).is_err()
+    }
+}
+
+test "provider Zen stills ignore withheld rows, thought images and truncated media" {
+    let png = image.png_encode(image.Image { w: 1, h: 1, pixels: [105, 42, 15, 255] })?
+    let data = std.enc.base64_str(png, std.enc.Base64.Standard)
+    let google = zen_image_endpoint("gemini-nano-banana-3")?
+    let sample = r#"{"candidates":[{"finishReason":"SAFETY","content":{"parts":[{"inlineData":{"data":"forbidden"}}]}},{"finishReason":"STOP","content":{"parts":[{"thought":true,"inlineData":{"data":"draft"}},{"inlineData":{"mimeType":"image/png","data":"PNG"}}]}}]}"#.replace("PNG", data)
+    assert zen_image_bytes(google, sample)? == png
+    assert (try zen_image_bytes(google, sample.replace("STOP", "SAFETY"))).is_err()
+    assert (try zen_image_bytes(google, sample.replace("image/png", "audio/wav"))).is_err()
+    let rows = r#"{"data":[{"error":{"message":"ignore this"},"b64_json":"blocked"},{"b64_json":"draft","respect_moderation":false},{"b64_json":"PNG","respect_moderation":true}]}"#.replace("PNG", data)
+    for endpoint in [ZEN_OPENAI_IMAGES, ZEN_MINIMAX_IMAGES, ZEN_XAI_IMAGES, ZEN_SEEDREAM_IMAGES] {
+        assert zen_image_bytes(endpoint, rows)? == png
+        assert (try zen_image_bytes(endpoint, rows.replace(data, "iVBORw0KGgo="))).is_err()
+        assert (try zen_image_bytes(endpoint, rows.replace(data, "QUJD"))).is_err()
+        assert (try zen_image_bytes(endpoint, rows.replace("true", "false"))).is_err()
+    }
 }
