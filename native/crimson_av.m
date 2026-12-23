@@ -1,6 +1,7 @@
 // Crimson's playback engine. Builds an AVFoundation composition from the edit list, hands frames
 // to Blood's Metal window as external textures, and draws filmstrips and waveforms for the timeline.
 // Everything runs on the UI thread except media decoding, which wakes the UI through a pipe.
+#import <objc/runtime.h>
 #import "crimson_viewer.h"
 #import <AVFoundation/AVFoundation.h>
 #import <AppKit/AppKit.h>
@@ -67,6 +68,8 @@ static AVAssetTrack *track_of(NSString *path, AVMediaType type) {
     return [asset_for(path) tracksWithMediaType:type].firstObject;
 }
 
+static NSView *canvas_view(void);
+
 // ---- The app menu ---------------------------------------------------------------------------
 // The toolkit's own menu hides and quits. A Mac app also says there what it is and has its settings.
 
@@ -97,11 +100,42 @@ static NSNotificationName const UPDATE_NOTE = @"com.designxdevelop.crimson.updat
 }
 @end
 
+// Blood takes Cmd+V and its kin straight from the keyboard, so the Edit menu stayed gray over its one-line
+// fields. Its view borrows these methods: an item picked with the mouse presses the same keys.
+@interface CrimsonEdit : NSView
+@end
+@implementation CrimsonEdit
+static void press(NSString *key, unsigned short code, NSEventModifierFlags more) {
+    [NSApp postEvent:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:NSEventModifierFlagCommand | more
+        timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:canvas_view().window.windowNumber context:nil
+        characters:key charactersIgnoringModifiers:key isARepeat:NO keyCode:code] atStart:NO];
+}
+- (void)undo:(id)sender { press(@"z", 6, 0); }
+- (void)redo:(id)sender { press(@"z", 6, NSEventModifierFlagShift); }
+- (void)cut:(id)sender { press(@"x", 7, 0); }
+- (void)copy:(id)sender { press(@"c", 8, 0); }
+- (void)paste:(id)sender { press(@"v", 9, 0); }
+- (void)selectAll:(id)sender { press(@"a", 0, 0); }
+- (BOOL)validateMenuItem:(NSMenuItem *)item {
+    if (NSApp.currentEvent.type == NSEventTypeKeyDown) return NO; // the keys have to get past the menu
+    if (item.action == @selector(undo:) || item.action == @selector(redo:)) {
+        item.title = item.action == @selector(undo:) ? @"Undo" : @"Redo"; // a prompt leaves "Undo Typing" behind
+        return YES;
+    }
+    id at = self.accessibilityFocusedUIElement;
+    return [at respondsToSelector:@selector(accessibilityRole)] && [[at accessibilityRole] isEqual:NSAccessibilityTextFieldRole];
+}
+@end
+
 static void fill_app_menu(void) {
     static CrimsonMenu *target;
     NSMenu *menu = NSApp.mainMenu.itemArray.firstObject.submenu;
     if (target || !menu) return;
     target = [CrimsonMenu new];
+    for (NSString *name in @[ @"undo:", @"redo:", @"cut:", @"copy:", @"paste:", @"selectAll:", @"validateMenuItem:" ]) {
+        Method m = class_getInstanceMethod(CrimsonEdit.class, NSSelectorFromString(name));
+        class_addMethod(NSClassFromString(@"UiMetalView"), method_getName(m), method_getImplementation(m), method_getTypeEncoding(m));
+    }
     [menu insertItemWithTitle:@"About Crimson" action:@selector(about:) keyEquivalent:@"" atIndex:0].target = target;
     [menu insertItemWithTitle:@"Check for Updates…" action:@selector(update:) keyEquivalent:@"" atIndex:1].target = target;
     [menu insertItem:NSMenuItem.separatorItem atIndex:2];
@@ -722,8 +756,13 @@ static NSView *canvas_view(void) {
     [self leave];
 }
 - (void)keyDown:(NSEvent *)e {
-    if ((e.modifierFlags & NSEventModifierFlagCommand) && e.keyCode == 36) [self leave]; // Cmd+Return
-    else [super keyDown:e];
+    bool cmd = e.modifierFlags & NSEventModifierFlagCommand;
+    if (cmd && e.keyCode == 36) [self leave]; // Cmd+Return
+    else if (cmd && [@[ @"i", @"e", @"d" ] containsObject:e.charactersIgnoringModifiers]) {
+        // Import, export and duplicate are Blood's, which only listens to its own view.
+        [self leave];
+        [NSApp postEvent:e atStart:YES];
+    } else [super keyDown:e];
 }
 @end
 
