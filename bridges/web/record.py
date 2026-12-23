@@ -173,7 +173,8 @@ window.__page = {
     }
   },
   large() {
-    return [...document.querySelectorAll('img, video, canvas')].map(e => [e, e.getBoundingClientRect()])
+    // A video nobody can see yet waits for a click or the mouse and has nothing to show.
+    return [...document.querySelectorAll('img, video, canvas')].filter(e => e.tagName !== 'VIDEO' || getComputedStyle(e).opacity > 0).map(e => [e, e.getBoundingClientRect()])
       .filter(([, r]) => r.width > innerWidth * 0.45 && r.height > innerHeight * 0.35 && r.top < innerHeight * 1.6).sort((a, b) => a[1].top - b[1].top)[0];
   },
   // A page with one large picture near the top is about what is in it. The film shows that, as wide as it is
