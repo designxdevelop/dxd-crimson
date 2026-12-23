@@ -250,7 +250,7 @@ const shot = P.image_path ? imageMaterial(P.image_path, 0.95) : null;
 const screenAspect = Math.min(2.2, Math.max(0.46, shot ? shot.aspect : LANDSCAPE ? 1.5 : 0.62));
 // Words need room on the left. Without them the screen has the picture to itself.
 const WORDS = Boolean(P.headline || P.subheadline);
-const SCREEN_H = Math.min(LANDSCAPE ? 3.4 : 3, (LANDSCAPE ? (WORDS ? 5 : 6.2) : 2.9) / screenAspect);
+const SCREEN_H = Math.min(LANDSCAPE ? 3.4 : ASPECT < 0.8 ? 4.4 : 3, (LANDSCAPE ? (WORDS ? 5 : 6.2) : 2.9) / screenAspect);
 const SCREEN_W = SCREEN_H * screenAspect;
 const EDGE = 0.07;
 
