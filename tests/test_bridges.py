@@ -61,10 +61,11 @@ class TempDir(unittest.TestCase):
 
     def assertClip(self, path, size, frames):
         probe = subprocess.run([FFPROBE, "-v", "error", "-count_frames", "-select_streams", "v", "-show_entries",
-                                "stream=width,height,nb_read_frames", "-of", "json", str(path)],
+                                "stream=width,height,nb_read_frames,color_transfer", "-of", "json", str(path)],
                                capture_output=True, text=True, check=True)
         stream = json.loads(probe.stdout)["streams"][0]
         self.assertEqual((stream["width"], stream["height"], int(stream["nb_read_frames"])), (*size, frames), path)
+        self.assertEqual(stream["color_transfer"], "bt709", path)
 
 
 # ---------- Resolve fakes: only the methods and parameters the real API has ----------

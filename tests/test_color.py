@@ -207,6 +207,32 @@ def verify(home):
     near([frame[WIDTH * y + 192] for y in (10, 118)], [940, 64])
     print("Anamorphic and portrait fit verified")
 
+    # A PNG says it is sRGB. Clips made from one are Rec.709, so the brand's black must come out as it
+    # went in: 24 of 255, here in 10 bits, also in another shape. That goes for title cards made before
+    # 0.3.1, which still say sRGB, and not for somebody's own sRGB footage, which is converted.
+    dark = f"color=0x090909:s={WIDTH}x{HEIGHT}:d=0.2:r=30,setparams=color_trc=iec61966-2-1:color_primaries=bt709"
+    picture = assets / "dark.png"
+    command("ffmpeg", "-v", "error", "-f", "lavfi", "-i", dark, "-frames:v", "1", "-pix_fmt", "rgb24", picture)
+    state["brand"]["bg_color"] = "#090909"
+    state["layers"] = []
+    for shot in ({"kind": "title_card", "headline": "Black"}, {"kind": "media", "image_path": str(picture)}):
+        state["shots"] = [{"id": "still", "name": "Still", "duration_ms": 200, **shot}]
+        project.write_text(json.dumps(state))
+        command(BINARY, "render", "bars", env=env)
+        done = json.loads(project.read_text())
+        label = probe(done["shots"][0]["video_path"])["streams"][0]["color_transfer"]
+        assert label == ("bt709" if shot["kind"] == "title_card" else "iec61966-2-1"), (shot, label)
+        near([pixels(done["exports"]["master_mp4"], "yuv444p10le")[WIDTH * 8 + 8]], [96])
+        command(BINARY, "assemble", "bars", "--aspect", "1:1", env=env)
+        near([pixels(json.loads(project.read_text())["exports"]["master_mp4"], "yuv444p10le")[8]], [96])
+    old, footage = project.parent / "renders" / "bars-r1700000000000.mp4", assets / "bars-r1700000000000.mp4"
+    command("ffmpeg", "-v", "error", "-f", "lavfi", "-i", dark, "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
+            "-colorspace", "bt709", old)
+    shutil.copyfile(old, footage)
+    assert probe(old)["streams"][0]["color_transfer"] == "iec61966-2-1"
+    near([pixels(export(clip, "hevc", "sdr"), "yuv444p10le")[WIDTH * 8 + 8] for clip in (old, footage)], [96, 140])
+    print("Blacks of stills, older clips and sRGB footage verified")
+
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="crimson-color-") as tmp:

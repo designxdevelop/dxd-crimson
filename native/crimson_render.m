@@ -128,7 +128,7 @@ static CIImage *toneMap(CIImage *image, double source, double target) {
     AVURLAsset *_asset;
     CIImage *_current, *_next, *_still;
     double _time, _nextTime, _duration;
-    BOOL _hdr;
+    BOOL _hdr, _own;
     // A small window lets reverse play read each GOP forward, staying bounded even at UHD.
     NSMutableArray<CIImage *> *_reverseFrames;
     NSMutableArray<NSNumber *> *_reverseTimes;
@@ -150,6 +150,7 @@ static CIImage *toneMap(CIImage *image, double source, double target) {
     if ([_path isEqual:path] && _hdr == hdr && !_error) return;
     [self reset];
     _hdr = hdr; _path = path; _error = nil; _sourceSize = CGSizeZero;
+    _own = [path rangeOfString:@"/renders/[^/]+-(r|delivery-[0-9]+-)[0-9]{13}\\.mp4$" options:NSRegularExpressionSearch].location != NSNotFound;
     _still = nil; _track = nil; _asset = nil;
     if (!path.length) return;
     NSURL *url = [NSURL fileURLWithPath:path];
@@ -194,10 +195,13 @@ static CIImage *toneMap(CIImage *image, double source, double target) {
 
     // Always use matching profiles for decode and encode. The implicit Core Video Rec.709
     // profile and CG's named Rec.709 space can apply different transfer curves on macOS.
+    // Clips Crimson makes are Rec.709. The ones made from a PNG can still carry its sRGB label: photos,
+    // and title cards and Blender shots from before 0.3.1.
     CFStringRef name = NULL;
     if (pq) name = p3 ? kCGColorSpaceDisplayP3_PQ : rec709 ? kCGColorSpaceITUR_709_PQ : kCGColorSpaceITUR_2100_PQ;
     else if (hlg) name = p3 ? kCGColorSpaceDisplayP3_HLG : rec709 ? kCGColorSpaceITUR_709_HLG : kCGColorSpaceITUR_2100_HLG;
-    else if ((!primaries || rec709) && (!tf || [tf isEqual:(id)kCVImageBufferTransferFunction_ITU_R_709_2]))
+    else if ((!primaries || rec709) && (!tf || [tf isEqual:(id)kCVImageBufferTransferFunction_ITU_R_709_2] ||
+             (_own && [tf isEqual:(id)kCVImageBufferTransferFunction_sRGB])))
         name = kCGColorSpaceITUR_709;
     NSMutableDictionary *options = [@{kCIImageToneMapHDRtoSDR:@NO} mutableCopy];
     if (name) options[kCIImageColorSpace] = CFBridgingRelease(CGColorSpaceCreateWithName(name));
