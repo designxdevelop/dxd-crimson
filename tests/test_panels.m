@@ -34,6 +34,16 @@ static void runPanel(NSString *kind, NSString *script, void (^verify)(NSDictiona
     });
     WKWebView *web = activePanel.web;
     check(web != nil, @"Opening sheet");
+    web.configuration.preferences.inactiveSchedulingPolicy = WKInactiveSchedulingPolicyNone;
+    if ([kind isEqual:@"motion"]) {
+        // A locked Mac hides the test window. WebKit then stops scheduling
+        // animation frames, including the first compositor request. Drive the
+        // same callback on the test clock only while the page is hidden.
+        NSString *clock = @"(() => { const frame = window.requestAnimationFrame.bind(window);"
+            "window.requestAnimationFrame = fn => document.hidden ? setTimeout(() => fn(performance.now()), 16) : frame(fn); })();";
+        WKUserScript *testClock = [[WKUserScript alloc] initWithSource:clock injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES];
+        [web.configuration.userContentController addUserScript:testClock];
+    }
     NSString *condition = [kind isEqual:@"motion"] ? @"document.getElementById('preview')?.naturalWidth > 0" :
         @"document.getElementById('project')?.textContent === 'Product walkthrough'";
     if ([kind isEqual:@"providers"]) {
