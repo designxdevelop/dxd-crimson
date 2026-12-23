@@ -1,7 +1,7 @@
 'use strict';
 
 const DEFAULT_MODEL = 'anthropic/claude-sonnet-5-6';
-const KIND_CODE = { gemini_image: 'IMAGE', gemini_veo: 'VEO', baku_3d: 'BAKU', blender_3d: 'BLENDER', title_card: 'TITLE', media: 'MEDIA' };
+const KIND_CODE = { gemini_image: 'IMAGE', gemini_veo: 'VIDEO', baku_3d: 'BAKU', blender_3d: 'BLENDER', title_card: 'TITLE', media: 'MEDIA' };
 const BAKU_TEMPLATES = ['product_turntable', 'title_monolith', 'device_showcase'];
 const BLENDER_TEMPLATES = ['product_hero', 'title_card', 'image_card_3d'];
 const TEMPLATES = { baku_3d: BAKU_TEMPLATES, blender_3d: BLENDER_TEMPLATES, title_card: ['title_card'] };

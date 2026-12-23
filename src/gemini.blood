@@ -2,148 +2,107 @@ namespace dxd_crimson
 
 priv const GEMINI_API_BASE: str = "https://generativelanguage.googleapis.com/v1beta"
 
+/// One call through curl. The key travels in curl's environment: not in its arguments, where `ps`
+/// shows it, and not in a file, which a cancelled render would leave behind.
+priv fn gemini_curl(api_key: str, args: Vec<str>, timeout_s: u64) -> str needs { std.sys.Env, std.sys.Process } fails { CrimsonError } {
+    let cmd = std.sys.command("/usr/bin/curl")
+    let env: Vec<str> = ["CRIMSON_GEMINI_KEY=${api_key.replace("\n", "").replace("\r", "")}"]
+    for (name, value) in std.sys.Env.vars() { env.push("$name=$value") }
+    cmd.env = .Some(env)
+    for a in ["-sS", "--max-time", "$timeout_s", "--variable", "%CRIMSON_GEMINI_KEY", "--expand-header", "x-goog-api-key: {{CRIMSON_GEMINI_KEY}}"] {
+        std.sys.arg(mut cmd, a)
+    }
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, (timeout_s + 10) * 1_000_000_000)
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        e => fail crimson_err("exec_failed", "failed running curl: $e"),
+    }
+    if exit_code_of(out.status) != 0 {
+        fail crimson_err("gemini_http_error", "Gemini: ${api_error_text(out.stdout) ?? out.stderr.trim()}")
+    }
+    out.stdout
+}
+
+/// The sentence meant for people inside an API error body.
+priv fn api_error_text(body: str) -> Option<str> {
+    let v = try { std.json.Value.parse(body)? } catch { _ => return .None }
+    let .Some(err) = v.get_view("error") else { return .None }
+    let .Some(msg) = err.get_view("message") else { return .None }
+    let text = msg.as_str() ?? ""
+    if text.is_empty() { .None } else { .Some(text) }
+}
+
+priv fn make_scratch(dir: str) needs { std.sys.Fs } fails { CrimsonError } {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        e => fail crimson_err("fs_error", "failed creating scratch dir $dir: $e"),
+    }
+}
+
 priv fn gemini_curl_post(
     url: str,
     api_key: str,
     body_json: str,
     scratch_dir: str,
     timeout_s: u64,
-) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
-    try {
-        std.sys.Fs.make_dir_all(scratch_dir)?
-    } catch {
-        e => fail crimson_err("fs_error", "failed creating scratch dir $scratch_dir: $e"),
-    }
-    let stamp = now_ms()
-    let req_path = std.path.join(scratch_dir, "gemini-req-${stamp}.json")
-    let hdr_path = std.path.join(scratch_dir, "gemini-hdr-${stamp}.cfg")
-    defer {
-        remove_if_exists(req_path)
-        remove_if_exists(hdr_path)
-    }
-
-    let safe_key = api_key.replace("\"", "").replace("\n", "").replace("\r", "")
-    let hdr_cfg = "header = \"x-goog-api-key: ${safe_key}\"\nheader = \"Content-Type: application/json\"\n"
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    make_scratch(scratch_dir)?
+    // Renders run side by side, so the clock alone is not a unique name.
+    let req_path = std.path.join(scratch_dir, "gemini-req-${std.sys.Process.pid()}-${now_ms()}.json")
+    defer remove_if_exists(req_path)
     try {
         std.sys.write_text(req_path, body_json)?
-        std.sys.write_text(hdr_path, hdr_cfg)?
     } catch {
-        e => fail crimson_err("fs_error", "failed writing Gemini request temp files: $e"),
+        e => fail crimson_err("fs_error", "failed writing Gemini request temp file: $e"),
     }
-
-    let args = [
-        "-sS",
-        "--fail-with-body",
-        "--max-time", "$timeout_s",
-        "-X", "POST",
-        "-K", hdr_path.clone(),
-        "--data-binary", "@${req_path}",
-        url.clone(),
-    ]
-    let out = run_cmd("/usr/bin/curl", args, "", timeout_s + 10)?
-    if exit_code_of(out.status) != 0 {
-        let detail = if !out.stdout.is_empty() { out.stdout.clone() } else { out.stderr.clone() }
-        fail crimson_err("gemini_http_error", "Gemini API request failed: $detail")
+    for _ in 0..3 {
+        try {
+            return gemini_curl(api_key, [
+                "--fail-with-body",
+                "-H", "Content-Type: application/json",
+                "-H", "Api-Revision: 2026-05-20",
+                "--data-binary", "@${req_path}",
+                url.clone(),
+            ], timeout_s)?
+        } catch {
+            e => {
+                let .Some(wait) = retry_after(e.message) else { fail e }
+                std.sys.Clock.sleep(std.time.seconds(wait.to_i64() + 1))
+            }
+        }
     }
-    out.stdout
+    fail crimson_err("gemini_busy", "Gemini is still at its limit for this minute. Try again shortly.")
 }
 
-priv fn gemini_curl_get(
-    url: str,
-    api_key: str,
-    scratch_dir: str,
-    timeout_s: u64,
-) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
-    let stamp = now_ms()
-    let hdr_path = std.path.join(scratch_dir, "gemini-get-${stamp}.cfg")
-    defer {
-        remove_if_exists(hdr_path)
-    }
-    let safe_key = api_key.replace("\"", "").replace("\n", "").replace("\r", "")
-    let hdr_cfg = "header = \"x-goog-api-key: ${safe_key}\"\n"
-    try {
-        std.sys.write_text(hdr_path, hdr_cfg)?
-    } catch {
-        e => fail crimson_err("fs_error", "failed writing Gemini auth header config: $e"),
-    }
-
-    let args = [
-        "-sS",
-        "--fail-with-body",
-        "--max-time", "$timeout_s",
-        "-K", hdr_path.clone(),
-        url.clone(),
-    ]
-    let out = run_cmd("/usr/bin/curl", args, "", timeout_s + 10)?
-    if exit_code_of(out.status) != 0 {
-        let detail = if !out.stdout.is_empty() { out.stdout.clone() } else { out.stderr.clone() }
-        fail crimson_err("gemini_http_error", "Gemini GET failed: $detail")
-    }
-    out.stdout
+/// Google's own "Please retry in 42s", when it is no more than a minute. A key makes ten voice lines a minute.
+priv fn retry_after(message: str) -> Option<u64> {
+    let seconds = try { std.num.parse_u64(std.text.split_once(message, "retry in ")?.after.split("s")[0].split(".")[0])? } catch { _ => return .None }
+    if seconds <= 60 { .Some(seconds) } else { .None }
 }
 
-priv fn gemini_curl_download(
-    url: str,
-    api_key: str,
-    scratch_dir: str,
-    out_path: str,
-    timeout_s: u64,
-) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+priv fn gemini_curl_download(url: str, api_key: str, out_path: str, timeout_s: u64) needs { std.sys.Env, std.sys.Process } fails { CrimsonError } {
     if !url.starts_with("https://generativelanguage.googleapis.com/") {
-        fail crimson_err("invalid_download_url", "refusing to download Veo media from non-Gemini host: $url")
+        fail crimson_err("invalid_download_url", "refusing to download media from non-Gemini host: $url")
     }
-    try {
-        std.sys.Fs.make_dir_all(scratch_dir)?
-    } catch {
-        e => fail crimson_err("fs_error", "failed creating scratch dir $scratch_dir: $e"),
-    }
-    let stamp = now_ms()
-    let hdr_path = std.path.join(scratch_dir, "gemini-dl-${stamp}.cfg")
-    defer {
-        remove_if_exists(hdr_path)
-    }
-    let safe_key = api_key.replace("\"", "").replace("\n", "").replace("\r", "")
-    let hdr_cfg = "header = \"x-goog-api-key: ${safe_key}\"\n"
-    try {
-        std.sys.write_text(hdr_path, hdr_cfg)?
-    } catch {
-        e => fail crimson_err("fs_error", "failed writing Gemini download header config: $e"),
-    }
-
     // Step 1: Request without -L so x-goog-api-key is NEVER forwarded to third-party redirect hosts
-    let args = [
-        "-sS",
-        "--max-time", "$timeout_s",
-        "-K", hdr_path.clone(),
-        "-o", out_path.clone(),
-        "-w", "%{http_code}\n%{redirect_url}",
-        url.clone(),
-    ]
-    let out = run_cmd("/usr/bin/curl", args, "", timeout_s + 10)?
-    if exit_code_of(out.status) != 0 {
-        fail crimson_err("gemini_download_error", "Gemini video download failed: ${out.stderr}")
-    }
-    let lines = out.stdout.lines()
+    let answer = gemini_curl(api_key, ["-o", out_path.clone(), "-w", "%{http_code}\n%{redirect_url}", url.clone()], timeout_s)?
+    let lines = answer.lines()
     let code_str = if lines.len() >= 1 { lines[0].trim() } else { "" }
     let redir_url = if lines.len() >= 2 { lines[1].trim() } else { "" }
-    if (code_str == "301" || code_str == "302" || code_str == "303" || code_str == "307" || code_str == "308") && !redir_url.is_empty() {
+    if code_str.starts_with("3") && !redir_url.is_empty() {
         if !redir_url.starts_with("https://") {
-            fail crimson_err("invalid_redirect", "refusing non-HTTPS Veo download redirect")
+            fail crimson_err("invalid_redirect", "refusing non-HTTPS download redirect")
         }
         // Step 2: Follow pre-signed redirect WITHOUT API key header
-        let r_args = [
-            "-sS", "-L",
-            "--fail-with-body",
-            "--max-time", "$timeout_s",
-            "-o", out_path.clone(),
-            redir_url,
-        ]
-        let r_out = run_cmd("/usr/bin/curl", r_args, "", timeout_s + 10)?
+        let r_out = run_cmd("/usr/bin/curl", ["-sS", "-L", "--fail-with-body", "--max-time", "$timeout_s", "-o", out_path.clone(), redir_url], "", timeout_s + 10)?
         if exit_code_of(r_out.status) != 0 {
-            fail crimson_err("gemini_download_error", "Gemini video redirect download failed: ${r_out.stderr}")
+            fail crimson_err("gemini_download_error", "Gemini download failed: ${r_out.stderr}")
         }
     } else if !code_str.starts_with("2") {
-        fail crimson_err("gemini_download_error", "Gemini video download returned HTTP $code_str")
+        fail crimson_err("gemini_download_error", "Gemini download returned HTTP $code_str")
     }
 }
 
@@ -162,17 +121,7 @@ priv fn sniff_image_mime(bytes: [u8]) -> Option<str> {
 }
 
 priv fn extract_gemini_image_b64(val: std.json.Value) -> Option<str> {
-    // 1) Imagen :predict shape -> predictions[0].bytesBase64Encoded
-    if val.get_view("predictions") is .Some(preds) {
-        if preds.at_view(0) is .Some(p0) {
-            if p0.get_view("bytesBase64Encoded") is .Some(b) {
-                if b.as_str() is .Some(s) {
-                    if !s.is_empty() { return .Some(s) }
-                }
-            }
-        }
-    }
-    // 2) Gemini :generateContent shape -> candidates[0].content.parts[*].inlineData.data
+    // candidates[0].content.parts[*].inlineData.data
     if val.get_view("candidates") is .Some(cands) {
         if cands.at_view(0) is .Some(c0) {
             if c0.get_view("content") is .Some(content) {
@@ -202,28 +151,14 @@ priv fn extract_gemini_image_b64(val: std.json.Value) -> Option<str> {
     .None
 }
 
-priv fn extract_gemini_text(val: std.json.Value) -> Option<str> {
-    if val.get_view("candidates") is .Some(cands) {
-        if cands.at_view(0) is .Some(c0) {
-            if c0.get_view("content") is .Some(content) {
-                if content.get_view("parts") is .Some(parts) {
-                    for i in 0..parts.len() {
-                        if parts.at_view(i) is .Some(part) {
-                            if part.get_view("text") is .Some(t) {
-                                if t.as_str() is .Some(s) {
-                                    if !s.is_empty() { return .Some(s) }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+priv fn need_gemini_key() -> str needs { std.sys.Env, std.sys.Process } fails { CrimsonError } {
+    let .Some(key) = gemini_api_key() else {
+        fail crimson_err("missing_gemini_key", "Add a Gemini API key in Settings, or set GEMINI_API_KEY")
     }
-    .None
+    key
 }
 
-/// Generates a marketing keyframe/texture/backdrop via Google Gemini Image Gen or Imagen.
+/// Generates a marketing keyframe/texture/backdrop via Google Gemini Image Gen.
 pub fn gemini_generate_image(
     prompt: str,
     model: str,
@@ -231,219 +166,13 @@ pub fn gemini_generate_image(
     scratch_dir: str,
     out_path: str,
 ) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
-    let .Some(api_key) = gemini_api_key() else {
-        fail crimson_err("missing_gemini_key", "GEMINI_API_KEY (or GOOGLE_API_KEY) is not set in environment")
-    }
-    let m = if model.is_empty() { "gemini-2.5-flash-image" } else { model.clone() }
+    let api_key = need_gemini_key()?
+    let m = current_model(model, ProviderConfig {}.gemini_image_model)
     let safe_aspect = if aspect == "9:16" || aspect == "1:1" || aspect == "4:3" || aspect == "3:4" {
         aspect.clone()
     } else {
         "16:9"
     }
-
-    let w = std.json.Writer.new()
-    let url = if m.starts_with("imagen-") {
-        w.begin_object()
-        w.key("instances")
-        w.begin_array()
-        w.begin_object()
-        w.field_str("prompt", prompt)
-        w.end_object()
-        w.end_array()
-        w.key("parameters")
-        w.begin_object()
-        w.field_u64("sampleCount", 1)
-        w.field_str("aspectRatio", safe_aspect)
-        w.end_object()
-        w.end_object()
-        "${GEMINI_API_BASE}/models/${m}:predict"
-    } else {
-        w.begin_object()
-        w.key("contents")
-        w.begin_array()
-        w.begin_object()
-        w.key("parts")
-        w.begin_array()
-        w.begin_object()
-        w.field_str("text", "Create a high-craft commercial visual (${safe_aspect} framing): ${prompt}")
-        w.end_object()
-        w.end_array()
-        w.end_object()
-        w.end_array()
-        w.key("generationConfig")
-        w.begin_object()
-        w.key("responseModalities")
-        w.begin_array()
-        w.str("IMAGE")
-        w.str("TEXT")
-        w.end_array()
-        w.end_object()
-        w.end_object()
-        "${GEMINI_API_BASE}/models/${m}:generateContent"
-    }
-    let body = w.finish()
-    let resp_text = gemini_curl_post(url, api_key, body, scratch_dir, 120)?
-
-    let parsed = try {
-        std.json.Value.parse(resp_text)?
-    } catch {
-        e => fail crimson_err("gemini_parse_error", "invalid JSON from Gemini image API: $e"),
-    }
-    let .Some(b64) = extract_gemini_image_b64(parsed) else {
-        fail crimson_err("gemini_no_image", "Gemini response contained no image payload (check model '$m' availability)")
-    }
-    let b64_clean = b64.replace("\n", "").replace("\r", "").replace(" ", "")
-    let b64_bytes = std.bytes.of_str(b64_clean)
-    let raw_img = try {
-        std.enc.base64_decode_vec(b64_bytes, std.enc.Base64.Standard)?
-    } catch {
-        e => fail crimson_err("base64_error", "failed decoding Gemini image base64: $e"),
-    }
-    try {
-        std.sys.Fs.write(out_path, raw_img)?
-    } catch {
-        e => fail crimson_err("fs_error", "failed writing generated image to $out_path: $e"),
-    }
-    "Generated Gemini image ($m, $safe_aspect) -> $out_path"
-}
-
-/// Generates a motion video clip via Google Gemini Veo long-running operation API.
-pub fn gemini_generate_veo(
-    prompt: str,
-    model: str,
-    image_path: str,
-    aspect: str,
-    scratch_dir: str,
-    out_path: str,
-) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
-    let .Some(api_key) = gemini_api_key() else {
-        fail crimson_err("missing_gemini_key", "GEMINI_API_KEY (or GOOGLE_API_KEY) is not set in environment")
-    }
-    let m = if model.is_empty() { "veo-3.0-generate-preview" } else { model.clone() }
-    let safe_aspect = if aspect == "9:16" { "9:16" } else { "16:9" }
-
-    let has_ref_img = !image_path.is_empty() && (try { std.sys.Fs.exists(image_path)? } catch { std.sys.IoError { .. } => false })
-    let ref_b64 = ""
-    let ref_mime = "image/png"
-    if has_ref_img {
-        let raw = try { std.sys.Fs.read(image_path)? } catch { e => fail crimson_err("fs_error", "failed reading ref image: $e") }
-        let .Some(detected) = sniff_image_mime(raw) else {
-            fail crimson_err("invalid_image", "reference file '$image_path' is not a valid PNG, JPEG, or WebP image")
-        }
-        ref_mime = detected
-        ref_b64 = std.enc.base64_str(raw, std.enc.Base64.Standard)
-    }
-
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.key("instances")
-    w.begin_array()
-    w.begin_object()
-    w.field_str("prompt", prompt)
-    if !ref_b64.is_empty() {
-        w.key("image")
-        w.begin_object()
-        w.field_str("bytesBase64Encoded", ref_b64)
-        w.field_str("mimeType", ref_mime)
-        w.end_object()
-    }
-    w.end_object()
-    w.end_array()
-    w.key("parameters")
-    w.begin_object()
-    w.field_str("aspectRatio", safe_aspect)
-    w.field_u64("sampleCount", 1)
-    w.end_object()
-    w.end_object()
-
-    let body = w.finish()
-    let start_url = "${GEMINI_API_BASE}/models/${m}:predictLongRunning"
-    let start_resp = gemini_curl_post(start_url, api_key, body, scratch_dir, 90)?
-    let start_val = try {
-        std.json.Value.parse(start_resp)?
-    } catch {
-        e => fail crimson_err("gemini_parse_error", "invalid JSON from Veo start: $e"),
-    }
-    let op_name = if start_val.get_view("name") is .Some(n) { n.as_str() ?? "" } else { "" }
-    if op_name.is_empty() {
-        fail crimson_err("veo_no_op", "Veo did not return a long-running operation name")
-    }
-
-    let poll_url = "${GEMINI_API_BASE}/${op_name}"
-    let video_uri = ""
-    for _attempt in 0..48 {
-        std.sys.Clock.sleep(std.time.seconds(5))
-        let poll_resp = gemini_curl_get(poll_url, api_key, scratch_dir, 45)?
-        let poll_val = try {
-            std.json.Value.parse(poll_resp)?
-        } catch {
-            std.json.Bad { .. } => continue,
-        }
-        let is_done = if poll_val.get_view("done") is .Some(d) { d.as_bool() ?? false } else { false }
-        if is_done {
-            if poll_val.get_view("error") is .Some(err_v) {
-                fail crimson_err("veo_failed", "Veo operation failed: ${err_v.encode()}")
-            }
-            if poll_val.get_view("response") is .Some(r) {
-                if r.get_view("generateVideoResponse") is .Some(gvr) {
-                    if gvr.get_view("generatedSamples") is .Some(samples) {
-                        if samples.at_view(0) is .Some(s0) {
-                            if s0.get_view("video") is .Some(v) {
-                                if v.get_view("uri") is .Some(u) {
-                                    video_uri = u.as_str() ?? ""
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            break
-        }
-    }
-
-    if video_uri.is_empty() {
-        fail crimson_err("veo_timeout", "Veo operation '$op_name' timed out or returned no video URI")
-    }
-    gemini_curl_download(video_uri, api_key, scratch_dir, out_path, 180)?
-    "Generated Veo video ($m, $safe_aspect) -> $out_path"
-}
-
-@derive(std.Json)
-priv struct PlannedShot {
-    pub name: str = "Shot",
-    pub kind: str = "title_card",
-    pub duration_ms: u64 = 3000,
-    pub prompt: str = "",
-    pub headline: str = "",
-    pub subheadline: str = "",
-    pub template: str = "product_turntable",
-    pub camera_motion: str = "zoom_in",
-    pub transition: str = "crossfade",
-}
-
-@derive(std.Json)
-priv struct PlannedStoryboard {
-    pub shots: Vec<PlannedShot> = [],
-}
-
-/// Uses Gemini Creative Director to expand a marketing brief into a multi-shot timeline.
-pub fn gemini_plan_storyboard(
-    p: Project,
-    brief: str,
-    shot_count: u64,
-    scratch_dir: str,
-) -> (Vec<Shot>, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
-    let .Some(api_key) = gemini_api_key() else {
-        let fallback = default_starter_shots(p.brand.name, brief)
-        return (move fallback, "GEMINI_API_KEY not set — generated structured DXD marketing template storyboard (4 shots).")
-    }
-    let m = if p.provider.gemini_text_model.is_empty() { "gemini-2.5-flash" } else { p.provider.gemini_text_model.clone() }
-    let count = if shot_count == 0 || shot_count > 12 { 5 } else { shot_count }
-
-    let sys_prompt = "You are the DXD Crimson Creative Director. Return ONLY valid JSON matching {\"shots\":[{\"name\":string,\"kind\":\"baku_3d\"|\"gemini_image\"|\"gemini_veo\"|\"blender_3d\"|\"title_card\",\"duration_ms\":number,\"prompt\":string,\"headline\":string,\"subheadline\":string,\"template\":\"product_turntable\"|\"title_monolith\"|\"device_showcase\"|\"product_hero\"|\"title_card\"|\"image_card_3d\",\"camera_motion\":\"zoom_in\"|\"zoom_out\"|\"pan_left\"|\"pan_right\"|\"static\",\"transition\":\"crossfade\"|\"cut\"}]}.\n"
-    sys_prompt.push("Create exactly ${count} punchy, high-impact marketing video shots for brand '${p.brand.name}' (${p.format.aspect} @ ${p.format.fps}fps, primary color ${p.brand.primary_color}).\n")
-    sys_prompt.push("Mix Baku 3D hero shots, Gemini editorial keyframes, and kinetic title cards.\n")
-    sys_prompt.push("Marketing Brief: ${brief}")
 
     let w = std.json.Writer.new()
     w.begin_object()
@@ -453,70 +182,307 @@ pub fn gemini_plan_storyboard(
     w.key("parts")
     w.begin_array()
     w.begin_object()
-    w.field_str("text", sys_prompt)
+    w.field_str("text", "Create a high-craft commercial visual: ${prompt}")
     w.end_object()
     w.end_array()
     w.end_object()
     w.end_array()
     w.key("generationConfig")
     w.begin_object()
-    w.field_str("responseMimeType", "application/json")
+    w.key("responseModalities")
+    w.begin_array()
+    w.str("IMAGE")
+    w.str("TEXT")
+    w.end_array()
+    w.key("imageConfig")
+    w.begin_object()
+    w.field_str("aspectRatio", safe_aspect)
     w.end_object()
     w.end_object()
+    w.end_object()
+    let resp_text = gemini_curl_post("${GEMINI_API_BASE}/models/${m}:generateContent", api_key, w.finish(), scratch_dir, 120)?
 
-    let url = "${GEMINI_API_BASE}/models/${m}:generateContent"
-    let resp_text = gemini_curl_post(url, api_key, w.finish(), scratch_dir, 90)?
-    let resp_val = try {
+    let parsed = try {
         std.json.Value.parse(resp_text)?
     } catch {
-        e => fail crimson_err("gemini_parse_error", "invalid Gemini planner response: $e"),
+        e => fail crimson_err("gemini_parse_error", "invalid JSON from Gemini image API: $e"),
     }
-    let .Some(json_text) = extract_gemini_text(resp_val) else {
-        fail crimson_err("gemini_empty", "Gemini planner returned no text content")
+    let .Some(b64) = extract_gemini_image_b64(parsed) else {
+        fail crimson_err("gemini_no_image", "Gemini response contained no image payload (check model '$m' availability)")
     }
-    let cleaned = json_text.trim().replace("```json", "").replace("```", "").trim()
-    let plan = try {
-        std.json.decode<PlannedStoryboard>(cleaned)?
-    } catch {
-        e => fail crimson_err("plan_decode_error", "failed parsing storyboard JSON from Gemini: $e"),
-    }
+    write_base64(b64, out_path)?
+    "Generated Gemini image ($m, $safe_aspect) -> $out_path"
+}
 
-    let out: Vec<Shot> = []
-    let idx: u64 = 1
-    for ps in plan.shots {
-        let sid = if idx < 10 { "shot-0$idx" } else { "shot-$idx" }
-        let dur = if ps.duration_ms < 500 || ps.duration_ms > 30000 { 3000 } else { ps.duration_ms }
-        let sh = Shot {
-            id: sid,
-            name: ps.name.clone(),
-            kind: ps.kind.clone(),
-            duration_ms: dur,
-            prompt: ps.prompt.clone(),
-            headline: ps.headline.clone(),
-            subheadline: ps.subheadline.clone(),
-            template: ps.template.clone(),
-            transition: ps.transition.clone(),
-            transition_ms: if ps.transition == "cut" { 0 } else { 350 },
-            camera_motion: ps.camera_motion.clone(),
-            status: "draft",
+priv fn write_base64(b64: str, out_path: str) needs { std.sys.Fs } fails { CrimsonError } {
+    let raw = try {
+        std.enc.base64_decode_vec(std.bytes.of_str(b64.replace("\n", "")), std.enc.Base64.Standard)?
+    } catch {
+        e => fail crimson_err("base64_error", "failed decoding what Gemini sent: $e"),
+    }
+    try {
+        std.sys.Fs.write(out_path, raw)?
+    } catch {
+        e => fail crimson_err("fs_error", "failed writing $out_path: $e"),
+    }
+}
+
+/// The last block of one type ("audio", "video") the model produced: its base64 data, or its address.
+priv fn read_interaction(body: str, kind: str) -> Option<(str, str)> {
+    let v = try { std.json.Value.parse(body)? } catch { _ => return .None }
+    let .Some(steps) = v.get_view("steps") else { return .None }
+    let found: Option<(str, str)> = .None
+    for i in 0..steps.len() {
+        let .Some(step) = steps.at_view(i) else { continue }
+        if json_text(step, "type") != "model_output" { continue }
+        let .Some(content) = step.get_view("content") else { continue }
+        for k in 0..content.len() {
+            let .Some(block) = content.at_view(k) else { continue }
+            if json_text(block, "type") != kind { continue }
+            let (data, uri) = (json_text(block, "data"), json_text(block, "uri"))
+            if !data.is_empty() || !uri.is_empty() { found = .Some((data, uri)) }
         }
-        out.push(move sh)
-        idx += 1
     }
-    if out.is_empty() {
-        let fallback = default_starter_shots(p.brand.name, brief)
-        return (move fallback, "Gemini returned 0 shots — fell back to DXD marketing template.")
+    found
+}
+
+/// Everything the model wrote.
+priv fn read_text(body: str) -> str {
+    let out = ""
+    let v = try { std.json.Value.parse(body)? } catch { _ => return out }
+    let .Some(steps) = v.get_view("steps") else { return out }
+    for i in 0..steps.len() {
+        let .Some(step) = steps.at_view(i) else { continue }
+        if json_text(step, "type") != "model_output" { continue }
+        let .Some(content) = step.get_view("content") else { continue }
+        for k in 0..content.len() {
+            if content.at_view(k) is .Some(block) { out.push(json_text(block, "text")) }
+        }
     }
-    let n = out.len()
-    (move out, "Gemini ($m) generated $n marketing storyboard shots.")
+    out
+}
+
+/// Asks for an answer in the shape of `schema`, a JSON schema.
+pub fn gemini_answer(prompt: str, schema: str, model: str, scratch_dir: str) -> (str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let api_key = need_gemini_key()?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", model)
+    w.field_str("input", prompt)
+    w.key("response_format")
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("mime_type", "application/json")
+    w.key("schema")
+    try { w.raw(schema)? } catch { e => fail crimson_err("bad_schema", "the storyboard's own schema is broken: $e") }
+    w.end_object()
+    // Side by side, longer thinking cost two and a half times as much and planned no better.
+    w.key("generation_config")
+    w.begin_object()
+    w.field_str("thinking_level", "low")
+    w.end_object()
+    w.end_object()
+    let answer = gemini_curl_post("${GEMINI_API_BASE}/interactions", api_key, w.finish(), scratch_dir, 240)?
+    let text = read_text(answer)
+    if text.trim().is_empty() { fail crimson_err("gemini_empty", "Gemini did not answer. ${api_error_text(answer) ?? "Try again."}") }
+    (text, token_count(answer))
+}
+
+/// "4021 tokens in, 6210 out": what the price is made of. Thinking counts as output.
+priv fn token_count(answer: str) -> str {
+    let v = try { std.json.Value.parse(answer)? } catch { _ => return "" }
+    let .Some(u) = v.get_view("usage") else { return "" }
+    let sum: [u64; 2] = [0, 0]
+    for (key, side) in [("input_tokens", 0u64), ("total_input_tokens", 0), ("output_tokens", 1), ("total_output_tokens", 1), ("thoughts_tokens", 1), ("total_thought_tokens", 1)] {
+        if u.get_view(key) is .Some(n) { sum[side] += n.as_u64() ?? 0 }
+    }
+    "${sum[0]} tokens in, ${sum[1]} out"
+}
+
+priv fn json_text(v: std.json.Value, key: str) -> str {
+    let .Some(field) = v.get_view(key) else { return "" }
+    field.as_str() ?? ""
+}
+
+/// Speech, music and video all come from the same endpoint; only the request differs.
+priv fn gemini_interact(api_key: str, body: str, kind: str, scratch_dir: str, out_path: str, timeout_s: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let answer = gemini_curl_post("${GEMINI_API_BASE}/interactions", api_key, body, scratch_dir, timeout_s)?
+    let .Some((data, uri)) = read_interaction(answer, kind) else {
+        fail crimson_err("gemini_empty", "Gemini returned no $kind. ${api_error_text(answer) ?? "Try rewording the prompt."}")
+    }
+    if !data.is_empty() {
+        write_base64(data, out_path)?
+        return
+    }
+    // Large files are left on Google's side, and are not always ready the moment the call returns.
+    let last_part = uri.split("/")
+    let file = last_part[last_part.len() - 1].split(":")[0].split("?")[0].clone()
+    for _ in 0..60 {
+        let info = gemini_curl(api_key, ["--fail-with-body", "${GEMINI_API_BASE}/files/$file"], 45)?
+        let state = if (try std.json.Value.parse(info)) is .Ok(v) { json_text(v, "state") } else { "" }
+        if state == "FAILED" { fail crimson_err("gemini_failed", "Gemini could not finish this $kind. Try again or reword the prompt.") }
+        if state == "ACTIVE" {
+            let address = if uri.contains(":download") { uri.clone() } else { "${GEMINI_API_BASE}/files/$file:download?alt=media" }
+            gemini_curl_download(address, api_key, out_path, 300)?
+            return
+        }
+        std.sys.Clock.sleep(std.time.seconds(5))
+    }
+    fail crimson_err("gemini_timeout", "Gemini took longer than five minutes to hand over this $kind")
+}
+
+/// Generates a video clip, with sound, from text or from a still that becomes its first frame.
+pub fn gemini_generate_video(
+    prompt: str,
+    model: str,
+    image_path: str,
+    aspect: str,
+    dur_ms: u64,
+    scratch_dir: str,
+    out_path: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let api_key = need_gemini_key()?
+    let m = current_model(model, ProviderConfig {}.gemini_video_model)
+    let safe_aspect = if aspect == "9:16" { "9:16" } else { "16:9" }
+    // Whole seconds, 3 to 15. The cut trims it to the frame.
+    let up = (dur_ms + 999) / 1000
+    let secs = if up < 3 { 3 } else if up > 15 { 15 } else { up }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", m)
+    let has_ref = !image_path.is_empty() && (try { std.sys.Fs.exists(image_path)? } catch { std.sys.IoError { .. } => false })
+    if has_ref {
+        let raw = try { std.sys.Fs.read(image_path)? } catch { e => fail crimson_err("fs_error", "failed reading ref image: $e") }
+        let .Some(mime) = sniff_image_mime(raw) else {
+            fail crimson_err("invalid_image", "reference file '$image_path' is not a valid PNG, JPEG, or WebP image")
+        }
+        w.key("input")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("type", "image")
+        w.field_str("mime_type", mime)
+        w.field_str("data", std.enc.base64_str(raw, std.enc.Base64.Standard))
+        w.end_object()
+        w.begin_object()
+        w.field_str("type", "text")
+        w.field_str("text", prompt)
+        w.end_object()
+        w.end_array()
+    } else {
+        w.field_str("input", prompt)
+    }
+    w.key("response_format")
+    w.begin_object()
+    w.field_str("type", "video")
+    w.field_str("aspect_ratio", safe_aspect)
+    w.field_str("duration", "${secs}s")
+    w.field_str("delivery", "uri")
+    w.end_object()
+    w.end_object()
+    gemini_interact(api_key, w.finish(), "video", scratch_dir, out_path, 600)?
+    "Generated ${secs}s of video ($m, $safe_aspect) -> $out_path"
+}
+
+/// Speaks `text` in one of Gemini's voices. `style` directs the read ("warm and unhurried") and is not spoken.
+pub fn gemini_generate_voice(
+    text: str,
+    voice: str,
+    style: str,
+    model: str,
+    scratch_dir: str,
+    out_path: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    if text.trim().is_empty() { fail crimson_err("empty_script", "Write what the voice should say first") }
+    let api_key = need_gemini_key()?
+    let m = current_model(model, ProviderConfig {}.gemini_voice_model)
+    gemini_interact(api_key, voice_request(m, text, voice, style), "audio", scratch_dir, out_path, 180)?
+    "Generated voiceover ($m, $voice) -> $out_path"
+}
+
+priv fn voice_request(model: str, text: str, voice: str, style: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", model)
+    w.key("input")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "user_input")
+    w.key("content")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", text)
+    if !style.trim().is_empty() {
+        w.key("annotations")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("type", "speech_metadata")
+        w.field_str("style", style)
+        w.end_object()
+        w.end_array()
+    }
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    w.end_array()
+    w.key("response_format")
+    w.begin_object()
+    w.field_str("type", "audio")
+    w.end_object()
+    w.key("generation_config")
+    w.begin_object()
+    w.key("speech_config")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("voice", if voice.is_empty() { "Kore" } else { voice })
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Composes a track from a brief that says how long it is.
+pub fn gemini_generate_music(
+    prompt: str,
+    model: str,
+    scratch_dir: str,
+    out_path: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let api_key = need_gemini_key()?
+    let m = current_model(model, ProviderConfig {}.gemini_music_model)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", m)
+    w.field_str("input", prompt)
+    w.end_object()
+    gemini_interact(api_key, w.finish(), "audio", scratch_dir, out_path, 300)?
+    "Generated music ($m) -> $out_path"
+}
+
+test "Google's own waiting time is kept to" {
+    assert retry_after("Gemini: Rate limit exceeded (limit: 10 requests per minute). Please retry in 42s or upgrade") == .Some(42)
+    assert retry_after("Please retry in 41.7s.") == .Some(41)
+    assert retry_after("Please retry in 86400s.").is_none() && retry_after("Gemini: API key not valid").is_none()
 }
 
 test "extract gemini base64 shapes" {
-    let j1 = "{\"predictions\":[{\"bytesBase64Encoded\":\"SGVsbG8=\"}]}"
-    let v1 = std.json.Value.parse(j1)?
-    assert extract_gemini_image_b64(v1) == Option.Some("SGVsbG8=")
-
     let j2 = "{\"candidates\":[{\"content\":{\"parts\":[{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"QUJD\"}}]}}]}"
     let v2 = std.json.Value.parse(j2)?
     assert extract_gemini_image_b64(v2) == Option.Some("QUJD")
+}
+
+test "speech, music and video answers are read the same way" {
+    let answer = "{\"steps\":[{\"type\":\"user_input\",\"content\":[{\"type\":\"audio\",\"data\":\"no\"}]},{\"type\":\"model_output\",\"content\":[{\"type\":\"text\",\"text\":\"plan\"},{\"type\":\"audio\",\"data\":\"b25l\"}]},{\"type\":\"model_output\",\"content\":[{\"type\":\"audio\",\"data\":\"dHdv\"}]}]}"
+    assert read_interaction(answer, "audio") == .Some(("dHdv", ""))
+    assert read_interaction(answer, "video") == .None
+    assert read_interaction("{\"steps\":[{\"type\":\"model_output\",\"content\":[{\"type\":\"video\",\"uri\":\"https://x/files/abc\"}]}]}", "video") == .Some(("", "https://x/files/abc"))
+    assert api_error_text("{\"error\":{\"code\":\"safety\",\"message\":\"Blocked.\"}}") == .Some("Blocked.")
+    assert api_error_text("<html>") == .None
+}
+
+test "a voice is directed through metadata, never by reading the direction aloud" {
+    let body = voice_request("tts", "Say \"hi\"", "Puck", "warm")
+    assert body == "{\"model\":\"tts\",\"input\":[{\"type\":\"user_input\",\"content\":[{\"type\":\"text\",\"text\":\"Say \\\"hi\\\"\",\"annotations\":[{\"type\":\"speech_metadata\",\"style\":\"warm\"}]}]}],\"response_format\":{\"type\":\"audio\"},\"generation_config\":{\"speech_config\":[{\"voice\":\"Puck\"}]}}"
 }

@@ -1,159 +1,121 @@
 #!/usr/bin/env osascript -l JavaScript
-// Headless macOS CoreText/Cocoa marketing title card & lower-third PNG renderer for DXD Crimson.
+// Draws the words of a clip as a PNG: a full title card, a see-through layer for words on a picture, or
+// the strip that carries the words under a filmed page.
 // Usage: osascript -l JavaScript bridges/title_card/render_card.js <config.json> <out.png>
 
 ObjC.import("Cocoa");
-ObjC.import("Foundation");
 
-function hexToColor(hex, alpha, fb) {
-  var h = (hex || fb || "#ffffff").trim().replace(/^#/, "");
-  if (h.length !== 6) h = (fb || "ffffff").replace(/^#/, "");
-  var r = parseInt(h.slice(0, 2), 16) / 255.0;
-  var g = parseInt(h.slice(2, 4), 16) / 255.0;
-  var b = parseInt(h.slice(4, 6), 16) / 255.0;
-  return $.NSColor.colorWithRedGreenBlueAlpha(r, g, b, alpha);
+function color(hex, alpha, fallback) {
+  var m = /^#?([0-9a-f]{6})$/i.exec((hex || "").trim()) || [0, fallback];
+  var c = [0, 2, 4].map(function (i) { return parseInt(m[1].slice(i, i + 2), 16) / 255; });
+  return $.NSColor.colorWithSRGBRedGreenBlueAlpha(c[0], c[1], c[2], alpha);
+}
+
+// The typeface of the 3D scenes, so every clip of a video speaks with one voice.
+function styled(body, name, size, ink) {
+  var font = $.NSFont.fontWithNameSize(name, size);
+  if (font.isNil()) font = $.NSFont.boldSystemFontOfSize(size);
+  return { body: $(body), font: font, look: $({ NSFont: font, NSColor: ink }) };
+}
+function widthOf(line) { return line.body.sizeWithAttributes(line.look).width; }
+
+// The brand's own typeface when this Mac has it. Weights run from 1 to 15: 9 is bold, 6 medium.
+function face(family, weight, fallback) {
+  var font = family ? $.NSFontManager.sharedFontManager.fontWithFamilyTraitsWeightSize(family, 0, weight, 100) : null;
+  return font && !font.isNil() ? font.fontName.js : fallback;
+}
+
+// Every line count is tried and the one giving the largest type wins.
+function layout(body, name, ink, maxW, maxH, most) {
+  var words = body.trim().split(/\s+/), best = null;
+  for (var n = 1; n <= Math.min(words.length, 4); n++) {
+    var rows = [""];
+    words.forEach(function (word) {
+      var row = rows[rows.length - 1];
+      if (row && rows.length < n && row.length + word.length / 2 > body.length / n) rows.push(word);
+      else rows[rows.length - 1] = row ? row + " " + word : word;
+    });
+    var widest = Math.max.apply(null, rows.map(function (r) { return widthOf(styled(r, name, 100, ink)); }));
+    var size = Math.min(most, (100 * maxW) / widest, maxH / (rows.length * LEADING));
+    if (!best || size > best.size * 1.15) best = { size: size, rows: rows };
+  }
+  best.lines = best.rows.map(function (r) { return styled(r, name, best.size, ink); });
+  return best;
+}
+var LEADING = 1.02;
+
+// A drop with its foot at x, y and its tip h above it.
+function droplet(x, y, h, ink) {
+  var path = $.NSBezierPath.bezierPath;
+  for (var i = 0; i < 64; i++) {
+    var t = (i / 32) * Math.PI;
+    var p = $.NSMakePoint(x + (Math.sin(t) * Math.pow(Math.sin(t / 2), 1.5) * h) / 2, y + ((Math.cos(t) + 1) * h) / 2);
+    if (i) path.lineToPoint(p); else path.moveToPoint(p);
+  }
+  path.closePath;
+  ink.setFill;
+  path.fill;
 }
 
 function run(argv) {
-  if (argv.length < 2) {
-    throw new Error("usage: render_card.js <config.json> <out.png>");
-  }
-  var cfgPath = argv[0];
-  var outPath = argv[1];
+  if (argv.length < 2) throw new Error("usage: render_card.js <config.json> <out.png>");
+  var data = $.NSData.dataWithContentsOfFile(argv[0]);
+  if (data.isNil()) throw new Error("failed reading config: " + argv[0]);
+  var cfg = JSON.parse($.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding).js);
 
-  var data = $.NSData.dataWithContentsOfFile(cfgPath);
-  if (!data) throw new Error("failed reading config: " + cfgPath);
-  var jsonStr = $.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding).js;
-  var cfg = JSON.parse(jsonStr);
-
-  var w = cfg.width || 1920;
-  var h = cfg.height || 1080;
-  var mode = cfg.mode || "card";
-  var headline = cfg.headline || "DXD CRIMSON";
-  var subheadline = cfg.subheadline || "";
-  var brand = cfg.brand || "DXD";
-
+  var w = cfg.width || 1920, h = cfg.height || 1080, short = Math.min(w, h), wide = w > h;
+  var card = cfg.mode === "card", band = cfg.mode === "band";
+  if (band) h = 2 * Math.round((h * (wide ? 0.19 : w < h ? 0.16 : 0.22)) / 2);
   var rep = $.NSBitmapImageRep.alloc.initWithBitmapDataPlanesPixelsWidePixelsHighBitsPerSampleSamplesPerPixelHasAlphaIsPlanarColorSpaceNameBytesPerRowBitsPerPixel(
-    null, w, h, 8, 4, true, false, $.NSCalibratedRGBColorSpace, 0, 0
+    null, w, h, 8, 4, true, false, $.NSDeviceRGBColorSpace, 0, 0
   );
-  var ctx = $.NSGraphicsContext.graphicsContextWithBitmapImageRep(rep);
-  $.NSGraphicsContext.setCurrentContext(ctx);
+  $.NSGraphicsContext.setCurrentContext($.NSGraphicsContext.graphicsContextWithBitmapImageRep(rep));
 
-  var primary = hexToColor(cfg.primary_color, 1.0, "#ff2e4c");
-  var accent = hexToColor(cfg.accent_color, 1.0, "#f4f4f8");
-  var muted = hexToColor(cfg.accent_color, 0.72, "#c8c8d8");
+  var ink = color(cfg.accent_color, 1, "f4f4f8"), dim = color(cfg.accent_color, 0.68, "f4f4f8");
+  var primary = color(cfg.primary_color, 1, "ff2e4c");
+  var pad = Math.round(short * 0.08);
+  var logo = card && cfg.image ? $.NSImage.alloc.initWithContentsOfFile(cfg.image) : null;
+  if (logo && logo.isNil()) throw new Error("this picture cannot be opened: " + cfg.image);
+  var fit = logo ? Math.min((w * (wide ? 0.5 : 0.74)) / logo.size.width, (h * 0.42) / logo.size.height) : 0;
+  // In a wide strip the name stands on the left and what it is on the right, on one line.
+  var row = band && wide && cfg.headline && cfg.subheadline, room = w - 2 * pad;
+  var head = cfg.headline && !logo ? layout(cfg.headline, face(cfg.font, 9, "AvenirNext-Bold"), ink, row ? room * 0.6 : room, h * (band ? 0.62 : 0.5), short * (card ? 0.15 : 0.085)) : { size: 0, lines: [] };
+  var subSize = short * (card ? 0.042 : 0.036), drop = cfg.droplet ? subSize * 0.82 : 0;
+  var sub = cfg.subheadline ? layout(cfg.subheadline, face(cfg.font, 6, "AvenirNext-Medium"), dim, (row ? room * 0.36 : room) - drop, h * (band ? 0.5 : 0.2), subSize) : { size: 0, lines: [] };
+  var gap = (logo || head.lines.length) && sub.lines.length ? short * (logo ? 0.05 : card ? 0.03 : 0.008) : 0;
+  var tall = (logo ? logo.size.height * fit : 0) + (head.size * head.lines.length + sub.size * sub.lines.length) * LEADING + gap;
 
-  if (mode === "lower_third") {
-    // Transparent canvas with a crisp editorial lower-third bar
-    $.NSColor.clearColor.setFill;
+  if (card) {
+    color(cfg.bg_color, 1, "0b0b10").setFill;
     $.NSBezierPath.fillRect($.NSMakeRect(0, 0, w, h));
-
-    var padX = Math.round(w * 0.04);
-    var padY = Math.round(h * 0.06);
-    var barH = Math.round(h * 0.13);
-    var barW = Math.round(w * 0.56);
-
-    hexToColor(cfg.bg_color, 0.82, "#0b0b10").setFill;
-    $.NSBezierPath.fillRect($.NSMakeRect(padX, padY, barW, barH));
-
-    primary.setFill;
-    $.NSBezierPath.fillRect($.NSMakeRect(padX, padY, Math.max(6, Math.round(w * 0.004)), barH));
-
-    var leftStyle = $.NSMutableParagraphStyle.alloc.init;
-    leftStyle.setAlignment($.NSTextAlignmentLeft);
-    var titleSize = Math.max(22, Math.round(h * 0.044));
-    var subSize = Math.max(14, Math.round(h * 0.022));
-
-    var hAttrs = $({
-      NSFont: $.NSFont.boldSystemFontOfSize(titleSize),
-      NSColor: accent,
-      NSParagraphStyle: leftStyle,
-    });
-    $(headline).drawInRectWithAttributes(
-      $.NSMakeRect(padX + 26, padY + barH * 0.36, barW - 44, titleSize * 1.4),
-      hAttrs
-    );
-
-    if (subheadline) {
-      var sAttrs = $({
-        NSFont: $.NSFont.systemFontOfSizeWeight(subSize, 0.0),
-        NSColor: muted,
-        NSParagraphStyle: leftStyle,
-      });
-      $(subheadline).drawInRectWithAttributes(
-        $.NSMakeRect(padX + 26, padY + barH * 0.12, barW - 44, subSize * 1.5),
-        sAttrs
-      );
-    }
-  } else {
-    // Full-frame obsidian editorial marketing title card
-    var bg = hexToColor(cfg.bg_color, 1.0, "#0b0b10");
-    bg.setFill;
-    $.NSBezierPath.fillRect($.NSMakeRect(0, 0, w, h));
-
-    // Subtle radial-feel accent glow bar along top edge & framed vignette lines
-    hexToColor(cfg.primary_color, 0.16, "#ff2e4c").setFill;
-    $.NSBezierPath.fillRect($.NSMakeRect(0, h - Math.round(h * 0.008), w, Math.round(h * 0.008)));
-
-    // Subtle outer hairline studio frame
-    hexToColor(cfg.accent_color, 0.10, "#ffffff").setStroke;
-    var margin = Math.round(Math.min(w, h) * 0.045);
-    var frame = $.NSBezierPath.bezierPathWithRect($.NSMakeRect(margin, margin, w - margin * 2, h - margin * 2));
-    frame.setLineWidth(1.5);
-    frame.stroke;
-
-    var centerStyle = $.NSMutableParagraphStyle.alloc.init;
-    centerStyle.setAlignment($.NSTextAlignmentCenter);
-
-    // Top brand kicker
-    var kickerSize = Math.max(14, Math.round(h * 0.022));
-    var kickerAttrs = $({
-      NSFont: $.NSFont.monospacedSystemFontOfSizeWeight(kickerSize, 0.3),
-      NSColor: primary,
-      NSParagraphStyle: centerStyle,
-    });
-    $(brand.toUpperCase() + "  //  CRIMSON").drawInRectWithAttributes(
-      $.NSMakeRect(margin * 2, h * 0.64, w - margin * 4, kickerSize * 1.8),
-      kickerAttrs
-    );
-
-    // Bold center headline
-    var titleSize2 = Math.max(36, Math.round(h * 0.082));
-    var titleAttrs = $({
-      NSFont: $.NSFont.boldSystemFontOfSize(titleSize2),
-      NSColor: accent,
-      NSParagraphStyle: centerStyle,
-    });
-    $(headline).drawInRectWithAttributes(
-      $.NSMakeRect(margin * 2, h * 0.46, w - margin * 4, titleSize2 * 1.45),
-      titleAttrs
-    );
-
-    // Signature crimson accent rule
-    var ruleW = Math.round(w * 0.11);
-    var ruleH = Math.max(4, Math.round(h * 0.0055));
-    primary.setFill;
-    $.NSBezierPath.fillRect($.NSMakeRect((w - ruleW) / 2, h * 0.43, ruleW, ruleH));
-
-    // Subheadline
-    if (subheadline) {
-      var subSize2 = Math.max(18, Math.round(h * 0.032));
-      var subAttrs = $({
-        NSFont: $.NSFont.systemFontOfSizeWeight(subSize2, 0.0),
-        NSColor: muted,
-        NSParagraphStyle: centerStyle,
-      });
-      $(subheadline).drawInRectWithAttributes(
-        $.NSMakeRect(margin * 2, h * 0.33, w - margin * 4, subSize2 * 2.2),
-        subAttrs
-      );
-    }
+  } else if (!band) {
+    // Shade that keeps the words readable on a bright picture.
+    $.NSGradient.alloc.initWithStartingColorEndingColor($.NSColor.colorWithWhiteAlpha(0, 0.72), $.NSColor.colorWithWhiteAlpha(0, 0))
+      .drawInRectAngle($.NSMakeRect(0, 0, w, Math.min(h, tall + pad * 3.2)), 90);
   }
+
+  // From the top line down; type sits on its baseline, which is `descender` above the foot of its box.
+  var y = band ? (h + (row ? head.size * head.lines.length * LEADING : tall)) / 2 : card ? (h + tall) / 2 : pad + tall;
+  if (logo) {
+    y -= logo.size.height * fit;
+    logo.drawInRect($.NSMakeRect((w - logo.size.width * fit) / 2, y, logo.size.width * fit, logo.size.height * fit));
+  }
+  [head, sub].forEach(function (block, i) {
+    // Both end on the same baseline.
+    if (row && i === 1) y += gap + head.size * 0.24 - sub.size * 0.24 + sub.size * sub.lines.length * LEADING;
+    block.lines.forEach(function (line, j) {
+      y -= block.size * LEADING;
+      var tail = i === 1 && j === block.lines.length - 1 ? drop : 0;
+      var x = card ? (w - widthOf(line) - tail) / 2 : row && i === 1 ? w - pad - widthOf(line) - tail : pad;
+      var base = y + block.size * 0.24;
+      line.body.drawAtPointWithAttributes($.NSMakePoint(x, base + line.font.descender), line.look);
+      if (tail) droplet(x + widthOf(line) + tail * 0.68, base - block.size * 0.02, tail, primary);
+    });
+    if (i === 0) y -= gap;
+  });
 
   $.NSGraphicsContext.setCurrentContext(null);
   var png = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $({}));
-  if (!png.writeToFileAtomically(outPath, true)) {
-    throw new Error("failed writing PNG to " + outPath);
-  }
-  return JSON.stringify({ ok: true, out: outPath, width: w, height: h, mode: mode });
+  if (!png.writeToFileAtomically(argv[1], true)) throw new Error("failed writing PNG to " + argv[1]);
+  return JSON.stringify({ ok: true, out: argv[1], width: w, height: h, mode: cfg.mode });
 }

@@ -4,10 +4,12 @@ namespace dxd_crimson
 priv struct BlenderShotConfig {
     pub headline: str,
     pub subheadline: str,
+    pub droplet: bool,
     pub primary_color: str,
     pub accent_color: str,
     pub bg_color: str,
     pub image_path: str,
+    pub font_path: str,
     pub width: u64,
     pub height: u64,
     pub fps: u64,
@@ -23,6 +25,7 @@ pub fn blender_render_shot(
     p: Project,
     shot: Shot,
     preview: bool,
+    base: str,
 ) -> (str, str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
     let .Some(blender_bin) = resolve_blender_bin() else {
         fail crimson_err("missing_blender", "Blender CLI not found (install Blender or set BLENDER_BIN)")
@@ -44,19 +47,26 @@ pub fn blender_render_shot(
     } else {
         (base_w, base_h)
     }
-    let fps = if p.format.fps == 0 { 30 } else { p.format.fps }
+    // A .blend in renders/ is one we saved ourselves; anything else is the user's own file.
+    let is_custom_blend = !shot.blend_path.is_empty() && !shot.blend_path.starts_with("$renders_dir/")
+    let has_existing_blend = is_custom_blend && (try { std.sys.Fs.exists(shot.blend_path)? } catch { std.sys.IoError { .. } => false })
+    // A draft is choppy, not short: it has to fill its place on the timeline. A custom file keeps its
+    // own frame rate, because its animation is keyed to it.
+    let fps = if preview && !has_existing_blend { 8 } else if p.format.fps == 0 { 30 } else { p.format.fps }
     let dur_ms = if shot.duration_ms == 0 { 3000 } else { shot.duration_ms }
-    let full_frames = if (dur_ms * fps) / 1000 == 0 { 24 } else { (dur_ms * fps) / 1000 }
-    let frames = if preview { 12 } else { full_frames }
+    let rounded = ms_to_nearest_frame(dur_ms, fps)
+    let frames = if rounded < 2 { 2 } else { rounded }
     let samples = if preview { 8 } else { 24 }
 
     let cfg = BlenderShotConfig {
-        headline: if !shot.headline.is_empty() { shot.headline.clone() } else { shot.name.clone() },
-        subheadline: if !shot.subheadline.is_empty() { shot.subheadline.clone() } else { p.brand.tagline.clone() },
+        headline: shown_headline(p, shot),
+        subheadline: shot.subheadline.clone(),
+        droplet: has_droplet(shot),
         primary_color: p.brand.primary_color.clone(),
         accent_color: p.brand.accent_color.clone(),
         bg_color: p.brand.bg_color.clone(),
         image_path: shot.image_path.clone(),
+        font_path: font_file(p.brand.font),
         width: w,
         height: h,
         fps,
@@ -65,15 +75,15 @@ pub fn blender_render_shot(
         engine: "CYCLES",
     }
 
-    let cfg_path = std.path.join(renders_dir, "${shot.id}-blender-config.json")
+    let cfg_path = "${base}.json"
     try {
         std.sys.write_text(cfg_path, std.json.encode(cfg))?
     } catch {
         e => fail crimson_err("fs_error", "failed writing blender config: $e"),
     }
 
-    let out_mp4 = std.path.join(renders_dir, "${shot.id}-blender.mp4")
-    let save_blend = std.path.join(renders_dir, "${shot.id}.blend")
+    let out_mp4 = "${base}.mp4"
+    let save_blend = "${base}.blend"
     let template = if shot.template == "title_card" || shot.template == "image_card_3d" || shot.template == "product_hero" {
         shot.template.clone()
     } else if shot.template == "title_monolith" {
@@ -84,9 +94,6 @@ pub fn blender_render_shot(
         "product_hero"
     }
 
-    // Only reuse an existing .blend if it is a user-supplied custom file (not our own auto-saved output)
-    let is_custom_blend = !shot.blend_path.is_empty() && shot.blend_path != save_blend
-    let has_existing_blend = is_custom_blend && (try { std.sys.Fs.exists(shot.blend_path)? } catch { std.sys.IoError { .. } => false })
     let args: Vec<str> = if has_existing_blend {
         [
             "-b", "--disable-autoexec", shot.blend_path.clone(),

@@ -1,0 +1,237 @@
+namespace dxd_crimson
+
+// Slow work runs in a second copy of this program, so the window never waits for it. The child gets a
+// copy of the project on stdin, makes files, and reports on stdout. It never saves the project: only the
+// editor changes that, which is why you can keep cutting while something renders.
+
+@derive(std.Json)
+pub struct JobSpec {
+    /// "shot", "audio", "export", "resolve", "plan", "direct" or "doctor"
+    pub kind: str,
+    pub root: str = "",
+    pub repo_root: str = "",
+    pub project: Project,
+    /// The clip to make, for "shot" and "audio".
+    pub target: str = "",
+    pub preview: bool = false,
+    /// What to tell the planner or the Director.
+    pub text: str = "",
+    /// Another shape to export in ("9:16"); empty for the project's own.
+    pub aspect: str = "",
+}
+
+/// One line from the child. Only the fields that carry news are set.
+@derive(std.Json)
+pub struct JobEvent {
+    pub step: str = "",
+    /// The clip being worked on now.
+    pub target: str = "",
+    pub shot: Option<Shot> = .None,
+    pub audio: Option<AudioClip> = .None,
+    pub plan: Option<Plan> = .None,
+    pub exports: Option<Exports> = .None,
+    pub health: Option<HealthReport> = .None,
+    pub log: str = "",
+    pub error: str = "",
+    pub done: bool = false,
+}
+
+priv fn report(e: JobEvent) needs { std.sys.Stdio } {
+    out_ln("@${std.json.encode(e)}")
+}
+
+/// `crimson job`: the child's side.
+pub fn run_job() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let raw = try { bytes_to_str_lossy(std.sys.Stdio.read_all_bytes(64_000_000)?) } catch { _ => "" }
+    let spec = try { std.json.decode<JobSpec>(raw)? } catch {
+        e => {
+            report(JobEvent { error: "bad job: $e", done: true })
+            return 1u8
+        },
+    }
+    let end: Result<JobEvent, CrimsonError> = try { do_job(spec)? }
+    match move end {
+        .Ok(e) => { report(e); 0u8 }
+        .Err(e) => { report(JobEvent { error: e.message, done: true }); 1u8 }
+    }
+}
+
+priv fn do_job(spec: JobSpec) -> JobEvent needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { CrimsonError } {
+    let p = spec.project
+    if spec.kind == "doctor" { return JobEvent { health: .Some(run_doctor()), done: true } }
+    if spec.kind == "shot" {
+        let .Some(ix) = find_shot_index(p, spec.target) else { fail crimson_err("shot_not_found", "The clip is gone") }
+        let (shot, log) = render_shot_media(spec.root, spec.repo_root, p, p.shots[ix], spec.preview)?
+        return JobEvent { shot: .Some(shot), log, done: true }
+    }
+    if spec.kind == "audio" {
+        let .Some(ix) = find_audio_index(p, spec.target) else { fail crimson_err("audio_not_found", "The clip is gone") }
+        let (audio, log) = generate_audio_media(spec.root, p, p.audio_clips[ix])?
+        return JobEvent { audio: .Some(audio), log, done: true }
+    }
+    if spec.kind == "plan" {
+        if site_in(spec.text) is .Some(url) { report(JobEvent { step: "Working from ${url.replace("https://", "")}" }) }
+        let (plan, log) = plan_storyboard(spec.root, spec.repo_root, p, spec.text, 0)?
+        return JobEvent { plan: .Some(plan), log, done: true }
+    }
+    if spec.kind == "direct" {
+        let r = opencode_direct_project(spec.root, spec.repo_root, p, spec.text, "")?
+        if !r.ok { fail crimson_err("opencode_failed", r.output) }
+        return JobEvent { log: r.output, done: true }
+    }
+    if spec.kind != "export" && spec.kind != "resolve" { fail crimson_err("bad_job", "unknown job '${spec.kind}'") }
+
+    // Export and the Resolve handoff first bring every clip up to date.
+    let cut = p.clone()
+    let log = ""
+    resolve_media_lengths(mut cut)
+    let todo = shots_to_render(cut, spec.preview)
+    for n in 0..todo.len() {
+        let .Some(ix) = find_shot_index(cut, todo[n]) else { continue }
+        let s = cut.shots[ix].clone()
+        report(JobEvent { step: "Rendering ${s.name}${if todo.len() > 1 { " (${n + 1} of ${todo.len()})" } else { "" }}", target: s.id.clone() })
+        try {
+            let (done, _) = render_shot_media(spec.root, spec.repo_root, cut, s, spec.preview)?
+            let _ = apply_shot_media(mut cut, done)
+            report(JobEvent { shot: .Some(done) })
+        } catch {
+            CrimsonError { message, .. } => {
+                log.push("${s.name} did not render: $message\n")
+                s.status = "error"
+                s.last_error = message.clone()
+                report(JobEvent { shot: .Some(s) })
+            },
+        }
+    }
+    if spec.kind == "resolve" {
+        report(JobEvent { step: "Building the timeline in Resolve" })
+        let r = resolve_sync_media(spec.root, spec.repo_root, cut, "sync", "")?
+        if !r.ok { fail crimson_err("resolve_failed", "$log${resolve_reason(r.log)} The timeline is also saved at ${r.fcpxml_path}") }
+        let ex = p.exports.clone()
+        ex.fcpxml_path = r.fcpxml_path
+        ex.edl_path = r.edl_path
+        log.push(if r.resolve_connected { "The timeline is open in DaVinci Resolve." } else { r.log })
+        return JobEvent { exports: .Some(ex), log, done: true }
+    }
+    report(JobEvent { step: "Exporting" })
+    let (ex, export_log) = export_media(spec.root, spec.repo_root, cut, spec.aspect, true)?
+    let (fcpxml, edl) = write_resolve_files(spec.root, cut)?
+    ex.fcpxml_path = fcpxml
+    ex.edl_path = edl
+    log.push(export_log)
+    JobEvent { exports: .Some(ex), log, done: true }
+}
+
+/// The clips an export has to render first. A final one also replaces drafts.
+pub fn shots_to_render(p: Project, preview: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in p.shots {
+        if shot_needs_render(p, s) || (!preview && shot_is_draft(s)) { out.push(s.id.clone()) }
+    }
+    out
+}
+
+/// The bridge reports in JSON; people want the sentence in it.
+priv fn resolve_reason(log: str) -> str {
+    let v = try { std.json.Value.parse(log.trim())? } catch { _ => return first_line(log) }
+    if v.get_view("error") is .Some(e) { e.as_str() ?? first_line(log) } else { first_line(log) }
+}
+
+/// A running job as the editor shows it. Its process sits at the same index in the editor's pool.
+pub struct Job {
+    pub kind: str,
+    /// The project it was started for, which may not be the one on screen when it ends.
+    pub project: str = "",
+    pub target: str,
+    pub label: str,
+    pub step: str = "",
+    /// The clip a multi-clip job is on.
+    pub now: str = "",
+    pub frame: u64 = 0,
+    pub frames: u64 = 0,
+    pub buf: str = "",
+}
+
+/// 0 to 1, or None while there is nothing to measure.
+pub fn job_progress(j: Job) -> Option<f32> {
+    if j.frames == 0 || j.frame == 0 { return .None }
+    .Some(std.f32.min(1.0, j.frame.to_f32() / j.frames.to_f32()))
+}
+
+pub fn start_child(spec: JobSpec) -> std.sys.IoChild needs { std.sys.Env, std.sys.Process } fails { CrimsonError } {
+    let me = std.sys.Process.self_path() ?? ""
+    if me.is_empty() { fail crimson_err("no_self", "Crimson cannot find its own program file") }
+    let cmd = std.sys.command(me)
+    std.sys.arg(mut cmd, "job")
+    // Launched from the Dock, PATH has none of the places creative tools live in.
+    let home = std.sys.Env.var("HOME") ?? ""
+    let env: Vec<str> = []
+    for (name, value) in std.sys.Env.vars() {
+        env.push(if name == "PATH" { "PATH=/opt/homebrew/bin:/usr/local/bin:$home/.local/bin:$value" } else { "$name=$value" })
+    }
+    cmd.env = .Some(env)
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })?
+    } catch {
+        e => fail crimson_err("spawn_failed", "Could not start the job: $e"),
+    }
+    let sent = try child.write_all(std.bytes.of_str(std.json.encode(spec)))
+    child.close_stdin()
+    if sent is .Err(e) {
+        child.abort()
+        fail crimson_err("spawn_failed", "Could not start the job: $e")
+    }
+    child
+}
+
+/// Reads what a child has said since last time. Progress lands on the job, everything else is returned.
+/// The last event has `done` set, also when the child died without saying so.
+pub fn read_child(mut j: Job, mut child: std.sys.IoChild) -> Vec<JobEvent> {
+    let bytes = std.bytes.Bytes.new()
+    // Asked before reading, so nothing written before the exit is missed.
+    let exited = (try { child.try_wait()? } catch { _ => .Some(std.sys.Exit.Unknown) }).is_some()
+    loop {
+        let got = try { child.read_stdout_within(mut bytes, 1)? } catch { _ => 0 }
+        if got == 0 { break }
+    }
+    let events = parse_job_lines(mut j, bytes_to_str_lossy(move bytes))
+    if exited && !events.any(|e| e.done) {
+        events.push(JobEvent { error: "It stopped before it was finished", done: true })
+    }
+    events
+}
+
+priv fn parse_job_lines(mut j: Job, text: str) -> Vec<JobEvent> {
+    let events: Vec<JobEvent> = []
+    j.buf.push(text)
+    let whole = std.mem.take(mut j.buf)
+    let lines: Vec<str> = whole.split("\n").map(|l| l.clone())
+    // Without a line break at the end, the last line is still being written.
+    j.buf = lines.try_pop() ?? ""
+    for line in lines {
+        if line.starts_with("@{") {
+            let ev = try { std.json.decode<JobEvent>(line[1..line.len()].clone())? } catch { _ => continue }
+            if !ev.step.is_empty() {
+                j.step = ev.step.clone()
+                j.now = ev.target.clone()
+                j.frame = 0
+            }
+            events.push(ev)
+        } else if line.starts_with("frame=") {
+            j.frame = try { std.num.parse_u64(line[6..line.len()].trim())? } catch { _ => j.frame }
+        }
+    }
+    events
+}
+
+test "job output survives being cut anywhere" {
+    let line = "@${std.json.encode(JobEvent { step: "Rendering A", target: "shot-01" })}\nframe=12\nspeed=1x\nframe=30\n@${std.json.encode(JobEvent { log: "ok", done: true })}\n"
+    for cut in [1u64, 9, 20, line.len() - 3, line.len()] {
+        let j = Job { kind: "export", target: "", label: "Export", frames: 60 }
+        let events = parse_job_lines(mut j, line[0..cut].clone())
+        for ev in parse_job_lines(mut j, line[cut..line.len()].clone()) { events.push(ev.clone()) }
+        assert events.len() == 2 && events[1].done && events[1].log == "ok"
+        assert j.step == "Rendering A" && j.now == "shot-01" && j.frame == 30 && j.buf.is_empty()
+        assert job_progress(j) == .Some(0.5)
+    }
+}

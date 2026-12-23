@@ -149,8 +149,10 @@ pub fn ensure_project_dirs(root: str, id: str) needs { std.sys.Fs } fails { Crim
     }
 }
 
+/// Milliseconds since 1970. `Clock.now` starts over when the Mac does, which would put yesterday's
+/// video after last week's.
 pub fn now_ms() -> u64 needs { std.sys.Clock } {
-    std.sys.Clock.now() / 1_000_000
+    std.sys.Clock.wall().ns.to_u64() / 1_000_000
 }
 
 pub fn validate_project(p: Project, expected_id: str) fails { CrimsonError } {
@@ -161,6 +163,11 @@ pub fn validate_project(p: Project, expected_id: str) fails { CrimsonError } {
         fail crimson_err("id_mismatch", "project id '${p.id}' does not match directory '${expected_id}'")
     }
     let seen = Set.new<str>()
+    for c in p.audio_clips {
+        if !is_safe_segment(c.id) || !seen.insert(c.id.clone()) {
+            fail crimson_err("invalid_audio_id", "audio clip id is unsafe or repeated: ${c.id}")
+        }
+    }
     for s in p.shots {
         if !is_safe_segment(s.id) {
             fail crimson_err("invalid_shot_id", "shot id contains invalid path characters: ${s.id}")
@@ -182,8 +189,11 @@ pub fn save_project(root: str, move p: Project) -> Project needs { std.sys.Fs, s
     } catch {
         std.json.Bad { .. } => raw.clone(),
     }
+    // Written beside and moved into place: a reader never sees half a project.
+    let tmp = "${path}.${p.updated_at_ms}.tmp"
     try {
-        std.sys.write_text(path, pretty)?
+        std.sys.write_text(tmp, pretty)?
+        std.sys.Fs.rename(tmp, path)?
     } catch {
         e => fail crimson_err("fs_error", "failed saving $path: $e"),
     }
@@ -204,6 +214,34 @@ pub fn load_project(root: str, id: str) -> Project needs { std.sys.Fs } fails { 
         e => fail crimson_err("invalid_json", "failed decoding project '$id': $e"),
     }
     validate_project(proj, id)?
+    // The first version's placeholder brand, never touched.
+    let old = Brand { name: "DXD" }
+    if proj.brand == old { proj.brand = Brand {} }
+    if !proj.audio_track.is_empty() {
+        let path = std.mem.take(mut proj.audio_track)
+        let known = false
+        for c in proj.audio_clips {
+            if c.path == path { known = true }
+        }
+        if !known {
+            let id = next_audio_id(proj)
+            proj.audio_clips.push(AudioClip { id, name: "Music", path, status: "ready" })
+        }
+    }
+    // Media from before fingerprints counts as matching. 3D may have been a draft, so the next final
+    // export renders it again; that costs nothing.
+    for ix in 0..proj.shots.len() {
+        let s = proj.shots[ix].clone()
+        if s.kind != "media" && !s.video_path.is_empty() && s.render_key.is_empty() {
+            let is_3d = s.kind == "baku_3d" || s.kind == "blender_3d"
+            let key = "${shot_render_key(proj, s)}${if is_3d { "-draft" } else { "" }}"
+            proj.shots[ix].render_key = key
+        }
+        if s.kind == "gemini_image" && !s.image_path.is_empty() && s.image_key.is_empty() {
+            let key = shot_image_key(proj, s)
+            proj.shots[ix].image_key = key
+        }
+    }
     proj
 }
 
@@ -216,6 +254,7 @@ pub fn delete_project(root: str, id: str) needs { std.sys.Fs } fails { CrimsonEr
     }
 }
 
+/// Every video in the workspace, the one worked on last first.
 pub fn list_projects(root: str) -> Vec<ProjectSummary> needs { std.sys.Fs } fails { CrimsonError } {
     let pdir = projects_dir(root)
     let has = try { std.sys.Fs.exists(pdir)? } catch { std.sys.IoError { .. } => false }
@@ -240,6 +279,7 @@ pub fn list_projects(root: str) -> Vec<ProjectSummary> needs { std.sys.Fs } fail
             }
         }
     }
+    out.sort_by(|a, b| b.updated_at_ms.cmp(a.updated_at_ms))
     out
 }
 
@@ -260,10 +300,11 @@ pub fn create_project(
     if already {
         fail crimson_err("already_exists", "project '$id' already exists")
     }
-    let bname = if brand_name.is_empty() { "DXD" } else { brand_name.clone() }
-    let pcolor = if primary_color.is_empty() { "#ff2e4c" } else { primary_color.clone() }
+    let brand = Brand {}
+    if !brand_name.is_empty() { brand.name = brand_name.clone() }
+    if !primary_color.is_empty() { brand.primary_color = primary_color.clone() }
     let shots = if with_starter_shots {
-        default_starter_shots(bname, brief)
+        default_starter_shots(brand, brief)
     } else {
         []
     }
@@ -271,7 +312,7 @@ pub fn create_project(
         id,
         name: if name.is_empty() { "Untitled Reel" } else { name.clone() },
         brief: brief.clone(),
-        brand: Brand { name: bname, primary_color: pcolor },
+        brand: move brand,
         format: format_for_aspect(aspect, fps),
         shots: move shots,
     }
@@ -299,6 +340,18 @@ pub fn next_shot_id(p: Project) -> str {
         k += 1
     }
     "shot-extra"
+}
+
+pub fn next_audio_id(p: Project) -> str {
+    for n in 1..10000u64 {
+        let id = if n < 10 { "audio-0$n" } else { "audio-$n" }
+        let taken = false
+        for c in p.audio_clips {
+            if c.id == id { taken = true }
+        }
+        if !taken { return id }
+    }
+    "audio-extra"
 }
 
 pub fn find_shot_index(p: Project, shot_id: str) -> Option<u64> {
@@ -332,6 +385,20 @@ test "store crud and safety" {
         let all = list_projects(root)?
         assert all.len() == 1
         assert all[0].id == "launch-reel"
+
+        // A project from before trims and audio tracks: new fields default, the music file moves.
+        std.sys.Fs.make_dir_all("$root/projects/old")?
+        std.sys.write_text("$root/projects/old/project.json", "{\"id\":\"old\",\"name\":\"Old\",\"audio_track\":\"/m.wav\",\"shots\":[{\"id\":\"s1\",\"name\":\"A\",\"duration_ms\":2500}]}")?
+        let old = load_project(root, "old")?
+        assert list_projects(root)?.map(|s| s.id.clone()) == ["launch-reel", "old"]
+        assert old.shots[0].trim_in_ms == 0 && old.shots[0].volume == 100
+        assert old.audio_track.is_empty() && old.audio_clips.len() == 1
+        assert old.audio_clips[0].path == "/m.wav" && old.audio_clips[0].track == "music"
+        std.sys.write_text("$root/projects/old/project.json", "{\"id\":\"old\",\"name\":\"Old\",\"shots\":[{\"id\":\"s1\",\"name\":\"A\",\"kind\":\"gemini_image\",\"image_path\":\"/a.png\",\"video_path\":\"/a.mp4\"},{\"id\":\"s2\",\"name\":\"B\",\"kind\":\"baku_3d\",\"video_path\":\"/b.mp4\"}]}")?
+        let done = load_project(root, "old")?
+        assert !shot_needs_render(done, done.shots[0]) && done.shots[0].image_key == shot_image_key(done, done.shots[0])
+        assert !shot_needs_render(done, done.shots[1]) && shot_is_draft(done.shots[1])
+        delete_project(root, "old")?
 
         delete_project(root, "launch-reel")?
         let after = list_projects(root)?

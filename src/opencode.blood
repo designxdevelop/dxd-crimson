@@ -75,22 +75,71 @@ pub fn opencode_direct_project(
     full_prompt.push("User Direction:\n${prompt}\n\n")
     full_prompt.push("Provide concrete, actionable creative direction, updated shot specs, or Baku Psychoscript / Blender / Resolve steps. Keep it concise.")
 
-    let args = [
-        "run",
-        "--standalone",
-        "--agent", "director",
-        "--model", chosen_model.clone(),
-        "--format", "json",
-        full_prompt,
-    ]
-    let out = run_cmd(oc_bin, args, repo_root, 180)?
+    let cmd = std.sys.command(oc_bin)
+    for a in ["run", "--standalone", "--agent", "director", "--model", chosen_model.clone(), "--format", "json", full_prompt] {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.in_dir(mut cmd, repo_root)
+    std.sys.timeout(mut cmd, 600_000_000_000)
+    // opencode.json starts ./bin/crimson, which an installed app does not have and which would not know
+    // about --workspace. The agent gets this very program and this workspace instead.
+    let env: Vec<str> = ["OPENCODE_CONFIG_CONTENT=${director_config(std.sys.Process.self_path() ?? "crimson", root)}"]
+    for (name, value) in std.sys.Env.vars() { env.push("$name=$value") }
+    cmd.env = .Some(env)
+    let out = try { std.sys.Process.run_status(cmd)? } catch { e => fail crimson_err("exec_failed", "failed running OpenCode: $e") }
     let code = exit_code_of(out.status)
-    let ok = code == 0
-    let combined = if !out.stdout.is_empty() { out.stdout.clone() } else { out.stderr.clone() }
+    let said = opencode_text(out.stdout)
     OpenCodeResult {
-        ok,
+        ok: code == 0,
         model: chosen_model,
-        output: combined.clone(),
+        output: if !said.is_empty() { said } else if !out.stderr.trim().is_empty() { out.stderr.trim() } else { out.stdout.trim() },
         log: "opencode run --model $chosen_model exited with code $code",
     }
+}
+
+priv fn director_config(program: str, root: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("mcp")
+    w.begin_object()
+    w.key("servers")
+    w.begin_object()
+    w.key("crimson")
+    w.begin_object()
+    w.field_str("type", "local")
+    let command: Vec<str> = [program.clone(), "mcp", "--workspace", root.clone()]
+    w.field("command", command)
+    w.field_bool("codemode", false)
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// What the agent said, out of OpenCode's stream of JSON events. An error it reported is said too.
+priv fn opencode_text(events: str) -> str {
+    let out = ""
+    for line in events.lines() {
+        let ev = try { std.json.Value.parse(line)? } catch { _ => continue }
+        let kind = if ev.get_view("type") is .Some(t) { t.as_str() ?? "" } else { "" }
+        let text = if kind == "text" {
+            if ev.get_view("part") is .Some(part) && part.get_view("text") is .Some(t) { t.as_str() ?? "" } else { "" }
+        } else if kind == "error" {
+            if ev.get_view("error") is .Some(e) && e.get_view("data") is .Some(d) && d.get_view("message") is .Some(m) { m.as_str() ?? "" } else { "" }
+        } else {
+            ""
+        }
+        if text.trim().is_empty() { continue }
+        if !out.is_empty() { out.push("\n\n") }
+        out.push(text.trim())
+    }
+    out
+}
+
+test "director output is what the agent said" {
+    let raw = "{\"type\":\"step_start\",\"part\":{}}\n{\"type\":\"text\",\"part\":{\"type\":\"text\",\"text\":\"Cut shot two.\"}}\nnot json\n{\"type\":\"text\",\"part\":{\"text\":\" Done. \"}}\n"
+    assert opencode_text(raw) == "Cut shot two.\n\nDone."
+    assert opencode_text("{\"type\":\"error\",\"error\":{\"name\":\"X\",\"data\":{\"message\":\"No credit\"}}}") == "No credit"
+    assert director_config("/A b/crimson", "/w").contains("\"command\":[\"/A b/crimson\",\"mcp\",\"--workspace\",\"/w\"]")
 }

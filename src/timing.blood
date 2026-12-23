@@ -18,6 +18,24 @@ pub fn format_timecode(frame: u64, fps: u64) -> str {
     "${pad2(hours)}:${pad2(mins)}:${pad2(secs)}:${pad2(rem_frames)}"
 }
 
+/// The length in ms that `compute_timeline` turns back into exactly `n` frames.
+pub fn frames_to_ms(n: u64, fps: u64) -> u64 {
+    n * 1000 / fps
+}
+
+/// An in point in ms for source frame `n`, rounded up so it never lands on the frame before.
+pub fn frame_to_trim_ms(n: u64, fps: u64) -> u64 {
+    (n * 1000 + fps - 1) / fps
+}
+
+pub fn trim_ms_to_frame(ms: u64, fps: u64) -> u64 {
+    ms * fps / 1000
+}
+
+pub fn ms_to_nearest_frame(ms: u64, fps: u64) -> u64 {
+    (ms * fps + 500) / 1000
+}
+
 /// Computes exact drift-free timeline metrics using Blood's `pkg/timeline` rational timebase.
 pub fn compute_timeline(p: Project) -> TimelineSummary {
     let fps_val = if p.format.fps == 0 || p.format.fps > 240 { 30 } else { p.format.fps }
@@ -86,12 +104,44 @@ priv fn file_url_escape(path: str) -> str {
     }
 }
 
+/// FCPXML gain: "0dB" is untouched, "-96dB" is silence.
+priv fn volume_db(percent: u64) -> str {
+    if percent == 0 { return "-96dB" }
+    let tenths = std.f64.round(200.0 * std.f64.log10(percent.to_f64() / 100.0)).to_i64()
+    let mag = if tenths < 0 { (0 - tenths).to_u64() } else { tenths.to_u64() }
+    "${if tenths < 0 { "-" } else { "" }}${mag / 10}.${mag % 10}dB"
+}
+
+/// The voice and music clips that have something to play, as frames on the timeline.
+priv struct PlacedAudio {
+    ix: u64,
+    at: u64,
+    frames: u64,
+    trim: u64,
+}
+
+priv fn placed_audio(p: Project, tl: TimelineSummary) -> Vec<PlacedAudio> {
+    let out: Vec<PlacedAudio> = []
+    for ix in 0..p.audio_clips.len() {
+        let c = p.audio_clips[ix]
+        let at = ms_to_nearest_frame(c.start_ms, tl.fps)
+        if c.path.is_empty() || at >= tl.total_frames { continue }
+        let want = ms_to_nearest_frame(c.duration_ms, tl.fps)
+        let frames = if at + want > tl.total_frames { tl.total_frames - at } else { want }
+        if frames > 0 {
+            out.push(PlacedAudio { ix, at, frames, trim: trim_ms_to_frame(c.trim_in_ms, tl.fps) })
+        }
+    }
+    out
+}
+
 /// Generates a DaVinci Resolve-compatible FCPXML 1.11 timeline using exact rational frame durations.
 pub fn generate_fcpxml(p: Project) -> str {
     let tl = compute_timeline(p)
     let fps = tl.fps
     let width = if p.format.width == 0 { 1920 } else { p.format.width }
     let height = if p.format.height == 0 { 1080 } else { p.format.height }
+    let sound = placed_audio(p, tl)
     let out = std.bytes.Bytes.new()
 
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
@@ -100,34 +150,24 @@ pub fn generate_fcpxml(p: Project) -> str {
     out.push_str("  <resources>\n")
     out.push_str("    <format id=\"r1\" name=\"FFVideoFormat${width}x${height}p${fps}\" frameDuration=\"1/${fps}s\" width=\"${width}\" height=\"${height}\" colorSpace=\"1-1-1 (Rec. 709)\"/>\n")
 
-    let idx: u64 = 0
-    for shot in p.shots {
-        let st = tl.shots.get_view(idx)
-        let frames: u64 = if st is .Some(v) { v.frames } else { fps * 3 }
-        let media_path = if !shot.video_path.is_empty() {
-            shot.video_path.clone()
-        } else if !shot.image_path.is_empty() {
-            shot.image_path.clone()
-        } else {
-            ""
-        }
-        let asset_id = "r${idx + 2}"
-        let safe_name = xml_escape(shot.name)
+    for idx in 0..p.shots.len() {
+        let shot = p.shots[idx]
+        let media_path = if !shot.video_path.is_empty() { shot.video_path.clone() } else { shot.image_path.clone() }
+        if media_path.is_empty() { continue }
+        let trim = trim_ms_to_frame(shot.trim_in_ms, fps)
+        let used = trim + tl.shots[idx].frames
+        let have = trim_ms_to_frame(shot.source_ms, fps)
         let has_audio = if !shot.video_path.is_empty() { "1" } else { "0" }
-        if !media_path.is_empty() {
-            let src_url = xml_escape(file_url_escape(media_path))
-            out.push_str("    <asset id=\"${asset_id}\" name=\"${safe_name}\" start=\"0/${fps}s\" duration=\"${frames}/${fps}s\" hasVideo=\"1\" format=\"r1\" hasAudio=\"${has_audio}\">\n")
-            out.push_str("      <media-rep kind=\"original-media\" src=\"${src_url}\"/>\n")
-            out.push_str("    </asset>\n")
-        }
-        idx += 1
+        out.push_str("    <asset id=\"r${idx + 2}\" name=\"${xml_escape(shot.name)}\" start=\"0/${fps}s\" duration=\"${if have > used { have } else { used }}/${fps}s\" hasVideo=\"1\" format=\"r1\" hasAudio=\"${has_audio}\">\n")
+        out.push_str("      <media-rep kind=\"original-media\" src=\"${xml_escape(file_url_escape(media_path))}\"/>\n")
+        out.push_str("    </asset>\n")
     }
-
-    if !p.audio_track.is_empty() {
-        let audio_url = xml_escape(file_url_escape(p.audio_track))
-        let total_f = if tl.total_frames == 0 { fps } else { tl.total_frames }
-        out.push_str("    <asset id=\"r_audio\" name=\"Master Audio\" start=\"0/${fps}s\" duration=\"${total_f}/${fps}s\" hasVideo=\"0\" hasAudio=\"1\">\n")
-        out.push_str("      <media-rep kind=\"original-media\" src=\"${audio_url}\"/>\n")
+    for a in sound {
+        let c = p.audio_clips[a.ix]
+        let have = trim_ms_to_frame(c.source_ms, fps)
+        let used = a.trim + a.frames
+        out.push_str("    <asset id=\"ra${a.ix + 1}\" name=\"${xml_escape(c.name)}\" start=\"0/${fps}s\" duration=\"${if have > used { have } else { used }}/${fps}s\" hasAudio=\"1\" audioSources=\"1\">\n")
+        out.push_str("      <media-rep kind=\"original-media\" src=\"${xml_escape(file_url_escape(c.path))}\"/>\n")
         out.push_str("    </asset>\n")
     }
 
@@ -138,24 +178,34 @@ pub fn generate_fcpxml(p: Project) -> str {
     out.push_str("        <sequence format=\"r1\" duration=\"${tl.total_frames}/${fps}s\" tcStart=\"0/1s\" tcFormat=\"NDF\" audioLayout=\"stereo\" audioRate=\"48k\">\n")
     out.push_str("          <spine>\n")
 
-    let sidx: u64 = 0
-    for shot in p.shots {
-        let st_opt = tl.shots.get_view(sidx)
-        let start_f: u64 = if st_opt is .Some(v) { v.start_frame } else { 0 }
-        let frames: u64 = if st_opt is .Some(v) { v.frames } else { fps * 3 }
-        let asset_id = "r${sidx + 2}"
-        let safe_name = xml_escape(shot.name)
+    for sidx in 0..p.shots.len() {
+        let shot = p.shots[sidx]
+        let st = tl.shots[sidx]
+        let trim = trim_ms_to_frame(shot.trim_in_ms, fps)
         let has_media = !shot.video_path.is_empty() || !shot.image_path.is_empty()
+        let tag = if has_media { "asset-clip" } else { "gap" }
         if has_media {
-            out.push_str("            <asset-clip ref=\"${asset_id}\" offset=\"${start_f}/${fps}s\" name=\"${safe_name}\" start=\"0/${fps}s\" duration=\"${frames}/${fps}s\" format=\"r1\"/>\n")
+            out.push_str("            <asset-clip ref=\"r${sidx + 2}\" offset=\"${st.start_frame}/${fps}s\" name=\"${xml_escape(shot.name)}\" start=\"${trim}/${fps}s\" duration=\"${st.frames}/${fps}s\" format=\"r1\">\n")
+            if shot.volume != 100 {
+                out.push_str("              <adjust-volume amount=\"${volume_db(shot.volume)}\"/>\n")
+            }
         } else {
-            out.push_str("            <gap name=\"${safe_name} (Unrendered)\" offset=\"${start_f}/${fps}s\" duration=\"${frames}/${fps}s\"/>\n")
+            out.push_str("            <gap name=\"${xml_escape(shot.name)} (Unrendered)\" offset=\"${st.start_frame}/${fps}s\" start=\"0/${fps}s\" duration=\"${st.frames}/${fps}s\">\n")
         }
-        sidx += 1
-    }
-
-    if !p.audio_track.is_empty() && tl.total_frames > 0 {
-        out.push_str("            <asset-clip ref=\"r_audio\" lane=\"-1\" offset=\"0/${fps}s\" name=\"Master Audio\" start=\"0/${fps}s\" duration=\"${tl.total_frames}/${fps}s\"/>\n")
+        // Voice and music hang off the first clip, on that clip's own clock.
+        if sidx == 0 {
+            let base = if has_media { trim } else { 0 }
+            for a in sound {
+                let c = p.audio_clips[a.ix]
+                let (lane, role) = if c.track == "voice" { ("-1", "dialogue") } else { ("-2", "music") }
+                out.push_str("              <asset-clip ref=\"ra${a.ix + 1}\" lane=\"${lane}\" offset=\"${base + a.at}/${fps}s\" name=\"${xml_escape(c.name)}\" start=\"${a.trim}/${fps}s\" duration=\"${a.frames}/${fps}s\" audioRole=\"${role}\">\n")
+                if c.volume != 100 {
+                    out.push_str("                <adjust-volume amount=\"${volume_db(c.volume)}\"/>\n")
+                }
+                out.push_str("              </asset-clip>\n")
+            }
+        }
+        out.push_str("            </$tag>\n")
     }
 
     out.push_str("          </spine>\n")
@@ -192,8 +242,9 @@ pub fn generate_edl(p: Project) -> str {
         let start_f: u64 = if st_opt is .Some(v) { v.start_frame } else { 0 }
         let end_f: u64 = if st_opt is .Some(v) { v.end_frame } else { fps * 3 }
         let frames: u64 = if st_opt is .Some(v) { v.frames } else { fps * 3 }
-        let src_in = format_timecode(0, fps)
-        let src_out = format_timecode(frames, fps)
+        let trim = trim_ms_to_frame(shot.trim_in_ms, fps)
+        let src_in = format_timecode(trim, fps)
+        let src_out = format_timecode(trim + frames, fps)
         let rec_in = format_timecode(start_f, fps)
         let rec_out = format_timecode(end_f, fps)
         let ev = pad3(idx + 1)
@@ -238,4 +289,40 @@ test "timeline and fcpxml math" {
     let edl = generate_edl(p)
     assert edl.contains("TITLE: DXD Demo")
     assert edl.contains("00:00:02:00 00:00:05:15")
+}
+
+test "frames survive the trip through milliseconds" {
+    for fps in [24u64, 25, 30, 50, 60] {
+        for n in 1..400u64 {
+            let p = Project { id: "t", name: "t", format: Format { fps }, shots: [Shot { id: "a", name: "a", duration_ms: frames_to_ms(n, fps) }] }
+            assert compute_timeline(p).total_frames == n
+            assert trim_ms_to_frame(frame_to_trim_ms(n, fps), fps) == n
+        }
+    }
+}
+
+test "handoff files carry trims, sound and volume" {
+    let p = Project {
+        id: "demo",
+        name: "Demo",
+        shots: [
+            Shot { id: "s1", name: "One", duration_ms: 2000, trim_in_ms: 500, source_ms: 4000, volume: 50, video_path: "/tmp/s1.mp4" },
+            Shot { id: "s2", name: "Two", duration_ms: 1000 },
+        ],
+        audio_clips: [
+            AudioClip { id: "a1", track: "voice", name: "VO", path: "/tmp/vo.wav", start_ms: 1000, duration_ms: 1500, source_ms: 1500 },
+            AudioClip { id: "a2", track: "music", name: "Score", path: "/tmp/m.mp3", duration_ms: 60000, source_ms: 60000 },
+            AudioClip { id: "a3", track: "voice", name: "Not generated yet", duration_ms: 1500 },
+        ],
+    }
+    let xml = generate_fcpxml(p)
+    assert xml.contains("offset=\"0/30s\" name=\"One\" start=\"15/30s\" duration=\"60/30s\"")
+    assert xml.contains("duration=\"120/30s\" hasVideo=\"1\"")
+    assert xml.contains("amount=\"-6.0dB\"")
+    // One second in, on a parent clip that starts at frame 15.
+    assert xml.contains("lane=\"-1\" offset=\"45/30s\" name=\"VO\" start=\"0/30s\" duration=\"45/30s\"")
+    // Music longer than the cut ends with it.
+    assert xml.contains("lane=\"-2\" offset=\"15/30s\" name=\"Score\" start=\"0/30s\" duration=\"90/30s\"")
+    assert !xml.contains("Not generated yet")
+    assert generate_edl(p).contains("00:00:00:15 00:00:02:15 00:00:00:00 00:00:02:00")
 }

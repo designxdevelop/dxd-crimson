@@ -2,7 +2,7 @@
 // Runs in Baku (Blender 5.3 Psychoscript) after session.reset, with `const PARAMS = {...};` prepended.
 // ---- shared rig (kept identical in every template: the runner executes one self-contained file) ----
 const P = {
-  headline: '', subheadline: '', image_path: '',
+  headline: '', subheadline: '', image_path: '', font_path: '',
   width: 1920, height: 1080, fps: 30, frames: 90, samples: 32,
 };
 for (const [k, v] of Object.entries(PARAMS)) if (v !== null && v !== undefined) P[k] = v;
@@ -167,7 +167,7 @@ function camera() {
 }
 
 function font() {
-  for (const path of ['/System/Library/Fonts/Avenir Next.ttc', '/System/Library/Fonts/Supplemental/Arial Bold.ttf']) {
+  for (const path of [P.font_path, '/System/Library/Fonts/Avenir Next.ttc', '/System/Library/Fonts/Supplemental/Arial Bold.ttf'].filter(Boolean)) {
     try { return D.fonts.load(path); } catch (e) { /* next; else Blender's built-in font */ }
   }
   return null;
@@ -189,6 +189,20 @@ function bounds(ob) {
   const pts = ob.bound_box.map((p) => [p[0], p[1], p[2]]);
   const pick = (f, i) => f(...pts.map((p) => p[i]));
   return { x0: pick(Math.min, 0), x1: pick(Math.max, 0), y0: pick(Math.min, 1), y1: pick(Math.max, 1) };
+}
+// A drop of blood after a line of type, on its baseline. It moves with the line.
+function droplet(line) {
+  const h = line.data.size * 0.5;
+  const x = bounds(line).x1 + h * 0.85;
+  const turns = Array.from({ length: 64 }, (_, i) => (i / 32) * Math.PI);
+  const mesh = D.meshes.new('Droplet');
+  mesh.from_pydata(
+    turns.map((t) => [x - (Math.sin(t) * Math.sin(t / 2) ** 1.5 * h) / 2, ((Math.cos(t) + 1) * h) / 2, 0]), [], [turns.map((_, i) => i)],
+  );
+  mesh.update();
+  const ob = link('Droplet', mesh, emissive('Blood', PRIMARY, 1));
+  ob.parent = line;
+  return ob;
 }
 // ---- end shared rig ----
 
@@ -236,7 +250,7 @@ function layout(body) {
   return best;
 }
 
-const headline = P.headline.trim() || 'MEET CRIMSON';
+const headline = P.headline.trim() || 'Crimson by DXD';
 let top = 0;
 if (P.subheadline) {
   const sub = text('Subheadline', P.subheadline, 0.3, thin);
@@ -244,6 +258,10 @@ if (P.subheadline) {
   const b = bounds(sub);
   sub.data.size *= Math.min(1, fitW / (b.x1 - b.x0));
   top = stand(sub, 0.02) + 0.28;
+  if (P.droplet) {
+    droplet(sub).location = [0, 0, 0.02]; // level with the front of the extruded type
+    sub.location.x -= sub.data.size * 0.3; // the line and its drop are centred together
+  }
 }
 const best = layout(headline);
 const title = text('Headline', best.body, best.size, face);

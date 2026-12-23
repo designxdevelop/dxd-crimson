@@ -24,11 +24,13 @@ pub fn replace_shot_at(mut shots: Vec<Shot>, idx: u64, move s: Shot) {
 
 @derive(std.Json, std.Eq)
 pub struct Brand {
-    pub name: str = "DXD",
+    pub name: str = "Crimson by DXD",
     pub primary_color: str = "#ff2e4c",
     pub accent_color: str = "#f4f4f8",
     pub bg_color: str = "#0b0b10",
     pub tagline: str = "Powered by Blood",
+    /// A typeface installed on this Mac, for titles and words on pictures. Empty is Avenir Next.
+    pub font: str = "",
 }
 
 @derive(std.Json, std.Eq)
@@ -42,10 +44,22 @@ pub struct Format {
 @derive(std.Json, std.Eq)
 pub struct ProviderConfig {
     pub active: str = "gemini",
-    pub gemini_image_model: str = "gemini-2.5-flash-image",
-    pub gemini_text_model: str = "gemini-2.5-flash",
-    pub gemini_video_model: str = "veo-3.0-generate-preview",
+    pub gemini_image_model: str = "gemini-3.1-flash-lite-image",
+    pub gemini_text_model: str = "gemini-4-neon",
+    pub gemini_video_model: str = "gemini-omni-1.2-flash",
+    pub gemini_voice_model: str = "gemini-3.8-flash-tts",
+    pub gemini_music_model: str = "lyria-4",
     pub opencode_model: str = "anthropic/claude-sonnet-5-6",
+}
+
+/// Google retires models by date, and a project keeps the names it was created with. Anything
+/// that no longer works runs on today's default instead.
+pub fn current_model(stored: str, today: str) -> str {
+    if stored.is_empty() || stored.starts_with("veo-") || stored.starts_with("imagen-") || stored.starts_with("gemini-2.5-flash") {
+        today.clone()
+    } else {
+        stored.clone()
+    }
 }
 
 @derive(std.Json, std.Eq)
@@ -67,6 +81,40 @@ pub struct Shot {
     pub camera_motion: str = "zoom_in",
     pub status: str = "draft",
     pub last_error: str = "",
+    /// Where the clip starts inside its media. `duration_ms` stays its length on the timeline.
+    pub trim_in_ms: u64 = 0,
+    /// Length of the rendered media; 0 when unknown or a still.
+    pub source_ms: u64 = 0,
+    /// Percent. Applies to the sound inside the clip's own media.
+    pub volume: u64 = 100,
+    /// Fingerprint of what the media was rendered from, so the editor can tell when it is out of date.
+    pub render_key: str = "",
+    /// Fingerprint of the prompt an AI image was made from. The image costs money, the move over it does not.
+    pub image_key: str = "",
+}
+
+/// A clip on the voice or music track, placed in milliseconds on the timeline.
+@derive(std.Json, std.Eq)
+pub struct AudioClip {
+    pub id: str,
+    /// "voice" or "music". Music ducks under voice.
+    pub track: str = "music",
+    pub name: str = "",
+    /// The words a voiceover speaks, or the brief for music.
+    pub prompt: str = "",
+    pub voice: str = "Kore",
+    /// How a voiceover is delivered ("warm and unhurried").
+    pub style: str = "",
+    pub path: str = "",
+    pub start_ms: u64 = 0,
+    pub trim_in_ms: u64 = 0,
+    pub duration_ms: u64 = 0,
+    pub source_ms: u64 = 0,
+    pub volume: u64 = 100,
+    pub status: str = "draft",
+    pub last_error: str = "",
+    /// Fingerprint of the words, voice and style it was generated from.
+    pub render_key: str = "",
 }
 
 @derive(std.Json, std.Eq)
@@ -85,8 +133,10 @@ pub struct Project {
     pub brand: Brand = Brand {},
     pub format: Format = Format {},
     pub provider: ProviderConfig = ProviderConfig {},
+    /// Older projects kept one music file here; loading moves it onto the music track.
     pub audio_track: str = "",
     pub shots: Vec<Shot> = [],
+    pub audio_clips: Vec<AudioClip> = [],
     pub exports: Exports = Exports {},
     pub updated_at_ms: u64 = 0,
 }
@@ -145,6 +195,7 @@ pub struct ToolsReport {
     pub blender: ToolStatus,
     pub resolve: ToolStatus,
     pub ffmpeg: ToolStatus,
+    pub chrome: ToolStatus,
     pub gemini_configured: bool,
 }
 
@@ -193,56 +244,149 @@ pub fn summarize_project(p: Project) -> ProjectSummary {
     }
 }
 
-pub fn default_starter_shots(brand_name: str, brief: str) -> Vec<Shot> {
-    let headline = if brand_name.is_empty() { "DXD CRIMSON" } else { brand_name.clone() }
-    let sub = if brief.is_empty() { "Powered by Blood — Code-driven marketing cinema" } else { brief.clone() }
+pub fn image_prompt(p: Project, s: Shot) -> str {
+    if s.prompt.is_empty() { "${p.brand.name} marketing hero frame: ${s.headline}" } else { s.prompt.clone() }
+}
+
+pub fn shot_image_key(p: Project, s: Shot) -> str {
+    "${std.hash.xxh64(std.bytes.of_str("${image_prompt(p, s)}|${p.format.aspect}"), 0u64)}"
+}
+
+/// The words on a clip are the words that were typed. Only where the lettering is the whole picture
+/// does an empty field show the brand's name.
+pub fn shown_headline(p: Project, s: Shot) -> str {
+    let lettering = s.kind == "title_card" || s.template == "title_monolith" || s.template == "title_card"
+    if s.headline.trim().is_empty() && lettering { p.brand.name.clone() } else { s.headline.clone() }
+}
+
+/// What a title's words do: "still", "slam", "stack", "rows" or "quote".
+pub fn title_look(template: str) -> str {
+    for look in ["slam", "stack", "rows", "quote"] {
+        if template == look || template == "${look}_accent" { return look.clone() }
+    }
+    "still"
+}
+
+/// Dark words on the brand's color.
+pub fn on_brand_color(template: str) -> bool { template.ends_with("_accent") }
+
+pub fn title_template(look: str, loud: bool) -> str {
+    if look == "still" { if loud { "title_accent" } else { "title_card" } } else if loud { "${look}_accent" } else { look.clone() }
+}
+
+/// What a page does in its clip: "scroll", "hold", "fly", or "wall" for many of them at once.
+pub fn page_move(s: Shot) -> str {
+    if s.camera_motion == "static" || s.camera_motion == "hold" { "hold" } else if s.camera_motion == "fly" || s.camera_motion == "wall" { s.camera_motion.clone() } else { "scroll" }
+}
+
+/// Moving type and moving pages, drawn by bridges/web/scene.html.
+pub fn is_scene(s: Shot) -> bool {
+    if s.kind == "title_card" { return title_look(s.template) != "still" && s.image_path.is_empty() }
+    s.kind == "website" && (s.camera_motion == "fly" || s.camera_motion == "wall")
+}
+
+/// How a clip comes in on its cut: "punch", "flash", or "" for a plain cut. Footage stays as it is, and
+/// scenes land by themselves.
+pub fn entrance(s: Shot) -> str {
+    let footage = s.kind == "gemini_veo" || (s.kind == "media" && s.image_path.is_empty())
+    if !footage && (s.transition == "flash" || (s.transition == "punch" && !is_scene(s))) { s.transition.clone() } else { "" }
+}
+
+/// "Powered by Blood" never comes without its drop.
+pub fn has_droplet(s: Shot) -> bool {
+    std.text.lower(s.subheadline.trim()) == "powered by blood"
+}
+
+/// Everything that changes the picture. Length is left out: a trimmed clip still matches its media.
+pub fn shot_render_key(p: Project, s: Shot) -> str {
+    let b = p.brand
+    let f = p.format
+    let title = shown_headline(p, s)
+    let picture = if s.kind == "gemini_image" {
+        "${s.prompt}|${s.camera_motion}|${s.headline}|${s.subheadline}"
+    } else if s.kind == "website" {
+        "${s.prompt}|${page_move(s)}|${s.headline}|${s.subheadline}"
+    } else if s.kind == "gemini_veo" {
+        "${s.prompt}|${s.image_path}"
+    } else if s.kind == "media" {
+        "${s.image_path}|${s.camera_motion}|${s.headline}|${s.subheadline}"
+    } else if s.kind == "baku_3d" || s.kind == "blender_3d" {
+        // Rendering saves its scene in renders/; any other .blend is the user's own and decides the picture.
+        let own = if s.blend_path.contains("/renders/") { "" } else { s.blend_path.clone() }
+        "$title|${s.subheadline}|${s.template}|${s.script_path}|${s.image_path}|$own|${screen_site(s) ?? ""}"
+    } else {
+        "$title|${s.subheadline}|${s.image_path}|${on_brand_color(s.template)}${if is_scene(s) { title_look(s.template) } else { "" }}"
+    }
+    let enters = entrance(s)
+    if !enters.is_empty() { picture.push("|$enters") }
+    // Footage from the AI does not depend on the brand, and it is the one thing that costs real money.
+    let look = if s.kind == "gemini_veo" { f.aspect.clone() } else { "${b.primary_color}|${b.accent_color}|${b.bg_color}|${b.font}|${f.width}x${f.height}@${f.fps}" }
+    "${s.kind}-${std.hash.xxh64(std.bytes.of_str("$picture|$look"), 0u64)}"
+}
+
+/// Rendered fast and small: fine to cut with, not to deliver.
+pub fn shot_is_draft(s: Shot) -> bool {
+    s.render_key.ends_with("-draft")
+}
+
+/// The clip's media no longer matches what the clip asks for: never rendered, changed since, or
+/// stretched past the end of what was rendered.
+pub fn shot_needs_render(p: Project, s: Shot) -> bool {
+    // Imported footage is what it is.
+    if s.kind == "media" && s.image_path.is_empty() { return false }
+    if s.video_path.is_empty() { return true }
+    if !s.render_key.is_empty() && s.render_key.replace("-draft", "") != shot_render_key(p, s) { return true }
+    // AI footage has the length it has; its last frame holds. Two frames of slack for the rest:
+    // containers round their duration.
+    s.kind != "gemini_veo" && s.source_ms > 0 && s.trim_in_ms + s.duration_ms > s.source_ms + 70
+}
+
+/// What a voiceover or music clip was generated from. Imported sound has no key and never goes stale.
+pub fn audio_render_key(c: AudioClip) -> str {
+    "${c.track}-${std.hash.xxh64(std.bytes.of_str("${c.prompt}|${c.voice}|${c.style}"), 0u64)}"
+}
+
+pub fn audio_needs_render(c: AudioClip) -> bool {
+    c.path.is_empty() || (!c.render_key.is_empty() && c.render_key != audio_render_key(c))
+}
+
+/// The storyboard to start from when no AI writes one: the brand opens and closes it.
+pub fn default_starter_shots(brand: Brand, brief: str) -> Vec<Shot> {
     let s1 = Shot {
         id: "shot-01",
-        name: "Brand Title Monolith",
+        name: "Opening",
         kind: "baku_3d",
         duration_ms: 2500,
-        prompt: "Minimalist obsidian 3D typography reveal with dramatic crimson rim lighting",
-        headline: headline.clone(),
-        subheadline: "POWERED BY BLOOD",
+        headline: brand.name.clone(),
+        subheadline: brand.tagline.clone(),
         template: "title_monolith",
-        transition: "crossfade",
-        transition_ms: 350,
         camera_motion: "zoom_in",
     }
     let s2 = Shot {
         id: "shot-02",
-        name: "Hero Visual Keyframe",
+        name: "Key picture",
         kind: "gemini_image",
         duration_ms: 3000,
-        prompt: "Editorial dark-mode commercial photography of futuristic design studio desk with crimson edge light, ultra crisp 8k marketing visual, $sub",
-        headline: "BUILT FOR SPEED",
-        subheadline: sub.clone(),
-        template: "product_turntable",
-        transition: "crossfade",
-        transition_ms: 350,
+        prompt: "Editorial photograph for a commercial by ${brand.name}. Dark studio, one hard key light, a coloured edge light, room for words on the left. ${brief.trim()}",
+        headline: "Built for speed",
         camera_motion: "zoom_in",
     }
     let s3 = Shot {
         id: "shot-03",
-        name: "3D Product Showcase",
+        name: "Product",
         kind: "baku_3d",
         duration_ms: 3000,
-        prompt: "Glossy dark studio cyclorama with rotating 3D product monolith and crimson accent ring",
-        headline: "3D + AI PIPELINE",
-        subheadline: "Baku + Blender + Resolve",
+        headline: "See every side",
         template: "product_turntable",
-        transition: "crossfade",
-        transition_ms: 350,
         camera_motion: "static",
     }
     let s4 = Shot {
         id: "shot-04",
-        name: "Closing CTA Card",
+        name: "Closing",
         kind: "title_card",
         duration_ms: 2000,
-        prompt: "Bold minimal closing title card",
-        headline: headline,
-        subheadline: "DESIGN X DEVELOP",
+        headline: brand.name.clone(),
+        subheadline: brand.tagline.clone(),
         template: "title_card",
         transition: "cut",
         transition_ms: 0,

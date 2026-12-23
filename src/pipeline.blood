@@ -20,7 +20,98 @@ pub struct FullRenderResult {
     pub log: str,
 }
 
-/// Renders a single shot by dispatching to Gemini, Baku, Blender, or FFmpeg based on `shot.kind`.
+/// Makes one shot's media and returns the shot pointing at it. Files only: saving the project is the
+/// caller's, so the editor can render in the background while the project keeps changing.
+pub fn render_shot_media(
+    root: str,
+    repo_root: str,
+    p: Project,
+    shot: Shot,
+    preview: bool,
+) -> (Shot, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    ensure_project_dirs(root, p.id)?
+    let stamp = now_ms()
+    // A new name every time: undo, and the other half of a split clip, still point at the old take.
+    let base = std.path.join(project_subdir(root, p.id, "renders")?, "${shot.id}-r${stamp}")
+    let out = "${base}.mp4"
+    let gemini_tmp = std.path.join(root, "tmp")
+    let log = ""
+    let draft = false
+
+    // Long enough to cover the part that is trimmed off the front, so the cut stays where it is.
+    let want = shot.clone()
+    want.duration_ms = shot.trim_in_ms + shot.duration_ms
+    let done = shot.clone()
+    done.video_path = out.clone()
+
+    if shot.kind == "gemini_image" {
+        // Keep the image unless its prompt changed, or nothing did, which means another take was asked for.
+        let have = shot.image_key == shot_image_key(p, shot) && (try { std.sys.Fs.exists(shot.image_path)? } catch { std.sys.IoError { .. } => false })
+        if !have || !shot_needs_render(p, shot) {
+            done.image_path = std.path.join(project_subdir(root, p.id, "assets")?, "${shot.id}-${stamp}.png")
+            done.image_key = shot_image_key(p, shot)
+            log = gemini_generate_image(image_prompt(p, shot), p.provider.gemini_image_model, p.format.aspect, gemini_tmp, done.image_path)?
+            log.push("\n")
+        }
+        log.push(ffmpeg_animate_image(repo_root, p, want, done.image_path, out)?)
+    } else if shot.kind == "gemini_veo" {
+        let prompt = if !shot.prompt.is_empty() { shot.prompt.clone() } else { "${p.brand.name} commercial motion shot: ${shot.headline}" }
+        if !shot.image_path.is_empty() && !is_within_dir(shot.image_path, project_dir(root, p.id)?) {
+            fail crimson_err("forbidden_image_path", "the reference image_path must reside inside the project directory")
+        }
+        log = gemini_generate_video(prompt, p.provider.gemini_video_model, shot.image_path, p.format.aspect, shot.duration_ms, gemini_tmp, out)?
+        // New footage: the old in point means nothing in it.
+        done.trim_in_ms = 0
+    } else if shot.kind == "website" || (is_scene(shot) && resolve_chrome_bin().is_some()) {
+        log = film_web(repo_root, p, want, out)?
+    } else if shot.kind == "baku_3d" || shot.kind == "blender_3d" {
+        if screen_site(shot) is .Some(url) {
+            // The page on the screen is photographed once, and again when another take is asked for.
+            let have = shot.image_key == shot_image_key(p, shot) && (try { std.sys.Fs.exists(shot.image_path)? } catch { std.sys.IoError { .. } => false })
+            if !have || !shot_needs_render(p, shot) {
+                done.image_path = std.path.join(project_subdir(root, p.id, "assets")?, "${shot.id}-${stamp}.png")
+                done.image_key = shot_image_key(p, shot)
+                picture_site(repo_root, p, url, done.image_path)?
+            }
+            want.image_path = done.image_path.clone()
+        }
+        let (vid, blend, r_log) = if shot.kind == "baku_3d" {
+            baku_render_shot(root, repo_root, p, want, preview, base)?
+        } else {
+            blender_render_shot(root, repo_root, p, want, preview, base)?
+        }
+        done.video_path = vid
+        done.blend_path = blend
+        log = r_log
+        draft = preview
+    } else if shot.kind == "media" && !shot.image_path.is_empty() {
+        log = ffmpeg_animate_image(repo_root, p, want, shot.image_path, out)?
+    } else if shot.kind == "media" {
+        // Imported footage is used as it is; trims and scaling happen in the cut.
+        done.video_path = shot.video_path.clone()
+        log = "Using ${shot.video_path} as it is"
+    } else {
+        log = ffmpeg_render_title_card(repo_root, p, want, out)?
+        if is_scene(shot) { log.push("\nThe words stand still: moving them takes Google Chrome, which is not installed.") }
+    }
+    if !entrance(shot).is_empty() {
+        let plain = done.video_path.clone()
+        done.video_path = "${base}-in.mp4"
+        ffmpeg_enter(p, shot, plain, done.video_path)?
+        remove_if_exists(plain)
+    }
+
+    let .Some(info) = probe_media(done.video_path) else {
+        fail crimson_err("missing_media", "'${shot.name}' has no readable video or image file")
+    }
+    done.source_ms = info.ms
+    done.render_key = "${shot_render_key(p, done)}${if draft { "-draft" } else { "" }}"
+    done.status = "rendered"
+    done.last_error = ""
+    (move done, log)
+}
+
+/// Renders one shot and saves the project with the result, or with the error on the shot.
 pub fn render_single_shot(
     root: str,
     repo_root: str,
@@ -31,106 +122,42 @@ pub fn render_single_shot(
     let .Some(idx) = find_shot_index(p, shot_id) else {
         fail crimson_err("shot_not_found", "shot '$shot_id' not found in project '${p.id}'")
     }
-    ensure_project_dirs(root, p.id)?
-    let assets_dir = project_subdir(root, p.id, "assets")?
-    let renders_dir = project_subdir(root, p.id, "renders")?
-    let gemini_tmp = std.path.join(root, "tmp")
-    let proj_dir = project_dir(root, p.id)?
-
-    let .Some(shot) = p.shots.get_cloned(idx) else {
-        fail crimson_err("shot_not_found", "shot '$shot_id' not found in project '${p.id}'")
-    }
-    let out_path = ""
-    let log = ""
-
-    let render_res: Result<(str, str, str, str), CrimsonError> = try {
-        if shot.kind == "gemini_image" {
-            let img_path = std.path.join(assets_dir, "${shot.id}-gemini.png")
-            let prompt = if !shot.prompt.is_empty() { shot.prompt.clone() } else { "${p.brand.name} marketing hero frame: ${shot.headline}" }
-            let g_log = gemini_generate_image(prompt, p.provider.gemini_image_model, p.format.aspect, gemini_tmp, img_path)?
-            let vid_path = std.path.join(renders_dir, "${shot.id}-animated.mp4")
-            let f_log = ffmpeg_animate_image(repo_root, p, shot, img_path, vid_path)?
-            (img_path, vid_path, shot.blend_path.clone(), "$g_log\n$f_log")
-        } else if shot.kind == "gemini_veo" {
-            let vid_path = std.path.join(renders_dir, "${shot.id}-veo.mp4")
-            let prompt = if !shot.prompt.is_empty() { shot.prompt.clone() } else { "${p.brand.name} commercial motion shot: ${shot.headline}" }
-            if !shot.image_path.is_empty() && !is_within_dir(shot.image_path, proj_dir) {
-                fail crimson_err("forbidden_image_path", "Veo reference image_path must reside inside the project directory")
-            }
-            let v_log = gemini_generate_veo(prompt, p.provider.gemini_video_model, shot.image_path, p.format.aspect, gemini_tmp, vid_path)?
-            (shot.image_path.clone(), vid_path, shot.blend_path.clone(), v_log)
-        } else if shot.kind == "baku_3d" {
-            let (vid_path, blend_path, b_log) = baku_render_shot(root, repo_root, p, shot, preview)?
-            (shot.image_path.clone(), vid_path, blend_path, b_log)
-        } else if shot.kind == "blender_3d" {
-            let (vid_path, blend_path, bl_log) = blender_render_shot(root, repo_root, p, shot, preview)?
-            (shot.image_path.clone(), vid_path, blend_path, bl_log)
-        } else if shot.kind == "media" {
-            let has_vid = !shot.video_path.is_empty() && (try { std.sys.Fs.exists(shot.video_path)? } catch { std.sys.IoError { .. } => false })
-            let has_img = !shot.image_path.is_empty() && (try { std.sys.Fs.exists(shot.image_path)? } catch { std.sys.IoError { .. } => false })
-            if has_vid {
-                let norm_path = std.path.join(renders_dir, "${shot.id}-media.mp4")
-                let tmp_path = std.path.join(renders_dir, "${shot.id}-media-tmp.mp4")
-                let m_log = ffmpeg_normalize_clip(p, shot.video_path, shot.duration_ms, tmp_path)?
-                try { std.sys.Fs.rename(tmp_path, norm_path)? } catch { e => fail crimson_err("fs_error", "failed finalizing media clip: $e") }
-                (shot.image_path.clone(), norm_path, shot.blend_path.clone(), m_log)
-            } else if has_img {
-                let anim_path = std.path.join(renders_dir, "${shot.id}-media.mp4")
-                let m_log = ffmpeg_animate_image(repo_root, p, shot, shot.image_path, anim_path)?
-                (shot.image_path.clone(), anim_path, shot.blend_path.clone(), m_log)
-            } else {
-                fail crimson_err("missing_media", "media shot '${shot.id}' has no valid image_path or video_path")
-            }
-        } else {
-            let card_path = std.path.join(renders_dir, "${shot.id}-title.mp4")
-            let c_log = ffmpeg_render_title_card(repo_root, p, shot, card_path)?
-            (shot.image_path.clone(), card_path, shot.blend_path.clone(), c_log)
-        }
-    }
-
-    match render_res {
-        .Ok((img_p, vid_p, blend_p, r_log)) => {
-            shot.image_path = img_p
-            shot.video_path = vid_p.clone()
-            shot.blend_path = blend_p
-            shot.status = "rendered"
-            shot.last_error = ""
-            out_path = vid_p
-            log = r_log
-            replace_shot_at(mut p.shots, idx, move shot)
-            let saved = save_project(root, move p)?
-            let tl = compute_timeline(saved)
-            ShotRenderResult { ok: true, project: move saved, timeline: move tl, output_path: out_path, log }
-        },
-        .Err(err) => {
+    let shot = p.shots[idx].clone()
+    let (next, ok, log): (Shot, bool, str) = try {
+        let (done, log) = render_shot_media(root, repo_root, p, shot, preview)?
+        (move done, true, log)
+    } catch {
+        CrimsonError { code, message } => {
             shot.status = "error"
-            shot.last_error = err.message.clone()
-            replace_shot_at(mut p.shots, idx, move shot)
-            let saved = save_project(root, move p)?
-            let tl = compute_timeline(saved)
-            ShotRenderResult {
-                ok: false,
-                project: move saved,
-                timeline: move tl,
-                output_path: "",
-                log: "[${err.code}] ${err.message}",
-            }
+            shot.last_error = message.clone()
+            (move shot, false, "[$code] $message")
         },
     }
+    let output_path = if ok { next.video_path.clone() } else { "" }
+    replace_shot_at(mut p.shots, idx, move next)
+    let saved = save_project(root, move p)?
+    let tl = compute_timeline(saved)
+    ShotRenderResult { ok, project: move saved, timeline: move tl, output_path, log }
 }
 
-/// Renders all shots in a project, assembles the master MP4 + contact sheet, and writes FCPXML/EDL.
+/// Renders every shot that needs it, assembles the master MP4 + contact sheet, and writes FCPXML/EDL.
+/// A shot whose media still matches is left alone; a final render also replaces drafts.
 pub fn render_all_and_assemble(
     root: str,
     repo_root: str,
     move p: Project,
     preview: bool,
 ) -> FullRenderResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
-    let shot_ids: Vec<str> = []
-    for s in p.shots {
-        shot_ids.push(s.id.clone())
-    }
     let log_buf = std.bytes.Bytes.new()
+    let shot_ids: Vec<str> = []
+    resolve_media_lengths(mut p)
+    for s in p.shots {
+        if shot_needs_render(p, s) || (!preview && shot_is_draft(s)) {
+            shot_ids.push(s.id.clone())
+        } else {
+            log_buf.push_str("=== ${s.id} (up to date) ===\n")
+        }
+    }
     let cur = p
     let all_ok = true
 
@@ -139,6 +166,17 @@ pub fn render_all_and_assemble(
         log_buf.push_str("=== ${sid} (ok=${r.ok}) ===\n${r.log}\n")
         if !r.ok { all_ok = false }
         cur = r.project
+    }
+    // Voices and music a storyboard asked for. A sound that was imported has nothing to be made from.
+    for c in cur.audio_clips.clone() {
+        if !audio_needs_render(c) { continue }
+        try {
+            let (done, log) = generate_audio_media(root, cur, c)?
+            let _ = apply_audio_media(mut cur, done)
+            log_buf.push_str("=== ${c.id} (ok=true) ===\n$log\n")
+        } catch {
+            e => { all_ok = false; log_buf.push_str("=== ${c.id} (ok=false) ===\n${e.message}\n") }
+        }
     }
 
     let (assembled, asm_log) = ffmpeg_assemble_project(root, repo_root, move cur, "")?

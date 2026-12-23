@@ -1,0 +1,443 @@
+namespace dxd_crimson
+
+// Everything the timeline can do to a project, in whole frames and without touching the disk.
+// The video track is one unbroken run of clips: trimming or removing one moves the rest up.
+
+/// The shortest clip a trim or split leaves behind.
+pub const MIN_CLIP_FRAMES: u64 = 2
+
+pub fn find_audio_index(p: Project, id: str) -> Option<u64> {
+    for ix in 0..p.audio_clips.len() {
+        if p.audio_clips[ix].id == id { return .Some(ix) }
+    }
+    .None
+}
+
+/// Frames of footage from the in point on. None when the app draws the clip and can make it any length.
+priv fn shot_room(s: Shot, fps: u64) -> Option<u64> {
+    let fixed = s.kind == "gemini_veo" || (s.kind == "media" && s.image_path.is_empty())
+    if !fixed || s.source_ms == 0 { return .None }
+    let have = ms_to_nearest_frame(s.source_ms, fps)
+    let trim = trim_ms_to_frame(s.trim_in_ms, fps)
+    .Some(if have > trim + MIN_CLIP_FRAMES { have - trim } else { MIN_CLIP_FRAMES })
+}
+
+pub fn set_shot_frames(mut p: Project, ix: u64, frames: u64, fps: u64) {
+    let n = if frames < MIN_CLIP_FRAMES { MIN_CLIP_FRAMES } else { frames }
+    if shot_room(p.shots[ix], fps) is .Some(room) && n > room { n = room }
+    p.shots[ix].duration_ms = frames_to_ms(n, fps)
+}
+
+/// Moves a clip's in point: positive cuts into the clip, negative brings back what was trimmed off.
+pub fn trim_shot_start(mut p: Project, tl: TimelineSummary, ix: u64, delta: i64) {
+    let have = tl.shots[ix].frames.to_i64()
+    let trim = trim_ms_to_frame(p.shots[ix].trim_in_ms, tl.fps).to_i64()
+    let most = have - MIN_CLIP_FRAMES.to_i64()
+    let d = if delta > most { most } else { delta }
+    if d < -trim { d = -trim }
+    p.shots[ix].trim_in_ms = frame_to_trim_ms((trim + d).to_u64(), tl.fps)
+    p.shots[ix].duration_ms = frames_to_ms((have - d).to_u64(), tl.fps)
+}
+
+pub fn move_shot(mut p: Project, from: u64, to: u64) {
+    if from == to || from >= p.shots.len() || to >= p.shots.len() { return }
+    if p.shots.try_remove(from) is .Some(s) {
+        let _ = try p.shots.insert(to, move s)
+    }
+}
+
+/// Where a voice or music clip sits: (first frame, frames). One that has not been generated yet
+/// gets the length it will probably have, so there is something to see and move.
+pub fn audio_span(p: Project, tl: TimelineSummary, ix: u64) -> (u64, u64) {
+    let c = p.audio_clips[ix]
+    let start = ms_to_nearest_frame(c.start_ms, tl.fps)
+    let len = if c.duration_ms > 0 {
+        ms_to_nearest_frame(c.duration_ms, tl.fps)
+    } else if c.track == "voice" {
+        // About 150 words a minute.
+        let ms = c.prompt.split_whitespace().len() * 400
+        ms_to_nearest_frame(if ms < 2000 { 2000 } else { ms }, tl.fps)
+    } else if tl.total_frames > start + tl.fps * 2 {
+        tl.total_frames - start
+    } else {
+        tl.fps * 2
+    }
+    (start, if len < MIN_CLIP_FRAMES { MIN_CLIP_FRAMES } else { len })
+}
+
+/// How long the timeline is with sound that runs past the last clip.
+pub fn timeline_frames(p: Project, tl: TimelineSummary) -> u64 {
+    let end = tl.total_frames
+    for ix in 0..p.audio_clips.len() {
+        // Music stops with the picture, so only a voice can run over.
+        if p.audio_clips[ix].track != "voice" { continue }
+        let (start, len) = audio_span(p, tl, ix)
+        if start + len > end { end = start + len }
+    }
+    end
+}
+
+pub fn move_audio(mut p: Project, ix: u64, to: u64, fps: u64) {
+    p.audio_clips[ix].start_ms = frames_to_ms(to, fps)
+}
+
+/// Drags a sound's front edge to a timeline frame. What is under the rest of it stays put.
+pub fn trim_audio_start(mut p: Project, tl: TimelineSummary, ix: u64, to: u64) {
+    if p.audio_clips[ix].path.is_empty() { return }
+    let (start, len) = audio_span(p, tl, ix)
+    let trim = trim_ms_to_frame(p.audio_clips[ix].trim_in_ms, tl.fps)
+    let lo = if start > trim { start - trim } else { 0 }
+    let hi = start + len - MIN_CLIP_FRAMES
+    let at = if to < lo { lo } else if to > hi { hi } else { to }
+    p.audio_clips[ix].trim_in_ms = frame_to_trim_ms(trim + at - start, tl.fps)
+    p.audio_clips[ix].start_ms = frames_to_ms(at, tl.fps)
+    p.audio_clips[ix].duration_ms = frames_to_ms(start + len - at, tl.fps)
+}
+
+pub fn trim_audio_end(mut p: Project, tl: TimelineSummary, ix: u64, to: u64) {
+    if p.audio_clips[ix].path.is_empty() { return }
+    let (start, _) = audio_span(p, tl, ix)
+    let c = p.audio_clips[ix]
+    let have = trim_ms_to_frame(c.source_ms, tl.fps)
+    let trim = trim_ms_to_frame(c.trim_in_ms, tl.fps)
+    let len = if to > start + MIN_CLIP_FRAMES { to - start } else { MIN_CLIP_FRAMES }
+    if have > trim + MIN_CLIP_FRAMES && len > have - trim { len = have - trim }
+    p.audio_clips[ix].duration_ms = frames_to_ms(len, tl.fps)
+}
+
+/// Cuts a clip in two at a timeline frame and returns the id of the second half. Both halves play
+/// the same media; only their in and out points differ.
+pub fn split_clip(mut p: Project, tl: TimelineSummary, id: str, at: u64) -> Option<str> {
+    if find_shot_index(p, id) is .Some(ix) {
+        let t = tl.shots[ix].clone()
+        if at < t.start_frame + MIN_CLIP_FRAMES || at + MIN_CLIP_FRAMES > t.end_frame { return .None }
+        let tail = p.shots[ix].clone()
+        tail.id = next_shot_id(p)
+        let new_id = tail.id.clone()
+        trim_tail(mut tail.trim_in_ms, mut tail.duration_ms, at - t.start_frame, t.frames, tl.fps)
+        p.shots[ix].duration_ms = frames_to_ms(at - t.start_frame, tl.fps)
+        let _ = try p.shots.insert(ix + 1, move tail)
+        return .Some(new_id)
+    }
+    let .Some(ix) = find_audio_index(p, id) else { return .None }
+    let (start, len) = audio_span(p, tl, ix)
+    if p.audio_clips[ix].path.is_empty() || at < start + MIN_CLIP_FRAMES || at + MIN_CLIP_FRAMES > start + len { return .None }
+    let tail = p.audio_clips[ix].clone()
+    tail.id = next_audio_id(p)
+    let new_id = tail.id.clone()
+    trim_tail(mut tail.trim_in_ms, mut tail.duration_ms, at - start, len, tl.fps)
+    tail.start_ms = frames_to_ms(at, tl.fps)
+    p.audio_clips[ix].duration_ms = frames_to_ms(at - start, tl.fps)
+    let _ = try p.audio_clips.insert(ix + 1, move tail)
+    .Some(new_id)
+}
+
+priv fn trim_tail(mut trim_in_ms: u64, mut duration_ms: u64, cut: u64, frames: u64, fps: u64) {
+    trim_in_ms = frame_to_trim_ms(trim_ms_to_frame(trim_in_ms, fps) + cut, fps)
+    duration_ms = frames_to_ms(frames - cut, fps)
+}
+
+/// Copies a clip and returns the copy's id: the next clip on the video track, right after the
+/// original on a sound track.
+pub fn duplicate_clip(mut p: Project, tl: TimelineSummary, id: str) -> Option<str> {
+    if find_shot_index(p, id) is .Some(ix) {
+        let twin = p.shots[ix].clone()
+        twin.id = next_shot_id(p)
+        let new_id = twin.id.clone()
+        let _ = try p.shots.insert(ix + 1, move twin)
+        return .Some(new_id)
+    }
+    let .Some(ix) = find_audio_index(p, id) else { return .None }
+    let (start, len) = audio_span(p, tl, ix)
+    let twin = p.audio_clips[ix].clone()
+    twin.id = next_audio_id(p)
+    twin.start_ms = frames_to_ms(start + len, tl.fps)
+    let new_id = twin.id.clone()
+    let _ = try p.audio_clips.insert(ix + 1, move twin)
+    .Some(new_id)
+}
+
+pub fn remove_clip(mut p: Project, id: str) -> bool {
+    if find_shot_index(p, id) is .Some(ix) { return p.shots.try_remove(ix).is_some() }
+    if find_audio_index(p, id) is .Some(ix) { return p.audio_clips.try_remove(ix).is_some() }
+    false
+}
+
+/// What may be set on a clip from outside. The rest is the renderer's own bookkeeping.
+pub const SHOT_FIELDS: str = "name kind duration_ms prompt headline subheadline template script_path blend_path image_path video_path transition camera_motion trim_in_ms volume"
+pub const AUDIO_FIELDS: str = "name prompt voice style start_ms trim_in_ms duration_ms volume"
+
+/// The JSON of a clip with the fields in `set` changed. A misspelt field is refused, not ignored.
+pub fn with_fields(clip: str, set: std.json.Value, allowed: str) -> str fails { CrimsonError, std.json.Bad } {
+    let .Object { keys, values } = std.json.Value.parse(clip)? else { fail crimson_err("bad_clip", "not a clip") }
+    let fields = allowed.split(" ")
+    let w = std.json.Writer.new()
+    let used: u64 = 0
+    w.begin_object()
+    for i in 0..keys.len() {
+        w.key(keys[i])
+        if fields.contains(keys[i]) && set.get_view(keys[i]) is .Some(v) { used += 1; w.raw(v.encode())? } else { w.raw(values[i].encode())? }
+    }
+    w.end_object()
+    if used != set.len() { fail crimson_err("bad_field", "set can change: ${allowed.replace(" ", ", ")}") }
+    w.finish()
+}
+
+/// The clip under a frame on the video track.
+pub fn shot_at_frame(tl: TimelineSummary, frame: u64) -> Option<u64> {
+    for ix in 0..tl.shots.len() {
+        if frame < tl.shots[ix].end_frame { return .Some(ix) }
+    }
+    .None
+}
+
+/// Where a clip dropped at a frame would land: before the first clip whose middle is past it.
+pub fn drop_index(tl: TimelineSummary, frame: u64) -> u64 {
+    for ix in 0..tl.shots.len() {
+        if frame < (tl.shots[ix].start_frame + tl.shots[ix].end_frame) / 2 { return ix }
+    }
+    tl.shots.len()
+}
+
+/// Frames worth lining up with: the start, every cut, the end, the edges of other sounds, the playhead.
+/// `cuts: false` leaves the cuts out, for trims that move them.
+pub fn snap_points(p: Project, tl: TimelineSummary, skip: str, playhead: u64, cuts: bool) -> Vec<u64> {
+    let out: Vec<u64> = [playhead]
+    if cuts {
+        out.push(0)
+        for t in tl.shots { out.push(t.end_frame) }
+    }
+    for ix in 0..p.audio_clips.len() {
+        if p.audio_clips[ix].id == skip { continue }
+        let (start, len) = audio_span(p, tl, ix)
+        out.push(start)
+        out.push(start + len)
+    }
+    out
+}
+
+/// The closest point within reach.
+pub fn nearest_snap(points: [u64], frame: u64, reach: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_gap = reach + 1
+    for pt in points {
+        let gap = if pt > frame { pt - frame } else { frame - pt }
+        if gap < best_gap {
+            best_gap = gap
+            best = .Some(pt)
+        }
+    }
+    best
+}
+
+/// Puts finished media on the clip it was made for. Text, length and order may have changed while it
+/// rendered, so only the media moves over.
+pub fn apply_shot_media(mut p: Project, done: Shot) -> bool {
+    let .Some(ix) = find_shot_index(p, done.id) else { return false }
+    let s = p.shots[ix].clone()
+    s.video_path = done.video_path.clone()
+    s.image_path = done.image_path.clone()
+    s.image_key = done.image_key.clone()
+    s.blend_path = done.blend_path.clone()
+    s.source_ms = done.source_ms
+    s.render_key = done.render_key.clone()
+    s.status = done.status.clone()
+    s.last_error = done.last_error.clone()
+    if s.kind == "gemini_veo" {
+        // New footage: the old in point means nothing in it, and it may be shorter than asked for.
+        s.trim_in_ms = 0
+        if done.source_ms > 0 && s.duration_ms > done.source_ms { s.duration_ms = done.source_ms }
+    }
+    replace_shot_at(mut p.shots, ix, move s)
+    true
+}
+
+pub fn apply_audio_media(mut p: Project, done: AudioClip) -> bool {
+    let .Some(ix) = find_audio_index(p, done.id) else { return false }
+    p.audio_clips[ix].path = done.path.clone()
+    p.audio_clips[ix].source_ms = done.source_ms
+    p.audio_clips[ix].duration_ms = done.duration_ms
+    p.audio_clips[ix].trim_in_ms = done.trim_in_ms
+    p.audio_clips[ix].render_key = done.render_key.clone()
+    p.audio_clips[ix].status = done.status.clone()
+    p.audio_clips[ix].last_error = done.last_error.clone()
+    true
+}
+
+/// One step back or forward: the project and what was selected in it.
+pub struct Snapshot {
+    pub p: Project,
+    pub sel: str,
+}
+
+pub struct History {
+    pub undo: Vec<Snapshot> = [],
+    pub redo: Vec<Snapshot> = [],
+    /// What the last entry was about. Typing in one field is one step, not one per letter.
+    pub tag: str = "",
+}
+
+/// Remembers the project before a change. Repeating the same non-empty tag adds nothing.
+pub fn History.mark(mut h: History, p: Project, sel: str, tag: str) {
+    h.redo = []
+    if !tag.is_empty() && h.tag == tag { return }
+    h.tag = tag.clone()
+    h.undo.push(Snapshot { p: p.clone(), sel: sel.clone() })
+    if h.undo.len() > 100 { let _ = h.undo.try_remove(0) }
+}
+
+/// Swaps the project for the one before (or, forward, after) it.
+pub fn History.step(mut h: History, mut p: Project, mut sel: str, back: bool) -> bool {
+    let next = if back { h.undo.try_pop() } else { h.redo.try_pop() }
+    h.tag = ""
+    if move next is .Some(snap) {
+        let now = Snapshot { p: std.mem.replace(mut p, move snap.p), sel: std.mem.replace(mut sel, move snap.sel) }
+        if back { h.redo.push(move now) } else { h.undo.push(move now) }
+        return true
+    }
+    false
+}
+
+/// Undoing an edit must not throw away footage that took minutes or money, so finished media also
+/// goes to every earlier state that is still waiting for exactly this render.
+pub fn History.keep_shot(mut h: History, done: Shot) {
+    for i in 0..h.undo.len() { keep_shot_in(mut h.undo[i].p, done) }
+    for i in 0..h.redo.len() { keep_shot_in(mut h.redo[i].p, done) }
+}
+
+pub fn History.keep_audio(mut h: History, done: AudioClip) {
+    for i in 0..h.undo.len() { keep_audio_in(mut h.undo[i].p, done) }
+    for i in 0..h.redo.len() { keep_audio_in(mut h.redo[i].p, done) }
+}
+
+priv fn keep_shot_in(mut p: Project, done: Shot) {
+    let .Some(ix) = find_shot_index(p, done.id) else { return }
+    if shot_needs_render(p, p.shots[ix]) && shot_render_key(p, p.shots[ix]) == done.render_key.replace("-draft", "") {
+        let _ = apply_shot_media(mut p, done)
+    }
+}
+
+priv fn keep_audio_in(mut p: Project, done: AudioClip) {
+    let .Some(ix) = find_audio_index(p, done.id) else { return }
+    if audio_needs_render(p.audio_clips[ix]) && audio_render_key(p.audio_clips[ix]) == done.render_key {
+        let _ = apply_audio_media(mut p, done)
+    }
+}
+
+priv fn edit_fixture() -> Project {
+    Project {
+        id: "t",
+        name: "t",
+        shots: [
+            Shot { id: "shot-01", name: "A", kind: "media", video_path: "/a.mp4", duration_ms: 2000, source_ms: 4000, trim_in_ms: 1000 },
+            Shot { id: "shot-02", name: "B", kind: "title_card", duration_ms: 1000 },
+            Shot { id: "shot-03", name: "C", kind: "title_card", duration_ms: 1500 },
+        ],
+        audio_clips: [AudioClip { id: "audio-01", track: "music", path: "/m.mp3", start_ms: 500, trim_in_ms: 1000, duration_ms: 3000, source_ms: 6000 }],
+    }
+}
+
+test "trims stop at the footage and at the shortest clip" {
+    let p = edit_fixture()
+    let tl = compute_timeline(p)
+    // One second trimmed off a four-second file leaves three.
+    set_shot_frames(mut p, 0, 500, 30)
+    assert compute_timeline(p).shots[0].frames == 90
+    set_shot_frames(mut p, 0, 0, 30)
+    assert compute_timeline(p).shots[0].frames == MIN_CLIP_FRAMES
+    // Drawn clips can be any length.
+    set_shot_frames(mut p, 1, 500, 30)
+    assert compute_timeline(p).shots[1].frames == 500
+
+    p = edit_fixture()
+    trim_shot_start(mut p, tl, 0, 15)
+    assert p.shots[0].trim_in_ms == 1500 && compute_timeline(p).shots[0].frames == 45
+    p = edit_fixture()
+    trim_shot_start(mut p, tl, 0, -90)
+    assert p.shots[0].trim_in_ms == 0 && compute_timeline(p).shots[0].frames == 90
+    trim_shot_start(mut p, compute_timeline(p), 1, 400)
+    assert compute_timeline(p).shots[1].frames == MIN_CLIP_FRAMES
+}
+
+test "sound edges move without moving the sound" {
+    let p = edit_fixture()
+    let tl = compute_timeline(p)
+    assert audio_span(p, tl, 0) == (15, 90)
+    trim_audio_start(mut p, tl, 0, 30)
+    assert audio_span(p, tl, 0) == (30, 75) && p.audio_clips[0].trim_in_ms == 1500
+    // Only half a second of head is left before the start of the video.
+    trim_audio_start(mut p, tl, 0, 0)
+    assert audio_span(p, tl, 0) == (0, 105) && p.audio_clips[0].trim_in_ms == 500
+    trim_audio_end(mut p, tl, 0, 9000)
+    assert audio_span(p, tl, 0) == (0, 165)
+    move_audio(mut p, 0, 40, 30)
+    assert audio_span(p, tl, 0) == (40, 165)
+}
+
+test "a split plays the same frames as the clip did" {
+    let p = edit_fixture()
+    let tl = compute_timeline(p)
+    assert split_clip(mut p, tl, "shot-01", 1).is_none()
+    assert split_clip(mut p, tl, "shot-01", 25) == .Some("shot-04")
+    let cut = compute_timeline(p)
+    assert cut.total_frames == tl.total_frames && p.shots.len() == 4
+    assert cut.shots[0].frames == 25 && cut.shots[1].frames == 35
+    assert trim_ms_to_frame(p.shots[1].trim_in_ms, 30) == 30 + 25
+
+    assert split_clip(mut p, cut, "audio-01", 50) == .Some("audio-02")
+    assert audio_span(p, cut, 0) == (15, 35) && audio_span(p, cut, 1) == (50, 55)
+    assert trim_ms_to_frame(p.audio_clips[1].trim_in_ms, 30) == 30 + 35
+}
+
+test "reorder, duplicate, remove and drop" {
+    let p = edit_fixture()
+    move_shot(mut p, 0, 2)
+    assert p.shots.map(|s| s.id.clone()) == ["shot-02", "shot-03", "shot-01"]
+    assert duplicate_clip(mut p, compute_timeline(p), "shot-02") == .Some("shot-04")
+    assert p.shots[1].id == "shot-04" && p.shots[1].name == "B"
+    assert remove_clip(mut p, "shot-02") && !remove_clip(mut p, "shot-02")
+    let tl = compute_timeline(edit_fixture())
+    assert drop_index(tl, 0) == 0 && drop_index(tl, 31) == 1 && drop_index(tl, 80) == 2 && drop_index(tl, 999) == 3
+    assert nearest_snap(snap_points(edit_fixture(), tl, "", 7, true), 58, 5) == .Some(60)
+    assert nearest_snap([10, 20], 15, 4) == .None
+}
+
+test "undo keeps finished footage and folds typing into one step" {
+    let p = edit_fixture()
+    let h = History {}
+    let sel = "shot-02"
+    h.mark(p, sel, "headline:shot-02")
+    p.shots[1].headline = "H"
+    h.mark(p, sel, "headline:shot-02")
+    p.shots[1].headline = "Hello"
+    assert h.undo.len() == 1
+    h.mark(p, sel, "")
+    p.shots[1].duration_ms = 700
+    sel = "shot-03"
+
+    // The render was started for "Hello" and finishes now.
+    let done = p.shots[1].clone()
+    done.video_path = "/new.mp4"
+    done.source_ms = 1000
+    done.render_key = shot_render_key(p, done)
+    assert apply_shot_media(mut p, done)
+    h.keep_shot(done)
+
+    assert h.step(mut p, mut sel, true) && sel == "shot-02"
+    assert p.shots[1].headline == "Hello" && p.shots[1].video_path == "/new.mp4" && p.shots[1].duration_ms == 1000
+    assert h.step(mut p, mut sel, true)
+    assert p.shots[1].headline.is_empty() && p.shots[1].video_path.is_empty()
+    assert !h.step(mut p, mut sel, true)
+    assert h.step(mut p, mut sel, false) && h.step(mut p, mut sel, false)
+    assert p.shots[1].duration_ms == 700 && sel == "shot-03"
+}
+
+test "an agent changes a clip by its field names" {
+    let clip = std.json.encode(AudioClip { id: "audio-01", prompt: "Hello.", style: "calm" })
+    let c = std.json.decode<AudioClip>(with_fields(clip, std.json.Value.parse("{\"prompt\":\"Yo.\",\"start_ms\":500}")?, AUDIO_FIELDS)?)?
+    assert c.id == "audio-01" && c.prompt == "Yo." && c.style == "calm" && c.start_ms == 500
+    for wrong in ["{\"text\":\"Yo.\"}", "{\"id\":\"x\"}", "{\"prompt\":\"a\",\"path\":\"/etc/passwd\"}"] {
+        let refused: Option<str> = try with_fields(clip, std.json.Value.parse(wrong)?, AUDIO_FIELDS)
+        assert refused.is_none()
+    }
+}

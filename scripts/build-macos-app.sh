@@ -48,7 +48,7 @@ cp -R "${ROOT}/.opencode" "${APP}/Contents/Resources/.opencode"
 find "${APP}/Contents/Resources" -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null || true
 
 echo "==> 3. Generating AppIcon.icns..."
-swift "${ROOT}/scripts/make-icon.swift" "${APP}/Contents/Resources/AppIcon.icns"
+swift "${ROOT}/scripts/make-icon.swift" "${ROOT}/macos/AppIcon.svg" "${APP}/Contents/Resources/AppIcon.icns"
 
 # Auto-detect best signing identity: Developer ID Application -> Apple Development -> ad-hoc (-)
 if [[ -z "${IDENTITY}" ]]; then

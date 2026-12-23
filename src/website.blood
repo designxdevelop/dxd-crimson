@@ -1,0 +1,183 @@
+namespace dxd_crimson
+
+// Real web pages as material: read for the storyboard, filmed for the cut. bridges/web/record.py does
+// both with a Chrome of its own.
+
+@derive(std.Json, std.Eq)
+pub struct Link {
+    pub name: str = "",
+    pub url: str = "",
+    /// What that page says in large type, and about itself.
+    pub heading: str = "",
+    pub about: str = "",
+    /// Large ones, when the page was looked into.
+    pub pictures: Option<u64> = .None,
+}
+
+/// What a page says and how it looks.
+@derive(std.Json)
+pub struct Site {
+    pub url: str = "",
+    pub title: str = "",
+    pub name: str = "",
+    pub description: str = "",
+    pub text: str = "",
+    pub links: Vec<Link> = [],
+    pub background: str = "",
+    pub ink: str = "",
+    /// The strong colors, most used first.
+    pub colors: Vec<str> = [],
+    pub font: str = "",
+    /// The top of the page is animated.
+    pub moves: bool = false,
+    /// The logo as it stands on the page, as a see-through PNG.
+    pub logo: str = "",
+}
+
+pub fn resolve_chrome_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    // The same browsers, in the same order, as in bridges/web/record.py.
+    let all: Vec<str> = if std.sys.Env.var("CRIMSON_CHROME") is .Some(own) { [own] } else { [] }
+    all.append_cloned([
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    ])
+    find_binary(all)
+}
+
+priv fn web_bridge(repo_root: str, args: Vec<str>, timeout_s: u64) -> str needs { std.sys.Process } fails { CrimsonError } {
+    let all: Vec<str> = [std.path.join(repo_root, "bridges/web/record.py")]
+    all.append_cloned(args)
+    let out = run_cmd("/usr/bin/python3", all, "", timeout_s)?
+    if exit_code_of(out.status) != 0 { fail crimson_err("website_error", out.stderr.trim()) }
+    out.stdout
+}
+
+pub fn read_site(repo_root: str, url: str, logo_png: str) -> Site needs { std.sys.Process } fails { CrimsonError } {
+    let raw = web_bridge(repo_root, ["read", url.clone(), "--logo", logo_png.clone()], 90)?
+    try { std.json.decode<Site>(raw)? } catch { e => fail crimson_err("website_error", "$url could not be read: $e") }
+}
+
+/// A picture of the top of a page, in the shape of the video.
+pub fn picture_site(repo_root: str, p: Project, url: str, out_png: str) needs { std.sys.Process } fails { CrimsonError } {
+    let args: Vec<str> = ["still", url.clone(), out_png.clone(), "${p.format.width}x${p.format.height}"]
+    if is_dark(p.brand.bg_color) { args.push("--dark") }
+    let _ = web_bridge(repo_root, args, 90)?
+}
+
+/// What bridges/web/scene.html draws from.
+@derive(std.Json)
+priv struct Look {
+    pub look: str,
+    pub text: str,
+    pub sub: str,
+    pub pages: Vec<str>,
+    /// On the brand's color.
+    pub loud: bool,
+    /// The side a page swings in from.
+    pub side: i64,
+    pub seconds: f64,
+    /// Seconds from beat to beat; 0 when the music has no tempo we know of.
+    pub beat: f64,
+    pub bg: str,
+    pub ink: str,
+    pub accent: str,
+    pub font: str,
+}
+
+/// Films a page, or a scene of moving type or pages, for as long as the clip is. The words of a website
+/// clip stand in a strip under it.
+pub fn film_web(repo_root: str, p: Project, shot: Shot, out_path: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    let title = shot.kind == "title_card"
+    let pages: Vec<str> = if title { [] } else { sites_in(shot.prompt) }
+    if !title && pages.is_empty() { fail crimson_err("no_address", "Type the address of the website first") }
+    let .Some(ffmpeg) = resolve_ffmpeg_bin() else { fail crimson_err("missing_ffmpeg", "ffmpeg is not installed. Get it with: brew install ffmpeg") }
+    let f = p.format
+    let b = p.brand
+    let frames = std.num.max(1u64, ms_to_nearest_frame(shot.duration_ms, f.fps))
+    let look = "${out_path}.look.json"
+    defer remove_if_exists(look)
+    let what = if title { shown_headline(p, shot) } else { pages[0].clone() }
+    if is_scene(shot) {
+        let bpm = tempo_of(p)
+        let scene = Look {
+            look: if title { title_look(shot.template) } else { page_move(shot) },
+            text: what.clone(),
+            sub: if title { shot.subheadline.clone() } else { "" },
+            pages: if page_move(shot) == "wall" || title { pages.clone() } else { [pages[0].clone()] },
+            loud: !title || on_brand_color(shot.template),
+            side: if std.hash.xxh64(std.bytes.of_str(what), 0u64) % 2 == 0 { 1 } else { -1 },
+            seconds: frames.to_f64() / f.fps.to_f64(),
+            beat: if bpm > 0.0 { 60.0 / bpm } else { 0.0 },
+            bg: b.bg_color.clone(), ink: b.accent_color.clone(), accent: b.primary_color.clone(), font: b.font.clone(),
+        }
+        try { std.sys.write_text(look, std.json.encode(scene))? } catch { e => fail crimson_err("fs_error", "failed writing $look: $e") }
+    }
+    let args: Vec<str> = if is_scene(shot) { ["scene", look.clone()] } else { ["film", what.clone()] }
+    args.append_cloned([out_path.clone(), "${f.width}x${f.height}", "${f.fps}", "$frames", "--ffmpeg", ffmpeg])
+    if is_dark(b.bg_color) { args.push("--dark") }
+    if page_move(shot) == "hold" { args.push("--hold") }
+    let words = "${out_path}.words.png"
+    defer remove_if_exists(words)
+    if !title && words_layer(repo_root, p, shot, "band", words) { args.append_cloned(["--words", words.clone(), "--ground", b.bg_color.clone()]) }
+    // About ten pictures a second, a 4K one three times slower. A wall has many pages to open first.
+    let _ = web_bridge(repo_root, args, 150 + frames / 2)?
+    "Filmed $what ($frames frames) -> $out_path"
+}
+
+/// Whether light words belong on this color.
+pub fn is_dark(hex: str) -> bool {
+    let c = parse_hex(hex) ?? 0u32
+    (c / 65536u32) * 3u32 + (c / 256u32 % 256u32) * 6u32 + c % 256u32 < 1280u32
+}
+
+/// The first web address in a sentence, complete with https.
+pub fn site_in(text: str) -> Option<str> {
+    let all = sites_in(text)
+    if all.is_empty() { .None } else { .Some(all[0].clone()) }
+}
+
+/// Every web address in a text.
+pub fn sites_in(text: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for word in text.split_whitespace() {
+        let w = std.text.trim_matches(std.text.trim_matches(word, "()[]<>\"'“”‘’,;:!?"), ".")
+        let bare = if w.starts_with("https://") { w[8..w.len()].clone() } else if w.starts_with("http://") { w[7..w.len()].clone() } else { w.clone() }
+        let host = std.text.lower(bare.split("/")[0].split("?")[0].split("#")[0].split(":")[0].clone())
+        let labels = host.split(".")
+        if labels.len() < 2 || host.contains("@") || bare.contains("@") { continue }
+        let end = labels[labels.len() - 1].clone()
+        // node.js and brief.md are files, not addresses.
+        if NOT_SITES.any(|x| end == x) || end.len() < 2 { continue }
+        let ok = true
+        for label in labels {
+            if label.is_empty() { ok = false }
+            for i in 0..label.len() {
+                let b = label.byte(i)
+                if !((b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b >= 128u8) { ok = false }
+            }
+        }
+        if !ok || (end.byte(0) >= 48u8 && end.byte(0) <= 57u8) { continue }
+        found.push(if bare == w { "https://$w" } else { w })
+    }
+    found
+}
+
+priv const NOT_SITES: [str; 20] = ["js", "ts", "tsx", "jsx", "md", "py", "rs", "html", "css", "json", "png", "jpg", "jpeg", "gif", "svg", "mp4", "mov", "mp3", "pdf", "txt"]
+
+/// The page a 3D screen shows, when its clip names one.
+pub fn screen_site(s: Shot) -> Option<str> {
+    if s.template != "device_showcase" || (s.kind != "baku_3d" && s.kind != "blender_3d") { return .None }
+    site_in(s.prompt)
+}
+
+test "addresses are found in what people write" {
+    assert site_in("Make an intro and a buzz reel for designxdevelop.com.") == .Some("https://designxdevelop.com")
+    assert site_in("see (https://www.example.co.uk/a/b?c=1#work), please") == .Some("https://www.example.co.uk/a/b?c=1#work")
+    assert site_in("dxd.link/tour") == .Some("https://dxd.link/tour")
+    assert site_in("Write to hello@example.com about Node.js, v1.2 and e.g. brief.md") == .None
+    assert site_in("Wait... what?") == .None && site_in("") == .None
+    assert sites_in("a.com/x, https://b.org and c.d") == ["https://a.com/x", "https://b.org"]
+    assert is_dark("#090909") && is_dark("#3159f5") && !is_dark("#f8f9f8") && !is_dark("#d9f85a")
+}

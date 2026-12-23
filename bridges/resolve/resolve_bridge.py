@@ -148,11 +148,14 @@ def timeline_from_shots(pool, name, data, project_dir):
             missing.append(str(shot.get("id") or "?"))
             continue
         frames = max(1, round(float(shot.get("duration_ms") or 3000) * fps / 1000))
+        first = int(float(shot.get("trim_in_ms") or 0) * fps / 1000)
         if shot.get("video_path"):
             # ponytail: assumes the clip runs at the timeline rate, as every Crimson render does
             available = str(items[0].GetClipProperty("Frames") or "")
-            frames = min(frames, int(available)) if available.isdigit() and int(available) else frames
-        infos.append({"mediaPoolItem": items[0], "startFrame": 0, "endFrame": frames - 1})
+            if available.isdigit() and int(available):
+                first = min(first, int(available) - 1)
+                frames = min(frames, int(available) - first)
+        infos.append({"mediaPoolItem": items[0], "startFrame": first, "endFrame": first + frames - 1})
     if not infos:
         raise BridgeError("no timeline: the FCPXML gave none and no shot has rendered media")
     return pool.CreateTimelineFromClips(name, infos), missing

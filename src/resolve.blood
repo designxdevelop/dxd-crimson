@@ -9,30 +9,79 @@ pub struct ResolveSyncResult {
     pub log: str,
 }
 
-/// Exports pure-Blood FCPXML 1.11 + CMX 3600 EDL timelines for DaVinci Resolve.
-pub fn export_resolve_files(root: str, move p: Project) -> (Project, str, str) needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+/// Writes the FCPXML 1.11 + CMX 3600 EDL timelines and returns their paths. Files only.
+pub fn write_resolve_files(root: str, p: Project) -> (str, str) needs { std.sys.Fs } fails { CrimsonError } {
     ensure_project_dirs(root, p.id)?
     let exports_dir = project_subdir(root, p.id, "exports")?
     let fcpxml_path = std.path.join(exports_dir, "${p.id}.fcpxml")
     let edl_path = std.path.join(exports_dir, "${p.id}.edl")
-
-    let fcpxml = generate_fcpxml(p)
-    let edl = generate_edl(p)
-
     try {
-        std.sys.write_text(fcpxml_path, fcpxml)?
-        std.sys.write_text(edl_path, edl)?
+        std.sys.write_text(fcpxml_path, generate_fcpxml(p))?
+        std.sys.write_text(edl_path, generate_edl(p))?
     } catch {
         e => fail crimson_err("fs_error", "failed writing Resolve timeline files: $e"),
     }
+    (fcpxml_path, edl_path)
+}
 
+pub fn export_resolve_files(root: str, move p: Project) -> (Project, str, str) needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    let (fcpxml_path, edl_path) = write_resolve_files(root, p)?
     p.exports.fcpxml_path = fcpxml_path.clone()
     p.exports.edl_path = edl_path.clone()
     let saved = save_project(root, move p)?
     (move saved, fcpxml_path, edl_path)
 }
 
-/// Exports FCPXML/EDL and optionally invokes DaVinci Resolve's `ResolvePython` scripting bridge.
+/// Writes FCPXML/EDL and, unless mode is "fcpxml", builds the timeline in DaVinci Resolve through its
+/// scripting bridge. Files only: saving the project is the caller's.
+pub fn resolve_sync_media(
+    root: str,
+    repo_root: str,
+    p: Project,
+    mode: str,
+    lut_path: str,
+) -> ResolveSyncResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    let (fcpxml_path, edl_path) = write_resolve_files(root, p)?
+    let effective_mode = if mode.is_empty() { "sync" } else { mode.clone() }
+    let res = ResolveSyncResult { ok: true, fcpxml_path, edl_path, resolve_connected: false, log: "" }
+
+    if effective_mode == "fcpxml" {
+        res.log = "Exported FCPXML 1.11 and CMX 3600 EDL (import into DaVinci Resolve with File, Import, Timeline)."
+        return res
+    }
+    let bridge_py = std.path.join(repo_root, "bridges/resolve/resolve_bridge.py")
+    let has_bridge = try { std.sys.Fs.exists(bridge_py)? } catch { std.sys.IoError { .. } => false }
+    let .Some(py_bin) = resolve_python_bin() else {
+        res.log = "DaVinci Resolve is not installed. Exported FCPXML 1.11 and EDL to import by hand."
+        return res
+    }
+    if !has_bridge {
+        res.log = "Resolve bridge missing at $bridge_py; exported FCPXML 1.11 and EDL."
+        return res
+    }
+
+    // The bridge gets the timeline as it is now, which may be ahead of the saved project.
+    let proj_json = std.path.join(project_dir(root, p.id)?, "resolve-${std.sys.Process.pid()}.json")
+    defer remove_if_exists(proj_json)
+    try { std.sys.write_text(proj_json, std.json.encode(p))? } catch { e => fail crimson_err("fs_error", "failed writing $proj_json: $e") }
+
+    let args: Vec<str> = [bridge_py, "--mode", effective_mode.clone(), "--project-json", proj_json.clone(), "--fcpxml", res.fcpxml_path.clone()]
+    if !lut_path.is_empty() { args.append_cloned(["--lut", lut_path.clone()]) }
+    if effective_mode == "render" {
+        args.append_cloned(["--render-out", std.path.join(project_subdir(root, p.id, "exports")?, "${p.id}-resolve-deliver.mp4")])
+    }
+
+    let timeout_s: u64 = if effective_mode == "render" { 3600 } else { 300 }
+    let out = run_cmd(py_bin, args, repo_root, timeout_s)?
+    res.ok = exit_code_of(out.status) == 0
+    if (try std.json.Value.parse(out.stdout.trim())) is .Ok(v) {
+        if v.get_view("connected") is .Some(cv) { res.resolve_connected = cv.as_bool() ?? false }
+        if v.get_view("ok") is .Some(ov) { res.ok = res.ok && (ov.as_bool() ?? false) }
+    }
+    res.log = if !out.stdout.is_empty() { out.stdout.clone() } else { out.stderr.clone() }
+    res
+}
+
 pub fn resolve_sync_project(
     root: str,
     repo_root: str,
@@ -40,85 +89,9 @@ pub fn resolve_sync_project(
     mode: str,
     lut_path: str,
 ) -> (Project, ResolveSyncResult) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
-    let (saved, fcpxml_path, edl_path) = export_resolve_files(root, move p)?
-    let effective_mode = if mode.is_empty() { "sync" } else { mode.clone() }
-
-    if effective_mode == "fcpxml" {
-        let res = ResolveSyncResult {
-            ok: true,
-            fcpxml_path,
-            edl_path,
-            resolve_connected: false,
-            log: "Exported FCPXML 1.11 and CMX 3600 EDL (ready to import into DaVinci Resolve via File -> Import -> Timeline).",
-        }
-        return (move saved, move res)
-    }
-
-    let resolve_py = resolve_python_bin()
-    let bridge_py = std.path.join(repo_root, "bridges/resolve/resolve_bridge.py")
-    let has_bridge = try { std.sys.Fs.exists(bridge_py)? } catch { std.sys.IoError { .. } => false }
-
-    let .Some(py_bin) = resolve_py else {
-        let res = ResolveSyncResult {
-            ok: true,
-            fcpxml_path,
-            edl_path,
-            resolve_connected: false,
-            log: "ResolvePython not found; exported FCPXML 1.11 and EDL for manual DaVinci Resolve import.",
-        }
-        return (move saved, move res)
-    }
-    if !has_bridge {
-        let res = ResolveSyncResult {
-            ok: true,
-            fcpxml_path,
-            edl_path,
-            resolve_connected: false,
-            log: "Resolve bridge missing at $bridge_py; exported FCPXML 1.11 and EDL.",
-        }
-        return (move saved, move res)
-    }
-
-    let proj_json = project_json_path(root, saved.id)?
-    let exports_dir = project_subdir(root, saved.id, "exports")?
-    let deliver_mp4 = std.path.join(exports_dir, "${saved.id}-resolve-deliver.mp4")
-
-    let args: Vec<str> = [
-        bridge_py,
-        "--mode", effective_mode.clone(),
-        "--project-json", proj_json,
-        "--fcpxml", fcpxml_path.clone(),
-    ]
-    if !lut_path.is_empty() {
-        args.push("--lut")
-        args.push(lut_path.clone())
-    }
-    if effective_mode == "render" {
-        args.push("--render-out")
-        args.push(deliver_mp4)
-    }
-
-    let timeout_s: u64 = if effective_mode == "render" { 3600 } else { 300 }
-    let out = run_cmd(py_bin, args, repo_root, timeout_s)?
-    let exit_ok = exit_code_of(out.status) == 0
-    let connected = false
-    let reported_ok = exit_ok
-    if (try std.json.Value.parse(out.stdout.trim())) is .Ok(v) {
-        if v.get_view("connected") is .Some(cv) {
-            connected = cv.as_bool() ?? false
-        }
-        if v.get_view("ok") is .Some(ov) {
-            reported_ok = exit_ok && (ov.as_bool() ?? false)
-        }
-    }
-    let log = if !out.stdout.is_empty() { out.stdout.clone() } else { out.stderr.clone() }
-
-    let res = ResolveSyncResult {
-        ok: reported_ok,
-        fcpxml_path,
-        edl_path,
-        resolve_connected: connected,
-        log,
-    }
+    let res = resolve_sync_media(root, repo_root, p, mode, lut_path)?
+    p.exports.fcpxml_path = res.fcpxml_path.clone()
+    p.exports.edl_path = res.edl_path.clone()
+    let saved = save_project(root, move p)?
     (move saved, move res)
 }

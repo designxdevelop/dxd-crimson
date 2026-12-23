@@ -2,7 +2,7 @@
 // Runs in Baku (Blender 5.3 Psychoscript) after session.reset, with `const PARAMS = {...};` prepended.
 // ---- shared rig (kept identical in every template: the runner executes one self-contained file) ----
 const P = {
-  headline: '', subheadline: '', image_path: '',
+  headline: '', subheadline: '', image_path: '', font_path: '',
   width: 1920, height: 1080, fps: 30, frames: 90, samples: 32,
 };
 for (const [k, v] of Object.entries(PARAMS)) if (v !== null && v !== undefined) P[k] = v;
@@ -167,7 +167,7 @@ function camera() {
 }
 
 function font() {
-  for (const path of ['/System/Library/Fonts/Avenir Next.ttc', '/System/Library/Fonts/Supplemental/Arial Bold.ttf']) {
+  for (const path of [P.font_path, '/System/Library/Fonts/Avenir Next.ttc', '/System/Library/Fonts/Supplemental/Arial Bold.ttf'].filter(Boolean)) {
     try { return D.fonts.load(path); } catch (e) { /* next; else Blender's built-in font */ }
   }
   return null;
@@ -189,6 +189,20 @@ function bounds(ob) {
   const pts = ob.bound_box.map((p) => [p[0], p[1], p[2]]);
   const pick = (f, i) => f(...pts.map((p) => p[i]));
   return { x0: pick(Math.min, 0), x1: pick(Math.max, 0), y0: pick(Math.min, 1), y1: pick(Math.max, 1) };
+}
+// A drop of blood after a line of type, on its baseline. It moves with the line.
+function droplet(line) {
+  const h = line.data.size * 0.5;
+  const x = bounds(line).x1 + h * 0.85;
+  const turns = Array.from({ length: 64 }, (_, i) => (i / 32) * Math.PI);
+  const mesh = D.meshes.new('Droplet');
+  mesh.from_pydata(
+    turns.map((t) => [x - (Math.sin(t) * Math.sin(t / 2) ** 1.5 * h) / 2, ((Math.cos(t) + 1) * h) / 2, 0]), [], [turns.map((_, i) => i)],
+  );
+  mesh.update();
+  const ob = link('Droplet', mesh, emissive('Blood', PRIMARY, 1));
+  ob.parent = line;
+  return ob;
 }
 // ---- end shared rig ----
 
@@ -219,9 +233,11 @@ function overlay(cam) {
     const b = bounds(ob);
     ob.parent = cam;
     ob.location = [-halfW + margin - b.x0, y - b.y0, -d];
-    ob.visible_shadow = false;
-    ob.visible_glossy = false;
-    ob.visible_diffuse = false;
+    for (const part of [ob, name === 'Subheadline' && P.droplet && droplet(ob)].filter(Boolean)) {
+      part.visible_shadow = false;
+      part.visible_glossy = false;
+      part.visible_diffuse = false;
+    }
     y += b.y1 - b.y0 + short * 0.09;
   }
 }
@@ -232,7 +248,9 @@ cyclorama(principled('Studio', { 'Base Color': BG, Roughness: 0.6, 'Specular IOR
 const shot = P.image_path ? imageMaterial(P.image_path, 0.95) : null;
 // The slab takes the screenshot's proportions, within sane device shapes.
 const screenAspect = Math.min(2.2, Math.max(0.46, shot ? shot.aspect : LANDSCAPE ? 1.5 : 0.62));
-const SCREEN_H = Math.min(3, (LANDSCAPE ? 3.7 : 2.9) / screenAspect);
+// Words need room on the left. Without them the screen has the picture to itself.
+const WORDS = Boolean(P.headline || P.subheadline);
+const SCREEN_H = Math.min(LANDSCAPE ? 3.4 : 3, (LANDSCAPE ? (WORDS ? 5 : 6.2) : 2.9) / screenAspect);
 const SCREEN_W = SCREEN_H * screenAspect;
 const EDGE = 0.07;
 
@@ -294,7 +312,7 @@ const dist = LANDSCAPE ? 8.6 : 9;
 const halfW = HALF * dist * Math.max(1, ASPECT);
 const tilt = 0.06;
 cam.rotation_euler = [Math.PI / 2 - tilt, 0, 0];
-const x = LANDSCAPE ? -0.44 * halfW : 0;
+const x = LANDSCAPE && WORDS ? -0.34 * halfW : 0;
 const z = mid[2] + dist * Math.tan(tilt) + (LANDSCAPE ? 0 : -0.3 * HALF * dist);
 cam.location = [x, -dist, z];
 animate(cam, 'location', 1, [[1, -dist * 1.1], [LAST, -dist]]);

@@ -13,11 +13,12 @@ Psychoscript scenes for Baku (headless Blender 5.3). Verified on `ba 0.6.1 (6f66
 The runner writes one file: a `PARAMS` line, then the template source unchanged.
 
 ```js
-const PARAMS = {"headline":"MEET CRIMSON","subheadline":"Code-driven cinema for DXD","primary_color":"#ff2e4c","accent_color":"#f4f4f8","bg_color":"#0b0b10","image_path":"","width":1920,"height":1080,"fps":30,"frames":90,"samples":32};
+const PARAMS = {"headline":"Crimson by DXD","subheadline":"Powered by Blood","droplet":true,"primary_color":"#ff2e4c","accent_color":"#f4f4f8","bg_color":"#0b0b10","image_path":"","width":1920,"height":1080,"fps":30,"frames":90,"samples":32};
 ```
 
 Every key is optional. Missing or `null` keys use the values above, except that `headline` and `subheadline`
-default to empty (`title_monolith` then sets `MEET CRIMSON`). `image_path` must be absolute; a missing file fails the run.
+default to empty (`title_monolith` then sets `Crimson by DXD`). `droplet` puts a drop in the primary colour after the
+second line; it is off by default. `image_path` must be absolute; a missing file fails the run.
 
 ## Commands
 

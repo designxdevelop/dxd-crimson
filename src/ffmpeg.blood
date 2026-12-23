@@ -7,10 +7,39 @@ priv struct CardRenderConfig {
     pub mode: str,
     pub headline: str,
     pub subheadline: str,
-    pub brand: str,
+    pub droplet: bool,
     pub primary_color: str,
     pub accent_color: str,
     pub bg_color: str,
+    pub font: str,
+    /// A picture in place of the headline: a logo.
+    pub image: str,
+}
+
+/// `mode` is "card", "lower_third" for words on a picture, or "band" for the strip under a page.
+priv fn card_config(p: Project, shot: Shot, mode: str) -> CardRenderConfig {
+    let card = mode == "card"
+    // Turned around: dark words on the brand's color.
+    let loud = card && on_brand_color(shot.template)
+    CardRenderConfig {
+        width: if p.format.width == 0 { 1920 } else { p.format.width },
+        height: if p.format.height == 0 { 1080 } else { p.format.height },
+        mode: mode.clone(),
+        headline: if card { shown_headline(p, shot) } else { shot.headline.clone() },
+        subheadline: shot.subheadline.clone(),
+        droplet: has_droplet(shot),
+        primary_color: p.brand.primary_color.clone(),
+        accent_color: if !loud { p.brand.accent_color.clone() } else if is_dark(p.brand.bg_color) == is_dark(p.brand.primary_color) { p.brand.accent_color.clone() } else { p.brand.bg_color.clone() },
+        bg_color: if loud { p.brand.primary_color.clone() } else { p.brand.bg_color.clone() },
+        font: p.brand.font.clone(),
+        image: if card { shot.image_path.clone() } else { "" },
+    }
+}
+
+/// The words of a clip on a see-through PNG. False when there are none.
+pub fn words_layer(repo_root: str, p: Project, shot: Shot, mode: str, out_png: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if shot.headline.trim().is_empty() && shot.subheadline.trim().is_empty() { return false }
+    try_render_card_png(repo_root, card_config(p, shot, mode), "$out_png.json", out_png)
 }
 
 priv fn sanitize_hex_for_ffmpeg(hex: str, fallback: str) -> str {
@@ -25,18 +54,45 @@ priv fn sanitize_hex_for_ffmpeg(hex: str, fallback: str) -> str {
     }
 }
 
-priv fn ms_to_secs_str(ms: u64) -> str {
-    let safe_ms = if ms == 0 { 1000 } else { ms }
-    let secs = safe_ms / 1000
-    let rem = safe_ms % 1000
-    let frac = if rem < 10 {
-        "00$rem"
-    } else if rem < 100 {
-        "0$rem"
-    } else {
-        "$rem"
+/// Exact seconds for ffmpeg.
+priv fn secs(ms: u64) -> str {
+    "${ms / 1000}.${pad3(ms % 1000)}"
+}
+
+/// Players guess at the colours of untagged video, and the guess turns brand reds salmon.
+/// Everything we encode is converted to BT.709 and says so.
+const TO_709: str = "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p"
+const SILENCE: str = "anullsrc=channel_layout=stereo:sample_rate=48000"
+
+/// Encodes with ffmpeg. `live` sends its progress to our own stdout, for whoever started this process.
+priv fn run_ffmpeg(args: Vec<str>, out_path: str, timeout_s: u64, live: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    let .Some(ffmpeg) = resolve_ffmpeg_bin() else {
+        fail crimson_err("missing_ffmpeg", "ffmpeg is not installed. Get it with: brew install ffmpeg")
     }
-    "$secs.$frac"
+    let cmd = std.sys.command(ffmpeg)
+    for a in ["-hide_banner", "-nostdin", "-v", "error", "-y"] { std.sys.arg(mut cmd, a) }
+    if live {
+        for a in ["-nostats", "-progress", "pipe:1"] { std.sys.arg(mut cmd, a) }
+        cmd.stdout = .Inherit
+    }
+    for a in args { std.sys.arg(mut cmd, a) }
+    for a in [
+        "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-g", "15", "-pix_fmt", "yuv420p",
+        "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart",
+    ] {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.arg(mut cmd, out_path)
+    std.sys.timeout(mut cmd, timeout_s * 1_000_000_000)
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        e => fail crimson_err("exec_failed", "failed running ffmpeg: $e"),
+    }
+    if exit_code_of(out.status) != 0 {
+        fail crimson_err("ffmpeg_error", "ffmpeg could not write $out_path: ${out.stderr.trim()}")
+    }
 }
 
 /// Renders a crisp Retina marketing card or transparent lower-third PNG via macOS CoreText (`osascript`).
@@ -81,89 +137,64 @@ pub fn ffmpeg_render_title_card(
     shot: Shot,
     out_path: str,
 ) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
-    let .Some(ffmpeg) = resolve_ffmpeg_bin() else {
-        fail crimson_err("missing_ffmpeg", "ffmpeg is not installed")
-    }
     let w = if p.format.width == 0 { 1920 } else { p.format.width }
     let h = if p.format.height == 0 { 1080 } else { p.format.height }
     let fps = if p.format.fps == 0 { 30 } else { p.format.fps }
     let dur_ms = if shot.duration_ms == 0 { 2500 } else { shot.duration_ms }
-    let dur_s = ms_to_secs_str(dur_ms)
-    let fade_out_ms = if dur_ms > 450 { dur_ms - 400 } else { 0 }
-    let fade_out_s = ms_to_secs_str(fade_out_ms)
-
-    let headline = if !shot.headline.is_empty() {
-        shot.headline.clone()
-    } else if !shot.name.is_empty() {
-        shot.name.clone()
-    } else {
-        p.brand.name.clone()
-    }
-    let sub = if !shot.subheadline.is_empty() {
-        shot.subheadline.clone()
-    } else {
-        p.brand.tagline.clone()
-    }
+    let frames = std.num.max(1u64, ms_to_nearest_frame(dur_ms, fps))
 
     let card_png = "${out_path}.card.png"
-    let card_cfg = "${out_path}.card.json"
-    let cfg = CardRenderConfig {
-        width: w,
-        height: h,
-        mode: "card",
-        headline: headline.clone(),
-        subheadline: sub.clone(),
-        brand: p.brand.name.clone(),
-        primary_color: p.brand.primary_color.clone(),
-        accent_color: p.brand.accent_color.clone(),
-        bg_color: p.brand.bg_color.clone(),
-    }
+    defer remove_if_exists(card_png)
 
-    if try_render_card_png(repo_root, cfg, card_cfg, card_png) {
-        let vf = "fade=t=in:st=0:d=0.35,fade=t=out:st=${fade_out_s}:d=0.35,format=yuv420p"
-        let args = [
-            "-y",
-            "-loop", "1", "-framerate", "$fps", "-i", card_png.clone(),
-            "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
-            "-vf", vf,
-            "-t", dur_s.clone(),
-            "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "192k", "-shortest",
-            "-movflags", "+faststart",
-            out_path.clone(),
-        ]
-        let out = run_cmd(ffmpeg, args, "", 120)?
-        if exit_code_of(out.status) != 0 {
-            fail crimson_err("ffmpeg_error", "title card encode failed: ${out.stderr}")
-        }
-        return "Rendered CoreText Retina title card ${w}x${h}@${fps}fps (${dur_s}s) -> $out_path"
+    let args: Vec<str> = []
+    let draw = ""
+    if try_render_card_png(repo_root, card_config(p, shot, "card"), "${out_path}.card.json", card_png) {
+        args.append_cloned(["-loop", "1", "-framerate", "$fps", "-i", card_png.clone()])
+    } else {
+        // Without CoreText: a plain brand card, which needs no font support in ffmpeg.
+        let bar_w = w / 6
+        let bar_h = if h / 140 < 6 { 6 } else { h / 140 }
+        args.append_cloned(["-f", "lavfi", "-i", "color=c=${sanitize_hex_for_ffmpeg(p.brand.bg_color, "0x0b0b10")}:s=${w}x${h}:r=${fps}"])
+        draw = "drawbox=x=${(w - bar_w) / 2}:y=${(h - bar_h) / 2}:w=${bar_w}:h=${bar_h}:color=${sanitize_hex_for_ffmpeg(p.brand.primary_color, "0xff2e4c")}:t=fill,"
     }
+    args.append_cloned([
+        "-f", "lavfi", "-i", SILENCE,
+        // Lands on the cut a little too large, settles at once, then keeps drifting closer.
+        "-vf", "${draw}${glide("1+0.03*on/$frames+0.07*exp(-on/${fps}*8)", CENTRE)},$TO_709",
+        "-t", secs(dur_ms),
+    ])
+    run_ffmpeg(args, out_path, 120, false)?
+    "Rendered title card ${w}x${h}@${fps}fps (${secs(dur_ms)}s) -> $out_path"
+}
 
-    // Portable pure-FFmpeg geometric brand card fallback (requires zero libfreetype)
-    let bg = sanitize_hex_for_ffmpeg(p.brand.bg_color, "0x0b0b10")
-    let primary = sanitize_hex_for_ffmpeg(p.brand.primary_color, "0xff2e4c")
-    let bar_w = w / 6
-    let bar_h = if h / 140 < 6 { 6 } else { h / 140 }
-    let bar_x = (w - bar_w) / 2
-    let bar_y = (h - bar_h) / 2
-    let vf = "drawbox=x=${bar_x}:y=${bar_y}:w=${bar_w}:h=${bar_h}:color=${primary}:t=fill,fade=t=in:st=0:d=0.35,fade=t=out:st=${fade_out_s}:d=0.35,format=yuv420p"
+/// A camera move over a still. `zoom` and `x`, the left edge of the view as a part of the width, are
+/// ffmpeg expressions of the frame `on`. perspective places the picture to a fraction of a pixel;
+/// zoompan jumps from pixel to pixel, which makes slow moves shake.
+priv fn glide(zoom: str, x: str) -> str {
+    let (z, l, t) = ("($zoom)", x.replace("Z", "($zoom)"), CENTRE.replace("Z", "($zoom)"))
+    "format=gbrp,perspective=eval=frame:interpolation=cubic:x0='W*($l)':y0='H*($t)':x1='W*($l+1/$z)':y1='H*($t)':x2='W*($l)':y2='H*($t+1/$z)':x3='W*($l+1/$z)':y3='H*($t+1/$z)'"
+}
 
-    let args = [
-        "-y",
-        "-f", "lavfi", "-i", "color=c=${bg}:s=${w}x${h}:r=${fps}:d=${dur_s}",
-        "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
-        "-vf", vf,
-        "-t", dur_s.clone(),
-        "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "192k", "-shortest",
-        "-movflags", "+faststart",
-        out_path.clone(),
-    ]
-    let out = run_cmd(ffmpeg, args, "", 120)?
-    if exit_code_of(out.status) != 0 {
-        fail crimson_err("ffmpeg_error", "title card render failed: ${out.stderr}")
+priv const CENTRE: str = "(1-1/Z)/2"
+
+/// Bakes the way a clip comes in into it. "punch" lands a third too large, snaps to size, blurred the way a
+/// camera would see it, and jumps a little with every beat after that. "flash" does the same out of a burst
+/// of light.
+pub fn ffmpeg_enter(p: Project, shot: Shot, path: str, out_path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    let fps = if p.format.fps == 0 { 30 } else { p.format.fps }
+    // Four moments for every picture; three of them make its blur.
+    let fine = fps * 4
+    let n = fps * 2 / 5
+    let bpm = tempo_of(p)
+    let rest = if bpm > 0.0 { glide("1+0.035*gte((on+$n)/$fps,${60.0 / bpm})*exp(-12*mod((on+$n)/$fps,${60.0 / bpm}))", CENTRE) } else { "format=gbrp" }
+    let chain = if is_scene(shot) { "[0:v]fps=$fps,format=gbrp" } else {
+        "[0:v]fps=$fps,split[a][b];[a]trim=end_frame=$n,setpts=PTS-STARTPTS,fps=$fine,${glide("1+0.35*exp(-on/$fine*22)", CENTRE)},tmix=frames=3,select='eq(mod(n,4),3)',setpts=N/$fps/TB,fps=$fps[a];[b]trim=start_frame=$n,setpts=PTS-STARTPTS,$rest[b];[a][b]concat=n=2:v=1:a=0"
     }
-    "Rendered geometric title card ${w}x${h}@${fps}fps (${dur_s}s) -> $out_path"
+    if entrance(shot) == "flash" {
+        let light = if is_dark(p.brand.bg_color) { p.brand.accent_color.clone() } else { p.brand.bg_color.clone() }
+        chain.push(",fade=t=in:s=0:n=${fps / 6}:color=${sanitize_hex_for_ffmpeg(light, "white")}")
+    }
+    run_ffmpeg(["-i", path.clone(), "-filter_complex", "$chain,$TO_709[v]", "-map", "[v]", "-map", "0:a?"], out_path, 180, false)?
 }
 
 /// Animates a still image (e.g. Gemini image gen) into a Ken Burns motion MP4 clip,
@@ -175,259 +206,395 @@ pub fn ffmpeg_animate_image(
     image_path: str,
     out_path: str,
 ) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
-    let .Some(ffmpeg) = resolve_ffmpeg_bin() else {
-        fail crimson_err("missing_ffmpeg", "ffmpeg is not installed")
-    }
     let w = if p.format.width == 0 { 1920 } else { p.format.width }
     let h = if p.format.height == 0 { 1080 } else { p.format.height }
     let fps = if p.format.fps == 0 { 30 } else { p.format.fps }
     let dur_ms = if shot.duration_ms == 0 { 3000 } else { shot.duration_ms }
-    let dur_s = ms_to_secs_str(dur_ms)
-    let frames = if (dur_ms * fps) / 1000 == 0 { fps } else { (dur_ms * fps) / 1000 }
+    let rounded = ms_to_nearest_frame(dur_ms, fps)
+    let frames = if rounded == 0 { 1 } else { rounded }
 
-    let scale_w = w * 2
-    let scale_h = h * 2
-
-    let zp = if shot.camera_motion == "zoom_out" {
-        "zoompan=z='max(1.18-0.0015*on,1.0)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=${frames}:s=${w}x${h}:fps=${fps}"
-    } else if shot.camera_motion == "pan_left" {
-        "zoompan=z='1.12':x='max(0,(iw-iw/zoom)*(1-on/${frames}))':y='ih/2-(ih/zoom/2)':d=${frames}:s=${w}x${h}:fps=${fps}"
-    } else if shot.camera_motion == "pan_right" {
-        "zoompan=z='1.12':x='min(iw-iw/zoom,(iw-iw/zoom)*(on/${frames}))':y='ih/2-(ih/zoom/2)':d=${frames}:s=${w}x${h}:fps=${fps}"
-    } else if shot.camera_motion == "static" {
-        "zoompan=z='1.0':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=${frames}:s=${w}x${h}:fps=${fps}"
-    } else {
-        "zoompan=z='min(zoom+0.0014,1.16)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=${frames}:s=${w}x${h}:fps=${fps}"
-    }
-
-    let base_vf = "scale=${scale_w}:${scale_h}:force_original_aspect_ratio=increase,crop=${scale_w}:${scale_h},${zp}"
+    // The move always spans the whole clip, however long it is.
+    let part = "on/$frames"
+    let motion = if shot.camera_motion == "zoom_out" { glide("1.14-0.14*$part", CENTRE) }
+        else if shot.camera_motion == "pan_left" { glide("1.12", "(1-1/Z)*(1-$part)") }
+        else if shot.camera_motion == "pan_right" { glide("1.12", "(1-1/Z)*$part") }
+        else if shot.camera_motion == "static" { "null" }
+        else { glide("1+0.14*$part", CENTRE) }
+    // Half as large again as the video, so a picture with the detail for it stays sharp up close.
+    let (big_w, big_h) = (w * 3 / 4 * 2, h * 3 / 4 * 2)
+    let move_vf = "scale=$big_w:$big_h:force_original_aspect_ratio=increase:flags=lanczos,crop=$big_w:$big_h,$motion,scale=$w:$h:flags=area,setsar=1"
 
     // Optional CoreText lower-third transparent PNG overlay
     let lt_png = "${out_path}.lt.png"
-    let lt_cfg = "${out_path}.lt.json"
-    let has_lt = if !shot.headline.is_empty() {
-        let cfg = CardRenderConfig {
-            width: w,
-            height: h,
-            mode: "lower_third",
-            headline: shot.headline.clone(),
-            subheadline: shot.subheadline.clone(),
-            brand: p.brand.name.clone(),
-            primary_color: p.brand.primary_color.clone(),
-            accent_color: p.brand.accent_color.clone(),
-            bg_color: p.brand.bg_color.clone(),
-        }
-        try_render_card_png(repo_root, cfg, lt_cfg, lt_png)
-    } else {
-        false
-    }
     defer remove_if_exists(lt_png)
+    let has_lt = words_layer(repo_root, p, shot, "lower_third", lt_png)
 
-    let out = if has_lt {
-        let fc = "[0:v]${base_vf}[bg];[bg][1:v]overlay=0:0,format=yuv420p[v]"
-        let args = [
-            "-y",
-            "-loop", "1", "-i", image_path.clone(),
-            "-i", lt_png.clone(),
-            "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
-            "-filter_complex", fc,
-            "-map", "[v]", "-map", "2:a:0",
-            "-t", dur_s,
-            "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "192k", "-shortest",
-            "-movflags", "+faststart",
-            out_path.clone(),
-        ]
-        run_cmd(ffmpeg, args, "", 180)?
+    let args: Vec<str> = ["-loop", "1", "-framerate", "$fps", "-i", image_path.clone(), "-f", "lavfi", "-i", SILENCE]
+    if has_lt {
+        args.append_cloned(["-i", lt_png.clone(), "-filter_complex", "[0:v]${move_vf}[bg];[bg][2:v]overlay=0:0:format=auto,$TO_709[v]"])
     } else {
-        let vf = "${base_vf},format=yuv420p"
-        let args = [
-            "-y",
-            "-loop", "1", "-i", image_path.clone(),
-            "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
-            "-vf", vf,
-            "-t", dur_s,
-            "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "192k", "-shortest",
-            "-movflags", "+faststart",
-            out_path.clone(),
-        ]
-        run_cmd(ffmpeg, args, "", 180)?
+        args.append_cloned(["-filter_complex", "[0:v]${move_vf},$TO_709[v]"])
     }
-
-    if exit_code_of(out.status) != 0 {
-        fail crimson_err("ffmpeg_error", "image animation failed: ${out.stderr}")
-    }
+    args.append_cloned(["-map", "[v]", "-map", "1:a:0", "-t", secs(dur_ms)])
+    run_ffmpeg(args, out_path, 180, false)?
     "Animated still ($image_path) with ${shot.camera_motion} -> $out_path"
 }
 
-/// Normalizes any video clip to match project format (resolution, fps, yuv420p, 48kHz stereo audio).
-pub fn ffmpeg_normalize_clip(
-    p: Project,
-    in_path: str,
-    dur_ms: u64,
-    out_path: str,
-) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
-    let .Some(ffmpeg) = resolve_ffmpeg_bin() else {
-        fail crimson_err("missing_ffmpeg", "ffmpeg is not installed")
-    }
-    let w = if p.format.width == 0 { 1920 } else { p.format.width }
-    let h = if p.format.height == 0 { 1080 } else { p.format.height }
-    let fps = if p.format.fps == 0 { 30 } else { p.format.fps }
-    let dur_s = ms_to_secs_str(dur_ms)
-    let vf = "scale=${w}:${h}:force_original_aspect_ratio=increase,crop=${w}:${h},fps=${fps},format=yuv420p"
+@derive(std.Json)
+priv struct ProbeDisposition { pub attached_pic: u64 = 0 }
 
-    let args = [
-        "-y",
-        "-i", in_path.clone(),
-        "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
-        "-vf", vf,
-        "-map", "0:v:0",
-        "-map", "0:a:0?",
-        "-map", "1:a:0",
-        "-t", dur_s,
-        "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2", "-shortest",
-        "-movflags", "+faststart",
-        out_path.clone(),
-    ]
-    let out = run_cmd(ffmpeg, args, "", 180)?
-    if exit_code_of(out.status) != 0 {
-        fail crimson_err("ffmpeg_error", "clip normalization failed for $in_path: ${out.stderr}")
-    }
-    "Normalized $in_path -> $out_path"
+@derive(std.Json)
+priv struct ProbeStream {
+    pub codec_type: str = "",
+    pub duration: str = "",
+    pub color_space: str = "",
+    pub color_transfer: str = "",
+    pub disposition: ProbeDisposition = ProbeDisposition {},
 }
 
-/// Generates a 3x2 visual contact sheet PNG from an MP4 video.
-pub fn ffmpeg_contact_sheet(video_path: str, out_png: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
-    let .Some(ffmpeg) = resolve_ffmpeg_bin() else {
-        fail crimson_err("missing_ffmpeg", "ffmpeg is not installed")
-    }
-    let args = [
-        "-y",
-        "-i", video_path.clone(),
-        "-vf", "fps=1,scale=480:-1,tile=3x2:padding=8:margin=8:color=0x0b0b10",
-        "-frames:v", "1",
-        out_png.clone(),
-    ]
-    let out = run_cmd(ffmpeg, args, "", 60)?
-    if exit_code_of(out.status) != 0 {
-        let fb_args = [
-            "-y",
-            "-i", video_path.clone(),
-            "-vf", "scale=640:-1",
-            "-frames:v", "1",
-            out_png.clone(),
-        ]
-        let fb = run_cmd(ffmpeg, fb_args, "", 60)?
-        if exit_code_of(fb.status) != 0 {
-            fail crimson_err("ffmpeg_error", "contact sheet failed: ${fb.stderr}")
+@derive(std.Json)
+priv struct ProbeFormat { pub duration: str = "" }
+
+@derive(std.Json)
+priv struct ProbeReport {
+    pub streams: Vec<ProbeStream> = [],
+    pub format: ProbeFormat = ProbeFormat {},
+}
+
+@derive(std.Eq, std.Show)
+pub struct MediaInfo {
+    /// 0 for a still image.
+    pub ms: u64 = 0,
+    pub video: bool = false,
+    pub audio: bool = false,
+    /// Says which colour matrix it uses.
+    pub tagged: bool = false,
+    pub hdr: bool = false,
+}
+
+priv fn read_probe(json: str) -> Option<MediaInfo> {
+    let report = try { std.json.decode<ProbeReport>(json)? } catch { _ => return .None }
+    let info = MediaInfo {}
+    let length = report.format.duration.clone()
+    for s in report.streams {
+        if s.codec_type == "audio" { info.audio = true }
+        // Cover art in a music file is not video.
+        if s.codec_type == "video" && s.disposition.attached_pic == 0 && !info.video {
+            info.video = true
+            info.tagged = !s.color_space.is_empty() && s.color_space != "unknown"
+            info.hdr = s.color_transfer == "arib-std-b67" || s.color_transfer == "smpte2084"
+            if !s.duration.is_empty() { length = s.duration.clone() }
         }
     }
-    "Generated contact sheet -> $out_png"
+    if !info.video && !info.audio { return .None }
+    let seconds = try { std.num.parse_f64(length)? } catch { _ => 0.0 }
+    info.ms = std.f64.floor(seconds * 1000.0 + 0.5).to_u64()
+    .Some(info)
 }
 
-/// Assembles all rendered shots in a project into a master MP4 + contact sheet.
+/// What a media file holds and how long it runs. None when it is missing or unreadable.
+pub fn probe_media(path: str) -> Option<MediaInfo> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(ffmpeg) = resolve_ffmpeg_bin() else { return .None }
+    let ffprobe = std.path.join(std.path.parent(ffmpeg) ?? "", "ffprobe")
+    let out = try {
+        run_cmd(ffprobe, [
+            "-v", "error", "-of", "json",
+            "-show_entries", "stream=codec_type,duration,color_space,color_transfer:stream_disposition=attached_pic:format=duration",
+            path.clone(),
+        ], "", 20)?
+    } catch {
+        CrimsonError { .. } => return .None,
+    }
+    if exit_code_of(out.status) != 0 { return .None }
+    read_probe(out.stdout)
+}
+
+/// Fills in how long each clip's media is. A sound with no length yet plays to the end of its file.
+pub fn resolve_media_lengths(mut p: Project) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    for ix in 0..p.shots.len() {
+        if p.shots[ix].source_ms == 0 && !p.shots[ix].video_path.is_empty() {
+            if probe_media(p.shots[ix].video_path) is .Some(m) { p.shots[ix].source_ms = m.ms }
+        }
+    }
+    for ix in 0..p.audio_clips.len() {
+        if p.audio_clips[ix].source_ms == 0 && !p.audio_clips[ix].path.is_empty() {
+            if probe_media(p.audio_clips[ix].path) is .Some(m) { p.audio_clips[ix].source_ms = m.ms }
+        }
+        let c = p.audio_clips[ix]
+        if c.duration_ms == 0 && c.source_ms > c.trim_in_ms {
+            p.audio_clips[ix].duration_ms = c.source_ms - c.trim_in_ms
+        }
+    }
+}
+
+/// A point on a clip's gain curve: straight lines in between, timeline clock.
+@derive(std.Json)
+pub struct GainPoint {
+    pub ms: u64,
+    pub gain: f64,
+}
+
+/// 0 up to `from`, 1 from `to` on, a straight line between.
+priv fn ramp(t: u64, from: u64, to: u64) -> f64 {
+    if t >= to { 1.0 } else if t <= from { 0.0 } else { (t - from).to_f64() / (to - from).to_f64() }
+}
+
+/// Volume, fades and ducking for one voice or music clip. The viewer and the export both play this
+/// curve, which is why they sound the same. Empty when the clip makes no sound.
+pub fn audio_envelope(p: Project, ix: u64, total_ms: u64) -> Vec<GainPoint> {
+    let c = p.audio_clips[ix]
+    let start = c.start_ms
+    let end = if start + c.duration_ms > total_ms { total_ms } else { start + c.duration_ms }
+    if c.path.is_empty() || c.volume == 0 || end <= start { return [] }
+    let music = c.track != "voice"
+    let half = (end - start) / 2
+    let fade_in = if !music { 10 } else { 30 }
+    let fade_out = if !music { 10 } else { 1200 }
+    if fade_in > half { fade_in = half }
+    if fade_out > half { fade_out = half }
+
+    let at: Vec<u64> = [start, start + fade_in, end - fade_out, end]
+    let voices: Vec<(u64, u64)> = []
+    if music {
+        for v in p.audio_clips {
+            if v.track == "voice" && !v.path.is_empty() && v.volume > 0 && v.duration_ms > 0 {
+                voices.push((v.start_ms, v.start_ms + v.duration_ms))
+            }
+        }
+    }
+    for (a, b) in voices {
+        for t in [if a > 200 { a - 200 } else { 0 }, a, b, b + 250] {
+            if t > start && t < end { at.push(t) }
+        }
+    }
+    at.sort()
+    at.dedup()
+
+    let out: Vec<GainPoint> = []
+    for t in at {
+        let gain = std.f64.min(ramp(t, start, start + fade_in), 1.0 - ramp(t, end - fade_out, end))
+        if t == end { gain = 0.0 }
+        let duck = 1.0
+        for (a, b) in voices {
+            // Down to 30% over 200 ms before the voice, back up over 250 ms after it: soon enough for a drop.
+            let speaking = ramp(t, if a > 200 { a - 200 } else { 0 }, a) - ramp(t, b, b + 250)
+            duck = std.f64.min(duck, 1.0 - 0.7 * speaking)
+        }
+        out.push(GainPoint { ms: t, gain: gain * duck * c.volume.to_f64() / 100.0 })
+    }
+    out
+}
+
+/// The curve as an ffmpeg volume expression. A flat sum: nested conditions hit its depth limit.
+priv fn gain_expr(points: Vec<GainPoint>) -> str {
+    let e = "${points[0].gain}"
+    for i in 1..points.len() {
+        let a = points[i - 1]
+        let b = points[i]
+        if a.gain == b.gain { continue }
+        let slope = (b.gain - a.gain) * 1000.0 / (b.ms - a.ms).to_f64()
+        e.push("+(${slope})*clip(t-${secs(a.ms)},0,${secs(b.ms - a.ms)})")
+    }
+    e
+}
+
+/// One clip on the video track, ready to cut.
+priv struct Cut {
+    path: str,
+    info: MediaInfo,
+    trim_ms: u64,
+    frames: u64,
+    volume: u64,
+}
+
+/// Every clip cut to its exact frame count and every sound on its gain curve, in one pass.
+priv fn export_args(p: Project, cuts: Vec<Cut>, total_ms: u64) -> Vec<str> {
+    let (w, h, fps) = (p.format.width, p.format.height, p.format.fps)
+    let args: Vec<str> = []
+    let g = std.bytes.Bytes.new()
+    let joined = ""
+    let at: u64 = 0
+    for i in 0..cuts.len() {
+        let c = cuts[i]
+        // Without accurate seek the frame under the in point survives, so the cut starts on it.
+        if c.trim_ms > 0 { args.append_cloned(["-noaccurate_seek", "-ss", secs(c.trim_ms)]) }
+        args.append_cloned(["-i", c.path.clone()])
+
+        let assume = if c.info.tagged { "" } else { "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709," }
+        let hdr = if c.info.hdr { ":out_primaries=bt709:out_transfer=bt709" } else { "" }
+        g.push_str("[$i:v:0]${assume}fps=fps=${fps}:round=up:start_time=0,scale=${w}:${h}:force_original_aspect_ratio=increase:out_color_matrix=bt709:out_range=tv${hdr},crop=${w}:${h},setsar=1,format=yuv420p,tpad=stop_mode=clone:stop=-1,trim=end_frame=${c.frames},setpts=PTS-STARTPTS[v$i];")
+
+        // Sample counts come from the running total, so rounding never adds up.
+        let samples = (at + c.frames) * 48000 / fps - at * 48000 / fps
+        if c.info.audio && c.volume > 0 {
+            g.push_str("[$i:a:0]atrim=start=0,aresample=48000:async=1:first_pts=0,aformat=sample_fmts=fltp:channel_layouts=stereo,apad,volume=${c.volume.to_f64() / 100.0},atrim=end_sample=${samples},asetpts=PTS-STARTPTS[a$i];")
+        } else {
+            g.push_str("$SILENCE,aformat=sample_fmts=fltp,atrim=end_sample=${samples}[a$i];")
+        }
+        joined.push("[v$i][a$i]")
+        at += c.frames
+    }
+    g.push_str("${joined}concat=n=${cuts.len()}:v=1:a=1[v][clips]")
+
+    let mix = "[clips]"
+    let voices: u64 = 1
+    for ix in 0..p.audio_clips.len() {
+        let c = p.audio_clips[ix]
+        let env = audio_envelope(p, ix, total_ms)
+        if env.is_empty() { continue }
+        let input = cuts.len() + voices - 1
+        args.append_cloned(["-ss", secs(c.trim_in_ms), "-t", secs(env[env.len() - 1].ms - c.start_ms), "-i", c.path.clone()])
+        g.push_str(";[$input:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,adelay=${c.start_ms}:all=1,asetnsamples=n=256,volume=eval=frame:volume='${gain_expr(env)}'[m$ix]")
+        mix.push("[m$ix]")
+        voices += 1
+    }
+    if voices > 1 {
+        g.push_str(";${mix}amix=inputs=${voices}:duration=first:normalize=0,alimiter=limit=0.84:level=0:latency=1[out]")
+    } else {
+        g.push_str(";[clips]anull[out]")
+    }
+    args.append_cloned(["-filter_complex", bytes_to_str_lossy(move g), "-map", "[v]", "-map", "[out]"])
+    args
+}
+
+/// Six frames spread over the whole video, as one PNG.
+pub fn ffmpeg_contact_sheet(video_path: str, frames: u64, out_png: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    let .Some(ffmpeg) = resolve_ffmpeg_bin() else {
+        fail crimson_err("missing_ffmpeg", "ffmpeg is not installed")
+    }
+    let step = if frames < 6 { 1 } else { frames / 6 }
+    let out = run_cmd(ffmpeg, [
+        "-v", "error", "-y", "-i", video_path.clone(),
+        "-vf", "select='not(mod(n-${step / 2},${step}))',scale=480:-2,tile=3x2:padding=8:margin=8:color=0x0b0b10",
+        "-frames:v", "1", out_png.clone(),
+    ], "", 120)?
+    if exit_code_of(out.status) != 0 {
+        fail crimson_err("ffmpeg_error", "contact sheet failed: ${out.stderr.trim()}")
+    }
+}
+
+/// Cuts the timeline into one MP4 and a contact sheet. Files only: saving the project is the caller's.
+pub fn export_media(
+    root: str,
+    repo_root: str,
+    p: Project,
+    aspect_override: str,
+    live: bool,
+) -> (Exports, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    if p.shots.is_empty() {
+        fail crimson_err("no_shots", "project '${p.id}' has no shots to assemble")
+    }
+    ensure_project_dirs(root, p.id)?
+    let renders_dir = project_subdir(root, p.id, "renders")?
+    let exports_dir = project_subdir(root, p.id, "exports")?
+
+    let cut = p.clone()
+    let ratio = if aspect_override.is_empty() { p.format.aspect.clone() } else { aspect_override.clone() }
+    if !aspect_override.is_empty() || p.format.width == 0 || p.format.height == 0 {
+        cut.format = format_for_aspect(ratio, p.format.fps)
+    }
+    let tl = compute_timeline(cut)
+    cut.format.fps = tl.fps
+    resolve_media_lengths(mut cut)
+
+    let log = std.bytes.Bytes.new()
+    let made: Vec<str> = []
+    let cuts: Vec<Cut> = []
+    for i in 0..cut.shots.len() {
+        let s = cut.shots[i]
+        let frames = tl.shots[i].frames
+        if frames == 0 { continue }
+        if !s.video_path.is_empty() && probe_media(s.video_path) is .Some(info) {
+            if info.video {
+                cuts.push(Cut { path: s.video_path.clone(), info: info.clone(), trim_ms: s.trim_in_ms, frames, volume: s.volume })
+                continue
+            }
+        }
+        // Nothing rendered yet: the still if there is one, a title card if not.
+        let stand_in = std.path.join(renders_dir, "${s.id}-stand-in.mp4")
+        let has_img = !s.image_path.is_empty() && (try { std.sys.Fs.exists(s.image_path)? } catch { std.sys.IoError { .. } => false })
+        if has_img {
+            let _ = ffmpeg_animate_image(repo_root, cut, s, s.image_path, stand_in)?
+        } else {
+            let _ = ffmpeg_render_title_card(repo_root, cut, s, stand_in)?
+        }
+        log.push_str("${s.name}: not rendered, used a ${if has_img { "still" } else { "title card" }} in its place\n")
+        cuts.push(Cut { path: stand_in.clone(), info: MediaInfo { video: true, tagged: true }, trim_ms: 0, frames, volume: 100 })
+        made.push(stand_in)
+    }
+    for ix in 0..cut.audio_clips.len() {
+        let c = cut.audio_clips[ix]
+        let there = !c.path.is_empty() && (try { std.sys.Fs.exists(c.path)? } catch { std.sys.IoError { .. } => false })
+        if !there {
+            if !c.path.is_empty() { log.push_str("${c.name}: ${c.path} is missing, left out\n") }
+            cut.audio_clips[ix].path = ""
+        }
+    }
+
+    let suffix = if aspect_override.is_empty() { "master" } else { aspect_override.replace(":", "x") }
+    let master = std.path.join(exports_dir, "${p.id}-${suffix}.mp4")
+    // Written beside and moved into place, so a cancelled export leaves the last good one alone.
+    let part = std.path.join(exports_dir, "${p.id}-${suffix}.part.mp4")
+    defer {
+        remove_if_exists(part)
+        for path in made.clone() { remove_if_exists(path) }
+    }
+    run_ffmpeg(export_args(cut, cuts, tl.total_ms), part, 3600, live)?
+    try { std.sys.Fs.rename(part, master)? } catch { e => fail crimson_err("fs_error", "failed finishing $master: $e") }
+    log.push_str("Exported ${tl.total_frames} frames (${tl.timecode}) -> $master\n")
+
+    let sheet = std.path.join(exports_dir, "${p.id}-contact-sheet.png")
+    try {
+        ffmpeg_contact_sheet(master, tl.total_frames, sheet)?
+    } catch {
+        CrimsonError { message, .. } => log.push_str("$message\n"),
+    }
+    let done = p.exports.clone()
+    done.master_mp4 = master
+    done.contact_sheet = sheet
+    (done, bytes_to_str_lossy(move log))
+}
+
+/// Exports the master MP4 + contact sheet and saves where they are in the project.
 pub fn ffmpeg_assemble_project(
     root: str,
     repo_root: str,
     move p: Project,
     aspect_override: str,
 ) -> (Project, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
-    let .Some(ffmpeg) = resolve_ffmpeg_bin() else {
-        fail crimson_err("missing_ffmpeg", "ffmpeg is not installed")
-    }
-    ensure_project_dirs(root, p.id)?
-    let renders_dir = project_subdir(root, p.id, "renders")?
-    let exports_dir = project_subdir(root, p.id, "exports")?
-
-    let target_p = p
-    if !aspect_override.is_empty() {
-        target_p.format = format_for_aspect(aspect_override, p.format.fps)
-    }
-
-    let normalized: Vec<str> = []
-    let log = std.bytes.Bytes.new()
-    for shot in target_p.shots {
-        let norm_path = std.path.join(renders_dir, "${shot.id}-norm.mp4")
-        let has_vid = !shot.video_path.is_empty() && (try { std.sys.Fs.exists(shot.video_path)? } catch { std.sys.IoError { .. } => false })
-        let has_img = !shot.image_path.is_empty() && (try { std.sys.Fs.exists(shot.image_path)? } catch { std.sys.IoError { .. } => false })
-
-        if has_vid {
-            let msg = ffmpeg_normalize_clip(target_p, shot.video_path, shot.duration_ms, norm_path)?
-            log.push_str("$msg\n")
-            normalized.push(norm_path)
-        } else if has_img {
-            let msg = ffmpeg_animate_image(repo_root, target_p, shot, shot.image_path, norm_path)?
-            log.push_str("$msg\n")
-            normalized.push(norm_path)
-        } else {
-            let msg = ffmpeg_render_title_card(repo_root, target_p, shot, norm_path)?
-            log.push_str("[auto-card] $msg\n")
-            normalized.push(norm_path)
-        }
-    }
-
-    if normalized.is_empty() {
-        fail crimson_err("no_shots", "project '${p.id}' has no shots to assemble")
-    }
-
-    let concat_list_path = std.path.join(renders_dir, "concat-list.txt")
-    let list_buf = std.bytes.Bytes.new()
-    for clip in normalized {
-        let escaped = clip.replace("'", "'\\''")
-        list_buf.push_str("file '$escaped'\n")
-    }
-    let list_text = bytes_to_str_lossy(move list_buf)
-    try {
-        std.sys.write_text(concat_list_path, list_text)?
-    } catch {
-        e => fail crimson_err("fs_error", "failed writing concat list: $e"),
-    }
-
-    let suffix = if aspect_override.is_empty() { "master" } else { aspect_override.replace(":", "x") }
-    let master_path = std.path.join(exports_dir, "${p.id}-${suffix}.mp4")
-
-    let has_audio = !p.audio_track.is_empty() && (try { std.sys.Fs.exists(p.audio_track)? } catch { std.sys.IoError { .. } => false })
-    let args: Vec<str> = if has_audio {
-        [
-            "-y",
-            "-f", "concat", "-safe", "0", "-i", concat_list_path,
-            "-i", p.audio_track.clone(),
-            "-map", "0:v:0", "-map", "1:a:0",
-            "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "192k", "-shortest",
-            "-movflags", "+faststart",
-            master_path.clone(),
-        ]
-    } else {
-        [
-            "-y",
-            "-f", "concat", "-safe", "0", "-i", concat_list_path,
-            "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "192k",
-            "-movflags", "+faststart",
-            master_path.clone(),
-        ]
-    }
-
-    let out = run_cmd(ffmpeg, args, "", 300)?
-    if exit_code_of(out.status) != 0 {
-        fail crimson_err("ffmpeg_error", "assembly failed: ${out.stderr}")
-    }
-    log.push_str("Assembled master MP4 -> $master_path\n")
-
-    let sheet_path = std.path.join(exports_dir, "${p.id}-contact-sheet.png")
-    let sheet_msg = try {
-        ffmpeg_contact_sheet(master_path, sheet_path)?
-    } catch {
-        CrimsonError { message, .. } => "contact sheet warning: $message",
-    }
-    log.push_str("$sheet_msg\n")
-
-    p.exports.master_mp4 = master_path
-    p.exports.contact_sheet = sheet_path
+    let (exports, log) = export_media(root, repo_root, p, aspect_override, false)?
+    p.exports = move exports
     let saved = save_project(root, move p)?
-    let log_str = bytes_to_str_lossy(move log)
-    (move saved, log_str)
+    (move saved, log)
+}
+
+test "probe reads length, sound and colour" {
+    let clip = read_probe("{\"streams\":[{\"codec_type\":\"video\",\"duration\":\"2.500000\",\"color_space\":\"bt709\",\"disposition\":{\"attached_pic\":0}},{\"codec_type\":\"audio\",\"duration\":\"2.6\"}],\"format\":{\"duration\":\"2.600000\"}}")
+    assert clip == .Some(MediaInfo { ms: 2500, video: true, audio: true, tagged: true })
+    let song = read_probe("{\"streams\":[{\"codec_type\":\"audio\"},{\"codec_type\":\"video\",\"disposition\":{\"attached_pic\":1}}],\"format\":{\"duration\":\"61.25\"}}")
+    assert song == .Some(MediaInfo { ms: 61250, audio: true })
+    let still = read_probe("{\"streams\":[{\"codec_type\":\"video\"}],\"format\":{}}")
+    assert still == .Some(MediaInfo { video: true })
+    assert read_probe("{}") == .None
+}
+
+test "music fades out with the video and ducks under a voice" {
+    let p = Project {
+        id: "t",
+        name: "t",
+        audio_clips: [
+            AudioClip { id: "m", path: "/m.mp3", duration_ms: 60000, volume: 50 },
+            AudioClip { id: "v", track: "voice", path: "/v.wav", start_ms: 2000, duration_ms: 1000 },
+            AudioClip { id: "off", path: "/x.mp3", duration_ms: 1000, volume: 0 },
+        ],
+    }
+    let e = audio_envelope(p, 0, 10000)
+    let at: Vec<u64> = e.map(|g| g.ms)
+    assert at == [0, 30, 1800, 2000, 3000, 3250, 8800, 10000]
+    assert e[0].gain == 0.0 && e[2].gain == 0.5 && e[7].gain == 0.0
+    assert std.f64.round(e[3].gain * 1000.0) == 150.0 && std.f64.round(e[4].gain * 1000.0) == 150.0
+    assert e[5].gain == 0.5
+    // A voice is never ducked, and a muted clip makes no sound at all.
+    assert audio_envelope(p, 1, 10000)[1].gain == 1.0
+    assert audio_envelope(p, 2, 10000).is_empty()
 }

@@ -1,0 +1,348 @@
+namespace dxd_crimson
+
+/// Gemini's prebuilt voices and how each one sounds.
+pub const VOICES: [(str, str); 30] = [
+    ("Kore", "firm"), ("Puck", "upbeat"), ("Charon", "informative"), ("Zephyr", "bright"), ("Fenrir", "excitable"),
+    ("Leda", "youthful"), ("Orus", "firm"), ("Aoede", "breezy"), ("Callirrhoe", "easy-going"), ("Autonoe", "bright"),
+    ("Enceladus", "breathy"), ("Iapetus", "clear"), ("Umbriel", "easy-going"), ("Algieba", "smooth"), ("Despina", "smooth"),
+    ("Erinome", "clear"), ("Algenib", "gravelly"), ("Rasalgethi", "informative"), ("Laomedeia", "upbeat"), ("Achernar", "soft"),
+    ("Alnilam", "firm"), ("Schedar", "even"), ("Gacrux", "mature"), ("Pulcherrima", "forward"), ("Achird", "friendly"),
+    ("Zubenelgenubi", "casual"), ("Vindemiatrix", "gentle"), ("Sadachbia", "lively"), ("Sadaltager", "knowledgeable"), ("Sulafat", "warm"),
+]
+
+/// The first few words, for naming a clip after what it says.
+pub fn short_title(text: str, fallback: str) -> str {
+    let out = ""
+    for word in text.split_whitespace() {
+        if out.len() + word.len() > 28 { break }
+        if !out.is_empty() { out.push(" ") }
+        out.push(word)
+    }
+    while out.ends_with(",") || out.ends_with(".") || out.ends_with(";") || out.ends_with(":") { out = out[0..out.len() - 1].clone() }
+    if out.is_empty() { fallback.clone() } else { out }
+}
+
+/// The tempo a brief names, like "128 BPM".
+pub fn bpm_in(text: str) -> Option<f64> {
+    let last = ""
+    for word in std.text.lower(text).split_whitespace() {
+        let w = std.text.trim_matches(word, "()[].,;:")
+        let number = if w == "bpm" { last.clone() } else if w.ends_with("bpm") { w[0..w.len() - 3].clone() } else { "" }
+        if (try std.num.parse_f64(number)) is .Ok(n) && n >= 40.0 && n <= 240.0 { return .Some(n) }
+        last = w
+    }
+    .None
+}
+
+/// The tempo of the video's music, 0 when its brief does not say.
+pub fn tempo_of(p: Project) -> f64 {
+    for c in p.audio_clips {
+        if c.track != "voice" && bpm_in(c.prompt) is .Some(n) { return n }
+    }
+    0.0
+}
+
+/// What the music does from a moment of the video on. In a brief that is a line which begins with the
+/// time: "0:03.75 Drop: full kick and bass".
+@derive(std.Eq, std.Show)
+pub struct Cue { pub ms: u64, pub text: str }
+
+pub fn cue_line(ms: u64, text: str) -> str {
+    let part = if ms % 1000 == 0 { "" } else { ".${pad3(ms % 1000)}" }
+    "${ms / 60000}:${pad2(ms / 1000 % 60)}$part $text"
+}
+
+/// A brief taken apart: what holds for the whole track, and its cues.
+priv fn cues_in(brief: str) -> (str, Vec<Cue>) {
+    let (rest, cues): (str, Vec<Cue>) = ("", [])
+    for line in brief.split("\n") {
+        let l = line.trim()
+        let head = l.split(" ")[0].clone()
+        let clock = head.split(":")
+        let at: Option<u64> = if clock.len() != 2 { .None } else {
+            try { .Some(std.num.parse_u64(clock[0])? * 60000 + std.f64.round(std.num.parse_f64(clock[1])? * 1000.0).to_u64()) } catch { _ => .None }
+        }
+        if at is .Some(ms) { cues.push(Cue { ms, text: l[head.len()..l.len()].trim() }) } else if !l.is_empty() { rest.push("$l\n") }
+    }
+    (rest.trim(), cues)
+}
+
+/// Whether a cue is a `what`. It is called what stands before its colon: "Break: the bass drops out" is no drop.
+priv fn is_cue(text: str, what: str) -> bool { std.text.lower(text.split(":")[0]).contains(what) }
+
+/// When the brief first has a `what`, after the very beginning.
+priv fn cue_of(brief: str, what: str) -> Option<u64> {
+    for c in cues_in(brief).1 {
+        if c.ms > 0 && is_cue(c.text, what) { return .Some(c.ms) }
+    }
+    .None
+}
+
+/// The brief in the form Lyria reads structure in, and how much earlier than the video the track begins.
+/// A build-up needs a run-up, and Lyria counts in whole seconds: the drop gets one of its own.
+priv fn composer_brief(brief: str, length_ms: u64) -> (str, u64, u64) {
+    let (rest, cues) = cues_in(brief)
+    let lead = if cue_of(brief, "drop") is .Some(ms) { (ms + 4999) / 1000 * 1000 - ms } else { 0 }
+    let secs = std.num.min(300u64, std.num.max(45u64, (length_ms + lead + 999) / 1000))
+    let out = rest
+    for i in 0..cues.len() {
+        let from = if i == 0 { 0 } else { (cues[i].ms + lead + 500) / 1000 }
+        let to = if i + 1 < cues.len() { (cues[i + 1].ms + lead + 500) / 1000 } else { secs }
+        if to > from { out.push("\n[${from / 60}:${pad2(from % 60)} - ${to / 60}:${pad2(to % 60)}] ${cues[i].text}") }
+    }
+    out.push("\nAbout $secs seconds long. Instrumental only, no vocals.")
+    (out, lead, secs)
+}
+
+/// How loud the bass of a track is, 200 times a second. Empty when it cannot be read.
+priv fn bass_of(path: str, scratch: str) -> Vec<f64> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(ffmpeg) = resolve_ffmpeg_bin() else { return [] }
+    defer remove_if_exists(scratch)
+    let raw = try {
+        let _ = run_cmd(ffmpeg, [
+            "-v", "error", "-y", "-i", path.clone(),
+            "-af", "aformat=channel_layouts=mono,lowpass=f=130:p=2,lowpass=f=130:p=2,aeval=abs(val(0)),aresample=$RATE",
+            "-c:a", "pcm_s16le", "-f", "s16le", scratch.clone(),
+        ], "", 60)?
+        std.sys.Fs.read(scratch)?
+    } catch { _ => return [] }
+    let low: Vec<f64> = []
+    for i in 0..raw.len() / 2 {
+        let v = std.bytes.load_u16_le(raw, i * 2)
+        low.push(if v < 32768u16 { v.to_f64() } else { 0.0 })
+    }
+    low
+}
+
+priv const RATE: u64 = 200
+/// The low-pass hears a kick this many milliseconds after it starts.
+priv const LATE_MS: f64 = 26.0
+
+priv fn slot(t: f64) -> u64 { std.f64.round(t).to_u64() }
+priv fn slot_ms(t: f64) -> f64 { std.f64.max(0.0, std.f64.round(t * 1000.0 / RATE.to_f64() - LATE_MS)) }
+
+priv fn mean_of(low: Vec<f64>, from: f64, to: f64) -> f64 {
+    let sum: f64 = 0.0
+    for i in slot(from)..slot(to) { sum += low[i] }
+    sum / (to - from)
+}
+
+/// The beat of a track: its first kick and the way to the next, in slots of the bass curve.
+priv struct Grid { first: f64, step: f64 }
+
+/// Kicks are where the bass jumps up. The beat is the grid that meets the most of them.
+// ponytail: takes the tempo at its word. Lyria kept 128 BPM to the hundredth; measure it too if a model drifts.
+priv fn grid_of(low: Vec<f64>, bpm: f64) -> Option<Grid> {
+    let step = RATE.to_f64() * 60.0 / bpm
+    if low.len().to_f64() < step * 16.0 { return .None }
+    let (first, best): (f64, f64) = (0.0, -1.0)
+    for phase in 0..slot(step) {
+        let (sum, t): (f64, f64) = (0.0, phase.to_f64())
+        while slot(t) + 3 < low.len() {
+            if slot(t) >= 3 { sum += std.f64.max(0.0, low[slot(t) + 3] - low[slot(t) - 3]) }
+            t += step
+        }
+        if sum > best { best = sum; first = phase.to_f64() }
+    }
+    .Some(Grid { first, step })
+}
+
+/// The beat at most `reach` milliseconds from `near_ms` after which there is most more bass than before.
+priv fn drop_of(low: Vec<f64>, g: Grid, near_ms: f64, reach: f64, after: f64) -> Option<f64> {
+    let (found, jump, t): (Option<f64>, f64, f64) = (.None, 0.0, g.first)
+    while t + g.step * 8.0 < low.len().to_f64() {
+        if t >= after && t >= g.step * 4.0 && std.f64.abs(slot_ms(t) - near_ms) <= reach {
+            let more = mean_of(low, t, t + g.step * 8.0) - mean_of(low, t - g.step * 4.0, t)
+            if more > jump { jump = more; found = .Some(t) }
+        }
+        t += g.step
+    }
+    found
+}
+
+/// The last loud beat, when the track rings out after it instead of just stopping.
+priv fn last_hit(low: Vec<f64>, g: Grid, drop: f64) -> Option<f64> {
+    let loud = mean_of(low, drop, drop + g.step * 8.0) * 0.4
+    let (found, t): (Option<f64>, f64) = (.None, drop)
+    while t + g.step < low.len().to_f64() {
+        if mean_of(low, t, t + g.step) >= loud { found = .Some(t) }
+        t += g.step
+    }
+    if found is .Some(hit) && hit + g.step * 4.0 < low.len().to_f64() { found } else { .None }
+}
+
+/// From `at` on, the video plays the track from `from` on. Both in milliseconds.
+@derive(Copy, std.Eq, std.Show)
+priv struct Piece { at: f64, from: f64 }
+
+/// Which parts of a track the video plays, so that the drops and the last hit of the one land on those of the
+/// other. What is too much is left out where the music changes anyway: before the break and before the last hit.
+priv fn pieces_of(low: Vec<f64>, g: Grid, cues: Vec<Cue>, lead: u64) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let (first, drop): (f64, f64) = (0.0, 0.0)
+    for i in 0..cues.len() {
+        let at = cues[i].ms.to_f64()
+        if at == 0.0 { continue }
+        if out.is_empty() {
+            if !is_cue(cues[i].text, "drop") { continue }
+            let .Some(t) = drop_of(low, g, at + lead.to_f64(), 4000.0, 0.0) else { break }
+            if slot_ms(t) < at { break }
+            first = t
+            drop = t
+            out.push(Piece { at: 0.0, from: slot_ms(t) - at })
+            continue
+        }
+        let now = out[out.len() - 1]
+        let next = now
+        if is_cue(cues[i].text, "drop") {
+            let .Some(t) = drop_of(low, g, now.from + at - now.at, 9000.0, drop + g.step * 8.0) else { continue }
+            drop = t
+            next.at = if is_cue(cues[i - 1].text, "drop") { at } else { cues[i - 1].ms.to_f64() }
+            next.from = slot_ms(t) - (at - next.at)
+        } else if is_cue(cues[i].text, "final hit") {
+            let .Some(t) = last_hit(low, g, first) else { continue }
+            next = Piece { at, from: slot_ms(t) }
+            if next.from < now.from + at - now.at { continue }
+        } else { continue }
+        // A frame more or less is the picture's rounding, not a reason to cut.
+        if std.f64.abs(next.from - (now.from + next.at - now.at)) > 35.0 && next.from >= 0.0 { out.push(next) }
+    }
+    out
+}
+
+/// Cuts a new track into the video: its first beat on the start of the clip or, when the brief has them, its
+/// drops and its last hit on theirs.
+priv fn fit_music(mut c: AudioClip, base: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    let .Some(bpm) = bpm_in(c.prompt) else { return }
+    let low = bass_of(c.path, "$base.low")
+    let .Some(g) = grid_of(low, bpm) else { return }
+    c.trim_in_ms = slot_ms(g.first).to_u64()
+    let cues = cues_in(c.prompt).1.filter(|q| q.ms >= c.start_ms).map(|q| Cue { ms: q.ms - c.start_ms, text: q.text.clone() })
+    let pieces = pieces_of(low, g, cues, composer_brief(c.prompt, 0).1 + c.start_ms)
+    if pieces.is_empty() { return }
+    c.trim_in_ms = pieces[0].from.to_u64()
+    let n = pieces.len()
+    if n == 1 { return }
+    let .Some(ffmpeg) = resolve_ffmpeg_bin() else { return }
+    let out = "$base-cut.wav"
+    let graph = "[0:a]aresample=48000,asplit=$n"
+    for i in 0..n { graph.push("[x$i]") }
+    for i in 0..n {
+        let from = pieces[i].from
+        graph.push(";[x$i]atrim=start=${secs(from.to_u64())}")
+        if i + 1 < n { graph.push(":end=${secs((from + pieces[i + 1].at - pieces[i].at).to_u64())}") }
+        graph.push(",asetpts=PTS-STARTPTS")
+        if i > 0 { graph.push(",afade=t=in:d=0.003") }
+        if i + 1 < n { graph.push(",afade=t=out:st=${secs((pieces[i + 1].at - pieces[i].at).to_u64() - 6)}:d=0.006") }
+        graph.push("[y$i]")
+    }
+    graph.push(";")
+    for i in 0..n { graph.push("[y$i]") }
+    graph.push("concat=n=$n:v=0:a=1[out]")
+    let r = run_cmd(ffmpeg, ["-v", "error", "-y", "-i", c.path.clone(), "-filter_complex", graph, "-map", "[out]", "-c:a", "pcm_s16le", out.clone()], "", 60)?
+    if exit_code_of(r.status) != 0 { return }
+    c.path = out
+    c.trim_in_ms = 0
+}
+
+/// Makes the sound a clip describes and returns the clip pointing at it. Files only: saving is the caller's.
+pub fn generate_audio_media(root: str, p: Project, clip: AudioClip) -> (AudioClip, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    ensure_project_dirs(root, p.id)?
+    let tmp = std.path.join(root, "tmp")
+    // A new name every time, so undo still finds the old take.
+    let base = std.path.join(project_subdir(root, p.id, "assets")?, "${clip.id}-a${now_ms()}")
+    let done = clip.clone()
+    let log = if clip.track == "voice" {
+        done.path = "${base}.wav"
+        gemini_generate_voice(clip.prompt, clip.voice, clip.style, p.provider.gemini_voice_model, tmp, done.path)?
+    } else {
+        done.path = "${base}.mp3"
+        if clip.prompt.trim().is_empty() { fail crimson_err("empty_brief", "Describe the music first: genre, mood, instruments, tempo") }
+        let (brief, _, _) = composer_brief(clip.prompt, compute_timeline(p).total_ms)
+        gemini_generate_music(brief, p.provider.gemini_music_model, tmp, done.path)?
+    }
+    if probe_media(done.path).is_none() { fail crimson_err("bad_audio", "Gemini sent audio that cannot be read: ${done.path}") }
+    done.trim_in_ms = 0
+    if clip.track != "voice" { fit_music(mut done, base)? }
+    done.source_ms = if probe_media(done.path) is .Some(info) { info.ms } else { 0 }
+    done.duration_ms = done.source_ms - done.trim_in_ms
+    done.render_key = audio_render_key(clip)
+    done.status = "ready"
+    done.last_error = ""
+    (done, log)
+}
+
+/// Generates a voiceover or music clip, puts it on its track and saves the project.
+pub fn add_generated_audio(root: str, move p: Project, move clip: AudioClip) -> (Project, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    clip.id = next_audio_id(p)
+    if clip.name.is_empty() { clip.name = short_title(clip.prompt, if clip.track == "voice" { "Voiceover" } else { "Music" }) }
+    let (done, log) = generate_audio_media(root, p, clip)?
+    p.audio_clips.push(move done)
+    let saved = save_project(root, move p)?
+    (move saved, log)
+}
+
+/// Puts a sound file that already exists on a track and saves the project.
+pub fn add_audio_file(root: str, move p: Project, move clip: AudioClip) -> Project needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let .Some(info) = probe_media(clip.path) else {
+        fail crimson_err("bad_audio", "cannot read ${clip.path}")
+    }
+    if !info.audio { fail crimson_err("bad_audio", "${clip.path} has no sound in it") }
+    clip.id = next_audio_id(p)
+    if clip.name.is_empty() { clip.name = file_title(clip.path) }
+    clip.source_ms = info.ms
+    clip.duration_ms = info.ms
+    clip.status = "ready"
+    p.audio_clips.push(move clip)
+    save_project(root, move p)?
+}
+
+/// A file name without its folder and extension.
+pub fn file_title(path: str) -> str {
+    let name = std.path.file_name(path) ?? path
+    let ext = std.path.extension(name) ?? ""
+    if ext.is_empty() { name } else { name[0..(name.len() - ext.len() - 1)].clone() }
+}
+
+test "a music brief is cued to the picture" {
+    let brief = "Festival EDM in F minor, 128 BPM.\n0:00 Build-up: riser\n0:03.750 Drop: full kick\n0:15 Break: pads\n0:26.250 Final hit"
+    assert bpm_in(brief) == .Some(128.0) && bpm_in("slow, 90bpm") == .Some(90.0) && bpm_in("5 BPM or bpm") == .None
+    assert cue_of(brief, "drop") == .Some(3750) && cue_of("0:00 Drop: at once", "drop") == .None && cue_of("the drop", "drop") == .None
+    assert cue_line(3750, "Drop") == "0:03.750 Drop" && cue_line(75000, "x") == "1:15 x"
+    let (text, lead, secs) = composer_brief(brief, 30000)
+    assert lead == 4250 && secs == 45
+    assert text == "Festival EDM in F minor, 128 BPM.\n[0:00 - 0:08] Build-up: riser\n[0:08 - 0:19] Drop: full kick\n[0:19 - 0:31] Break: pads\n[0:31 - 0:45] Final hit\nAbout 45 seconds long. Instrumental only, no vocals."
+    assert composer_brief("Warm piano.", 60000).0 == "Warm piano.\nAbout 60 seconds long. Instrumental only, no vocals."
+}
+
+test "a track is cut so that its drops and its last hit land on the video's" {
+    // At 120: a hum with a click on every beat from 95 ms on, heavy kicks from 12.095 s to 24.095 s, sixteen beats
+    // of break, heavy kicks from 32.095 s to 40.095 s, then nothing until 50 s.
+    let low: Vec<f64> = []
+    for i in 0..10000u64 {
+        let beat = (i + 100 - 19) % 100
+        let kick = if beat < 20 { 1.0 - beat.to_f64() / 20.0 } else { 0.0 }
+        let heavy = (i >= 2419 && i < 4819) || (i >= 6419 && i < 8019)
+        low.push(if heavy { 1500.0 + 9000.0 * kick } else if i < 8019 { 500.0 + 300.0 * kick } else { 20.0 })
+    }
+    let .Some(g) = grid_of(low, 120.0) else { fail crimson_err("test", "no beat") }
+    let first = slot_ms(g.first)
+    assert first >= 50.0 && first <= 80.0
+    // The video has eight beats of break. Its first drop is asked for at 13 s of the track and found where it is.
+    let cues = cues_in("EDM. 120 BPM\n0:00 Build-up: riser\n0:04 Drop: kick\n0:16 Break: the kick drops out before the drop\n0:20 Drop: kick\n0:26 Final hit: impact").1
+    assert pieces_of(low, g, cues, 9000) == [
+        Piece { at: 0.0, from: first + 8000.0 },
+        Piece { at: 16000.0, from: first + 28000.0 },
+        Piece { at: 26000.0, from: first + 39500.0 },
+    ]
+    // Where the track already does what the video wants, nothing is cut.
+    let same = cues_in("0:04 Drop: kick\n0:16 Break: pads\n0:24.016 Drop: kick").1
+    assert pieces_of(low, g, same, 9000) == [Piece { at: 0.0, from: first + 8000.0 }]
+    assert pieces_of(low, g, cues_in("0:04 Louder").1, 9000).is_empty() && grid_of([], 120.0).is_none()
+}
+
+test "a clip is named after what it says" {
+    assert short_title("Meet Crimson, the video studio that is powered by Blood.", "Voiceover") == "Meet Crimson, the video"
+    assert short_title("This is Crimson. Write it, hear it, cut it.", "Voiceover") == "This is Crimson. Write it"
+    assert short_title("  ", "Voiceover") == "Voiceover"
+}

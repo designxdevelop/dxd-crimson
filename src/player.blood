@@ -1,0 +1,155 @@
+namespace dxd_crimson
+
+/// The AVFoundation player behind the viewer and the timeline's filmstrips (native/crimson_av.m).
+/// It plays the same edit list and gain curves the export cuts, so what you see is what you ship.
+pub extern service Av {
+    /// Returns the read end of a pipe that wakes whenever there is something to `pull`; 0 on failure.
+    fn open(host: u64) -> u64 = "crimson_av_open"
+    /// Where the window's own buttons end, in points; 0 in full screen.
+    fn inset() -> u64 = "crimson_av_inset"
+    fn load(edit: [u8]) -> u64 = "crimson_av_load"
+    fn seek(frame: u64) -> u64 = "crimson_av_seek"
+    /// Speed in percent: 0 pauses, 100 is real time, negative plays backwards.
+    fn play(percent: i64) -> u64 = "crimson_av_play"
+    fn pull() -> u64 = "crimson_av_pull"
+    fn paint(strip: [u8]) -> u64 = "crimson_av_paint"
+    fn text_show(text_box: [u8]) -> u64 = "crimson_text_show"
+    fn text_read(mut out: [u8]) -> u64 = "crimson_text_read"
+}
+
+/// The textures the player draws into.
+pub const SLOT_VIEWER: u32 = 1
+pub const SLOT_TIMELINE: u32 = 2
+
+/// What `Av.pull` reports.
+pub struct Pulled {
+    pub frame: u64,
+    pub playing: bool,
+    pub ended: bool,
+    /// More pictures or waveforms are decoded: paint the timeline again.
+    pub media: bool,
+    /// The prompt box holds new text (`read_text_box`), or lost the keyboard.
+    pub typed: bool,
+    pub left: bool,
+}
+
+pub fn unpack_pull(raw: u64) -> Pulled {
+    let flags = raw / 4_294_967_296
+    Pulled {
+        frame: raw % 4_294_967_296, playing: flags % 2 == 1, ended: (flags / 2) % 2 == 1, media: (flags / 4) % 2 == 1,
+        typed: (flags / 8) % 2 == 1, left: (flags / 16) % 2 == 1,
+    }
+}
+
+/// The text view for prompts, in window points. A new `key` opens it, an empty one closes it.
+@derive(std.Json)
+pub struct TextBox {
+    pub key: str = "",
+    pub text: str = "",
+    /// What an empty box says.
+    pub hint: str = "",
+    pub x: f32 = 0.0,
+    pub y: f32 = 0.0,
+    pub w: f32 = 0.0,
+    pub h: f32 = 0.0,
+    pub size: f32 = 13.0,
+    pub line: f32 = 18.0,
+    pub pad_x: f32 = 0.0,
+    pub pad_y: f32 = 0.0,
+    pub ink: u32 = 0,
+    pub faint: u32 = 0,
+    pub bg: u32 = 0,
+    pub caret: u32 = 0,
+}
+
+pub fn read_text_box() -> str needs { Av } {
+    let room: u64 = 8192
+    loop {
+        let raw: buf<u8> = std.buf.filled<u8>(room, 0u8)
+        let n = {
+            let dst: [u8] = std.buf.slice_u8_mut(mut raw, 0u64, room)
+            Av.text_read(mut dst)
+        }
+        if n <= room {
+            let out = Vec.with_capacity<u8>(n)
+            for i in 0..n { out.push(raw.get(i)) }
+            return std.text.from_utf8_lossy(out)
+        }
+        room = n
+    }
+}
+
+@derive(std.Json)
+priv struct EditVideo { path: str, at: u64, len: u64, in_ms: u64, gain: f64 }
+
+@derive(std.Json)
+priv struct EditAudio { path: str, at_ms: u64, len_ms: u64, in_ms: u64, env: Vec<GainPoint> }
+
+@derive(std.Json)
+priv struct EditList { w: u64, h: u64, fps: u64, frames: u64, video: Vec<EditVideo>, audio: Vec<EditAudio> }
+
+/// The project as the player reads it. Clips that are not made yet keep their place and stay black.
+pub fn edit_list(p: Project, tl: TimelineSummary) -> str {
+    let video: Vec<EditVideo> = []
+    for ix in 0..p.shots.len() {
+        let s = p.shots[ix]
+        let t = tl.shots[ix]
+        video.push(EditVideo { path: s.video_path.clone(), at: t.start_frame, len: t.frames, in_ms: s.trim_in_ms, gain: s.volume.to_f64() / 100.0 })
+    }
+    let audio: Vec<EditAudio> = []
+    for ix in 0..p.audio_clips.len() {
+        let env = audio_envelope(p, ix, tl.total_ms)
+        if env.is_empty() { continue }
+        let c = p.audio_clips[ix]
+        audio.push(EditAudio { path: c.path.clone(), at_ms: c.start_ms, len_ms: c.duration_ms, in_ms: c.trim_in_ms, env })
+    }
+    std.json.encode(EditList { w: p.format.width, h: p.format.height, fps: tl.fps, frames: tl.total_frames, video, audio })
+}
+
+/// One clip on the timeline, in points: a filmstrip, or a waveform when `wave`.
+@derive(std.Json)
+pub struct StripItem {
+    pub wave: bool,
+    pub path: str,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    /// Height of the band kept free for the clip's name.
+    pub top: f32,
+    pub in_ms: u64,
+    pub px_ms: f32,
+    pub aspect: f32,
+    pub gain: f32,
+    pub fill: u32,
+    pub ink: u32,
+}
+
+@derive(std.Json)
+pub struct Strip {
+    pub w: f32,
+    pub h: f32,
+    pub scale: f32,
+    pub bg: u32,
+    pub items: Vec<StripItem>,
+}
+
+test "the player gets every clip in its place" {
+    let p = Project {
+        id: "t",
+        name: "t",
+        shots: [
+            Shot { id: "shot-01", name: "A", kind: "media", video_path: "/a.mp4", duration_ms: 2000, source_ms: 4000, trim_in_ms: 1000, volume: 50 },
+            Shot { id: "shot-02", name: "B", kind: "title_card", duration_ms: 1000 },
+        ],
+        audio_clips: [
+            AudioClip { id: "audio-01", track: "music", path: "/m.mp3", start_ms: 500, duration_ms: 9000, source_ms: 9000 },
+            AudioClip { id: "audio-02", track: "voice", prompt: "not made yet" },
+        ],
+    }
+    let e = std.json.decode<EditList>(edit_list(p, compute_timeline(p)))?
+    assert e.frames == 90 && e.video.len() == 2 && e.audio.len() == 1
+    assert e.video[0].in_ms == 1000 && e.video[0].gain == 0.5 && e.video[1].at == 60 && e.video[1].path.is_empty()
+    let r = unpack_pull(5 * 4_294_967_296 + 77)
+    assert r.frame == 77 && r.playing && !r.ended && r.media && !r.typed && !r.left
+}

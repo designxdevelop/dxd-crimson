@@ -5,7 +5,7 @@
   blender -b existing.blend --python render_scene.py -- \
       --config config.json --out shot.mp4 --mode render_blend
 
-Config keys (all optional): headline, subheadline, primary_color, accent_color, bg_color, image_path,
+Config keys (all optional): headline, subheadline, droplet, primary_color, accent_color, bg_color, image_path,
 width, height, fps, frames, samples, engine (BLENDER_EEVEE | CYCLES) and, for a PNG, frame.
 In render_blend mode only the keys that are present override the file's own settings.
 
@@ -27,7 +27,7 @@ import bpy
 from mathutils import Vector
 
 DEFAULTS = {
-    "headline": "", "subheadline": "", "image_path": "",
+    "headline": "", "subheadline": "", "droplet": False, "image_path": "", "font_path": "",
     "primary_color": "#ff2e4c", "accent_color": "#f4f4f8", "bg_color": "#0b0b10",
     "width": 1920, "height": 1080, "fps": 30, "frames": 90, "samples": 32,
 }
@@ -86,6 +86,7 @@ class Rig:
         for key in ("primary_color", "accent_color", "bg_color"):
             c[key] = c[key] or DEFAULTS[key]
         self.headline, self.subheadline = str(c["headline"]).strip(), str(c["subheadline"]).strip()
+        self.drop = bool(c["droplet"])
         self.image_path = c["image_path"]
         self.primary, self.accent, self.bg = (rgba(c[k]) for k in ("primary_color", "accent_color", "bg_color"))
         self.width, self.height = c["width"], c["height"]
@@ -104,7 +105,7 @@ class Rig:
         s.eevee.taa_render_samples = s.cycles.samples = c["samples"]
         s.view_settings.view_transform = "Standard"  # AgX would shift brand colours and screenshots
         self.font = None
-        for path in FONTS:
+        for path in ([c["font_path"]] if c["font_path"] else []) + list(FONTS):
             try:
                 self.font = bpy.data.fonts.load(path)
                 break
@@ -229,6 +230,16 @@ class Rig:
         xs, ys, _ = zip(*(tuple(p) for p in ob.bound_box))
         return min(xs), max(xs), min(ys), max(ys)
 
+    def droplet(self, line):
+        """A drop of blood after a line of type, on its baseline. It moves with the line."""
+        h = line.data.size * 0.5
+        x = self.bounds(line)[1] + h * 0.85
+        turns = [i / 32 * math.pi for i in range(64)]
+        ob = self.mesh("Droplet", [(x - math.sin(t) * math.sin(t / 2) ** 1.5 * h / 2, (math.cos(t) + 1) * h / 2, 0) for t in turns],
+                       [tuple(range(64))], self.emissive("Blood", self.primary))
+        ob.parent = line
+        return ob
+
     def type_block(self, cam, d, size, max_w, max_h, centered=False):
         """Headline over subheadline in camera space at distance d, lower left or centred vertically.
 
@@ -259,7 +270,8 @@ class Rig:
         for ob, x0, y0, h in rows:
             ob.parent = cam
             ob.location = (-half_w + margin - x0, y - y0, -d)
-            ob.visible_shadow = ob.visible_glossy = ob.visible_diffuse = False
+            for part in [ob] + ([self.droplet(ob)] if self.drop and ob.name == "Subheadline" else []):
+                part.visible_shadow = part.visible_glossy = part.visible_diffuse = False
             y += h + gap
         return [r[0] for r in rows], -half_w + margin, y - gap
 
@@ -348,7 +360,9 @@ def image_card_3d(r):
     r.world(0.6)
     r.cyclorama(r.material("Studio", Base_Color=r.bg, Roughness=0.6, Specular_IOR_Level=0.25))
     mat, aspect = r.image_material()
-    w = min(3.9 if r.landscape else 3.1, 3.0 * aspect)
+    # Words need room on the left. Without them the card has the picture to itself.
+    words = bool(r.headline or r.subheadline)
+    w = min((5.0 if words else 6.2) if r.landscape else 3.1, (3.4 if r.landscape else 3.0) * aspect)
     h = w / aspect
     pivot = r.link("Card pivot", None)
     pivot.location = (0, 0, h / 2 + 0.4)
@@ -370,7 +384,7 @@ def image_card_3d(r):
     cam = r.camera()
     dist, tilt = 8.6, 0.06
     cam.rotation_euler = (math.pi / 2 - tilt, 0, 0)
-    cam.location = (-0.42 * HALF * dist * max(1, r.aspect) if r.landscape else 0, -dist,
+    cam.location = (-0.34 * HALF * dist * max(1, r.aspect) if r.landscape and words else 0, -dist,
                     mid[2] + dist * math.tan(tilt) - (0 if r.landscape else 0.3 * HALF * dist))
     r.animate(cam, "location", 1, -dist * 1.1, -dist)
     r.animate(pivot, "rotation_euler", 2, 0.55, 0.16)

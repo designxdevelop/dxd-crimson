@@ -4,10 +4,12 @@ namespace dxd_crimson
 priv struct BakuParams {
     pub headline: str,
     pub subheadline: str,
+    pub droplet: bool,
     pub primary_color: str,
     pub accent_color: str,
     pub bg_color: str,
     pub image_path: str,
+    pub font_path: str,
     pub width: u64,
     pub height: u64,
     pub fps: u64,
@@ -47,6 +49,14 @@ priv fn select_baku_template_file(root: str, repo_root: str, p: Project, shot: S
     std.path.join(repo_root, "bridges/baku/$fname")
 }
 
+/// The file a typeface is kept in, for Blender, which knows fonts only by file. Empty when this Mac does not have it.
+pub fn font_file(family: str) -> str needs { std.sys.Process } {
+    if family.trim().is_empty() { return "" }
+    let ask = r#"ObjC.import("Cocoa"); function run(a) { var f = $.NSFontManager.sharedFontManager.fontWithFamilyTraitsWeightSize(a[0], 0, 9, 12); return f.isNil() ? "" : f.fontDescriptor.objectForKey("NSCTFontFileURLAttribute").path.js; }"#
+    let out = try { run_cmd("/usr/bin/osascript", ["-l", "JavaScript", "-e", ask, family.trim()], "", 10)? } catch { CrimsonError { .. } => return "" }
+    first_line(out.stdout)
+}
+
 /// Renders a 3D marketing shot using Baku (`ba`) headless Blender 5.3 + Psychoscript.
 /// Returns `(video_or_image_path, saved_blend_path, log)`.
 pub fn baku_render_shot(
@@ -55,6 +65,7 @@ pub fn baku_render_shot(
     p: Project,
     shot: Shot,
     preview: bool,
+    base: str,
 ) -> (str, str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
     let .Some(ba_bin) = resolve_ba_bin() else {
         fail crimson_err("missing_baku", "Baku CLI (`ba`) not found. Install from https://trybaku.com or set BAKU_BIN")
@@ -79,19 +90,22 @@ pub fn baku_render_shot(
     } else {
         (base_w, base_h)
     }
-    let fps = if p.format.fps == 0 { 30 } else { p.format.fps }
+    // A draft is choppy, not short: it has to fill its place on the timeline.
+    let fps = if preview { 8 } else if p.format.fps == 0 { 30 } else { p.format.fps }
     let dur_ms = if shot.duration_ms == 0 { 3000 } else { shot.duration_ms }
-    let full_frames = if (dur_ms * fps) / 1000 == 0 { 24 } else { (dur_ms * fps) / 1000 }
-    let frames = if preview { 12 } else { full_frames }
+    let rounded = ms_to_nearest_frame(dur_ms, fps)
+    let frames = if rounded < 2 { 2 } else { rounded }
     let samples = if preview { 8 } else { 16 }
 
     let params = BakuParams {
-        headline: if !shot.headline.is_empty() { shot.headline.clone() } else { shot.name.clone() },
-        subheadline: if !shot.subheadline.is_empty() { shot.subheadline.clone() } else { p.brand.tagline.clone() },
+        headline: shown_headline(p, shot),
+        subheadline: shot.subheadline.clone(),
+        droplet: has_droplet(shot),
         primary_color: p.brand.primary_color.clone(),
         accent_color: p.brand.accent_color.clone(),
         bg_color: p.brand.bg_color.clone(),
         image_path: shot.image_path.clone(),
+        font_path: font_file(p.brand.font),
         width: w,
         height: h,
         fps,
@@ -102,7 +116,7 @@ pub fn baku_render_shot(
     let combined = "const PARAMS = ${std.json.encode(params)};\n\n"
     combined.push(tpl_src)
 
-    let script_file = std.path.join(renders_dir, "${shot.id}-baku.js")
+    let script_file = "${base}.js"
     try {
         std.sys.write_text(script_file, combined)?
     } catch {
@@ -145,7 +159,7 @@ pub fn baku_render_shot(
     log.push_str("[baku script] ${first_line(run_out.stdout)}\n")
 
     // 3. Save reusable .blend handoff file (for opening in Blender GUI later!)
-    let blend_out_path = std.path.join(renders_dir, "${shot.id}-baku.blend")
+    let blend_out_path = "${base}.blend"
     remove_if_exists(blend_out_path)
     let save_out = run_cmd(
         ba_bin,
@@ -158,13 +172,13 @@ pub fn baku_render_shot(
     }
 
     // 4. Render animated sequence directly to MP4 (ba 0.6.1 uses snake_case flags!)
-    let seq_dir = std.path.join(renders_dir, "${shot.id}-frames")
+    let seq_dir = "${base}-frames"
     try {
         std.sys.Fs.make_dir_all(seq_dir)?
     } catch {
         e => fail crimson_err("fs_error", "failed creating frame output dir $seq_dir: $e"),
     }
-    let out_mp4 = std.path.join(renders_dir, "${shot.id}-baku.mp4")
+    let out_mp4 = "${base}.mp4"
     remove_if_exists(out_mp4)
 
     let render_out = run_cmd(
@@ -182,7 +196,7 @@ pub fn baku_render_shot(
     )?
     if exit_code_of(render_out.status) != 0 {
         // Fallback: render single hero frame PNG and animate smoothly with FFmpeg
-        let hero_png = std.path.join(renders_dir, "${shot.id}-baku-hero.png")
+        let hero_png = "${base}-hero.png"
         remove_if_exists(hero_png)
         let frame_out = run_cmd(
             ba_bin,

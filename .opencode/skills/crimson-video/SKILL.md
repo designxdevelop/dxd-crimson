@@ -1,18 +1,18 @@
 ---
 name: crimson-video
-description: Create, edit, render and deliver DXD marketing videos with DXD Crimson. Use for storyboards, shots, Gemini images, Veo clips, Baku or Blender 3D renders, MP4 assembly, and DaVinci Resolve handoff through the crimson_* MCP tools or the crimson CLI.
+description: Create, edit, render and deliver DXD marketing videos with DXD Crimson. Use for storyboards, filmed web pages, moving titles, 3D shots, AI pictures and video, voiceovers, music, MP4 export, and DaVinci Resolve handoff through the crimson_* MCP tools or the crimson CLI.
 ---
 
 # Crimson video
 
-Crimson keeps each video as a project: a `project.json` plus `assets/`, `renders/`, `exports/` and `logs/` under `.crimson/projects/<project_id>/` (or `$CRIMSON_HOME/projects/<project_id>/`). The MCP tools, the CLI and the Web Studio all work on those same files.
+Crimson keeps each video as a project: a `project.json` plus `assets/`, `renders/`, `exports/` and `logs/` under `.crimson/projects/<project_id>/` (or `$CRIMSON_HOME/projects/<project_id>/`). The app, the MCP tools, the CLI and the Web Studio all work on those same files. The Mac app keeps its projects in `~/Movies/Crimson/projects/`.
 
 ## Usual order
 
 1. `crimson_doctor`: see which engines are installed and whether Gemini has a key.
 2. `crimson_create_project`, or `crimson_list_projects` then `crimson_get_project`.
-3. `crimson_generate_storyboard`, or `crimson_add_shot` once per shot.
-4. Render shots. Pass `preview: true` first for 3D.
+3. `crimson_generate_storyboard`: one sentence with a web address in it is enough for a whole plan with shots, voice and music. Or `crimson_add_shot` once per shot.
+4. `crimson_make_clip` for each clip. `crimson render <project_id>` makes everything that is missing or out of date, sound included, and exports.
 5. `crimson_assemble_video`: master MP4 and contact sheet.
 6. `crimson_resolve_export`: FCPXML and EDL, with an optional live sync.
 
@@ -27,35 +27,41 @@ OpenCode adds the server name in front of each tool, so `crimson_doctor` is list
 | `crimson_create_project` | **name**, id, brief, aspect (`16:9`, `9:16`, `1:1`, `4k`), fps, brand_name, primary_color | A new project |
 | `crimson_get_project` | **project_id** | The project, with exact frames and timecodes |
 | `crimson_add_shot` | **project_id**, **name**, **kind**, duration_ms, prompt, headline, subheadline, template, camera_motion, transition, image_path, video_path, blend_path | One shot added at the end |
-| `crimson_generate_storyboard` | **project_id**, brief, shot_count | A new shot list. It replaces the current one |
+| `crimson_edit_clip` | **project_id**, **clip_id**, set, position, delete | One shot or sound changed, moved or deleted |
+| `crimson_make_clip` | **project_id**, **clip_id**, preview | That clip filmed, rendered or generated |
+| `crimson_generate_storyboard` | **project_id**, brief, shot_count | Shots, voice lines and a music brief. They replace the current ones |
 | `crimson_generate_image` | **project_id**, **prompt**, filename, model, aspect | A Gemini still in `assets/` |
-| `crimson_generate_video` | **project_id**, **prompt**, filename, image_path, model, aspect | A Veo clip. `image_path` makes it image-to-video |
+| `crimson_generate_video` | **project_id**, **prompt**, filename, image_path, model, aspect, duration_ms | 3 to 15 seconds of AI video. `image_path` becomes its first frame |
+| `crimson_add_voiceover` | **project_id**, **text**, voice, style, start_ms, volume | A spoken line on the voice track |
+| `crimson_add_music` | **project_id**, **prompt**, start_ms, volume | An instrumental on the music track |
 | `crimson_render_baku` | **project_id**, **shot_id**, preview | A Baku render and a reusable `.blend` |
 | `crimson_render_blender` | **project_id**, **shot_id**, preview | A render from stock Blender |
 | `crimson_assemble_video` | **project_id**, aspect | Master MP4 and contact sheet |
 | `crimson_resolve_export` | **project_id**, mode (`fcpxml`, `sync`, `render`), lut | FCPXML 1.11, EDL, and the Resolve result |
 
-`crimson_render_baku` and `crimson_render_blender` set the shot's `kind` to their own engine. To render any other kind, use `crimson render <project_id> --shot <shot_id>`.
+`crimson_render_baku` and `crimson_render_blender` set the shot's `kind` to their own engine first.
 
-## Changing a shot that exists
+## Changing a clip that exists
 
-No MCP tool edits, reorders or deletes a shot. Edit `project.json` instead:
+`crimson_edit_clip` changes one shot (`shot-03`) or sound (`audio-02`). `set` holds only the fields that change, under the names `crimson_get_project` shows. A clip whose words, prompt or voice changed has to be made again: `crimson_make_clip`. A new length, place or volume needs nothing.
 
-1. Call `crimson_get_project` for the current state.
-2. Edit only the fields you mean to change. Array order is timeline order.
-3. Keep every `id` unique and every `duration_ms`, `transition_ms` and `fps` a whole number.
-4. Leave `status`, `last_error`, `updated_at_ms` and `exports` alone.
-5. Call `crimson_get_project` again. If it reports invalid JSON, fix the file before anything else.
-
-If you change `format.aspect`, change the size too: 1920x1080, 1080x1920 or 1080x1080. Don't edit the file while a render is running, because the render saves the whole project when it ends.
+Don't edit `project.json` by hand while the app is open or a render is running: both save the whole project. For what no tool covers, such as the brand or the format, close them first. `format.aspect` goes with its size: 1920x1080, 1080x1920 or 1080x1080.
 
 ### Values
 
-- `kind`: `gemini_image`, `gemini_veo`, `baku_3d`, `blender_3d`, `title_card`, `media`
-- `camera_motion` (animated stills): `zoom_in`, `zoom_out`, `pan_left`, `pan_right`, `static`
-- `transition`: `cut`, `crossfade`
-- Baku `template`: `product_turntable`, `title_monolith`, `device_showcase`
-- Blender `template`: `product_hero`, `title_card`, `image_card_3d`
+- `kind`: `website`, `title_card`, `baku_3d`, `blender_3d`, `gemini_image`, `gemini_veo`, `media`
+- `prompt` of a `website`: the address. Several addresses with spaces between them make a wall
+- `camera_motion` of a `website`: `static` holds the top of the page, `fly` swings it in, `wall` is a tilted wall of pages, anything else scrolls
+- `camera_motion` of an AI picture: `zoom_in`, `zoom_out`, `pan_left`, `pan_right`, `static`
+- `template` of a `title_card`: `title_card` stands still, `slam` throws one word after the other, `stack` builds a sentence line by line, `rows` runs words past each other, `quote` lights up word by word. `title_accent`, `slam_accent` and so on put the brand color behind them
+- `template` of a `baku_3d`: `product_turntable`, `title_monolith`, `device_showcase`. The screen of `device_showcase` shows the picture in `image_path`, or the page whose address is in `prompt`
+- `template` of a `blender_3d`: `product_hero`, `title_card`, `image_card_3d`
+- `transition`, how a shot comes in: `cut`, `punch` (lands too large and snaps to size), `flash`
+
+### Voice and music
+
+- `prompt` of a voice is spoken word for word. `style` directs it like an actor: who this is, attitude, pace, one habit. A key makes ten lines a minute; Crimson waits when there are more.
+- The brief of a piece of music names the tempo ("128 BPM"), and changes get lines of their own that begin with their time in the video: `0:03.750 Drop: kick on every beat`, `0:26.250 Final hit: one impact, then echo`. The track is cut so that its drop and its last hit land there, and pictures pump on its beat.
 
 ## CLI
 
@@ -63,6 +69,7 @@ Run it as `./bin/crimson` from the repository. `crimson --help` is the authority
 
 ```sh
 crimson doctor [--json]
+crimson app
 crimson studio [--port 4310] [--open]
 crimson mcp
 crimson providers
@@ -70,12 +77,17 @@ crimson providers
 crimson init "Launch Reel" [--id ID] [--brief TEXT] [--aspect 16:9|9:16|1:1] [--fps 30] [--brand DXD] [--color "#ff2e4c"]
 crimson list [--json]
 crimson show <project_id> [--json]
-crimson plan <project_id> [--brief TEXT] [--shots 5] [--template]
+crimson plan <project_id> [--brief TEXT] [--shots 12] [--template]
 crimson shot add <project_id> --name NAME --kind KIND [--duration-ms 3000] [--prompt TEXT] [--headline TEXT] [--template NAME]
 
 crimson render <project_id> [--shot ID] [--preview]
 crimson gemini image --prompt TEXT --out FILE [--model MODEL] [--aspect 16:9]
-crimson gemini veo --prompt TEXT --out FILE [--image FILE] [--model MODEL] [--aspect 16:9]
+crimson gemini video --prompt TEXT --out FILE [--image FILE] [--seconds 5] [--model MODEL] [--aspect 16:9]
+crimson audio voice <project_id> --text TEXT [--voice Kore] [--style "warm, unhurried"] [--at MS] [--volume 100]
+crimson audio music <project_id> --prompt TEXT [--at MS] [--volume 70]
+crimson audio import <project_id> --file FILE [--track music|voice] [--at MS] [--volume 100]
+crimson audio remove <project_id> <audio_id>
+crimson audio voices
 crimson baku run <project_id> <shot_id> [--preview]
 crimson blender render <project_id> <shot_id> [--preview]
 crimson blender open <blend_file>
@@ -132,8 +144,9 @@ Render the shots before you export. A shot with no render has no clip to link, s
 ## When something fails
 
 - **The MCP tools show the wrong workspace or no Gemini key**: OpenCode's background service starts `crimson mcp` with the service's own environment, not your shell's. Export `CRIMSON_HOME` and `GEMINI_API_KEY`, then run OpenCode with `--standalone`.
-- **Gemini key missing**: set `GEMINI_API_KEY` in the environment that starts Crimson. Baku, Blender, title cards and media still work without it.
+- **Gemini key missing**: save it in the app under Settings, or set `GEMINI_API_KEY` in the environment that starts Crimson. Web pages, titles, 3D and media work without it.
+- **A web page does not film**: that needs Google Chrome. Without it `slam`, `stack` and `rows` become still cards.
 - **A shot has `status: "error"`**: read its `last_error`, fix the cause, and render that shot again.
-- **Title cards**: Crimson renders Retina typography title cards and lower-thirds via macOS CoreText (`bridges/title_card/render_card.js`) with a pure-FFmpeg geometric fallback on non-macOS hosts. For extruded 3D typography, use `baku_3d` (`title_monolith`) or `blender_3d` (`title_card`).
+- **Titles**: still ones are set with macOS CoreText (`bridges/title_card/render_card.js`), moving ones are filmed in Chrome (`bridges/web/scene.html`). For extruded 3D typography, use `baku_3d` (`title_monolith`) or `blender_3d` (`title_card`).
 - **A Baku error**: it returns `code`, `message` and `fix_hint`. Apply the hint before you change anything else.
 - **Models**: use Anthropic or Google. Crimson refuses OpenAI models.
