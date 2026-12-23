@@ -468,7 +468,8 @@ def render(scene, cfg, out, default_frame):
             run = subprocess.run(
                 [ffmpeg, "-v", "error", "-nostdin", "-y", "-framerate", f"{r.fps / r.fps_base:.6f}",
                  "-i", os.path.join(tmp, "f%05d.png"),
-                 "-vf", f"crop={width}:{height}:0:0,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
+                 # setparams: the sRGB label of Blender's PNGs would win over the options below.
+                 "-vf", f"crop={width}:{height}:0:0,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=color_trc=bt709",
                  "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
                  "-c:v", "libx264", "-crf", "16", "-preset", "medium", "-movflags", "+faststart", done],
                 capture_output=True, text=True)
