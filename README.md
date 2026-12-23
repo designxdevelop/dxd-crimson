@@ -41,7 +41,13 @@ From a checkout, run the following to make a six-second [Motion Study](examples/
 python3 examples/motion-study/create.py "$HOME/Movies/Crimson"
 ```
 
-Open the study from the home screen. For website demos, copy [DXD Buzz Reel](examples/dxd-buzz-reel) or [DXD Intro](examples/dxd-intro) into `~/Movies/Crimson/projects/`. Chrome films the pages in an empty profile. Buzz Reel also uses Baku.
+Open the study from the home screen. For website demos, copy one of these folders into `~/Movies/Crimson/projects/`:
+
+- [DXD Buzz Reel, cut 2](examples/dxd-buzz-reel-cut-2), the reel on [designxdevelop.com](https://designxdevelop.com/tools/crimson/). It needs Crimson 0.3 or later.
+- [DXD Buzz Reel](examples/dxd-buzz-reel), an earlier cut.
+- [DXD Intro](examples/dxd-intro).
+
+Chrome films the pages in an empty profile. Both buzz reels also use Baku.
 
 ## Command line and MCP
 
