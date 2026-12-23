@@ -1,10 +1,44 @@
 # Crimson
 
-**A free, open-source video editor for Mac.** Record a walkthrough, cut footage, animate graphics and export in 4K HDR. Built by [Design X Develop](https://designxdevelop.com) and powered by [Blood](https://blood-lang.org/).
+**A free, open-source video editor for Mac that your agent can run, too.** Record a walkthrough, cut footage, animate graphics and export in 4K HDR. Or describe a video to Claude Code, Codex or OpenCode and get back a finished cut you can keep editing. Built by [Design X Develop](https://designxdevelop.com) and powered by [Blood](https://blood-lang.org/).
 
 [Download for Apple silicon](https://github.com/designxdevelop/dxd-crimson/releases/latest/download/Crimson-macOS-arm64.zip) · [Product page](https://designxdevelop.com/tools/crimson/) · [Releases](https://github.com/designxdevelop/dxd-crimson/releases) · [MIT license](LICENSE)
 
 ![Crimson with a launch video open, a large preview, film strips, narration and music](docs/crimson.png)
+
+## Ask your agent for a video
+
+Crimson works without its window. [Install it](#your-first-edit), then connect your agent once:
+
+```sh
+# Claude Code
+claude mcp add crimson -- /Applications/Crimson.app/Contents/MacOS/Crimson mcp
+# Codex
+codex mcp add crimson -- /Applications/Crimson.app/Contents/MacOS/Crimson mcp
+```
+
+Any other MCP client can start the same command. Then say what you want:
+
+> Make a 30-second reel for example.com. High energy, EDM, a smug voiceover. Give me a vertical version too.
+
+The agent plans the shots, films the pages, sets the titles, renders 3D scenes, adds voice and music, and exports an MP4. Keep directing in the same chat: "hold the logo still", "less smug". What you get is a normal project, so you can open it in Crimson and change any clip by hand. If it is already open, the editor picks up what the agent changes.
+
+The reel on [designxdevelop.com](https://designxdevelop.com/tools/crimson/) was made this way. [Its project](examples/dxd-buzz-reel-cut-2) is in this repository.
+
+- **No AI key** is needed for filmed pages, titles, 3D scenes, your own footage, motion and exports.
+- **With a key** in Settings, the agent can also use AI voices, music, pictures and video. Your [provider](docs/providers.md) may charge for them.
+- **The [Crimson skill](.opencode/skills/crimson-video/SKILL.md)** teaches an agent every tool, shot type and motion option.
+- **In the app**, ask the Director under **Ideas** for the same kind of changes.
+
+No agent? Three commands take a brief to an MP4:
+
+```sh
+crimson init "Launch teaser" --id teaser --aspect 9:16
+crimson plan teaser --brief "A 15-second teaser for example.com. Fast cuts, dry voice."
+crimson render teaser
+```
+
+`plan` uses your storyboard model. Add `--template` to begin with a starter storyboard and no key.
 
 ## Your first edit
 
@@ -49,7 +83,7 @@ Open the study from the home screen. For website demos, copy one of these folder
 
 Chrome films the pages in an empty profile. Both buzz reels also use Baku.
 
-## Command line and MCP
+## Command line
 
 The app in your Applications folder keeps a `crimson` command for Terminal. It is a link into the app, so the app, the command and the MCP server are always the same version. Update from the app, with `crimson update`, or by asking your agent, which has a `crimson_update` tool. All three change together. If the app is open, it asks you there when to restart.
 
@@ -70,7 +104,7 @@ sudo ln -s /Applications/Crimson.app/Contents/MacOS/Crimson /usr/local/bin/crims
 
 The installed app uses `~/Movies/Crimson` for its workspace. A source build uses `.crimson` by default. Set `CRIMSON_HOME` or pass `--workspace DIR` to change it. See `crimson --help` for the full command list.
 
-Run `crimson mcp` for the local stdio server. Its [tools](.opencode/skills/crimson-video/SKILL.md) can inspect model choices, edit a cut, apply [motion data](docs/motion.md) and export a batch. For Claude Code, run `claude mcp add crimson -- /Applications/Crimson.app/Contents/MacOS/Crimson mcp`.
+`crimson mcp` is the local stdio server that [your agent](#ask-your-agent-for-a-video) starts. It can also apply [motion data](docs/motion.md), change model choices, export a batch and hand the timeline to DaVinci Resolve. `crimson studio --open` runs a small web editor on this Mac only.
 
 ## Build on Mac
 
