@@ -74,7 +74,7 @@ static uint64_t g_picked; // PULL_ flags
     para.lineSpacing = 3;
     NSMutableAttributedString *who = [[NSMutableAttributedString alloc] initWithString:@"By Design X Develop\nPowered by Blood 🩸\nSource code"
         attributes:@{ NSFontAttributeName: [NSFont systemFontOfSize:NSFont.smallSystemFontSize], NSForegroundColorAttributeName: NSColor.labelColor, NSParagraphStyleAttributeName: para }];
-    NSDictionary *links = @{ @"Design X Develop": @"https://designxdevelop.com/crimson/", @"Blood": @"https://blood-lang.org/", @"Source code": @"https://github.com/designxdevelop/dxd-crimson" };
+    NSDictionary *links = @{ @"Design X Develop": @"https://designxdevelop.com/tools/crimson/", @"Blood": @"https://blood-lang.org/", @"Source code": @"https://github.com/designxdevelop/dxd-crimson" };
     for (NSString *words in links) [who addAttribute:NSLinkAttributeName value:links[words] range:[who.string rangeOfString:words]];
     // The version is in the bundle twice; an empty build number keeps it from being shown twice.
     [NSApp orderFrontStandardAboutPanelWithOptions:@{ NSAboutPanelOptionCredits: who, NSAboutPanelOptionVersion: @"" }];
@@ -126,6 +126,16 @@ uint64_t crimson_av_inset(void) {
         NSButton *zoom = [w standardWindowButton:NSWindowZoomButton];
         if (!zoom || zoom.hidden || (w.styleMask & NSWindowStyleMaskFullScreen)) return 0;
         return (uint64_t)ceil(NSMaxX([zoom convertRect:zoom.bounds toView:nil]));
+    }
+}
+
+// The top bar is drawn by the toolkit, so AppKit does not see a title bar being double-clicked there.
+uint64_t crimson_av_fill(void) {
+    @autoreleasepool {
+        NSString *wish = [NSUserDefaults.standardUserDefaults stringForKey:@"AppleActionOnDoubleClick"]; // System Settings > Desktop & Dock
+        if ([wish isEqualToString:@"None"]) return 0;
+        SEL act = [wish isEqualToString:@"Minimize"] ? @selector(performMiniaturize:) : @selector(performZoom:);
+        return [NSApp sendAction:act to:nil from:nil];
     }
 }
 

@@ -4,7 +4,7 @@
 
 ![Crimson with a launch video open: a large preview, the timeline with film strips, a voice track and a music track](docs/crimson.png)
 
-[Download for Mac](https://github.com/designxdevelop/dxd-crimson/releases/latest/download/Crimson-macOS-arm64.zip) · [designxdevelop.com/crimson](https://designxdevelop.com/crimson/) · MIT license
+[Download for Mac](https://github.com/designxdevelop/dxd-crimson/releases/latest/download/Crimson-macOS-arm64.zip) · [designxdevelop.com/tools/crimson](https://designxdevelop.com/tools/crimson/) · MIT license
 
 By [Design X Develop](https://designxdevelop.com). Powered by [Blood](https://blood-lang.org/) 🩸
 
@@ -66,7 +66,7 @@ Your videos live in `~/Movies/Crimson`.
 
 ## See a finished project
 
-[examples/dxd-buzz-reel](examples/dxd-buzz-reel) is a 30-second reel for a real studio: 24 clips on 64 beats, three voice lines and a drop. [examples/dxd-intro](examples/dxd-intro) is its 9-second cousin. Copy a folder into `~/Movies/Crimson/projects`, then pick it from the list of videos in Crimson. The clips film themselves again on your Mac, for free. One clip of the reel is a Baku scene, and both use the typeface [Geist](https://vercel.com/font) if you have it.
+[examples/dxd-buzz-reel](examples/dxd-buzz-reel) is a 30-second reel for a real studio: 24 clips on 64 beats, three voice lines and a drop. [examples/dxd-intro](examples/dxd-intro) is its 9-second cousin. Copy a folder into `~/Movies/Crimson/projects`, pick it from the list of videos in Crimson and press **Make clips**. They are filmed on your Mac, for free. One clip of the reel is a Baku scene, and both use the typeface [Geist](https://vercel.com/font) if you have it.
 
 ## Without the window
 
