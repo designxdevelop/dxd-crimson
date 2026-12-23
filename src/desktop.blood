@@ -82,6 +82,7 @@ pub enum StudioMsg {
     MakeAll,
     Stop(str),
     OpenProject(str),
+    CopyProject(str),
     CreateVideo { storyboard: bool },
     Plan,
     Direct,
@@ -799,7 +800,7 @@ pub fn set_field(mut s: Studio, field: Field, text: str) {
         .Back => { s.p.brand.bg_color = said_color(text, s.p.brand.bg_color); value = s.p.brand.bg_color.clone() },
         .Ink => { s.p.brand.accent_color = said_color(text, s.p.brand.accent_color); value = s.p.brand.accent_color.clone() },
         .Shape => { s.p.format = format_for_aspect(text, s.p.format.fps) },
-        .Fps => { s.p.format.fps = try { std.num.parse_u64(text)? } catch { _ => s.p.format.fps } },
+        .Fps => { s.p.format.fps = try { std.num.parse_u64(text)? } catch { std.Malformed { .. } => s.p.format.fps, std.Overflow { .. } => s.p.format.fps } },
         _ => if s.shot() is .Some(ix) {
             value = set_shot_field(mut s.p, ix, s.tl.fps, field, text)
         } else if s.sound() is .Some(ix) {
@@ -833,7 +834,7 @@ priv fn set_shot_field(mut p: Project, ix: u64, fps: u64, field: Field, text: st
             p.shots[ix].image_key = ""
         },
         .Length => {
-            let secs = try { std.num.parse_f64(text.trim())? } catch { _ => 0.0 }
+            let secs = try { std.num.parse_f64(text.trim())? } catch { std.Malformed { .. } => 0.0 }
             if secs > 0.0 && secs <= 600.0 { set_shot_frames(mut p, ix, std.f64.round(secs * fps.to_f64()).to_u64(), fps) }
             return seconds_text(p.shots[ix].duration_ms)
         },
@@ -1061,7 +1062,7 @@ priv fn on_event(mut s: Studio, j: Job, e: JobEvent) needs { std.sys.Fs, std.sys
 // ---- Disk ----------------------------------------------------------------------------------
 
 priv fn disk_time(root: str, id: str) -> i64 needs { std.sys.Fs } {
-    try { std.sys.Fs.lstat(project_json_path(root, id)?)?.modified.ns } catch { _ => 0 }
+    try { std.sys.Fs.lstat(project_json_path(root, id)?)?.modified.ns } catch { CrimsonError { .. } => 0, std.sys.IoError { .. } => 0 }
 }
 
 pub fn save_now(mut s: Studio) needs { std.sys.Fs, std.sys.Clock } {
@@ -1086,7 +1087,7 @@ priv fn check_disk(mut s: Studio) needs { std.sys.Fs } {
     let t = disk_time(s.root, s.p.id)
     if t == 0 || t == s.disk_ns { return }
     s.disk_ns = t
-    let fresh = try { load_project(s.root, s.p.id)? } catch { _ => return }
+    let fresh = try { load_project(s.root, s.p.id)? } catch { CrimsonError { .. } => return }
     let now = s.p.clone()
     now.updated_at_ms = fresh.updated_at_ms
     now.exports = fresh.exports.clone()
@@ -1157,7 +1158,8 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
         },
         .CheckUpdate { asked } => {
             s.update_at = s.now + DAY
-            if s.app.is_empty() || s.jobs.any(|j| j.kind == "update") { return }
+            if asked && !s.update.is_empty() { s.later = false; return }
+            if (s.app.is_empty() && !asked) || s.jobs.any(|j| j.kind == "update") { return }
             start(mut s, mut pool, JobSpec { kind: "update", target: if asked { "asked" } else { "" }, project: Project { id: "", name: "" } }, "Updates", 0)
         },
         .Later => { s.later = true },
@@ -1192,6 +1194,8 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
                 s.writing = .None
                 cmds.focus(timeline_id())
             }
+            if got.settings && s.sheet != .Settings { cmds.send(.Open(.Settings)) }
+            if got.update { cmds.send(.CheckUpdate { asked: true }) }
             if s.speed != 0 && s.sent_speed == s.speed && s.loaded_rev == s.rev {
                 s.head = got.frame
                 if got.ended || (s.speed < 0 && got.frame == 0) {
@@ -1275,6 +1279,13 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
         },
         .Stop(id) => stop(mut s, mut pool, id),
         .OpenProject(id) => open_project(mut s, id),
+        .CopyProject(id) => {
+            save_now(mut s)
+            match (try copy_project(s.root, id, "")) {
+                .Ok(p) => enter(mut s, move p),
+                .Err(e) => say(mut s, e.message, true),
+            }
+        },
         .CreateVideo { storyboard } => create_video(mut s, mut pool, storyboard),
         .Plan => plan(mut s, mut pool),
         .Direct => {
@@ -1371,13 +1382,8 @@ priv fn plan(mut s: Studio, mut pool: Vec<std.sys.IoChild>) needs { std.sys.Env,
 
 priv fn create_video(mut s: Studio, mut pool: Vec<std.sys.IoChild>, storyboard: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let name = if s.new_name.trim().is_empty() { "Untitled video" } else { s.new_name.trim() }
-    let id = slugify(name)
-    let n: u64 = 2
-    while std.sys.Fs.exists(project_json_path(s.root, id) ?? "") ?? false {
-        id = "${slugify(name)}-$n"
-        n += 1
-    }
     save_now(mut s)
+    let id = free_id(s.root, name)
     let brand = s.p.brand.clone()
     match (try create_project(s.root, id, name, s.new_brief, s.new_shape, 30, brand.name, brand.primary_color, false)) {
         .Ok(p) => {
@@ -1408,7 +1414,7 @@ priv fn import_files(mut s: Studio) needs { ui.desktop.Host, std.sys.Env, std.sy
     if s.locked() { return }
     let picked = try ui.desktop.Host.open_files(ui.desktop.OpenFileOptions {
         title: .Some("Add footage, photos or sound"), prompt: .Some("Add"), allows_multiple: true,
-        allowed_extensions: ["mp4", "mov", "m4v", "png", "jpg", "jpeg", "heic", "webp", "mp3", "wav", "m4a", "aac", "aiff"],
+        allowed_extensions: ["mp4", "mov", "m4v", "png", "jpg", "jpeg", "heic", "webp", "mp3", "wav", "m4a", "aac", "aiff", "flac"],
     })
     let .Ok(.Some(paths)) = picked else { return }
     s.hist.mark(s.p, s.sel, "")

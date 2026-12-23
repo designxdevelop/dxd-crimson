@@ -1,4 +1,4 @@
-# DXD Crimson: Baku templates
+# Baku templates
 
 Psychoscript scenes for Baku (headless Blender 5.3). Verified on `ba 0.6.1 (6f66abc 2026-12-13)`.
 

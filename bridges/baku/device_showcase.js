@@ -1,4 +1,4 @@
-// DXD Crimson: chamfered display slab in dark anodized aluminium, hero tilt and dolly.
+// Crimson: chamfered display slab in dark anodized aluminium, hero tilt and dolly.
 // Runs in Baku (Blender 5.3 Psychoscript) after session.reset, with `const PARAMS = {...};` prepended.
 // ---- shared rig (kept identical in every template: the runner executes one self-contained file) ----
 const P = {

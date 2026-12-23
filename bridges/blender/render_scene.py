@@ -1,4 +1,4 @@
-"""DXD Crimson: headless Blender 5.1+ renderer.
+"""Crimson: headless Blender 5.1+ renderer.
 
   blender -b --factory-startup --python render_scene.py -- \
       --config config.json --out shot.mp4 --template product_hero [--save-blend scene.blend]

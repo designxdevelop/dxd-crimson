@@ -29,10 +29,11 @@ echo "=== 2. crimson init & show ==="
 "${BIN}" init "DXD E2E Reel" --id e2e-reel --brief "Fast crimson marketing demo" --aspect 16:9 --fps 24
 "${BIN}" show e2e-reel
 
-echo "=== 3. Add fast Blender 3D shot + render Title Card, Baku 3D (preview), Blender 3D (preview) ==="
+echo "=== 3. Render a title card, Baku 3D (preview) and Blender 3D (preview) ==="
+"${BIN}" shot add e2e-reel --id shot-ba --name "Baku Opening" --kind baku_3d --duration-ms 1000 --headline "BAKU" --template title_monolith
 "${BIN}" shot add e2e-reel --id shot-bl --name "Blender Hero" --kind blender_3d --duration-ms 1000 --headline "BLENDER" --template title_card
-"${BIN}" render e2e-reel --shot shot-04
-"${BIN}" baku run e2e-reel shot-01 --preview
+"${BIN}" render e2e-reel --shot shot-03
+"${BIN}" baku run e2e-reel shot-ba --preview
 "${BIN}" blender render e2e-reel shot-bl --preview
 
 echo "=== 4. Assemble master MP4 + contact sheet + Resolve FCPXML/EDL ==="

@@ -1,4 +1,4 @@
-// DXD Crimson: studio cyclorama, obsidian product monolith, glowing ring, orbiting camera.
+// Crimson: studio cyclorama, obsidian product monolith, glowing ring, orbiting camera.
 // Runs in Baku (Blender 5.3 Psychoscript) after session.reset, with `const PARAMS = {...};` prepended.
 // ---- shared rig (kept identical in every template: the runner executes one self-contained file) ----
 const P = {

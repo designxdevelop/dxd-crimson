@@ -1,22 +1,13 @@
 namespace dxd_crimson
 
-/// Resolves the root workspace directory for Crimson projects:
-/// `$CRIMSON_HOME`, or `~/Movies/Crimson` when launched from `/` or a macOS `.app` bundle, or `./.crimson`.
-pub fn resolve_workspace_root() -> str needs { std.sys.Env, std.sys.Fs } {
-    let env_home = std.sys.Env.var("CRIMSON_HOME")
-    if env_home is .Some(h) {
-        if !h.is_empty() {
-            return h
-        }
-    }
+/// Where the videos live: `$CRIMSON_HOME`, or `~/Movies/Crimson` for the installed app and its command line
+/// (and for anything started from `/`, as some MCP clients do), or `./.crimson`.
+pub fn resolve_workspace_root() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let chosen = std.sys.Env.var("CRIMSON_HOME") ?? ""
+    if !chosen.is_empty() { return chosen }
     let cwd = try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => "/" }
-    if cwd == "/" || cwd.contains(".app/") || cwd.ends_with(".app") {
-        if std.sys.Env.var("HOME") is .Some(home) {
-            if !home.is_empty() {
-                return std.path.join(home, "Movies/Crimson")
-            }
-        }
-    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if (app_bundle().is_some() || cwd == "/") && !home.is_empty() { return std.path.join(home, "Movies/Crimson") }
     std.path.join(cwd, ".crimson")
 }
 
@@ -258,6 +249,44 @@ priv fn find_from(mut path: str, home: str) {
     if path.starts_with("assets/") || path.starts_with("renders/") { path = std.path.join(home, path) }
 }
 
+/// An id nobody uses yet, made from a name.
+pub fn free_id(root: str, name: str) -> str needs { std.sys.Fs } {
+    let id = slugify(name)
+    let n: u64 = 2
+    while std.sys.Fs.exists(project_json_path(root, id) ?? "") ?? false {
+        id = "${slugify(name)}-$n"
+        n += 1
+    }
+    id
+}
+
+/// A second video that starts out as this one, with media of its own. In another shape its pages and
+/// titles are made again to fit.
+pub fn copy_project(root: str, id: str, aspect: str) -> Project needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let from = load_project(root, id)?
+    let name = "${from.name} copy"
+    let new_id = free_id(root, name)
+    ensure_project_dirs(root, new_id)?
+    let (a, b) = (project_dir(root, id)?, project_dir(root, new_id)?)
+    // -c clones the files where the disk can, so a copy takes no space.
+    let out = run_cmd("/bin/cp", ["-cR", "$a/assets", "$a/renders", "$b/"], "", 300)?
+    if exit_code_of(out.status) != 0 { fail crimson_err("copy_failed", "The video could not be copied: ${out.stderr.trim()}") }
+    let p = try { std.json.decode<Project>(std.json.encode(from).replace("$a/", "$b/"))? } catch {
+        e => fail crimson_err("copy_failed", "The video could not be copied: $e"),
+    }
+    p.id = new_id
+    p.name = name
+    p.exports = Exports {}
+    // Where a picture lives is part of a clip's fingerprint. What matched before still matches.
+    for i in 0..p.shots.len() {
+        if !p.shots[i].render_key.is_empty() && !shot_needs_render(from, from.shots[i]) {
+            p.shots[i].render_key = "${shot_render_key(p, p.shots[i])}${if shot_is_draft(from.shots[i]) { "-draft" } else { "" }}"
+        }
+    }
+    if !aspect.is_empty() { p.format = format_for_aspect(aspect, p.format.fps) }
+    save_project(root, move p)?
+}
+
 pub fn delete_project(root: str, id: str) needs { std.sys.Fs } fails { CrimsonError } {
     let dir = project_dir(root, id)?
     try {
@@ -389,11 +418,12 @@ test "store crud and safety" {
         let root = "/mem/.crimson"
         let p = create_project(root, "", "Launch Reel", "Fast DXD promo", "16:9", 30, "DXD", "#ff2e4c", true)?
         assert p.id == "launch-reel"
-        assert p.shots.len() == 4
+        assert p.shots.len() == 3 && p.shots[1].kind == "title_card"
+        assert default_starter_shots(p.brand, "A launch video for example.com, please.")[1].prompt == "https://example.com"
 
         let loaded = load_project(root, "launch-reel")?
         assert loaded.name == "Launch Reel"
-        assert loaded.shots.len() == 4
+        assert loaded.shots.len() == 3
 
         let all = list_projects(root)?
         assert all.len() == 1
@@ -420,5 +450,25 @@ test "store crud and safety" {
         delete_project(root, "launch-reel")?
         let after = list_projects(root)?
         assert after.len() == 0
+    }
+}
+
+test "a copy keeps its own media and nothing has to be made again" {
+    provide { std.sys.Host } {
+        let root = "/tmp/crimson-copy-test-${std.sys.Process.pid()}"
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let p = create_project(root, "", "Reel", "", "16:9", 30, "", "", false)?
+        let dir = project_dir(root, p.id)?
+        std.sys.Fs.write_atomic("$dir/assets/logo.png", std.bytes.of_str("logo"))?
+        p.shots = [Shot { id: "shot-01", name: "End", kind: "title_card", image_path: "$dir/assets/logo.png", video_path: "$dir/renders/a.mp4", source_ms: 3000 }]
+        p.shots[0].render_key = shot_render_key(p, p.shots[0])
+        let _ = save_project(root, move p)?
+
+        let same = copy_project(root, "reel", "")?
+        assert same.id == "reel-copy" && same.name == "Reel copy" && copy_project(root, "reel", "")?.id == "reel-copy-2"
+        assert std.sys.Fs.read_text(same.shots[0].image_path)? == "logo" && same.shots[0].image_path.contains("/reel-copy/")
+        assert !shot_needs_render(same, same.shots[0])
+        let upright = copy_project(root, "reel", "9:16")?
+        assert upright.format.width == 1080 && shot_needs_render(upright, upright.shots[0])
     }
 }

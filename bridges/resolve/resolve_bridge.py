@@ -1,4 +1,4 @@
-"""DXD Crimson: DaVinci Resolve 21.1+ bridge.
+"""Crimson: DaVinci Resolve 21.1+ bridge.
 
   ResolvePython resolve_bridge.py --mode status
   ResolvePython resolve_bridge.py --mode sync   --project-json project.json --fcpxml timeline.fcpxml [--lut grade.cube]

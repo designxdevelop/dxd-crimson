@@ -17,7 +17,7 @@ extern uint64_t blood_mac_set_external_texture(uint64_t host, uint64_t slot, uin
 enum { SLOT_VIEWER = 1, SLOT_TIMELINE = 2, KIND_PIXEL_BUFFER = 1 };
 
 // crimson_av_pull(): the playhead frame in the low 32 bits, these flags above it.
-static const uint64_t PULL_PLAYING = 1uLL << 32, PULL_ENDED = 1uLL << 33, PULL_MEDIA = 1uLL << 34, PULL_TYPED = 1uLL << 35, PULL_LEFT = 1uLL << 36;
+static const uint64_t PULL_PLAYING = 1uLL << 32, PULL_ENDED = 1uLL << 33, PULL_MEDIA = 1uLL << 34, PULL_TYPED = 1uLL << 35, PULL_LEFT = 1uLL << 36, PULL_SETTINGS = 1uLL << 37, PULL_UPDATE = 1uLL << 38;
 
 static uint64_t g_host;
 static int g_pipe[2] = { -1, -1 };
@@ -60,8 +60,50 @@ static AVAssetTrack *track_of(NSString *path, AVMediaType type) {
     return [asset_for(path) tracksWithMediaType:type].firstObject;
 }
 
+// ---- The app menu ---------------------------------------------------------------------------
+// The toolkit's own menu hides and quits. A Mac app also says there what it is and has its settings.
+
+static uint64_t g_picked; // PULL_ flags
+
+@interface CrimsonMenu : NSObject
+@end
+@implementation CrimsonMenu
+- (void)about:(id)sender {
+    NSMutableParagraphStyle *para = [NSMutableParagraphStyle new];
+    para.alignment = NSTextAlignmentCenter;
+    para.lineSpacing = 3;
+    NSMutableAttributedString *who = [[NSMutableAttributedString alloc] initWithString:@"By Design X Develop\nPowered by Blood 🩸\nSource code"
+        attributes:@{ NSFontAttributeName: [NSFont systemFontOfSize:NSFont.smallSystemFontSize], NSForegroundColorAttributeName: NSColor.labelColor, NSParagraphStyleAttributeName: para }];
+    NSDictionary *links = @{ @"Design X Develop": @"https://designxdevelop.com/crimson/", @"Blood": @"https://blood-lang.org/", @"Source code": @"https://github.com/designxdevelop/dxd-crimson" };
+    for (NSString *words in links) [who addAttribute:NSLinkAttributeName value:links[words] range:[who.string rangeOfString:words]];
+    // The version is in the bundle twice; an empty build number keeps it from being shown twice.
+    [NSApp orderFrontStandardAboutPanelWithOptions:@{ NSAboutPanelOptionCredits: who, NSAboutPanelOptionVersion: @"" }];
+}
+- (void)settings:(id)sender {
+    g_picked |= PULL_SETTINGS;
+    poke();
+}
+- (void)update:(id)sender {
+    g_picked |= PULL_UPDATE;
+    poke();
+}
+@end
+
+static void fill_app_menu(void) {
+    static CrimsonMenu *target;
+    NSMenu *menu = NSApp.mainMenu.itemArray.firstObject.submenu;
+    if (target || !menu) return;
+    target = [CrimsonMenu new];
+    [menu insertItemWithTitle:@"About Crimson" action:@selector(about:) keyEquivalent:@"" atIndex:0].target = target;
+    [menu insertItemWithTitle:@"Check for Updates…" action:@selector(update:) keyEquivalent:@"" atIndex:1].target = target;
+    [menu insertItem:NSMenuItem.separatorItem atIndex:2];
+    [menu insertItemWithTitle:@"Settings…" action:@selector(settings:) keyEquivalent:@"," atIndex:3].target = target;
+    [menu insertItem:NSMenuItem.separatorItem atIndex:4];
+}
+
 uint64_t crimson_av_open(uint64_t host) {
     g_host = host;
+    @autoreleasepool { fill_app_menu(); }
     if (g_pipe[0] < 0) {
         if (pipe(g_pipe) != 0) return 0;
         for (int i = 0; i < 2; i++) {
@@ -315,6 +357,8 @@ uint64_t crimson_av_pull(void) {
         if (g_typed) flags |= PULL_TYPED;
         if (g_left) flags |= PULL_LEFT;
         g_left = false;
+        flags |= g_picked;
+        g_picked = 0;
         int64_t f = CMTIME_IS_NUMERIC(now) ? CMTimeConvertScale(now, g_fps, kCMTimeRoundingMethod_RoundTowardZero).value : 0;
         return flags | (uint64_t)MAX(0, MIN(f, MAX(0, g_frames - 1)));
     }

@@ -1,4 +1,4 @@
-// DXD Crimson: extruded 3D headline with brand rim light on a reflective floor, cinematic push-in.
+// Crimson: extruded 3D headline with brand rim light on a reflective floor, cinematic push-in.
 // Runs in Baku (Blender 5.3 Psychoscript) after session.reset, with `const PARAMS = {...};` prepended.
 // ---- shared rig (kept identical in every template: the runner executes one self-contained file) ----
 const P = {

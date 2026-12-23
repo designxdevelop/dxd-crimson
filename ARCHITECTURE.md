@@ -1,88 +1,129 @@
-# DXD Crimson — Architecture & Contracts
+# How Crimson is built
 
-Open-source DXD marketing & video creation engine written in **Blood (`blood-lang.org` v0.0.19)**, orchestrating **OpenCode**, **Google Gemini** (Image Gen / Veo / Creative Director), **Baku** (headless Blender 5.3 + Psychoscript), **Blender 5.1+**, **DaVinci Resolve 21+**, and **FFmpeg**.
+One program written in [Blood](https://blood-lang.org/) 0.0.19 is the editor, the command line, the MCP server and the browser version. Everything it cannot do itself runs in another process: FFmpeg, Chrome, Blender, Baku, DaVinci Resolve, OpenCode, and `curl` for Gemini.
 
-## Workspace Layout
+| File | What it does |
+| --- | --- |
+| `src/main.blood` | The command line |
+| `src/desktop.blood`, `src/desktop_view.blood` | The editor: its state and every change to it, and how it is drawn. Nothing in here waits |
+| `src/jobs.blood` | Slow work. `crimson job` is a second copy of the program that gets a project on stdin, makes files and reports on stdout. Only the editor saves the project |
+| `src/player.blood`, `native/crimson_av.m` | Playback, film strips and wave forms through AVFoundation, and the text view for prompts |
+| `src/edit.blood` | Trim, split, reorder, undo, and the fields an agent may change |
+| `src/model.blood`, `src/store.blood`, `src/timing.blood` | The project, its file, exact frames and timecode |
+| `src/storyboard.blood` | Reads a site, asks Gemini for a plan in beats, and turns it into clips, voice lines and music |
+| `src/website.blood`, `bridges/web/` | Films pages and moving type in Chrome |
+| `src/audio.blood` | Voices and music: ducking, cue points, and cutting a track so its drop lands on the cut |
+| `src/ffmpeg.blood` | Stills with camera moves, punch and flash, the export, contact sheets |
+| `src/gemini.blood` | Every call to Google |
+| `src/baku.blood`, `src/blender.blood`, `src/resolve.blood`, `src/opencode.blood` | The other apps |
+| `src/mcp.blood`, `src/server.blood` | MCP over stdio, and the browser version on `127.0.0.1` |
+| `src/update.blood` | Keeps an installed app current |
 
-Runtime project data lives under `<cwd>/.crimson/projects/<project_id>/` (or `$CRIMSON_HOME/projects/<project_id>/`):
+## How a clip gets made
+
+1. A clip stores what it should show. `shot_render_key` in `src/model.blood` hashes everything that changes its picture, and the clip keeps the key of what was last made. A different key means it is out of date.
+2. The editor makes free clips again by itself shortly after a change. Anything that costs money waits for a click and shows its price.
+3. An export first makes what is missing, then joins the clips with FFmpeg. Length and place on the timeline need no new render.
+
+Pictures and sound from Gemini have keys of their own, so a new camera move over a picture never pays for the picture again.
+
+## Filming a page
+
+`bridges/web/record.py` starts a headless Chrome with an empty profile and speaks its debugging protocol over pipes. It puts a clock of its own under the page, so animation advances by exactly one frame per picture however long a picture takes. It declines cookie banners and hides chat bubbles, then pipes frames to FFmpeg.
+
+`fly`, `wall` and moving titles are drawn by `bridges/web/scene.html`, filmed the same way. The pages in them are photographed first.
+
+## Music on the beat
+
+A storyboard counts in beats, so every cut falls on one. The music brief names a tempo and has a line for each cue:
 
 ```
-.crimson/projects/<id>/
+128 BPM. Festival EDM, instrumental.
+0:03.750 Drop: kick on every beat
+0:15.000 Break: the kick drops out
+0:26.250 Final hit: one impact, then echo
+```
+
+The model keeps the tempo exactly but not always the lengths. `src/audio.blood` finds the beats and the loud parts in what came back and cuts the track into pieces that put each cue where the video needs it. A cue is called what stands before its colon.
+
+## Updates
+
+An installed app asks GitHub for the newest release at start and once a day. The download is unpacked into `~/Library/Caches/com.designxdevelop.crimson/update` and kept only if `codesign` finds the identifier and team of Design X Develop and `spctl` finds Apple's notarization. It goes in when you restart from the message, or when the app closes, by two renames that are undone if the second fails. An app signed by anyone else never asks.
+
+To publish a version:
+
+1. Change `VERSION` in `src/update.blood`, and the same number in `package.blood` and `macos/Info.plist`.
+2. `./scripts/build-macos-app.sh` builds and signs `dist/Crimson.app`.
+3. `./scripts/notarize.sh` sends it to Apple with the account signed in to Xcode, waits, and staples the ticket. A few minutes.
+4. `ditto -c -k --norsrc --keepParent dist/Crimson.app Crimson-macOS-arm64.zip`, then attach that file to a GitHub release tagged `v<version>`. Its name must stay the same.
+
+## Where projects live
+
+The installed app and its command line use `~/Movies/Crimson/projects/<project_id>/`. From a checkout it is `.crimson/projects/<project_id>/`. `$CRIMSON_HOME` or `--workspace` picks another place.
+
+```
+projects/<id>/
 ├── project.json
-├── assets/         # Generated Gemini images, Veo videos, audio, LUTs, user media
-├── renders/        # Per-shot rendered PNG/MP4, Baku .blend files, contact sheets
-├── exports/        # Final master MP4, FCPXML 1.11, EDL, platform variants (16:9, 9:16, 1:1)
-└── logs/           # Structured job logs
+├── assets/         # AI pictures, voices, music, logos
+├── renders/        # Every made clip, and the .blend files of 3D ones
+├── exports/        # MP4, FCPXML 1.11, EDL, contact sheet, other shapes (9:16, 1:1)
+└── logs/
 ```
 
-## Canonical `project.json` Schema
+## `project.json`
+
+Paths are absolute. A path that begins with `assets/` or `renders/` is read from the project's own folder, so a project can travel: see `examples/`. Fields with a default can be left out; `src/model.blood` has them all.
 
 ```json
 {
-  "id": "launch-reel-01",
-  "name": "DXD Launch Reel",
-  "brief": "15-second launch video for DXD...",
-  "brand": {
-    "name": "DXD",
-    "primary_color": "#ff2e4c",
-    "accent_color": "#f4f4f8",
-    "bg_color": "#0b0b10",
-    "tagline": "Design x Develop"
-  },
-  "format": {
-    "width": 1920,
-    "height": 1080,
-    "fps": 30,
-    "aspect": "16:9"
-  },
-  "provider": {
-    "active": "gemini",
-    "gemini_image_model": "gemini-2.5-flash-image",
-    "gemini_text_model": "gemini-2.5-flash",
-    "gemini_video_model": "veo-3.0-generate-preview",
-    "opencode_model": "anthropic/claude-sonnet-5-6"
-  },
-  "audio_track": "",
+  "id": "launch",
+  "name": "Launch reel",
+  "brief": "A 20 second launch video for https://example.com",
+  "brand": { "name": "Example", "tagline": "", "primary_color": "#ff2e4c", "accent_color": "#f4f4f8", "bg_color": "#0b0b10", "font": "" },
+  "format": { "width": 1920, "height": 1080, "fps": 30, "aspect": "16:9" },
   "shots": [
     {
       "id": "shot-01",
-      "name": "Hero Reveal",
-      "kind": "baku_3d",
-      "duration_ms": 3000,
-      "prompt": "Sleek obsidian product monolith with crimson rim light...",
-      "headline": "MEET CRIMSON",
-      "subheadline": "Code-driven cinema for DXD",
-      "template": "product_turntable",
-      "script_path": "",
-      "blend_path": "",
-      "image_path": "",
-      "video_path": "",
-      "transition": "crossfade",
-      "transition_ms": 350,
-      "camera_motion": "zoom_in",
-      "status": "draft",
-      "last_error": ""
+      "name": "Homepage",
+      "kind": "website",
+      "duration_ms": 1875,
+      "prompt": "https://example.com",
+      "camera_motion": "fly",
+      "transition": "cut"
+    },
+    {
+      "id": "shot-02",
+      "name": "Promise",
+      "kind": "title_card",
+      "duration_ms": 938,
+      "headline": "Code you own",
+      "template": "slam"
     }
   ],
-  "exports": {
-    "master_mp4": "",
-    "fcpxml_path": "",
-    "edl_path": "",
-    "contact_sheet": ""
-  },
-  "updated_at_ms": 0
+  "audio_clips": [
+    { "id": "audio-01", "track": "voice", "prompt": "Watch this.", "voice": "Puck", "style": "deadpan", "start_ms": 0 },
+    { "id": "audio-02", "track": "music", "prompt": "128 BPM. Festival EDM, instrumental.\n0:01.875 Drop: kick on every beat", "volume": 70 }
+  ]
 }
 ```
 
-### Supported Shot `kind` Values
-- `gemini_image` — Google Gemini image gen -> animated still via FFmpeg camera motion (`zoom_in`, `zoom_out`, `pan_left`, `pan_right`, `static`)
-- `gemini_veo` — Google Gemini Veo motion clip (text-to-video or image-to-video from `image_path`)
-- `baku_3d` — Headless Blender 5.3 render via Baku (`ba`) using `bridges/baku/<template>.js` or custom `script_path`
-- `blender_3d` — Full Blender 5.1+ headless render via `bridges/blender/render_scene.py` or custom `blend_path`
-- `title_card` — Fast kinetic marketing title card rendered directly via FFmpeg/Blender
-- `media` — Existing local image/video clip imported onto the timeline
+### `kind`, what a clip is
 
-## Local Web Studio HTTP API (Served by Blood `pkg/http` on `127.0.0.1:4310`)
+- `website`: real pages. `prompt` is the address. `camera_motion` is `static`, `fly`, or `wall` with several addresses; anything else scrolls
+- `title_card`: type. `template` is `title_card` (still), `slam`, `stack`, `rows` or `quote`; `title_accent`, `slam_accent` and so on put the brand's color behind it. A logo in `image_path` makes it an end card
+- `baku_3d`: Baku, with `bridges/baku/<template>.js` or a script of your own in `script_path`
+- `blender_3d`: Blender, with `bridges/blender/render_scene.py` or your own `blend_path`
+- `gemini_image`: an AI picture with a camera move (`zoom_in`, `zoom_out`, `pan_left`, `pan_right`, `static`)
+- `gemini_veo`: AI video, from `prompt` and an optional first frame in `image_path`
+- `media`: a picture or video you imported
+
+### `transition`, how a clip comes in
+
+`cut`, `punch` (lands too large and snaps to size) or `flash`. Moving pages and moving type land by themselves, and footage always cuts.
+
+## The browser version (`crimson studio`, `127.0.0.1:4310`)
+
+It binds to this Mac only, checks `Host` and `Origin`, takes only JSON for changes, serves media sandboxed, and runs one render at a time.
 
 Static UI files:
 - `GET /` -> `web/index.html`
@@ -95,8 +136,8 @@ JSON API:
   {
     "ok": true,
     "name": "dxd-crimson",
-    "version": "0.1.0",
-    "workspace": "/abs/path/.crimson",
+    "version": "0.2.1",
+    "workspace": "/abs/path",
     "tools": {
       "blood": { "available": true, "path": "...", "detail": "..." },
       "opencode": { "available": true, "path": "...", "detail": "..." },
@@ -107,8 +148,7 @@ JSON API:
       "gemini_configured": false
     },
     "providers": [
-      { "id": "gemini", "name": "Google Gemini (Image / Veo / Director)", "status": "ready" },
-      { "id": "chatgpt_oauth", "name": "Login with ChatGPT (Planned — Disabled)", "status": "planned" }
+      { "id": "gemini", "name": "Google Gemini", "status": "ready" }
     ]
   }
   ```
@@ -120,7 +160,7 @@ JSON API:
 - `POST /api/projects/:id/shots` -> body `ShotInput` -> `201 { "project": Project, "timeline": TimelineSummary }`
 - `PUT /api/projects/:id/shots/:shot_id` -> body `ShotInput` -> `200 { "project": Project, "timeline": TimelineSummary }`
 - `DELETE /api/projects/:id/shots/:shot_id` -> `200 { "project": Project, "timeline": TimelineSummary }`
-- `POST /api/projects/:id/plan` -> body `{ "brief"?: string, "via"?: "gemini"|"opencode"|"template", "shot_count"?: number }` -> `200 { "ok": true, "project": Project, "timeline": TimelineSummary, "log": "..." }`
+- `POST /api/projects/:id/plan` -> body `{ "brief"?: string, "via"?: "gemini"|"opencode"|"template", "shot_count"?: number }` (0 lets the planner decide) -> `200 { "ok": true, "project": Project, "timeline": TimelineSummary, "log": "..." }`
 - `POST /api/projects/:id/shots/:shot_id/render` -> body `{ "preview"?: boolean }` -> `200 { "ok": boolean, "project": Project, "timeline": TimelineSummary, "output_path": "...", "log": "..." }`
 - `POST /api/projects/:id/render-all` -> body `{ "preview"?: boolean }` -> `200 { "ok": boolean, "project": Project, "timeline": TimelineSummary, "master_mp4": "...", "fcpxml_path": "...", "edl_path": "...", "log": "..." }`
 - `POST /api/projects/:id/assemble` -> body `{ "aspect"?: "16:9"|"9:16"|"1:1" }` -> `200 { "ok": boolean, "project": Project, "master_mp4": "...", "contact_sheet": "...", "log": "..." }`
@@ -150,21 +190,13 @@ JSON API:
 }
 ```
 
-## Native MCP Tools (`crimson mcp`)
-1. `crimson_doctor`
-2. `crimson_list_projects`
-3. `crimson_create_project`
-4. `crimson_get_project`
-5. `crimson_add_shot`
-6. `crimson_generate_storyboard`
-7. `crimson_generate_image`
-8. `crimson_generate_video`
-9. `crimson_render_baku`
-10. `crimson_render_blender`
-11. `crimson_assemble_video`
-12. `crimson_resolve_export`
+## MCP (`crimson mcp`)
 
-## Bridge Contracts
+JSON-RPC 2.0 over stdio, with 16 tools: `crimson_doctor`, `crimson_list_projects`, `crimson_create_project`, `crimson_get_project`, `crimson_generate_storyboard`, `crimson_add_shot`, `crimson_edit_clip`, `crimson_make_clip`, `crimson_add_voiceover`, `crimson_add_music`, `crimson_generate_image`, `crimson_generate_video`, `crimson_render_baku`, `crimson_render_blender`, `crimson_assemble_video` and `crimson_resolve_export`. Projects are also resources at `crimson://projects/<id>`. [The skill](.opencode/skills/crimson-video/SKILL.md) has their arguments.
+
+The Director is OpenCode with the agent in `.opencode/agents/director.md` and these tools. It never gets an OpenAI model.
+
+## The bridges to other apps
 
 ### 1. Baku Psychoscript Templates (`bridges/baku/*.js`)
 Blood prepends `const PARAMS = <json>;\n` to the template source and executes it inside a warm Baku (`ba`) Blender 5.3 session (`session.reset` -> `script.run` -> `render.frame` / `render.sequence`).
@@ -181,7 +213,7 @@ Each template MUST:
 Templates:
 - `bridges/baku/product_turntable.js` — Studio cyclorama, glossy obsidian/metallic product hero monolith + glowing accent ring + orbital 3D camera animation.
 - `bridges/baku/title_monolith.js` — Extruded 3D typography (`headline` + `subheadline`) with dramatic crimson/brand rim lighting, reflective dark floor, and cinematic push-in camera move.
-- `bridges/baku/device_showcase.js` — Sleek chamfered 3D display slab framed in dark anodized aluminum; loads `PARAMS.image_path` (if provided) onto the emissive screen material (else procedural brand UI shader), with smooth hero tilt & dolly.
+- `bridges/baku/device_showcase.js` — Sleek chamfered 3D display slab framed in dark anodized aluminum; loads `PARAMS.image_path` (if provided) onto the emissive screen material (without one, an interface in the brand's colors), with smooth hero tilt & dolly.
 
 ### 2. Blender 5.1+ Python Bridge (`bridges/blender/render_scene.py`)
 Invoked as:

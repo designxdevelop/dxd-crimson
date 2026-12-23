@@ -16,6 +16,7 @@ By [Design X Develop](https://designxdevelop.com). Powered by [Blood](https://bl
 - **Makes the voice and the music.** Pick a voice and direct it like an actor. Ask for a tempo and a drop, and the track is cut so the drop lands on your cut. Music steps back while someone speaks.
 - **Edits like an editor.** Trim, split, reorder and snap. Scroll to scrub. J, K, L and Space do what you expect. Undo works for everything.
 - **Renders 3D.** Lettering, products and screens that show your page or picture, through Baku or Blender.
+- **Makes more of them.** Duplicate a finished video, change the words, or switch it to 9:16 and every clip is framed again.
 - **Hands off.** Export 16:9, 9:16 and 1:1, or send the timeline to DaVinci Resolve.
 - **Takes direction.** Tell the Director what to change in your own words, or let any MCP agent work on the same project.
 
@@ -65,7 +66,7 @@ Your videos live in `~/Movies/Crimson`.
 
 ## See a finished project
 
-[examples/dxd-buzz-reel](examples/dxd-buzz-reel) is a 30-second reel for a real studio: 24 clips on 64 beats, three voice lines and a drop. Copy the folder into `~/Movies/Crimson/projects`, then pick it from the list of videos in Crimson. The clips film themselves again on your Mac.
+[examples/dxd-buzz-reel](examples/dxd-buzz-reel) is a 30-second reel for a real studio: 24 clips on 64 beats, three voice lines and a drop. [examples/dxd-intro](examples/dxd-intro) is its 9-second cousin. Copy a folder into `~/Movies/Crimson/projects`, then pick it from the list of videos in Crimson. The clips film themselves again on your Mac, for free. One clip of the reel is a Baku scene, and both use the typeface [Geist](https://vercel.com/font) if you have it.
 
 ## Without the window
 
@@ -77,7 +78,8 @@ alias crimson=/Applications/Crimson.app/Contents/MacOS/Crimson
 crimson init "Launch reel" --id launch --brief "A 20 second launch video for https://example.com. Hype, EDM."
 crimson plan launch                                        # storyboard, voice lines, music brief
 crimson render launch                                      # makes what is missing, then exports
-crimson assemble launch --aspect 9:16                      # the same cut, upright
+crimson assemble launch --aspect 9:16                      # the same cut, cropped upright
+crimson copy launch --aspect 9:16                          # a second video, framed upright
 crimson opencode direct launch --prompt "Open on the logo"  # the Director
 crimson doctor                                             # what is installed
 ```
