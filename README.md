@@ -4,7 +4,7 @@
 
 Crimson orchestrates the full modern creative pipeline from a single compiled Blood binary (`crimson`), a native **Model Context Protocol (MCP)** server for **OpenCode**, and a **Blood-served local Web Studio UI**:
 
-- **Core Engine & HTTP/MCP Server** — Pure [Blood](https://blood-lang.org/) (`0.0.19`) with typed effects (`needs` / `fails`), `pkg/timeline` exact rational frame math, `pkg/http` local Studio server, and JSON-RPC 2.0 stdio MCP.
+- **Core Engine, Native Metal Desktop UI & HTTP/MCP Server** — Pure [Blood](https://blood-lang.org/) (`0.0.19`) with typed effects (`needs` / `fails`), `pkg/ui` + `pkg/ui/desktop` + `pkg/image` for a **100% native macOS Metal GPU desktop app (`Crimson.app`)** with macOS Keychain secret storage, `pkg/timeline` exact rational frame math, `pkg/http` local Web Studio server, and JSON-RPC 2.0 stdio MCP.
 - **OpenCode Creative Director** — Ships with `opencode.json`, `.opencode/agents/director.md`, and `.opencode/skills/crimson-video/SKILL.md` wiring both `crimson mcp` and `ba mcp` (defaults to non-OpenAI models).
 - **Google Gemini (Active AI Provider)** — Image generation (`gemini-2.5-flash-image` / `imagen-*`), Veo motion video generation (`veo-3.0-generate-preview`), and AI storyboard planning (`gemini-2.5-flash`) via `GEMINI_API_KEY`.
 - **Baku (Headless Blender 5.3 + Psychoscript)** — Warm in-memory 3D marketing templates (`product_turntable`, `title_monolith`, `device_showcase`) with snapshots, `.blend` export, and MP4 rendering.
@@ -41,7 +41,23 @@ Optionally symlink `crimson` into `~/.local/bin`:
 ./scripts/install-local.sh
 ```
 
-### 3. Launch the Local Web Studio UI
+### 3. Build & Install Native macOS App (`Crimson.app` in Dock)
+
+Crimson ships a **100% pure Blood native Metal GPU macOS app** (zero Electron, zero WebView) that bundles the Blood binary, bridges, web studio, and OpenCode config, signs with your Apple `Developer ID Application` certificate (hardened runtime + timestamp), installs to `/Applications/Crimson.app`, and optionally pins to your Dock:
+
+```sh
+./scripts/build-macos-app.sh --pin-dock
+```
+
+Or launch the native Metal GPU window straight from your terminal:
+
+```sh
+./bin/crimson app
+```
+
+You can store `GEMINI_API_KEY` either in your shell environment or directly in **macOS Keychain** via the in-app **Settings** panel (`Cmd+,`).
+
+### 4. Launch the Local Web Studio UI (Optional Browser Mode)
 
 ```sh
 export GEMINI_API_KEY="your-key-here"   # optional for local 3D/FFmpeg runs
