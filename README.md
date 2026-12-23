@@ -14,7 +14,7 @@
 4. Select the clip and open **Motion**. Try **Inset screen**, then **Camera → Focus on a point…**. Drag the ends of the camera move on the timeline to change its timing.
 5. Open **Export**. Pick a format, set the size and frame rate, and add any other versions you need. **Copy to folder…** saves a copy outside the project.
 
-Editing, recording, graphics, local captions and exporting work without an AI key. The Mac app checks GitHub for updates and accepts builds signed by Design X Develop and notarized by Apple.
+Editing, recording, graphics, local captions and exporting work without an AI key. Crimson checks GitHub for updates about once a day and accepts only builds signed by Design X Develop and notarized by Apple.
 
 ## What you can make
 
@@ -51,13 +51,14 @@ Chrome films the pages in an empty profile. Both buzz reels also use Baku.
 
 ## Command line and MCP
 
-The app in your Applications folder keeps a `crimson` command for Terminal. It is a link into the app, so updating the app updates the command too.
+The app in your Applications folder keeps a `crimson` command for Terminal. It is a link into the app, so the app, the command and the MCP server are always the same version. Update from the app, with `crimson update`, or by asking your agent, which has a `crimson_update` tool. All three change together. If the app is open, it asks you there when to restart.
 
 ```sh
 crimson doctor
 crimson assemble motion-study --size 4k --codec hevc --color-space pq
 crimson assemble motion-study --batch
 crimson studio --open
+crimson update
 ```
 
 The link goes into the first of `/opt/homebrew/bin`, `/usr/local/bin` and `~/.local/bin` that the app can write to. A `crimson` of your own, such as a source build, stays as it is and does not follow the app. If Terminal cannot find the command, make the link yourself:
