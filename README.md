@@ -51,12 +51,20 @@ Chrome films the pages in an empty profile. Both buzz reels also use Baku.
 
 ## Command line and MCP
 
+The app in your Applications folder keeps a `crimson` command for Terminal. It is a link into the app, so updating the app updates the command too.
+
 ```sh
-alias crimson=/Applications/Crimson.app/Contents/MacOS/Crimson
 crimson doctor
 crimson assemble motion-study --size 4k --codec hevc --color-space pq
 crimson assemble motion-study --batch
 crimson studio --open
+```
+
+The link goes into the first of `/opt/homebrew/bin`, `/usr/local/bin` and `~/.local/bin` that the app can write to. A `crimson` of your own, such as a source build, stays as it is and does not follow the app. If Terminal cannot find the command, make the link yourself:
+
+```sh
+sudo mkdir -p /usr/local/bin
+sudo ln -s /Applications/Crimson.app/Contents/MacOS/Crimson /usr/local/bin/crimson
 ```
 
 The installed app uses `~/Movies/Crimson` for its workspace. A source build uses `.crimson` by default. Set `CRIMSON_HOME` or pass `--workspace DIR` to change it. See `crimson --help` for the full command list.

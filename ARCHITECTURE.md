@@ -29,7 +29,7 @@ One [Blood](https://blood-lang.org/) 0.0.19 program runs the Mac editor, command
 
 1. A clip stores what it should show. `shot_render_key` in `src/model.blood` hashes everything that changes its picture, and the clip keeps the key of what was last made. A different key means it is out of date.
 2. Local clips can refresh in the background. Model choices apply to their own tasks. Existing generated assets can be reused across camera moves and export sizes. Provider rates vary.
-3. The editor prepares missing media before export. The native compositor applies framing and [layers](docs/motion.md) at delivery size. FFmpeg handles audio and muxing. The silent Motion preview uses the same scene in SDR. See [export settings](docs/exports.md).
+3. The editor prepares missing media before export. The native compositor applies framing and [layers](docs/motion.md) at delivery size. FFmpeg handles audio and muxing. The silent Motion preview uses the same scene in SDR. SDR keeps its numbers from end to end: the compositor reads video with sRGB's curve, like photos and type, and writes it the same way. See [export settings](docs/exports.md).
 
 ## Filming a page
 
@@ -54,12 +54,14 @@ The model keeps the tempo exactly but not always the lengths. `src/audio.blood` 
 
 An installed app asks GitHub for the newest release at start and once a day. The download is unpacked into `~/Library/Caches/com.designxdevelop.crimson/update` and kept only if `codesign` finds the identifier and team of Design X Develop and `spctl` finds Apple's notarization. It goes in when you restart from the message, or when the app closes, by two renames that are undone if the second fails. An app signed by anyone else never asks.
 
+At every start an app in an Applications folder also sees to the `crimson` command in Terminal (`keep_command`). That is a link to the program inside the app, so one update serves both. A `crimson` that is anything else stays.
+
 To publish a version:
 
 1. Change `VERSION` in `src/update.blood`, and the same number in `package.blood` and `macos/Info.plist`.
 2. `./scripts/build-macos-app.sh` builds and signs `dist/Crimson.app`.
 3. `./scripts/notarize.sh` sends it to Apple with the account signed in to Xcode, waits, and staples the ticket. A few minutes.
-4. `ditto -c -k --norsrc --keepParent dist/Crimson.app Crimson-macOS-arm64.zip`, then attach that file to a GitHub release tagged `v<version>`. Its name must stay the same.
+4. `ditto -c -k --norsrc --noextattr --noqtn --noacl --keepParent dist/Crimson.app Crimson-macOS-arm64.zip`, then attach that file to a GitHub release tagged `v<version>`. Its name must stay the same.
 
 ## Where projects live
 
@@ -142,7 +144,7 @@ JSON API:
   {
     "ok": true,
     "name": "dxd-crimson",
-    "version": "0.3.1",
+    "version": "0.3.2",
     "workspace": "/abs/path",
     "tools": {
       "blood": { "available": true, "path": "...", "detail": "..." },

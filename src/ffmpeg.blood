@@ -37,9 +37,16 @@ priv fn card_config(p: Project, shot: Shot, mode: str) -> CardRenderConfig {
 }
 
 /// The words of a clip on a see-through PNG. False when there are none.
-pub fn words_layer(repo_root: str, p: Project, shot: Shot, mode: str, out_png: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+pub fn words_layer(repo_root: str, p: Project, shot: Shot, mode: str, out_png: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { CrimsonError } {
     if shot.headline.trim().is_empty() && shot.subheadline.trim().is_empty() { return false }
-    try_render_card_png(repo_root, card_config(p, shot, mode), "$out_png.json", out_png)
+    try_render_card_png(repo_root, card_config(p, shot, mode), "$out_png.json", out_png)?
+}
+
+/// Stops before anything is drawn, or paid for, without the picture it is made from.
+pub fn require_picture(shot: Shot) needs { std.sys.Fs } fails { CrimsonError } {
+    if !shot.image_path.is_empty() && !(std.sys.Fs.exists(shot.image_path) ?? false) {
+        fail crimson_err("missing_picture", "The picture ${shot.image_path} is missing. Put it back or choose another one.")
+    }
 }
 
 priv fn sanitize_hex_for_ffmpeg(hex: str, fallback: str) -> str {
@@ -62,6 +69,8 @@ priv fn secs(ms: u64) -> str {
 /// Players guess at the colours of untagged video, and the guess turns brand reds salmon.
 /// Everything we encode is converted to BT.709 and says so.
 const TO_709: str = "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p"
+/// The sRGB label of a PNG would win over the output options. Its primaries may be Display P3 and stay.
+const SAY_709: str = ",setparams=color_trc=bt709"
 const SILENCE: str = "anullsrc=channel_layout=stereo:sample_rate=48000"
 
 /// Local intermediates use H.264. The final mux already has an encoded picture.
@@ -94,12 +103,13 @@ priv fn run_ffmpeg(args: Vec<str>, out_path: str, timeout_s: u64, mux: bool) nee
 }
 
 /// Renders a crisp Retina marketing card or transparent lower-third PNG via macOS CoreText (`osascript`).
+/// False on a computer that cannot.
 priv fn try_render_card_png(
     repo_root: str,
     cfg: CardRenderConfig,
     cfg_path: str,
     out_png: str,
-) -> bool needs { std.sys.Fs, std.sys.Process } {
+) -> bool needs { std.sys.Fs, std.sys.Process } fails { CrimsonError } {
     let script = std.path.join(repo_root, "bridges/title_card/render_card.js")
     let has_script = try { std.sys.Fs.exists(script)? } catch { std.sys.IoError { .. } => false }
     let has_osa = try { std.sys.Fs.exists("/usr/bin/osascript")? } catch { std.sys.IoError { .. } => false }
@@ -115,17 +125,12 @@ priv fn try_render_card_png(
     if !wrote { return false }
     defer remove_if_exists(cfg_path)
 
-    let out: Option<std.sys.Output> = try {
-        .Some(run_cmd("/usr/bin/osascript", ["-l", "JavaScript", script, cfg_path.clone(), out_png.clone()], "", 20)?)
-    } catch {
-        CrimsonError { .. } => .None,
+    let out = run_cmd("/usr/bin/osascript", ["-l", "JavaScript", script, cfg_path.clone(), out_png.clone()], "", 20)?
+    if exit_code_of(out.status) != 0 {
+        let why = out.stderr.trim().split("Error: ")
+        fail crimson_err("card_failed", "The words or the logo could not be drawn: ${why[why.len() - 1]}")
     }
-    if out is .Some(o) {
-        if exit_code_of(o.status) == 0 {
-            return try { std.sys.Fs.exists(out_png)? } catch { std.sys.IoError { .. } => false }
-        }
-    }
-    false
+    true
 }
 
 /// Renders a crisp marketing title card MP4 using CoreText Retina PNG + FFmpeg fade/encode (with pure-FFmpeg fallback).
@@ -146,7 +151,7 @@ pub fn ffmpeg_render_title_card(
 
     let args: Vec<str> = []
     let draw = ""
-    if try_render_card_png(repo_root, card_config(p, shot, "card"), "${out_path}.card.json", card_png) {
+    if try_render_card_png(repo_root, card_config(p, shot, "card"), "${out_path}.card.json", card_png)? {
         args.append_cloned(["-loop", "1", "-framerate", "$fps", "-i", card_png.clone()])
     } else {
         // Without CoreText: a plain brand card, which needs no font support in ffmpeg.
@@ -158,9 +163,7 @@ pub fn ffmpeg_render_title_card(
     args.append_cloned([
         "-f", "lavfi", "-i", SILENCE,
         // Lands on the cut a little too large, settles at once, then keeps drifting closer.
-        // setparams: the sRGB label of the card's PNG would win over the output options. A photo keeps
-        // its label, which may be Display P3.
-        "-vf", "${draw}${glide("1+0.03*on/$frames+0.07*exp(-on/${fps}*8)", CENTRE)},$TO_709,setparams=color_trc=bt709",
+        "-vf", "${draw}${glide("1+0.03*on/$frames+0.07*exp(-on/${fps}*8)", CENTRE)},$TO_709$SAY_709",
         "-t", secs(dur_ms),
     ])
     run_ffmpeg(args, out_path, 120, false)?
@@ -222,21 +225,36 @@ pub fn ffmpeg_animate_image(
         else { glide("1+0.14*$part", CENTRE) }
     // Half as large again as the video, so a picture with the detail for it stays sharp up close.
     let (big_w, big_h) = (w * 3 / 4 * 2, h * 3 / 4 * 2)
-    let move_vf = "scale=$big_w:$big_h:force_original_aspect_ratio=increase:flags=lanczos,crop=$big_w:$big_h,$motion,scale=$w:$h:flags=area,setsar=1"
+    // Read and scaled once. The option -loop does it for every frame, and never ends with a broken picture.
+    let move_vf = "scale=$big_w:$big_h:force_original_aspect_ratio=increase:flags=lanczos,crop=$big_w:$big_h,loop=-1:1:0,settb=1/$fps,setpts=N,fps=$fps,$motion,scale=$w:$h:flags=area,setsar=1"
 
     // Optional CoreText lower-third transparent PNG overlay
     let lt_png = "${out_path}.lt.png"
     defer remove_if_exists(lt_png)
-    let has_lt = words_layer(repo_root, p, shot, "lower_third", lt_png)
+    let has_lt = words_layer(repo_root, p, shot, "lower_third", lt_png)?
 
-    let args: Vec<str> = ["-loop", "1", "-framerate", "$fps", "-i", image_path.clone(), "-f", "lavfi", "-i", SILENCE]
+    // macOS reads the photo first: ffmpeg shows one tile of an iPhone's, and a JPEG's wide colours come out
+    // pale. A PNG goes straight to ffmpeg, which stops at a broken one. macOS would leave the rest of it blank.
+    let info = probe_media(image_path) ?? MediaInfo {}
+    let photo = "${out_path}.photo.png"
+    defer remove_if_exists(photo)
+    if info.codec != "png" {
+        let _ = run_cmd("/usr/bin/sips", ["-s", "format", "png", image_path.clone(), "--out", photo.clone()], "", 60)?
+        if !(std.sys.Fs.exists(photo) ?? false) { fail crimson_err("bad_picture", "The picture $image_path cannot be read.") }
+    }
+    let source = if info.codec == "png" { image_path.clone() } else { photo.clone() }
+    let look = if info.hdr { TO_709 } else { "$TO_709$SAY_709" }
+
+    let args: Vec<str> = ["-i", source, "-f", "lavfi", "-i", SILENCE]
     if has_lt {
-        args.append_cloned(["-i", lt_png.clone(), "-filter_complex", "[0:v]${move_vf}[bg];[bg][2:v]overlay=0:0:format=auto,$TO_709[v]"])
+        args.append_cloned(["-i", lt_png.clone(), "-filter_complex", "[0:v]${move_vf}[bg];[bg][2:v]overlay=0:0:format=auto,$look[v]"])
     } else {
-        args.append_cloned(["-filter_complex", "[0:v]${move_vf},$TO_709[v]"])
+        args.append_cloned(["-filter_complex", "[0:v]${move_vf},$look[v]"])
     }
     args.append_cloned(["-map", "[v]", "-map", "1:a:0", "-t", secs(dur_ms)])
-    run_ffmpeg(args, out_path, 180, false)?
+    try { run_ffmpeg(args, out_path, 180, false)? } catch {
+        e => fail crimson_err(e.code, "Could not make a clip of $image_path. The picture may be broken.\n${e.message}"),
+    }
     "Animated still ($image_path) with ${shot.camera_motion} -> $out_path"
 }
 
@@ -246,6 +264,7 @@ priv struct ProbeDisposition { pub attached_pic: u64 = 0 }
 @derive(std.Json)
 priv struct ProbeStream {
     pub codec_type: str = "",
+    pub codec_name: str = "",
     pub duration: str = "",
     pub color_space: str = "",
     pub codec_tag_string: str = "",
@@ -267,6 +286,7 @@ pub struct MediaInfo {
     /// 0 for a still image.
     pub ms: u64 = 0,
     pub video: bool = false,
+    pub codec: str = "",
     pub audio: bool = false,
     /// Says which colour matrix it uses.
     pub tagged: bool = false,
@@ -283,6 +303,7 @@ priv fn read_probe(json: str) -> Option<MediaInfo> {
         // Cover art in a music file is not video.
         if s.codec_type == "video" && s.disposition.attached_pic == 0 && !info.video {
             info.video = true
+            info.codec = s.codec_name.clone()
             info.tagged = !s.color_space.is_empty() && s.color_space != "unknown"
             info.hev1 = s.codec_tag_string == "hev1"
             info.hdr = s.color_transfer == "arib-std-b67" || s.color_transfer == "smpte2084"
@@ -302,7 +323,7 @@ pub fn probe_media(path: str) -> Option<MediaInfo> needs { std.sys.Env, std.sys.
     let out = try {
         run_cmd(ffprobe, [
             "-v", "error", "-of", "json",
-            "-show_entries", "stream=codec_type,codec_tag_string,duration,color_space,color_transfer:stream_disposition=attached_pic:format=duration",
+            "-show_entries", "stream=codec_type,codec_name,codec_tag_string,duration,color_space,color_transfer:stream_disposition=attached_pic:format=duration",
             path.clone(),
         ], "", 20)?
     } catch {
@@ -542,6 +563,7 @@ pub fn export_media(
         let generated = s.kind == "title_card" || s.kind == "website" || s.kind == "baku_3d" || s.kind == "blender_3d"
         let photo = !s.image_path.is_empty() && (s.kind == "media" || s.kind == "gemini_image")
         let use_original = photo && s.motion.len() > 0 && s.headline.is_empty() && s.subheadline.is_empty()
+        if photo && (use_original || redraw) && !d.graphics_only { require_picture(s)? }
         if d.graphics_only {
             path = ""
         } else if use_original {

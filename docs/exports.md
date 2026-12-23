@@ -17,6 +17,7 @@ For several versions, add each configuration to the batch. You can render up to 
 - The `4k` shortcut sets the short edge to 2160 pixels, preserving the aspect ratio. Specify `3840x2160` to force that exact size. Use even dimensions from 64 through 8192 and at most 35,389,440 pixels per frame. H.264 is limited to 4096 per side and 9,437,184 pixels. Actual hardware limits vary.
 - Use an integer frame rate from 1 through 240, or select 23.976, 29.97 or 59.94 for the corresponding exact fractional rate. The export clock can differ from the edit clock.
 - H.264 and HEVC accept a quality preset or a bitrate from 1 to 500 Mbps. For quick reviews, start with a small SDR draft.
+- SDR colors keep their numbers. A brand color, a photo and a clip come out as they went in, and wide-color photos from a phone are converted to match.
 - Choose PQ or HLG with HEVC or ProRes to carry HDR. Preserve the original color metadata on imported media. Native screen recordings are SDR. Output size and transfer function cannot restore missing source detail. Check the finished file on an HDR display.
 
 ## Captions and Resolve
