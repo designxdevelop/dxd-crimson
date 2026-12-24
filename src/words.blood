@@ -1,6 +1,6 @@
 namespace dxd_crimson
 
-// What is said in a video, as text. The Mac writes it down by itself (bridges/speech/listen.swift), once for every
+// What is said in a video, as text. Apple Speech or the local Whisper listener writes it down once for every
 // file. The words belong to the file: a clip that is cut, moved or copied keeps them. Cutting the text cuts the video.
 
 /// A word of a file and when it is said in it, in milliseconds.
@@ -97,25 +97,75 @@ pub fn read_heard(root: str, p: Project, language: str) -> (Vec<Heard>, bool) ne
     (out, all)
 }
 
-/// Writes down every file that has not been yet. `language` is one like "de-DE", or empty for the Mac's own.
-pub fn write_down(root: str, repo_root: str, p: Project, language: str, say: |str| -> ()) -> Vec<Heard> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+/// Whisper's command line writes one timed segment per word with -ml 1 -sow. Keep the same format as Apple Speech.
+priv fn whisper_words(raw: str) -> str fails { CrimsonError } {
+    let bad = crimson_err("cannot_listen", "The listener did not return timed words.")
+    let .Ok(data) = try std.json.Value.parse(raw) else { fail bad }
+    let .Some(rows) = data.get_view("transcription") else { fail bad }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("words")
+    w.begin_array()
+    for i in 0..rows.len() {
+        let .Ok(row) = try rows.at(i) else { fail bad }
+        let .Some(offsets) = row.get_view("offsets") else { fail bad }
+        let from = mcp_arg_u64(offsets.to_owned(), "from", 0)
+        let to = mcp_arg_u64(offsets.to_owned(), "to", 0)
+        let text = json_text(row, "text").trim()
+        if text.is_empty() || to <= from { continue }
+        w.begin_array()
+        w.u64(from)
+        w.u64(to)
+        w.str(text)
+        w.end_array()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn listen_here(repo: str, path: str, language: str, say: |str| -> ()) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    if std.os.target() is .MacOs {
+        let program = std.path.join(repo, "bridges/speech/listen")
+        if !(std.sys.Fs.exists(program) ?? false) { fail crimson_err("no_listener", "This copy of Crimson came without its listener. Run ./scripts/build.sh.") }
+        let out = run_cmd(program, [path.clone(), language.clone()], "", 3600)?
+        if exit_code_of(out.status) == 0 && read_words(out.stdout).is_some() { return out.stdout }
+        let why = first_line(out.stderr.trim())
+        fail crimson_err("cannot_listen", if why.is_empty() { "The words in ${std.path.file_name(path) ?? "a clip"} could not be written down." } else { why })
+    }
+    let program = std.path.join(repo, if std.os.target() is .Windows { "bridges/speech/whisper-cli.exe" } else { "bridges/speech/whisper-cli" })
+    if !(std.sys.Fs.exists(program) ?? false) { fail crimson_err("no_listener", "Install the complete Crimson package or run scripts/build-speech.py to build its local listener.") }
+    let .Some(media) = probe_media(path) else { fail crimson_err("cannot_listen", "Crimson could not open ${std.path.file_name(path) ?? "a clip"}.") }
+    if !media.audio { return r#"{"words":[]}"# }
+    let model = need(speech_tool(), say)?
+    let dir = caption_scratch()?
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    let .Some(ffmpeg) = resolve_ffmpeg_bin() else { fail crimson_err("missing_ffmpeg", NO_FFMPEG) }
+    let audio = caption_run(ffmpeg, ["-nostdin", "-v", "error", "-protocol_whitelist", "file", "-i", path.clone(), "-map", "0:a:0", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "$dir/voice.wav"], 600)?
+    if exit_code_of(audio.status) != 0 { fail crimson_err("cannot_listen", "Crimson could not read the sound in ${std.path.file_name(path) ?? "a clip"}.") }
+    let code = if language.is_empty() { "auto" } else { std.text.lower(language.replace("_", "-").split("-")[0]) }
+    let out = run_cmd(program, ["-m", model, "-l", code, "-ml", "1", "-sow", "-np", "-oj", "-of", "heard", "-f", "voice.wav"], dir, 3600)?
+    if exit_code_of(out.status) != 0 { fail crimson_err("cannot_listen", "The local listener could not transcribe this clip. ${first_line(out.stderr)}") }
+    whisper_words(std.sys.Fs.read_text("$dir/heard.json") ?? "")?
+}
+
+test "the local listener keeps word times and skips blank segments" {
+    let text = whisper_words(r#"{"transcription":[{"text":"","offsets":{"from":0,"to":320}},{"text":" And","offsets":{"from":320,"to":370}},{"text":" later.","offsets":{"from":540,"to":900}}]}"#)?
+    assert read_words(text) == .Some([Spoken { from: 320, to: 370, text: "And" }, Spoken { from: 540, to: 900, text: "later." }])
+    assert (try whisper_words("{}")).is_err()
+}
+
+/// Writes down every file that has not been yet. Use a language like de-DE or leave it to the listener.
+pub fn write_down(root: str, repo_root: str, p: Project, language: str, say: |str| -> ()) -> Vec<Heard> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
     let files = talking_files(p)
     if files.is_empty() { fail crimson_err("nobody_talks", "Nobody is talking in this video yet. Add footage with sound, or a voiceover.") }
     ensure_project_dirs(root, p.id)?
-    let program = std.path.join(repo_root, "bridges/speech/listen")
     for i in 0..files.len() {
         let .Some(kept) = words_path(root, p, files[i], language) else { continue }
-        if std.sys.Fs.exists(kept) ?? false { continue }
+        if read_words(std.sys.Fs.read_text(kept) ?? "").is_some() { continue }
         say(if files.len() == 1 { "Listening" } else { "Listening to ${i + 1} of ${files.len()}" })
-        if !(std.sys.Fs.exists(program) ?? false) { fail crimson_err("no_listener", "This copy of Crimson came without its listener. Run ./scripts/build.sh.") }
-        let out = run_cmd(program, [files[i].clone(), language.clone()], "", 3600)?
-        if exit_code_of(out.status) != 0 || read_words(out.stdout).is_none() {
-            let why = first_line(out.stderr.trim())
-            let name = std.path.file_name(files[i]) ?? "a clip"
-            if why.is_empty() { why = "The words in $name could not be written down." }
-            fail crimson_err("cannot_listen", why)
-        }
-        try { std.sys.Fs.write_atomic(kept, std.bytes.of_str(out.stdout))? } catch { e => fail crimson_err("fs_error", "Could not keep the words: $e") }
+        let text = listen_here(repo_root, files[i], language, |step| say(step))?
+        try { std.sys.Fs.write_atomic(kept, std.bytes.of_str(text))? } catch { e => fail crimson_err("fs_error", "Could not keep the words: $e") }
     }
     read_heard(root, p, language).0
 }

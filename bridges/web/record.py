@@ -12,10 +12,12 @@ fast: screens a second, and the part of that speed the first frame already has.
 the words goes under the page, which gets the rest of the picture. A scene is moving type or moving
 pages, drawn by scene.html; its "pages" are photographed first. While it films, the page's clock only
 moves between two pictures, so animation comes out smooth however long a picture takes. Chrome runs with an empty profile of its own, declines cookies, and is gone afterwards.
+--chrome names the browser to use; any that is built on Chromium will do.
 """
-import base64, json, os, re, select, shutil, struct, subprocess, sys, tempfile, time
+import base64, json, os, queue, re, shutil, struct, subprocess, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from pathlib import Path
 from typing import NamedTuple, Optional
 
 CHROMES = [
@@ -297,31 +299,72 @@ window.__page = {
 
 class Chrome:
     """A browser of our own, driven over a pipe: nothing listens on the network."""
+    chosen = ""
+
+    @classmethod
+    def binary(cls):
+        found = cls.chosen or os.environ.get("CRIMSON_CHROME") or next((c for c in CHROMES if os.path.exists(c)), None)
+        if not found:
+            raise Problem("Google Chrome is not installed. Crimson films websites with it: https://www.google.com/chrome")
+        return found
+
+    @classmethod
+    def folder(cls):
+        """A folder the browser may use. One from Ubuntu's snap store sees no hidden folders and has a /tmp of its own."""
+        snap = Path.home() / "snap/chromium/common"
+        return tempfile.mkdtemp(prefix="crimson-web-", dir=snap if "snap" in os.path.realpath(cls.binary()) and snap.is_dir() else None)
 
     def __init__(self):
-        binary = os.environ.get("CRIMSON_CHROME") or next((c for c in CHROMES if os.path.exists(c)), None)
-        if not binary:
-            raise Problem("There is no browser to film with. Set CRIMSON_CHROME to one.")
-        self.profile = tempfile.mkdtemp(prefix="crimson-web-")
+        binary = self.binary()
+        self.profile = self.folder()
         flags = [
             "--headless=new", "--remote-debugging-pipe", "--user-data-dir=" + self.profile, "--no-first-run",
             "--no-default-browser-check", "--disable-extensions", "--disable-background-networking", "--disable-component-update",
-            "--disable-sync", "--use-mock-keychain", "--mute-audio", "--hide-scrollbars", "--force-color-profile=srgb",
-            "--autoplay-policy=no-user-gesture-required", "about:blank",
+            "--disable-sync", "--use-mock-keychain", "--password-store=basic", "--mute-audio", "--hide-scrollbars", "--force-color-profile=srgb",
+            "--autoplay-policy=no-user-gesture-required",
         ]
-        # Chrome talks on descriptors 3 and 4; the shell turns our two ends of the pipe into those.
-        self.p = subprocess.Popen(["/bin/sh", "-c", 'exec "$@" 3<&0 4>&1 </dev/null >/dev/null 2>&1', "sh", binary] + flags, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        if sys.platform.startswith("linux"):
+            # Without a graphics card Chrome rounds down in every layer it draws, and moving scenes come out darker.
+            flags += ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"]
+        flags.append("about:blank")
+        if os.name == "nt":
+            import msvcrt
+            (theirs, into), (out, ours) = os.pipe(), os.pipe()
+            ends = [msvcrt.get_osfhandle(fd) for fd in (theirs, ours)]
+            for end in ends:
+                os.set_handle_inheritable(end, True)
+            self.p = subprocess.Popen([binary, "--remote-debugging-io-pipes=%d,%d" % tuple(ends)] + flags, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                      stderr=subprocess.DEVNULL, startupinfo=subprocess.STARTUPINFO(lpAttributeList={"handle_list": ends}))
+            os.close(theirs)
+            os.close(ours)
+            self.into, self.out = os.fdopen(into, "wb"), os.fdopen(out, "rb")
+        else:
+            # Chrome talks on descriptors 3 and 4; the shell turns our two ends of the pipe into those.
+            self.p = subprocess.Popen(["/bin/sh", "-c", 'exec "$@" 3<&0 4>&1 </dev/null >/dev/null 2>&1', "sh", binary] + flags, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            self.into, self.out = self.p.stdin, self.p.stdout
+        self.heard = queue.Queue()
+        threading.Thread(target=self.listen, daemon=True).start()
         self.n, self.session, self.buf, self.events = 0, None, b"", []
         page = [t for t in self.do("Target.getTargets")["targetInfos"] if t["type"] == "page"][0]
         self.session = self.do("Target.attachToTarget", targetId=page["targetId"], flatten=True)["sessionId"]
 
+    def listen(self):
+        got = b"-"
+        while got:
+            try:
+                got = os.read(self.out.fileno(), 1 << 20)
+            except (OSError, ValueError):
+                got = b""
+            self.heard.put(got)
+
     def message(self, until):
         while b"\0" not in self.buf:
-            ready, _, _ = select.select([self.p.stdout], [], [], max(0.0, until - time.time()))
-            got = os.read(self.p.stdout.fileno(), 1 << 20) if ready else b""
-            if not ready:
-                raise Problem("the page stopped answering")
+            try:
+                got = self.heard.get(timeout=max(0.0, until - time.time()))
+            except queue.Empty:
+                raise Problem("the page stopped answering") from None
             if not got:
+                self.heard.put(got)
                 raise Problem("Chrome quit while it was working")
             self.buf += got
         raw, self.buf = self.buf.split(b"\0", 1)
@@ -332,8 +375,8 @@ class Chrome:
         msg = {"id": self.n, "method": method, "params": params}
         if self.session:
             msg["sessionId"] = self.session
-        self.p.stdin.write(json.dumps(msg).encode() + b"\0")
-        self.p.stdin.flush()
+        self.into.write(json.dumps(msg).encode() + b"\0")
+        self.into.flush()
         until = time.time() + 45
         while True:
             m = self.message(until)
@@ -407,6 +450,14 @@ class Chrome:
         return base64.b64decode(self.do("Page.captureScreenshot", format="png", optimizeForSpeed=True, **more)["data"])
 
     def close(self):
+        if os.name == "nt":
+            # Its other processes hold on to files in the profile until it has gone by itself.
+            try:
+                self.session = None
+                self.do("Browser.close")
+                self.p.wait(5)
+            except (Problem, OSError, subprocess.TimeoutExpired):
+                pass
         self.p.kill()
         self.p.wait()
         shutil.rmtree(self.profile, ignore_errors=True)
@@ -622,7 +673,7 @@ def photograph(url, w, h, dark, folder, starts, wall):
         out = os.path.join(folder, "%d.png" % abs(hash(url)))
         with open(out, "wb") as f:
             f.write(chrome.picture(captureBeyondViewport=True, clip={"x": 0, "y": 0, "width": css, "height": round(tall), "scale": 1}))
-        return "file://" + out
+        return Path(out).as_uri()
 
 
 def scene(chrome, look, w, h, fps, dark, folder):
@@ -637,13 +688,16 @@ def scene(chrome, look, w, h, fps, dark, folder):
             starts = {}
             look["pictures"] = list(pool.map(lambda u: photograph(u, *size, dark, folder, starts, look["look"] == "wall"), pages))
             look["start"] = starts[pages[0]]
-    look.update(width=w, height=h)
+    here, face = Path(__file__).resolve(), ""
+    if sys.platform != "darwin":  # where the Mac's typeface has to be replaced
+        face = Path(shutil.copy(here.parents[2] / "fonts" / "NunitoSans.ttf", folder)).as_uri()
+    look.update(width=w, height=h, face=face)
     chrome.do("Page.enable")
     chrome.do("Emulation.setDeviceMetricsOverride", width=w, height=h, deviceScaleFactor=1, mobile=False)
     chrome.do("Page.addScriptToEvaluateOnNewDocument", source="window.PARAMS = %s;" % json.dumps(look))
     chrome.do("Page.setLifecycleEventsEnabled", enabled=True)
     chrome.events = []
-    chrome.do("Page.navigate", url="file://" + os.path.join(os.path.dirname(os.path.abspath(__file__)), "scene.html"))
+    chrome.do("Page.navigate", url=Path(shutil.copy(here.with_name("scene.html"), folder)).as_uri())
     chrome.wait_for("load", 20)
     chrome.js("start(%d)" % (6 if pages else 12))
     return lambda i: chrome.js("frame(%.6f, %.6f)" % (i / fps, 1 / fps))
@@ -683,6 +737,7 @@ def main(argv):
         return argv.pop(i)
     words, ground, ffmpeg, logo, glide = option("--words"), option("--ground", "#000000"), option("--ffmpeg", "ffmpeg"), option("--logo"), option("--glide", "0.62,0.4")
     plan, start = option("--web-motion"), option("--web-start-ms")
+    Chrome.chosen = option("--chrome", "")
     # A page is read as it looks in the dark, if it can: that is how it will look best on a screen full of video.
     dark, hold = "--dark" in argv or argv[:1] == ["read"], "--hold" in argv
     a = [x for x in argv if not x.startswith("--")]
@@ -705,10 +760,10 @@ def main(argv):
     if words:
         with open(words, "rb") as f:
             band = struct.unpack(">I", f.read(24)[20:])[0]
-    chrome, folder = Chrome(), tempfile.mkdtemp(prefix="crimson-web-")
+    chrome, folder = Chrome(), Chrome.folder()
     try:
         if a[0] == "scene":
-            with open(a[1]) as f:
+            with open(a[1], encoding="utf-8") as f:
                 step = scene(chrome, json.load(f), w, h - band, int(a[4]), dark, folder)
             write(chrome, step, a[2], w, h, int(a[4]), int(a[5]), words, band, ground, ffmpeg)
             return
@@ -743,4 +798,5 @@ if __name__ == "__main__":
     try:
         main(sys.argv[1:])
     except Problem as e:
+        sys.stderr.reconfigure(encoding="utf-8")
         sys.exit(str(e))

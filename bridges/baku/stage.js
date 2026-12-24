@@ -81,7 +81,7 @@ export class Stage {
     this.seconds = P.frames / P.fps;
     const s = (this.scene = C.scene);
     const r = s.render;
-    r.engine = options.engine || 'CYCLES';
+    r.engine = (P.card !== false && options.engine) || 'CYCLES';
     r.resolution_x = Math.round(P.width);
     r.resolution_y = Math.round(P.height);
     r.resolution_percentage = 100;
@@ -94,14 +94,14 @@ export class Stage {
     r.use_motion_blur = options.blur !== 0;
     r.motion_blur_shutter = options.blur ?? 0.5;
     const c = s.cycles;
-    // Five times as fast as the processor, which Blender takes by itself where there is no graphics chip to use.
-    c.device = 'GPU';
+    // Five times as fast as the processor.
+    c.device = P.card === false ? 'CPU' : 'GPU';
     c.samples = P.samples;
     c.use_adaptive_sampling = true;
     c.adaptive_threshold = 0.03;
     c.use_denoising = true;
     c.denoiser = 'OPENIMAGEDENOISE';
-    c.denoising_use_gpu = true;
+    c.denoising_use_gpu = P.card !== false;
     c.max_bounces = 6;
     c.glossy_bounces = 4;
     c.diffuse_bounces = 2;

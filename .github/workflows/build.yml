@@ -1,0 +1,211 @@
+name: Crimson
+on:
+  push:
+    branches: [main, "t3/crimson-1.0"]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mac:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { persist-credentials: false }
+      - name: Install the pinned Blood toolchain and test dependencies
+        run: |
+          version="$(sed -n 's/^ *toolchain: "\(.*\)".*/\1/p' package.blood)"
+          file="blood-$version-macos-arm64.tar.gz"
+          mkdir -p ~/.blood/bin /tmp/blood /tmp/jsdom
+          cd /tmp/blood
+          curl -fsSL --retry 3 --remote-name-all "https://github.com/anomalyco/blood/releases/download/v$version/{$file,SHA256SUMS.txt}"
+          grep " $file\$" SHA256SUMS.txt | shasum -a 256 -c -
+          tar xzf "$file"
+          ln -s /tmp/blood/blood ~/.blood/bin/blood
+          brew install -q ffmpeg
+          npm install --prefix /tmp/jsdom --silent jsdom@31
+      - run: ~/.blood/bin/blood pkg fetch && scripts/build.sh
+      - run: python3 ci/mac.py
+
+  player:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { persist-credentials: false }
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang-19 ffmpeg python3-numpy libfreetype-dev libharfbuzz-dev libfontconfig-dev fonts-dejavu-core
+          echo /usr/lib/llvm-19/bin >> "$GITHUB_PATH"
+      - run: clang -std=c23 -O3 -march=x86-64-v3 -Wall -Wextra -Werror tests/test_curves.c -lm -o curves && ./curves
+      - run: tests/test_decoding.sh
+      - run: ci/player/run.sh
+
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-latest }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    container: almalinux:9
+    timeout-minutes: 30
+    env:
+      BLOOD_CC: ${{ github.workspace }}/scripts/blood-cc
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { persist-credentials: false }
+      - run: scripts/linux-build-deps.sh
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with: { path: ~/.cache/blood/pkgs, key: "blood-${{ hashFiles('package.lock') }}" }
+      # The public half of the key that signs releases (scripts/sign-release.blood). Without it Crimson does not update itself.
+      - run: |
+          sed -i "s|RELEASE_KEY: str = \"\"|RELEASE_KEY: str = \"$KEY\"|" src/update.blood
+        if: vars.CRIMSON_PUBLIC_KEY != ''
+        shell: bash
+        env: { KEY: "${{ vars.CRIMSON_PUBLIC_KEY }}" }
+      - run: blood pkg fetch
+      - run: blood check
+      - run: mkdir -p bin && blood build --release dxd_crimson.main -o bin/crimson && bin/crimson --version
+      - run: blood test
+      - run: python3 tests/test_panel.py
+      - run: python3 tests/test_update.py
+      - run: python3 scripts/build-speech.py
+      - run: scripts/package-linux.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with: { name: "Crimson-Linux-${{ matrix.arch }}", path: dist/*.tar.gz }
+
+  linux-app:
+    needs: linux
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["ubuntu:22.04", "ubuntu:24.04", "debian:12", "debian:13", "fedora:latest", "archlinux:latest", "opensuse/tumbleweed:latest"]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with: { name: Crimson-Linux-x86_64 }
+      - run: docker run --rm -v "$PWD:/repo" -w /repo ${{ matrix.image }} bash tests/test_linux.sh Crimson-Linux-x86_64.tar.gz out
+      - run: echo "name=$(echo '${{ matrix.image }}' | tr ':/' '--')" >> "$GITHUB_OUTPUT"
+        id: tag
+        if: always()
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with: { name: "test-${{ steps.tag.outputs.name }}", path: out }
+
+  # The window itself, on a display without a screen.
+  linux-window:
+    needs: linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with: { name: Crimson-Linux-x86_64 }
+      # With a driver that draws without a graphics card.
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq xvfb xdotool imagemagick ffmpeg mesa-vulkan-drivers libvulkan1 fonts-dejavu-core >/dev/null
+      - run: tar xzf Crimson-Linux-x86_64.tar.gz && python3 tests/test_window.py Crimson/bin/crimson out
+      - run: python3 tests/test_over.py
+        env: { CRIMSON_BIN: Crimson/bin/crimson }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with: { name: test-linux-window, path: out }
+
+  # Records a real screen: Xvfb with a window manager, and the desktop of a Windows runner.
+  recorder:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { persist-credentials: false }
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q clang ffmpeg xvfb openbox libxcb1-dev libxcb-randr0-dev libxcb-xtest0 libwayland-dev libpipewire-0.3-dev
+        if: runner.os == 'Linux'
+      - run: choco install ffmpeg --no-progress -y
+        if: runner.os == 'Windows'
+      - run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} tests/test_capture.py out
+      - run: python3 tests/test_panel.py # here Linux has a browser, too
+        if: runner.os == 'Linux'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with: { name: "test-recorder-${{ runner.os }}", path: out/*.mp4 }
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { persist-credentials: false }
+      - name: Blood
+        run: |
+          $version = (Select-String -Path package.blood -Pattern 'toolchain: "(.*)"').Matches[0].Groups[1].Value
+          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.ps1" -OutFile "$env:RUNNER_TEMP\install.ps1"
+          & "$env:RUNNER_TEMP\install.ps1" -Version $version -InstallRoot "$env:RUNNER_TEMP\blood" -NoPathUpdate
+          "$env:RUNNER_TEMP\blood\bin" | Out-File -Append $env:GITHUB_PATH
+          clang scripts/blood-cc.c -o "$env:RUNNER_TEMP\blood-cc.exe"
+          "BLOOD_CC=$env:RUNNER_TEMP\blood-cc.exe" | Out-File -Append $env:GITHUB_ENV
+      - run: blood --version; clang --version; where.exe lld-link
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        id: libs
+        with: { path: native/port/windows, key: "windows-libs-${{ hashFiles('scripts/windows-build-deps.ps1') }}" }
+      - run: scripts/windows-build-deps.ps1
+        if: steps.libs.outputs.cache-hit != 'true'
+      # At once, so that a later step may fail.
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        if: steps.libs.outputs.cache-hit != 'true'
+        with: { path: native/port/windows, key: "${{ steps.libs.outputs.cache-primary-key }}" }
+      # The public half of the key that signs releases (scripts/sign-release.blood). Without it Crimson does not update itself.
+      - run: |
+          sed -i "s|RELEASE_KEY: str = \"\"|RELEASE_KEY: str = \"$KEY\"|" src/update.blood
+        if: vars.CRIMSON_PUBLIC_KEY != ''
+        shell: bash
+        env: { KEY: "${{ vars.CRIMSON_PUBLIC_KEY }}" }
+      - run: blood pkg fetch
+      - run: blood check
+      - run: mkdir bin, out; blood build --release dxd_crimson.main -o bin/crimson.exe; bin/crimson.exe --version
+      - run: bin/crimson.exe app --headless-render out/home.png
+      - run: choco install ffmpeg --no-progress -y
+      - run: tests/test_window.ps1 bin/crimson.exe out
+      - run: python tests/test_color.py && python tests/test_studio.py && python tests/test_over.py
+        env: { CRIMSON_BIN: bin/crimson.exe }
+      - run: blood test
+      - run: python tests/test_panel.py
+      - run: python tests/test_update.py
+      - run: python scripts/build-speech.py
+      - run: python tests/test_words_port.py
+      - run: scripts/package-windows.ps1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with: { name: Crimson-Windows-x86_64, path: dist/*.zip }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with: { name: test-window, path: out }
+
+  windows-app:
+    needs: windows
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with: { name: Crimson-Windows-x86_64 }
+      - run: choco install ffmpeg --no-progress -y
+      - run: tests/test_windows.ps1 Crimson-Windows-x86_64.zip out
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with: { name: test-windows, path: out }

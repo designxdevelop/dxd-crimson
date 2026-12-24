@@ -50,12 +50,35 @@ pub fn estimate_project(p: Project) -> Estimate {
     Estimate { unmade: todo.len(), cents, silent: p.audio_clips.count(|c| c.path.is_empty()), variable, making: making_costs(p) }
 }
 
-pub fn open_tool(mut s: Studio, kind: str) needs { Av, std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+/// For a tool that is open already: "raise" brings its window forward, "close" closes it.
+@derive(std.Json)
+priv struct ToolCall { kind: str }
+
+/// What became of the copy that the export panel asked for.
+@derive(std.Json)
+pub struct CopiedPanel {
+    pub kind: str = "copied",
+    pub message: str = "",
+    pub error: str = "",
+}
+
+pub fn tool_name(kind: str) -> str {
+    match kind { "motion" => "Motion", "output" => "Export", "canvas" => "Canvas", _ => "AI providers" }
+}
+
+pub fn open_tool(mut s: Studio, kind: str) needs { Av, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    if s.sheet is .Tool {
+        if Av.panel(std.bytes.of_str(std.json.encode(ToolCall { kind: if kind == "close" { "close" } else { "raise" } }))) == 0 {
+            fail crimson_err("behind", "This desktop lets no app bring a window forward. Look for “${tool_name(s.tool)} – Crimson”.")
+        }
+        return
+    }
     if s.locked() && !(kind == "capture" && s.recording) { fail crimson_err("busy", "Wait for the Director to finish first.") }
     if (kind == "motion" || kind == "output") && s.tl.total_frames == 0 {
         fail crimson_err("empty", "Add a clip before opening this tool.")
     }
     if s.home && kind != "providers" { fail crimson_err("empty", "Open a project first.") }
+    if kind == "capture" && !(std.os.target() is .MacOs) { return record_tool(mut s)? }
     if !s.home { ensure_project_dirs(s.root, s.p.id)? }
     let estimate = estimate_project(s.p)
     s.speed = 0
@@ -71,8 +94,14 @@ pub fn open_tool(mut s: Studio, kind: str) needs { Av, std.sys.Fs, std.sys.Clock
         kits: if kind == "providers" { load_kits(s.workspace) } else { [] },
         busy: s.busy(), unmade: estimate.unmade, cents: estimate.cents, silent: estimate.silent, variable: estimate.variable,
     }
-    if Av.panel(std.bytes.of_str(std.json.encode(payload))) == 0 { fail crimson_err("panel", "Could not open the editor.") }
+    let opened = Av.panel(std.bytes.of_str(std.json.encode(payload)))
+    if opened == 0 { fail crimson_err("panel", "Could not open the editor.") }
     if kind == "capture" { s.recording = true }
+    // In a window of its own, not a sheet over this one as on the Mac. This one waits all the same.
+    if opened == 2 {
+        s.sheet = .Tool
+        s.tool = kind.clone()
+    }
 }
 
 priv fn read_reply() -> str needs { Av } {
@@ -92,6 +121,38 @@ priv fn read_reply() -> str needs { Av } {
     }
 }
 
+/// What people chose in a dialog of native/port/desk.c. They may have gone on in the window before they did.
+priv fn take_files(mut s: Studio, reply: std.json.Value, mut cmds: ui.Cmds<StudioMsg>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let action = mcp_arg_str(reply, "action", "")
+    let .Some(list) = reply.get_view("paths") else { return }
+    let paths = (std.json.decode<Vec<str>>(list.encode()) ?? []).map(|p| slashes(p))
+    if paths.is_empty() { return }
+    let path = paths[0].clone()
+    if action == "new" || action == "duplicate" {
+        if !is_document(path) { path = "$path.crimson" }
+    }
+    if action != "open" && action != "new" {
+        let document = mcp_arg_str(reply, "about", "")
+        let what = ""
+        if (try std.text.split_once(document, "\n")) is .Ok(cut) { what = cut.after.clone(); document = cut.before.clone() }
+        if s.home || document != s.document { fail crimson_err("changed_project", "The original project is no longer open.") }
+        if s.locked() { fail crimson_err("busy", "Wait for the Director to finish first.") }
+        if action == "import" { add_files(mut s, paths); return }
+        if action == "over" { add_over(mut s, paths); return }
+        if action == "picture" {
+            if find_shot_index(s.p, what).is_none() { return }
+            select(mut s, what)
+            set_picture(mut s, path)
+            return
+        }
+        if action == "face" {
+            if find_member(s.p, what).is_some() { change(mut s, CastAsk { name: what, picture: .Some(path) }) }
+            return
+        }
+    }
+    cmds.send(.Document { action, path })
+}
+
 @derive(std.Json)
 priv struct OutputChanges {
     pub delivery: Delivery,
@@ -104,18 +165,29 @@ pub fn finish_tool(mut s: Studio, mut pool: Vec<std.sys.IoChild>, mut cmds: ui.C
     let reply = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => fail crimson_err("bad_reply", "The editor returned unreadable changes.") }
     let action = mcp_arg_str(reply, "type", "")
     let error = mcp_arg_str(reply, "error", "")
-    if action == "capture" { s.recording = false }
+    if action == "recorder" { return hear_recorder(mut s, text) }
+    if action == "capture" { recorder_done(mut s, !error.is_empty()) }
+    if s.sheet is .Tool && !["models", "copyExports", "files", "stay"].any(|a| a == action) { s.sheet = .None }
     if !error.is_empty() { fail crimson_err("editor", error) }
     if action == "cancel" { return }
+    if action == "stay" {
+        s.quit_after_capture = false
+        return
+    }
     if action == "document" {
         cmds.send(.Document { action: mcp_arg_str(reply, "action", ""), path: mcp_arg_str(reply, "path", "") })
         return
     }
+    if action == "files" { return take_files(mut s, reply, mut cmds)? }
     if mcp_arg_str(reply, "project_id", "") != s.p.id { fail crimson_err("changed_project", "The original project is no longer open.") }
     if action == "models" {
         if !s.jobs.any(|j| j.kind == "models") {
             start(mut s, mut pool, JobSpec { kind: "models", target: mcp_arg_str(reply, "provider", ""), project: Project { id: "", name: "" } }, "Checking models", 0)
         }
+        return
+    }
+    if action == "copyExports" {
+        start(mut s, mut pool, JobSpec { kind: "copy", target: mcp_arg_str(reply, "path", ""), project: s.p.clone() }, "Copying", 0)
         return
     }
     if action == "capture" {
@@ -220,8 +292,15 @@ pub fn Studio.connected(s: Studio, id: str) -> bool {
     if s.health is .Some(h) { h.providers.any(|p| p.id == id && p.status == "ready") } else { true }
 }
 
+/// Asks for a key: on the Mac in a dialog at once, elsewhere in a sheet that sends .KeepKey or .ForgetKey.
 pub fn manage_key(mut s: Studio, mut pool: Vec<std.sys.IoChild>, id: str) needs { Av, ui.desktop.CredentialHost, std.sys.Env, std.sys.Process } {
     if !"openai anthropic zen gemini".split(" ").contains(id) { return }
+    if !(std.os.target() is .MacOs) {
+        // Its field gets the keyboard now, and is told so only with the next event.
+        s.secret = Secret { id: id.clone(), on: true }
+        s.sheet = .Key
+        return
+    }
     let info = std.json.encode(KeyPrompt { name: provider_label(id), ready: s.connected(id) })
     let raw: buf<u8> = std.buf.filled<u8>(4096, 0u8)
     let n = {
@@ -229,22 +308,23 @@ pub fn manage_key(mut s: Studio, mut pool: Vec<std.sys.IoChild>, id: str) needs 
         Av.key(std.bytes.of_str(info), mut dst)
     }
     if n == 0 { return }
-    if n == 1 {
-        if (try ui.desktop.CredentialHost.delete(KEYCHAIN_SERVICE, provider_account(id))) is .Err(_) {
-            say(mut s, "No saved key could be removed. Environment keys are managed separately.", true)
-            return
-        }
-        say(mut s, "Removed the saved key.", false)
-    } else {
-        if n > 4096 { say(mut s, "Paste a valid API key.", true); return }
-        let bytes = Vec.with_capacity<u8>(n)
-        for i in 0..n { bytes.push(raw.get(i)) }
-        if !is_provider_key(std.text.from_utf8_lossy(bytes)) { say(mut s, "Paste a key without spaces or quotes.", true); return }
-        if (try ui.desktop.CredentialHost.set(KEYCHAIN_SERVICE, provider_account(id), bytes)) is .Err(_) {
-            say(mut s, "Keychain could not save this key.", true)
-            return
-        }
-        say(mut s, "Saved in Keychain.", false)
+    if n == 1 { store_key(mut s, mut pool, id, ""); return }
+    if n > 4096 { say(mut s, "Paste a valid API key.", true); return }
+    let bytes = Vec.with_capacity<u8>(n)
+    for i in 0..n { bytes.push(raw.get(i)) }
+    store_key(mut s, mut pool, id, std.text.from_utf8_lossy(bytes))
+}
+
+/// Saves a key, or forgets the saved one when it is empty, and looks again at what works.
+pub fn store_key(mut s: Studio, mut pool: Vec<std.sys.IoChild>, id: str, key: str) needs { Av, ui.desktop.CredentialHost, std.sys.Env, std.sys.Process } {
+    if !key.is_empty() && !is_provider_key(key) { say(mut s, "Paste a key without spaces or quotes.", true); return }
+    if !(std.os.target() is .MacOs) {
+        // The keyring may ask for its own password first, and the window goes on meanwhile.
+        s.sheet = .Settings
+        start(mut s, mut pool, JobSpec { kind: "key", target: id.clone(), text: key.clone(), project: Project { id: "", name: "" } }, "${provider_label(id)} API key", 0)
+        return
     }
+    if (try keep_secret(provider_account(id), key)) is .Err(e) { say(mut s, e.message, true); return }
+    say(mut s, if key.is_empty() { "Removed the saved key." } else { "Saved in Keychain." }, false)
     start(mut s, mut pool, JobSpec { kind: "doctor", project: Project { id: "", name: "" } }, "Checking tools", 0)
 }

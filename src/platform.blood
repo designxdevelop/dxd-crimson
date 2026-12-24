@@ -1,0 +1,234 @@
+namespace dxd_crimson
+
+// What macOS, Linux and Windows do differently, apart from the editor's window.
+
+/// native/port/ask.c: what the Mac's own programs do for us there.
+pub extern service Port {
+    fn ask(what: [u8], request: [u8], mut reply: [u8]) -> u64 = "crimson_port"
+}
+
+@derive(std.Json)
+priv struct PortRequest { card: Option<std.json.Value>, path: str, out: str, most: u64, name: str, account: str, value: str }
+
+priv fn port_request() -> PortRequest { PortRequest { card: .None, path: "", out: "", most: 0, name: "", account: "", value: "" } }
+
+/// The other end of `ask_port`: `crimson native WHAT`, with the request on stdin.
+pub fn native_reply(what: str, request: str) -> str needs { Port } {
+    // Not part of the Mac app.
+    if std.os.target() is .MacOs { return "" }
+    let room: buf<u8> = std.buf.filled<u8>(4096, 0u8)
+    let n = {
+        let dst = std.buf.slice_u8_mut(mut room, 0u64, 4096)
+        Port.ask(std.bytes.of_str(what), std.bytes.of_str(request), mut dst)
+    }
+    let out = Vec.with_capacity<u8>(n)
+    for i in 0..n { out.push(room.get(i)) }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Crimson starts itself for these, as it starts macOS' own programs on a Mac.
+priv fn ask_self(what: str, request: str, seconds: u64) -> str needs { std.sys.Process } fails { CrimsonError } {
+    let me = slashes(std.sys.Process.self_path() ?? "")
+    // A test is a program of its own and would test itself for ever.
+    if !std.text.lower(std.path.file_name(me) ?? "").starts_with("crimson") { me = "bin/crimson" }
+    let cmd = std.sys.command(me)
+    for a in ["native", what.clone()] { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, seconds * 1_000_000_000)
+    let out = provider_pipe(cmd, request)?
+    if exit_code_of(out.status) != 0 { fail crimson_err("native_failed", "Crimson could not start its own helper.") }
+    out.stdout
+}
+priv fn ask_port(what: str, request: PortRequest) -> str needs { std.sys.Process } fails { CrimsonError } { ask_self(what, std.json.encode(request), 300)? }
+
+/// What shows people their files, as in "Show in Finder".
+pub const FINDER: str = if std.os.target() is .MacOs { "Finder" } else if std.os.target() is .Windows { "Explorer" } else { "folder" }
+
+pub fn this_computer() -> str { if std.os.target() is .MacOs { "this Mac" } else { "this computer" } }
+
+/// Windows takes forward slashes as well, so Crimson's own paths have no others.
+pub fn slashes(path: str) -> str { if std.os.target() is .Windows { path.replace("\\", "/") } else { path.clone() } }
+
+/// The full path without links or `..`, also of a file that is not there. Windows spells it in its own way.
+pub fn real_path(path: str) -> str needs { std.sys.Fs } {
+    let full = slashes(std.sys.Fs.resolve(path) ?? "")
+    if std.os.target() is .Windows && full.starts_with("//?/") { full[4..full.len()].clone() } else { full }
+}
+
+pub fn is_full_path(path: str) -> bool { std.path.is_abs_in(std.path.host_flavor(), path) }
+
+priv fn env_dir(name: str, otherwise: str) -> str needs { std.sys.Env } {
+    let dir = std.path.trim_dir_in(std.path.host_flavor(), std.sys.Env.var(name) ?? "")
+    if is_full_path(dir) { slashes(dir) } else { otherwise.clone() }
+}
+
+pub fn home_dir() -> str needs { std.sys.Env } {
+    if std.os.target() is .Windows { env_dir("USERPROFILE", "") } else { std.sys.Env.var("HOME") ?? "" }
+}
+
+/// Real folders, without a link on the way.
+pub fn temp_dir() -> str needs { std.sys.Env } {
+    match std.os.target() {
+        .MacOs => "/private/tmp",
+        .Windows => env_dir("TEMP", "${home_dir()}/AppData/Local/Temp"),
+        _ => env_dir("TMPDIR", "/tmp"),
+    }
+}
+
+/// Crimson's own files that can be made again.
+pub fn cache_dir() -> str needs { std.sys.Env } {
+    let home = home_dir()
+    match std.os.target() {
+        .MacOs => std.path.join(if home.is_empty() { "/tmp" } else { home }, "Library/Caches/com.designxdevelop.crimson"),
+        .Windows => "${env_dir("LOCALAPPDATA", "$home/AppData/Local")}/Crimson/cache",
+        _ => "${env_dir("XDG_CACHE_HOME", "$home/.cache")}/crimson",
+    }
+}
+
+/// What Crimson has to remember on Linux and Windows. macOS keeps such things for every app.
+pub fn config_dir() -> str needs { std.sys.Env } {
+    let home = home_dir()
+    if std.os.target() is .Windows { "${env_dir("LOCALAPPDATA", "$home/AppData/Local")}/Crimson" } else { "${env_dir("XDG_CONFIG_HOME", "$home/.config")}/crimson" }
+}
+
+/// Where people keep videos: `Movies` on a Mac, `Videos` elsewhere, or what a Linux desktop calls it.
+pub fn videos_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    let home = home_dir()
+    if std.os.target() is .MacOs { return std.path.join(home, "Movies") }
+    if std.os.target() is .Linux { return desktop_folder(std.sys.Fs.read_text("${env_dir("XDG_CONFIG_HOME", "$home/.config")}/user-dirs.dirs") ?? "", home) }
+    std.path.join(home, "Videos")
+}
+
+/// Reads what xdg-user-dirs-update has written.
+priv fn desktop_folder(dirs: str, home: str) -> str {
+    for line in dirs.lines() {
+        let at = line.trim()
+        if !at.starts_with("XDG_VIDEOS_DIR=\"") || !at.ends_with("\"") || at.len() < 18 { continue }
+        let raw = at[16..at.len() - 1].clone()
+        let full = raw.replace("$$HOME", home)
+        let dir = std.path.trim_dir_in(.Posix, full)
+        // Somebody without a folder for videos has the home folder here.
+        if dir.starts_with("/") && dir != home { return dir.clone() }
+    }
+    std.path.join(home, "Videos")
+}
+
+/// The first of these that is there: full paths, and names to look for on the PATH.
+pub fn find_binary(candidates: Vec<str>) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    for c in candidates {
+        if std.sys.which(c, .BinaryOnly) is .Some(found) { return .Some(slashes(found)) }
+    }
+    .None
+}
+
+/// Starts a program that goes on by itself. Nobody hears how it ends.
+pub fn start_free(program: str, args: [str]) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true })? } catch { std.sys.IoError { .. } => return false }
+    match move child.detach() {
+        .Ok(_) => true,
+        .Err(std.sys.IoDetachError { child, .. }) => { child.abort(); false },
+    }
+}
+
+/// Opens a file or an address in the app the user has for it.
+pub fn open_outside(what: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match std.os.target() {
+        .MacOs => (try run_cmd("/usr/bin/open", [what.clone()], "", 5)) is .Ok(_),
+        .Windows => start_free("${env_dir("SystemRoot", "C:/Windows")}/System32/rundll32.exe", ["url.dll,FileProtocolHandler", what.clone()]),
+        // On some desktops it stays until the app is closed.
+        _ => if find_binary(["xdg-open"]) is .Some(open) { start_free(open, [what.clone()]) } else { false },
+    }
+}
+
+/// The command that brings a program that is missing. The ffmpeg that Fedora and openSUSE have writes no H.264.
+pub fn get_with(name: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.os.target() is .MacOs { return "brew install $name" }
+    if std.os.target() is .Windows { return "winget install ${if name == "ffmpeg" { "Gyan.FFmpeg" } else { name }}" }
+    let fusion = "dnf swap ffmpeg-free ffmpeg --allowerasing, once RPM Fusion is set up: https://rpmfusion.org/Configuration"
+    for (tool, words, full) in [("pacman", "pacman -S", ""), ("apt", "apt install", ""), ("dnf", "dnf install", fusion), ("zypper", "zypper install", "zypper install opi && opi codecs"), ("apk", "apk add", "")] {
+        if find_binary([tool.clone()]).is_some() { return "sudo ${if name == "ffmpeg" && !full.is_empty() { full } else { "$words $name" }}" }
+    }
+    "your package manager"
+}
+
+/// Windows apps are in one of three folders, some in one more for every version. The newest comes first.
+pub fn installed(maker: str, program: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let all: Vec<str> = []
+    for root in [env_dir("ProgramFiles", "C:/Program Files"), env_dir("ProgramFiles(x86)", "C:/Program Files (x86)"), "${home_dir()}/AppData/Local"] {
+        if maker.is_empty() { all.push("$root/$program"); continue }
+        let versions = std.sys.Fs.list("$root/$maker") ?? []
+        for i in 0..versions.len() { all.push("$root/$maker/${versions[versions.len() - 1 - i].name}/$program") }
+    }
+    all
+}
+
+/// curl comes with macOS and Windows.
+pub fn curl_bin() -> str needs { std.sys.Env } {
+    match std.os.target() {
+        .MacOs => "/usr/bin/curl",
+        .Windows => "${env_dir("SystemRoot", "C:/Windows")}/System32/curl.exe",
+        _ => "curl",
+    }
+}
+
+/// Windows' own one opens zip archives, too.
+pub fn tar_bin() -> str needs { std.sys.Env } { if std.os.target() is .Windows { "${env_dir("SystemRoot", "C:/Windows")}/System32/tar.exe" } else { "tar" } }
+
+/// An environment that tells a program nothing. Without its own folder Windows lets none go online.
+pub fn bare_env() -> Vec<str> needs { std.sys.Env } {
+    if std.os.target() is .Windows { ["SystemRoot=${std.sys.Env.var("SystemRoot") ?? "C:\\Windows"}"] } else { [] }
+}
+
+/// A key from Windows' Credential Manager or a Linux desktop's keyring, "" when there is none.
+pub fn saved_secret(account: str) -> str needs { std.sys.Env, std.sys.Process } {
+    if home_dir().is_empty() { return "" }
+    ask_port("secret", PortRequest { account: account.clone(), ..port_request() }) ?? ""
+}
+
+/// Saves a key where `provider_key` finds it, or forgets it when `value` is empty. No error has the key in it.
+pub fn keep_secret(account: str, value: str) needs { ui.desktop.CredentialHost, std.sys.Env, std.sys.Process } fails { CrimsonError } {
+    let mac = std.os.target() is .MacOs
+    if value.is_empty() && if mac { (try ui.desktop.CredentialHost.delete(KEYCHAIN_SERVICE, account)).is_err() } else { saved_secret(account).is_empty() } {
+        fail crimson_err("no_saved_key", "No saved key could be removed. Environment keys are managed separately.")
+    }
+    if mac {
+        if !value.is_empty() && (try ui.desktop.CredentialHost.set(KEYCHAIN_SERVICE, account, std.bytes.of_str(value))).is_err() { fail crimson_err("key_not_saved", "Keychain could not save this key.") }
+        return
+    }
+    let error = ask_port("keep", PortRequest { account: account.clone(), value: value.clone(), ..port_request() })?
+    if !error.is_empty() { fail crimson_err("key_not_saved", error) }
+}
+
+/// The file of a bold font for programs that know fonts only by file, "" when this computer does not have it.
+pub fn installed_font(name: str) -> str needs { std.sys.Process } {
+    slashes(ask_port("font", PortRequest { name: name.clone(), ..port_request() }) ?? "")
+}
+
+/// What bridges/title_card/render_card.js does on a Mac.
+pub fn draw_card(card: str, out_png: str) needs { std.sys.Process } fails { CrimsonError } {
+    let error = ask_port("card", PortRequest { card: .Some(std.json.Value.parse(card) ?? .Null), out: out_png.clone(), ..port_request() })?
+    if !error.is_empty() { fail crimson_err("card_failed", "The words or the logo could not be drawn: $error") }
+}
+
+/// An upright PNG of a photo in any format the system reads, with sides of at most `most` pixels; 0 keeps its size.
+pub fn photo_png(path: str, out_png: str, most: u64) needs { std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    let bad = crimson_err("bad_picture", "The picture $path cannot be read.")
+    if std.os.target() is .MacOs {
+        let args: Vec<str> = ["-s", "format", "png"]
+        if most > 0 { args.append_cloned(["-Z", "$most"]) }
+        args.append_cloned([path.clone(), "--out", out_png.clone()])
+        let out = run_cmd("/usr/bin/sips", args, "", 60)?
+        if exit_code_of(out.status) != 0 || !(std.sys.Fs.exists(out_png) ?? false) { fail bad }
+    } else {
+        let error = ask_port("photo", PortRequest { path: path.clone(), out: out_png.clone(), most, ..port_request() })?
+        if !error.is_empty() { fail crimson_err("bad_picture", error) }
+    }
+}
+
+test "a Linux desktop says where its videos are" {
+    let dirs = "# made by xdg-user-dirs-update\nXDG_DESKTOP_DIR=\"$$HOME/Desktop\"\nXDG_VIDEOS_DIR=\"$$HOME/Filme/\"\n"
+    assert desktop_folder(dirs, "/home/a") == "/home/a/Filme"
+    assert desktop_folder("XDG_VIDEOS_DIR=\"/data/video\"", "/home/a") == "/data/video"
+    for none in ["", "XDG_VIDEOS_DIR=\"$$HOME/\"", "XDG_VIDEOS_DIR=\"\"", "XDG_VIDEOS_DIR=oops"] { assert desktop_folder(none, "/home/a") == "/home/a/Videos" }
+}

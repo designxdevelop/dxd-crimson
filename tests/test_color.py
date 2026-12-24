@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end synthetic video tests for Crimson on a Mac with Metal and FFmpeg + libx265.
+"""End-to-end synthetic video tests for Crimson with FFmpeg + libx265. Only a Mac has what makes photos like a phone's.
 
 Run after scripts/build.sh with python3 tests/test_color.py. Set CRIMSON_BIN to verify
 a packaged command-line binary. A temporary project keeps real footage out of this test.
@@ -10,7 +10,9 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
+import wave
 
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = os.environ.get("CRIMSON_BIN", ROOT / "bin" / "crimson")
@@ -24,6 +26,10 @@ def command(*args, data=None, env=None):
     if run.returncode:
         raise RuntimeError(f"{args!r} failed\n{run.stdout.decode(errors='replace')}\n{run.stderr.decode(errors='replace')}")
     return run.stdout
+
+
+OPTIONS = command("ffmpeg", "-hide_banner", "-h", "long")  # not all of them are in FFmpeg 4.4 and 5.1
+SYNC = "-fps_mode" if b"-fps_mode" in OPTIONS else "-vsync"
 
 
 def fixture(path, color, temporal=False):
@@ -50,7 +56,7 @@ def probe(path):
 
 def pixels(path, fmt, frames=1):
     return array.array("H", command("ffmpeg", "-v", "error", "-i", path, "-frames:v", str(frames),
-                                    "-fps_mode", "passthrough", "-pix_fmt", fmt, "-f", "rawvideo", "-"))
+                                    SYNC, "passthrough", "-pix_fmt", fmt, "-f", "rawvideo", "-"))
 
 
 def levels(path):
@@ -67,15 +73,17 @@ def check_motion(path, expected):
     actual = data[WIDTH * 64 + 32::WIDTH * HEIGHT * 3]
     near(actual, expected)
     timing = json.loads(command("ffprobe", "-v", "error", "-select_streams", "v:0",
-                                "-show_entries", "frame=pts_time:stream=duration,avg_frame_rate",
+                                "-show_entries", "frame=best_effort_timestamp_time:stream=duration,avg_frame_rate",
                                 "-of", "json", path))
     assert timing["streams"][0]["avg_frame_rate"] == "30/1", timing
     assert abs(float(timing["streams"][0]["duration"]) - len(expected) / 30) < .0001, timing
-    near([float(frame["pts_time"]) for frame in timing["frames"]], [i / 30 for i in range(len(expected))], .0001)
+    near([float(frame["best_effort_timestamp_time"]) for frame in timing["frames"]], [i / 30 for i in range(len(expected))], .0001)
 
 
 def verify(home):
-    env = dict(os.environ, CRIMSON_HOME=str(home), CRIMSON_ROOT=str(ROOT))
+    # Whoever runs this keeps their API keys to themselves.
+    no_keys = dict.fromkeys(["GEMINI_API_KEY", "OPENAI_API_KEY", "OPENCODE_API_KEY", "ANTHROPIC_API_KEY"], "no key")
+    env = dict(os.environ, CRIMSON_HOME=str(home), CRIMSON_ROOT=str(ROOT), **no_keys)
     command(BINARY, "init", "Bars", "--id", "bars", "--size", f"{WIDTH}x{HEIGHT}", "--fps", "30", env=env)
     project = home / "projects" / "bars" / "project.json"
     state = json.loads(project.read_text())
@@ -202,21 +210,16 @@ def verify(home):
     print("Reverse, split, hold and double-speed source timing verified")
 
     # Static screen recordings can go seconds between samples. A trim between two
-    # samples must show the picture already on screen, not a future movement.
-    sparse = assets / "sparse.mp4"
-    command("ffmpeg", "-v", "error", "-i", temporal, "-vf", "setpts='if(gte(N,3),PTS+2.9/TB,PTS)'",
-            "-fps_mode", "vfr", "-c:v", "libx265", "-x265-params",
-            "log-level=error:lossless=1:colorprim=bt709:transfer=bt709:colormatrix=bt709",
-            "-tag:v", "hvc1", sparse)
-    rendered = export(sparse, "hevc", "sdr", timing={"trim_in_ms": 1500})
-    check_motion(rendered, [LEVELS[2]] * 6)
-    print("Variable-rate recording trim verified")
-
-    # Whole milliseconds, as films from Matroska and WebM have them, are up to half a one off. Every picture still comes, and once.
-    rounded = assets / "rounded.mp4"
-    command("ffmpeg", "-v", "error", "-i", temporal, "-c", "copy", "-video_track_timescale", "1000", rounded)
-    check_motion(export(rounded, "hevc", "sdr"), LEVELS)
-    print("Times in whole milliseconds verified")
+    # samples must show the picture already on screen, not a future movement. And a
+    # film with five pictures a second shows each of them for six of ours.
+    lossless = ["-c:v", "libx265", "-x265-params", "log-level=error:lossless=1:colorprim=bt709:transfer=bt709:colormatrix=bt709",
+                "-tag:v", "hvc1"]
+    sparse, slow = assets / "sparse.mp4", assets / "slow.mp4"
+    command("ffmpeg", "-v", "error", "-i", temporal, "-vf", "setpts='if(gte(N,3),PTS+2.9/TB,PTS)'", SYNC, "vfr", *lossless, sparse)
+    command("ffmpeg", "-v", "error", "-i", temporal, "-vf", "setpts=6*PTS", "-r", "5", *lossless, slow)
+    check_motion(export(sparse, "hevc", "sdr", timing={"trim_in_ms": 1500}), [LEVELS[2]] * 6)
+    check_motion(export(slow, "hevc", "sdr", timing={"duration_ms": 1200}), [level for level in LEVELS for _ in range(6)])
+    print("Variable-rate recording trim and slow film verified")
 
     # Fit uses the original display size and orientation, including non-square pixels.
     wide = assets / "sdr.mp4"
@@ -225,10 +228,71 @@ def verify(home):
     frame = pixels(export(narrow, "hevc", "sdr", motion={"fit": "fit"}), "yuv444p10le")
     near([frame[WIDTH * 64 + x] for x in (275, 327)], [940, 64])
     rotated = assets / "rotated.mp4"
-    command("ffmpeg", "-v", "error", "-display_rotation", "90", "-i", wide, "-c", "copy", rotated)
+    turn = ["-display_rotation", "90", "-i", wide] if b"-display_rotation" in OPTIONS else ["-i", wide, "-metadata:s:v", "rotate=90"]
+    command("ffmpeg", "-v", "error", *turn, "-c", "copy", rotated)
     frame = pixels(export(rotated, "hevc", "sdr", motion={"fit": "fit"}), "yuv444p10le")
     near([frame[WIDTH * y + 192] for y in (10, 118)], [940, 64])
     print("Anamorphic and portrait fit verified")
+
+    # Whatever the times of a film's pictures are, ours show the one that the film shows at that moment. With FFmpeg 6.1, 8.1
+    # and 9.1 a picture that stood still hung the export and uneven ones came at the wrong time, and with every version a
+    # third of a film with whole milliseconds, as in .mkv and .webm, came late. Their numbers are written in twelve stripes.
+    numbered = b"".join(bytes(255 * (i >> 11 - x // 32 & 1) for x in range(WIDTH)) * HEIGHT for i in range(90))
+
+    def numbers(path):
+        data = command("ffmpeg", "-v", "error", "-i", path, SYNC, "passthrough", "-s", f"{WIDTH}x{HEIGHT}", "-pix_fmt", "gray", "-f", "rawvideo", "-")
+        rows = [data[at:at + WIDTH:32] for at in range(WIDTH * 64 + 16, len(data), WIDTH * HEIGHT)]
+        return [sum((gray > 128) << 11 - i for i, gray in enumerate(row[:12])) for row in rows]
+
+    films = {"even.mp4": "PTS", "rounded.mp4": "PTS", "gap.mp4": "PTS+870*gte(N,40)", "gaps.mov": "PTS+300*floor(N/20)", "uneven.mp4": "N*21+mod(N*N*7,18)"}
+    if sys.platform != "darwin":  # which does not open these
+        films["late.mkv"] = "PTS+360000"
+    for name, clock in films.items():
+        source = assets / name
+        command("ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", "gray", "-s", f"{WIDTH}x{HEIGHT}", "-r", "30", "-i", "-",
+                "-vf", f"settb=1/300,setpts='{clock}',format=yuv420p", SYNC, "passthrough", "-enc_time_base", "1:300",
+                "-c:v", "libx264", "-qp", "0", *(["-video_track_timescale", "1000"] if name == "rounded.mp4" else []), source, data=numbered)
+        listed = json.loads(command("ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                                    "frame=best_effort_timestamp_time", "-of", "json", source))["frames"]
+        times = [float(frame["best_effort_timestamp_time"]) for frame in listed]
+        times = [time - times[0] for time in times]
+        for trim in (0, 1500):
+            shown = numbers(export(source, "h264", "sdr", timing={"trim_in_ms": trim, "duration_ms": int(times[-1] * 1000) + 40 - trim}))
+            due = [max(i for i, time in enumerate(times) if time <= trim / 1000 + at / 30 + .001) for at in range(len(shown))]
+            assert shown == due and len(due) >= times[-1] * 30 - trim * .03, (name, trim, list(zip(due, shown)))
+    print("Pictures of", ", ".join(films), "come at their time")
+
+    # Film can begin with the picture that a clip begins with now.
+    export(assets / "even.mp4", "h264", "sdr", timing={"trim_in_ms": 1500})
+    ask = {"name": "crimson_edit_clip", "arguments": {"project_id": "bars", "clip_id": "bars", "set": {"kind": "gemini_veo"}, "keep": "start"}}
+    said = command(BINARY, "mcp", env=env, data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": ask}).encode() + b"\n")
+    first = json.loads(project.read_text())["shots"][0]["image_path"]
+    assert first and numbers(first) == [45], (first, said)
+
+    # A sound that comes at a whisper is copied into the video and made as loud as the rest.
+    whisper = home / "whisper.wav"
+    command("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=440:duration=2", "-af", "volume=-30dB", whisper)
+    command(BINARY, "audio", "import", "bars", "--file", whisper, env=env)
+    sound = json.loads(project.read_text())["audio_clips"][-1]
+    with wave.open(sound["path"]) as file:
+        peak = max(array.array("h", file.readframes(file.getnframes())))
+    assert sound["track"] == "effect" and Path(sound["path"]).parent.samefile(assets) and 5000 < peak < 8000, (sound, peak)
+    print("A picture out of a clip and a quiet sound verified")
+
+    if sys.platform == "linux":
+        # Times that never come stop the export. It waited for them for good.
+        quiet = home / "quiet"
+        quiet.mkdir()
+        (quiet / "ffprobe").symlink_to(shutil.which("ffprobe"))
+        (quiet / "ffmpeg").write_text(f'#!/bin/sh\nexec {shutil.which("ffmpeg")} "$@" 3>&2 2>/dev/null\n')
+        (quiet / "ffmpeg").chmod(0o755)
+        try:
+            command(BINARY, "assemble", "bars", env={**env, "FFMPEG_BIN": str(quiet / "ffmpeg")})
+        except RuntimeError as error:
+            assert "does not say when its pictures are shown" in str(error), error
+        else:
+            raise AssertionError("An FFmpeg without times made a video")
+        print("An FFmpeg that does not say its times stops the export")
 
     # SDR keeps its numbers: a photo, a shape, a title card or footage of any label comes out of a video and a
     # PNG as it went in, with motion or without. The brand's black, 9, used to come out of a video as 22 when
@@ -241,11 +305,12 @@ def verify(home):
             data=bytes(gray for gray in grays for _ in range(WIDTH // 2)) * HEIGHT)
     # As a phone saves them: in Display P3, and a HEIC of this size in tiles, of which ffmpeg shows one.
     wide = "/System/Library/ColorSync/Profiles/Display P3.icc"
-    command("sips", "-m", wide, "-s", "format", "jpeg", "-s", "formatOptions", "best", photo, "--out", jpeg)
-    command("sips", "-m", wide, "-z", str(HEIGHT * 4), str(WIDTH * 4), "-s", "format", "heic", photo, "--out", heic)
-    command("ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"color=0xd95940:s={WIDTH}x{HEIGHT}", "-frames:v", "1", assets / "red.png")
-    command("sips", "-e", wide, "-s", "format", "jpeg", "-s", "formatOptions", "best", assets / "red.png", "--out", red)
-    sources = {path.name: {"image_path": str(path)} for path in (photo, jpeg, heic)}
+    if phone := shutil.which("sips"):
+        command("sips", "-m", wide, "-s", "format", "jpeg", "-s", "formatOptions", "best", photo, "--out", jpeg)
+        command("sips", "-m", wide, "-z", str(HEIGHT * 4), str(WIDTH * 4), "-s", "format", "heic", photo, "--out", heic)
+        command("ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"color=0xd95940:s={WIDTH}x{HEIGHT}", "-frames:v", "1", assets / "red.png")
+        command("sips", "-e", wide, "-s", "format", "jpeg", "-s", "formatOptions", "best", assets / "red.png", "--out", red)
+    sources = {path.name: {"image_path": str(path)} for path in ((photo, jpeg, heic) if phone else (photo,))}
     for name, primaries, transfer, matrix in [("Rec.709", "bt709", "bt709", "bt709"), ("sRGB", "bt709", "iec61966-2-1", "bt709"),
                                               ("P3", "smpte432", "bt709", "bt709"), ("601", "smpte170m", "smpte170m", "smpte170m")]:
         clip = assets / f"{name}.mp4"
@@ -255,7 +320,7 @@ def verify(home):
         sources[f"{name} footage"] = {"video_path": str(clip)}
     # One after the other in one video: each without and with motion, and shapes that hide the last one.
     clips = [{**shot, "name": name, "motion": motion} for name, shot in sources.items() for motion in ({}, {"scale": 100})]
-    clips += [{"image_path": str(red), "name": "red", "motion": motion} for motion in ({}, {"scale": 100})]
+    clips += [{"image_path": str(red), "name": "red", "motion": motion} for motion in ({}, {"scale": 100}) if phone]
     clips.append({**sources["Rec.709 footage"], "name": "shapes"})
     state["shots"] = [{"kind": "media", "id": f"s{i}", "duration_ms": 200, **clip} for i, clip in enumerate(clips)]
     state["layers"] = [{"type": "shape", "id": f"g{gray}", "x": (i + .5) * 100 / 6, "y": 50, "width": 100 / 6, "height": 100,
@@ -274,9 +339,10 @@ def verify(home):
                 near(values, expected if color == "sdr" else found[0], 8)
         # This red of Display P3 is 235, 77, 52 in sRGB. Without motion it came out as pale as its numbers say.
         # ffmpeg turns the RGB of a PNG into the YUV of Rec.601.
-        reds = [data[at:at + WIDTH * HEIGHT * 3:WIDTH * HEIGHT] for at in where[-3:-1]]
-        near(reds[0], {"h264": [438, 404, 794], "png": [481, 374, 797]}.get(codec, reds[1]), 8)
-        near(reds[1], reds[0], 8)
+        if phone:
+            reds = [data[at:at + WIDTH * HEIGHT * 3:WIDTH * HEIGHT] for at in where[-3:-1]]
+            near(reds[0], {"h264": [438, 404, 794], "png": [481, 374, 797]}.get(codec, reds[1]), 8)
+            near(reds[1], reds[0], 8)
         print("SDR of", len(clips), "kinds keeps its numbers in", color, codec)
 
     def finish(shot, *args):
@@ -302,7 +368,7 @@ def verify(home):
     # blank, and a photo that was cut off took three minutes to fail.
     logo = assets / "logo"
     for kind, picture, broken in [("title_card", photo, b"no picture"), ("title_card", photo, None), ("media", photo, b"no picture"),
-                                  ("media", photo, photo.read_bytes()[:200]), ("media", jpeg, b"no picture"), ("media", photo, None)]:
+                                  ("media", photo, photo.read_bytes()[:200]), ("media", jpeg if phone else photo, b"no picture"), ("media", photo, None)]:
         path = logo.with_suffix(picture.suffix)
         shutil.copyfile(picture, path)
         clip = finish({"kind": kind, "image_path": str(path)})[1]
@@ -313,7 +379,7 @@ def verify(home):
             pass
         after = json.loads(project.read_text())["shots"][0]
         assert after["status"] == "error" and str(path) in after["last_error"], after
-        assert after["video_path"] == str(clip) and clip.exists(), after
+        assert Path(after["video_path"]) == clip and clip.exists(), after
     print("Missing and broken pictures stop a clip")
 
 

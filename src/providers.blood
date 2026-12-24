@@ -117,9 +117,9 @@ pub fn require_provider_key(id: str) -> str needs { std.sys.Env, std.sys.Process
 
 /// The credential and body travel only on stdin. A fresh environment and -q disable
 /// inherited credentials, curlrc arguments, redirects, proxies and diagnostic files.
-pub fn provider_curl(timeout_s: u64, max_bytes: u64) -> std.sys.Command {
-    let cmd = std.sys.command("/usr/bin/curl")
-    cmd.env = .Some([])
+pub fn provider_curl(timeout_s: u64, max_bytes: u64) -> std.sys.Command needs { std.sys.Env } {
+    let cmd = std.sys.command(curl_bin())
+    cmd.env = .Some(bare_env())
     cmd.stderr = .Null
     for a in ["-q", "--silent", "--globoff", "--proto", "=https", "--proto-redir", "=https",
         "--connect-timeout", "20", "--max-time", "$timeout_s", "--max-filesize", "$max_bytes", "--config", "-"] {
@@ -129,7 +129,7 @@ pub fn provider_curl(timeout_s: u64, max_bytes: u64) -> std.sys.Command {
     cmd
 }
 
-priv fn provider_command(endpoint: str, timeout_s: u64) -> std.sys.Command {
+priv fn provider_command(endpoint: str, timeout_s: u64) -> std.sys.Command needs { std.sys.Env } {
     let cmd = provider_curl(timeout_s, if endpoint == OPENAI_IMAGES || zen_media_post(endpoint) { 67_108_864 } else { 4_194_304 })
     for a in ["--write-out", "\n%{http_code}", "--url", endpoint.clone()] { std.sys.arg(mut cmd, a) }
     cmd
@@ -211,7 +211,7 @@ pub fn provider_http_body(id: str, key: str, code: i64, result: str) -> str fail
     response.clone()
 }
 
-pub fn provider_post(id: str, endpoint: str, key: str, body: str) -> str needs { std.sys.Process } fails { CrimsonError } {
+pub fn provider_post(id: str, endpoint: str, key: str, body: str) -> str needs { std.sys.Env, std.sys.Process } fails { CrimsonError } {
     let input = provider_config_input(id, endpoint, key, body)?
     let out = provider_pipe(provider_command(endpoint, 600), input)?
     provider_http_body(id, key, exit_code_of(out.status), out.stdout)?
@@ -439,7 +439,7 @@ priv fn provider_response(endpoint: str, body: str) -> (str, str) fails { Crimso
     (text, tokens)
 }
 
-pub fn provider_answer(id: str, key: str, model: str, prompt: str, schema: str, refs: [Reference]) -> (str, str) needs { std.sys.Process } fails { CrimsonError } {
+pub fn provider_answer(id: str, key: str, model: str, prompt: str, schema: str, refs: [Reference]) -> (str, str) needs { std.sys.Env, std.sys.Process } fails { CrimsonError } {
     let endpoint = text_endpoint(id, model)?
     let request = provider_request(endpoint, model, prompt, schema, refs)?
     let body = provider_post(id, endpoint, key, request)?
@@ -466,6 +466,9 @@ test "provider selection binds each model to the intended host" {
     assert (try text_provider_model(config)).is_err()
 }
 
+// Says back what it is told. Git brings it to Windows.
+priv const ECHO: str = if std.os.target() is .Windows { "C:/Program Files/Git/usr/bin/cat.exe" } else { "/bin/cat" }
+
 test "provider credentials and prompts stay off the command line and out of files" {
     let key = "sk-synthetic-only"
     let body = provider_request(OPENAI_RESPONSES, "gpt-6.3-astra", "He said \"go\"\nurl = \"https://ignored.test\"\\🍎", "{}", [])?
@@ -475,11 +478,11 @@ test "provider credentials and prompts stay off the command line and out of file
     assert lines[0] == "header = \"Authorization: Bearer $key\""
     assert std.json.decode<str>(lines[1][7..lines[1].len()])? == body
     assert !body.contains(key)
-    let cmd = provider_command(OPENAI_RESPONSES, 300)
+    let cmd = provide { std.sys.Host } { provider_command(OPENAI_RESPONSES, 300) }
     assert cmd.args[0] == "-q" && cmd.args.contains("--config") && !cmd.args.contains("--location")
     assert !std.text.join(cmd.args, " ").contains(key)
     assert !std.text.join(cmd.args, " ").contains("ignored.test")
-    assert cmd.env == .Some([])
+    assert cmd.env == .Some(provide { std.sys.Host } { bare_env() })
     assert (try provider_config_input("openai", CLAUDE_MESSAGES, key, body)).is_err()
     assert (try provider_config_input("zen", OPENAI_RESPONSES, key, body)).is_err()
     assert (try provider_config_input("openai", "https://api.openai.com.evil.test/v1/responses", key, body)).is_err()
@@ -488,10 +491,10 @@ test "provider credentials and prompts stay off the command line and out of file
     assert provider_config_input("anthropic", CLAUDE_MESSAGES, key, body)?.contains("anthropic-version: 2026-10-21")
     assert provider_config_input("zen", ZEN_MESSAGES, key, body)?.contains("Bearer $key")
     assert provider_config_input("openai", OPENAI_IMAGES, key, body)?.contains("Bearer $key")
-    assert provider_command(OPENAI_IMAGES, 300).args.contains("67108864")
+    assert provide { std.sys.Host } { provider_command(OPENAI_IMAGES, 300) }.args.contains("67108864")
     // Use a local echo process. No network, saved keys, or real provider subprocesses.
     provide { std.sys.Host } {
-        let echoed = provider_pipe(std.sys.command("/bin/cat"), input)?
+        let echoed = provider_pipe(std.sys.command(ECHO), input)?
         assert exit_code_of(echoed.status) == 0 && echoed.stdout == input
     }
 }
@@ -561,7 +564,7 @@ test "provider pipes preserve large image responses and disable curl file expans
     assert std.json.Value.parse(body)? == std.json.Value.parse(joined)?
     provide { std.sys.Host } {
         let data = std.text.repeat("abcd", 2_900_000)
-        let result = provider_pipe(std.sys.command("/bin/cat"), "$data\n200")?
+        let result = provider_pipe(std.sys.command(ECHO), "$data\n200")?
         assert provider_http_body("openai", "synthetic-key", exit_code_of(result.status), result.stdout)? == data
     }
 }
@@ -634,7 +637,7 @@ test "provider Zen media credentials stay on documented destinations" {
         "https://opencode.ai/inference/openrouter/api/v1/videos",
         "https://opencode.ai/inference/google/v1beta/interactions"] {
         assert provider_config_input("zen", url, key, "{}")?.contains("Bearer $key")
-        assert provider_command(url, 600).args.contains("67108864")
+        assert provide { std.sys.Host } { provider_command(url, 600) }.args.contains("67108864")
         assert !zen_media_post("$url/other")
     }
     for bad in ["https://opencode.ai.evil.invalid/inference/google/v1beta/models/gemini-test:generateContent",
