@@ -203,7 +203,8 @@ static bool alone(void) {
 static int grabber(const Order *o, int way, const Rect *at, const char **argv, char **own) {
     uint64_t handle = handle_of(o->source, NULL);
     if (way == 0 && alone()) {
-        own[0] = format("gfxcapture=%s=%llu:capture_cursor=%d:max_framerate=%d,hwdownload,format=bgra", *o->source == 'w' ? "hwnd" : "hmonitor", (unsigned long long)handle, o->cursor, o->fps);
+        own[0] = format("gfxcapture=%s=%llu:capture_border=1:resize_mode=scale_aspect:capture_cursor=%d:max_framerate=%d,hwdownload,format=bgra",
+            *o->source == 'w' ? "hwnd" : "hmonitor", (unsigned long long)handle, o->cursor, o->fps);
         const char *all[] = { "-f", "lavfi", "-i", own[0] };
         memcpy(argv, all, sizeof all);
         return 4;
@@ -215,6 +216,11 @@ static int grabber(const Order *o, int way, const Rect *at, const char **argv, c
     const char *all[] = { "-f", "gdigrab", "-framerate", own[0], "-draw_mouse", o->cursor ? "1" : "0", "-offset_x", own[1], "-offset_y", own[2], "-video_size", own[3], "-i", "desktop" };
     memcpy(argv, all, sizeof all);
     return 14;
+}
+/// What reads a part of the desktop would go on with whatever lies behind a window that is gone.
+static bool lost(const Order *o, int way) {
+    Rect at;
+    return (way || !alone()) && !region(o->source, &at);
 }
 static bool may_pick(const char **note) {
     if (!alone()) *note = ffmpeg_has("-filters", "gfxcapture") ? "This computer cannot hand out a window by itself. Keep the window in front and where it is."
@@ -360,6 +366,7 @@ static int grabber(const Order *o, int way, const Rect *at, const char **argv, c
     memcpy(argv, all, sizeof all);
     return 12;
 }
+static bool lost(const Order *o, int way) { (void)o, (void)way; return false; } // x11grab ends by itself
 
 // ---- Pictures of a Wayland desktop -----------------------------------------------------------
 
@@ -522,7 +529,7 @@ static void grab(void *arg) {
         ended = r.want != GO || r.over;
         unlock(r.l);
         int64_t got = 0;
-        for (; !ended && proc_read(p, r.px[0], r.bytes) == r.bytes; got++) hand_over();
+        for (; !ended && proc_read(p, r.px[0], r.bytes) == r.bytes && !lost(o, way); got++) hand_over();
         lock(r.l);
         r.grabber = NULL;
         ended = r.want != GO || r.over;
