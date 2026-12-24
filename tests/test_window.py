@@ -36,7 +36,8 @@ def make_film(path):
 
 class Window:
     def __init__(self, home, project, wait=6, **more):
-        env = {**os.environ, "HOME": str(home), "CRIMSON_HOME": str(home), **more}
+        env = {**os.environ, "HOME": str(home), "CRIMSON_HOME": str(home),
+               "PATH": str(home) + os.pathsep + os.environ["PATH"], **more}
         self.log = open(OUT / "app.log", "w")
         self.app = subprocess.Popen([PROGRAM, "app", project], env=env, stdout=self.log, stderr=self.log)
         self.id = run("xdotool", "search", "--sync", "--onlyvisible", "--pid", str(self.app.pid)).split()[-1].decode()
@@ -155,6 +156,9 @@ def main():
     with tempfile.TemporaryDirectory() as home:
         try:
             home = Path(home)
+            # Keep the entire header in the pixel comparison. A live setup download
+            # would move the progress bar between captures even at a stable size.
+            (home / "curl").symlink_to("/bin/false")
             folder = home / "projects" / "film"
             folder.mkdir(parents=True)
             make_film(home / "film.mp4")

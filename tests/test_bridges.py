@@ -498,10 +498,11 @@ class BakuBridgeTest(TempDir):
     def render(self, template, **params):
         params = {**LOOK, "image_path": "", **params}
         size, name = (params["width"], params["height"]), f"{template}-{params['width']}"
+        self.ba("session.reset", "--width", str(size[0]), "--height", str(size[1]), "--fps", "30", "--samples", "4")
+        params["card"] = self.ba("session.info")["gpu"]["enabled"]
         script = self.write(f"{name}.js", f"const PARAMS = {json.dumps(params)};\n"
                             + (BRIDGES / "baku" / f"{template}.js").read_text())
         png, mp4, blend = (str(self.tmp / f"{name}.{ext}") for ext in ("png", "mp4", "blend"))
-        self.ba("session.reset", "--width", str(size[0]), "--height", str(size[1]), "--fps", "30", "--samples", "4")
         result = self.ba("script.run", "--path", script)["result"]
         self.assertEqual((result["template"], result["frames"], result["camera"]), (template, 2, "Camera"))
         self.assertGreater(result["objects"], 5)

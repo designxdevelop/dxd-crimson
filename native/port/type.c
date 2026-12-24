@@ -674,7 +674,11 @@ double draw_text(Art *a, const Text *t) {
         double x0 = fmax(t->panel.x, x - size * .5), y0 = fmax(t->panel.y, top - size * .22);
         double x1 = fmin(t->panel.x + t->panel.w, x + widest + size * .5);
         double y1 = fmin(t->panel.y + t->panel.h, top + high + size * .22);
+        // The panel draws a polygon, which takes the same FreeType lock. The
+        // shaped runs are local and their fonts live for the whole process.
+        unlock(type_lock);
         text_panel(a, t, (Box){ x0, y0, x1 - x0, y1 - y0 });
+        type_begin();
     }
     Pose *poses = NULL;
     Letter *letters = NULL;

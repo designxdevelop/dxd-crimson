@@ -173,6 +173,8 @@ static void first(const char *how, int percent, int times) {
         lost[k] = 100. * (d - s) / d; gaps[k] = longest; all_due += d; all_shown += s; pump(300);
     }
     qsort(lost, (size_t)times, sizeof *lost, by); qsort(starts, (size_t)times, sizeof *starts, by); qsort(gaps, (size_t)times, sizeof *gaps, by); qsort(off_sound, (size_t)ns, sizeof *off_sound, by); qsort(off_head, (size_t)nh, sizeof *off_head, by);
+    // A half-speed start must fail even when the eventual pause lands perfectly.
+    if (percent == 100 && (all_due < times * fps * 1.5 || all_shown < all_due * .75)) bad++;
     printf("first 2 s, %-4s %5d%%: %4d of %4d pictures shown, lost %5.1f%% (middle %4.1f%%, worst %4.1f%%); starts after %3.0f ms (worst %4.0f); longest gap %3.0f ms (worst %4.0f)", how, percent, all_shown, all_due, 100. * (all_due - all_shown) / all_due, lost[times / 2], lost[times - 1], starts[times / 2], starts[times - 1], gaps[times / 2], gaps[times - 1]);
     if (nh) printf("; picture behind the playhead by %.0f (worst %.0f, best %.0f)", off_head[nh / 2], off_head[nh - 1], off_head[0]);
     if (ns) printf("; sound ahead of it by %.2f frames (5%% %.2f, 95%% %.2f, worst %.2f)", off_sound[ns / 2], off_sound[ns / 20], off_sound[ns * 19 / 20], off_sound[ns - 1]);

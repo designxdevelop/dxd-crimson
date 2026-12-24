@@ -52,6 +52,13 @@ for name, value in [("RELEASE_KEY", sign(None, key)), ("WEB", "=http"), ("RELEAS
     text, n = re.subn(rf'\b{name}: str = "[^"]*"', f'{name}: str = "{value}"', text)
     assert n == 1, name
 code.write_bytes(text.encode())
+# The update fixture only contacts the local release server. An installed MCP
+# server also sets up optional tools, which would download a gigabyte and keep
+# a Windows executable open while this test replaces its temporary app.
+tools = src / "src/tools.blood"
+text = tools.read_text(encoding="utf-8")
+assert text.count("let todo = missing_tools()") == 1
+tools.write_text(text.replace("let todo = missing_tools()", "let todo: Vec<Tool> = []"), encoding="utf-8")
 (src / "bin").mkdir()
 subprocess.run(["blood", "build", "dxd_crimson.main", "-o", f"bin/{EXE}"], cwd=src, check=True)
 old = (src / "bin" / EXE).read_bytes()
@@ -100,7 +107,7 @@ def release(program=None, inside=None, by=None):
     Site.newest = NEW
 
 
-env = {**os.environ, "HOME": str(home), "XDG_CACHE_HOME": str(home / "cache"), "XDG_CONFIG_HOME": str(home / "config"), "LOCALAPPDATA": str(home / "local"),
+env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home), "XDG_DATA_HOME": str(home / "data"), "XDG_CACHE_HOME": str(home / "cache"), "XDG_CONFIG_HOME": str(home / "config"), "LOCALAPPDATA": str(home / "local"),
        "CRIMSON_HOME": str(home / "videos")}
 env.pop("CRIMSON_ROOT", None)
 

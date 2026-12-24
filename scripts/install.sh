@@ -68,6 +68,16 @@ install() {
     stop "it does not run on this system. It needs glibc 2.34 or newer, as in Ubuntu 22.04 and Debian 12."
   fi
 
+  # A tool can be present but unusable, for example on a minimal Linux without libdrm.
+  for tool in ffmpeg/ffmpeg ffmpeg/ffprobe speech/whisper-cli; do
+    case "$tool" in speech/*) arg=--help ;; *) arg=-version ;; esac
+    if ! env -i "$new/Crimson/share/bridges/$tool" "$arg" >"$new/why" 2>&1; then
+      cat "$new/why" >&2
+      packages "libdrm libva libxcb" "libdrm2 libva2 libva-drm2 libxcb-shm0 libxcb-shape0 libxcb-xfixes0" "libdrm libva libxcb" "libdrm2 libva2 libva-drm2 libxcb-shm0 libxcb-shape0 libxcb-xfixes0"
+      stop "could not start ${tool##*/}. Install the missing libraries and run this again."
+    fi
+  done
+
   if [ -e "$APP" ]; then mv "$APP" "$new/old"; fi
   mv "$new/Crimson" "$APP"
   if [ -e "$LINK" ] && [ ! -L "$LINK" ]; then echo "Left your own $LINK as it is."; else ln -sf "$APP/bin/crimson" "$LINK"; fi

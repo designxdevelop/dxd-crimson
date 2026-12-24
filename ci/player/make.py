@@ -17,6 +17,10 @@ def clip(name, no, n, w, h, fps, *args):
 clip("a.mp4", 1, 300, 1920, 1080, 30)
 clip("b.mp4", 2, 300, 1920, 1080, 30, "-g", "250")
 clip("c.mov", 3, 240, 1280, 720, 24)
+# Same frame numbers, through a 10-bit decoder and the PQ-to-screen transfer.
+subprocess.run(["ffmpeg", "-v", "error", "-i", "m/a.mp4", "-pix_fmt", "yuv420p10le", "-c:v", "libx265",
+                "-preset", "ultrafast", "-x265-params", "log-level=error:pools=2:frame-threads=2",
+                "-color_primaries", "bt2020", "-color_trc", "smpte2084", "-colorspace", "bt2020nc", "m/a-pq.mp4"], check=True)
 one = [n * 65000 // 48000 - 32500 for n in range(48000)] # left the place in the second, right the second
 w = wave.open("m/ramp.wav", "wb"); w.setnchannels(2); w.setsampwidth(2); w.setframerate(48000)
 for s in range(60):
@@ -30,4 +34,5 @@ def edit(name, *clips):
     sound = dict(path=os.path.abspath("m/ramp.wav"), at_ms=0, len_ms=at * 1000 // 30, in_ms=0, env=[dict(ms=0, gain=1.0)])
     json.dump(dict(w=1920, h=1080, fps=30, frames=at, video=video, audio=[sound], layers=[]), open(name, "w"))
 edit("one.json", ("a.mp4", 240, 1000))
+edit("hdr.json", ("a-pq.mp4", 240, 1000))
 edit("cuts.json", ("a.mp4", 90, 1000), ("b.mp4", 75, 500), ("c.mov", 60, 2000), ("a.mp4", 45, 5000), ("b.mp4", 12, 0), ("a.mp4", 12, 8000), ("c.mov", 96, 0))

@@ -19,9 +19,11 @@ blood lint src/
 echo "==> Building native binary -> bin/crimson..."
 blood build --release dxd_crimson.main -o bin/crimson
 
-if [[ "$(uname)" == Darwin && ! bridges/speech/listen -nt bridges/speech/listen.swift ]]; then
+if [[ "$(uname)" == Darwin && ( ! bridges/speech/listen -nt bridges/speech/listen.swift || ! bridges/speech/listen -nt macos/Listener.plist ) ]]; then
   echo "==> Building the listener -> bridges/speech/listen..."
-  swiftc -O -parse-as-library -target arm64-apple-macos15.0 bridges/speech/listen.swift -o bridges/speech/listen
+  # The speech service associates language reservations with the requesting program.
+  swiftc -O -parse-as-library -target arm64-apple-macos15.0 bridges/speech/listen.swift \
+    -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker macos/Listener.plist -o bridges/speech/listen
 fi
 
 if [[ "$(uname)" == Darwin && ! -x bridges/ffmpeg/ffprobe ]]; then
