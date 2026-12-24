@@ -162,6 +162,9 @@ def mock_codex(work, args):
             answer = {"thread": {"id": thread, "preview": ""}}
         elif ask["method"] == "mcpServer/tool/call":
             given = ask["params"]
+            if "signed out" in given["arguments"]["caption"]["description"]:
+                print(json.dumps({"error": {"code": -32603, "message": "unknown MCP server 'codex_apps'"}, "id": ask["id"]}, separators=(",", ":")), flush=True)
+                continue
             assert (given["threadId"], given["server"], given["tool"]) == (thread, "codex_apps", "sound.generate_audio")
             (work / "seconds").write_text(str(given["arguments"]["seconds"]))
             with (work / "calls.jsonl").open("a") as log:
@@ -674,6 +677,7 @@ def test_a_sound_effect_in_words(b):
     p = b.load("fx")
     assert "Your limit resets at noon." in out and p["audio_clips"][-2]["duration_ms"] == 2000 and Path(p["exports"]["master_mp4"]).exists()
     assert kinds(b.paid()) == ["effect"] * 2
+    assert "has no Sound tool" in b.run("audio", "effect", "fx", "--prompt", "signed out", ok=False)
     asked = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "crimson_add_sound", "arguments": {"project_id": "fx", "prompt": "A bell", "seconds": 3, "start_ms": 50}}})
     b.run("mcp", stdin=asked + "\n")
     c = b.load("fx")["audio_clips"][-1]
