@@ -16,6 +16,7 @@ cp "$WGPU" "$APP/lib/"
 strip --strip-unneeded "$APP/lib/libwgpu_native.so"
 
 cp LICENSE "$APP/share/LICENSE.txt"
+cp THIRD-PARTY-NOTICES.txt "$APP/share/"
 cp -R opencode.json bridges web fonts .opencode "$APP/share/"
 cp macos/AppIcon.svg "$APP/share/crimson.svg"
 cp scripts/crimson.desktop "$APP/share/"

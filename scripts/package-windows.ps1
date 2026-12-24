@@ -52,6 +52,7 @@ try {
 
   Copy-Item -Recurse opencode.json, bridges, web, fonts, .opencode "$app\share"
   Copy-Item LICENSE "$app\share\LICENSE.txt"
+  Copy-Item THIRD-PARTY-NOTICES.txt "$app\share"
   Set-Content "$app\share\VERSION" $version
   Get-ChildItem $app -Recurse -Directory -Filter __pycache__ | Remove-Item -Recurse
   # Python for the bridges. Windows has none of its own.

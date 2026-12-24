@@ -27,7 +27,7 @@ One [Blood](https://blood-lang.org/) 0.0.21 program runs the editor, command lin
 | `src/mcp.blood`, `src/server.blood` | MCP over stdio, and the browser version on `127.0.0.1` |
 | `src/update.blood` | Keeps an installed app current |
 | `src/platform.blood`, `native/port/` | What macOS, Linux and Windows do differently |
-| `src/textbox.blood`, `src/menu.blood`, `src/secret.blood`, `src/icons.blood` | Parts of the editor that the Mac brings along: the box for prompts, the menu, the field for API keys, the icons |
+| `src/textbox.blood`, `src/menu.blood`, `src/secret.blood`, `src/recorder.blood`, `src/icons.blood` | Parts of the editor that the Mac brings along: the box for prompts, the menu, the field for API keys, the sheet for recordings, the icons |
 
 ## How a clip gets made
 
@@ -58,7 +58,9 @@ The model keeps the tempo exactly but not always the lengths. `src/audio.blood` 
 
 The editor, the command line and the agents' tools are the same program on all three. What `native/*.m` does with Apple's frameworks, `native/port/*.c` does on Linux and Windows, behind the same functions: `media.c`, `player.c`, `sound.c` and `strip.c` play and show the footage, `render.c`, `motion.c`, `type.c` and `color.c` put pictures together with the numbers of Core Image, `card.c` draws title cards. Footage is read and written by the `ffmpeg` program, type is set by HarfBuzz and FreeType. `desk.c` has the dialogs: the desktop portal or zenity on Linux, the system's own on Windows. `ask.c` keeps API keys in the desktop's keyring, or in a file that only its owner can read where there is none, and in the Credential Manager on Windows.
 
-`.github/workflows/build.yml` builds and tests both. Linux is built on AlmaLinux 9, so the program runs wherever glibc is 2.34 or newer, and `tests/test_linux.sh` makes a video with the package on six systems. `scripts/linux-build-deps.sh` and `scripts/windows-build-deps.ps1` get what a build needs, `scripts/package-linux.sh` makes the archive that `scripts/install.sh` installs.
+`panel.c` opens Motion, Export, Canvas and AI providers in a window of the browser that is there, and serves these pages on `127.0.0.1`, only to who has the key of this start. A page never names a file, and API keys are typed in Crimson's own window. `capture.c` records the screen through the desktop portal and PipeWire under Wayland, else with ffmpeg. `src/realtime.blood` has OpenAI speak.
+
+`.github/workflows/build.yml` builds and tests both. Linux is built on AlmaLinux 9, so the program runs wherever glibc is 2.34 or newer, and `tests/test_linux.sh` makes a video with the package on six systems. `scripts/linux-build-deps.sh` and `scripts/windows-build-deps.ps1` get what a build needs, `scripts/package-linux.sh` makes the archive that `scripts/install.sh` installs, `scripts/package-windows.ps1` the one for `scripts/install.ps1`. `THIRD-PARTY-NOTICES.txt` lists the works of others in them. [docs/native-port.md](docs/native-port.md) explains how to build and test it all, and the rules by which its pictures equal the Mac's.
 
 ## Updates
 

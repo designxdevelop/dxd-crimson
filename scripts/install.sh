@@ -36,7 +36,7 @@ install() {
   [ "$(uname -s)" = Linux ] || stop "this script is for Linux. The Mac app and the Windows version are at https://designxdevelop.com/tools/crimson/"
   case "$(uname -m)" in
     x86_64) arch=x86_64; grep -qw avx2 /proc/cpuinfo || stop "this processor is too old: it has no AVX2." ;;
-    aarch64) arch=arm64 ;;
+    aarch64) arch=arm64; grep -qw asimddp /proc/cpuinfo || stop "this processor is too old: it has no dot product instructions." ;;
     *) stop "there is no version for $(uname -m) processors." ;;
   esac
   mkdir -p "$DATA" "$HOME/.local/bin" "$(dirname "$ENTRY")" "$(dirname "$ICON")"
