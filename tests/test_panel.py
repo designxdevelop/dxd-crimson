@@ -104,7 +104,9 @@ def main():
     (assets / "logo.png").write_bytes(b"logo")
     (folder / "outside.png").write_bytes(b"outside")
     # The browser of this test ends at once, as one does that hands over to a window which is open already.
-    env = dict(os.environ, CRIMSON_CHROME=shutil.which("where" if WINDOWS else "true"), CRIMSON_CACHE_DIR=str(folder / "cache"),
+    browser = str(folder / ("browser.exe" if WINDOWS else "browser"))
+    subprocess.run([cc, "-x", "c", "-", "-o", browser], input=b"int main(void) { return 0; }", check=True)
+    env = dict(os.environ, CRIMSON_CHROME=browser, CRIMSON_CACHE_DIR=str(folder / "cache"),
                PICK_FILE=str(folder / "outside.png"), PICK_FOLDER=str(folder))
     panel = Panel(program, env)
     shot = {"id": "a", "kind": "media", "image_path": "/still.png", "video_path": "/film.mp4", "trim_in_ms": 250, "duration_ms": 4000}
