@@ -721,7 +721,8 @@ uint64_t crimson_av_follow(void) {
     STARTUPINFOW s = { .cb = sizeof s, .dwFlags = STARTF_USESTDHANDLES, .hStdInput = pipes[0], .hStdOutput = pipes[1], .hStdError = pipes[2] };
     PROCESS_INFORMATION child;
     wchar_t *line = _wcsdup(GetCommandLineW());
-    if (!CreateProcessW(me, line, NULL, NULL, TRUE, 0, NULL, NULL, &s, &child)) { free(line); return 0; }
+    // Without a console here, Windows would open one for it.
+    if (!CreateProcessW(me, line, NULL, NULL, TRUE, GetConsoleWindow() ? 0 : CREATE_NO_WINDOW, NULL, NULL, &s, &child)) { free(line); return 0; }
     DWORD code = 1;
     WaitForSingleObject(child.hProcess, INFINITE);
     GetExitCodeProcess(child.hProcess, &code);

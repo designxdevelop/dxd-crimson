@@ -111,9 +111,22 @@ def refused(what, why):
     print("refused:", what)
 
 
+def consoles():
+    """The console windows that somebody at this Windows sees."""
+    import ctypes
+    user, seen, name = ctypes.windll.user32, set(), ctypes.create_unicode_buffer(99)
+
+    def look(window, _):
+        user.GetClassNameW(ctypes.c_void_p(window), name, 99)
+        if name.value in ("ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS") and user.IsWindowVisible(ctypes.c_void_p(window)): seen.add(window)
+        return True
+    user.EnumWindows(ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)(look), None)
+    return seen
+
+
 class Mcp:
-    def __init__(self):
-        self.p = subprocess.Popen([str(app / "bin" / EXE), "mcp"], env=env, cwd=home, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8")
+    def __init__(self, **how):
+        self.p = subprocess.Popen([str(app / "bin" / EXE), "mcp"], env=env, cwd=home, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8", **how)
         self.n = 0
 
     def ask(self, method, **params):
@@ -145,13 +158,15 @@ try:
 
     # The real one, while a server answers an agent.
     release()
-    agent, second = Mcp(), Mcp()
+    if WINDOWS: before = consoles()
+    # Some agents have no console themselves.
+    agent, second = Mcp(), Mcp(**({"creationflags": subprocess.DETACHED_PROCESS} if WINDOWS else {}))
     assert agent.version() == OLD and second.version() == OLD
     said = crimson("update")
     assert said.endswith(f"Crimson is now {NEW}: the app, the crimson command and the MCP server."), said
     assert version() == (NEW, NEW)
-    pid = agent.p.pid
-    assert agent.version() == NEW and agent.p.pid == pid and agent.p.poll() is None
+    assert agent.version() == NEW and second.version() == NEW and agent.p.poll() is None
+    assert not WINDOWS or consoles() == before
     assert len(agent.ask("tools/list")["tools"]) > 10
     said = crimson("update")
     assert said.endswith(f"You have the newest Crimson, {NEW}."), said
@@ -170,9 +185,16 @@ try:
     # An open editor is left alone.
     lay_out(app, old, OLD)
     if WINDOWS:
+        # It looks for a new version at once, with a job, curl, tar and that version. None of them may open a console.
         editor = subprocess.Popen([str(app / "Crimson.exe"), "app"], env=env, cwd=home)
-        time.sleep(8)
-        assert editor.poll() is None, editor.returncode
+        for _ in range(100):
+            time.sleep(.1)
+            assert consoles() == before and editor.poll() is None, editor.returncode
+        assert (app.parent / ".crimson-update/Crimson/share/VERSION").exists()
+        shown = subprocess.Popen(["cmd", "/c", "ping -n 9 127.0.0.1"], creationflags=subprocess.CREATE_NEW_CONSOLE)
+        time.sleep(3)
+        assert consoles() > before, "this test sees no consoles"
+        shown.kill()
     else:
         import fcntl
         editor = open(app / "bin" / EXE, "rb")
