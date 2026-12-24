@@ -123,7 +123,7 @@ The store resolves project-managed paths when opening a package, including neste
 
 ### `style`, how the video feels
 
-`calm`, `upbeat`, `cinematic`, `hype`, or your own words. An empty one follows the brief. The planner gets the recipe of the style that was picked, otherwise all four, and it names the one it worked from. What the brief says goes before a style.
+`calm`, `upbeat`, `cinematic`, `hype`, or your own words. An empty one follows the brief, and when the brief does not say how the video should feel, one of the four is drawn at random. The planner gets the recipe of the style that was picked, otherwise all four, and it names the one it worked from. What the brief says goes before a style.
 
 Calm is made sure of after the planner has answered, when it was picked and when the planner worked from it: no `punch`, no `flash`, only `title_card` and `soft` titles, pages that scroll or hold, at most 100 BPM, and no shot under two and a half seconds. A shorter one joins a neighbour, so the video keeps its length and the narrator's lines their places. The starter storyboard goes through the same check. Your own edits and the Director's do not.
 

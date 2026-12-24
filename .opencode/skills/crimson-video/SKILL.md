@@ -47,7 +47,7 @@ OpenCode adds the server name in front of each tool, so `crimson_doctor` is list
 
 ## Style
 
-`style` is `calm`, `upbeat`, `cinematic`, `hype`, or how the video should feel in the user's own words, and it stays with the project. Without one the brief decides, and what the brief says goes before a style. Nothing is hype unless somebody asks for it outright. The planner knows all of this. When you plan shots yourself, start from here:
+`style` is `calm`, `upbeat`, `cinematic`, `hype`, or how the video should feel in the user's own words, and it stays with the project. Without one the brief decides, and when it does not say how the video should feel, one of the four is drawn at random. What the brief says goes before a style. Nothing is hype unless somebody asks for it outright or it was drawn. The planner knows all of this. When you plan shots yourself, start from here:
 
 | Style | Tempo | A shot lasts | Titles | Comes in | Music |
 | --- | --- | --- | --- | --- | --- |
