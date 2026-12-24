@@ -124,18 +124,24 @@ def mock_baku(work, args):
         if code == "DEATH":
             scene.unlink()
             wrong("CONNECTION_ERROR", "daemon closed the socket before responding")
+        if code == "NO_CARD":
+            scene.write_text(json.dumps({**json.loads(scene.read_text()), "card": False}))
+            wrong("INVALID_STATE", "No GPU backend could be initialised; the scene is still available on CPU")
         if code:
             wrong(code)
     if command == "session.reset":
-        scene.write_text(json.dumps(given))
+        scene.write_text(json.dumps({**given, "card": not scene.exists() or json.loads(scene.read_text())["card"]}))
     size = json.loads(scene.read_text())
+    if command == "session.info":
+        return sys.stdout.write(json.dumps({"gpu": {"enabled": size["card"]}}))
     if command.startswith("render."):
         assert "built" in size, "Rendered without a scene"
         picture = work / f"{size['width']}x{size['height']}.png"
         if not picture.exists():
             ffmpeg("-f", "lavfi", "-i", f"color=red:s={size['width']}x{size['height']}", "-frames:v", "1", picture)
     if command == "script.run":
-        assert Path(given["path"]).read_text().startswith("const PARAMS = ")
+        source = Path(given["path"]).read_text()
+        assert source.startswith("const PARAMS = ") and f'"card":{json.dumps(size["card"])}' in source, source[:900]
         scene.write_text(json.dumps({**size, "built": True}))
         return sys.stdout.write(json.dumps({"result": {"arrival": 3}}))
     if command == "render.sequence":
@@ -181,7 +187,7 @@ def mock_codex(work, args):
 def build(work):
     """A copy of the program that talks to the double. Which test is calling shows in the folder it runs in."""
     blood = shutil.which("blood") or str(Path.home() / ".blood" / "bin" / "blood")
-    for part in ("src", "native", "bridges", "web"):
+    for part in ("src", "native", "bridges", "web", "fonts"):
         shutil.copytree(ROOT / part, work / part)
     for part in ("package.blood", "package.lock"):
         shutil.copyfile(ROOT / part, work / part)
@@ -194,17 +200,17 @@ def build(work):
     codex = work / "codex-double"
     codex.write_text("#!/bin/sh\nexec " + shlex.join([sys.executable, str(Path(__file__).resolve()), "--codex"]) + ' "$@"\n')
     codex.chmod(0o700)
-    for name, old, new in (("providers", "/usr/bin/curl", double), ("effects", "/usr/bin/curl", codex), ("doctor", "/usr/bin/security", "/usr/bin/false")):
+    for name, old, new in (("providers", "std.sys.command(curl_bin())", f"std.sys.command({json.dumps(str(double))})"), ("effects", "run_cmd(curl_bin(),", f"run_cmd({json.dumps(str(codex))},"), ("doctor", '"/usr/bin/security"', '"/usr/bin/false"')):
         path = work / f"src/{name}.blood"
         text = path.read_text()
-        if text.count(f'"{old}"') != 1:
+        if text.count(old) != 1:
             raise RuntimeError(f"{old} is called differently now. No test will be run until this file is updated.")
-        path.write_text(text.replace(f'"{old}"', json.dumps(str(new))))
+        path.write_text(text.replace(old, new))
     subprocess.run([blood, "build", "dxd_crimson.main", "-o", "bin/crimson"], cwd=work, env=clean_env(), check=True, capture_output=True, text=True, timeout=600)
 
 
 def clean_env():
-    return {k: v for k, v in os.environ.items() if k in ("HOME", "PATH", "TMPDIR", "BLOOD_HOME", "BLOOD_TOOLCHAIN", "DEVELOPER_DIR")}
+    return {k: v for k, v in os.environ.items() if k in ("HOME", "PATH", "TMPDIR", "BLOOD_HOME", "BLOOD_TOOLCHAIN", "BLOOD_CC", "CRIMSON_CLANG", "DEVELOPER_DIR")}
 
 
 class Bench:
@@ -611,6 +617,13 @@ def test_a_world_gets_finished_whatever_baku_says(b):
     b.run("render", "w", "--shot", "gate")
     assert frames(b.baku())[0] == (4, 7), "It does not start over"
     assert picture_size(b.load("w")["shots"][0]["video_path"]) == "1920,1080,24/1,24" and not list(renders.glob("*-frames"))
+
+    # Without a graphics card that works, the same Blender goes on with the processor: a new one would try the card again.
+    b.edit("w", lambda p: p["shots"][0].update(duration_ms=400))
+    b.baku(*[["render.sequence", "NO_CARD"]] * 3)
+    b.run("render", "w", "--shot", "gate")
+    calls = [c["do"] for c in b.baku()]
+    assert calls.count("session.reset") == 2 and calls.count("session.shutdown") == 2 and calls[0] == calls[-1] == "session.shutdown", calls
 
     # Pictures of another scene are of no use, and go.
     b.edit("w", lambda p: p["shots"][0].update(duration_ms=1500))

@@ -4,13 +4,14 @@ Run after building bin/crimson. No usable credential, Keychain lookup, HTTP,
 or real project is needed. Paid actions hit local validation errors only.
 """
 import json
+import os
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 
 
-CRIMSON = Path(__file__).resolve().parents[1] / "bin" / "crimson"
+CRIMSON = Path(os.environ.get("CRIMSON_BIN", Path(__file__).resolve().parents[1] / "bin" / "crimson")).resolve()
 
 
 def main():

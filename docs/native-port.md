@@ -1,0 +1,117 @@
+# The native side on Linux and Windows
+
+Crimson is written in Blood. What it wants from the system is C behind one list of functions, `extern service Av` in `src/player.blood`. On a Mac `native/*.m` fulfils it with Apple's frameworks, on Linux and Windows `native/port/*.c` does. [ARCHITECTURE.md](../ARCHITECTURE.md#linux-and-windows) says which file does what, `native/port/port.h` lists what they do for each other.
+
+## How it is built
+
+`package.blood` names the C files and libraries of each system. Blood compiles and links them into the one program that is the editor, the command line and the MCP server.
+
+- **Media.** The `ffmpeg` and `ffprobe` programs read and write every file, from the PATH or from where `FFMPEG_BIN` points. Pictures and sound come and go through pipes as plain numbers, and everything in between happens in `native/port`. The reader counts on exactly one picture for every time that ffmpeg prints, so ffmpeg must not repeat any: any version from 4.4 on should do, and the color test is worth a run with a new one.
+- **Linux.** The program uses the system's FreeType, HarfBuzz, Fontconfig, Wayland and X11 libraries, and brings wgpu-native along for the window. GLib, PipeWire and what else not every desktop has is opened while it runs, so that Crimson starts without them.
+- **Windows.** FreeType and HarfBuzz are inside of the program. Everything else is a part of Windows, but for the C runtime, which lies beside the program. `Crimson.exe` and `bin\crimson.exe` are the same program, the first with a mark that keeps Windows from opening a console for it.
+- **`BLOOD_CC`.** Blood refuses inline assembly in the C code of packages, and its own window code and Microsoft's headers have some. `scripts/blood-cc` and `scripts/blood-cc.c` stand in for the compiler and allow it for just those files. They also build Crimson's C files for the same processors as Blood builds for.
+
+### Linux
+
+In a container with AlmaLinux 9, the oldest system that it supports (glibc 2.34):
+
+```sh
+scripts/linux-build-deps.sh                     # libraries, wgpu-native and Blood
+export BLOOD_CC="$PWD/scripts/blood-cc"
+blood pkg fetch && blood check && blood test
+mkdir -p bin && blood build --release dxd_crimson.main -o bin/crimson
+scripts/package-linux.sh                        # dist/Crimson-Linux-<arch>.tar.gz
+```
+
+### Windows
+
+With Visual Studio's C++ tools, LLVM, vcpkg and [Blood](https://blood-lang.org/) installed, in PowerShell:
+
+```powershell
+scripts\windows-build-deps.ps1                  # FreeType and HarfBuzz
+clang scripts/blood-cc.c -o blood-cc.exe
+$env:BLOOD_CC = "$pwd\blood-cc.exe"
+blood pkg fetch; blood check; blood test
+mkdir bin; blood build --release dxd_crimson.main -o bin/crimson.exe
+scripts\package-windows.ps1                     # dist\Crimson-Windows-x86_64.zip
+```
+
+CI produces unsigned test builds. The release owner signs both Windows entry points after setting the icon and version, then signs the installer. No private signing material goes into CI.
+
+## How it is tested
+
+`.github/workflows/build.yml` runs these tests for every change, and keeps the pictures and films that they make.
+
+| Test | What it looks at |
+| --- | --- |
+| `blood test` | The program itself, without a window and without ffmpeg |
+| `python3 tests/test_color.py` | Films and photos in SDR, PQ and HLG, number by number, as on the Mac, and that every picture of a film comes at its time |
+| `python3 tests/test_studio.py` | The command line and Web Studio |
+| `python3 tests/test_panel.py` | Whom the server behind the panels talks to, what it lets a page say, and, with a browser, that Escape leaves no empty window |
+| `python3 tests/test_capture.py` | Records a real screen and looks at the film |
+| `python3 tests/test_update.py` | Updates, with a server and a key of its own |
+| `tests/test_linux.sh ARCHIVE` | Installs the package on a fresh system, draws the window, makes a video, and runs the tests of colors, Studio, keys and captions with that system's ffmpeg |
+| `tests/test_window.ps1` | The window on Windows with keyboard and mouse |
+| `tests/test_windows.ps1 ARCHIVE` | Installs the package for a new user, makes a video, opens the window, removes it |
+
+The tests of the services and the bridges, such as `test_films.py`, `test_zen_video.py` and `test_bridges.py`, run on Linux as they do on a Mac, with doubles instead of the services.
+
+`crimson app --headless-render FILE.png` draws the window into a file, without a screen.
+
+## What it needs to run
+
+- **A processor with AVX2.** Released Blood programs need x86-64-v3: Intel from Haswell (2013), AMD from Zen on. On ARM they need ARMv8.2 with dot product, so a Raspberry Pi 5 but not a 4. An older processor ends the program at once, on Windows with the code `0xC000001D`. The installers notice and say so.
+- **A graphics driver for the window.** On Linux that is one for Vulkan. Mesa's software driver, llvmpipe, does without a graphics card, but wgpu cannot draw on it where it offers no 16-bit floats (F16), as with older versions of Mesa on some processors: the window opens and stays empty. Commands, agents and exports work there all the same. `tests/test_linux.sh` notices by the size of its picture of the window.
+
+## When a library changes
+
+The versions are in `scripts/linux-build-deps.sh`, `scripts/package-windows.ps1` and `package.blood`, those of FreeType and HarfBuzz come from vcpkg. `THIRD-PARTY-NOTICES.txt` lists what the packages contain and goes into both. With a new wgpu-native its list of Rust crates changes too: `cargo tree --locked -e normal --target x86_64-unknown-linux-gnu` in the sources of that version prints it.
+
+## The rules of the Mac's pictures
+
+A project looks the same on all three systems. The Mac leaves the drawing to Core Image, Core Text and AVFoundation, so their results were measured, and `native/port` does the same sums. Change them only together with the Mac.
+
+### Colors (`color.c`)
+
+- Work happens in linear light with Rec.2020 primaries, multiplied with alpha. 1 is SDR white, 203 nits. Fades and blending happen in that light too.
+- SDR is read and written with the curve of sRGB, straight on below 0, whatever curve the file names. So numbers that nobody changes come out as they went in.
+- HLG has its peak at 1000 nits. Its scene light is multiplied by 1000/203 · ((max + Y)/2)^0.2, with the brightest channel and Y in the file's own primaries. The way back takes the power −1/6 of the same mean.
+- The peak of a PQ film is its MaxCLL, else that of the screen it was made on. Only values from 203 to 10000 nits count, otherwise it is 10000.
+- Brighter pictures are brought down like Core Image's `CIToneMapHeadroom`: one gain for all three channels, from the brightest. For SDR, with s = min(log2(peak/203), 3), white goes to w = 1 − 0.65 · s/3 and p = s/30. Up to white the gain is min(w · x^−p, 1). Above it a quadratic curve leads to the peak, with its control point at x = 1 + (0.65 + 0.7p)(1 − w)/w and y = w + (0.65 + 0.2p)(1 − w).
+- What was HDR then becomes SDR numbers by the curve of a Rec.709 screen: light^(1/2.4).
+
+### Films and photos (`media.c`)
+
+- The clock of a QuickTime film begins at 0, even when its first picture comes later.
+- A film that does not say its colors has the matrix of Rec.601 and the primaries of SMPTE C up to 704 × 576, else those of Rec.709. ProRes counts as saying nothing as soon as one of its three tags is missing. Photos and Motion JPEG have the matrix of Rec.601.
+- The Mac's H.264 decoder hands out the colors of 8-bit 4:2:0 films a quarter of a row lower: each row is (3 · itself + the next)/4, in the way the file lies, before it is turned.
+- Lengths are stored in whole milliseconds, rounded down, and trims rounded up. The frames are found again by rounding up.
+- With a change of speed, the way into the film is the area below the curve of the speed.
+
+### Drawing (`motion.c`)
+
+- A picture is halved for as long as it is drawn at less than 7/16 of its size. Then the four nearest pixels are mixed. A color sample of a film (Cb, Cr) counts for the middle of the pixels it covers, whatever the file says.
+- A picture is placed as if it ended at whole pixels, but its edges lie where they are, one pixel soft.
+- What lies below a camera is drawn where the camera shows it, so a move into a picture keeps its detail.
+- Blur: a pixel's weight is what a Gaussian curve holds between its edges, out to 3.2 sigma. Above 6 pixels of sigma it works on means of 2 × 2, 4 × 4 and so on. A blur of 1 is a thousandth of the canvas height. Only a picture that fills the canvas goes on beyond its edge, all others fade out.
+- Effects come in this order: exposure (2^x), saturation (around .2125 R + .7154 G + .0721 B), contrast around 0.5 and brightness, blur, glow, vignette, grain.
+- Glow is a blur of 2 % of the canvas height, laid over where it is brighter.
+- Vignette is (1 − d²)^(4 · amount), with d = 1 at 1.5 times the shorter side from the middle. With blur or glow its frame grows by 3 sigma − 0.5, rounded up.
+- Grain is a fixed field of 1024 × 1024 random numbers, drawn at 2/5 of its size and counted from the bottom. It moves by 571 and 631 pixels 24 times a second. It multiplies by 1 + amount/2 · (g − 0.5).
+- The soft edge of an elliptic mask is that of a stretched circle. Drawn ellipses are the cubic curves of Core Graphics, which lie a little outside of the true shape.
+- Artwork of up to one megapixel is drawn at twice its size, at most 8192 pixels long and 16 megapixels large.
+
+### Type (`type.c`)
+
+- A glyph is drawn wider and higher than its outline by the smaller of 0.6 pixels and 0.0316 times its size, to the right and up. Its baseline lies on whole pixels, and so does its left edge, but for fractions when it is small.
+- Ascent, descent and gap of a line are rounded one by one.
+- Text that does not fit into its box shrinks by the root of box height/text height, but by at least 6 %, and up to nine times, until it does.
+- Nunito Sans stands in for the system's typeface. Other fonts come from the system, so a film with Helvetica looks different where there is none.
+
+### Output (`render.c`)
+
+- Brightness is written as 16 + 219 · Y and colors as 128 + 224 · C, times four with 10 bits, then rounded. A color sample is the mean of the pixels it covers.
+- Bits per pixel: 0.042 draft, 0.085 standard, 0.16 high, 0.32 maximum, and three quarters of that for HEVC. The peak rate is twice as high.
+- A film of fewer than 6 pictures gets no B-frames, which could be lost when it is copied into the final file.
+- The measurements of a PQ film are passed on only when it is delivered as it is. Once something is cut, graded or laid over it, they no longer describe it.
+- A fade counts from the middle of a frame: the first one shows a little of the new clip, the last one a little of the old.

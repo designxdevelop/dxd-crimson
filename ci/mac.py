@@ -1,0 +1,22 @@
+"""Every test of the Mac app, two at a time, in the folder it is called from."""
+import os, subprocess, sys, time
+from concurrent.futures import ThreadPoolExecutor
+env = {**os.environ, "PATH": os.path.expanduser("~/.blood/bin:") + os.environ["PATH"], "NODE_PATH": "/tmp/jsdom/node_modules",
+       **{f"{k}_API_KEY": "no key" for k in ("GEMINI", "OPENAI", "OPENCODE", "ANTHROPIC")}}
+tests = {"color": ["python3", "tests/test_color.py"], "studio": ["python3", "tests/test_studio.py"], "e2e": ["tests/test_e2e.sh"],
+  "bridges": ["python3", "-m", "unittest", "tests/test_bridges.py", "tests/test_website_motion.py"], "providers": ["python3", "tests/test_providers.py"],
+  "transcribe": ["python3", "tests/test_transcribe.py"], "zen_video": ["python3", "tests/test_zen_video.py"], "documents": ["tests/test_documents.sh"],
+  "films": ["python3", "tests/test_films.py"], "capture": ["tests/test_capture.sh"], "motion": ["tests/test_motion.sh"], "voice": ["tests/test_voice.sh"], "panels": ["tests/test_panels.sh"],
+  "motion_ui": ["node", "--test", "tests/test_motion_ui.js"], "web_panels": ["node", "--test", "tests/test_web_panels.js"], "over": ["python3", "tests/test_over.py"], "words": ["python3", "tests/test_words.py"]}
+def one(name):
+    t = time.time()
+    with open(f"/tmp/{name}.txt", "w") as log:
+        try: code = subprocess.run(tests[name], stdout=log, stderr=subprocess.STDOUT, env=env, timeout=900, stdin=subprocess.DEVNULL).returncode
+        except subprocess.TimeoutExpired: code = "TIMEOUT"
+    said = open(f"/tmp/{name}.txt", errors="replace").read().strip().splitlines()
+    print(f"{'ok  ' if code == 0 else 'FAIL'} {name:11} {time.time() - t:5.1f} s  {said[-1][:120] if said else ''}", flush=True)
+    return code, name, said
+with ThreadPoolExecutor(2) as pool: done = list(pool.map(one, tests))
+for code, name, said in done:
+    if code: print(f"\n===== {name}: {code}", *said[-60:], sep="\n")
+sys.exit(any(code for code, _, _ in done))

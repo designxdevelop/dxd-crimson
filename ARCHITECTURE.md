@@ -1,6 +1,6 @@
 # How Crimson is built
 
-One [Blood](https://blood-lang.org/) 0.0.19 program runs the Mac editor, command line, MCP server and loopback Web Studio. It calls Objective-C for AppKit, WebKit, ScreenCaptureKit, AVFoundation and the Core Image compositor. Other processes include FFmpeg, Chrome, Blender, Baku, DaVinci Resolve, OpenCode and provider clients.
+One [Blood](https://blood-lang.org/) 0.0.21 program runs the editor, command line, MCP server and loopback Web Studio. On a Mac it calls Objective-C for AppKit, WebKit, ScreenCaptureKit, AVFoundation and the Core Image compositor, [elsewhere](#linux-and-windows) a part of its own in C. Other processes include FFmpeg, Chrome, Blender, Baku, DaVinci Resolve, OpenCode and provider clients.
 
 | File | What it does |
 | --- | --- |
@@ -37,6 +37,8 @@ One [Blood](https://blood-lang.org/) 0.0.19 program runs the Mac editor, command
 | `src/baku.blood`, `src/blender.blood`, `src/resolve.blood`, `src/opencode.blood` | The other apps |
 | `src/mcp.blood`, `src/server.blood` | MCP over stdio, and the browser version on `127.0.0.1` |
 | `src/update.blood` | Keeps an installed app current |
+| `src/platform.blood`, `native/port/` | What macOS, Linux and Windows do differently |
+| `src/textbox.blood`, `src/menu.blood`, `src/secret.blood`, `src/recorder.blood`, `src/icons.blood` | Parts of the editor that the Mac brings along: the box for prompts, the menu, the field for API keys, the sheet for recordings, the icons |
 
 ## How a clip gets made
 
@@ -63,16 +65,26 @@ A storyboard counts in beats, so every cut falls on one. The music brief names a
 
 The model keeps the tempo exactly but not always the lengths. `src/audio.blood` finds the beats and the loud parts in what came back and cuts the track into pieces that put each cue where the video needs it. A cue is called what stands before its colon.
 
+## Linux and Windows
+
+The editor, the command line and the agents' tools are the same program on all three. What `native/*.m` does with Apple's frameworks, `native/port/*.c` does on Linux and Windows, behind the same functions: `media.c`, `player.c`, `sound.c` and `strip.c` play and show the footage, `render.c`, `motion.c`, `type.c` and `color.c` put pictures together with the numbers of Core Image, `card.c` draws title cards. Footage is read and written by the `ffmpeg` program, type is set by HarfBuzz and FreeType. `desk.c` has the dialogs: the desktop portal or zenity on Linux, the system's own on Windows. `ask.c` keeps API keys in the desktop's keyring, or in a file that only its owner can read where there is none, and in the Credential Manager on Windows.
+
+`panel.c` opens Motion, Export, Canvas and AI providers in a window of the browser that is there, and serves these pages on `127.0.0.1`, only to who has the key of this start. A page never names a file, and API keys are typed in Crimson's own window. On Linux the class of these windows has `crimson` in it, so a desktop's rule for `.*crimson.*` fits them all. `capture.c` records the screen through the desktop portal and PipeWire under Wayland, else with ffmpeg. `src/realtime.blood` has OpenAI speak.
+
+`.github/workflows/build.yml` builds and tests both. Linux is built on AlmaLinux 9, so the program runs wherever glibc is 2.34 or newer, and `tests/test_linux.sh` makes a video with the package on six systems. On Windows `tests/test_window.ps1` uses the window with the keyboard and the mouse, from a new project to closing it. `scripts/linux-build-deps.sh` and `scripts/windows-build-deps.ps1` get what a build needs, `scripts/package-linux.sh` makes the archive that `scripts/install.sh` installs, `scripts/package-windows.ps1` the one for `scripts/install.ps1`. `THIRD-PARTY-NOTICES.txt` lists the works of others in them. [docs/native-port.md](docs/native-port.md) explains how to build and test it all, and the rules by which its pictures equal the Mac's.
+
 ## Updates
 
 An installed app asks GitHub for the newest release at start and once a day. The download is unpacked into `~/Library/Caches/com.designxdevelop.crimson/update` and kept only if `codesign` finds the identifier and team of Design X Develop and `spctl` finds Apple's notarization. It goes in when you restart from the message, or when the app closes, by two renames that are undone if the second fails. An app signed by anyone else never asks.
+
+On Linux and Windows the archive has a file with an Ed25519 signature beside it, and nothing looks into an archive before that proves it to be ours. The public half of the key is in the program, but only in what GitHub builds for a release, so a Crimson you built yourself never asks. The new version waits in `.crimson-update` beside the app, once it has started there and said its version. On Linux it goes in by the same two renames. Windows does not always move a folder in which a program runs, so there the files change places one by one, and all go back if one of them cannot.
 
 The editor, the `crimson` command and the MCP server are one program, so one update serves all three:
 
 - At every start an app in an Applications folder sees to the `crimson` command in Terminal (`keep_command`). That is a link to the program inside the app. A `crimson` that is anything else stays.
 - `crimson update` and the `crimson_update` tool download and check a release the same way, then put it in at once. A lock on `update.lock` in the cache folder keeps two updates from getting in each other's way.
-- An open editor holds a shared lock on its own program file. An update from outside sees that, leaves the app alone and tells the editor with a distributed notification. The editor then shows the message to restart.
-- An MCP server looks at its program file whenever a request comes in. If an update has replaced it, it starts over as the new program, which answers that request.
+- An open editor holds a shared lock on its own program file. An update from outside sees that, leaves the app alone and tells the editor with a distributed notification, or on Linux and Windows by touching `update.bell` in the cache folder. The editor then shows the message to restart.
+- An MCP server looks at its program file whenever a request comes in. If an update has replaced it, it starts over as the new program, which answers that request. On Windows the new program is its child, and it only waits for that.
 - Commands in a terminal window and answers to agents mention a new version. For that they ask GitHub at most once a day and keep the answer in `newest` in the cache folder. Output for scripts stays as it was: the mention goes to stderr, and for agents into a content block of its own.
 
 To publish a version:
@@ -81,10 +93,13 @@ To publish a version:
 2. `./scripts/build-macos-app.sh` builds and signs `dist/Crimson.app`.
 3. `./scripts/notarize.sh` sends it to Apple with the account signed in to Xcode, waits, and staples the ticket. A few minutes.
 4. `ditto -c -k --norsrc --noextattr --noqtn --noacl --keepParent dist/Crimson.app Crimson-macOS-arm64.zip`, then attach that file to a GitHub release tagged `v<version>`. Its name must stay the same.
+5. Take the Linux and Windows archives from the build of that commit on GitHub, sign them with `CRIMSON_RELEASE_KEY=... blood run scripts/sign-release.blood -- <files>`, and attach each with its `.sig`.
+
+The release key is 32 random bytes as Base64 (`openssl rand -base64 32`), made once and kept with the other keys of the company, not in this repository. The script prints its public half. That goes into the repository variable `CRIMSON_PUBLIC_KEY` on GitHub, from where the build puts it into the program. Without that variable the builds do not update themselves. `python3 tests/test_update.py` tries all of this on Linux and Windows with a key and a server of its own.
 
 ## Where projects live
 
-Finder projects are `.crimson` packages containing `project.json` and the folders below. The Mac app also opens earlier project folders and their JSON files. The installed workspace defaults to `~/Movies/Crimson`. Checkouts default to `.crimson`. Use `CRIMSON_HOME` or `--workspace` to override it. Workspace projects use this layout.
+Finder projects are `.crimson` packages containing `project.json` and the folders below. The Mac app also opens earlier project folders and their JSON files. The installed workspace defaults to `~/Movies/Crimson`, or `Crimson` in the videos folder on Linux and Windows. Checkouts default to `.crimson`. Use `CRIMSON_HOME` or `--workspace` to override it. Workspace projects use this layout.
 
 ```
 projects/<id>/

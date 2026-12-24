@@ -13,7 +13,11 @@ pub enum Panel { Clip, Style, Ideas, Words }
 
 /// What floats over the editor.
 @derive(Eq, Copy)
-pub enum Sheet { None, Settings }
+pub enum Sheet {
+    None, Settings, Menu, About, Key, Record,
+    /// Motion or its like is open in a window of its own, outside the Mac. `Studio.tool` says which.
+    Tool,
+}
 
 @derive(Eq, Copy)
 pub enum Act {
@@ -100,6 +104,8 @@ pub enum StudioMsg {
     Do(Act),
     Show(Panel),
     Open(Sheet),
+    /// The arrow keys in the menu: this line is next.
+    Reach(u64),
     Add(str),
     Import,
     /// Films and pictures that go over the video.
@@ -113,6 +119,9 @@ pub enum StudioMsg {
     Set { field: Field, text: str },
     /// Opens the text view over a prompt.
     Write(Field),
+    /// Typing and clicking in a prompt where Crimson draws it itself (textbox.blood).
+    Pen { field: Field, ev: ui.InputEvent },
+    Blink,
     Volume(f32),
     /// Where a layer lies in the picture: a key of PLACES.
     Place(str),
@@ -135,13 +144,20 @@ pub enum StudioMsg {
     /// Opens Claude Code, which then knows the video and the clip.
     Agent,
     Tool(str),
+    Record(RecordMsg),
     SendToResolve,
     Reveal(str),
     PlayFile(str),
     OpenBlender(str),
     ManageKey(str),
+    /// Typing in the hidden field of a key (secret.blood).
+    Secret(ui.InputEvent),
+    KeepKey,
+    ForgetKey,
     /// Looks for a newer Crimson; `asked` when someone wants to hear the answer.
     CheckUpdate { asked: bool },
+    /// A command or an agent may have brought a new version.
+    Listen,
     /// Closes and comes back as the new version.
     Restart,
     Later,
@@ -214,6 +230,10 @@ pub struct Studio {
     pub panel: Panel = .Style,
     pub words: WordsPane,
     pub sheet: Sheet = .None,
+    pub tool: str = "",
+    pub secret: Secret = Secret {},
+    /// Where the arrow keys are in the menu.
+    pub line: Option<u64> = .None,
     pub note: Option<Note> = .None,
     pub typing: Option<Typing> = .None,
     pub ask: str = "",
@@ -223,9 +243,15 @@ pub struct Studio {
     pub saying: str = "",
     pub saying_for: str = "",
     pub recording: bool = false,
+    /// Outside the Mac (recorder.blood).
+    pub recorder: Recorder = Recorder {},
     pub quit_after_capture: bool = false,
     /// The prompt being written, if any.
     pub writing: Option<Field> = .None,
+    /// Where it stands in there, outside the Mac.
+    pub pen: Pen = blank_pen(),
+    /// Where input methods were told the caret is.
+    pub ime: Option<ui.Rect> = .None,
     /// The keyboard goes to the field that has to be filled in next: an address, or the name of a new member.
     pub asking: bool = false,
     pub cursor: ui.PointerCursor = .Default,
@@ -273,6 +299,8 @@ pub struct Studio {
     pub make_at: u64 = 0,
     pub note_until: u64 = 0,
     pub update_at: u64 = 0,
+    /// When a command last told about one (bell_time).
+    pub bell: i64 = 0,
     /// When project.json was last written or read by this window.
     pub disk_ns: i64 = 0,
     /// What it said then.
@@ -457,7 +485,7 @@ pub fn Studio.big_job(s: Studio) -> Option<u64> {
 }
 
 /// Something for the video is being made. Looking for tools and updates does not count.
-pub fn Studio.busy(s: Studio) -> bool { s.recording || !s.queue.is_empty() || s.jobs.any(|j| j.kind != "doctor" && j.kind != "update" && j.kind != "models" && j.kind != "setup") }
+pub fn Studio.busy(s: Studio) -> bool { s.recording || !s.queue.is_empty() || s.jobs.any(|j| j.kind != "key" && j.kind != "doctor" && j.kind != "update" && j.kind != "models" && j.kind != "setup") }
 
 /// The tool that downloads now and how much of all of them is there, 0 to 1.
 pub fn Studio.setting_up(s: Studio) -> Option<(str, f32)> {
@@ -1275,6 +1303,8 @@ priv fn on_event(mut s: Studio, j: Job, e: JobEvent) needs { std.sys.Fs, std.sys
             touched(mut s)
         }
         say(mut s, "${j.label}: $why", true)
+    } else if j.kind == "key" {
+        say(mut s, e.log, false)
     } else if j.kind == "captions" && j.project == s.p.id {
         s.p.exports.subtitles = e.log.clone()
         let message = "SRT ready for Resolve"
@@ -1473,24 +1503,27 @@ priv fn enter(mut s: Studio, move p: Project) needs { std.sys.Fs } {
 
 // ---- Messages ------------------------------------------------------------------------------
 
-pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: StudioMsg, mut cmds: ui.Cmds<StudioMsg>) needs { ui.desktop.Host, ui.desktop.CredentialHost, Av, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: StudioMsg, mut cmds: ui.Cmds<StudioMsg>) needs { ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, Av, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     // Typing keeps the keyboard in its field. Anything else hands it back to the timeline, so that
     // Space plays instead of pressing the last button again. A prompt has a keyboard of its own: the
     // timeline waits below it, and a click that leaves the prompt decides alone where the keyboard goes.
-    let background = msg is .Wake | .Tick | .Save | .AutoMake | .CheckDisk | .HideNote | .CheckUpdate { asked: false } | .Over(_) | .Nudge | .CloseMenu | .Tall(_) | .Roll(_) | .Volume(_) | .Scrub(_) | .Wheel { .. } | .Word(.Roll(_))
-    let in_field = msg is .Set { field: .Name | .FadeIn | .FadeOut | .Headline | .Sub | .Length | .Delivery | .Address | .VideoName | .BrandName | .Tagline | .Typeface | .Color | .Back | .Ink | .StyleWords | .MemberName | .MemberVoice, .. }
-    if s.home && !(msg is .Started | .Wake | .Tick | .HideNote | .CheckUpdate { .. } | .Open(_) | .Tool(_) | .ManageKey(_) | .Restart | .Later | .Quit | .Document { .. } | .PlayFile(_) | .Reveal(_) | .FillWindow) { return }
+    let background = msg is .Wake | .Tick | .Save | .AutoMake | .CheckDisk | .HideNote | .CheckUpdate { asked: false } | .Listen | .Over(_) | .Nudge | .CloseMenu | .Tall(_) | .Roll(_) | .Word(.Roll(_)) | .Volume(_) | .Scrub(_) | .Wheel { .. } | .Blink | .Record(.Second)
+    let in_field = msg is .Pen { .. } | .Secret(_) | .Set { field: .Name | .FadeIn | .FadeOut | .Headline | .Sub | .Length | .Delivery | .Address | .VideoName | .BrandName | .Tagline | .Typeface | .Color | .Back | .Ink | .StyleWords | .MemberName | .MemberVoice, .. }
+    if s.home && !(msg is .Started | .Wake | .Tick | .HideNote | .CheckUpdate { .. } | .Listen | .Open(_) | .Reach(_) | .Tool(_) | .ManageKey(_) | .Secret(_) | .KeepKey | .ForgetKey | .Restart | .Later | .Quit | .Document { .. } | .PlayFile(_) | .Reveal(_) | .FillWindow) { return }
+    if s.sheet is .Tool && !(background || msg is .Started | .Tool(_) | .CheckUpdate { .. } | .Restart | .Later | .Reveal(_) | .PlayFile(_) | .Quit) { return }
     if s.recording && msg is .Direct {
         say(mut s, "Stop recording before changing projects or using the Director.", false)
         return
     }
     if !background && !(msg is .Set { field: .MemberName, .. }) { take_name(mut s) }
+    // Whatever it was, the menu is done.
+    if s.sheet is .Menu && !background && !(msg is .Reach(_)) { s.sheet = .None }
     match move msg {
         .Started => {
             if s.home { refresh_home(mut s) }
             keep_command(s.app)
             start(mut s, mut pool, JobSpec { kind: "doctor", project: Project { id: "", name: "" } }, "Checking tools", 0)
-            if !s.app.is_empty() { start(mut s, mut pool, JobSpec { kind: "setup", project: Project { id: "", name: "" } }, "Setup", 0) }
+            if app_bundle().is_some() { start(mut s, mut pool, JobSpec { kind: "setup", project: Project { id: "", name: "" } }, "Setup", 0) }
             cmds.send(.CheckUpdate { asked: false })
         },
         .CheckUpdate { asked } => {
@@ -1499,6 +1532,10 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
             if asked && !s.update.is_empty() { s.later = false }
             if (s.app.is_empty() && !asked) || s.jobs.any(|j| j.kind == "update") { return }
             start(mut s, mut pool, JobSpec { kind: "update", target: if asked && s.update.is_empty() { "asked" } else { "" }, project: Project { id: "", name: "" } }, "Updates", 0)
+        },
+        .Listen => {
+            let rung = bell_time()
+            if rung != s.bell { s.bell = rung; cmds.send(.CheckUpdate { asked: true }) }
         },
         .FillWindow => { let _ = Av.fill() },
         .Adrift => {},
@@ -1527,19 +1564,20 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
             let got = unpack_pull(Av.pull())
             if got.reply {
                 if (try finish_tool(mut s, mut pool, mut cmds)) is .Err(e) { say(mut s, e.message, true); s.quit_after_capture = false }
-                if s.quit_after_capture && !s.recording && s.save_at == 0 { cmds.send(.Quit) }
+                if s.quit_after_capture && !s.recording && !(s.sheet is .Tool) && s.save_at == 0 { cmds.send(.Quit) }
             }
             if got.media { s.painted = "" }
             if got.typed || got.left { from_box(mut s, got) }
             if got.sent && s.writing == .Some(.Talk) { cmds.send(.Talk) }
             if got.settings && s.sheet != .Settings { cmds.send(.Open(.Settings)) }
             if got.update { cmds.send(.CheckUpdate { asked: true }) }
-            if got.menu && !s.home && s.sheet is .None {
+            if std.os.target() is .MacOs && got.menu && !s.home && s.sheet is .None {
                 let spot = Av.spot()
                 let x = (spot / 65_536).to_f32() / 65_535.0 * s.w - HEAD_W
                 let y = (spot % 65_536).to_f32() / 65_535.0 * s.h - (s.h - s.tracks_h() - TIMELINE_FOOT)
                 cmds.send(if x >= 0.0 && y >= 0.0 && y < s.tracks_h() { .Menu { x, y } } else { .CloseMenu })
             }
+            if got.quit { cmds.send(.Quit) }
             if s.speed != 0 && s.sent_speed == s.speed && s.loaded_rev == s.rev {
                 s.head = got.frame
                 if got.ended || (s.speed < 0 && got.frame == 0) {
@@ -1559,18 +1597,23 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
         .HideNote => { s.note = .None },
         .Over(cursor) => { s.cursor = cursor },
         .Write(f) => { s.writing = .Some(f) },
+        .Pen { field, ev } => on_pen(mut s, field, ev),
+        .Blink => {
+            s.pen.shows = !s.pen.shows
+            s.pen.blink_at = s.now + BLINK
+        },
         .Quit => {
-            if s.recording {
-                if !s.quit_after_capture {
-                    s.quit_after_capture = true
-                    cmds.send(.Tool("capture"))
-                }
+            // A recording is kept first. Motion may have something to lose and asks; who quits again means it.
+            if (s.recording || s.sheet is .Tool) && !s.quit_after_capture {
+                s.quit_after_capture = true
+                cmds.send(.Tool(if s.recording { "capture" } else { "close" }))
                 return
             }
+            if s.recording { return }
             drop_drag(mut s, false)
             save_now(mut s)
             if s.save_at != 0 { return }
-            while pool.try_pop() is .Some(c) { c.abort() }
+            while pool.try_pop() is .Some(c) { end_job(move c) }
             for j in s.jobs { end_blender(s.root, j) }
             s.jobs = []
             if !s.update.is_empty() { let _ = swap_update(s.app, s.update) }
@@ -1628,6 +1671,7 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
             zoom_to(mut s, fit * std.f32.pow(MAX_ZOOM / fit, v), s.x_of(s.head))
         },
         .Do(a) => {
+            if a is .Leave { s.writing = .None }
             s.menu = .None
             let gone = s.picked()
             if a is .Lift { if !s.locked() { lift(mut s, s.sel.clone(), .None) } } else { act(mut s, a) }
@@ -1637,24 +1681,27 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
         .Open(sheet) => {
             s.sheet = if s.sheet == sheet { .None } else { sheet }
             s.writing = .None
+            s.line = .None
         },
+        .Reach(i) => { s.line = .Some(i) },
         .Add(kind) => add_clip(mut s, kind),
-        .Import => import_files(mut s),
-        .ImportOver => import_over(mut s),
+        .Import => {
+            if s.locked() { return }
+            // AVFoundation does not play the last four.
+            let types = "mp4 mov m4v png jpg jpeg heic webp mp3 wav m4a aac aiff flac${if std.os.target() is .MacOs { "" } else { " mkv webm ogg opus" }}"
+            let picked = pick_files(s, "import", "", "Add footage, photos or sound", "Add", "Footage, photos and sound", types, true)
+            add_files(mut s, picked)
+        },
+        .ImportOver => {
+            if s.locked() { return }
+            let types = "mp4 mov m4v png jpg jpeg heic webp svg${if std.os.target() is .MacOs { "" } else { " mkv webm" }}"
+            let paths = pick_files(s, "over", "", "Add a video or picture on top", "Add", "Pictures and films", types, true)
+            add_over(mut s, paths)
+        },
         .PickPicture => {
-            let first_frame = if find_shot_index(s.p, s.sel) is .Some(i) { s.p.shots[i].kind == "gemini_veo" } else { false }
-            let picked = try ui.desktop.Host.open_files(ui.desktop.OpenFileOptions {
-                title: .Some(if first_frame { "Choose the first frame for this video" } else { "Choose a picture" }), prompt: .Some("Choose"), allows_multiple: false,
-                allowed_extensions: if first_frame { ["png", "jpg", "jpeg", "heic", "webp"] } else { ["png", "jpg", "jpeg", "heic", "webp", "svg"] },
-            })
-            if picked is .Ok(.Some(paths)) && !paths.is_empty() {
-                if first_frame {
-                    match (try import_reference(s.root, s.p.id, paths[0], 2048)) {
-                        .Ok(path) => set_field(mut s, .Picture, path),
-                        .Err(e) => say(mut s, e.message, true),
-                    }
-                } else { set_field(mut s, .Picture, paths[0]) }
-            }
+            let first = s.first_frame()
+            let picked = pick_files(s, "picture", s.sel, if first { "Choose the first frame for this video" } else { "Choose a picture" }, "Choose", "Pictures", if first { PICTURES } else { "$PICTURES svg" }, false)
+            if !picked.is_empty() { set_picture(mut s, picked[0]) }
         },
         .Member(ix) => {
             s.member = if s.member == .Some(ix) { .None } else { .Some(ix) }
@@ -1665,11 +1712,9 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
         },
         .Cast(ask) => change(mut s, ask),
         .PickFace => if s.open_member() is .Some(ix) {
-            let picked = try ui.desktop.Host.open_files(ui.desktop.OpenFileOptions {
-                title: .Some("Choose a picture of ${s.p.cast[ix].name}"), prompt: .Some("Choose"), allows_multiple: false,
-                allowed_extensions: ["png", "jpg", "jpeg", "heic", "webp"],
-            })
-            if picked is .Ok(.Some(paths)) && !paths.is_empty() { change(mut s, CastAsk { picture: .Some(paths[0].clone()) }) }
+            let name = s.p.cast[ix].name.clone()
+            let picked = pick_files(s, "face", name, "Choose a picture of $name", "Choose", "Pictures", PICTURES, false)
+            if !picked.is_empty() { change(mut s, CastAsk { picture: .Some(picked[0].clone()) }) }
         },
         .Set { field, text } => set_field(mut s, field, text),
         .Volume(v) => set_volume(mut s, v),
@@ -1721,20 +1766,36 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
         .Tool(kind) => {
             if (try open_tool(mut s, kind)) is .Err(e) { say(mut s, e.message, true) }
         },
+        .Record(ask) => on_record(mut s, ask),
         .SendToResolve => {
             if !all_described(mut s) { return }
             save_now(mut s)
             let spec = JobSpec { kind: "resolve", project: s.p.clone() }
             start(mut s, mut pool, move spec, "DaVinci Resolve", 0)
         },
-        .Reveal(path) => if (try ui.desktop.Host.reveal_file(path)) is .Err(_) { say(mut s, "That file is no longer there: $path", true) },
-        .PlayFile(path) => { let _ = try run_cmd("/usr/bin/open", [path], "", 5) },
+        .Reveal(path) => reveal(mut s, path),
+        .PlayFile(path) => { let _ = open_outside(path) },
         .OpenBlender(path) => if (try blender_open_gui(path)) is .Err(e) { say(mut s, e.message, true) },
-        .ManageKey(id) => manage_key(mut s, mut pool, id),
+        .ManageKey(id) => {
+            manage_key(mut s, mut pool, id)
+            if s.sheet is .Key { cmds.focus(secret_id()) }
+        },
+        .Secret(ev) => on_secret(mut s, ev),
+        .KeepKey => if !s.secret.text.is_empty() {
+            let key = s.secret.text.trim().clone()
+            s.secret.text = ""
+            store_key(mut s, mut pool, s.secret.id.clone(), key)
+        },
+        .ForgetKey => store_key(mut s, mut pool, s.secret.id.clone(), ""),
     }
     if keep_words(mut s) { start(mut s, mut pool, JobSpec { kind: "words", project: s.p.clone() }, "Words", 0) }
+    // However the sheet was closed, the key goes with it.
+    if !(s.sheet is .Key) { s.secret = Secret {} }
     run_queue(mut s, mut pool)
-    if !s.home && !background && !in_field && s.sheet is .None { cmds.focus(if !s.asking { timeline_id() } else if s.panel is .Style { member_name_id() } else { address_id() }) }
+    if !s.home && !background && !in_field && s.sheet is .None {
+        let writing: Option<Field> = if std.os.target() is .MacOs { .None } else { s.writing }
+        cmds.focus(if s.asking { if s.panel is .Style { member_name_id() } else { address_id() } } else if writing is .Some(f) { prompt_id(f) } else { timeline_id() })
+    }
     if !background { s.asking = false }
 }
 
@@ -1753,10 +1814,16 @@ priv fn tick(mut s: Studio, mut pool: Vec<std.sys.IoChild>) needs { Av, ui.deskt
             if j.kind == "models" && e.done {
                 let data = CatalogPanel { catalog: e.catalog.clone(), error: e.error.clone() }
                 let _ = Av.panel(std.bytes.of_str(std.json.encode(data)))
+            } else if j.kind == "copy" && e.done {
+                let data = CopiedPanel { message: if e.error.is_empty() { "Copied exports to a new folder." } else { "" }, error: e.error.clone() }
+                let _ = Av.panel(std.bytes.of_str(std.json.encode(data)))
+                if !e.log.is_empty() { reveal(mut s, e.log) }
             } else { on_event(mut s, j, e) }
             if e.done && j.kind == "direct" && ran { check_disk(mut s) }
             if e.done && j.kind == "export" && e.error.is_empty() {
-                let _ = try ui.desktop.notify(ui.desktop.Notification { title: "Your video is ready", body: s.p.name.clone() })
+                let title = "Your video is ready"
+                if std.os.target() is .MacOs { let _ = try ui.desktop.notify(ui.desktop.Notification { title, body: s.p.name.clone() }) }
+                else { ask_desktop(DocumentRequest { action: "notify", title, name: s.p.name.clone() }) }
             }
         }
         if !over {
@@ -1772,7 +1839,7 @@ priv fn tick(mut s: Studio, mut pool: Vec<std.sys.IoChild>) needs { Av, ui.deskt
 priv fn stop(mut s: Studio, mut pool: Vec<std.sys.IoChild>, id: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     s.queue = s.queue.filter(|q| q != id)
     let .Some(ix) = s.jobs.find_index(|j| (j.target == id && !id.is_empty()) || j.kind == id || makes_face(s, j, id)) else { return }
-    if pool.try_remove(ix) is .Some(c) { c.abort() }
+    if pool.try_remove(ix) is .Some(c) { end_job(move c) }
     let .Some(j) = s.jobs.try_remove(ix) else { return }
     if j.kind == "export" {
         if (try project_subdir(s.root, j.project, "exports")) is .Ok(dir) { remove_if_exists(std.path.join(dir, "${j.project}-master.part.mp4")) }
@@ -1784,12 +1851,20 @@ priv fn stop(mut s: Studio, mut pool: Vec<std.sys.IoChild>, id: str) needs { std
     }
 }
 
+priv fn end_job(move c: std.sys.IoChild) needs { std.sys.Process } {
+    // On Linux only the job itself knows all that it has started. Asked to end, it takes that along.
+    let pid = c.pid().to_u64()
+    if std.os.target() is .Linux && pid != 0 && (try std.sys.Process.kill(pid, 15i32)).is_ok() { let _ = try c.wait_within(1_000_000_000) }
+    c.abort()
+}
+
 /// Baku keeps its scenes open in servers of their own, outside the job's process group. They would go on rendering.
+/// One takes seconds to end, and nobody waits for it: a job for the same clip does that itself.
 priv fn end_blender(root: str, j: Job) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let clip = if j.kind == "shot" { j.target.clone() } else { j.now.clone() }
     if clip.is_empty() { return }
     let .Some(ba) = resolve_ba_bin() else { return }
-    for name in [clip.clone(), "look-$clip"] { let _ = try run_cmd(ba, ["--session", bench_name(root, j.project, name), "session.shutdown"], "", 5) }
+    for name in [clip.clone(), "look-$clip"] { let _ = start_free(ba, ["--session", bench_name(root, j.project, name), "session.shutdown"]) }
 }
 
 priv fn plan(mut s: Studio, mut pool: Vec<std.sys.IoChild>) needs { std.sys.Env, std.sys.Process } {
@@ -1813,8 +1888,8 @@ priv fn import_reference(root: str, id: str, path: str, size: u64) -> str needs 
     let dir = project_subdir(root, id, "assets")?
     let dest = "$dir/reference-${now_ms()}-${std.sys.Process.pid()}.png"
     let bad = crimson_err("bad_frame", "Could not import the picture. Try a PNG or JPEG under 20 MB.")
-    let out = run_cmd("/usr/bin/sips", ["-s", "format", "png", "-Z", "$size", path.clone(), "--out", dest.clone()], "", 30)?
-    if exit_code_of(out.status) != 0 || !is_within_dir(dest, dir) { fail bad }
+    if (try photo_png(path, dest, size)) is .Err(_) { fail bad }
+    if !is_within_dir(dest, dir) { fail bad }
     let raw = try { std.sys.Fs.read(dest)? } catch { _ => fail bad }
     let pixels = try { image.decode(raw, image.Caps {})? } catch { _ => fail bad }
     let png = try { image.png_encode(pixels)? } catch { _ => fail bad }
@@ -1822,18 +1897,46 @@ priv fn import_reference(root: str, id: str, path: str, size: u64) -> str needs 
     dest.clone()
 }
 
-priv fn import_files(mut s: Studio) needs { ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Process } {
-    if s.locked() { return }
+priv fn reveal(mut s: Studio, path: str) needs { ui.desktop.Host, Av } {
+    if std.os.target() is .Linux { ask_desktop(DocumentRequest { action: "reveal", path: path.clone() }) }
+    else if (try ui.desktop.Host.reveal_file(path)) is .Err(_) { say(mut s, "That file is no longer there: $path", true) }
+}
+
+priv const PICTURES: str = "png jpg jpeg heic webp"
+
+/// Asks for files, by the ends of their names. A Mac waits for the answer. Elsewhere it comes later, to `take_files`, with
+/// the `target` it is for.
+priv fn pick_files(s: Studio, action: str, target: str, title: str, button: str, kind: str, types: str, many: bool) -> Vec<str> needs { ui.desktop.Host, Av } {
+    if !(std.os.target() is .MacOs) {
+        ask_desktop(DocumentRequest { action: action.clone(), title: title.clone(), button: button.clone(), kind: kind.clone(), types: types.clone(), many, about: "${s.document}\n$target" })
+        return []
+    }
     let picked = try ui.desktop.Host.open_files(ui.desktop.OpenFileOptions {
-        title: .Some("Add footage, photos or sound"), prompt: .Some("Add"), allows_multiple: true,
-        allowed_extensions: ["mp4", "mov", "m4v", "png", "jpg", "jpeg", "heic", "webp", "mp3", "wav", "m4a", "aac", "aiff", "flac"],
+        title: .Some(title.clone()), prompt: .Some(button.clone()), allows_multiple: many, allowed_extensions: types.split(" ").map(|t| t.clone()),
     })
-    let .Ok(.Some(paths)) = picked else { return }
+    if picked is .Ok(.Some(paths)) { paths } else { [] }
+}
+
+/// Whether the picture of the selected clip is where a video starts from.
+priv fn Studio.first_frame(s: Studio) -> bool { if s.shot() is .Some(ix) { s.p.shots[ix].kind == "gemini_veo" } else { false } }
+
+/// Gives the selected clip its picture.
+priv fn set_picture(mut s: Studio, path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if !s.first_frame() { set_field(mut s, .Picture, path); return }
+    match (try import_reference(s.root, s.p.id, path, 2048)) {
+        .Ok(copy) => set_field(mut s, .Picture, copy),
+        .Err(e) => say(mut s, e.message, true),
+    }
+}
+
+priv fn add_files(mut s: Studio, paths: [str]) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if s.locked() || paths.is_empty() { return }
     s.hist.mark(s.p, s.sel, "")
     let last = ""
     for path in paths {
         let .Some(info) = probe_media(path) else {
-            say(mut s, "Crimson cannot read ${std.path.file_name(path) ?? path}", true)
+            let name = std.path.file_name(path) ?? path
+            say(mut s, if resolve_ffmpeg_bin().is_some() { "Crimson cannot read $name" } else { "Crimson needs FFmpeg to read $name. Get it in Settings." }, true)
             continue
         }
         if info.video {
@@ -1863,26 +1966,22 @@ priv fn import_files(mut s: Studio) needs { ui.desktop.Host, std.sys.Env, std.sy
 priv fn own_media(root: str, id: str, path: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
     let assets = project_subdir(root, id, "assets")?
     // The player only opens HEVC under Apple's name for it. The picture stays as it is.
-    if (probe_media(path) ?? MediaInfo {}).hev1 {
+    if std.os.target() is .MacOs && (probe_media(path) ?? MediaInfo {}).hev1 {
         let dest = std.path.join(assets, "${now_ms()}-${std.path.file_name(path) ?? "film"}.mov")
         run_ffmpeg(["-i", path.clone(), "-map", "0:v:0", "-map", "0:a?", "-c", "copy", "-tag:v", "hvc1"], dest, 600, true)?
         return dest
     }
     if is_within_dir(path, assets) || is_within_dir(path, project_subdir(root, id, "renders")?) { return path.clone() }
     let dest = std.path.join(assets, "${now_ms()}-${std.path.file_name(path) ?? "film"}")
-    if exit_code_of(run_cmd("/bin/cp", ["-c", path.clone(), dest.clone()], "", 60)?.status) != 0 && exit_code_of(run_cmd("/bin/cp", [path.clone(), dest.clone()], "", 600)?.status) != 0 {
+    if std.os.target() is .MacOs && exit_code_of(run_cmd("/bin/cp", ["-c", path.clone(), dest.clone()], "", 60)?.status) == 0 { return dest }
+    if (try std.sys.Fs.copy_file_with(path, dest, std.sys.CopyOptions {})) is .Err(_) {
         fail crimson_err("copy_failed", "Could not copy ${std.path.file_name(path) ?? path} into the video.")
     }
     dest
 }
 
-priv fn import_over(mut s: Studio) needs { ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    if s.locked() { return }
-    let picked = try ui.desktop.Host.open_files(ui.desktop.OpenFileOptions {
-        title: .Some("Add a video or picture on top"), prompt: .Some("Add"), allows_multiple: true,
-        allowed_extensions: ["mp4", "mov", "m4v", "png", "jpg", "jpeg", "heic", "webp", "svg"],
-    })
-    let .Ok(.Some(paths)) = picked else { return }
+priv fn add_over(mut s: Studio, paths: [str]) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if s.locked() || paths.is_empty() { return }
     let was = s.p.clone()
     let new: Vec<str> = []
     let at = s.head
@@ -1924,6 +2023,9 @@ priv fn sync_player(mut s: Studio) needs { Av } {
             s.sent_speed = 0
         }
     }
+    // The player has gone on a little since the clock last heard from it. It rests where the clock does: there a split falls.
+    // Not on a Mac: there the next start would have to wait until AVPlayer has found the place again.
+    if s.speed == 0 && s.sent_speed != 0 && s.seek.is_none() && !(std.os.target() is .MacOs) { s.seek = .Some(s.head) }
     if s.seek is .Some(f) {
         let _ = Av.seek(f)
         s.seek = .None
@@ -2029,7 +2131,7 @@ priv fn sync_text(mut s: Studio, at: Option<ui.Rect>) needs { Av } {
 }
 
 /// Names the prompt that is being written, "" for none.
-priv fn Studio.box_key(s: Studio) -> str { if s.writing is .Some(f) { "$f ${if f is .Looks { "${s.member ?? 0}" } else { s.sel }} ${s.p.id}" } else { "" } }
+fn Studio.box_key(s: Studio) -> str { if s.writing is .Some(f) { "$f ${if f is .Looks { "${s.member ?? 0}" } else { s.sel }} ${s.p.id}" } else { "" } }
 
 /// The text view holds new text, or lost the keyboard. A quick click opens the next prompt before the
 /// last one has said so, and what that one says is old by then.
@@ -2089,7 +2191,7 @@ priv fn attach(mut s: Studio, mut sh: ui.Window) needs { ui.WindowHost, Av, std.
         if ui.ExternalSlot.new(raw) is .Some(slot) { let _ = sh.upload_external(slot, [0u8, 0u8, 0u8, 255u8], 1u64, 1u64, .Bgra8) }
     }
     s.fd = Av.open(s.host)
-    let _ = sh.font(ui.FACE_USER, "Avenir Next", 3u8)
+    add_faces(mut sh, s.repo_root)
     for template in looks_shown() {
         let id = ui.ImageId { raw: 0u32 }
         if (try std.sys.Fs.read(std.path.join(s.repo_root, "web/looks/$template.png"))) is .Ok(raw) {
@@ -2129,15 +2231,21 @@ priv fn tell(mut s: Studio) needs { std.sys.Fs, std.sys.Process } {
     s.told = now
 }
 
-/// Runs the editor window until it is closed (`Crimson.app` or `crimson app`).
-pub fn run_desktop_app(work_root: str, repo_root: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, Av, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+/// Runs the editor window until it is closed (`Crimson.app` or `crimson app`). It begins with `document`, if there is one.
+pub fn run_desktop_app(work_root: str, repo_root: str, document: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, Av, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let _ = Av.prepare()
     let r = ui.app.Runner.open<ui.app.Main, StudioMsg>()
     defer r.close()
+    // On Windows the toolkit takes the window off the screen and then waits for its last picture, which waits for the screen.
+    defer { if std.os.target() is .Windows { let _ = Av.open(0) } }
     let pool = Vec.new_linear<std.sys.IoChild>()
     defer { pool.drain_with({ move c => c.abort() }) }
     defer { tell_closed(work_root) }
     let s = home_studio(work_root, repo_root)
-    s.app = app_bundle() ?? ""
+    s.app = updating_app()
+    s.bell = bell_time()
+    let held = hold_app()
+    defer { match move held { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => {} } }
     let started = false
     let opened = false
     let clean = true
@@ -2147,25 +2255,33 @@ pub fn run_desktop_app(work_root: str, repo_root: str) -> u8 needs { ui.WindowHo
         clean = false
         s.now = r.now_ns()
         r.sh.clear()
-        r.sh.window_with(ui.app.MAIN, "Crimson", ui.app.WindowSpec {
+        // A Mac has the name of the document there by itself. The first title is what Wayland knows the app by.
+        let title = if s.home || std.os.target() is .MacOs { "Crimson" } else { "${s.p.name} - Crimson" }
+        r.sh.window_with(ui.app.MAIN, title, ui.app.WindowSpec {
             kind: .Standard {
                 initial_size: ui.app.Size.new(WIN_W, WIN_H),
                 min: .Some(ui.app.Size.new(1080.0, 700.0)),
                 toolbar: .Unified { sidebar_w: 0.0 },
             },
         })
+        // Without this the window is gone before the last change is saved, or before it could ask. AppKit takes it away at once.
+        if !(std.os.target() is .MacOs) { r.sh.on_close(.Quit) }
         r.sh.on_quit(.Quit)
         if s.fd != 0 { r.sh.fd(s.fd.to_i32(), .Wake) }
         if !s.jobs.is_empty() { r.sh.every("jobs", std.time.millis(150), .Tick) }
         if !s.home { r.sh.every("disk", std.time.seconds(2), .CheckDisk) }
+        if s.recorder.phase == "recording" { r.sh.every("second", std.time.seconds(1), .Record(.Second)) }
+        if !s.app.is_empty() && !(std.os.target() is .MacOs) { r.sh.every("bell", std.time.seconds(2), .Listen) }
         if s.save_at != 0 { r.sh.at("save", s.save_at, .Save) }
         if s.pulling() != 0.0 { r.sh.every("nudge", std.time.millis(16), .Nudge) }
         if s.make_at != 0 { r.sh.at("make", s.make_at, .AutoMake) }
         if s.note.is_some() { r.sh.at("note", s.note_until, .HideNote) }
         if s.update_at != 0 { r.sh.at("update", s.update_at, .CheckUpdate { asked: false }) }
+        if s.writing.is_some() && s.pen.blink_at != 0 { r.sh.at("blink", s.pen.blink_at, .Blink) }
         if !started && s.host != 0 {
             started = true
             r.sh.at("start", s.now, .Started)
+            if !document.is_empty() { r.sh.at("document", s.now, StudioMsg.Document { action: "path", path: document.clone() }) }
         }
         r.reconcile_windows()
         if !opened {
@@ -2175,6 +2291,13 @@ pub fn run_desktop_app(work_root: str, repo_root: str) -> u8 needs { ui.WindowHo
                 return 2u8
             }
             opened = true
+        }
+        // A new size or scale alone draws nothing: the toolkit places its last drawing again, with the old sizes in it.
+        if r.window(ui.app.MAIN) is .Some(info) && info.w > 0.0 && (info.w != s.w || info.h != s.h || info.scale != s.scale) {
+            s.w = info.w
+            s.h = info.h
+            s.scale = info.scale
+            r.invalidate(ui.app.MAIN)
         }
         let pump = r.begin_pre_shell()
         loop {
@@ -2200,6 +2323,7 @@ pub fn run_desktop_app(work_root: str, repo_root: str) -> u8 needs { ui.WindowHo
                             let held = !lw.session.scene.eph.focus.is_none()
                             if s.held && !held && !s.home && s.sheet is .None { r.sh.at("adrift", s.now, .Adrift) }
                             s.held = held
+                            if !(std.os.target() is .MacOs) { sync_pen(mut s, mut lw.sh, lw.session.scene) }
                         }
                     }
                     r.reconcile_wakes()
@@ -2207,20 +2331,18 @@ pub fn run_desktop_app(work_root: str, repo_root: str) -> u8 needs { ui.WindowHo
                     pump = r.poll_and_begin_route()
                 }
                 .Draw { slot } => {
-                    if r.window(ui.app.MAIN) is .Some(info) && info.w > 0.0 {
-                        s.w = info.w
-                        s.h = info.h
-                        s.scale = info.scale
-                    }
                     let leased = r.take_slot(slot)
                     if move leased is .Some(lw) {
                         defer r.restore_slot(slot, move lw)
+                        // Whoever asks for the width never gets an old drawing in a new size. On a Mac and on Windows it has to
+                        // follow the edge that the mouse drags, as this loop stands still until the button is up.
+                        if std.os.target() is .Linux { let _ = lw.session.scene.draft.width() }
                         if s.host == 0 {
                             attach(mut s, mut lw.sh)
                             lw.session.scene.ensure_capacity(2048u64)
                         }
                         s.inset = Av.inset().to_f32()
-                        let _ = lw.sh.set_cursor(s.cursor)
+                        if std.os.target() is .MacOs { let _ = lw.sh.set_cursor(s.cursor) }
                         sync_player(mut s)
                         if !s.home { paint_strip(mut s); show_cast(mut s, mut lw.sh); measure_words(mut s, mut lw.sh) }
                         draw_studio(s, mut lw.session.scene.draft)
@@ -2255,6 +2377,8 @@ pub fn run_desktop_headless_render(work_root: str, repo_root: str, out_png: str,
     s.recents = gather_recent(work_root, [])
     s.wall_ms = now_ms()
     if panel == "settings" { s.sheet = .Settings; s.health = .Some(run_doctor()) }
+    if panel == "menu" { s.sheet = .Menu }
+    if panel == "about" { s.sheet = .About }
     if panel == "editor" || panel == "style" {
         let all = list_projects(work_root) ?? []
         if !all.is_empty() && (try load_project(work_root, all[0].id)) is .Ok(p) {
@@ -2859,7 +2983,7 @@ test "an answer changes the clip it is about, in one step back, whatever is sele
 test "what the window and somebody else changed at the same time are both saved" {
     provide { std.sys.Host } {
         let s = studio_fixture()
-        s.root = "/tmp/crimson-both-test-${std.sys.Process.pid()}-${now_ms()}"
+        s.root = "${temp_dir()}/crimson-both-test-${std.sys.Process.pid()}-${now_ms()}"
         defer { let _ = try std.sys.Fs.remove_tree(s.root) }
         ensure_project_dirs(s.root, "t")?
         touched(mut s)
@@ -2959,6 +3083,7 @@ test "a sound effect is described, gets a length and is made for nothing" {
 
 test "a film the player cannot open goes on top under the name it knows" {
     provide { std.sys.Host } {
+        if !(std.os.target() is .MacOs) { return }
         let root = "/tmp/crimson-hevc-test-${std.sys.Process.pid()}"
         defer { let _ = try std.sys.Fs.remove_tree(root) }
         ensure_project_dirs(root, "p")?

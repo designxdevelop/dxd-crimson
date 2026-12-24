@@ -20,6 +20,8 @@ pub struct BakuParams {
     pub kit: str,
     /// Small, choppy and quick: a scene may leave out what nobody will see.
     pub draft: bool,
+    /// There is a graphics card that Blender can use.
+    pub card: bool,
     pub clip: Option<BakuClip>,
 }
 
@@ -29,8 +31,8 @@ pub struct BakuParams {
 pub struct BakuClip { pub path: str, pub start: u64, pub frames: u64 }
 
 pub fn is_within_dir(path: str, allowed_dir: str) -> bool needs { std.sys.Fs } {
-    let resolved_p = std.sys.Fs.resolve(path) ?? ""
-    let resolved_d = std.sys.Fs.resolve(allowed_dir) ?? ""
+    let resolved_p = real_path(path)
+    let resolved_d = real_path(allowed_dir)
     if resolved_p.is_empty() || resolved_d.is_empty() {
         return false
     }
@@ -65,8 +67,13 @@ pub fn select_baku_template_file(root: str, repo_root: str, p: Project, shot: Sh
     std.path.join(repo_root, "bridges/baku/$fname")
 }
 
-/// The file a typeface is kept in, for Blender, which knows fonts only by file. Empty when this Mac does not have it.
-pub fn font_file(family: str) -> str needs { std.sys.Process } {
+/// The file a typeface is kept in, for Blender, which knows fonts only by file. The templates look for their own
+/// when it is empty, on a Mac: the others get the typeface that comes with Crimson.
+pub fn font_file(repo_root: str, family: str) -> str needs { std.sys.Process } {
+    if !(std.os.target() is .MacOs) {
+        let own = if family.trim().is_empty() { "" } else { installed_font(family.trim()) }
+        return if own.is_empty() { "$repo_root/fonts/NunitoSans-Bold.ttf" } else { own }
+    }
     if family.trim().is_empty() { return "" }
     let ask = r#"ObjC.import("Cocoa"); function run(a) { var f = $.NSFontManager.sharedFontManager.fontWithFamilyTraitsWeightSize(a[0], 0, 9, 12); return f.isNil() ? "" : f.fontDescriptor.objectForKey("NSCTFontFileURLAttribute").path.js; }"#
     let out = try { run_cmd("/usr/bin/osascript", ["-l", "JavaScript", "-e", ask, family.trim()], "", 10)? } catch { CrimsonError { .. } => return "" }
@@ -80,7 +87,7 @@ pub struct Bench { pub ba: str, pub session: str, pub dir: str }
 /// each other's scene away.
 pub fn bench_name(root: str, project: str, job: str) -> str { "crimson-$job-${std.hash.xxh64(std.bytes.of_str("$root|$project"), 0u64)}" }
 
-pub fn open_bench(session: str, dir: str) -> Bench needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+pub fn open_bench(session: str, dir: str) -> Bench needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
     Bench { ba: need_baku(|_| {})?, session: session.clone(), dir: dir.clone() }
 }
 
@@ -90,7 +97,7 @@ pub fn Bench.ask(b: Bench, timeout_s: u64, args: [str]) -> std.json.Value needs 
     let all: Vec<str> = ["--session", b.session.clone()]
     if args[0] != "session.reset" { all.push("--no-start") }
     for a in args { all.push(a.clone()) }
-    let out = try { run_cmd(b.ba, all, b.dir, timeout_s)? } catch {
+    let out = try { run_client(b.ba, all, b.dir, timeout_s)? } catch {
         CrimsonError { message, .. } => fail crimson_err("baku_failed", if message.contains("timed out") { "Blender did not finish in time (${args[0]})." } else { message }),
     }
     if exit_code_of(out.status) != 0 { fail baku_error(args[0], out) }
@@ -114,6 +121,12 @@ pub fn Bench.render(b: Bench, args: [str], say: |str| -> ()) -> std.json.Value n
 }
 
 pub fn Bench.close(b: Bench) needs { std.sys.Process } { let _ = try b.ask(15, ["session.shutdown"]) }
+
+/// After a failure another Blender takes over. Where only the graphics card is what fails, the same one goes on without it, as
+/// soon as its scene is set up again. A new one would try the card again.
+pub fn Bench.start_over(b: Bench, e: CrimsonError) needs { std.sys.Process } {
+    if !e.message.contains("available on CPU") { b.close() }
+}
 
 /// Baku says in JSON what went wrong, and often what helps. "bad_scene" is the scene's own fault: another scene may work.
 /// "busy" passes, "stopped" was somebody's wish, and after "baku_failed" a new Blender may do better.
@@ -172,8 +185,8 @@ pub fn scene_params(repo_root: str, p: Project, shot: Shot, size: (u64, u64, u64
         accent_color: p.brand.accent_color.clone(),
         bg_color: p.brand.bg_color.clone(),
         image_path: shot.image_path.clone(),
-        font_path: font_file(p.brand.font),
-        width, height, fps, frames, samples, draft,
+        font_path: font_file(repo_root, p.brand.font),
+        width, height, fps, frames, samples, draft, card: true,
         kit: std.path.join(repo_root, "bridges/baku"),
         clip: clip.clone(),
     }
@@ -183,12 +196,14 @@ pub fn scene_params(repo_root: str, p: Project, shot: Shot, size: (u64, u64, u64
 pub fn set_scene(b: Bench, repo_root: str, params: BakuParams, source: str, base: str) -> std.json.Value needs { std.sys.Fs, std.sys.Process } fails { CrimsonError } {
     let file = "${base}.js"
     let stage = std.path.join(std.path.parent(base) ?? "", "stage.js")
+    let _ = b.ask(90, ["session.reset", "--width", "${params.width}", "--height", "${params.height}", "--fps", "${params.fps}", "--samples", "${params.samples}"])?
+    let info = b.ask(90, ["session.info"])?
+    let card = if info.get_view("gpu") is .Some(gpu) && gpu.get_view("enabled") is .Some(on) { on.as_bool() ?? true } else { true }
     try {
         std.sys.Fs.copy_file(std.path.join(repo_root, "bridges/baku/stage.js"), stage)?
         // On the first line of the scene, so that the lines Baku counts are the scene's own.
-        std.sys.write_text(file, "const PARAMS = ${std.json.encode(params)}; $source")?
+        std.sys.write_text(file, "const PARAMS = ${std.json.encode(BakuParams { card, ..params.clone() })}; $source")?
     } catch { e => fail crimson_err("fs_error", "Could not write the scene $file: $e") }
-    let _ = b.ask(90, ["session.reset", "--width", "${params.width}", "--height", "${params.height}", "--fps", "${params.fps}", "--samples", "${params.samples}"])?
     try { b.ask(300, ["script.run", "--path", file.clone(), "--timeout_ms", "240000"])? } catch {
         CrimsonError { code, message } => fail crimson_err(code, message.replace(file, "the scene")),
     }
@@ -293,7 +308,7 @@ pub fn baku_render_shot(
             // Another Blender takes over, unless the last one stopped at the same picture.
             if e.code != "baku_failed" || stuck == at { fail e.clone() }
             stuck = at
-            bench.close()
+            bench.start_over(e)
         }
     }
     say("Putting the frames together")
@@ -358,7 +373,7 @@ test "a world is Full HD in a video of any size, unless its clip asks for all of
 
 test "an interrupted render goes on where it stopped" {
     provide { std.sys.Host } {
-        let dir = "/tmp/crimson-frames-test-${std.sys.Process.pid()}"
+        let dir = "${temp_dir()}/crimson-frames-test-${std.sys.Process.pid()}"
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         std.sys.Fs.make_dir_all("$dir/shot-01-12-frames")?
         assert first_missing("$dir/shot-01-12-frames", 5) == 1
