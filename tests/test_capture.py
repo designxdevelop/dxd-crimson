@@ -203,6 +203,8 @@ def check_window(r, folder, window, player, whole):
 
 
 def main():
+    if os.environ.get("FFMPEG_BIN"):
+        assert Path(os.environ["FFMPEG_BIN"]).samefile(shutil.which("ffmpeg")), "Unexpected FFmpeg"
     keep = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else None
     folder = keep or Path(tempfile.mkdtemp(prefix="crimson-capture-"))
     folder.mkdir(parents=True, exist_ok=True)

@@ -20,7 +20,12 @@ clip("c.mov", 3, 240, 1280, 720, 24)
 # Same frame numbers, through a 10-bit decoder and the PQ-to-screen transfer.
 subprocess.run(["ffmpeg", "-v", "error", "-i", "m/a.mp4", "-pix_fmt", "yuv420p10le", "-c:v", "libx265",
                 "-preset", "ultrafast", "-x265-params", "log-level=error:pools=2:frame-threads=2",
+                "-vf", "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc",
                 "-color_primaries", "bt2020", "-color_trc", "smpte2084", "-colorspace", "bt2020nc", "m/a-pq.mp4"], check=True)
+tags = json.loads(subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                                           "stream=color_primaries,color_space,color_transfer,pix_fmt", "-of", "json",
+                                           "m/a-pq.mp4"]))["streams"][0]
+assert tags == dict(color_primaries="bt2020", color_space="bt2020nc", color_transfer="smpte2084", pix_fmt="yuv420p10le"), tags
 one = [n * 65000 // 48000 - 32500 for n in range(48000)] # left the place in the second, right the second
 w = wave.open("m/ramp.wav", "wb"); w.setnchannels(2); w.setsampwidth(2); w.setframerate(48000)
 for s in range(60):

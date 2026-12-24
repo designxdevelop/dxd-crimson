@@ -2,9 +2,9 @@
 
 # Crimson
 
-**What will you make?** Type a line. Crimson builds the world, films the scene, speaks the words and writes the music. Then cut it by hand, or tell your agent what to change. Free and open source, for Mac.
+**What will you make?** Type a line. Crimson builds the world, films the scene, speaks the words and writes the music. Then cut it by hand, or tell your agent what to change. Free and open source for Mac, Windows and Linux.
 
-**[Watch the reel](https://designxdevelop.com/tools/crimson/)** · **[Download](https://github.com/designxdevelop/dxd-crimson/releases/latest/download/Crimson-macOS-arm64.zip)** · [Releases](https://github.com/designxdevelop/dxd-crimson/releases)
+**[Watch the reel](https://designxdevelop.com/tools/crimson/)** · **[Download for Mac](https://github.com/designxdevelop/dxd-crimson/releases/latest/download/Crimson-macOS-arm64.zip)** · **[Windows and Linux test builds](docs/platform-parity.md)** · [Releases](https://github.com/designxdevelop/dxd-crimson/releases)
 
 | | | |
 | --- | --- | --- |
@@ -15,7 +15,11 @@
 
 Every picture is a frame of the 90-second reel. It was made in Crimson, voices and music included, for about $6.50.
 
-## New in 0.6
+## Testing 1.0
+
+The tools now run down the whole left side of the editor, beside the preview and the timeline. On a narrow screen, use **Inspect** to open the clip settings. See [what works on each system](docs/platform-parity.md) for test builds, requirements and differences.
+
+## Editing in Crimson
 
 ![Motion, open on a perfume ad. A glass drop fills the canvas beside the words Eau de Render, with keyframes for opacity and tracking on the timeline below.](docs/images/motion.png)
 
@@ -30,10 +34,10 @@ All of it is in the [release notes](https://github.com/designxdevelop/dxd-crimso
 ## What you can make
 
 - **Film scenes** with people who look the same in every shot, and speak. String them together into [short films](docs/films.md) of up to five minutes.
-- **[3D worlds](docs/worlds.md)** as big as a landscape, rendered on your Mac for free. Fly through one, and come out in the next scene.
+- **[3D worlds](docs/worlds.md)** as big as a landscape, rendered locally for free. Fly through one, and come out in the next scene.
 - **Any look.** Clay, anime, a 1930s cartoon, a woodblock print. Keep the moment and change the word.
 - **Voices, music and sound effects.** Type a line and pick a voice. Describe a track, or a thunderclap. The music dips when someone speaks.
-- **[Movie titles](docs/titles.md)** in gold, molten metal or light, and whole title sequences with credits. Rendered on your Mac for free.
+- **[Movie titles](docs/titles.md)** in gold, molten metal or light, and whole title sequences with credits. Rendered locally for free.
 - **[Motion graphics](docs/motion-editor.md)** like in After Effects: keyframes, a graph editor, text animations, mattes, motion blur and your own fonts.
 - **[Interviews and podcasts](docs/editing.md#cut-the-words)**, cut like a text. Delete a sentence and it is gone from the video. Ums and captions take one click.
 - **[Screen recordings](docs/recording.md)** and [live web pages](docs/website-motion.md), filmed in up to 4K.
@@ -41,8 +45,8 @@ All of it is in the [release notes](https://github.com/designxdevelop/dxd-crimso
 
 ## Make your first video
 
-1. [Download Crimson](https://github.com/designxdevelop/dxd-crimson/releases/latest/download/Crimson-macOS-arm64.zip) and move it to Applications. It needs a Mac with Apple silicon and macOS 15 or later.
-2. Open it. It gets everything else by itself in the background: about 750 MB, Blender included, while you look around.
+1. On an Apple silicon Mac running macOS 15 or later, [download Crimson](https://github.com/designxdevelop/dxd-crimson/releases/latest/download/Crimson-macOS-arm64.zip) and move it to Applications. On Windows and Linux, follow the [test build instructions](docs/platform-parity.md).
+2. Open Crimson. The progress bar shows which tools it still needs. You can import and edit footage while they download.
 3. Open **Settings** and add a key. A Google Gemini key covers pictures, film, voices and music. An OpenCode Zen key covers everything except music.
 4. Choose **New Project**, describe the video and get a storyboard with shots, titles, lines and music.
 5. Press **Make all**. It shows the total before it spends anything.
@@ -57,7 +61,14 @@ Everything you make lands on [one timeline](docs/editing.md). Trim it, split it,
 
 ## Ask your agent for a video
 
-Crimson works without its window, too. Connect your agent once:
+Crimson works without its window, too. To connect an agent on Windows or Linux, run one of these commands after installation in a new terminal with `crimson` on the PATH.
+
+```sh
+claude mcp add crimson -- crimson mcp
+codex mcp add crimson -- crimson mcp
+```
+
+On a Mac, you can point straight at the application.
 
 ```sh
 # Claude Code
@@ -94,11 +105,11 @@ Crimson is free. For AI pictures, film, voices and music you pay your own provid
 
 An agent or model that writes a 3D world for you can cost extra. Zen, OpenAI and Anthropic keys work, too. The [provider guide](docs/providers.md) lists models, voices and limits.
 
-**Your data.** Keys stay in the macOS Keychain. What you make with a model goes to that provider: the prompt, and any text, picture or sound it needs. An agent sends what it reads and sees to its own provider. The rest stays on your Mac. Crimson checks GitHub for updates about once a day and only installs builds signed by Design X Develop and notarized by Apple.
+**Your data.** Crimson stores keys in the macOS Keychain, Windows Credential Manager or Linux desktop keyring. Without a Linux keyring, it uses a file readable only by your account. A model receives your prompt and the text, image or sound needed for your request. An agent sends what it reads to its provider. **Words** runs locally. Release builds check GitHub for updates and verify the signature before installing. The Mac also checks Apple notarization.
 
 ## Build it yourself
 
-Crimson is written in [Blood](https://blood-lang.org/). Install Blood 0.0.19 and Xcode's command line tools. The first build also makes FFmpeg from source, which takes a few minutes:
+Crimson is written in [Blood](https://blood-lang.org/). For [Windows and Linux](docs/native-port.md), use the platform build instructions. On Mac, install the version of Blood pinned in `package.blood`, Xcode's command line tools, CMake and Python 3. The first build compiles FFmpeg and the local speech listener.
 
 ```sh
 ./scripts/build.sh                      # checks, tests, lints and builds bin/crimson
@@ -114,4 +125,4 @@ python3 tests/test_films.py             # short films, with a stand-in for the p
 
 ## License
 
-[MIT](LICENSE). The app comes with FFmpeg and x264, two separate programs under the [GPL](bridges/ffmpeg/README.md). Built by [Design X Develop](https://designxdevelop.com). Crimson is independent of Google, OpenAI, Anthropic, Blackmagic Design, the Blender Foundation, Baku and OpenCode.
+[MIT](LICENSE). The app ships separate [GPL-licensed FFmpeg programs](bridges/ffmpeg/README.md) built with x264 and, on Windows and Linux, x265. See [third-party notices](THIRD-PARTY-NOTICES.txt). Built by [Design X Develop](https://designxdevelop.com). Crimson is independent of Google, OpenAI, Anthropic, Blackmagic Design, the Blender Foundation, Baku and OpenCode.

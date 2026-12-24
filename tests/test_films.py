@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
-import shlex
+from stand_in import EXE, clean_env, stand_in
 import shutil
 import subprocess
 import sys
@@ -16,7 +16,6 @@ import tempfile
 import traceback
 
 ROOT = Path(__file__).resolve().parents[1]
-EXE = ".exe" if os.name == "nt" else ""
 PROGRAM = "bin/crimson" + EXE
 TOOLS = str(ROOT / "bridges/ffmpeg")
 if os.name != "nt":
@@ -190,18 +189,6 @@ def mock_codex(work, args):
             print(json.dumps({"id": ask["id"], "result": answer}, separators=(",", ":")), flush=True)
 
 
-def stand_in(work, name, arg):
-    path = work / (name + "-double" + EXE)
-    command = [sys.executable, "-X", "utf8", str(Path(__file__).resolve()), arg]
-    if os.name == "nt":
-        prefix = json.dumps(subprocess.list2cmdline(command))
-        subprocess.run(["clang", f"-DDOUBLE_COMMAND=L{prefix}", ROOT / "tests/film_double.c", "-o", path], check=True)
-    else:
-        path.write_text("#!/bin/sh\nexec " + shlex.join(command) + ' "$@"\n')
-        path.chmod(0o700)
-    return path
-
-
 def build(work):
     """A copy of the program that talks to the double. Which test is calling shows in the folder it runs in."""
     blood = shutil.which("blood") or str(Path.home() / ".blood" / "bin" / "blood")
@@ -209,9 +196,9 @@ def build(work):
         shutil.copytree(ROOT / part, work / part)
     for part in ("package.blood", "package.lock"):
         shutil.copyfile(ROOT / part, work / part)
-    double = stand_in(work, "curl", "--mock")
-    stand_in(work, "baku", "--baku")
-    codex = stand_in(work, "codex", "--codex")
+    double = stand_in(work, "curl", __file__, "--mock")
+    stand_in(work, "baku", __file__, "--baku")
+    codex = stand_in(work, "codex", __file__, "--codex")
     for name, old, new in (
         ("providers", "std.sys.command(curl_bin())", f"std.sys.command({json.dumps(double.as_posix())})"),
         ("effects", "run_cmd(curl_bin(),", f"run_cmd({json.dumps(codex.as_posix())},"),
@@ -223,12 +210,8 @@ def build(work):
         if text.count(old) != 1:
             raise RuntimeError(f"{old} is called differently now. No test will be run until this file is updated.")
         path.write_text(text.replace(old, new), encoding="utf-8")
+    (work / "bin").mkdir()
     subprocess.run([blood, "build", "dxd_crimson.main", "-o", PROGRAM], cwd=work, env=clean_env(), check=True, timeout=600)
-
-
-def clean_env():
-    return {k: v for k, v in os.environ.items() if k in ("HOME", "PATH", "TMPDIR", "BLOOD_HOME", "BLOOD_TOOLCHAIN", "BLOOD_CC", "CRIMSON_CLANG", "DEVELOPER_DIR",
-                                                       "USERPROFILE", "LOCALAPPDATA", "APPDATA", "SYSTEMROOT", "TEMP", "TMP", "PROGRAMFILES", "PROGRAMFILES(X86)", "COMSPEC", "PATHEXT")}
 
 
 class Bench:
@@ -789,10 +772,11 @@ def test_a_sound_effect_in_words(b):
 
 def main():
     tests = {name[5:].replace("_", " "): test for name, test in globals().items() if name.startswith("test_")}
-    with tempfile.TemporaryDirectory(prefix="crimson films ") as name, ThreadPoolExecutor(4) as pool:
+    with tempfile.TemporaryDirectory(prefix="crimson-films-") as name, ThreadPoolExecutor(4) as pool:
+        # Keep spaces in the project paths to exercise argument quoting, outside Clang's dependency files.
         program = Path(name).resolve()
         build(program)
-        running = [(said, pool.submit(test, Bench(program, program / f"test-{n}"))) for n, (said, test) in enumerate(tests.items())]
+        running = [(said, pool.submit(test, Bench(program, program / f"test {n}"))) for n, (said, test) in enumerate(tests.items())]
         for said, result in running:
             result.result()
             print("ok", said)

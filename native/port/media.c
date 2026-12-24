@@ -534,7 +534,7 @@ struct Reader {
     bool stuck;         // this one does not answer
     Buf log;            // what ffmpeg says, up to `read` already used
     size_t read;
-    Held held[WINDOW];  // pictures at or before the playhead, oldest first; one unless going backwards
+    Held held[WINDOW];  // pictures at or before the playhead, oldest first
     int count, room;
     Held next;
     bool ready;         // `next` is one
@@ -701,7 +701,7 @@ static void launch(Reader *r) {
         // Without -xerror a card that fails only leaves pictures out. Threads for several pictures at once are of no use to a
         // card, but each of them needs memory.
         const char *card = cards[r->card], *argv[] = { tool("ffmpeg"), "-xerror", "-hwaccel", card, "-thread_type", "slice", "-nostdin", "-hide_banner", "-nostats", "-loglevel", "info",
-            "-copyts", "-ss", at, "-i", r->path, "-map", "0:V:0", "-an", "-sn", "-dn", "-vf", filter, "-r", "1/100000", "-f", "rawvideo", "-pix_fmt", r->s.pix, "-", NULL };
+            "-copyts", "-ss", at, "-i", r->path, "-map", "0:V:0", "-an", "-sn", "-dn", "-vf", filter, "-r", "1/100000", "-threads", "1", "-f", "rawvideo", "-pix_fmt", r->s.pix, "-", NULL };
         if (!card) argv[5] = argv[0]; // the command begins there
         r->from = from;
         r->p = run(card ? argv : argv + 5, P_OUT | P_ERR);
@@ -770,7 +770,8 @@ const Frame *reader_frame(Reader *r, const char *path, double seconds, int back)
     if (!r->count || (r->count && t + EARLY < held[0].t) || (r->ready && t >= r->next.t && r->count && t > r->next.t + AHEAD)) {
         // Screen recordings can pause for seconds between two pictures. Go back further until the one under the
         // playhead is found, instead of showing the next one early or reading a long video from its beginning.
-        r->room = back ? (int)limit(floor(160. * 1024 * 1024 / (double)r->s.bytes), 1, back) : 1;
+        // Pause lands on the displayed frame, often one or two behind the decoder.
+        r->room = back ? (int)limit(floor(160. * 1024 * 1024 / (double)r->s.bytes), 1, back) : r->most ? 8 : 1;
         for (int i = r->room; i < WINDOW; i++) { free(held[i].data); held[i].data = NULL; }
         double before = back ? fmax(1, r->room - 1) / fmax(r->m.fps, 24) : fmax(.08, 1.5 / r->m.fps);
         for (;;) {

@@ -37,7 +37,8 @@ def main():
         length = lambda: sum(s["duration_ms"] for s in json.loads(file.read_text())["shots"])
 
         text = go("words", "talk", "--language", "en-US")
-        print("Local listener:", "Whisper" if "Whisper" in text else "Apple Speech")
+        cache = next((file.parent / "renders").glob("words-*.json"))
+        print("Local listener:", json.loads(cache.read_text()).get("listener", "Apple Speech"))
         plain = text.lower()
         assert "welcome to the kitchen" in plain and "chocolate cake" in plain and " s)" in plain, text
         assert length() == ms and len(list((file.parent / "renders").glob("words-*.json"))) == 1

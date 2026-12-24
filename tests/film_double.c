@@ -1,4 +1,4 @@
-// A Windows executable for each local stand-in in test_films.py. Keep the
+// A Windows executable for each local provider stand-in. Keep the
 // original arguments and the redirected pipes, even when the PATH is empty.
 #include <windows.h>
 #include <wchar.h>

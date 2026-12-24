@@ -194,6 +194,8 @@ static void pauses(int times) {
         ed.speed = 0; int64_t split = ed.head; if (rand() % 4 == 0) ed_wake(); ed_draw(); // Space, and S at once; now and then the player says something in between
         pump(400); int64_t player = (int64_t)(crimson_av_pull() & 0xffffffff); int c, p; due(ed.head, &c, &p); Shown s = seen[count - 1];
         bool a = player != ed.head, q = s.clip != c || s.frame != p, m = split != ed.head; off_player += a; off_picture += q; moved += m; per[w][0]++; per[w][1] += q || a;
+        if (q) printf("Late at %d%% from %lld: wanted %d/%d, saw %d/%d before pause and %d/%d after 400 ms\n",
+                      v, (long long)from, c, p, was.clip, was.frame, s.clip, s.frame);
         if (a && llabs(player - ed.head) == 1) by_one++;
         bool jump = false; for (int i = b; i < count; i++) jump |= seen[i].clip != was.clip || seen[i].frame != was.frame; back += jump;
     }
@@ -218,7 +220,18 @@ int main(int argc, char **argv) {
         char how[16]; int percent, times;
         if (sscanf(argv[a], "first:%15[a-z]:%d:%d", how, &percent, &times) == 3) first(how, percent, times);
         else if (sscanf(argv[a], "pause:%d", &times) == 1) pauses(times);
-        else if (!strcmp(argv[a], "rest")) {
+        else if (!strcmp(argv[a], "seek")) {
+            // Move in both directions, including the near misses that used to decode a few seconds through a pipe.
+            const int places[] = { 53, 111, 46, 117, 193, 92 };
+            for (int i = 0; i < 6; i++) {
+                int64_t f = places[i] % frames;
+                int before = count;
+                double t1 = now_ms();
+                crimson_av_seek((uint64_t)f);
+                rest(f, "seek");
+                if (count > before) printf("seek %lld: first picture in %.1f ms\n", (long long)f, seen[before].t - t1);
+            }
+        } else if (!strcmp(argv[a], "rest")) {
             double begin = 0; int k = 0; double cost = 0, most = 0;
             for (const J *c = get(edit, "video")->child; c; c = c->next) {
                 double len = num(get(c, "len"), 0);

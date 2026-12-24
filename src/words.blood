@@ -97,15 +97,37 @@ pub fn read_heard(root: str, p: Project, language: str) -> (Vec<Heard>, bool) ne
     (out, all)
 }
 
+/// Whisper often gives a pause to the word on either side. Trim the two
+/// timestamps to the silence measured while decoding the same audio.
+priv fn word_pauses(mut words: Vec<Spoken>, report: str) {
+    if words.len() < 2 { return }
+    let start: Option<u64> = .None
+    let at: u64 = 1
+    for line in report.lines() {
+        let field = line.trim().split("=")
+        if field.len() != 2 { continue }
+        let seconds = std.num.parse_f64(field[1]) ?? -1.0
+        if seconds < 0.0 { continue }
+        let time = std.f64.round(seconds * 1000.0).to_u64()
+        if field[0] == "lavfi.silence_start" { start = .Some(time); continue }
+        if field[0] != "lavfi.silence_end" { continue }
+        let .Some(from) = start else { continue }
+        start = .None
+        if time <= from || time - from < PAUSE_MS { continue }
+        // Find the word boundary nearest the middle of this pause.
+        while at + 1 < words.len() && words[at].from + words[at + 1].from < from + time { at += 1 }
+        if words[at - 1].from >= from || words[at].to <= time { continue }
+        words[at - 1].to = std.num.min(words[at - 1].to, from)
+        words[at].from = std.num.max(words[at].from, time)
+    }
+}
+
 /// Whisper's command line writes one timed segment per word with -ml 1 -sow. Keep the same format as Apple Speech.
-priv fn whisper_words(raw: str) -> str fails { CrimsonError } {
+priv fn whisper_words(raw: str, report: str) -> str fails { CrimsonError } {
     let bad = crimson_err("cannot_listen", "The listener did not return timed words.")
     let .Ok(data) = try std.json.Value.parse(raw) else { fail bad }
     let .Some(rows) = data.get_view("transcription") else { fail bad }
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.key("words")
-    w.begin_array()
+    let words: Vec<Spoken> = []
     for i in 0..rows.len() {
         let .Ok(row) = try rows.at(i) else { fail bad }
         let .Some(offsets) = row.get_view("offsets") else { fail bad }
@@ -113,10 +135,19 @@ priv fn whisper_words(raw: str) -> str fails { CrimsonError } {
         let to = mcp_arg_u64(offsets.to_owned(), "to", 0)
         let text = json_text(row, "text").trim()
         if text.is_empty() || to <= from { continue }
+        words.push(Spoken { from, to, text: text.clone() })
+    }
+    word_pauses(mut words, report)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("listener", "whisper")
+    w.key("words")
+    w.begin_array()
+    for word in words {
         w.begin_array()
-        w.u64(from)
-        w.u64(to)
-        w.str(text)
+        w.u64(word.from)
+        w.u64(word.to)
+        w.str(word.text)
         w.end_array()
     }
     w.end_array()
@@ -150,18 +181,22 @@ priv fn listen_here(repo: str, path: str, language: str, say: |str| -> ()) -> st
     let dir = caption_scratch()?
     defer { let _ = try std.sys.Fs.remove_tree(dir) }
     let .Some(ffmpeg) = resolve_ffmpeg_bin() else { fail crimson_err("missing_ffmpeg", NO_FFMPEG) }
-    let audio = caption_run(ffmpeg, ["-nostdin", "-v", "error", "-protocol_whitelist", "file", "-i", path.clone(), "-map", "0:a:0", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "$dir/voice.wav"], 600)?
+    let audio = caption_run(ffmpeg, ["-nostdin", "-v", "error", "-protocol_whitelist", "file", "-i", path.clone(), "-map", "0:a:0", "-ac", "1", "-ar", "16000",
+        "-af", "asetpts=PTS-STARTPTS,silencedetect=noise=-44dB:d=0.8,ametadata=mode=print:file=-", "-c:a", "pcm_s16le", "$dir/voice.wav"], 600)?
     if exit_code_of(audio.status) != 0 { fail crimson_err("cannot_listen", "Crimson could not read the sound in ${std.path.file_name(path) ?? "a clip"}.") }
     let code = if language.is_empty() { "auto" } else { std.text.lower(language.replace("_", "-").split("-")[0]) }
     let out = run_cmd(program, ["-m", model, "-l", code, "-ml", "1", "-sow", "-np", "-oj", "-of", "heard", "-f", "voice.wav"], dir, 3600)?
     if exit_code_of(out.status) != 0 { fail crimson_err("cannot_listen", "The local listener could not transcribe this clip. ${first_line(out.stderr)}") }
-    whisper_words(std.sys.Fs.read_text("$dir/heard.json") ?? "")?
+    whisper_words(std.sys.Fs.read_text("$dir/heard.json") ?? "", audio.stdout)?
 }
 
 test "the local listener keeps word times and skips blank segments" {
-    let text = whisper_words(r#"{"transcription":[{"text":"","offsets":{"from":0,"to":320}},{"text":" And","offsets":{"from":320,"to":370}},{"text":" later.","offsets":{"from":540,"to":900}}]}"#)?
+    let text = whisper_words(r#"{"transcription":[{"text":"","offsets":{"from":0,"to":320}},{"text":" And","offsets":{"from":320,"to":370}},{"text":" later.","offsets":{"from":540,"to":900}}]}"#, "")?
     assert read_words(text) == .Some([Spoken { from: 320, to: 370, text: "And" }, Spoken { from: 540, to: 900, text: "later." }])
-    assert (try whisper_words("{}")).is_err()
+    assert (try whisper_words("{}", "")).is_err()
+    let words: Vec<Spoken> = [Spoken { from: 0, to: 370, text: "And" }, Spoken { from: 370, to: 2700, text: "later." }]
+    word_pauses(mut words, "lavfi.silence_start=0.3\nlavfi.silence_end=2.1\n")
+    assert words[0].to == 300 && words[1].from == 2100
 }
 
 /// Writes down every file that has not been yet. Use a language like de-DE or leave it to the listener.
