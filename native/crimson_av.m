@@ -756,6 +756,14 @@ static NSView *canvas_view(void) {
 - (void)insertTab:(id)sender {
     [self leave];
 }
+// With nothing written, as after a message was sent, Cmd+Z is for the video. The menu would take it for the box.
+- (BOOL)performKeyEquivalent:(NSEvent *)e {
+    if (!self.sends || self.string.length || self.window.firstResponder != self || !(e.modifierFlags & NSEventModifierFlagCommand)
+        || ![e.charactersIgnoringModifiers.lowercaseString isEqual:@"z"]) return [super performKeyEquivalent:e];
+    [self leave];
+    [NSApp postEvent:e atStart:YES];
+    return YES;
+}
 - (void)keyDown:(NSEvent *)e {
     bool cmd = e.modifierFlags & NSEventModifierFlagCommand;
     bool enter = e.keyCode == 36 || e.keyCode == 76;
@@ -839,6 +847,7 @@ uint64_t crimson_text_show(const uint8_t *json, size_t len) {
             g_text.selectedRange = NSMakeRange(NSPointInRect(at, g_text.bounds) ? MIN(n, [g_text characterIndexForInsertionAtPoint:at]) : n, 0);
         } else if (!g_typed && ![g_text.string isEqualToString:d[@"text"]]) {
             g_text.string = d[@"text"]; // changed from outside: a preset, the Director
+            [g_text.undoManager removeAllActions];
         }
         return 1;
     }
