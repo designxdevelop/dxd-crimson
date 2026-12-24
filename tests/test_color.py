@@ -310,7 +310,7 @@ def verify(home):
             pass
         after = json.loads(project.read_text())["shots"][0]
         assert after["status"] == "error" and str(path) in after["last_error"], after
-        assert after["video_path"] == str(clip) and clip.exists(), after
+        assert Path(after["video_path"]) == clip and clip.exists(), after
     print("Missing and broken pictures stop a clip")
 
 
