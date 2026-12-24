@@ -10,6 +10,7 @@ static void say(const char *what, const char *text) {
     unlock(g_out);
 }
 
+uint64_t capture(const J *ask) { (void)ask; return 0; }
 void answer(char *json) { say("reply", json); free(json); }
 uint64_t crimson_av_preview(const uint8_t *json, size_t n, uint8_t *dst, size_t cap) {
     char *asked = format("%.*s", (int)n, (const char *)json);

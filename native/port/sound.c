@@ -272,3 +272,90 @@ void speakers(bool on) {
     wake_all(card.l);
     unlock(card.l);
 }
+
+// ---- For a recording of the screen -----------------------------------------------------------
+
+struct Ear { ma_context context; ma_device device; FILE *f; Lock *l; double from; long long n; }; // from: when it began; n: samples
+
+static void silence(Ear *e, long long to) {
+    static const int16_t none[4096];
+    while (e->n < to) {
+        long long some = to - e->n < 2048 ? to - e->n : 2048;
+        fwrite(none, 4, (size_t)some, e->f);
+        e->n += some;
+    }
+}
+/// The clock says where a sample goes, not the sound card: that one says nothing at all while nothing plays, and its idea of
+/// a second is its own.
+static void hear(ma_device *d, void *out, const void *in, ma_uint32 count) {
+    (void)out;
+    Ear *e = d->pUserData;
+    const int16_t *from = in;
+    long long n = count;
+    lock(e->l);
+    if (e->from > 0) {
+        long long at = (long long)((now_ms() - e->from) * SOUND_RATE / 1000) - n;
+        if (at < 0) { from -= at * 2; n += at; at = 0; } // heard before it began
+        if (at > e->n + SOUND_RATE / 10) silence(e, at);
+        if (n > 0 && at > e->n - SOUND_RATE / 10) { fwrite(from, 4, (size_t)n, e->f); e->n += n; }
+    }
+    unlock(e->l);
+}
+Ear *ear_open(bool computer, const char *path, const char **why) {
+    Ear *e = zalloc(sizeof *e);
+#ifdef _WIN32
+    static const ma_backend ways[] = { ma_backend_wasapi };
+    int count = 1;
+    ma_device_config c = ma_device_config_init(computer ? ma_device_type_loopback : ma_device_type_capture);
+    *why = computer ? "Windows does not let Crimson hear what the computer plays. Turn off Computer sound to record without it."
+        : "There is no microphone, or Windows does not let apps use it. Look in Settings, Privacy & security, Microphone.";
+    c.wasapi.loopbackProcessID = computer ? GetCurrentProcessId() : 0; // all but Crimson
+    c.wasapi.loopbackProcessExclude = computer;
+#else
+    static const ma_backend ways[] = { ma_backend_pulseaudio, ma_backend_alsa };
+    static const ma_device_id speakers_too = { .pulse = "@DEFAULT_MONITOR@" };
+    int count = computer ? 1 : 2; // only a sound server knows what everyone plays
+    ma_device_config c = ma_device_config_init(ma_device_type_capture);
+    if (computer) c.capture.pDeviceID = &speakers_too;
+    *why = computer ? "Computer sound needs PulseAudio, or PipeWire with pipewire-pulse. Turn it off to record without it."
+        : "There is no microphone. Connect one, or turn it off to record without it.";
+#endif
+    c.capture.format = ma_format_s16;
+    c.capture.channels = 2;
+    c.sampleRate = SOUND_RATE;
+    c.dataCallback = hear;
+    c.pUserData = e;
+    ma_context_config names = ma_context_config_init();
+    names.pulse.pApplicationName = "Crimson";
+    e->l = lock_new();
+    e->f = file_open(path, "wb");
+    if (!e->f) *why = "The sound has no place in the project folder. Check that the disk is not full.";
+    if (e->f && ma_context_init(ways, (ma_uint32)count, &names, &e->context) == MA_SUCCESS) {
+        bool open = ma_device_init(&e->context, &c, &e->device) == MA_SUCCESS;
+#ifdef _WIN32
+        if (!open && computer) { // Windows 10 cannot leave a program out
+            c.wasapi.loopbackProcessID = 0;
+            open = ma_device_init(&e->context, &c, &e->device) == MA_SUCCESS;
+        }
+#endif
+        if (open && ma_device_start(&e->device) == MA_SUCCESS) return e;
+        if (open) ma_device_uninit(&e->device);
+        ma_context_uninit(&e->context);
+    }
+    if (e->f) { fclose(e->f); remove_file(path); }
+    free(e);
+    return NULL;
+}
+void ear_begin(Ear *e) {
+    lock(e->l);
+    e->from = now_ms();
+    unlock(e->l);
+}
+void ear_close(Ear *e, double seconds) {
+    if (!e) return;
+    ma_device_uninit(&e->device);
+    ma_context_uninit(&e->context);
+    silence(e, llround(seconds * SOUND_RATE));
+    fclose(e->f);
+    free(e);
+}

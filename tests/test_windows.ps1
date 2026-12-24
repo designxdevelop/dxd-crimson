@@ -36,7 +36,7 @@ New-Item -ItemType Directory $env:TEMP, $env:APPDATA -Force | Out-Null
 # Nothing else that the computer happens to have.
 $env:Path = "$env:SystemRoot\System32;$env:SystemRoot;$env:SystemRoot\System32\WindowsPowerShell\v1.0;$ffmpeg"
 $app = "$env:LOCALAPPDATA\Programs\Crimson"
-$link = "$([Environment]::GetFolderPath('Programs'))\Crimson.lnk"
+$link = "$([Environment]::GetFolderPath('Programs', 'Create'))\Crimson.lnk"
 $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
 $key.SetValue('Path', '%USERPROFILE%\own;C:\other\', 'ExpandString')
 function Get-UserPath { $key.GetValue('Path', '', 'DoNotExpandEnvironmentNames') }

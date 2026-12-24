@@ -688,8 +688,13 @@ uint64_t crimson_av_panel(const uint8_t *json, size_t n) {
     static atomic_int started;
     Doc d;
     if (!doc_read(&d, json, n)) return 0;
-    once(&started, start_server);
     const char *kind = str(get(d.root, "kind"));
+    if (!strcmp(kind, "capture")) { // has no page
+        uint64_t able = capture(d.root);
+        doc_free(&d);
+        return able;
+    }
+    once(&started, start_server);
     int k = kind_of(kind);
     lock(g.l);
     Panel *p = g.panel;

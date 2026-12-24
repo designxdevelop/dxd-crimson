@@ -59,6 +59,8 @@ int proc_end(Proc *p); // waits, frees, returns the exit code
 /// Runs a program and returns what it prints; NULL when it fails.
 char *run_text(const char *const *argv, size_t *len);
 const char *tool(const char *name); // "ffmpeg" or "ffprobe", from where FFMPEG_BIN is when it is set
+bool ffmpeg_has(const char *list, const char *name); // in what it prints for "-encoders" or "-filters"
+char *last_line(char *text); // the last one that says something
 char *find_program(const char *name); // on the PATH; NULL when there is none
 const char *browser(void); // a Chromium of some kind, NULL without one
 /// Takes a picture of a page's upper left corner, at least w x h pixels, with what is behind it clear.
@@ -189,7 +191,7 @@ typedef struct { Reader *r; const J *clip; int back; } Take;
 /// and the project's. The second one is the clip before it, or NULL.
 void screen_picture(const Take takes[2], const J *layers, int w, int h, double local, double global, uint8_t *out);
 
-// ---- The editor's window (player.c, sound.c, strip.c, desk.c) ---------------------------------
+// ---- The editor's window (player.c, sound.c, strip.c, desk.c, panel.c, capture.c) -------------
 enum { SLOT_VIEWER = 1, SLOT_TIMELINE = 2 }; // see src/player.blood
 bool show_pixels(int slot, const uint8_t *rgba, int w, int h); // only on the window's thread
 void poke(void);       // wakes the window, which then asks crimson_av_pull what is new
@@ -210,3 +212,20 @@ void mix_into(Mix *m, double seconds, double speed, float *stereo, int n); // ad
 /// Keeps the sound card asking play_into (player.c) for more. Without a card a clock does it.
 void speakers(bool on);
 void play_into(float *stereo, int n); // holds silence before
+/// The microphone, or what the computer plays, into a file of stereo samples with 16 bits. NULL and why when it cannot be.
+typedef struct Ear Ear;
+Ear *ear_open(bool computer, const char *path, const char **why);
+void ear_begin(Ear *e); // from now on it is kept
+void ear_close(Ear *e, double seconds); // which the file then has; e may be NULL
+/// Recording the screen. `ask` is a RecorderCall of src/recorder.blood; what comes of it is told by answer().
+uint64_t capture(const J *ask);
+/// Keeps the screen on. Both on the same thread.
+unsigned keep_awake(void);
+void sleep_again(unsigned awake);
+/// What people let Crimson see of their Wayland desktop: a connection to PipeWire, and there the node with the pictures.
+typedef struct { int fd; uint32_t node; char *session; void *loop; unsigned heard; bool closed; } Share;
+bool share_possible(void);
+int share_screen(bool cursor, Share *s); // asks; 0 when they chose something, more when not, -1 when nobody can ask them
+bool share_closed(Share *s); // they ended it in their desktop; from the thread that asked
+void share_end(Share *s);
+void share_cancel(void); // whoever is being asked now

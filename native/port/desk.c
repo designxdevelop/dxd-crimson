@@ -183,6 +183,10 @@ static void say_so(const Wish *w) {
 
 uint64_t crimson_av_prepare(void) { return 0; }
 
+bool share_closed(Share *s) { (void)s; return false; } // people choose from Crimson's own list
+unsigned keep_awake(void) { return SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED); }
+void sleep_again(unsigned awake) { (void)awake; SetThreadExecutionState(ES_CONTINUOUS); }
+
 #else
 
 typedef void *Any;
@@ -205,13 +209,18 @@ static struct {
     void (*end)(Any loop);
     char *(*path)(const char *uri, char **host, Any *error);
     char *(*uri)(const char *path, const char *host, Any *error);
+    Any (*call_files)(Any bus, const char *who, const char *path, const char *face, const char *method, Any values, Any type, int flags, int ms, Any given, Any *files, Any stop, Any *error);
+    int (*file)(Any files, int index, Any *error);
+    void (*child)(Any values, size_t index, const char *format, ...);
+    void (*let_go)(Any object);
 } g;
 static Any g_bus;
 
 static void reach_bus(void) {
     static const char *const names[] = { "g_bus_get_sync", "g_dbus_connection_set_exit_on_close", "g_dbus_connection_get_unique_name", "g_dbus_connection_signal_subscribe",
         "g_dbus_connection_signal_unsubscribe", "g_dbus_connection_call_sync", "g_variant_new_parsed", "g_variant_get", "g_variant_lookup", "g_variant_unref", "g_main_context_new",
-        "g_main_context_push_thread_default", "g_main_context_pop_thread_default", "g_main_context_iteration", "g_main_context_unref", "g_filename_from_uri", "g_filename_to_uri" };
+        "g_main_context_push_thread_default", "g_main_context_pop_thread_default", "g_main_context_iteration", "g_main_context_unref", "g_filename_from_uri", "g_filename_to_uri",
+        "g_dbus_connection_call_with_unix_fd_list_sync", "g_unix_fd_list_get", "g_variant_get_child", "g_object_unref" };
     _Static_assert(sizeof names / sizeof *names == sizeof g / sizeof(Any), "one name for each");
     Any lib = dlopen("libgio-2.0.so.0", RTLD_NOW);
     for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
@@ -239,7 +248,7 @@ static void portal_heard(Any b, const char *who, const char *path, const char *f
 
 #define PORTAL "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop"
 /// Asks a portal for something that people answer. `values` names `token` as its handle_token. -1 when there is no such
-/// portal, 0 with what was chosen, more when they did not want to. Gives up when `turn` is over.
+/// portal, 0 with what was chosen, 1 when they did not want to, 2 when it went wrong. Gives up when `turn` is over.
 int ask_portal(const char *face, const char *method, void *values, const char *token, int turn, void **chosen) {
     char *who = copy_str(g.me(g_bus) + 1);
     for (char *c = who; *c; c++) if (*c == '.') *c = '_';
@@ -254,7 +263,7 @@ int ask_portal(const char *face, const char *method, void *values, const char *t
         if (heard.code < 0 && atomic_load(&g_turn) != turn) {
             Any closed = g.call(g_bus, "org.freedesktop.portal.Desktop", path, "org.freedesktop.portal.Request", "Close", NULL, NULL, 0, 1000, NULL, NULL);
             if (closed) g.drop(closed);
-            heard.code = 2;
+            heard.code = 1;
         }
         if (heard.code < 0) sleep_ms(30);
     }
@@ -344,6 +353,97 @@ static char *our_window(void) {
     }
     xcb_disconnect(x);
     return found ? format("x11:%x", found) : copy_str("");
+}
+
+// ---- The screen, for native/port/capture.c ----
+
+#define CAST "org.freedesktop.portal.ScreenCast"
+/// What the desktop can share, as a sum of bits; 0 without such a portal.
+static unsigned cast_can(const char *what) {
+    Any got = bus() ? g.call(g_bus, PORTAL, "org.freedesktop.DBus.Properties", "Get", g.values("(%s, %s)", CAST, what), NULL, 0, -1, NULL, NULL) : NULL, in;
+    unsigned v = 0;
+    if (!got) return 0;
+    g.read(got, "(v)", &in);
+    g.read(in, "u", &v);
+    g.drop(in);
+    g.drop(got);
+    return v;
+}
+bool share_possible(void) { return cast_can("AvailableSourceTypes") != 0; }
+
+static void share_over(Any b, const char *who, const char *path, const char *face, const char *signal, Any values, Any with) {
+    (void)b, (void)who, (void)path, (void)face, (void)signal, (void)values;
+    ((Share *)with)->closed = true;
+}
+int share_screen(bool cursor, Share *s) {
+    unsigned types = cast_can("AvailableSourceTypes") & 3, modes = cast_can("AvailableCursorModes"); // a display is 1, a window 2
+    if (!types) return -1;
+    int turn = atomic_fetch_add(&g_turn, 1) + 1;
+    char token[3][40];
+    for (int i = 0; i < 3; i++) snprintf(token[i], sizeof token[i], "crimson%d_%d", turn, i);
+    Any got = NULL;
+    int code = ask_portal(CAST, "CreateSession", g.values("({'handle_token': <%s>, 'session_handle_token': <%s>},)", token[0], token[0]), token[0], turn, &got);
+    if (code) return code;
+    const char *session = NULL;
+    if (!g.find(got, "session_handle", "&s", &session)) g.find(got, "session_handle", "&o", &session);
+    if (session) s->session = copy_str(session);
+    g.drop(got);
+    if (!s->session) return -1;
+    s->loop = g.loop();
+    g.enter(s->loop);
+    s->heard = g.listen(g_bus, "org.freedesktop.portal.Desktop", "org.freedesktop.portal.Session", "Closed", s->session, NULL, 0, share_over, s, NULL);
+    g.leave(s->loop);
+    unsigned mode = cursor ? 2 : 1; // drawn into the picture, or left out
+    if (modes && !(modes & mode)) mode = modes & 3 ? modes & 3 : 1;
+    code = ask_portal(CAST, "SelectSources", g.values("(%o, {'handle_token': <%s>, 'types': <%u>, 'multiple': <false>, 'cursor_mode': <%u>})", s->session, token[1], types, mode), token[1], turn, &got);
+    if (code) return code;
+    g.drop(got);
+    char *parent = our_window();
+    code = ask_portal(CAST, "Start", g.values("(%o, %s, {'handle_token': <%s>})", s->session, parent, token[2]), token[2], turn, &got);
+    free(parent);
+    if (code) return code;
+    Any streams = NULL, files = NULL, answer_ = NULL;
+    if (g.find(got, "streams", "@a(ua{sv})", &streams)) {
+        g.child(streams, 0, "(ua{sv})", &s->node, NULL);
+        g.drop(streams);
+        answer_ = g.call_files(g_bus, PORTAL, CAST, "OpenPipeWireRemote", g.values("(%o, @a{sv} {})", s->session), NULL, 0, -1, NULL, &files, NULL, NULL);
+    }
+    g.drop(got);
+    int index = 0;
+    if (answer_) { g.read(answer_, "(h)", &index); g.drop(answer_); }
+    s->fd = files ? g.file(files, index, NULL) : -1;
+    if (files) g.let_go(files);
+    return s->fd < 0 ? -1 : 0;
+}
+bool share_closed(Share *s) {
+    while (s->loop && g.turn(s->loop, 0)) {}
+    return s->closed;
+}
+void share_end(Share *s) {
+    if (s->session) {
+        Any gone = s->closed ? NULL : g.call(g_bus, "org.freedesktop.portal.Desktop", s->session, "org.freedesktop.portal.Session", "Close", NULL, NULL, 0, 5000, NULL, NULL);
+        if (gone) g.drop(gone);
+    }
+    if (s->loop) {
+        g.unlisten(g_bus, s->heard);
+        while (g.turn(s->loop, 0)) {}
+        g.end(s->loop);
+    }
+    free(s->session);
+    *s = (Share){ .fd = -1 };
+}
+void share_cancel(void) { atomic_fetch_add(&g_turn, 1); }
+
+#define SAVER "org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver", "org.freedesktop.ScreenSaver"
+unsigned keep_awake(void) {
+    Any got = bus() ? g.call(g_bus, SAVER, "Inhibit", g.values("('Crimson', 'Recording the screen')"), NULL, 0, 3000, NULL, NULL) : NULL;
+    unsigned awake = 0;
+    if (got) { g.read(got, "(u)", &awake); g.drop(got); }
+    return awake;
+}
+void sleep_again(unsigned awake) {
+    Any got = awake ? g.call(g_bus, SAVER, "UnInhibit", g.values("(%u,)", awake), NULL, 0, 3000, NULL, NULL) : NULL;
+    if (got) g.drop(got);
 }
 
 static char **choose(const Wish *w, const char **trouble) {

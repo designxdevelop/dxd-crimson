@@ -642,6 +642,23 @@ const char *tool(const char *name) {
     free(set);
     return found[i] = path ? path : copy_str(name); // the same from every thread, so a race only wastes a few bytes
 }
+bool ffmpeg_has(const char *list, const char *name) {
+    static char *known[2];
+    char **all = &known[!strcmp(list, "-filters")];
+    if (!*all) *all = run_text((const char *[]){ tool("ffmpeg"), "-hide_banner", "-v", "error", list, NULL }, NULL);
+    if (!*all) return false;
+    char *word = format(" %s ", name);
+    bool found = strstr(*all, word);
+    free(word);
+    return found;
+}
+char *last_line(char *text) {
+    size_t n = strlen(text);
+    while (n && strchr("\r\n ", text[n - 1])) text[--n] = 0;
+    char *line = text;
+    for (char *c = text; *c; c++) if (*c == '\n' && c[1]) line = c + 1;
+    return line;
+}
 const char *browser(void) {
     static char *found;
     static atomic_int looked;

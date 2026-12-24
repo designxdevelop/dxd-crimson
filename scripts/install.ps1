@@ -25,7 +25,7 @@ function Install-Crimson([bool]$remove) {
   $name = 'Crimson-Windows-x86_64.zip'
   $programs = Join-Path $env:LOCALAPPDATA 'Programs'
   $app = Join-Path $programs 'Crimson'
-  $link = Join-Path ([Environment]::GetFolderPath('Programs')) 'Crimson.lnk'
+  $link = Join-Path ([Environment]::GetFolderPath('Programs', 'Create')) 'Crimson.lnk'
   $busy = 'it is still open, or an agent is using it. Close it, then run this again.'
   # New files wait here, and the old app goes here, so that there is always a whole one.
   $new = Join-Path $programs ".crimson-$PID"

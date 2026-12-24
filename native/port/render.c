@@ -101,19 +101,6 @@ static void pack(Pack *k) { parallel(k->rgb ? k->p->h : k->p->h >> k->vs, 8, pac
 
 // ---- Files ----------------------------------------------------------------------------------
 
-static bool has_encoder(const char *name) {
-    static char *all;
-    if (!all) {
-        const char *argv[] = { tool("ffmpeg"), "-hide_banner", "-v", "error", "-encoders", NULL };
-        all = run_text(argv, NULL);
-        if (!all) return false;
-    }
-    char *word = format(" %s ", name);
-    bool found = strstr(all, word);
-    free(word);
-    return found;
-}
-
 /// Measurements of a PQ film are only carried over when it is delivered as it is. Once something is graded, cut or laid
 /// over it, they no longer describe it.
 static char *light_notes(const J *plan) {
@@ -127,14 +114,6 @@ static char *light_notes(const J *plan) {
     bool same = m.w == (int)num(get(plan, "width"), 0) && m.h == (int)num(get(plan, "height"), 0) && fabs(m.duration - seconds) <= .001
         && fabs(m.fps - num(get(plan, "num"), 0) / num(get(plan, "den"), 1)) <= .001;
     return same && m.level[0] ? format(":master-display=%s:max-cll=%d,%d", m.screen, m.level[0], m.level[1]) : format(":master-display=%s", m.screen);
-}
-
-static char *last_line(char *text) {
-    size_t n = strlen(text);
-    while (n && strchr("\r\n ", text[n - 1])) text[--n] = 0;
-    char *line = text;
-    for (char *c = text; *c; c++) if (*c == '\n' && c[1]) line = c + 1;
-    return line;
 }
 
 /// Returns what went wrong, or NULL.
@@ -156,8 +135,8 @@ static char *encode_plan(const J *plan) {
 
     Pack k = { .space = pq ? OUT_PQ : hlg ? OUT_HLG : OUT_SRGB, .straight = png || (rgba && alpha), .rgb = png, .alpha = rgba && alpha,
         .depth = png ? 16 : h264 ? 8 : 10, .hs = !rgba, .vs = h264 || hevc, .matrix = hdr ? 2020 : 709 };
-    const char *encoder = h264 ? (has_encoder("libx264") ? "libx264" : "libopenh264") : hevc ? "libx265" : png ? "png" : "prores_ks";
-    if (!has_encoder(encoder)) return format("The ffmpeg on this computer cannot write %s. Install one with %s, or choose another format.", h264 ? "H.264" : hevc ? "HEVC" : codec, encoder);
+    const char *encoder = h264 ? (ffmpeg_has("-encoders", "libx264") ? "libx264" : "libopenh264") : hevc ? "libx265" : png ? "png" : "prores_ks";
+    if (!ffmpeg_has("-encoders", encoder)) return format("The ffmpeg on this computer cannot write %s. Install one with %s, or choose another format.", h264 ? "H.264" : hevc ? "HEVC" : codec, encoder);
     double rate = rate_num / rate_den, bpp = !strcmp(quality, "draft") ? .042 : !strcmp(quality, "high") ? .16 : !strcmp(quality, "maximum") ? .32 : .085;
     double target = num(get(set, "mbps"), 0) * 1e6;
     if (target <= 0) target = limit(round(w * h * rate * bpp * (hevc ? .75 : 1)), 500000, 250000000);

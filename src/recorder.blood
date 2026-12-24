@@ -1,0 +1,266 @@
+namespace dxd_crimson
+
+// Recording the screen on Linux and Windows: the sheet that asks what and how, and what the top bar shows meanwhile.
+// native/port/capture.c does the work. On a Mac native/crimson_capture.m has a panel and a menu bar item of its own.
+
+/// A window or display to choose from.
+@derive(std.Json)
+pub struct RecordSource { pub id: str, pub name: str, pub display: bool = false, pub w: u64 = 0, pub h: u64 = 0 }
+
+/// How to record. Nothing is remembered, as on a Mac: sound is only taken when somebody has just asked for it.
+@derive(Eq, Copy)
+pub struct TakeOptions {
+    pub lines: u64 = 2160,
+    pub fps: u64 = 30,
+    pub delay: u64 = 3,
+    pub cursor: bool = true,
+    pub clicks: bool = true,
+    pub sound: bool = false,
+    pub microphone: bool = false,
+}
+
+/// What the recorder says.
+@derive(std.Json)
+priv struct RecorderNews {
+    phase: str = "",
+    left: u64 = 0,
+    picker: bool = false,
+    clicks: bool = false,
+    note: str = "",
+    sources: Vec<RecordSource> = [],
+}
+
+/// What it is told: "look", "start", "stop" or "drop".
+@derive(std.Json)
+priv struct RecorderCall {
+    kind: str = "capture",
+    step: str,
+    project_id: str = "",
+    path: str = "",
+    /// Empty for the dialog of the desktop.
+    source: str = "",
+    lines: u64 = 0,
+    fps: u64 = 0,
+    delay: u64 = 0,
+    cursor: bool = false,
+    clicks: bool = false,
+    sound: bool = false,
+    microphone: bool = false,
+}
+
+pub struct Recorder {
+    /// "looking" and "choose" before, then "asking", "countdown", "recording" and "finishing"; empty when there is none.
+    pub phase: str = "",
+    pub news: RecorderNews = RecorderNews {},
+    pub take: TakeOptions = TakeOptions {},
+    /// Seconds until it begins.
+    pub left: u64 = 0,
+    pub since: u64 = 0,
+    /// It asks whether to throw this one away.
+    pub doubt: bool = false,
+}
+
+@derive(Eq)
+pub enum RecordMsg {
+    With(TakeOptions),
+    /// Begins with a source of the list, or with the dialog of the desktop.
+    Take(str),
+    Drop,
+    Doubt(bool),
+    Second,
+}
+
+priv fn tell_recorder(call: RecorderCall) -> bool needs { Av } { Av.panel(std.bytes.of_str(std.json.encode(call))) != 0 }
+
+/// The Record button: opens the sheet, or stops and keeps what there is.
+pub fn record_tool(mut s: Studio) needs { Av, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    if s.recording {
+        let _ = tell_recorder(RecorderCall { step: "stop" })
+        return
+    }
+    let _ = need_ffmpeg()?
+    ensure_project_dirs(s.root, s.p.id)?
+    s.speed = 0
+    s.writing = .None
+    save_now(mut s)
+    s.recorder = Recorder { phase: "looking" }
+    s.sheet = .Record
+    let _ = tell_recorder(RecorderCall { step: "look" })
+}
+
+pub fn on_record(mut s: Studio, msg: RecordMsg) needs { Av, std.sys.Fs, std.sys.Clock } {
+    match msg {
+        .With(take) => { s.recorder.take = take },
+        .Take(source) => {
+            if s.recording || s.recorder.phase != "choose" { return }
+            let t = s.recorder.take
+            let .Ok(assets) = (try project_subdir(s.root, s.p.id, "assets")) else { return }
+            let path = std.path.join(assets, "Recording ${now_ms()}.mp4")
+            s.recording = tell_recorder(RecorderCall { step: "start", project_id: s.p.id.clone(), path, source: source.clone(), lines: t.lines, fps: t.fps, delay: t.delay,
+                                                       cursor: t.cursor, clicks: t.clicks && s.recorder.news.clicks, sound: t.sound, microphone: t.microphone })
+            if s.recording { s.recorder.phase = "starting" } else { say(mut s, "A screen recording is already open.", true) }
+        },
+        .Drop => {
+            s.recorder.doubt = false
+            let _ = tell_recorder(RecorderCall { step: "drop" })
+        },
+        .Doubt(on) => { s.recorder.doubt = on },
+        .Second => {},
+    }
+}
+
+pub fn hear_recorder(mut s: Studio, text: str) {
+    let .Ok(news) = (try std.json.decode<RecorderNews>(text)) else { return }
+    if news.phase == "choose" {
+        if s.sheet is .Record && s.recorder.phase == "looking" {
+            s.recorder.phase = "choose"
+            s.recorder.news = news
+        }
+        return
+    }
+    if !s.recording { return }
+    s.recorder.phase = news.phase.clone()
+    s.recorder.left = news.left
+    if news.phase == "recording" { s.recorder.since = s.now }
+    // A moment before it begins, so that the sheet is not in the picture.
+    if (news.phase == "recording" || (news.phase == "countdown" && news.left == 0)) && s.sheet is .Record { s.sheet = .None }
+}
+
+/// It is over. What went wrong before it began can be put right in the sheet.
+pub fn recorder_done(mut s: Studio, failed: bool) {
+    s.recording = false
+    if s.sheet is .Record && failed && !s.quit_after_capture {
+        s.recorder.phase = "choose"
+        return
+    }
+    if s.sheet is .Record { s.sheet = .None }
+    s.recorder = Recorder {}
+}
+
+priv fn elapsed_text(seconds: u64) -> str {
+    let m = seconds / 60
+    if m < 60 { "$m:${pad2(seconds % 60)}" } else { "${m / 60}:${pad2(m % 60)}:${pad2(seconds % 60)}" }
+}
+
+priv fn option_name(mut v: ui.View<StudioMsg>, name: str) {
+    v.row("name", ui.Box { w: pt(118.0), align: .Center }) { mut v => txt(mut v, "t", name, 13.0, ui.FACE_MEDIUM, MUTED) }
+}
+
+priv fn take_with(t: TakeOptions) -> StudioMsg { StudioMsg.Record(.With(t)) }
+
+priv fn record_sheet(s: Studio, mut v: ui.View<StudioMsg>) {
+    let r = s.recorder
+    if s.recording {
+        let what = if r.phase == "countdown" { "Recording starts in ${r.left}" } else if r.phase == "asking" { "Choose what to record in the dialog of your desktop." } else { "Starting" }
+        if r.phase == "countdown" { txt(mut v, "left", what, 18.0, ui.FACE_SEMIBOLD, TEXT) } else { para(mut v, "what", what, 13.5, ui.FACE_REGULAR, MUTED, false) }
+        air(mut v, "a")
+        v.row("ways", ui.Box { align: .Center }) { mut v => btn(mut v, "cancel", "", "Cancel", Face {}, StudioMsg.Record(.Drop)) }
+        return
+    }
+    let t = r.take
+    let row = ui.Box { h: pt(30.0), gap: 6.0, align: .Center }
+    v.row("size", row) { mut v =>
+        option_name(mut v, "Maximum size")
+        for (lines, name) in [(1080u64, "1080p"), (1440u64, "1440p"), (2160u64, "4K")] { chip(mut v, name, name, t.lines == lines, take_with(TakeOptions { lines, ..t })) }
+    }
+    v.row("rate", row) { mut v =>
+        option_name(mut v, "Frame rate")
+        for fps in [30u64, 60u64] { chip(mut v, "f$fps", "$fps fps", t.fps == fps, take_with(TakeOptions { fps, ..t })) }
+    }
+    v.row("pointer", row) { mut v =>
+        option_name(mut v, "Pointer")
+        chip(mut v, "cursor", "Show cursor", t.cursor, take_with(TakeOptions { cursor: !t.cursor, ..t }))
+        if r.news.clicks { chip(mut v, "clicks", "Highlight clicks", t.clicks, take_with(TakeOptions { clicks: !t.clicks, ..t })) }
+    }
+    v.row("sound", row) { mut v =>
+        option_name(mut v, "Sound")
+        chip(mut v, "computer", "Computer sound", t.sound, take_with(TakeOptions { sound: !t.sound, ..t }))
+        chip(mut v, "microphone", "Microphone", t.microphone, take_with(TakeOptions { microphone: !t.microphone, ..t }))
+    }
+    v.row("delay", row) { mut v =>
+        option_name(mut v, "Countdown")
+        for (delay, name) in [(0u64, "Off"), (3u64, "3 sec"), (5u64, "5 sec")] { chip(mut v, name, name, t.delay == delay, take_with(TakeOptions { delay, ..t })) }
+    }
+    air(mut v, "a")
+    if r.phase == "looking" {
+        busy_row(mut v, "looking", "Looking for windows and displays", "")
+        return
+    }
+    if !r.news.note.is_empty() { para(mut v, "note", r.news.note, 12.5, ui.FACE_MEDIUM, TEXT, false) }
+    if r.news.picker {
+        para(mut v, "clicks", "This desktop does not tell apps about clicks, so they are not highlighted.", 12.5, ui.FACE_REGULAR, MUTED, false)
+    }
+    para(mut v, "about", "A full display can include notifications and other apps. Return to Crimson to stop.${if std.os.target() is .Linux { " Computer sound includes what Crimson plays." } else { "" }}", 12.5, ui.FACE_REGULAR, MUTED, false)
+    if r.news.picker {
+        v.row("ways", ui.Box { gap: 8.0, align: .Center }) { mut v => btn(mut v, "choose", "", "Choose Window or Display…", Face { tone: .Main }, StudioMsg.Record(.Take(""))) }
+    }
+    if r.news.sources.is_empty() { return }
+    v.scroll("sources", ui.Box { h: pt(std.f32.min(r.news.sources.len().to_f32() * 34.0 + 68.0, std.f32.max(120.0, s.h - 520.0))), gap: 4.0 }) { mut v =>
+        for i in 0..r.news.sources.len() {
+            let it = r.news.sources[i]
+            if i == 0 || it.display != r.news.sources[i - 1].display {
+                air(mut v, "a$i")
+                label(mut v, "l$i", if it.display { "Displays" } else { "Windows" })
+            }
+            v.row("s$i", ui.Box { h: pt(30.0), gap: 8.0, align: .Center }) { mut v =>
+                txt(mut v, "name", clipped(it.name, 44), 13.0, ui.FACE_MEDIUM, TEXT)
+                txt(mut v, "size", "${it.w} × ${it.h}", 12.0, ui.FACE_REGULAR, FAINT)
+                v.space()
+                btn(mut v, "take", "", "Record", Face { h: 26.0 }, StudioMsg.Record(.Take(it.id.clone())))
+            }
+        }
+    }
+}
+
+/// In the top bar while a recording runs.
+priv fn record_pill(s: Studio, mut v: ui.View<StudioMsg>) {
+    let r = s.recorder
+    if r.phase != "recording" && r.phase != "finishing" { return }
+    let st = v.style(ui.Style { bg: .Some(rgb(RAISED)), radius: 5.0, pad: ui.Insets { left: 11.0, top: 0.0, right: 5.0, bottom: 0.0, specified: true } })
+    v.row("recording", ui.Box { w: .Hug, h: pt(32.0), gap: 8.0, align: .Center, style: st }) { mut v =>
+        if r.phase == "finishing" {
+            ui.kit.spinner(mut v, "spin", 12.0, rgb(CRIMSON))
+            txt(mut v, "what", "Saving the recording", 12.5, ui.FACE_MEDIUM, TEXT)
+            v.spacer("end", pt(4.0), pt(1.0))
+        } else if r.doubt {
+            txt(mut v, "what", "Throw this take away?", 12.5, ui.FACE_MEDIUM, TEXT)
+            // This one is under the pointer after a click on the trash can.
+            btn(mut v, "keep", "", "Go on", Face { tone: .Quiet, h: 24.0 }, StudioMsg.Record(.Doubt(false)))
+            btn(mut v, "drop", "", "Discard", Face { h: 24.0 }, StudioMsg.Record(.Drop))
+        } else {
+            symbol(mut v, "dot", "record.circle", 12.0, CRIMSON)
+            txt(mut v, "time", elapsed_text((s.now - r.since) / 1_000_000_000), 12.5, ui.FACE_TABULAR_MONO, TEXT)
+            icon_btn(mut v, "discard", "Discard recording", "trash", 24.0, 12.0, false, StudioMsg.Record(.Doubt(true)))
+            btn(mut v, "stop", "", "Stop", Face { h: 24.0 }, StudioMsg.Tool("capture"))
+        }
+    }
+    v.spacer("recording_gap", pt(8.0), pt(1.0))
+}
+
+test "a recording is chosen in the sheet, counted down and shown in the bar" {
+    if std.os.target() is .MacOs { return }
+    let s = studio_fixture()
+    s.sheet = .Record
+    s.recorder = Recorder { phase: "looking" }
+    assert on_screen(s, [card_id().child("size").child("4K"), card_id().child("looking")]) && !on_screen(s, [card_id().child("sources")])
+    hear_recorder(mut s, r#"{"type":"recorder","phase":"choose","picker":false,"clicks":true,"sources":[{"id":"d:0","name":"Display 1","display":true,"w":2560,"h":1440},{"id":"w:1","name":"Mail","display":false,"w":800,"h":600}],"note":""}"#)
+    assert on_screen(s, [card_id().child("sources").child("s1").child("take"), card_id().child("pointer").child("clicks")])
+    // Nothing begins by itself, and what comes too late changes nothing.
+    hear_recorder(mut s, r#"{"type":"recorder","phase":"recording","left":0}"#)
+    assert s.recorder.phase == "choose" && s.sheet is .Record
+    s.recording = true
+    hear_recorder(mut s, r#"{"type":"recorder","phase":"countdown","left":3}"#)
+    assert s.recorder.left == 3 && on_screen(s, [card_id().child("left"), card_id().child("ways").child("cancel")])
+    // No microphone, say: the choices are still there.
+    recorder_done(mut s, true)
+    assert !s.recording && s.recorder.phase == "choose" && s.sheet is .Record
+    s.recording = true
+    hear_recorder(mut s, r#"{"type":"recorder","phase":"recording","left":0}"#)
+    let pill = ui.Id.root().child("frame").child("window").child("top").child("recording")
+    assert s.sheet is .None && on_screen(s, [pill.child("stop"), pill.child("discard")])
+    s.recorder.doubt = true
+    assert on_screen(s, [pill.child("drop"), pill.child("keep")])
+    recorder_done(mut s, false)
+    assert s.recorder.phase.is_empty() && !on_screen(s, [pill])
+    assert elapsed_text(59) == "0:59" && elapsed_text(754) == "12:34" && elapsed_text(3661) == "1:01:01"
+}
