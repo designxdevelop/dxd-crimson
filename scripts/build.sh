@@ -26,6 +26,11 @@ if [[ "$(uname)" == Darwin && ( ! bridges/speech/listen -nt bridges/speech/liste
     -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker macos/Listener.plist -o bridges/speech/listen
 fi
 
+if [[ "$(uname)" == Darwin && ! bridges/speech/whisper-cli -nt scripts/build-speech.py ]]; then
+  echo "==> Building the offline fallback for Words..."
+  python3 scripts/build-speech.py
+fi
+
 if [[ "$(uname)" == Darwin && ! -x bridges/ffmpeg/ffprobe ]]; then
   echo "==> Building FFmpeg -> bridges/ffmpeg (a few minutes, once)..."
   ./scripts/build-ffmpeg.sh

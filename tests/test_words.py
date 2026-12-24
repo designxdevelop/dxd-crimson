@@ -37,6 +37,7 @@ def main():
         length = lambda: sum(s["duration_ms"] for s in json.loads(file.read_text())["shots"])
 
         text = go("words", "talk", "--language", "en-US")
+        print("Local listener:", "Whisper" if "Whisper" in text else "Apple Speech")
         plain = text.lower()
         assert "welcome to the kitchen" in plain and "chocolate cake" in plain and " s)" in plain, text
         assert length() == ms and len(list((file.parent / "renders").glob("words-*.json"))) == 1
@@ -53,7 +54,14 @@ def main():
         # What is left really says it: written down again from the export.
         go("assemble", "talk")
         master = next((file.parent / "exports").glob("*.mp4"))
-        again = json.loads(subprocess.run([BINARY.parents[1] / "bridges/speech/listen", master, "en-US"], check=True, capture_output=True, text=True).stdout)
+        go("init", "check", "Check")
+        check = home / "w/projects/check/project.json"
+        copy = json.loads(check.read_text())
+        copy["shots"] = [{"id": "one", "name": "Export", "kind": "media", "video_path": str(master),
+                          "duration_ms": length(), "source_ms": length(), "status": "ready"}]
+        check.write_text(json.dumps(copy))
+        go("words", "check", "--language", "en-US")
+        again = json.loads(next((check.parent / "renders").glob("words-*.json")).read_text())
         said = " ".join(w[2] for w in again["words"]).lower()
         assert "welcome to the kitchen" in said and "cake" in said and "then we eat" in said and "weather" not in said and "terrible" not in said, said
         print("editing by the words works:", said)
