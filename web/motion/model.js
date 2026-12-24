@@ -549,7 +549,7 @@ const MotionModel = (() => {
     let spec = {};
     switch (kind) {
       case 'text': spec = { ...text, text: 'Your title', width: 78, height: 22, fontSize: 9 }; break;
-      case 'caption': spec = { ...text, text: 'Your caption', width: 75, height: 13, fontSize: 4.5, y: 84, highlight: accent }; break;
+      case 'caption': spec = { ...text, text: 'Your caption', width: 75, height: 13, fontSize: 4.5, y: 84, highlight: accent, hug: true, radius: 22 }; break;
       case 'callout': spec = { ...text, text: 'Take a closer look', width: 35, height: 11, fontSize: 4.2, background: accent }; break;
       case 'shape': case 'rect': case 'line': case 'arrow': case 'ellipse': case 'star': case 'path': {
         const shape = kind === 'shape' ? 'rect' : kind;

@@ -152,6 +152,13 @@ static void testText(void) {
         if (i == 2) assert(redL + redR + greenL + greenR == 0);
     }
     free(pixels);
+    // The box behind the words: all of the layer, or only what they need.
+    NSMutableDictionary *caption = [@{@"type":@"caption", @"text":@"Hi", @"fontSize":@17, @"width":@98, @"height":@60,
+        @"color":@"#fff", @"background":@"#00f"} mutableCopy];
+    near(pixel(layers(@[caption], 0), 30, 50).b, 1);
+    caption[@"hug"] = @YES;
+    near(pixel(layers(@[caption], 0), 30, 50).a, 0);
+    near(pixel(layers(@[caption], 0), 86, 50).b, 1);
 }
 
 static void testImages(NSString *directory) {

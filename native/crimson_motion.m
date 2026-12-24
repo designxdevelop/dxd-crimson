@@ -326,14 +326,31 @@ static NSFont *fontFor(NSDictionary *d, CGFloat size) {
     return [NSFont systemFontOfSize:size weight:trait];
 }
 
-static void drawPanel(CGContextRef ctx, CGSize size, NSDictionary *d) {
+/// The box behind a text: all of the layer, or with `hug` only as much as the lines need.
+static void drawPanel(CGContextRef ctx, CGSize size, NSDictionary *d, CTFrameRef frame, double em) {
     BOOL panel = ![d[@"type"] isEqual:@"text"];
-    double side = MIN(size.width, size.height);
+    CGRect box = bounds(size);
+    if (num(d[@"hug"], 0)) {
+        if (!frame) return;
+        NSArray *lines = (__bridge NSArray *)CTFrameGetLines(frame);
+        CGRect at = CGPathGetBoundingBox(CTFrameGetPath(frame)), text = CGRectNull;
+        for (NSUInteger i = 0; i < lines.count; i++) {
+            CTLineRef line = (__bridge CTLineRef)lines[i];
+            CGPoint o;
+            CGFloat up, down;
+            CTFrameGetLineOrigins(frame, CFRangeMake((CFIndex)i, 1), &o);
+            double w = CTLineGetTypographicBounds(line, &up, &down, NULL) - CTLineGetTrailingWhitespaceWidth(line);
+            text = CGRectUnion(text, CGRectMake(at.origin.x + o.x, at.origin.y + o.y - down, w, up + down));
+        }
+        if (CGRectIsNull(text)) return;
+        box = CGRectIntersection(CGRectInset(text, -em * .5, -em * .22), box);
+    }
+    double side = MIN(box.size.width, box.size.height);
     if (panel || str(d[@"background"]).length) {
         CGColorRef bg = newColor(d[@"background"], panel ? @"151518e6" : @"00000000");
         CGContextSetFillColorWithColor(ctx, bg);
         CGColorRelease(bg);
-        roundRect(ctx, bounds(size), side * percent(d[@"radius"], 10));
+        roundRect(ctx, box, side * percent(d[@"radius"], 10));
         CGContextFillPath(ctx);
     }
 }
@@ -412,8 +429,9 @@ static CTFrameRef newTextFrame(CGSize size, NSDictionary *d, double canvasHeight
 }
 
 static void drawText(CGContextRef ctx, CGSize size, NSDictionary *d, double canvasHeight) {
-    drawPanel(ctx, size, d);
-    CTFrameRef frame = newTextFrame(size, d, canvasHeight, NULL);
+    double em = 0;
+    CTFrameRef frame = newTextFrame(size, d, canvasHeight, &em);
+    drawPanel(ctx, size, d, frame, em);
     if (!frame) return;
     CGContextSetTextMatrix(ctx, CGAffineTransformIdentity);
     CTFrameDraw(frame, ctx);
@@ -662,7 +680,7 @@ static CIImage *animatedText(NSDictionary *d, NSDictionary *style, CGSize size, 
         double margin = limit(em * (1 + reach / 100) + (grow - 1) * (lines ? size.width : em), 0, 2 * MAX(size.width, canvasHeight));
         BOOL clip = num(animator[@"clip"], 0);
         image = bitmap(size, margin, 1, ^(CGContextRef ctx) {
-            drawPanel(ctx, size, style);
+            drawPanel(ctx, size, style, frame, em);
             drawParts(ctx, frame, part, poses, em, most, 0, clip);
         });
         for (int level = 1; level <= blurs && image; level++) {
@@ -683,7 +701,7 @@ static CIImage *artwork(NSDictionary *d, CGSize size, double canvasHeight, doubl
     NSMutableDictionary *style = [NSMutableDictionary dictionary];
     for (NSString *key in @[@"type", @"shape", @"color", @"stroke", @"strokeWidth", @"radius",
         @"points", @"closed", @"trim", @"background", @"text", @"font", @"fontSize", @"weight",
-        @"align", @"padding", @"tracking", @"activeWord", @"highlight", @"reveal"]) {
+        @"align", @"padding", @"tracking", @"activeWord", @"highlight", @"reveal", @"hug"]) {
         if (d[key]) style[key] = d[key];
     }
     NSArray *times = list(d[@"wordTimes"]);

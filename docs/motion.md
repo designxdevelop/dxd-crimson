@@ -77,7 +77,7 @@ Set `reverse` to true to play the selected motion backwards. These controls appl
 
 | Type | Properties and behavior |
 | --- | --- |
-| `text`, `caption`, `callout` | `text`, `font`, `weight` (100–900), `fontSize` (% canvas height), `align` (left, center, right), `tracking` (% em), `color`, `background`, `padding`, `radius`. Text wraps and shrinks to fit the box. Animate `reveal` from 0 to 100 for a typewriter effect. |
+| `text`, `caption`, `callout` | `text`, `font`, `weight` (100–900), `fontSize` (% canvas height), `align` (left, center, right), `tracking` (% em), `color`, `background`, `padding`, `radius`, `hug`. With `hug` the background is only as large as the words. Text wraps and shrinks to fit the box. Animate `reveal` from 0 to 100 for a typewriter effect. |
 | `shape` | `shape` can be `rect`, `ellipse`, `line`, `arrow`, `star` or `path`. `color` sets the fill. `stroke` and `strokeWidth` set the outline. `radius` rounds a rectangle's corners. |
 | `image` | `path` is a local image file in the project's assets. A logo keeps its aspect inside the layer's box by default. SVG artwork is rasterized for the target size. |
 | `video` | `path` is a local video file in the project's assets or renders. `trim_in_ms` is where it starts inside the file, `source_ms` how long the file is, `volume` its sound in percent (default 100). It fits, crops, masks, moves and animates like an image, and fills its box by default. |

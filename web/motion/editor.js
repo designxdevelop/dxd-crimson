@@ -1106,6 +1106,7 @@
     const automatic = Boolean(obj.wordTimes?.length) && !Number.isFinite(obj.activeWord) && !M.keys(obj, 'activeWord').length;
     return fold('Words and box',
       rows(['padding', 'radius', 'reveal', 'activeWord']),
+      check('Box fits the words', obj.hug, v => modify('hug', v)),
       color('Highlight', 'highlight', '#ff2e4c'),
       check('Highlight each word', automatic, enabled => {
         const words = (obj.text || '').match(/\S+/g) || [];
