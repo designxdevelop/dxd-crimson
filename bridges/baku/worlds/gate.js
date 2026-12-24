@@ -1,3 +1,4 @@
+// A dusk sea and a stone gate as tall as a house. The next clip plays behind it, and the camera flies through.
 import { Stage } from './stage.js';
 
 const s = new Stage(PARAMS, { exposure: -0.15, contrast: 1.2 });
@@ -12,7 +13,7 @@ const rocks = [[-15.5, G - 5, 7, 8, 7], [14.5, G - 7, 6, 5, 5], [18, G + 3, 9, 8
 let i = 10;
 for (const [x, y, w, d, h] of rocks) await s.stone('Rock', [w, d, h], [x, y, h * 0.02], { seed: ++i, wear: 1.5, round: 0.8, turn: i, step: 0.13 });
 await s.sea({ swell: 1.4, wind: 10, foam: 0.12, along: G });
-s.opening('Way through', { width: W + 2, height: H + 3, at: [0, G + 2.6, H / 2], path: PARAMS.image_path, start: PARAMS.clip_start || 1, frames: PARAMS.clip_frames || 1 });
+s.opening('Way through', { width: W + 2, height: H + 3, at: [0, G + 2.6, H / 2] });
 s.birds({ count: 26, from: [-34, G - 22, 25], to: [38, G - 4, 36], spread: 18 });
 s.fly([[-13, -4, 2.8], [-7, 34, 2.1], [-1.5, 78, 2.2], [0, G + 1.7, 2.7]], { look: [[1, 90, 13], [1, G, 10], [0, G + 24, 3.5], [0, G + 52, -1.6]], pace: [1.35, 0.4], lens: 24, shake: 0.6 });
 s.lens({ bloom: 0.25, threshold: 1.6, fringe: 0.004 });

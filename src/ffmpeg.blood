@@ -260,6 +260,34 @@ pub fn ffmpeg_animate_image(
     "Animated still ($image_path) with ${shot.camera_motion} -> $out_path"
 }
 
+/// A rendered sequence as a clip. Dark skies need their grain, or they fall into bands: less compression than elsewhere.
+pub fn ffmpeg_from_frames(dir: str, fps: u64, frames: u64, words: str, w: u64, h: u64, out_path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    let args: Vec<str> = ["-framerate", "$fps", "-i", std.path.join(dir, "frame_%04d.png"), "-f", "lavfi", "-i", SILENCE]
+    let chain = "[0:v]format=gbrp"
+    if !words.is_empty() {
+        args.append_cloned(["-i", words.clone()])
+        chain = "[2:v]scale=$w:$h[words];[0:v][words]overlay=0:0:format=auto"
+    }
+    args.append_cloned(["-filter_complex", "$chain,$TO_709$SAY_709[v]", "-map", "[v]", "-map", "1:a", "-t", secs(frames_to_ms(frames, fps)),
+        "-c:v", "libx264", "-preset", "medium", "-crf", "13", "-g", "15",
+        "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart"])
+    run_ffmpeg(args, out_path, 600, true)?
+}
+
+/// The film that is seen through the opening of a world, as the one file Blender takes: every picture whole, in the size
+/// and speed of the render. When the world ends, it is as far as the cut: `(start, frames)` is the frame of the world it
+/// starts at and how many there are. Before that its first picture stands still.
+pub fn ffmpeg_film_behind(next: Shot, w: u64, h: u64, fps: u64, world_frames: u64, out_path: str) -> (u64, u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    let lead = std.num.min(ms_to_nearest_frame(next.trim_in_ms, fps), world_frames)
+    let n = std.num.max(1u64, lead)
+    // Up the way the export does it, so that nothing gets sharper or softer on the cut.
+    let fill = "scale=$w:$h:force_original_aspect_ratio=increase:flags=bilinear+accurate_rnd+full_chroma_int,crop=$w:$h"
+    run_ffmpeg(["-i", next.video_path.clone(), "-an", "-vf", "trim=start=${secs(next.trim_in_ms - std.num.min(next.trim_in_ms, frames_to_ms(lead, fps)))},setpts=PTS-STARTPTS,fps=$fps,$fill,format=gbrp",
+        "-frames:v", "$n", "-c:v", "ffv1", "-level", "3", "-g", "1"], out_path, 600, true)?
+    (world_frames + 1 - lead, n)
+}
+
 @derive(std.Json)
 priv struct ProbeDisposition { pub attached_pic: u64 = 0 }
 
@@ -568,7 +596,8 @@ pub fn export_media(
         if frames == 0 { continue }
         let path = s.video_path.clone()
         let temp = std.path.join(renders, "${s.id}-delivery-$stamp")
-        let generated = s.kind == "title_card" || s.kind == "website" || s.kind == "baku_3d" || s.kind == "blender_3d"
+        // A world is treated as footage: an hour of rendering is no price for another shape.
+        let generated = s.kind == "title_card" || s.kind == "website" || (s.kind == "baku_3d" && !is_world(s)) || s.kind == "blender_3d"
         let photo = !s.image_path.is_empty() && (s.kind == "media" || s.kind == "gemini_image")
         let use_original = photo && s.motion.len() > 0 && s.headline.is_empty() && s.subheadline.is_empty()
         if photo && (use_original || redraw) && !d.graphics_only { require_picture(s)? }
@@ -577,7 +606,7 @@ pub fn export_media(
         } else if use_original {
             path = s.image_path.clone()
         } else if redraw && generated && !path.is_empty() && d.quality != "draft" {
-            let (rendered, _) = render_shot_media(root, repo_root, target, s, false)?
+            let (rendered, _) = render_shot_media(root, repo_root, target, s, false, |_| {})?
             path = rendered.video_path.clone()
             if path != s.video_path && path.starts_with("$renders/") { made.push(path.clone()) }
         } else if (photo && redraw) || path.is_empty() || !(std.sys.Fs.exists(path) ?? false) {

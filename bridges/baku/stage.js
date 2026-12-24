@@ -206,14 +206,13 @@ export class Stage {
     return mat;
   }
 
-  /** The sea out to the horizon. swell: metres; wind: m/s; along: how far the camera travels over it. */
-  async sea({ swell = 0.9, wind = 9, choppy = 1.1, foam = 0.12, color = '#04161c', crest = '#1d6a6a', from = -12, along = 90, size = 140, seed = 1, speed = 1, rough = 0.09, fine = 0.11 } = {}) {
-    // Points stand close together where the camera passes and thin out towards the horizon.
+  /** A flat ground out to the horizon. Points stand close together where the camera passes and thin out behind that. */
+  async ground(name, { from, along, fine, deep = 1.022, wide = 1.0145, reach = 9000, side = 7000 }) {
     const ys = [];
-    for (let y = from; y < along + 14; y += fine) ys.push(y);
-    for (let y = along + 14, d = fine; y < 9000; d *= 1.022) ys.push((y += d));
+    for (let y = from; y < along; y += fine) ys.push(y);
+    for (let y = along, d = fine; y < reach; d *= deep) ys.push((y += d));
     const half = [];
-    for (let x = 0, d = fine * 0.9; x < 7000; d *= 1.0145) { half.push(x); x += d; }
+    for (let x = 0, d = fine * 0.9; x < side; d *= wide) { half.push(x); x += d; }
     const xs = [...half.slice(1).reverse().map((x) => -x), ...half];
     const W = xs.length;
     const H = ys.length;
@@ -221,10 +220,174 @@ export class Stage {
     for (let j = 0, i = 0; j < H; j++) for (let k = 0; k < W; k++) { at[i++] = xs[k]; at[i++] = ys[j]; at[i++] = 0; }
     const face = new Int32Array((W - 1) * (H - 1) * 4);
     for (let j = 0, i = 0; j < H - 1; j++) for (let k = 0; k < W - 1; k++) { const a = j * W + k; face[i++] = a; face[i++] = a + 1; face[i++] = a + W + 1; face[i++] = a + W; }
-    const ob = this.link('Sea', D.meshes.new('Sea'));
+    const ob = this.link(name, D.meshes.new(name));
     await ba.bulk.mesh_upload({ object: ob.name, positions: at, face_vertices: face, face_sizes: new Int32Array((W - 1) * (H - 1)).fill(4), smooth: true });
+    return ob;
+  }
+
+  /**
+   * Land out to the horizon. kind: 'dunes' (sand with sharp crests; scale: metres from crest to crest, turn: where the
+   * wind comes from) or 'peaks' (an alpine valley ahead, 12 km long, with the highest summit at its end; seed 1 to 4 are
+   * four different views, snow: 0 to 1, lake: metres of water in the valley). height: metres from the lowest to the
+   * highest. Ask level(x, y) how high it is somewhere and valley(y) where the valley's middle lies, and
+   * fly({ above: true }) counts from the ground.
+   */
+  async land({ kind = 'dunes', height, scale, seed = 1, color, turn = 0.5, snow = 0.5, lake = 0, from = -30, along = 160, fine = 0.3 } = {}) {
+    const dunes = kind === 'dunes';
+    if (!dunes && kind !== 'peaks') throw new Error(`Unknown land "${kind}": dunes or peaks`);
+    const tall = height ?? (dunes ? 15 : 2900);
+    if (this.P.draft) fine *= 2;
+    const ob = await this.ground('Land', dunes ? { from, along, fine, deep: 1.012, wide: 1.009, reach: 7000, side: 5000 } : { from: from - 40, along, fine: Math.max(fine, 1.6), deep: 1.0055, wide: 1.007, reach: 15000, side: 8800 });
+    const tree = D.node_groups.new('Land', 'GeometryNodeTree');
+    tree.interface.new_socket({ name: 'Geometry', in_out: 'INPUT', socket_type: 'NodeSocketGeometry' });
+    tree.interface.new_socket({ name: 'Geometry', in_out: 'OUTPUT', socket_type: 'NodeSocketGeometry' });
+    const g = nodes(tree);
+    const flat = tree.nodes.new('NodeGroupInput').outputs[0];
+    const lift = (geometry, z) => g.n('GeometryNodeSetPosition', { Geometry: geometry, Offset: g.n('CombineXYZ', { Z: z }).outputs[0] }).outputs[0];
+    const done = dunes ? lift(flat, this.dunes(g, seed, scale ?? 95, turn, tall)) : this.peaks(g, flat, lift, seed, tall, lake);
+    g.link(done, tree.nodes.new('NodeGroupOutput').inputs[0]);
+    ob.modifiers.new('Land', 'NODES').node_group = tree;
+    ob.data.materials.append(dunes ? this.sand(color || '#c08a52', turn) : this.rocky(color || '#57524b', tall, snow));
+    this.land_ = ob;
+    return ob;
+  }
+
+  /** The wind pushes sand up a long slope until it falls down a short, steep one. The line between them wanders. */
+  dunes(g, seed, far, turn, tall) {
+    const spot = g.vec('ADD', g.n('GeometryNodeInputPosition').outputs[0], [seed * 531.7, seed * 217.3, 0]);
+    const noise = (size, inputs = {}) => g.n('TexNoise', { Vector: spot, Scale: 1 / size, Detail: 3, Roughness: 0.5, ...inputs }).outputs[0];
+    const ridge = (length, angle, wander, other) => {
+      const run = g.math('DIVIDE', g.vec('DOT_PRODUCT', spot, [Math.cos(angle), Math.sin(angle), 0]), length);
+      const bend = g.math('MULTIPLY', g.math('SUBTRACT', noise(length * 2.1, { Detail: 2, Vector: g.vec('ADD', spot, [other * 91, 0, 0]) }), 0.5), wander);
+      const part = g.math('FRACT', g.math('ADD', run, bend));
+      return g.math('MINIMUM', g.range(part, 0, 0.72, 0, 1, true), g.range(part, 0.72, 1, 1, 0));
+    };
+    const lift = g.range(noise(far * 2.7, { Detail: 1 }), 0.3, 0.7, 0.3, 1, true);
+    const big = g.math('MULTIPLY', ridge(far, turn, 2.6, 1), g.math('MULTIPLY', lift, tall));
+    const small = g.math('MULTIPLY', ridge(far / 4.3, turn + 0.5, 2.1, 2), g.math('MULTIPLY', g.range(noise(far * 0.8, { Detail: 1 }), 0.42, 0.7, 0, 1, true), tall / 9));
+    const base = g.math('MULTIPLY', g.math('SUBTRACT', noise(far * 5, { Detail: 2 }), 0.5), tall * 1.6);
+    return g.math('ADD', g.math('ADD', big, small), base);
+  }
+
+  /** Mountains from a height map that rivers and rockslides made (scripts/build-mountains.mjs), 20.48 km wide. */
+  peaks(g, flat, lift, seed, tall, lake) {
+    const map = D.images.load(`${this.P.kit}/mountains.png`);
+    map.colorspace_settings.name = 'Non-Color';
+    const mirror = seed % 2 ? 1 : -1;
+    const back = Math.floor((seed - 1) / 2) % 2; // the valley the other way round
+    const side = 20480;
+    this.valley_ = (y) => {
+      const m = Math.min(14.999, Math.max(0, (back ? 12500 - y : 6000 + y) / 1000));
+      const k = Math.floor(m);
+      return mirror * (back ? -1 : 1) * (VALLEY[k] + (VALLEY[k + 1] - VALLEY[k]) * (m - k));
+    };
+    const shift = this.valley_(0);
+    const at = g.n('GeometryNodeInputPosition').outputs[0];
+    const wild = g.vec('SCALE', g.vec('SUBTRACT', g.n('TexNoise', { Vector: at, Scale: 1 / 170, Detail: 3 }).outputs.get('Color'), [0.5, 0.5, 0.5]), undefined, 60);
+    const spot = g.vec('ADD', at, wild);
+    const height = (dx, dy) => {
+      const turn = back ? -1 : 1;
+      const uv = g.vec('ADD', g.vec('MULTIPLY', g.vec('ADD', spot, [dx + shift, dy, 0]), [(mirror * turn) / side, turn / side, 0]), [0.5, (back ? 12500 : 6000) / side, 0]);
+      const image = g.n('GeometryNodeImageTexture', { Vector: uv }, { interpolation: 'Cubic', extension: 'EXTEND' });
+      image.inputs.get('Image').default_value = map;
+      return g.math('MULTIPLY', g.n('SeparateXYZ', { Vector: image.outputs[0] }).outputs[0], tall / 0.99);
+    };
+    const here = height(0, 0);
+    const around = [[95, 0], [-95, 0], [0, 95], [0, -95]].map(([x, y]) => height(x, y)).reduce((a, b) => g.math('ADD', a, b));
+    const hollow = g.math('SUBTRACT', g.math('DIVIDE', around, 4), here); // metres below what lies around it: gullies
+    const keep = g.n('GeometryNodeStoreNamedAttribute', { Geometry: lift(flat, lake ? g.math('SUBTRACT', here, lake) : here), Name: 'hollow', Value: hollow }, { data_type: 'FLOAT', domain: 'POINT' }).outputs[0];
+    // Broken rock on what is steep.
+    const now = g.n('GeometryNodeInputPosition').outputs[0];
+    const normal = g.n('GeometryNodeInputNormal').outputs[0];
+    const up = g.n('SeparateXYZ', { Vector: normal }).outputs.get('Z');
+    const crag = g.n('TexNoise', { Vector: now, Scale: 1 / 120, Detail: 8, Roughness: 0.56, Lacunarity: 2.1, Offset: 0.9, Gain: 1.5 }, { noise_type: 'RIDGED_MULTIFRACTAL', normalize: true }).outputs[0];
+    const by = g.math('MULTIPLY', g.math('SUBTRACT', crag, 0.4), g.range(up, 0.86, 0.55, 0.3, 13, true));
+    return g.n('GeometryNodeSetPosition', { Geometry: keep, Offset: g.vec('SCALE', normal, undefined, by) }).outputs[0];
+  }
+
+  /** Where the middle of the valley lies at a distance y, for land({ kind: 'peaks' }). */
+  valley(y) {
+    return this.valley_ ? this.valley_(y) - this.valley_(0) : 0;
+  }
+
+  /** Sand in the wind's own ripples. */
+  sand(color, turn = 0.5) {
+    return this.material('Sand', (g) => {
+      const where = g.n('NewGeometry').outputs.get('Position');
+      const far = g.n('CameraData').outputs.get('View Distance');
+      const base = hex(color);
+      const by = (k, blue = 1) => [base[0] * k, base[1] * k, base[2] * k * blue, 1];
+      const patch = g.n('TexNoise', { Vector: where, Scale: 0.045, Detail: 6, Roughness: 0.6 }).outputs[0];
+      const grain = g.n('TexNoise', { Vector: where, Scale: 210, Detail: 2, Roughness: 0.7 }).outputs[0];
+      const bent = g.vec('ADD', where, g.vec('SCALE', g.n('TexNoise', { Vector: where, Scale: 0.9, Detail: 3 }).outputs.get('Color'), undefined, 0.5));
+      const across = g.n('Mapping', { Vector: bent, Rotation: [0, 0, -turn] }).outputs[0];
+      const ripple = g.n('TexWave', { Vector: across, Scale: 2.1, Distortion: 2.2, Detail: 2, 'Detail Scale': 1.4, 'Detail Roughness': 0.55 }, { wave_type: 'BANDS', bands_direction: 'X', wave_profile: 'SIN' }).outputs.get('Fac');
+      const wide = g.n('TexWave', { Vector: across, Scale: 0.19, Distortion: 3, Detail: 2, 'Detail Scale': 0.9 }, { wave_type: 'BANDS', bands_direction: 'X' }).outputs.get('Fac');
+      const near = g.range(far, 4, 42, 1, 0, true);
+      const low = g.n('Bump', { Strength: g.math('MULTIPLY', g.range(far, 20, 220, 1, 0.15), 0.35), Distance: 0.12, Height: wide }).outputs[0];
+      const fine = g.n('Bump', { Strength: g.math('MULTIPLY', near, 0.75), Distance: 0.022, Height: ripple, Normal: low }).outputs[0];
+      const speck = g.n('Bump', { Strength: g.math('MULTIPLY', g.range(far, 0.5, 9, 1, 0), 0.5), Distance: 0.0016, Height: grain, Normal: fine }).outputs[0];
+      let tone = g.mix(g.range(patch, 0.3, 0.7), by(0.82, 0.92), by(1.12, 1.05));
+      tone = g.mix(g.math('MULTIPLY', near, g.range(ripple, 0.2, 0.8, 0.28, 0)), tone, by(0.5, 0.9)); // dark, heavy grains lie between the ripples
+      tone = g.mix(g.math('MULTIPLY', g.range(far, 0.5, 14, 0.5, 0), g.range(grain, 0.45, 0.62)), tone, by(1.7, 1.25));
+      return { 'Base Color': tone, Roughness: 0.92, 'Specular IOR Level': 0.22, 'Sheen Weight': 0.12, 'Sheen Roughness': 0.6, 'Sheen Tint': by(1.5), Normal: speck };
+    });
+  }
+
+  /** Bare rock, scree below it, meadows and woods in the valley, and snow wherever it can lie. */
+  rocky(color, tall, snow) {
+    return this.material('Mountain', (g) => {
+      const geo = g.n('NewGeometry').outputs;
+      const where = geo.get('Position');
+      const z = g.math('DIVIDE', g.n('SeparateXYZ', { Vector: where }).outputs.get('Z'), tall);
+      const up = g.n('SeparateXYZ', { Vector: geo.get('Normal') }).outputs.get('Z');
+      const hollow = g.n('Attribute', {}, { attribute_name: 'hollow' }).outputs.get('Fac');
+      const base = hex(color);
+      const by = (k, blue = 1) => [base[0] * k, base[1] * k, base[2] * k * blue, 1];
+      const noise = (size, detail, rough = 0.6, more = {}) => g.n('TexNoise', { Vector: where, Scale: 1 / size, Detail: detail, Roughness: rough, ...more }).outputs[0];
+      const grain = noise(38, 14, 0.7);
+      const large = noise(620, 6);
+      const rock = g.mix(g.range(grain, 0.36, 0.64, 0, 1, true), by(0.42, 1.06), g.mix(g.range(large, 0.35, 0.65, 0, 1, true), by(1.15), by(1.6, 0.9)));
+      const scree = g.mix(g.range(noise(7, 5), 0.3, 0.7), by(1.0, 1.04), by(1.75, 1));
+      const wood = noise(16, 6, 0.75);
+      const grass = g.mix(g.range(noise(120, 10, 0.65), 0.35, 0.65, 0, 1, true), [0.042, 0.05, 0.016, 1], [0.13, 0.115, 0.045, 1]);
+      const trees = g.mix(g.range(wood, 0.38, 0.62, 0, 1, true), [0.004, 0.0075, 0.0035, 1], [0.022, 0.034, 0.014, 1]);
+      const rough = g.math('MULTIPLY', g.math('SUBTRACT', large, 0.5), 0.35);
+      const steep = g.range(up, 0.62, 0.74, 1, 0, true);
+      const gully = g.range(hollow, -6, 16, 0, 1, true);
+      const green = g.range(g.math('ADD', z, rough), 0.3, 0.42, 1, 0, true);
+      const wooded = g.math('MULTIPLY', g.math('MULTIPLY', g.range(g.math('ADD', z, rough), 0.2, 0.26, 1, 0, true), g.range(up, 0.6, 0.68, 0, 1, true)), g.math('MULTIPLY', g.range(noise(330, 7), 0.44, 0.5, 0, 1, true), g.range(up, 0.985, 0.965, 0, 1, true)));
+      let tone = g.mix(steep, g.mix(green, scree, grass), rock);
+      tone = g.mix(g.math('MULTIPLY', gully, g.range(up, 0.55, 0.7, 0, 0.75, true)), tone, scree); // rubble fills the gullies
+      tone = g.mix(wooded, tone, trees);
+      const line = 1 - snow;
+      const high = g.math('ADD', g.math('ADD', z, rough), g.math('MULTIPLY', gully, 0.16));
+      const lies = snow > 0 ? g.math('MULTIPLY', g.range(high, line - 0.12, line + 0.12, 0, 1, true), g.range(g.math('ADD', g.math('ADD', up, g.math('MULTIPLY', gully, 0.12)), g.math('MULTIPLY', g.math('SUBTRACT', grain, 0.5), 0.55)), 0.6, 0.72, 0, 1, true)) : 0;
+      const stones = g.n('Bump', { Strength: 0.55, Distance: 5, Height: grain }).outputs[0];
+      return {
+        'Base Color': g.mix(lies, tone, [0.8, 0.84, 0.9, 1]),
+        Roughness: g.range(lies, 0, 1, 0.92, 0.55),
+        'Specular IOR Level': 0.25,
+        Normal: g.n('Bump', { Strength: g.math('MULTIPLY', wooded, 0.9), Distance: 9, Height: wood, Normal: stones }).outputs[0],
+      };
+    });
+  }
+
+  /** How high the land is at a place. The sea counts with its highest waves. */
+  level(x, y) {
+    const sea = this.water ?? -Infinity;
+    if (!this.land_) return Number.isFinite(sea) ? sea : 0;
+    if (!this.graph) { C.view_layer.update(); this.graph = C.evaluated_depsgraph_get(); }
+    const [hit, at] = this.land_.evaluated_get(this.graph).ray_cast([x, y, 20000], [0, 0, -1]);
+    return Math.max(hit ? at[2] : 0, sea);
+  }
+
+  /** The sea out to the horizon. swell: metres; wind: m/s; along: how far the camera travels over it. */
+  async sea({ swell = 0.9, wind = 9, choppy = 1.1, foam = 0.12, color = '#04161c', crest = '#1d6a6a', from = -12, along = 90, seed = 1, speed = 1, rough = 0.09, fine = 0.11 } = {}) {
+    if (this.P.draft) fine *= 2.2;
+    const ob = await this.ground('Sea', { from, along: along + 14, fine });
     this.waves(ob, { swell, wind, choppy, foam, seed, speed });
-    this.level = swell * 0.6;
+    this.water = swell * 0.6;
     ob.cycles.use_deform_motion = false; // the camera is what blurs; a second sea for every frame costs too much
     const deep = hex(color);
     const glow = hex(crest);
@@ -236,13 +399,14 @@ export class Stage {
       drive(tide.outputs[0], `frame*${0.35 / this.P.fps}`);
       const ripple = (scale, detail) => g.n('TexNoise', { Vector: where, W: tide.outputs[0], Scale: scale, Detail: detail, Roughness: 0.62, Distortion: 0.4 }, { noise_dimensions: '4D' }).outputs[0];
       // Ripples finer than the waves. They fade out with distance, where they would only be noise.
-      const near = g.range(far, 6, 220, 1, 0.25);
+      const near = g.math('MULTIPLY', g.range(far, 6, 220, 1, 0.25), Math.min(1, 0.12 + wind / 8));
       const small = g.n('Bump', { Strength: g.math('MULTIPLY', near, 0.5), Distance: 0.05, Height: ripple(6.5, 8) }).outputs[0];
       const middle = g.n('Bump', { Strength: g.math('MULTIPLY', near, 0.5), Distance: 0.16, Height: ripple(1.9, 3), Normal: small }).outputs[0];
-      const normal = g.n('Bump', { Strength: 0.35, Distance: 0.5, Height: ripple(0.35, 3), Normal: middle }).outputs[0];
+      const normal = g.n('Bump', { Strength: 0.35 * Math.min(1, 0.12 + wind / 8), Distance: 0.5, Height: ripple(0.35, 3), Normal: middle }).outputs[0];
       // Wind turns the sea into millions of small mirrors. Far out one pixel holds thousands of them: together they are
       // a rough surface, and that is what makes the wide path of light under a low sun.
-      const mirrors = Math.min(0.5, 0.22 + wind * 0.02);
+      const mirrors = 0.42 * (1 - Math.exp(-((wind / 5) ** 2)));
+      rough = Math.min(rough, mirrors);
       const inputs = {
         'Base Color': g.mix(g.range(height, swell * 0.2, swell * 1.5, 0, 1, true), deep, glow),
         Roughness: g.math('POWER', g.range(far, 0, 240, rough ** 3, mirrors ** 3), 1 / 3),
@@ -352,8 +516,8 @@ export class Stage {
     return ob;
   }
 
-  /** A hewn block of stone: worn edges, dents and layers you can see from close by. It is dark and wet at the foot. */
-  async stone(name, size, at, { color = '#4b4641', wear = 0.35, seed = 1, tide = 0, step = 0.16, turn = 0, round: worn = 0.16 } = {}) {
+  /** Weathered stone. tide: the height up to which it is wet, or null. */
+  rockOf(color = '#4b4641', tide = null) {
     if (!this.rock) this.rock = new Map();
     const key = `${color}|${tide}`;
     if (!this.rock.has(key)) this.rock.set(key, this.material('Stone', (g) => {
@@ -368,9 +532,10 @@ export class Stage {
       const by = (k) => [base[0] * k, base[1] * k, base[2] * k, 1];
       let tone = g.mix(g.range(layers, 0.35, 0.65, 0, 1, true), by(0.55), by(1.25));
       tone = g.mix(g.range(runs, 0.5, 0.72, 0, 0.75, true), tone, by(0.22));
-      tone = g.mix(g.range(cracks, 0, 0.03, 0.7, 0, true), tone, by(0.12));
+      const split = g.math('MULTIPLY', g.range(cracks, 0, 0.018, 0.65, 0, true), g.range(grain, 0.47, 0.6, 0, 1, true));
+      tone = g.mix(split, tone, by(0.14));
       if (tide !== null) tone = g.mix(wet, tone, by(0.16));
-      const height = g.math('ADD', g.math('MULTIPLY', grain, 0.7), g.math('MULTIPLY', g.range(cracks, 0, 0.05), 0.3));
+      const height = g.math('ADD', g.math('MULTIPLY', grain, 0.7), g.math('MULTIPLY', split, -0.25));
       return {
         'Base Color': tone,
         Roughness: tide === null ? 0.85 : g.range(wet, 0, 1, 0.82, 0.24),
@@ -378,6 +543,12 @@ export class Stage {
         Normal: g.n('Bump', { Strength: 0.55, Distance: 0.12, Height: height }).outputs[0],
       };
     }));
+    return this.rock.get(key);
+  }
+
+  /** A hewn block of stone: worn edges, dents and layers you can see from close by. It is dark and wet at the foot. */
+  async stone(name, size, at, { color = '#4b4641', wear = 0.35, seed = 1, tide = 0, step = 0.16, turn = 0, round: worn = 0.16 } = {}) {
+    const mat = this.rockOf(color, tide);
     const [x, y, z] = size;
     const n = [x, y, z].map((v) => Math.max(2, Math.round(v / step)));
     const verts = [];
@@ -398,9 +569,9 @@ export class Stage {
         faces.push(...(flip > 0 ? [a, a + 1, a + row + 1, a + row] : [a, a + row, a + row + 1, a + 1]));
       }
     }
-    const ob = this.link(name, D.meshes.new(name), this.rock.get(key));
+    const ob = this.link(name, D.meshes.new(name), mat);
     await ba.bulk.mesh_upload({ object: ob.name, positions: new Float32Array(verts), face_vertices: new Int32Array(faces), face_sizes: new Int32Array(faces.length / 4).fill(4), smooth: true });
-    if (!ob.data.materials.length) ob.data.materials.append(this.rock.get(key));
+    if (!ob.data.materials.length) ob.data.materials.append(mat);
     ob.location = at;
     ob.rotation_euler = [0, 0, turn];
     const tree = D.node_groups.new('Wear', 'GeometryNodeTree');
@@ -422,6 +593,240 @@ export class Stage {
     const moved = g.vec('ADD', soft, g.vec('SCALE', out, undefined, dent));
     g.link(g.n('GeometryNodeSetPosition', { Geometry: weld, Position: moved }).outputs[0], tree.nodes.new('NodeGroupOutput').inputs[0]);
     ob.modifiers.new('Wear', 'NODES').node_group = tree;
+    return ob;
+  }
+
+  /** A look for box(), slab(), letters() and liquid(): 'chrome', 'gold', 'glass', 'black', 'stone', 'light' or a colour such as '#8d0f1c'. */
+  finish(look = 'chrome', { shimmer = 0 } = {}) {
+    if (look && look.name) return look;
+    if (look === 'stone') return this.rockOf();
+    if (look === 'light') {
+      const mat = D.materials.new('Light');
+      const g = nodes(mat.node_tree);
+      this.air(g, g.n('Emission', { Color: hex(this.P.primary_color), Strength: 6 }).outputs[0]);
+      return mat;
+    }
+    const kinds = {
+      chrome: { 'Base Color': [0.93, 0.94, 0.95, 1], Metallic: 1, Roughness: 0.035 },
+      gold: { 'Base Color': [1, 0.68, 0.28, 1], Metallic: 1, Roughness: 0.12 },
+      glass: { 'Base Color': [0.97, 0.99, 1, 1], Roughness: 0, IOR: 1.45, 'Transmission Weight': 1 },
+      black: { 'Base Color': [0.004, 0.004, 0.005, 1], Roughness: 0.06, 'Specular IOR Level': 0.6 },
+    };
+    const set = kinds[look] || { 'Base Color': hex(look), Roughness: 0.07, 'Specular IOR Level': 0.6, 'Coat Weight': 1, 'Coat Roughness': 0.02 };
+    return this.material(`Finish ${look}`, (g) => {
+      const inputs = { ...set };
+      if (shimmer) {
+        const tide = g.n('Value');
+        drive(tide.outputs[0], `frame*${0.3 / this.P.fps}`);
+        const flow = g.n('TexNoise', { Vector: g.n('TexCoord').outputs.get('Object'), W: tide.outputs[0], Scale: 0.9, Detail: 2, Roughness: 0.4 }, { noise_dimensions: '4D' }).outputs[0];
+        inputs.Normal = g.n('Bump', { Strength: 0.35 * shimmer, Distance: 0.5, Height: flow }).outputs[0];
+      }
+      return inputs;
+    });
+  }
+
+  /** Something that should not be here: a tall slab, smooth as glass. look: see finish(). */
+  slab(name, size, at, { look = 'black', turn = 0, bevel = 0.03 } = {}) {
+    const ob = this.box(name, size, at, this.finish(look), bevel);
+    ob.rotation_euler = [0, 0, turn];
+    return ob;
+  }
+
+  /** A picture as a huge, thin screen that shines by itself: the clip's own picture unless you name a path. at: the middle of its foot. */
+  screen({ width = 16, at = [0, 40, 0], turn = 0, path = this.P.image_path, bright = 1.2 } = {}) {
+    if (!path) throw new Error('screen() needs a picture: this clip has none, so name a path');
+    const image = D.images.load(path);
+    const height = (width * image.size[1]) / image.size[0];
+    const back = this.slab('Screen', [width + 0.3, 0.3, height + 0.3], [at[0] + 0.16 * -Math.sin(turn), at[1] + 0.16 * Math.cos(turn), at[2] + height / 2], { look: 'black', turn });
+    const mat = D.materials.new('Picture');
+    const g = nodes(mat.node_tree);
+    const seen = g.n('TexImage', { Vector: g.n('TexCoord').outputs.get('UV') }, { image, extension: 'EXTEND' }).outputs.get('Color');
+    this.air(g, g.n('Emission', { Color: seen, Strength: bright * 2 ** -this.exposure }).outputs[0]);
+    const mesh = D.meshes.new('Picture');
+    mesh.from_pydata([[-width / 2, 0, 0], [width / 2, 0, 0], [width / 2, 0, height], [-width / 2, 0, height]], [], [[0, 1, 2, 3]]);
+    const uv = mesh.uv_layers.new();
+    [[0, 0], [1, 0], [1, 1], [0, 1]].forEach((p, i) => { uv.data[i].uv = p; });
+    mesh.update();
+    const ob = this.link('Picture', mesh, mat);
+    ob.location = at;
+    ob.rotation_euler = [0, 0, turn];
+    return [ob, back];
+  }
+
+  /** Columns of worn stone at spots [x, y, z] of their feet. */
+  async columns(spots, { height = 16, radius = 1.05, color = '#8a7f70', wear = 0.5, broken = [], seed = 3 } = {}) {
+    const mat = this.rockOf(color, null);
+    const around = 96;
+    // From the foot up: [height, radius], as parts of the column's own.
+    const outline = [[0, 1.45], [0.022, 1.45], [0.024, 1.36], [0.034, 1.42], [0.044, 1.3], [0.05, 1.12], [0.056, 1.0]];
+    for (let i = 1; i <= 60; i++) outline.push([0.056 + (0.874 * i) / 60, 1 - 0.14 * (i / 60) ** 1.7]);
+    outline.push([0.936, 0.9], [0.944, 0.98], [0.958, 1.22], [0.968, 1.36], [0.97, 1.5], [1, 1.5]);
+    const build = (outline, stump) => {
+      const verts = [];
+      const faces = [];
+      outline.forEach(([z, r], j) => {
+        const shaft = z > 0.056 && z < 0.932;
+        for (let i = 0; i < around; i++) {
+          const a = (i / around) * 2 * Math.PI;
+          const flute = shaft ? 1 - 0.055 * Math.abs(Math.sin(a * 10)) ** 0.7 : 1;
+          const jag = stump && j > outline.length - 6 ? (Math.sin(a * 2 + stump) * 0.5 + Math.sin(a * 5 + stump * 3) * 0.2) * radius * 0.7 * (1 - Math.min(1, r / 0.9) * 0.2) : 0;
+          verts.push([Math.cos(a) * r * radius * flute, Math.sin(a) * r * radius * flute, z * height + jag]);
+          if (j) { const b = (j - 1) * around; const c = j * around; const k = (i + 1) % around; faces.push([b + i, b + k, c + k, c + i]); }
+        }
+      });
+      faces.push(Array.from({ length: around }, (_, i) => (outline.length - 1) * around + i));
+      const mesh = D.meshes.new('Column');
+      mesh.from_pydata(verts, [], faces);
+      mesh.polygons.foreach_set('use_smooth', new Array(faces.length).fill(true));
+      mesh.materials.append(mat);
+      mesh.update();
+      return mesh;
+    };
+    const mesh = build(outline, 0);
+    const tree = D.node_groups.new('Age', 'GeometryNodeTree');
+    tree.interface.new_socket({ name: 'Geometry', in_out: 'INPUT', socket_type: 'NodeSocketGeometry' });
+    tree.interface.new_socket({ name: 'Geometry', in_out: 'OUTPUT', socket_type: 'NodeSocketGeometry' });
+    const g = nodes(tree);
+    const self = g.n('GeometryNodeObjectInfo', { Object: null }, { transform_space: 'ORIGINAL' });
+    g.link(g.n('GeometryNodeSelfObject').outputs[0], self.inputs.get('Object'));
+    const from = g.vec('ADD', g.vec('ADD', g.n('GeometryNodeInputPosition').outputs[0], self.outputs.get('Location')), [seed * 7.1, 0, seed * 3.3]);
+    const dent = g.math('ADD', g.math('MULTIPLY', g.math('SUBTRACT', g.n('TexNoise', { Vector: from, Scale: 0.5, Detail: 5, Roughness: 0.55 }).outputs[0], 0.5), 0.35 * wear), g.math('MULTIPLY', g.range(g.n('TexNoise', { Vector: from, Scale: 1.9, Detail: 6, Roughness: 0.6 }).outputs[0], 0.28, 0.42, -1, 0, true), 0.12 * wear));
+    g.link(g.n('GeometryNodeSetPosition', { Geometry: tree.nodes.new('NodeGroupInput').outputs[0], Offset: g.vec('SCALE', g.n('GeometryNodeInputNormal').outputs[0], undefined, dent) }).outputs[0], tree.nodes.new('NodeGroupOutput').inputs[0]);
+    const any = random(seed);
+    return spots.map(([x, y, z = 0], i) => {
+      const cut = 0.25 + any() * 0.45;
+      const rest = outline.filter(([z]) => z < cut);
+      const ob = this.link('Stone column', broken.includes(i) ? build([...rest, [cut, 0.95], [cut + 0.004, 0.8], [cut + 0.002, 0.55], [cut - 0.004, 0.3], [cut, 0.02]], 1 + any() * 5) : mesh);
+      ob.location = [x, y, z];
+      ob.rotation_euler = [(any() - 0.5) * 0.02, (any() - 0.5) * 0.02, any() * 6.28];
+      ob.modifiers.new('Age', 'NODES').node_group = tree;
+      return ob;
+    });
+  }
+
+  /** Stairs of stone going up and away. at: the middle of the lowest step's front edge. */
+  steps({ count = 24, width = 8, rise = 0.32, run = 0.7, at = [0, 20, 0], turn = 0, color = '#8a7f70', look } = {}) {
+    const mat = look ? this.finish(look) : this.rockOf(color, null);
+    const [c, s] = [Math.cos(turn), Math.sin(turn)];
+    const all = [];
+    for (let i = 0; i < count; i++) {
+      const deep = (i + 0.5) * run;
+      const ob = this.box('Stone step', [width, run + 0.04, rise], [at[0] - s * deep, at[1] + c * deep, at[2] + (i + 0.5) * rise], mat, 0.025);
+      ob.rotation_euler = [0, 0, turn];
+      all.push(ob);
+    }
+    return all;
+  }
+
+  /** Words as tall as houses, standing on the ground. They face the camera's start. at: the middle of their foot. */
+  letters(text, { height = 9, depth = 2, at = [0, 60, 0], turn = 0, look = 'stone', bevel = 0.05, spacing = 1 } = {}) {
+    const data = D.curves.new('Letters', 'FONT');
+    data.body = text;
+    if (this.P.font_path) { try { data.font = D.fonts.load(this.P.font_path); } catch (e) { /* Blender's own, then */ } }
+    data.align_x = 'CENTER';
+    data.size = height / 0.7;
+    data.space_character = spacing;
+    data.extrude = depth / 2;
+    data.bevel_depth = bevel;
+    data.bevel_resolution = 3;
+    data.resolution_u = 16;
+    data.materials.append(this.finish(look));
+    const ob = D.objects.new('Letters', data);
+    this.scene.collection.objects.link(ob);
+    ob.location = at;
+    ob.rotation_euler = [Math.PI / 2, 0, turn];
+    return ob;
+  }
+
+  /** A body of liquid that hangs in the air and never keeps its shape. size: metres across. look: see finish(). */
+  liquid({ at = [0, 30, 6], size = 5, look = 'chrome', drops = 10, speed = 1, seed = 1 } = {}) {
+    const any = random(seed * 31 + 7);
+    const data = D.metaballs.new('Liquid');
+    data.threshold = 0.35;
+    data.resolution = size / 22;
+    data.render_resolution = size / (this.P.draft ? 40 : 90);
+    data.materials.append(this.finish(look, { shimmer: 1 }));
+    const ob = this.link('Liquid', data);
+    ob.location = at;
+    const last = this.scene.frame_end;
+    const turnOf = (2 * Math.PI) / this.P.fps;
+    for (let i = 0; i < drops; i++) {
+      const e = data.elements.new();
+      const far = i ? size * (0.16 + 0.24 * any()) : 0;
+      e.radius = size * (i ? 0.2 + 0.16 * any() : 0.42);
+      const [a, b, c] = [any() * 6.28, any() * 6.28, any() * 6.28];
+      const [u, v, w] = [0.05 + any() * 0.11, 0.05 + any() * 0.11, 0.04 + any() * 0.09].map((k) => k * speed * turnOf);
+      const spot = (f) => [Math.cos(a + u * f) * far, Math.sin(b + v * f) * far, Math.sin(c + w * f) * far * 0.9];
+      const keys = [[], [], []];
+      for (let f = 1; f <= last; f += 2) spot(f).forEach((p, k) => keys[k].push([f, p]));
+      keys.forEach((k, n) => animate(data, `elements[${i}].co`, n, k));
+    }
+    return ob;
+  }
+
+  /** A moon or a planet behind everything. size: degrees across (the real moon has 0.5); up and turn: where it stands, in degrees. */
+  moon({ size = 16, up = 14, turn = 8, color = '#e2dccf', seed = 1, bright = 0.9, full = 0.45 } = {}) {
+    const rad = Math.PI / 180;
+    const dir = [Math.sin(turn * rad) * Math.cos(up * rad), Math.cos(turn * rad) * Math.cos(up * rad), Math.sin(up * rad)];
+    const away = 15000;
+    const mesh = D.meshes.new('Moon');
+    const [rows, cols] = [96, 192];
+    const verts = [];
+    const faces = [];
+    for (let j = 0; j <= rows; j++) for (let i = 0; i < cols; i++) { const [a, b] = [(j / rows) * Math.PI, (i / cols) * 2 * Math.PI]; verts.push([Math.sin(a) * Math.cos(b), Math.sin(a) * Math.sin(b), Math.cos(a)]); }
+    for (let j = 0; j < rows; j++) for (let i = 0; i < cols; i++) { const k = (i + 1) % cols; faces.push([j * cols + i, (j + 1) * cols + i, (j + 1) * cols + k, j * cols + k]); }
+    mesh.from_pydata(verts, [], faces);
+    mesh.polygons.foreach_set('use_smooth', new Array(faces.length).fill(true));
+    mesh.update();
+    const mat = D.materials.new('Moon');
+    const g = nodes(mat.node_tree);
+    const where = g.vec('ADD', g.n('TexCoord').outputs.get('Object'), [seed * 3.1, seed * 1.7, 0]);
+    // Lit from where the sun is, but never seen from its dark side only.
+    const sun = this.sun || [0.6, -0.6, 0.5];
+    const from = [0, 1, 2].map((k) => sun[k] * (1 - full * 0.55) - dir[k] * full);
+    const len = Math.hypot(...from);
+    const plains = g.n('TexNoise', { Vector: where, Scale: 1.5, Detail: 8, Roughness: 0.58, Distortion: 0.6 }).outputs[0];
+    const crater = (scale) => { const d = g.n('TexVoronoi', { Vector: g.vec('ADD', where, g.vec('SCALE', g.n('TexNoise', { Vector: where, Scale: scale * 1.5, Detail: 3 }).outputs.get('Color'), undefined, 0.16 / scale)), Scale: scale, Randomness: 1 }).outputs.get('Distance'); return g.math('SUBTRACT', g.range(d, 0.02, 0.24, 0, 1, true), g.math('MULTIPLY', g.range(d, 0.22, 0.42, 0, 1, true), 0.35)); };
+    const relief = g.math('ADD', g.math('ADD', g.math('MULTIPLY', crater(4), 0.6), g.math('MULTIPLY', crater(11), 0.3)), g.math('ADD', g.math('MULTIPLY', crater(27), 0.14), g.math('MULTIPLY', plains, 0.5)));
+    const r = away * Math.tan((size / 2) * rad);
+    const normal = g.n('Bump', { Strength: 1, Distance: 0.05 * r, Height: relief }).outputs[0];
+    const lit = g.math('POWER', g.math('MAXIMUM', g.vec('DOT_PRODUCT', normal, from.map((v) => v / len)), 0), 0.8);
+    const base = hex(color);
+    const tone = g.mix(g.range(plains, 0.4, 0.6, 0, 1, true), base.map((v, i) => (i < 3 ? v * 0.3 : 1)), base);
+    const glow = g.n('Emission', { Color: tone, Strength: g.math('MULTIPLY', lit, bright) }).outputs[0];
+    const add = mat.node_tree.nodes.new('ShaderNodeAddShader'); // the sky stands in front of it, as it does by day
+    g.link(glow, add.inputs[0]);
+    g.link(g.n('BsdfTransparent').outputs[0], add.inputs[1]);
+    g.link(add.outputs[0], mat.node_tree.nodes.get('Material Output').inputs.get('Surface'));
+    const ob = this.link('Moon', mesh, mat);
+    ob.scale = [r, r, r];
+    ob.location = dir.map((v) => v * away);
+    ob.visible_shadow = false;
+    return ob;
+  }
+
+  /** Small things in the air around the way of the camera: 'snow', 'sand', 'embers' or 'seeds'. */
+  drift({ kind = 'snow', count = 9000, along = 90, from = -10, wide = 40, tall = 16, wind = [1.2, -0.6], seed = 1 } = {}) {
+    const set = { snow: ['#f4f7fb', 0.016, -1.1, 0], sand: ['#d9b27c', 0.007, -0.15, 0], embers: ['#ff7a2a', 0.012, 0.9, 14], seeds: ['#f1e6cf', 0.013, -0.12, 0] }[kind];
+    if (!set) throw new Error(`Unknown drift "${kind}": snow, sand, embers or seeds`);
+    const [color, size, fall, glow] = set;
+    const mat = this.material(`Drift ${kind}`, glow ? { 'Base Color': [0, 0, 0, 1], 'Emission Color': hex(color), 'Emission Strength': glow } : { 'Base Color': hex(color), Roughness: 0.8, 'Transmission Weight': 0 }, { air: 0 });
+    const ob = this.link('Drift', D.meshes.new('Drift'));
+    const tree = D.node_groups.new('Drift', 'GeometryNodeTree');
+    tree.interface.new_socket({ name: 'Geometry', in_out: 'OUTPUT', socket_type: 'NodeSocketGeometry' });
+    const g = nodes(tree);
+    const id = g.n('GeometryNodeInputIndex').outputs[0];
+    const pick = (lo, hi, k) => { const r = g.n('FunctionNodeRandomValue', {}, { data_type: 'FLOAT' }); r.inputs.filter((i) => i.name === 'Min' && i.type === 'VALUE')[0].default_value = lo; r.inputs.filter((i) => i.name === 'Max' && i.type === 'VALUE')[0].default_value = hi; r.inputs.get('Seed').default_value = seed * 100 + k; g.link(id, r.inputs.get('ID')); return r.outputs.filter((o) => o.type === 'VALUE')[0]; };
+    const time = g.n('GeometryNodeInputSceneTime').outputs.get('Seconds');
+    const sway = (k) => g.math('MULTIPLY', g.math('SINE', g.math('MULTIPLY_ADD', time, pick(0.5, 1.6, 10 + k), pick(0, 6.28, 20 + k))), 0.35);
+    const lane = (k, lo, hi, speed) => g.math('ADD', g.math('ADD', lo, g.math('FLOORED_MODULO', g.math('MULTIPLY_ADD', time, g.math('MULTIPLY', pick(0.6, 1.3, 30 + k), speed), pick(0, hi - lo, 40 + k)), hi - lo)), sway(k));
+    const points = g.n('GeometryNodePoints', { Count: count, Position: g.n('CombineXYZ', { X: lane(1, -wide / 2, wide / 2, wind[0]), Y: lane(2, from, along, wind[1]), Z: lane(3, 0, tall, fall) }).outputs[0] }).outputs[0];
+    const flake = g.n('GeometryNodeMeshIcoSphere', { Radius: size, Subdivisions: 1 }).outputs[0];
+    const many = g.n('GeometryNodeInstanceOnPoints', { Points: points, Instance: g.n('GeometryNodeSetMaterial', { Geometry: flake, Material: mat }).outputs[0] });
+    many.inputs.get('Scale').default_value = [1, 1, 1];
+    g.link(pick(0.4, 1.7, 50), many.inputs.get('Scale'));
+    g.link(many.outputs[0], tree.nodes.new('NodeGroupOutput').inputs[0]);
+    ob.modifiers.new('Drift', 'NODES').node_group = tree;
     return ob;
   }
 
@@ -462,12 +867,13 @@ export class Stage {
   }
 
   /**
-   * An opening you look through into a clip or a picture (path). The place in it
+   * An opening you look through into the next clip, or into a picture (path). The place in it
    * lies `depth` metres behind it, so it does not look like a screen, and it grows as you come closer. When the
    * edges of the opening have left the frame, the frame is the clip itself, pixel for pixel: the cut into it cannot be
    * seen. Call fly() and then lens() after it.
    */
-  opening(name, { width = 16, height = 9, at = [0, 60, 4.5], turn = 0, depth = 70, path, start = 1, frames = 1, spill = 1 }) {
+  opening(name, { width = 16, height = 9, at = [0, 60, 4.5], turn = 0, depth = 70, path, start = 1, frames = 1, spill = 1 } = {}) {
+    if (!path && this.P.clip) ({ path, start, frames } = this.P.clip);
     const mat = D.materials.new(name);
     const g = nodes(mat.node_tree);
     const image = path ? D.images.load(path) : D.images.new(name, 8, 8);
@@ -500,8 +906,12 @@ export class Stage {
     return ob;
   }
 
-  /** Flies through points [x, y, z]. pace: how fast it is at the start and at the end, against each other; ease: from standstill to standstill. look: one point, or one for each. */
-  fly(points, { look, lens = 24, shake = 0.4, roll = 0, pace = [1, 1], ease = false, fstop = 0, focus } = {}) {
+  /**
+   * Flies through points [x, y, z]. look: one point, or several, spread over the flight. pace: how fast it is at the
+   * start and at the end, against each other; ease: from standstill to standstill. above: heights count from the land.
+   * It never goes lower than `clear` metres over land and sea.
+   */
+  fly(points, { look, lens = 24, shake = 0.4, roll = 0, pace = [1, 1], ease = false, fstop = 0, focus, above = false, clear = 0.6 } = {}) {
     const data = D.cameras.new('Camera');
     data.sensor_width = 36;
     data.sensor_fit = 'HORIZONTAL';
@@ -517,17 +927,30 @@ export class Stage {
     }
     const last = this.scene.frame_end;
     const looks = Array.isArray(look[0]) ? look : [look];
-    const track = curve(points);
-    const gaze = curve(looks);
+    const over = (p) => (above ? [p[0], p[1], p[2] + this.level(p[0], p[1])] : p);
+    const track = curve(points.map(over));
+    const gaze = curve(looks.map(over));
     const keys = [[], [], [], [], [], []];
     this.poses = [];
     this.zoom = lens / 36;
     const wobble = (f, k) => Math.sin(f * 0.031 * (k + 2) + k * 1.7) * 0.6 + Math.sin(f * 0.083 * (k + 1.3) + k * 4.1) * 0.4;
     let before = null;
+    const way = [];
+    for (let f = 1; f <= last; f++) {
+      const u = last > 1 ? (f - 1) / (last - 1) : 0;
+      way.push(track(ease ? u * u * (3 - 2 * u) : (pace[0] * u + ((pace[1] - pace[0]) * u * u) / 2) / ((pace[0] + pace[1]) / 2)));
+    }
+    if (this.land_ || this.water !== undefined) {
+      // What is missing to a safe height, spread out over a second before and after it, so that the camera rises gently.
+      const short = way.map((p) => Math.max(0, this.level(p[0], p[1]) + clear - p[2]));
+      const r = Math.max(1, Math.round(this.P.fps));
+      const most = short.map((_, i) => Math.max(...short.slice(Math.max(0, i - r), i + r + 1)));
+      if (most.some((v) => v > 0)) way.forEach((p, i) => { const near = most.slice(Math.max(0, i - r), i + r + 1); way[i] = [p[0], p[1], p[2] + near.reduce((a, b) => a + b, 0) / near.length]; });
+    }
     for (let f = 1; f <= last; f++) {
       const u = last > 1 ? (f - 1) / (last - 1) : 0;
       const w = ease ? u * u * (3 - 2 * u) : (pace[0] * u + ((pace[1] - pace[0]) * u * u) / 2) / ((pace[0] + pace[1]) / 2);
-      const p = track(w);
+      const p = way[f - 1];
       const turn = Vector(gaze(w)).sub(Vector(p)).to_track_quat('-Z', 'Y').to_euler();
       const deg = Math.PI / 180;
       const e = [turn.x + wobble(f, 0) * shake * 0.35 * deg, turn.y + (wobble(f, 1) * shake * 0.5 + roll) * deg, turn.z + wobble(f, 2) * shake * 0.35 * deg];
@@ -543,7 +966,7 @@ export class Stage {
   /** The first frame in which the opening fills the whole picture. */
   arrival() {
     const { at, turn, w, h } = this.through;
-    const low = Math.max(-h, (this.level ?? -Infinity) - at[2]); // the sea hides what is below it
+    const low = Math.max(-h, (this.water ?? -Infinity) - at[2]); // the sea hides what is below it
     const wide = 0.5 / this.zoom;
     const tall = (wide * this.P.height) / this.P.width;
     const inside = (cam) => [[-1, -1], [1, -1], [1, 1], [-1, 1]].every(([x, y]) => {
@@ -628,6 +1051,9 @@ export class Stage {
     return { template: 'scene', objects: this.scene.objects.length, frames: this.P.frames, camera: this.scene.camera ? this.scene.camera.name : '', arrival: this.through ? this.through.arrival : undefined };
   }
 }
+
+/** Where the middle of the valley in mountains.png lies, every 1000 m. */
+const VALLEY = [-76,-23,16,66,242,389,141,-172,-466,-488,-254,104,429,616,632,264];
 
 const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 
