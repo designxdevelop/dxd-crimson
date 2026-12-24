@@ -212,6 +212,12 @@ def verify(home):
     check_motion(rendered, [LEVELS[2]] * 6)
     print("Variable-rate recording trim verified")
 
+    # Whole milliseconds, as films from Matroska and WebM have them, are up to half a one off. Every picture still comes, and once.
+    rounded = assets / "rounded.mp4"
+    command("ffmpeg", "-v", "error", "-i", temporal, "-c", "copy", "-video_track_timescale", "1000", rounded)
+    check_motion(export(rounded, "hevc", "sdr"), LEVELS)
+    print("Times in whole milliseconds verified")
+
     # Fit uses the original display size and orientation, including non-square pixels.
     wide = assets / "sdr.mp4"
     narrow = assets / "anamorphic.mp4"

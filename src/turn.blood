@@ -1,0 +1,125 @@
+namespace dxd_crimson
+
+// A clip that was not the right one becomes another one: of another kind, or made after the picture it has now.
+
+/// Another kind of clip in the same place. Its name, length, words, framing and way in stay. What it was made of goes,
+/// so that nothing of it turns up in the new clip by accident.
+pub fn turn_clip(mut p: Project, ix: u64, kind: str) fails { CrimsonError } {
+    let s = p.shots[ix].clone()
+    if s.kind == kind { return }
+    if !"website title_card gemini_image gemini_veo baku_3d blender_3d media".split(" ").contains(kind) { fail crimson_err("bad_kind", "A clip can be website, title_card, gemini_image, gemini_veo, baku_3d or blender_3d, not '$kind'.") }
+    // The same scene in the other renderer.
+    if same_sort(s.kind, kind) { p.shots[ix].kind = kind.clone(); return }
+    let drawn = kind == "gemini_image" || kind == "gemini_veo"
+    let next = Shot {
+        id: s.id.clone(), name: s.name.clone(), kind: kind.clone(), duration_ms: s.duration_ms, headline: s.headline.clone(), subheadline: s.subheadline.clone(),
+        // An address is no description, and a description no address.
+        prompt: if kind == "website" || s.kind == "website" { "" } else { s.prompt.clone() },
+        template: if kind == "baku_3d" { "world" } else if kind == "title_card" { "title_card" } else { Shot { id: "", name: "" }.template },
+        transition: s.transition.clone(), transition_ms: s.transition_ms, volume: s.volume,
+        motion: s.motion.clone(), motion_offset_ms: s.motion_offset_ms, motion_span_ms: s.motion_span_ms,
+        cast: if drawn { s.cast.clone() } else { [] }, dialogue: if kind == "gemini_veo" { s.dialogue.clone() } else { "" },
+    }
+    if !can_enter(clip_before(p, s), next, next.transition) { next.transition = "cut"; next.transition_ms = 0 }
+    let after: Option<Shot> = if ix + 1 < p.shots.len() { .Some(p.shots[ix + 1].clone()) } else { .None }
+    let bought = if after is .Some(n) { flows_from(p, n).is_some() && !shot_needs_render(p, n) } else { false }
+    replace_shot_at(mut p.shots, ix, move next)
+    let .Some(n) = after else { return }
+    if can_enter(.Some(p.shots[ix].clone()), n, n.transition) { return }
+    p.shots[ix + 1].transition = "cut"
+    p.shots[ix + 1].transition_ms = 0
+    // Film that carried on from the old clip was paid for. It stays, with the picture it began with as its own.
+    if bought {
+        p.shots[ix + 1].image_key = ""
+        p.shots[ix + 1].render_key = shot_render_key(p, p.shots[ix + 1])
+    }
+}
+
+/// Made the same way, so the media of one still says something about the other.
+pub fn same_sort(a: str, b: str) -> bool { a == b || ((a == "baku_3d" || a == "blender_3d") && (b == "baku_3d" || b == "blender_3d")) }
+
+/// The picture a clip shows `at` milliseconds after its start, as a file of the project.
+pub fn picture_of(root: str, p: Project, s: Shot, at: u64) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    ensure_project_dirs(root, p.id)?
+    if !s.image_path.is_empty() && (s.kind == "gemini_image" || s.kind == "media") { return import_reference(root, p.id, s.image_path, 2048)? }
+    if s.video_path.is_empty() { fail crimson_err("not_made_yet", "“${s.name}” is not made yet, so there is no picture of it to keep.") }
+    let path = std.path.join(project_subdir(root, p.id, "assets")?, "reference-${now_ms()}-${std.sys.Process.pid()}.png")
+    ffmpeg_picture(s.video_path, s.trim_in_ms + at, path)?
+    path
+}
+
+/// What "keep" means for a clip: "start" is film that begins with the picture the clip begins with now, "look" a clip
+/// made again after the picture it is now, and "nothing" one made from its words alone. Returns that picture.
+pub fn picture_to_keep(root: str, p: Project, id: str, how: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let .Some(ix) = find_shot_index(p, id) else { fail crimson_err("clip_not_found", "There is no clip '$id'.") }
+    if how == "nothing" { return "" }
+    if how != "start" && how != "look" { fail crimson_err("bad_field", "keep is start, look or nothing.") }
+    let s = p.shots[ix]
+    picture_of(root, p, s, if how == "start" { 0 } else { s.duration_ms / 2 })?
+}
+
+pub fn keep_picture(mut p: Project, ix: u64, how: str, path: str) fails { CrimsonError } {
+    let kind = p.shots[ix].kind.clone()
+    if how == "nothing" { p.shots[ix].after = "" }
+    else if how == "start" && kind == "gemini_veo" {
+        p.shots[ix].image_path = path.clone()
+        // Picked, not made from the words.
+        p.shots[ix].image_key = ""
+        p.shots[ix].after = ""
+    } else if how == "look" && (kind == "gemini_image" || kind == "gemini_veo") {
+        if !takes_pictures(p.provider) { fail crimson_err("no_references", "The selected picture model only reads words, so the new picture cannot be made after the old one.") }
+        p.shots[ix].after = path.clone()
+        if kind == "gemini_veo" { p.shots[ix].image_path = ""; p.shots[ix].image_key = "" }
+    } else { fail crimson_err("bad_field", if how == "start" { "Only film can begin with the picture a clip has now." } else { "Only pictures and film can be made after the picture a clip has now." }) }
+}
+
+test "a clip becomes another kind and leaves its media behind" {
+    let p = Project { id: "t", name: "T", cast: [CastMember { name: "Rosa", look: "About 70." }], shots: [
+        Shot { id: "a", name: "Gate", kind: "baku_3d", template: "world", prompt: "A gate.", video_path: "/r/a.mp4", script_path: "/a/world-a-1.js", duration_ms: 4000, full_size: true },
+        Shot { id: "b", name: "Field", kind: "gemini_veo", prompt: "Wheat.", transition: "through", video_path: "/r/b.mp4", image_path: "/a/first-frame-b.png", source_ms: 8000, trim_in_ms: 2000, duration_ms: 3000, cast: ["Rosa"], dialogue: "Rosa: Yes.", headline: "Now" },
+        Shot { id: "c", name: "Sky", kind: "gemini_veo", prompt: "Clouds.", transition: "flow", video_path: "/r/c.mp4", image_path: "/a/first-frame-c-1.png", duration_ms: 3000 },
+    ] }
+    p.shots[2].image_key = shot_image_key(p, p.shots[2])
+    p.shots[2].render_key = shot_render_key(p, p.shots[2])
+    assert !shot_needs_render(p, p.shots[2])
+    turn_clip(mut p, 1, "gemini_image")?
+    let b = p.shots[1].clone()
+    assert b.id == "b" && b.name == "Field" && b.prompt == "Wheat." && b.headline == "Now" && b.duration_ms == 3000 && b.transition == "through" && b.cast == ["Rosa"] && b.dialogue.is_empty()
+    assert b.video_path.is_empty() && b.image_path.is_empty() && b.image_key.is_empty() && b.source_ms == 0 && b.trim_in_ms == 0 && shot_needs_render(p, b)
+    // The film after it was paid for and cannot carry on from a picture.
+    assert p.shots[2].transition == "cut" && !shot_needs_render(p, p.shots[2]) && picked_frame(p.shots[2]) == "/a/first-frame-c-1.png"
+    // Nothing can fly into a title.
+    turn_clip(mut p, 1, "title_card")?
+    assert p.shots[1].transition == "cut" && p.shots[1].cast.is_empty() && title_look(p.shots[1].template) == "still"
+    turn_clip(mut p, 1, "website")?
+    assert p.shots[1].prompt.is_empty()
+    // The other renderer keeps the scene.
+    p.shots[0].template = "title_monolith"
+    turn_clip(mut p, 0, "blender_3d")?
+    assert p.shots[0].kind == "blender_3d" && p.shots[0].video_path == "/r/a.mp4" && p.shots[0].template == "title_monolith"
+    turn_clip(mut p, 0, "baku_3d")?
+    turn_clip(mut p, 1, "baku_3d")?
+    assert p.shots[0].template == "title_monolith" && is_world(p.shots[1]) && !p.shots[1].full_size
+    assert (try turn_clip(mut p, 0, "sculpture")).is_err()
+}
+
+test "a clip is made again after the picture it was, until it gets other words" {
+    let p = Project { id: "t", name: "T", shots: [Shot { id: "a", name: "Barn", kind: "gemini_image", prompt: "A barn.", image_path: "/a/a-1.png", video_path: "/r/a.mp4" }, Shot { id: "b", name: "Hill", kind: "gemini_veo", prompt: "A hill.", image_path: "/a/first-frame-b-1.png" }] }
+    let (still, clip, film) = (shot_image_key(p, p.shots[0]), shot_render_key(p, p.shots[0]), film_key(p, p.shots[1]))
+    p.shots[0].image_key = still.clone()
+    p.shots[0].render_key = clip.clone()
+    assert !still_due(p, p.shots[0])
+    keep_picture(mut p, 0, "look", "/a/a-1.png")?
+    assert still_due(p, p.shots[0]) && shot_needs_render(p, p.shots[0]) && shot_cents(p, p.shots[0]) == PICTURE_CENTS
+    keep_picture(mut p, 0, "nothing", "")?
+    assert !still_due(p, p.shots[0]) && !shot_needs_render(p, p.shots[0])
+    // Film gets a first frame of its own to look like the old one. A picture to begin with is that frame.
+    assert !has_still(p, p.shots[1])
+    keep_picture(mut p, 1, "look", "/a/reference-1.png")?
+    assert has_still(p, p.shots[1]) && still_due(p, p.shots[1]) && film_key(p, p.shots[1]) != film
+    keep_picture(mut p, 1, "start", "/a/reference-2.png")?
+    assert !has_still(p, p.shots[1]) && picked_frame(p.shots[1]) == "/a/reference-2.png"
+    assert (try keep_picture(mut p, 0, "start", "/a/a-1.png")).is_err()
+    p.provider.images = "openai"
+    assert (try keep_picture(mut p, 0, "look", "/a/a-1.png")).is_err()
+}

@@ -1,0 +1,191 @@
+namespace dxd_crimson
+
+// Which video and which clip somebody means. People say "the wheat field clip" or "the one I have selected", and an
+// agent or a command gets to pass that on as it was said.
+
+/// What the app has open. It says so in its workspace, where agents and commands look for it.
+@derive(std.Json, std.Eq)
+pub struct OpenVideo {
+    pub root: str = "",
+    pub project: str = "",
+    pub name: str = "",
+    /// The selected clip, or empty.
+    pub clip: str = "",
+    pub pid: u64 = 0,
+}
+
+priv fn open_note(workspace: str) -> str { std.path.join(workspace, ".open.json") }
+
+/// The app calls this whenever another video or clip is on screen.
+pub fn tell_open(workspace: str, now: OpenVideo) needs { std.sys.Fs, std.sys.Process } {
+    let _ = try std.sys.Fs.make_dir_all(workspace)
+    let note = std.json.encode(OpenVideo { pid: std.sys.Process.pid().to_u64(), ..now.clone() })
+    let _ = try std.sys.Fs.write_atomic(open_note(workspace), std.bytes.of_str(note))
+}
+
+/// Nothing is open any more. What another window said stays.
+pub fn tell_closed(workspace: str) needs { std.sys.Fs, std.sys.Process } {
+    if open_video(workspace) is .Some(v) && v.pid == std.sys.Process.pid().to_u64() { remove_if_exists(open_note(workspace)) }
+}
+
+pub fn open_video(workspace: str) -> Option<OpenVideo> needs { std.sys.Fs, std.sys.Process } {
+    let .Ok(v) = (try std.json.decode<OpenVideo>(std.sys.Fs.read_text(open_note(workspace)) ?? "")) else { return .None }
+    // An app that was killed never said goodbye.
+    if v.project.is_empty() || (try std.sys.Process.kill(v.pid, 0i32)) is .Err(_) { .None } else { .Some(v) }
+}
+
+/// A video in a file of its own goes by its path: there may be another one with the same id.
+pub fn video_id(root: str, id: str) -> str { if is_document(root) { root.clone() } else { id.clone() } }
+
+/// The video as whoever asked for it gets to see it.
+pub fn shown(root: str, move p: Project) -> Project { p.id = video_id(root, p.id); p }
+
+/// Every video in the workspace, also those in files of their own, and the one on screen wherever it lies.
+pub fn all_videos(root: str) -> Vec<ProjectSummary> needs { std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    let out = list_projects(root)?
+    if is_document(root) { return out }
+    let files: Vec<str> = []
+    for entry in std.sys.Fs.list(root) ?? [] { if is_document(entry.name) { files.push(std.path.join(root, entry.name)) } }
+    if open_video(root) is .Some(v) && is_document(v.root) && !files.contains(v.root) { files.push(v.root.clone()) }
+    for path in files {
+        let .Ok(inside) = (try list_projects(path)) else { continue }
+        if inside.len() == 1 { out.push(ProjectSummary { id: path.clone(), ..inside[0].clone() }) }
+    }
+    out.sort_by(|a, b| b.updated_at_ms.cmp(a.updated_at_ms))
+    out
+}
+
+priv fn alike(a: str, b: str) -> bool { std.text.lower(a.trim()) == std.text.lower(b.trim()) }
+
+/// Where the video is that somebody means: by id, by name, by the path of its file, or "open" for the one in the app.
+pub fn find_video(root: str, said: str) -> (str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    let name = said.trim()
+    if is_safe_segment(name) && (std.sys.Fs.exists(project_json_path(root, name)?) ?? false) { return (root.clone(), name) }
+    if name.starts_with("/") || name.starts_with("~/") {
+        let path = if name.starts_with("/") { name.clone() } else { "${std.sys.Env.var("HOME") ?? ""}${name[1..name.len()]}" }
+        return document_location(if path.ends_with("/") { path[0..path.len() - 1].clone() } else { path })?
+    }
+    let open = open_video(root)
+    let any = name.is_empty() || alike(name, "open")
+    if is_document(root) {
+        let (at, id) = document_location(root)?
+        if any || alike(id, name) || list_projects(root)?.any(|v| alike(v.name, name)) { return (at, id) }
+        fail crimson_err("not_found", "There is only one video here, and it is not called “$name”.")
+    }
+    if open is .Some(v) && (any || alike(v.project, name) || alike(v.name, name)) { return (v.root.clone(), v.project.clone()) }
+    let all = all_videos(root)?
+    let hits = all.filter(|v| !any && (alike(v.name, name) || alike((std.path.file_name(v.id) ?? "").replace(".crimson", ""), name)))
+    if hits.len() == 1 { return if is_document(hits[0].id) { document_location(hits[0].id)? } else { (root.clone(), hits[0].id.clone()) } }
+    let list = std.text.join((if hits.is_empty() { all } else { hits.clone() }).map(|v| "“${v.name}” (${v.id})"), ", ")
+    fail crimson_err("not_found", "${if any { "No video is open in the app." } else if hits.is_empty() { "There is no video “$name”." } else { "There are ${hits.len()} videos called “$name”." }} ${if list.is_empty() { "Make one first." } else { "Say which one, by its id: $list." }}")
+}
+
+/// The id of the clip somebody means: by id, by name, or "selected" for the one that is selected in the app.
+pub fn find_clip(root: str, workspace: str, p: Project, said: str) -> str needs { std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    let name = said.trim()
+    let clips: Vec<(str, str)> = p.shots.map(|s| (s.id.clone(), s.name.clone()))
+    for c in p.audio_clips { clips.push((c.id.clone(), c.name.clone())) }
+    if clips.any(|c| c.0 == name) { return name }
+    if alike(name, "selected") {
+        if open_video(workspace) is .Some(v) && v.root == root && v.project == p.id && clips.any(|c| c.0 == v.clip) { return v.clip.clone() }
+        fail crimson_err("nothing_selected", "No clip of “${p.name}” is selected in the app. ${clip_list(p, clips)}")
+    }
+    let hits = clips.filter(|c| !name.is_empty() && alike(c.1, name))
+    // "the wheat field clip" for Wheat Field, or "wheat" when nothing else has that in its name.
+    if hits.is_empty() && !name.is_empty() {
+        let low = std.text.lower(name)
+        hits = clips.filter(|c| { let own = std.text.lower(c.1.trim()); !own.is_empty() && (low.contains(own) || own.contains(low)) })
+    }
+    if hits.len() == 1 { return hits[0].0.clone() }
+    fail crimson_err("clip_not_found", if hits.is_empty() { "There is no clip “$name” in “${p.name}”. ${clip_list(p, clips)}" } else { "“$name” can be more than one clip. ${clip_list(p, hits)}" })
+}
+
+priv fn clip_list(p: Project, clips: Vec<(str, str)>) -> str {
+    let tl = compute_timeline(p)
+    let said: Vec<str> = clips.map(|c| "${c.0} “${c.1}”${if find_shot_index(p, c.0) is .Some(ix) { " at ${tl.shots[ix].start_tc}" } else { "" }}")
+    if said.is_empty() { "It has no clips yet." } else { "It is one of these, by its id: ${std.text.join(said, ", ")}." }
+}
+
+/// The video on screen and the clip that is selected in it, for an agent that is asked to change "this one".
+@derive(std.Json)
+pub struct Selected {
+    pub project_id: str,
+    pub name: str,
+    /// Empty when no clip is selected.
+    pub clip_id: str = "",
+    /// Counted from 1, for a clip on the video track.
+    pub position: u64 = 0,
+    pub start_ms: u64 = 0,
+    pub end_ms: u64 = 0,
+    pub state: str = "",
+    pub shot: Option<Shot> = .None,
+    pub sound: Option<AudioClip> = .None,
+}
+
+pub fn selected(workspace: str) -> Selected needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    let (root, id) = find_video(workspace, "open")?
+    let p = load_project(root, id)?
+    let out = Selected { project_id: video_id(root, id), name: p.name.clone() }
+    let clip = if open_video(workspace) is .Some(v) { v.clip } else { "" }
+    if find_shot_index(p, clip) is .Some(ix) {
+        let t = compute_timeline(p).shots[ix].clone()
+        let s = p.shots[ix]
+        out.position = ix + 1
+        out.start_ms = t.start_ms
+        out.end_ms = t.end_ms
+        out.state = if s.video_path.is_empty() { "not made yet" } else if shot_needs_render(p, s) { "changed since it was made" } else { "made" }
+        out.shot = .Some(s.clone())
+    } else if find_audio_index(p, clip) is .Some(ix) {
+        let c = p.audio_clips[ix]
+        out.start_ms = c.start_ms
+        out.end_ms = c.start_ms + c.duration_ms
+        out.state = if c.path.is_empty() { "not made yet" } else if audio_needs_render(c) { "changed since it was made" } else { "made" }
+        out.sound = .Some(c.clone())
+    } else { return out }
+    out.clip_id = clip
+    out
+}
+
+test "a video and a clip are found by whatever somebody calls them" {
+    provide { std.sys.Host } {
+        let root = "/tmp/crimson-which-test-${std.sys.Process.pid()}"
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let p = create_project(root, "", "Launch Reel", "", "16:9", 24, "", "", false)?
+        p.shots = [Shot { id: "shot-01", name: "Wheat Field" }, Shot { id: "shot-02", name: "Sea" }, Shot { id: "shot-05", name: "Sea Gate" }, Shot { id: "shot-06", name: "" }]
+        p.audio_clips = [AudioClip { id: "audio-01", name: "Music" }]
+        p = save_project(root, move p)?
+        // The same id in a file of its own, as a duplicate has it.
+        let file = "$root/Second Cut.crimson"
+        std.sys.Fs.create_dir(file)?
+        let _ = save_project(file, Project { name: "Second Cut", ..p.clone() })?
+
+        let own = (root.clone(), p.id.clone())
+        let packed = (file.clone(), p.id.clone())
+        for said in ["launch-reel", "Launch Reel", " launch reel "] { assert find_video(root, said)? == own }
+        for said in ["second cut", "Second Cut", file.clone(), "$file/"] { assert find_video(root, said)? == packed }
+        assert find_video(file, "")? == packed && find_video(file, "launch-reel")? == packed && (try find_video(file, "Other")).is_err()
+        let ids = all_videos(root)?.map(|v| v.id.clone())
+        assert ids.len() == 2 && ids.contains(file) && ids.contains("launch-reel")
+        let .Err(none) = (try find_video(root, "")) else { assert false; return }
+        assert none.message.contains("No video is open") && none.message.contains(file)
+
+        // The one on screen comes before one in the workspace that only has the same name.
+        tell_open(root, OpenVideo { root: file.clone(), project: p.id.clone(), name: "Launch Reel", clip: "shot-02" })
+        assert find_video(root, "open")? == packed && find_video(root, "")? == packed && find_video(root, "Launch Reel")? == packed && find_video(root, "launch-reel")? == own
+        assert find_clip(file, root, p, "selected")? == "shot-02" && (try find_clip(root, root, p, "selected")).is_err()
+        let now = selected(root)?
+        assert now.project_id == file && now.clip_id == "shot-02" && now.position == 2 && now.state == "not made yet"
+        for (said, id) in [("shot-05", "shot-05"), ("sea", "shot-02"), ("wheat field", "shot-01"), ("the wheat field clip", "shot-01"), ("wheat", "shot-01"), ("gate", "shot-05"), ("the music", "audio-01")] {
+            assert find_clip(root, root, p, said)? == id
+        }
+        for said in ["", "forest", "e"] {
+            let .Err(e) = (try find_clip(root, root, p, said)) else { assert false; return }
+            assert e.message.contains("shot-01 “Wheat Field” at 00:00:00:00")
+        }
+        tell_closed(root)
+        assert open_video(root).is_none()
+        // It was killed.
+        std.sys.write_text(open_note(root), std.json.encode(OpenVideo { root: root.clone(), project: p.id.clone(), pid: 2_000_000_000 }))?
+        assert open_video(root).is_none()
+    }
+}
