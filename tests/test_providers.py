@@ -1,10 +1,11 @@
 """Offline CLI smoke test. Run after building bin/crimson. No network or Keychain keys."""
 import json
+import os
 import subprocess
 import tempfile
 from pathlib import Path
 
-CRIMSON = Path(__file__).resolve().parents[1] / "bin" / "crimson"
+CRIMSON = Path(os.environ.get("CRIMSON_BIN", Path(__file__).resolve().parents[1] / "bin" / "crimson")).resolve()
 PROVIDERS = {
     "openai": "OPENAI_API_KEY",
     "anthropic": "ANTHROPIC_API_KEY",
