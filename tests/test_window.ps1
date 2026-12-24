@@ -125,6 +125,8 @@ Save-Screen recent
 Send '^o'
 Wait-Dialog 'Open Project'
 Write-Text $harvest
+Send '~' # goes into the folder
+Start-Sleep 2
 Save-Screen open
 Send '~'
 Wait-For 'the first one opens again' { (Get-Title) -eq 'Ernte im März - Crimson' }
