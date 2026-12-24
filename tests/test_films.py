@@ -105,7 +105,7 @@ def mock_baku(work, args):
         log.write(json.dumps({"do": command, "session": name, **given}) + "\n")
 
     def wrong(code, message="Something is wrong."):
-        sys.stdout.write(json.dumps({"ok": False, "error": {"code": code, "message": message, "fix_hint": ""}}))
+        sys.stderr.write(json.dumps({"ok": False, "error": {"code": code, "message": message, "fix_hint": ""}}))
         sys.exit(1)
     if command == "session.shutdown":
         if not scene.exists():
