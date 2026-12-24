@@ -35,6 +35,12 @@ scene.frame_start = 1;
 scene.frame_end = P.frames;
 scene.eevee.taa_render_samples = P.samples;
 scene.eevee.use_raytracing = true;
+// EEVEE only works with a graphics card. Without one that Baku can use, Cycles does it on the processor.
+if (!(await ba.session.info({})).gpu.enabled) {
+  scene.render.engine = 'CYCLES';
+  scene.cycles.samples = P.samples;
+  scene.cycles.use_denoising = true;
+}
 scene.view_settings.view_transform = 'Standard'; // AgX would shift brand colours and screenshots
 
 const ASPECT = P.width / P.height;
