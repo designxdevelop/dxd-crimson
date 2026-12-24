@@ -129,6 +129,10 @@ static CIImage *toneMap(CIImage *image, double source, double target) {
 @property(nonatomic) BOOL outputHLG;
 @end
 
+// A picture is shown that much before its time. Films out of Matroska and WebM keep whole milliseconds and QuickTime
+// often 600ths of a second: a third of their pictures came a frame late, and the ones after them not at all.
+static const double early = .001;
+
 @implementation CrimsonFrames {
     NSString *_path;
     AVAssetReader *_reader;
@@ -276,9 +280,9 @@ static CIImage *toneMap(CIImage *image, double source, double target) {
     double t = MAX(0, MIN(seconds, _duration - .00001));
     if (back && _reverseTimes.count && t >= _reverseTimes.firstObject.doubleValue && t <= _time) {
         for (NSInteger i = (NSInteger)_reverseTimes.count - 1; i >= 0; --i)
-            if (_reverseTimes[i].doubleValue <= t + .000001) return _reverseFrames[i];
+            if (_reverseTimes[i].doubleValue <= t + early) return _reverseFrames[i];
     }
-    if (!_reader || t + .000001 < _time || (_next && t >= _nextTime && t > _time + 1.5)) {
+    if (!_reader || t + early < _time || (_next && t >= _nextTime && t > _time + 1.5)) {
         // Sparse screen captures can pause between samples for seconds. Widen
         // a seek until it includes the frame under the playhead, instead of
         // displaying the next change early or decoding a long video from zero.
@@ -286,12 +290,12 @@ static CIImage *toneMap(CIImage *image, double source, double target) {
         for (;;) {
             double begin = MAX(0, t - preroll);
             [self startAt:begin];
-            if (_error || begin == 0 || (_next && _nextTime <= t + .000001)) break;
+            if (_error || begin == 0 || (_next && _nextTime <= t + early)) break;
             preroll *= 4;
         }
         if (back) { _reverseTimes = [NSMutableArray new]; _reverseFrames = [NSMutableArray new]; }
     }
-    while (_next && (!_current || _nextTime <= t + .000001)) {
+    while (_next && (!_current || _nextTime <= t + early)) {
         @autoreleasepool {
             _current = _next; _time = _nextTime;
             if (back) {
