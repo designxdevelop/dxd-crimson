@@ -876,7 +876,9 @@ export class Stage {
     if (!path && this.P.clip) ({ path, start, frames } = this.P.clip);
     const mat = D.materials.new(name);
     const g = nodes(mat.node_tree);
-    const image = path ? D.images.load(path) : D.images.new(name, 8, 8);
+    // While the next clip is not made yet, there is pale light behind it.
+    const image = path ? D.images.load(path) : D.images.new(name, this.P.width, this.P.height);
+    if (!path) image.generated_color = [0.6, 0.68, 0.76, 1];
     image.colorspace_settings.name = 'AgX Base sRGB'; // back to the light that would look like this
     const play = (user) => {
       if (frames < 2) return;
