@@ -160,6 +160,62 @@ def kinds(calls):
     return [c["kind"] for c in calls]
 
 
+ANSWER = {
+    "base": "cinematic", "bpm": 72, "seconds": 30,
+    "cast": [
+        {"name": "Ida", "kind": "person", "voice": "low, dry and a little hoarse, in no hurry",
+         "look": "A woman of about 75, small and upright, with a narrow weathered face, gray eyes and a short white braid. She wears a dark blue wool sweater with patched elbows, a mustard yellow raincoat and black rubber boots."},
+        {"name": "Lighthouse", "kind": "place", "voice": "",
+         "look": "A round white tower with a rusty red gallery on flat black rocks, a low stone house with a green door leaning against it, short yellow grass, gray sea on three sides."},
+        {"name": "Bottle", "kind": "thing", "voice": "",
+         "look": "A palm-sized bottle of thick sea-green glass, scratched dull by the sand, with a dark cork sealed in red wax and a rolled sheet of cream paper inside."},
+    ],
+    "shots": [
+        {"name": "Last light", "kind": "gemini_image", "beats": 5, "motion": "push_in", "enter": "fade", "fade_ms": 1200, "cast": ["Lighthouse"], "sound": "Opening: one held piano note over a low drone",
+         "prompt": "Very wide, from the water: Lighthouse small against a huge evening sky, one window lit. Blue hour, the last orange line on the horizon."},
+        {"name": "Name of the film", "kind": "title_card", "beats": 4, "look": "soft", "headline": "Ida's Answer", "enter": "fade", "fade_ms": 900},
+        {"name": "The find", "kind": "gemini_veo", "beats": 5, "enter": "cut", "cast": ["Ida", "Bottle"],
+         "prompt": "Medium shot from knee height on a stony beach: Ida bends down, pulls Bottle out of the seaweed and holds it against the light. Cold morning sun from the left. The camera stands still. Small waves on pebbles, a gull far away."},
+        {"name": "The letter", "kind": "gemini_veo", "beats": 6, "enter": "cut", "cast": ["Ida", "Bottle"], "dialogue": "Ida: \"Is anybody there?\" That's all it says.", "say": "She had not spoken for days.",
+         "prompt": "Close-up at a kitchen table, slightly from the side: Ida unrolls a small sheet of paper next to Bottle and reads. A lamp from the right, the window behind her is black. The camera moves in very slowly. A clock ticks."},
+        {"name": "Ink", "kind": "gemini_image", "beats": 4, "motion": "left", "enter": "cut", "cast": ["Bottle"], "sound": "Swell: the strings come in",
+         "prompt": "Extreme close-up of a fountain pen on cream paper beside Bottle, wet ink shining in lamplight, everything behind it dark."},
+        {"name": "The throw", "kind": "gemini_veo", "beats": 5, "enter": "cut", "cast": ["Ida", "Lighthouse", "Bottle"], "dialogue": "Ida: I am.", "sound": "Peak: full strings",
+         "prompt": "Wide from behind: Ida stands on the rocks below Lighthouse and throws Bottle far out into the sea. Low sun ahead of her, spray in the light. The camera rises a little. Wind and surf."},
+        {"name": "A second light", "kind": "gemini_veo", "beats": 9, "enter": "fade", "fade_ms": 1200, "cast": ["Ida", "Lighthouse"], "sound": "Quiet: only the piano is left",
+         "prompt": "Wide at night from the gallery of Lighthouse, over the shoulder of Ida: the beam sweeps over black water, and far out a second light blinks back. The camera stands still. Wind, the hum of the lamp."},
+    ],
+    "voice": "Charon", "delivery": "quiet", "music": "Solo piano, strings and a low drone in D minor, intimate and patient.",
+    "brand": {"name": "", "tagline": "", "color": "#d9a441", "background": "#0c1418", "ink": "#f2ead8"},
+}
+
+
+def test_a_story_from_one_sentence(b):
+    b.run("init", "story")
+    (b.work / "answer.json").write_text(json.dumps(ANSWER))
+    said = b.run("plan", "story", "--brief", "A 30-second short film about an old lighthouse keeper who finds a message in a bottle and answers it.")
+    asked = b.paid()
+    assert kinds(asked) == ["text"] and "\nA STORY\n" in asked[0]["prompt"] and "NO WEBSITE" in asked[0]["prompt"] and "THE CAST SO FAR" not in asked[0]["prompt"]
+    p = b.load("story")
+    assert [m["name"] for m in p["cast"]] == ["Ida", "Lighthouse", "Bottle"] and p["cast"][0]["voice"].startswith("low, dry")
+    # 38 beats were planned for 30 seconds, which are 36.
+    assert abs(sum(s["duration_ms"] for s in p["shots"]) - 30_000) < 100 and "7 shots, 0:30 long, cinematic" in said
+    letter = p["shots"][3]
+    assert letter["cast"] == ["Ida", "Bottle"] and letter["dialogue"] == "Ida: “Is anybody there?” That’s all it says." and p["shots"][1]["headline"] == "Ida’s Answer"
+    assert not [a for a in p["audio_clips"] if a["track"] == "voice"], "The narrator talks over the dialogue"
+    # 5 + 5 + 5 + 7 seconds of film, 2 pictures, 4 first frames, 3 pictures of the cast and the music.
+    assert said.rstrip().endswith("Making it costs about $1.91."), said
+
+    # Cut off, one way or the other: an error, and the project as it was.
+    before = b.file("story").read_bytes()
+    (b.work / "status").write_text("incomplete")
+    (b.work / "answer.json").write_text(json.dumps(ANSWER)[:1500])
+    assert "cut off" in b.run("plan", "story", "--brief", "A film.", ok=False)
+    (b.work / "status").unlink()
+    b.run("plan", "story", "--brief", "A film.", ok=False)
+    assert b.file("story").read_bytes() == before and "THE CAST SO FAR" in b.paid()[0]["prompt"]
+
+
 def test_a_cast_is_made_once(b):
     b.run("init", "film", "--aspect", "9:16")
     b.edit("film", film())
