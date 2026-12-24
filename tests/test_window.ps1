@@ -11,6 +11,8 @@ Add-Type -Namespace Native -Name User -MemberDefinition @'
 [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr window, System.Text.StringBuilder text, int room);
 [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
 [DllImport("user32.dll")] public static extern void mouse_event(uint what, int x, int y, uint data, IntPtr extra);
+[StructLayout(LayoutKind.Sequential)] public struct Gui { public int size, flags; public IntPtr active, focus, capture, menu, move, caret; public int left, top, right, bottom; }
+[DllImport("user32.dll")] public static extern bool GetGUIThreadInfo(int thread, ref Gui gui);
 '@
 $ui = [System.Windows.Automation.AutomationElement]
 
@@ -29,9 +31,13 @@ function Wait-For($what, [scriptblock]$so) {
   Save-Screen trouble
   throw "not so: $what. In front is '$(Get-Front)'."
 }
-# A dialog is ready for a name when its field has the keyboard.
+# A dialog is ready for a name when the caret is in its field.
 function Wait-Dialog($title) {
-  Wait-For "Windows asks: $title" { (Get-Front) -eq $title -and $ui::FocusedElement.Current.ControlType -eq [System.Windows.Automation.ControlType]::Edit }
+  Wait-For "Windows asks: $title" {
+    $gui = [Native.User+Gui]::new()
+    $gui.size = [Runtime.InteropServices.Marshal]::SizeOf($gui)
+    (Get-Front) -eq $title -and [Native.User]::GetGUIThreadInfo(0, [ref]$gui) -and $gui.caret -ne 0
+  }
   Start-Sleep 1
 }
 function Find($name) { $ui::FromHandle($main).FindFirst('Descendants', [System.Windows.Automation.PropertyCondition]::new($ui::NameProperty, $name)) }
@@ -152,18 +158,4 @@ Wait-For 'a command opens it with a project' { (Get-Title) -eq 'Ernte im März -
 Push Menu
 Send '^q'
 Wait-End 'it quits'
-
-# TEMPORARY: which way opens a file whose path has spaces, umlauts and forward slashes?
-$there = "$person\Zwei Wörter"
-New-Item -ItemType Directory $there | Out-Null
-foreach ($n in 'rund vor', 'rund zurück', 'explorer') { Set-Content "$there\$n.txt" $n }
-$run = "$env:SystemRoot\System32\rundll32.exe"
-& $run 'url.dll,FileProtocolHandler' ("$there\rund vor.txt" -replace '\\', '/')
-Start-Sleep 4
-& $run 'url.dll,FileProtocolHandler' "$there\rund zurück.txt"
-Start-Sleep 4
-& "$env:SystemRoot\explorer.exe" "$there\explorer.txt"
-Start-Sleep 5
-Save-Screen opened
-Get-Process | Where-Object MainWindowTitle | Format-Table Name, MainWindowTitle | Out-String | Out-Host
-Get-CimInstance Win32_Process | Where-Object CommandLine -like '*Zwei W*' | Format-List Name, CommandLine | Out-String | Out-Host
+Remove-Item -Recurse -Force $person
