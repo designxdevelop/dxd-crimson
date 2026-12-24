@@ -26,6 +26,10 @@ def ffmpeg(*args):
     subprocess.run(["ffmpeg", "-v", "error", "-y", *map(str, args)], check=True, capture_output=True, stdin=subprocess.DEVNULL)
 
 
+def mime(data):
+    return "image/jpeg" if base64.b64decode(data)[:3] == b"\xff\xd8\xff" else "image/png"
+
+
 def mock_curl(work, args):
     """Only the program under test calls this, with an empty environment. Every call is written down."""
     os.environ["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
@@ -39,11 +43,14 @@ def mock_curl(work, args):
     if url.endswith(":generateContent"):
         call["kind"] = "picture"
         parts = body["contents"][0]["parts"]
-        call["pictures"] = sum("inlineData" in p for p in parts)
+        sent = [p["inlineData"] for p in parts if "inlineData" in p]
+        assert all(p["mimeType"] == mime(p["data"]) for p in sent), [p["mimeType"] for p in sent]
+        call["pictures"] = len(sent)
         call["prompt"] = "\n".join(p.get("text", "[picture]") for p in parts)
         call["aspect"] = body["generationConfig"]["imageConfig"]["aspectRatio"]
-        data = base64.b64encode((work / "picture.png").read_bytes()).decode()
-        answer = {"candidates": [{"content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": data}}]}, "finishReason": "STOP"}]}
+        # Google sends a JPEG when it likes, and Crimson calls every picture .png.
+        data = base64.b64encode((work / "picture.jpg").read_bytes()).decode()
+        answer = {"candidates": [{"content": {"parts": [{"inlineData": {"mimeType": "image/jpeg", "data": data}}]}, "finishReason": "STOP"}]}
     elif url == OPENAI:
         call.update(kind="picture", prompt=body["prompt"])
         answer = {"data": [{"b64_json": base64.b64encode((work / "picture.png").read_bytes()).decode()}]}
@@ -54,7 +61,9 @@ def mock_curl(work, args):
             seconds = body["response_format"]["duration"].rstrip("s")
             call.update(seconds=int(seconds), aspect=body["response_format"]["aspect_ratio"])
             parts = body["input"] if isinstance(body["input"], list) else [{"type": "text", "text": body["input"]}]
-            call["pictures"] = sum(p["type"] == "image" for p in parts)
+            sent = [p for p in parts if p["type"] == "image"]
+            assert all(p["mime_type"] == mime(p["data"]) for p in sent), [p["mime_type"] for p in sent]
+            call["pictures"] = len(sent)
             call["prompt"] = parts[-1]["text"]
             film = work / f"film-{seconds}.mp4"
             if not film.exists():
@@ -109,7 +118,8 @@ class Bench:
         work.mkdir()
         self.program, self.work = program, work
         self.env = {**clean_env(), **KEYS, "CRIMSON_HOME": str(work / "home"), "CRIMSON_ROOT": str(program)}
-        ffmpeg("-f", "lavfi", "-i", "testsrc=s=1376x768", "-frames:v", "1", work / "picture.png")
+        for name in ("picture.png", "picture.jpg"):
+            ffmpeg("-f", "lavfi", "-i", "testsrc=s=1376x768", "-frames:v", "1", work / name)
 
     def run(self, *args, ok=True, stdin=""):
         out = subprocess.run([self.program / "bin/crimson", *args], cwd=self.work, env=self.env, input=stdin, capture_output=True, text=True, timeout=300)
@@ -385,6 +395,15 @@ def test_the_cast_from_outside(b):
     clip = json.loads(tool("crimson_edit_clip", clip_id=clip["id"], set={"cast": ["Balu"], "dialogue": ""}))["project"]["shots"][-1]
     assert clip["cast"] == ["Balu"] and not clip["dialogue"]
     assert b.paid() == []
+    # A first frame that an agent takes from another clip is used as it is.
+    tool("crimson_make_clip", clip_id=walk["id"])
+    frame = next(s for s in b.load("cast")["shots"] if s["id"] == walk["id"])["image_path"]
+    assert "/first-frame-" in frame and kinds(b.paid()) == ["picture", "picture", "video"]
+    tool("crimson_make_clip", clip_id=clip["id"])
+    assert kinds(b.paid()) == ["picture", "video"]
+    tool("crimson_edit_clip", clip_id=clip["id"], set={"image_path": frame})
+    tool("crimson_make_clip", clip_id=clip["id"])
+    assert kinds(b.paid()) == ["video"] and b.load("cast")["shots"][-1]["image_path"] == frame
     tool("crimson_cast", name="Boat", make=True)
     boat = b.load("cast")["cast"][2]
     assert kinds(b.paid()) == ["picture"] and "/cast-" in boat["picture"] and boat["key"]
@@ -394,7 +413,7 @@ def test_the_cast_from_outside(b):
     b.run("cast", "cast", "Boat", "--remove")
     b.run("cast", "cast", "Boat", "--remove", ok=False)
     b.run("cast", "cast", "Balu", "--picture", "none")
-    assert [m["picture"] for m in b.load("cast")["cast"]] == ["", ""]
+    assert [bool(m["picture"]) for m in b.load("cast")["cast"]] == [False, True]
 
 
 def test_other_picture_models(b):
