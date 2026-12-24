@@ -1,0 +1,106 @@
+namespace dxd_crimson
+
+// Every version of a clip that a model or a renderer made. A take is the clip as it was when it was made, so going
+// back to one brings its words, its people and its picture along, and nothing has to be bought again.
+
+/// Clips that come out different every time, for money or for minutes.
+pub fn has_takes(s: Shot) -> bool { s.kind == "gemini_veo" || s.kind == "gemini_image" || is_world(s) }
+
+/// A new camera move over the same picture, or the same world in another size, is no other take.
+priv fn take_media(s: Shot) -> str {
+    let made = if s.kind == "gemini_image" { s.image_path.clone() } else if is_world(s) { s.script_path.clone() } else { s.video_path.clone() }
+    if made.is_empty() { s.video_path.clone() } else { made }
+}
+
+priv fn as_take(s: Shot) -> Shot {
+    let t = s.clone()
+    t.takes = []
+    t.id = "take-${std.hash.xxh64(std.bytes.of_str(std.path.file_name(take_media(s)) ?? ""), 0u64)}"
+    t.last_error = ""
+    t
+}
+
+/// The take that plays now.
+pub fn take_now(s: Shot) -> Option<u64> { s.takes.find_index(|t| take_media(t) == take_media(s)) }
+
+/// Puts a take on the list, or its newest rendering in the place of the last one.
+pub fn keep_take(mut s: Shot, done: Shot) {
+    if !has_takes(done) || done.video_path.is_empty() { return }
+    let t = as_take(done)
+    if s.takes.find_index(|x| x.id == t.id) is .Some(at) { replace_shot_at(mut s.takes, at, move t) } else { s.takes.push(move t) }
+}
+
+/// Call before new media goes on a clip: what it showed so far stays on the list. `stale` when its words have changed since.
+pub fn keep_shown(mut s: Shot, stale: bool) {
+    if !s.takes.is_empty() || s.video_path.is_empty() || shot_is_draft(s) { return }
+    let was = s.clone()
+    // Nobody knows its words any more. Without a key it counts as what it is.
+    if stale { was.render_key = "" }
+    keep_take(mut s, was)
+}
+
+/// Plays another take. The clip keeps its place, its length and how it is framed.
+pub fn choose_take(mut p: Project, id: str, at: u64) -> bool {
+    let .Some(ix) = find_shot_index(p, id) else { return false }
+    let now = p.shots[ix].clone()
+    if at >= now.takes.len() || take_now(now) == .Some(at) { return false }
+    // A trim belongs to the take it was made on.
+    if take_now(now).is_some() && !shot_needs_render(p, now) { keep_take(mut now, now.clone()) }
+    let next = now.takes[at].clone()
+    next.id = now.id.clone()
+    next.name = now.name.clone()
+    next.takes = now.takes.clone()
+    next.transition = now.transition.clone()
+    next.transition_ms = now.transition_ms
+    next.volume = now.volume
+    next.motion = now.motion.clone()
+    next.motion_offset_ms = now.motion_offset_ms
+    next.motion_span_ms = now.motion_span_ms
+    next.duration_ms = now.duration_ms
+    if next.kind == "gemini_veo" && next.source_ms > next.trim_in_ms { next.duration_ms = std.num.min(next.duration_ms, next.source_ms - next.trim_in_ms) }
+    replace_shot_at(mut p.shots, ix, move next)
+    true
+}
+
+priv fn made_as(p: Project, words: str, file: str) -> Shot {
+    let d = p.shots[0].clone()
+    d.prompt = words.clone()
+    d.video_path = file.clone()
+    d.source_ms = 5000
+    d.takes = []
+    d.render_key = shot_render_key(p, d)
+    d
+}
+
+test "takes: a second one is kept beside the first, and going back brings its words along" {
+    let p = Project { id: "p", name: "P", shots: [Shot { id: "shot-01", name: "Sea", kind: "gemini_veo", prompt: "A calm sea", duration_ms: 4000 }] }
+    let first = made_as(p, "A calm sea", "/p/renders/a.mp4")
+    assert apply_shot_media(mut p, first) && p.shots[0].takes.len() == 1
+    p.shots[0].prompt = "A storm"
+    let second = made_as(p, "A storm", "/p/renders/b.mp4")
+    assert apply_shot_media(mut p, second) && p.shots[0].takes.len() == 2 && take_now(p.shots[0]) == .Some(1u64)
+    p.shots[0].trim_in_ms = 1000
+    p.shots[0].duration_ms = 2000
+    assert choose_take(mut p, "shot-01", 0)
+    assert p.shots[0].prompt == "A calm sea" && p.shots[0].video_path == "/p/renders/a.mp4" && p.shots[0].trim_in_ms == 0 && p.shots[0].duration_ms == 2000
+    assert !shot_needs_render(p, p.shots[0]) && p.shots[0].id == "shot-01"
+    assert !choose_take(mut p, "shot-01", 0) && !choose_take(mut p, "shot-01", 9)
+    assert choose_take(mut p, "shot-01", 1) && p.shots[0].trim_in_ms == 1000 && !shot_needs_render(p, p.shots[0])
+    // The same media again is the same take, and the list has no say in what is out of date.
+    let key = shot_render_key(p, p.shots[0])
+    assert apply_shot_media(mut p, second) && p.shots[0].takes.len() == 2 && shot_render_key(p, p.shots[0]) == key
+}
+
+test "takes: a clip from before there were any keeps the one it had" {
+    let old = Shot { id: "shot-01", name: "Sea", kind: "gemini_veo", prompt: "New words", duration_ms: 4000, video_path: "/p/renders/old.mp4", source_ms: 4000, render_key: "gemini_veo-1" }
+    let p = Project { id: "p", name: "P", shots: [old.clone()] }
+    let done = old.clone()
+    done.video_path = "/p/renders/new.mp4"
+    done.render_key = shot_render_key(p, done)
+    assert apply_shot_media(mut p, done) && p.shots[0].takes.map(|t| t.video_path.clone()) == ["/p/renders/old.mp4", "/p/renders/new.mp4"]
+    assert choose_take(mut p, "shot-01", 0) && !shot_needs_render(p, p.shots[0])
+    // Titles make themselves over and over. They have no takes.
+    let t = Shot { id: "t", name: "T", kind: "title_card" }
+    keep_take(mut t, Shot { id: "t", name: "T", kind: "title_card", video_path: "/x.mp4" })
+    assert t.takes.is_empty()
+}
