@@ -1,15 +1,22 @@
 namespace dxd_crimson
 
-// Keeps an installed Crimson.app current. The editor, the `crimson` command and the MCP server are one program,
-// so all of them change with the app. A newer release comes from GitHub and counts only if macOS agrees that it
-// is ours: signed by Design X Develop and cleared by Apple. The editor then offers to restart into it, or puts
-// it in place when it closes. `crimson update` and the crimson_update tool put it in place at once, unless the
-// editor is open.
+// Keeps an installed Crimson current. The editor, the `crimson` command and the MCP server are one program,
+// so all of them change with the app. A newer release comes from GitHub and counts only if it is ours. On a Mac
+// macOS has to agree: signed by Design X Develop and cleared by Apple. On Linux and Windows the archive has to
+// carry a signature of our release key, whose public half is in this program. The editor then offers to restart
+// into it, or puts it in place when it closes. `crimson update` and the crimson_update tool put it in place at
+// once, unless the editor is open.
 
 pub const VERSION: str = "0.3.4"
 
 pub const RELEASES: str = "https://github.com/designxdevelop/dxd-crimson/releases"
-priv const ASSET: str = "Crimson-macOS-arm64.zip"
+/// The public half of the key that scripts/sign-release.blood signs with, as Base64. Only what GitHub builds for a
+/// release has it (.github/workflows/build.yml), so whoever builds Crimson themselves keeps their own.
+priv const RELEASE_KEY: str = ""
+/// What curl may use.
+priv const WEB: str = "=https"
+/// What an archive has in it.
+priv const NEXT: str = if std.os.target() is .MacOs { "Crimson.app" } else { "Crimson" }
 priv const PROGRAM: str = if std.os.target() is .MacOs { "/Contents/MacOS/Crimson" } else if std.os.target() is .Windows { "/bin/crimson.exe" } else { "/bin/crimson" }
 priv const OURS: str = r#"=identifier "com.designxdevelop.crimson" and anchor apple generic and certificate leaf[subject.OU] = "2CKK5ZNTJG""#
 
@@ -20,6 +27,11 @@ pub fn app_bundle() -> Option<str> needs { std.sys.Fs, std.sys.Process } {
     let dir = std.path.parent(me) ?? ""
     if (std.path.file_name(dir) ?? "") == "bin" { dir = std.path.parent(dir) ?? "" }
     if !dir.is_empty() && (std.sys.Fs.exists("${app_files(dir)}/opencode.json") ?? false) { .Some(dir) } else { .None }
+}
+
+/// The app for an editor that keeps it current, "" for one that somebody built. macOS is asked about that later.
+pub fn updating_app() -> str needs { std.sys.Fs, std.sys.Process } {
+    if RELEASE_KEY.is_empty() && !(std.os.target() is .MacOs) { "" } else { app_bundle() ?? "" }
 }
 
 /// What the app brings along: bridges, pages, fonts.
@@ -76,37 +88,54 @@ priv fn says_yes(program: str, args: [str]) -> bool needs { std.sys.Process } {
 }
 
 priv fn signed_by_us(app: str) -> bool needs { std.sys.Process } {
+    if !(std.os.target() is .MacOs) { return !RELEASE_KEY.is_empty() }
     says_yes("/usr/bin/codesign", ["--verify", "--deep", "--strict", "-R", OURS, app.clone()])
 }
 
-/// The version of an app on this Mac, "" when there is none.
-priv fn version_of(app: str) -> str needs { std.sys.Process } {
+/// The version of an app on this computer, "" when there is none.
+priv fn version_of(app: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    if !(std.os.target() is .MacOs) { return (std.sys.Fs.read_text("${app_files(app)}/VERSION") ?? "").trim() }
     let plist = std.path.join(app, "Contents/Info.plist")
     let out = try { run_cmd("/usr/bin/plutil", ["-extract", "CFBundleShortVersionString", "raw", plist], "", 10)? } catch { CrimsonError { .. } => return "" }
     if exit_code_of(out.status) == 0 { out.stdout.trim().clone() } else { "" }
 }
 
-priv fn is_release(app: str, version: str) -> bool needs { std.sys.Process } {
-    version_of(app) == version && signed_by_us(app) && says_yes("/usr/sbin/spctl", ["--assess", "--type", "execute", app.clone()])
+/// Elsewhere than on a Mac an app gets to where it waits only after its archive was checked, and nobody can change it there
+/// who could not change the installed one.
+priv fn is_release(app: str, version: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if version_of(app) != version { return false }
+    !(std.os.target() is .MacOs) || signed_by_us(app) && says_yes("/usr/sbin/spctl", ["--assess", "--type", "execute", app.clone()])
 }
 
-priv fn update_dir() -> str needs { std.sys.Env } { std.path.join(cache_dir(), "update") }
+/// Where a new version waits. On Linux and Windows that is beside the app: a rename puts it in, which reaches no other disk.
+priv fn update_dir(app: str) -> str needs { std.sys.Env } {
+    if std.os.target() is .MacOs { std.path.join(cache_dir(), "update") } else { "${std.path.parent(app) ?? ""}/.crimson-update" }
+}
+
+priv fn asset() -> str {
+    match std.os.target() {
+        .MacOs => "Crimson-macOS-arm64.zip",
+        .Windows => "Crimson-Windows-x86_64.zip",
+        _ => if std.os.host_arch_raw() is .Some(.Aarch64) { "Crimson-Linux-arm64.tar.gz" } else { "Crimson-Linux-x86_64.tar.gz" },
+    }
+}
 
 /// GitHub answers with the address of the newest release, which ends in its tag.
-priv fn newest_version(seconds: u64) -> str needs { std.sys.Process } fails { CrimsonError } {
-    let asked = run_cmd("/usr/bin/curl", ["-sS", "--proto", "=https", "--max-time", "$seconds", "-o", "/dev/null", "-w", "%{redirect_url}", "$RELEASES/latest"], "", seconds + 10)?
+priv fn newest_version(seconds: u64) -> str needs { std.sys.Env, std.sys.Process } fails { CrimsonError } {
+    let nowhere = if std.os.target() is .Windows { "NUL" } else { "/dev/null" }
+    let asked = run_cmd(curl_bin(), ["-sS", "--proto", WEB, "--max-time", "$seconds", "-o", nowhere, "-w", "%{redirect_url}", "$RELEASES/latest"], "", seconds + 10)?
     if exit_code_of(asked.status) != 0 { fail crimson_err("update_check", "GitHub did not answer: ${first_line(asked.stderr)}") }
     asked.stdout.trim().replace("$RELEASES/tag/v", "")
 }
 
 /// Brings the newest release here and returns its version, or "" when this is the newest.
-pub fn fetch_update() -> str needs { Av, std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } { in_turn(false)? }
+pub fn fetch_update() -> str needs { Av, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } { in_turn(false)? }
 
 /// `crimson update`, and crimson_update for agents: puts it in, too, and says what happened.
-pub fn update_now() -> str needs { Av, std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } { in_turn(true)? }
+pub fn update_now() -> str needs { Av, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } { in_turn(true)? }
 
 /// The editor, a command and an agent may all want an update at once.
-priv fn in_turn(put_in: bool) -> str needs { Av, std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+priv fn in_turn(put_in: bool) -> str needs { Av, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
     let app = app_bundle() ?? ""
     // Whoever builds and signs Crimson themselves keeps their own.
     if app.is_empty() || !signed_by_us(app) { fail crimson_err("own_build", "You built this Crimson yourself, so it does not update itself") }
@@ -118,10 +147,10 @@ priv fn in_turn(put_in: bool) -> str needs { Av, std.sys.Env, std.sys.Fs, std.sy
     }
 }
 
-priv fn bring_newest(app: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+priv fn bring_newest(app: str) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
     let version = newest_version(20)?
-    let dir = update_dir()
-    let next = std.path.join(dir, "Crimson.app")
+    let dir = update_dir(app)
+    let next = std.path.join(dir, NEXT)
     // Not VERSION: the app may be newer than this process, when another one has put an update in.
     let newer = is_newer(version, version_of(app))
     if newer && is_release(next, version) { return version }
@@ -130,14 +159,22 @@ priv fn bring_newest(app: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.P
     if std.sys.Fs.exists(old) ?? false { let _ = try std.sys.Fs.remove_tree(old) }
     if !newer { return "" }
 
-    if !says_yes("/bin/mkdir", ["-p", dir.clone()]) { fail crimson_err("update_dir", "There is no room for the update in $dir") }
-    let zip = std.path.join(dir, ASSET)
+    let mac = std.os.target() is .MacOs
+    let room = if mac { says_yes("/bin/mkdir", ["-p", dir.clone()]) } else { (try std.sys.Fs.make_dir_all(dir)) is .Ok(_) }
+    if !room { fail crimson_err("update_dir", "There is no room for the update in $dir") }
+    let (zip, from) = (std.path.join(dir, asset()), "$RELEASES/download/v$version/${asset()}")
     // Some of GitHub's connections are a hundred times slower than the next one. So a slow download starts over,
     // and only the last try, without the first six arguments, gets all the time it needs.
-    let args = ["--speed-limit", "100000", "--speed-time", "5", "--retry", "2", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--max-time", "900", "-o", zip.clone(), "$RELEASES/download/v$version/$ASSET"]
-    let got = run_cmd("/usr/bin/curl", args, "", 930)?
-    if exit_code_of(got.status) != 0 { got = run_cmd("/usr/bin/curl", args[6..args.len()], "", 930)? }
+    let args: Vec<str> = ["--speed-limit", "100000", "--speed-time", "5", "--retry", "2", "-fsSL", "--proto", WEB, "--proto-redir", WEB, "--max-time", "900", "-o", zip.clone(), from.clone()]
+    if !mac { for a in ["-o", "$zip.sig", "$from.sig", "--fail-early"] { args.push(a.clone()) } }
+    let got = run_cmd(curl_bin(), args, "", 930)?
+    if exit_code_of(got.status) != 0 { got = run_cmd(curl_bin(), args[6..args.len()], "", 930)? }
     if exit_code_of(got.status) != 0 { fail crimson_err("update_download", "The new version did not download: ${first_line(got.stderr)}") }
+    if !mac {
+        defer { remove_if_exists(zip); remove_if_exists("$zip.sig") }
+        unpack(zip, dir, version)?
+        return version
+    }
     let unpacked = says_yes("/usr/bin/ditto", ["-x", "-k", zip.clone(), dir.clone()])
     remove_if_exists(zip)
     if !unpacked || !is_release(next, version) {
@@ -147,27 +184,75 @@ priv fn bring_newest(app: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.P
     version
 }
 
-/// Puts the version that is waiting in this app's place. What runs now goes on from the old one, which the
-/// next check clears away.
-pub fn swap_update(app: str, version: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let dir = update_dir()
-    let next = std.path.join(dir, "Crimson.app")
-    // It may have waited for days.
-    is_release(next, version) && trade_places(app, next, std.path.join(dir, "old.app"))
+/// The Linux and Windows part: nothing touches an archive before it has proved to be ours, and an app is in `dir` only
+/// when all of it is there and has said its version. One for another system, or one that lacks a library, cannot.
+priv fn unpack(archive: str, dir: str, version: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    if !is_ours(RELEASE_KEY, archive) { fail crimson_err("update_refused", "The new version is not signed by Design X Develop, so it was thrown away") }
+    let part = "$dir/part"
+    defer { let _ = try std.sys.Fs.remove_tree(part) }
+    let _ = try std.sys.Fs.make_dir_all(part)
+    if !says_yes(tar_bin(), ["-xf", archive.clone(), "-C", part.clone()]) { fail crimson_err("update_dir", "There is no room for the update in $dir") }
+    let next = "$part/$NEXT"
+    let (said, trouble) = match (try run_cmd("$next$PROGRAM", ["--version"], "", 60)) { .Ok(out) => (out.stdout.clone(), first_line(out.stderr)), .Err(_) => ("", "") }
+    if !said.starts_with("crimson $version ") || version_of(next) != version {
+        fail crimson_err("update_refused", "Crimson $version does not run on this computer, so it was thrown away. $trouble".trim())
+    }
+    if !move_file(next, "$dir/$NEXT") { fail crimson_err("update_dir", "There is no room for the update in $dir") }
 }
 
-priv fn replace_app(app: str) -> str needs { Av, std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+/// Whether FILE.sig beside an archive is the signature of the key with this public half.
+priv fn is_ours(public: str, archive: str) -> bool needs { std.sys.Fs } {
+    let raw = from_base64(public)
+    if raw.len() != 32 { return false }
+    let key: [u8; 32] = [0u8; 32]
+    for i in 0..32 { key[i] = raw[i] }
+    let signature = from_base64(std.sys.Fs.read_text("$archive.sig") ?? "")
+    let data = try { std.sys.Fs.read(archive)? } catch { std.sys.IoError { .. } => return false }
+    std.crypto.ed25519_verify_bytes(key, data, signature) is .Valid
+}
+
+priv fn from_base64(text: str) -> Vec<u8> {
+    try { std.enc.base64_decode_vec(std.bytes.of_str(text.trim()), .Standard)? } catch { std.Malformed { .. } => [] }
+}
+
+/// Puts the version that is waiting in this app's place. What runs now goes on from the old one, which the
+/// next check clears away.
+pub fn swap_update(app: str, version: str) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let dir = update_dir(app)
+    let next = std.path.join(dir, NEXT)
+    // It may have waited for days.
+    if !is_release(next, version) { return false }
+    // What still runs from an older one keeps its files there.
+    if std.os.target() is .Windows { trade_files(app, next, "$dir/old-${std.sys.Clock.wall().ns}") } else { trade_places(app, next, std.path.join(dir, "old.app")) }
+}
+
+priv fn replace_app(app: str) -> str needs { Av, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
     let version = bring_newest(app)?
     if version.is_empty() { return "You have the newest Crimson, ${version_of(app)}." }
     if is_open(app) {
-        let _ = Av.tell()
+        if std.os.target() is .MacOs { let _ = Av.tell() } else { let _ = try std.sys.Fs.write_atomic(bell(), []) }
         return "Crimson $version is ready. The app is open, so it asks there when to restart. The new version also goes in when you close the app."
     }
-    if !swap_update(app, version) { fail crimson_err("update_swap", "Crimson $version is ready, but this Mac did not let a command replace the app. Open Crimson and choose Restart now.") }
+    if !swap_update(app, version) { fail crimson_err("update_swap", "Crimson $version is ready, but ${this_computer()} did not let a command replace the app. Open Crimson and choose Restart now.") }
     "Crimson is now $version: the app, the crimson command and the MCP server."
 }
 
-/// An open editor holds on to its own program file (crimson_av_open), however it was started.
+/// The file whose change tells an open editor on Linux and Windows to look for a new version.
+priv fn bell() -> str needs { std.sys.Env } { "${cache_dir()}/update.bell" }
+
+/// When it was last rung.
+pub fn bell_time() -> i64 needs { std.sys.Env, std.sys.Fs } { if (try std.sys.Fs.stat(bell())) is .Ok(s) { s.modified.ns } else { 0 } }
+
+/// Holds on to the app for as long as the editor is open. On a Mac crimson_av_open does it.
+pub fn hold_app() -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Process } {
+    if std.os.target() is .MacOs { return .None }
+    let .Some(app) = app_bundle() else { return .None }
+    let fd = try { std.sys.Fs.open("$app$PROGRAM", .Read)? } catch { std.sys.IoError { .. } => return .None }
+    let _ = try std.sys.Fs.lock(fd, .SharedNonBlocking)
+    .Some(fd)
+}
+
+/// An open editor holds on to its own program file (hold_app), however it was started.
 priv fn is_open(app: str) -> bool needs { std.sys.Fs } {
     let fd = try { std.sys.Fs.open("$app$PROGRAM", .Read)? } catch { std.sys.IoError { .. } => return false }
     let got = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
@@ -197,6 +282,48 @@ priv fn trade_places(app: str, next: str, old: str) -> bool needs { std.sys.Fs }
     false
 }
 
+/// Windows moves no folder while a program in it runs, but every file, even that program. So the new files take the
+/// places of the old ones one by one, the note with the version last: until then the old version counts, and after a
+/// power cut the next try goes on from there.
+/// ponytail: files that a new version no longer has stay. Nothing asks for them.
+priv fn trade_files(app: str, next: str, old: str) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    let names = files_below(next, "").filter(|n| n != "share/VERSION")
+    names.push("share/VERSION")
+    for i in 0..names.len() {
+        let (at, aside) = ("$app/${names[i]}", "$old/${names[i]}")
+        for path in [at.clone(), aside.clone()] { let _ = try std.sys.Fs.make_dir_all(std.path.parent(path) ?? "") }
+        if (!(std.sys.Fs.exists(at) ?? true) || move_file(at, aside)) && move_file("$next/${names[i]}", at) { continue }
+        // Back to how it was, the file that did not move first.
+        for k in 0..(i + 1) {
+            let name = names[i - k]
+            if k > 0 { let _ = move_file("$app/$name", "$next/$name") }
+            if std.sys.Fs.exists("$old/$name") ?? false { let _ = move_file("$old/$name", "$app/$name") }
+        }
+        return false
+    }
+    let _ = try std.sys.Fs.remove_tree(next)
+    true
+}
+
+priv fn files_below(dir: str, at: str) -> Vec<str> needs { std.sys.Fs } {
+    let all: Vec<str> = []
+    for e in std.sys.Fs.list("$dir/$at") ?? [] {
+        let path = if at.is_empty() { e.name.clone() } else { "$at/${e.name}" }
+        if e.kind == .Dir { for f in files_below(dir, path) { all.push(f.clone()) } } else { all.push(path) }
+    }
+    all
+}
+
+/// On Windows a virus scanner may hold a new file for a moment.
+priv fn move_file(from: str, to: str) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    for _ in 0..20 {
+        if (try std.sys.Fs.rename(from, to)) is .Ok(_) { return true }
+        if !(std.os.target() is .Windows) { return false }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    false
+}
+
 /// With a project, if `document` is one.
 pub fn open_app(app: str, document: str) -> bool needs { std.sys.Process } {
     let args: Vec<str> = if std.os.target() is .MacOs { ["-a", app.clone()] } else { ["app"] }
@@ -208,8 +335,9 @@ pub fn open_app(app: str, document: str) -> bool needs { std.sys.Process } {
     }
 }
 
-/// Opens the app again as soon as this one has closed.
+/// Opens the app again as soon as this one has closed. Elsewhere than on a Mac two can be open, so it need not wait.
 pub fn reopen_after_quit(app: str) needs { std.sys.Process } {
+    if !(std.os.target() is .MacOs) { let _ = open_app(app, ""); return }
     let _ = start_free("/bin/sh", ["-c", "while kill -0 \"$$1\" 2>/dev/null; do sleep 0.1; done; exec /usr/bin/open \"$$2\"", "crimson", "${std.sys.Process.pid()}", app.clone()])
 }
 
@@ -281,5 +409,52 @@ test "an update takes the app's place, or leaves everything as it was" {
         // Nothing is waiting now, so the app has to stay.
         assert !trade_places("$dir/app", "$dir/next", "$dir/old")
         assert std.sys.Fs.read_text("$dir/app/who")? == "next"
+    }
+}
+
+test "file by file, a new version goes in whole or not at all" {
+    provide { std.sys.Host } {
+        let dir = "${temp_dir()}/crimson-files-test-${std.sys.Process.pid()}"
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let both: Vec<str> = ["bin/crimson.exe", "share/web/a.js", "share/VERSION"]
+        for (app, files) in [("app", both.clone()), ("next", both.clone())] {
+            for f in files {
+                std.sys.Fs.make_dir_all(std.path.parent("$dir/$app/$f") ?? "")?
+                std.sys.Fs.write_atomic("$dir/$app/$f", std.bytes.of_str(app))?
+            }
+        }
+        std.sys.Fs.write_atomic("$dir/next/share/new.txt", std.bytes.of_str("next"))?
+        // A file where a folder has to go: the old page cannot move out of the way.
+        std.sys.Fs.make_dir_all("$dir/stuck/share")?
+        std.sys.Fs.write_atomic("$dir/stuck/share/web", [])?
+        assert !trade_files("$dir/app", "$dir/next", "$dir/stuck")
+        for f in both { assert std.sys.Fs.read_text("$dir/app/$f")? == "app" && std.sys.Fs.read_text("$dir/next/$f")? == "next" }
+        assert !(std.sys.Fs.exists("$dir/app/share/new.txt")?) && std.sys.Fs.exists("$dir/next/share/new.txt")?
+
+        assert trade_files("$dir/app", "$dir/next", "$dir/old")
+        for f in both { assert std.sys.Fs.read_text("$dir/app/$f")? == "next" && std.sys.Fs.read_text("$dir/old/$f")? == "app" }
+        assert std.sys.Fs.read_text("$dir/app/share/new.txt")? == "next" && !(std.sys.Fs.exists("$dir/next")?)
+    }
+}
+
+test "only an archive with our signature counts" {
+    provide { std.sys.Host } {
+        let dir = "${temp_dir()}/crimson-sign-test-${std.sys.Process.pid()}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let archive = "$dir/a.tar.gz"
+        // Made with OpenSSL, by a key that was thrown away.
+        let ours = "++oeg6/UPImzag1VK0lrgI0dO87y4SwCAByoSW3EsHU="
+        let signature = "RBVnHJkPsqXW2+l1FViTkEQguUgP/4lJuMNq06Vt5pRYbuGlBSAjm+JOBRE9T2k8NDf7kdWUkJD/J/TVt7iRCA==\n"
+        std.sys.Fs.write_atomic(archive, std.bytes.of_str("crimson"))?
+        assert !is_ours(ours, archive)
+        std.sys.Fs.write_atomic("$archive.sig", std.bytes.of_str(signature))?
+        assert is_ours(ours, archive)
+        for other in ["", "++oeg6", "Oe1qaT5D84zakgC/YN85A8JFp4MUJprgoTLbev3erh0="] { assert !is_ours(other, archive) }
+        std.sys.Fs.write_atomic("$archive.sig", std.bytes.of_str(signature.replace("RBV", "RBW")))?
+        assert !is_ours(ours, archive)
+        std.sys.Fs.write_atomic("$archive.sig", std.bytes.of_str(signature))?
+        std.sys.Fs.write_atomic(archive, std.bytes.of_str("Crimson"))?
+        assert !is_ours(ours, archive)
     }
 }

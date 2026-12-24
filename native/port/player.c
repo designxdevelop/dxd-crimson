@@ -413,7 +413,6 @@ uint64_t crimson_av_is_app(void) {
     return 1;
 #endif
 }
-uint64_t crimson_av_tell(void) { return 0; }
-uint64_t crimson_av_follow(void) { return 0; }
+uint64_t crimson_av_tell(void) { return 0; } // src/update.blood has a file for that
 uint64_t crimson_text_show(const uint8_t *a, size_t n) { return 1; }
 uint64_t crimson_text_read(uint8_t *o, size_t c) { return 0; }

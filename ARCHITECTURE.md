@@ -56,12 +56,14 @@ The model keeps the tempo exactly but not always the lengths. `src/audio.blood` 
 
 An installed app asks GitHub for the newest release at start and once a day. The download is unpacked into `~/Library/Caches/com.designxdevelop.crimson/update` and kept only if `codesign` finds the identifier and team of Design X Develop and `spctl` finds Apple's notarization. It goes in when you restart from the message, or when the app closes, by two renames that are undone if the second fails. An app signed by anyone else never asks.
 
+On Linux and Windows the archive has a file with an Ed25519 signature beside it, and nothing looks into an archive before that proves it to be ours. The public half of the key is in the program, but only in what GitHub builds for a release, so a Crimson you built yourself never asks. The new version waits in `.crimson-update` beside the app, once it has started there and said its version. On Linux it goes in by the same two renames. Windows moves no folder in which a program runs, so there the files change places one by one, and all go back if one of them cannot.
+
 The editor, the `crimson` command and the MCP server are one program, so one update serves all three:
 
 - At every start an app in an Applications folder sees to the `crimson` command in Terminal (`keep_command`). That is a link to the program inside the app. A `crimson` that is anything else stays.
 - `crimson update` and the `crimson_update` tool download and check a release the same way, then put it in at once. A lock on `update.lock` in the cache folder keeps two updates from getting in each other's way.
-- An open editor holds a shared lock on its own program file. An update from outside sees that, leaves the app alone and tells the editor with a distributed notification. The editor then shows the message to restart.
-- An MCP server looks at its program file whenever a request comes in. If an update has replaced it, it starts over as the new program, which answers that request.
+- An open editor holds a shared lock on its own program file. An update from outside sees that, leaves the app alone and tells the editor with a distributed notification, or on Linux and Windows by touching `update.bell` in the cache folder. The editor then shows the message to restart.
+- An MCP server looks at its program file whenever a request comes in. If an update has replaced it, it starts over as the new program, which answers that request. On Windows the new program is its child, and it only waits for that.
 - Commands in a terminal window and answers to agents mention a new version. For that they ask GitHub at most once a day and keep the answer in `newest` in the cache folder. Output for scripts stays as it was: the mention goes to stderr, and for agents into a content block of its own.
 
 To publish a version:
@@ -70,6 +72,9 @@ To publish a version:
 2. `./scripts/build-macos-app.sh` builds and signs `dist/Crimson.app`.
 3. `./scripts/notarize.sh` sends it to Apple with the account signed in to Xcode, waits, and staples the ticket. A few minutes.
 4. `ditto -c -k --norsrc --noextattr --noqtn --noacl --keepParent dist/Crimson.app Crimson-macOS-arm64.zip`, then attach that file to a GitHub release tagged `v<version>`. Its name must stay the same.
+5. Take the Linux and Windows archives from the build of that commit on GitHub, sign them with `CRIMSON_RELEASE_KEY=... blood run scripts/sign-release.blood -- <files>`, and attach each with its `.sig`.
+
+The release key is 32 random bytes as Base64 (`openssl rand -base64 32`), made once and kept with the other keys of the company, not in this repository. The script prints its public half. That goes into the repository variable `CRIMSON_PUBLIC_KEY` on GitHub, from where the build puts it into the program. Without that variable the builds do not update themselves. `python3 tests/test_update.py` tries all of this on Linux and Windows with a key and a server of its own.
 
 ## Where projects live
 
