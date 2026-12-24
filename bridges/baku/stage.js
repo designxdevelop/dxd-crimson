@@ -94,6 +94,8 @@ export class Stage {
     r.use_motion_blur = options.blur !== 0;
     r.motion_blur_shutter = options.blur ?? 0.5;
     const c = s.cycles;
+    // Five times as fast as the processor, which Blender takes by itself where there is no graphics chip to use.
+    c.device = 'GPU';
     c.samples = P.samples;
     c.use_adaptive_sampling = true;
     c.adaptive_threshold = 0.03;

@@ -485,10 +485,13 @@ priv fn wordless(kind: str, prompt: str) -> bool {
     (kind == "gemini_image" || kind == "gemini_veo" || kind == "voice" || kind == "music") && prompt.trim().is_empty()
 }
 
+/// A clip that cannot be made before somebody says what it is. A world is also said by its scene.
+priv fn unsaid(c: Shot) -> bool { wordless(c.kind, c.prompt) || (is_world(c) && c.prompt.trim().is_empty() && c.script_path.is_empty()) }
+
 /// Everything that is not made, or no longer matches: (clips, what making it costs in cents).
 pub fn Studio.unmade(s: Studio) -> (Vec<str>, u64) {
     let ids: Vec<str> = []
-    for sh in s.p.shots { if shot_needs_render(s.p, sh) && !wordless(sh.kind, sh.prompt) { ids.push(sh.id.clone()) } }
+    for sh in s.p.shots { if shot_needs_render(s.p, sh) && !unsaid(sh) { ids.push(sh.id.clone()) } }
     for c in s.p.audio_clips { if audio_needs_render(c) && !wordless(c.track, c.prompt) { ids.push(c.id.clone()) } }
     let cents = cents_for(s.p, ids)
     (ids, cents)
@@ -834,14 +837,14 @@ pub fn add_clip(mut s: Studio, kind: str) {
     } else if kind == "website" {
         Shot { id: id.clone(), name: "Website", kind: "website", duration_ms: 3000 }
     } else if kind == "baku_3d" {
-        Shot { id: id.clone(), name: "3D scene", kind: "baku_3d", duration_ms: 3000, headline: brand.name.clone(), subheadline: brand.tagline.clone() }
+        Shot { id: id.clone(), name: "World", kind: "baku_3d", template: "world", duration_ms: 5000 }
     } else {
         Shot { id: id.clone(), name: "Title", kind: "title_card", duration_ms: 2500, headline: brand.name.clone(), subheadline: brand.tagline.clone() }
     }
     let _ = try s.p.shots.insert(s.insert_at(), move clip)
     touched(mut s)
     show_clip(mut s, id)
-    if kind == "website" { s.asking = true } else if wordless(kind, "") { s.writing = .Some(.Prompt) }
+    if kind == "website" { s.asking = true } else if s.shot() is .Some(ix) && unsaid(s.p.shots[ix]) { s.writing = .Some(.Prompt) }
 }
 
 pub fn set_field(mut s: Studio, field: Field, text: str) {
@@ -893,7 +896,11 @@ priv fn set_shot_field(mut p: Project, ix: u64, fps: u64, field: Field, text: st
         .Headline => { p.shots[ix].headline = text.clone() },
         .Sub => { p.shots[ix].subheadline = text.clone() },
         .Engine => { p.shots[ix].kind = text.clone() },
-        .Look => { p.shots[ix].template = text.clone() },
+        .Look => {
+            p.shots[ix].template = text.clone()
+            // Worlds are Baku's.
+            if text == "world" { p.shots[ix].kind = "baku_3d" }
+        },
         .Motion => { p.shots[ix].camera_motion = text.clone() },
         // The length of a planned fade stays when Fade is pressed again.
         .Entrance => if p.shots[ix].transition != text { p.shots[ix].transition = text.clone(); p.shots[ix].transition_ms = 0 },
@@ -1054,7 +1061,7 @@ priv fn want(mut s: Studio, id: str) {
     let provider = ""
     if find_shot_index(s.p, id) is .Some(ix) {
         let c = s.p.shots[ix].clone()
-        if wordless(c.kind, c.prompt) { return ask_words(mut s, id, c.kind) }
+        if unsaid(c) { return ask_words(mut s, id, c.kind) }
         if c.kind == "gemini_image" { provider = s.p.provider.images.clone() }
         if c.kind == "gemini_veo" {
             let (id, model) = video_route(s.p.provider, has_still(s.p, c) || !c.image_path.is_empty())
@@ -1063,10 +1070,10 @@ priv fn want(mut s: Studio, id: str) {
                 say(mut s, e.message, true)
                 return
             }
-            // Words write a world, pictures come from elsewhere.
-            let by = if is_world(c) { s.p.provider.active } else { s.p.provider.images }
-            if new_still(s.p, c) && !s.connected(by) { provider = by.clone() }
         }
+        // Words write a world, pictures come from elsewhere.
+        let by = if is_world(c) { s.p.provider.active } else { s.p.provider.images }
+        if new_still(s.p, c) && !s.connected(by) { provider = by.clone() }
         s.p.shots[ix].last_error = ""
     } else if find_audio_index(s.p, id) is .Some(ix) {
         let c = s.p.audio_clips[ix].clone()
@@ -1090,14 +1097,14 @@ priv fn ask_words(mut s: Studio, id: str, kind: str) {
         return say(mut s, "Type the address of the website first", false)
     }
     s.writing = .Some(.Prompt)
-    say(mut s, if kind == "voice" { "Write what the voice should say first" } else if kind == "music" { "Describe the music first" } else if kind == "gemini_veo" { "Describe the video first" } else { "Describe the picture first" }, false)
+    say(mut s, if kind == "voice" { "Write what the voice should say first" } else if kind == "music" { "Describe the music first" } else if kind == "gemini_veo" { "Describe the video first" } else if kind == "baku_3d" { "Describe the place first" } else { "Describe the picture first" }, false)
 }
 
 /// Before the whole video is put together: false, with its prompt open, when a clip still has to be described.
 priv fn all_described(mut s: Studio) -> bool {
     s.sheet = .None
     let p = s.p.clone()
-    let .Some(ix) = p.shots.find_index(|c| wordless(c.kind, c.prompt) && c.video_path.is_empty()) else { return true }
+    let .Some(ix) = p.shots.find_index(|c| unsaid(c) && c.video_path.is_empty()) else { return true }
     ask_words(mut s, p.shots[ix].id, p.shots[ix].kind)
     false
 }
@@ -1764,6 +1771,7 @@ pub fn Studio.hint(s: Studio, field: Field) -> str {
         .Prompt => if s.shot() is .Some(ix) {
             let kind = s.p.shots[ix].kind.clone()
             if kind == "gemini_veo" { "Describe the shot: what happens, how the camera moves, what you hear." }
+            else if kind == "baku_3d" { "Describe a place no camera has been to: the land or the sea, the hour and the light, the one thing in it that cannot be, and the way of the camera." }
             else if kind == "website" { "Paste page addresses with a space between them. One address is enough: the wall finds that site's own pages." }
             else { "Describe the picture: the subject, the light, the mood." }
         } else if s.sound() is .Some(ix) && s.p.audio_clips[ix].track == "voice" {
@@ -2283,6 +2291,20 @@ test "every clip can fade in, and a planned fade keeps its length" {
     assert on_screen(s, [enter.child("cut"), enter.child("fade")]) && !on_screen(s, [enter.child("punch")]) && !on_screen(s, [enter.child("flash")])
     select(mut s, "shot-03")
     assert on_screen(s, [enter.child("cut"), enter.child("fade"), enter.child("punch"), enter.child("flash")])
+    // Only a world is gone through, and only film flows.
+    assert !on_screen(s, [enter.child("through")]) && !on_screen(s, [enter.child("flow")])
+    let was = s.p.shots[1].clone()
+    s.p.shots[1] = Shot { id: "shot-02", name: "B", kind: "blender_3d", duration_ms: 1000 }
+    select(mut s, "shot-02")
+    set_field(mut s, .Look, "world")
+    assert is_world(s.p.shots[1]) && unsaid(s.p.shots[1]) && on_screen(s, [prompt_id(.Prompt)]) && !s.unmade().0.any(|id| id == "shot-02")
+    select(mut s, "shot-03")
+    assert on_screen(s, [enter.child("through")])
+    let photo = s.p.shots[2].clone()
+    s.p.shots[2].kind = "gemini_veo"
+    assert on_screen(s, [enter.child("through"), enter.child("flow")])
+    s.p.shots[1] = was
+    s.p.shots[2] = photo
     s.p.shots[2].transition = "fade"
     s.p.shots[2].transition_ms = 900
     set_field(mut s, .Entrance, "fade")
