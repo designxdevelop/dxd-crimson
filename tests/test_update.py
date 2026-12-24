@@ -246,7 +246,7 @@ try:
         assert editor.wait(20) == 0 and version() == (NEW, NEW)
         back = wait_window()
         assert len(back) == 1 and editor.pid not in back, back
-        subprocess.run(["taskkill", "/F", "/T", "/PID", str(*back)], check=True)
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(*back)])  # complains when one of its helpers ends by itself just now
         time.sleep(1)
         print("it restarted into the update")
 

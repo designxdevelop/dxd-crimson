@@ -91,17 +91,18 @@ def check_sizes(win):
 
 
 def check_pauses(win):
-    """What the viewer shows after a pause is where the clock stands, and where a split falls."""
+    """What the viewer shows after a pause is where a split falls."""
     random.seed(7)
     for i in range(14):
         win.keys("space")
         time.sleep(random.uniform(.5, 1.3))
-        win.keys("space", "s")
-        time.sleep(1.2)  # the good picture comes, and the project is saved
-        cut, shown = win.cuts()[-1], win.picture(win.look())
-        if cut != shown:
-            win.look("pause")
-        assert len(win.cuts()) == i + 2 and cut == shown, f"pause {i}: the viewer shows frame {shown}, the cuts are at {win.cuts()}"
+        win.keys("space")
+        time.sleep(.7)
+        paused = win.look()
+        win.keys("s")
+        time.sleep(.8)  # the project is saved
+        shown, cuts = (win.picture(paused), win.picture(win.look("pause"))), win.cuts()
+        assert len(cuts) == i + 2 and shown == (cuts[-1], cuts[-1]), f"pause {i}: the viewer shows frame {shown[0]}, and {shown[1]} after the split, the cuts are at {cuts}"
     print("After a pause: the picture is the one where the split falls,", win.cuts())
 
 
