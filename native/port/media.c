@@ -260,7 +260,7 @@ static void premultiply(Frame *f) {
 
 /// Runs a program that prints exactly `bytes`; NULL when it does not.
 static uint8_t *exactly(const char *const *argv, size_t bytes) {
-    Proc *p = run(argv, OUT);
+    Proc *p = run(argv, P_OUT);
     if (!p) return NULL;
     uint8_t *data = zalloc(bytes);
     bool ok = proc_read(p, data, bytes) == bytes;
@@ -562,7 +562,7 @@ static void start_at(Reader *r, double t) {
     // Every picture is wanted once, whatever its time says, so they get new times in even steps after the old ones are printed.
     const char *argv[] = { tool("ffmpeg"), "-nostdin", "-hide_banner", "-nostats", "-loglevel", "info", "-copyts", "-ss", from, "-i", r->path, "-map", "0:V:0", "-an", "-sn", "-dn",
         "-vf", "showinfo=checksum=0,settb=1/25,setpts=N", "-r", "25", "-f", "rawvideo", "-pix_fmt", r->m.pix, "-", NULL };
-    r->p = run(argv, OUT | ERR);
+    r->p = run(argv, P_OUT | P_ERR);
     free(from);
     if (!r->p) { free(r->error); r->error = copy_str("ffmpeg is not installed, or cannot be started."); return; }
     r->next.t = t - 1 / r->m.fps;

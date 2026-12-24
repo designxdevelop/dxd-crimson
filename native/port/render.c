@@ -172,7 +172,7 @@ static char *encode_plan(const J *plan) {
 
     char *error = NULL;
     Reader *reader = reader_new();
-    Proc *out = run(argv, IN | ERR);
+    Proc *out = run(argv, P_IN | P_ERR);
     if (!out) error = copy_str("ffmpeg is not installed, or cannot be started.");
     const J *clip = clips->child;
     double start = 0;

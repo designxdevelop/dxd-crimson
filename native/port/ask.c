@@ -63,7 +63,7 @@ static bool key_write(const char *account, const char *value) {
     char *path = key_file(account);
     if (!path) return false;
     unlink(path);
-    Proc *p = *value ? run(KEYRING("store", "--label=Crimson API key", ), IN) : run(KEYRING("clear", ), 0);
+    Proc *p = *value ? run(KEYRING("store", "--label=Crimson API key", ), P_IN) : run(KEYRING("clear", ), 0);
     if (p && *value) proc_write(p, value, strlen(value));
     if (p) proc_end(p);
     // It can say that all is well without a keyring to put the key in.

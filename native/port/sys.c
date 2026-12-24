@@ -404,8 +404,8 @@ Proc *run(const char *const *argv, int pipes) {
     SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
     HANDLE none = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
     HANDLE theirs[3] = { none, none, none };
-    bool ok = none != INVALID_HANDLE_VALUE && (!(pipes & IN) || pipe_pair(&p->in, &theirs[0], true))
-        && (!(pipes & OUT) || pipe_pair(&p->out, &theirs[1], false)) && (!(pipes & ERR) || pipe_pair(&p->err, &theirs[2], false));
+    bool ok = none != INVALID_HANDLE_VALUE && (!(pipes & P_IN) || pipe_pair(&p->in, &theirs[0], true))
+        && (!(pipes & P_OUT) || pipe_pair(&p->out, &theirs[1], false)) && (!(pipes & P_ERR) || pipe_pair(&p->err, &theirs[2], false));
     // Only these handles go to the program, so another one starting at the same time cannot keep a pipe open.
     HANDLE give[4];
     DWORD count = 0;
@@ -486,8 +486,8 @@ Proc *run(const char *const *argv, int pipes) {
     Proc *p = zalloc(sizeof *p);
     int theirs[3] = { -1, -1, -1 };
     p->in = p->out = p->err = -1;
-    bool ok = (!(pipes & IN) || pipe_pair(&p->in, &theirs[0], true)) && (!(pipes & OUT) || pipe_pair(&p->out, &theirs[1], false))
-        && (!(pipes & ERR) || pipe_pair(&p->err, &theirs[2], false));
+    bool ok = (!(pipes & P_IN) || pipe_pair(&p->in, &theirs[0], true)) && (!(pipes & P_OUT) || pipe_pair(&p->out, &theirs[1], false))
+        && (!(pipes & P_ERR) || pipe_pair(&p->err, &theirs[2], false));
     posix_spawn_file_actions_t files;
     posix_spawnattr_t how;
     sigset_t normal, open;
@@ -551,7 +551,7 @@ size_t proc_read(Proc *p, void *dst, size_t n) {
 size_t proc_read_err(Proc *p, void *dst, size_t n) { return read_some(p->err, dst, n); }
 
 char *run_text(const char *const *argv, size_t *len) {
-    Proc *p = run(argv, OUT);
+    Proc *p = run(argv, P_OUT);
     if (!p) return NULL;
     Buf b = { 0 };
     char part[16384];

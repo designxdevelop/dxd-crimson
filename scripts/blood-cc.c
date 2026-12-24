@@ -1,6 +1,7 @@
 // The C compiler for Blood on Windows (BLOOD_CC). Blood refuses inline assembly in fetched packages, but <wchar.h> of
 // current Windows SDKs brings some in through Clang's own <intrin.h> (anomalyco/blood#214). Blood's desktop package
 // needs only wmemchr from that header, to look for a 0, so leave it out for that one file.
+// Blood builds for processors with AVX2, so Crimson's own C files do too.
 //   clang scripts/blood-cc.c -o blood-cc.exe
 #include <windows.h>
 #include <stdio.h>
@@ -15,7 +16,9 @@ int main(void) {
     wchar_t *line = malloc(room * sizeof *line);
     const wchar_t *named = _wgetenv(L"CRIMSON_CLANG");
     if (!line) return 1;
-    swprintf(line, room, L"\"%ls\"%ls%ls", named && wcslen(named) < 90 ? named : L"clang.exe", wcsstr(rest, L"desktop_win.c") ? L" -D_INC_WCHAR -Dwmemchr(s,c,n)=(wcsnlen(s,n)<(n)?(s):0)" : L"", rest);
+    const wchar_t *more = wcsstr(rest, L"desktop_win.c") ? L" -D_INC_WCHAR -Dwmemchr(s,c,n)=(wcsnlen(s,n)<(n)?(s):0)"
+        : wcsstr(rest, L"native/port/") || wcsstr(rest, L"native\\port\\") ? L" -march=x86-64-v3" : L"";
+    swprintf(line, room, L"\"%ls\"%ls%ls", named && wcslen(named) < 90 ? named : L"clang.exe", more, rest);
     STARTUPINFOW start = { .cb = sizeof start };
     PROCESS_INFORMATION child;
     if (!CreateProcessW(NULL, line, NULL, NULL, TRUE, 0, NULL, NULL, &start, &child)) {
