@@ -48,10 +48,10 @@ static char *key_file(const char *account) {
     free(home);
     return file;
 }
-// Without a screen to ask for the keyring's password on, it would wait for ever.
-#define KEYRING(verb, ...) (const char *const[]){ "timeout", "20", "secret-tool", verb, __VA_ARGS__ "service", SERVICE, "account", account, NULL }
+// It may ask for the keyring's password first. Without a screen to do that on, it would wait for ever.
+#define KEYRING(verb, ...) (const char *const[]){ "timeout", getenv("WAYLAND_DISPLAY") || getenv("DISPLAY") ? "120" : "20", "secret-tool", verb, __VA_ARGS__ "service", SERVICE, "account", account, NULL }
 static char *key_read(const char *account) {
-    char *path = key_file(account), room[600] = { 0 };
+    char *path = key_file(account), room[4097] = { 0 };
     FILE *f = path ? file_open(path, "rb") : NULL;
     free(path);
     if (!f) return run_text(KEYRING("lookup", ), NULL);
@@ -62,22 +62,26 @@ static char *key_read(const char *account) {
 static bool key_write(const char *account, const char *value) {
     char *path = key_file(account);
     if (!path) return false;
-    unlink(path);
     Proc *p = *value ? run(KEYRING("store", "--label=Crimson API key", ), P_IN) : run(KEYRING("clear", ), 0);
     if (p && *value) proc_write(p, value, strlen(value));
     if (p) proc_end(p);
     // It can say that all is well without a keyring to put the key in.
     char *now = run_text(KEYRING("lookup", ), NULL);
     bool ok = strcmp(now ? now : "", value) == 0;
-    if (!ok && *value) {
-        char *name = strrchr(path, '/');
-        *name = 0;
+    if (ok) unlink(path);
+    else if (*value) {
+        char *part = format("%s.new", path);
+        *strrchr(path, '/') = 0;
         make_dirs(path);
         chmod(path, 0700);
-        *name = '/';
-        int f = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        path[strlen(path)] = '/';
+        unlink(part);
+        int f = open(part, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
         ok = f >= 0 && write(f, value, strlen(value)) == (ssize_t)strlen(value);
         if (f >= 0 && close(f) != 0) ok = false;
+        ok = ok && rename(part, path) == 0;
+        if (!ok) unlink(part);
+        free(part);
     }
     free(now);
     free(path);

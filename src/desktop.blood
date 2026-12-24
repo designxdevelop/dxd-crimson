@@ -26,7 +26,7 @@ pub enum Panel { Clip, Style, Ideas }
 /// What floats over the editor.
 @derive(Eq, Copy)
 pub enum Sheet {
-    None, Settings,
+    None, Settings, Menu, About, Key,
     /// Motion or its like is open in a window of its own, outside the Mac. `Studio.tool` says which.
     Tool,
 }
@@ -85,6 +85,8 @@ pub enum StudioMsg {
     Do(Act),
     Show(Panel),
     Open(Sheet),
+    /// The arrow keys in the menu: this line is next.
+    Reach(u64),
     Add(str),
     Import,
     PickPicture,
@@ -112,6 +114,10 @@ pub enum StudioMsg {
     PlayFile(str),
     OpenBlender(str),
     ManageKey(str),
+    /// Typing in the hidden field of a key (secret.blood).
+    Secret(ui.InputEvent),
+    KeepKey,
+    ForgetKey,
     /// Looks for a newer Crimson; `asked` when someone wants to hear the answer.
     CheckUpdate { asked: bool },
     /// Closes and comes back as the new version.
@@ -195,6 +201,9 @@ pub struct Studio {
     pub panel: Panel = .Style,
     pub sheet: Sheet = .None,
     pub tool: str = "",
+    pub secret: Secret = Secret {},
+    /// Where the arrow keys are in the menu.
+    pub line: Option<u64> = .None,
     pub note: Option<Note> = .None,
     pub typing: Option<Typing> = .None,
     pub ask: str = "",
@@ -480,7 +489,7 @@ pub fn Studio.big_job(s: Studio) -> Option<u64> {
 }
 
 /// Something for the video is being made. Looking for tools and updates does not count.
-pub fn Studio.busy(s: Studio) -> bool { s.recording || !s.queue.is_empty() || s.jobs.any(|j| j.kind != "doctor" && j.kind != "update" && j.kind != "models") }
+pub fn Studio.busy(s: Studio) -> bool { s.recording || !s.queue.is_empty() || s.jobs.any(|j| j.kind != "doctor" && j.kind != "key" && j.kind != "update" && j.kind != "models") }
 
 /// What the storyboard is waiting for right now.
 pub fn Studio.plan_step(s: Studio) -> str {
@@ -1218,6 +1227,8 @@ priv fn on_event(mut s: Studio, j: Job, e: JobEvent) needs { std.sys.Fs, std.sys
             touched(mut s)
         }
         say(mut s, "${j.label}: $why", true)
+    } else if j.kind == "key" {
+        say(mut s, e.log, false)
     } else if j.kind == "captions" && j.project == s.p.id {
         s.p.exports.subtitles = e.log.clone()
         let message = "SRT ready for Resolve"
@@ -1332,14 +1343,16 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
     // Space plays instead of pressing the last button again. A prompt has a keyboard of its own: the
     // timeline waits below it, and a click that leaves the prompt decides alone where the keyboard goes.
     let background = msg is .Wake | .Tick | .Save | .AutoMake | .CheckDisk | .HideNote | .CheckUpdate { asked: false } | .Edge(_) | .Volume(_) | .Scrub(_) | .Wheel { .. } | .Blink
-    let in_field = msg is .Pen { .. } | .Set { field: .Name | .Headline | .Sub | .Length | .Delivery | .Address | .VideoName | .BrandName | .Tagline | .Typeface | .Color | .Back | .Ink | .StyleWords | .MemberName | .MemberVoice, .. }
-    if s.home && !(msg is .Started | .Wake | .Tick | .HideNote | .CheckUpdate { .. } | .Open(_) | .Tool(_) | .ManageKey(_) | .Restart | .Later | .Quit | .Document { .. } | .PlayFile(_) | .Reveal(_) | .FillWindow) { return }
+    let in_field = msg is .Pen { .. } | .Secret(_) | .Set { field: .Name | .Headline | .Sub | .Length | .Delivery | .Address | .VideoName | .BrandName | .Tagline | .Typeface | .Color | .Back | .Ink | .StyleWords | .MemberName | .MemberVoice, .. }
+    if s.home && !(msg is .Started | .Wake | .Tick | .HideNote | .CheckUpdate { .. } | .Open(_) | .Reach(_) | .Tool(_) | .ManageKey(_) | .Secret(_) | .KeepKey | .ForgetKey | .Restart | .Later | .Quit | .Document { .. } | .PlayFile(_) | .Reveal(_) | .FillWindow) { return }
     if s.sheet is .Tool && !(background || msg is .Started | .Tool(_) | .CheckUpdate { .. } | .Restart | .Later | .Reveal(_) | .PlayFile(_) | .Quit) { return }
     if s.recording && msg is .Direct {
         say(mut s, "Stop recording before changing projects or using the Director.", false)
         return
     }
     if !background && !(msg is .Set { field: .MemberName, .. }) { take_name(mut s) }
+    // Whatever it was, the menu is done.
+    if s.sheet is .Menu && !background && !(msg is .Reach(_)) { s.sheet = .None }
     match move msg {
         .Started => {
             if s.home { refresh_home(mut s) }
@@ -1457,7 +1470,9 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
         .Open(sheet) => {
             s.sheet = if s.sheet == sheet { .None } else { sheet }
             s.writing = .None
+            s.line = .None
         },
+        .Reach(i) => { s.line = .Some(i) },
         .Add(kind) => add_clip(mut s, kind),
         .Import => {
             if s.locked() { return }
@@ -1516,8 +1531,20 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
         .Reveal(path) => reveal(mut s, path),
         .PlayFile(path) => { let _ = open_outside(path) },
         .OpenBlender(path) => if (try blender_open_gui(path)) is .Err(e) { say(mut s, e.message, true) },
-        .ManageKey(id) => manage_key(mut s, mut pool, id),
+        .ManageKey(id) => {
+            manage_key(mut s, mut pool, id)
+            if s.sheet is .Key { cmds.focus(secret_id()) }
+        },
+        .Secret(ev) => on_secret(mut s, ev),
+        .KeepKey => if !s.secret.text.is_empty() {
+            let key = s.secret.text.trim().clone()
+            s.secret.text = ""
+            store_key(mut s, mut pool, s.secret.id.clone(), key)
+        },
+        .ForgetKey => store_key(mut s, mut pool, s.secret.id.clone(), ""),
     }
+    // However the sheet was closed, the key goes with it.
+    if !(s.sheet is .Key) { s.secret = Secret {} }
     run_queue(mut s, mut pool)
     if !s.home && !background && !in_field && s.sheet is .None {
         let writing: Option<Field> = if std.os.target() is .MacOs { .None } else { s.writing }
@@ -1994,6 +2021,8 @@ pub fn run_desktop_headless_render(work_root: str, repo_root: str, out_png: str,
     s.recents = gather_recent(work_root, [])
     s.wall_ms = now_ms()
     if panel == "settings" { s.sheet = .Settings; s.health = .Some(run_doctor()) }
+    if panel == "menu" { s.sheet = .Menu }
+    if panel == "about" { s.sheet = .About }
     if panel == "editor" || panel == "style" {
         let all = list_projects(work_root) ?? []
         if !all.is_empty() && (try load_project(work_root, all[0].id)) is .Ok(p) {

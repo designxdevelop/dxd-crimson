@@ -476,11 +476,11 @@ void desk_open(void) {
     EnumThreadWindows(GetCurrentThreadId(), is_editor, (LPARAM)&g_window);
     // The toolkit gives it no icon.
     wchar_t me[MAX_PATH];
-    HICON big = NULL, small = NULL;
+    HICON big = NULL, little = NULL; // `small` is a macro of Windows
     GetModuleFileNameW(NULL, me, MAX_PATH);
-    ExtractIconExW(me, 0, &big, &small, 1);
+    ExtractIconExW(me, 0, &big, &little, 1);
     if (big) SendMessageW(g_window, WM_SETICON, ICON_BIG, (LPARAM)big);
-    if (small) SendMessageW(g_window, WM_SETICON, ICON_SMALL, (LPARAM)small);
+    if (little) SendMessageW(g_window, WM_SETICON, ICON_SMALL, (LPARAM)little);
 #else
     if (g_wayland) setenv("WAYLAND_DISPLAY", g_wayland, 1);
 #endif
