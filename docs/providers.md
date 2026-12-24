@@ -74,6 +74,15 @@ Crimson accepts a local PNG, JPEG or WebP first frame up to 20 MiB for [Zen vide
 
 Crimson checks submitted video jobs for up to 30 minutes and accepts an MP4 up to 512 MiB. If a job times out or the download fails, check OpenCode Console before submitting again. A second generation can incur another charge.
 
+## Sound effects
+
+Sound effects come from Sound, the sound maker in ChatGPT. OpenAI offers it to people with a ChatGPT plan and not through an API key, so Crimson reaches it through Codex:
+
+1. Install [Codex](https://github.com/openai/codex) and sign in with ChatGPT once.
+2. Add an **Effect** in Crimson, describe the sound, say how long it is and press **Make effect**. Or let your agent do it, or run `crimson audio effect PROJECT --prompt "A heavy door slams in a stone hall"`.
+
+An effect takes about ten seconds and lasts up to thirty. It counts toward the limits of your plan and costs nothing extra. OpenAI gets the description and nothing else of your project. Without Codex you can still import sound files of your own.
+
 ## Timed captions
 
 **Offline subtitles** work with no key. In Motion, choose **Text → Import SRT or VTT…**. To send the visible captions to Resolve, choose **Export → Captions & timeline files → Export SRT**, then import that file into the Resolve timeline.

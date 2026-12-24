@@ -20,8 +20,9 @@ Every picture is a frame of the 90-second reel. It was made in Crimson, voices a
 - **Film scenes** with people who look the same in every shot, and speak. String them together into [short films](docs/films.md) of up to five minutes.
 - **[3D worlds](docs/worlds.md)** as big as a landscape, rendered on your Mac for free. Fly through one, and come out in the next scene.
 - **Any look.** Clay, anime, a 1930s cartoon, a woodblock print. Keep the moment and change the word.
-- **Voices, music and captions.** Type a line and pick a voice. Describe a track. The music dips when someone speaks.
-- **[Titles and motion graphics](docs/motion-editor.md)** with keyframes, masks, camera moves and your own fonts.
+- **Voices, music and sound effects.** Type a line and pick a voice. Describe a track, or a thunderclap. The music dips when someone speaks.
+- **[Movie titles](docs/titles.md)** in gold, molten metal or light, and whole title sequences with credits. Rendered on your Mac for free.
+- **[Motion graphics](docs/motion-editor.md)** with keyframes, masks, captions, camera moves and your own fonts.
 - **[Screen recordings](docs/recording.md)** and [live web pages](docs/website-motion.md), filmed in up to 4K.
 - **Every size at once.** Wide, square and tall, [in 4K and HDR](docs/exports.md), or as a timeline for DaVinci Resolve.
 
@@ -37,7 +38,9 @@ No key? Record, edit, animate, caption and export without one.
 
 ![Crimson with the demo reel open. A woman by a misty lake fills the preview above the film, voices, music and sound effects on the timeline.](docs/images/editor.png)
 
-Everything you make lands on one timeline. Trim it, split it, move it onto the beat. Every clip can be made again.
+Everything you make lands on one timeline. Trim it, split it, move it onto the beat.
+
+**Don't like a clip? Tell it.** Select it and type what should be different: "make it night", "slower", "turn this into film". Crimson changes the clip, says what making it again costs, and Undo brings the old one back. Or press **Claude Code** next to the box, and it opens knowing which clip you mean.
 
 ## Ask your agent for a video
 
@@ -60,7 +63,7 @@ Any other MCP client can start the same command. Then say what you want, and giv
 
 The agent plans the shots, makes them, picks the voice and the music and exports an MP4. What you get is a normal project. If it is open in the app, you watch the changes arrive.
 
-Your agent asks before a video costs more than $2. Sound effects come from its own sound tool, like OpenAI's Sound plugin. The [Crimson skill](.opencode/skills/crimson-video/SKILL.md) teaches it every tool. No agent? The [command line](docs/command-line.md) turns a brief into an MP4 with three commands.
+Your agent asks before a video costs more than $2. The [Crimson skill](.opencode/skills/crimson-video/SKILL.md) teaches it every tool. No agent? The [command line](docs/command-line.md) turns a brief into an MP4 with three commands.
 
 ## What it costs
 
@@ -69,6 +72,8 @@ Crimson is free. For AI pictures, film, voices and music you pay your own provid
 | | With a Google Gemini key, December 2026 |
 | --- | --- |
 | 3D worlds, titles, recording, editing, export | Free |
+| Sound effects | Part of your ChatGPT plan, through [Codex](docs/providers.md#sound-effects) |
+| A note to a clip | About 3¢ |
 | AI film | About 7¢ a second |
 | A picture | About 3¢ |
 | A line of voiceover | About 1¢ |

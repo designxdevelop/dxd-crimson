@@ -22,7 +22,7 @@ Everything Crimson makes is built in and set up in the app. That includes voice 
 
 - **Voice and music** belong to a video. A line costs about a cent and a track 10 cents: make them without asking.
 - **Pictures and film** cost more. Say once what the whole video comes to, and ask once, not again for every clip.
-- **Sound effects** are the one thing Crimson does not make itself. When you have a sound tool of your own, like the Sound plugin, make them with it without being told to, and put the files on the timeline with `crimson_add_sound`. Without one leave them out and go on. A missing sound tool is no reason to stop, and none to leave out voice and music.
+- **Sound effects** cost nothing extra: `crimson_add_sound` with a `prompt` makes one in about ten seconds, with the ChatGPT plan of the person and through Codex. When it says that Codex is missing, leave them out, go on, and mention it at the end.
 
 ## MCP tools
 
@@ -47,7 +47,7 @@ OpenCode adds the server name in front of each tool, so `crimson_doctor` is list
 | `crimson_generate_video` | **project_id**, **prompt**, filename, image_path, model, aspect, duration_ms | 3 to 15 seconds of AI video. `image_path` becomes its first frame |
 | `crimson_add_voiceover` | **project_id**, **text**, voice, style, start_ms, volume | A spoken line on the voice track |
 | `crimson_add_music` | **project_id**, **prompt**, start_ms, volume | An instrumental on the music track |
-| `crimson_add_sound` | **project_id**, **path**, track (`effect`, `music`, `voice`), name, start_ms, volume | A sound file copied into the project and put on the timeline. One that is much too quiet is made louder |
+| `crimson_add_sound` | **project_id**, prompt, seconds or path, track (`effect`, `music`, `voice`), name, start_ms, volume | A sound effect made from words, or a sound file copied into the project, on the timeline. One that is much too quiet is made louder |
 | `crimson_render_baku` | **project_id**, **shot_id**, preview | A Baku render and a reusable `.blend` |
 | `crimson_render_blender` | **project_id**, **shot_id**, preview | A render from stock Blender |
 | `crimson_canvas` | **project_id**, **size**, fps | Project canvas in even pixels or a preset such as `4k` |
@@ -157,7 +157,7 @@ Use Crimson tools to update projects. Do not write `project.json` directly while
 
 - `prompt` of a voice is spoken word for word. `style` directs it like an actor: who this is, attitude, pace, one habit. A key makes ten lines a minute; Crimson waits when there are more.
 - The brief of a piece of music names the tempo ("128 BPM"), and changes get lines of their own that begin with their time in the video: `0:03.750 Drop: kick on every beat`, `0:26.250 Final hit: one impact, then echo`. The track is cut so that its drop and its last hit land there. Pictures pump on its beat in a hype video, and from 120 BPM on when no preset is picked.
-- An effect is a file with a moment: a door that falls shut on the cut, a whoosh into the title, wind under a silent world. Put it where it belongs with `start_ms`; the hit is what has to land on the cut, not the beginning of the file. Few and exact is better than many.
+- An effect has a moment: a door that falls shut on the cut, a whoosh into the title, wind under a silent world. Put it where it belongs with `start_ms`; the hit is what has to land on the cut, not the beginning of the file. Few and exact is better than many. The prompt says what makes the sound, how big and how near it is and how it ends: `One enormous low drum hit with a metallic edge, then a long dark tail`. One sound in each. `seconds` is 1 to 30, and hits need 3 to 5 for their tail.
 
 ## Framing and delivery
 
@@ -207,6 +207,7 @@ crimson gemini image --prompt TEXT --out FILE [--model MODEL] [--aspect 16:9]
 crimson gemini video --prompt TEXT --out FILE [--image FILE] [--seconds 5] [--model MODEL] [--aspect 16:9]
 crimson audio voice <project_id> --text TEXT [--voice Kore] [--style "warm, unhurried"] [--at MS] [--volume 100]
 crimson audio music <project_id> --prompt TEXT [--at MS] [--volume 70]
+crimson audio effect <project_id> --prompt TEXT [--seconds 2] [--at MS] [--volume 100]
 crimson audio import <project_id> --file FILE [--track effect|music|voice] [--at MS] [--name NAME] [--volume 100]
 crimson audio remove <project_id> <audio_id>
 crimson audio voices

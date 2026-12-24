@@ -10,6 +10,8 @@ One [Blood](https://blood-lang.org/) 0.0.19 program runs the Mac editor, command
 | `src/player.blood`, `native/crimson_av.m` | Playback, film strips and wave forms through AVFoundation, and the text view for prompts |
 | `src/edit.blood` | Trim, split, reorder, undo, and the fields an agent may change |
 | `src/which.blood` | Which video and which clip somebody means: by id, by name, by file, or the one open and selected in the editor, which it writes to `.open.json` in the workspace |
+| `src/talk.blood` | The chat about one clip: what the model is told, the pictures it sees, and the changes it may make. Also opens Claude Code with that clip |
+| `src/merge.blood` | Keeps both changes when the editor and an agent change a video at the same time |
 | `src/turn.blood` | Turning a clip into another kind, and what of its picture the new one keeps |
 | `src/model.blood`, `src/store.blood`, `src/timing.blood` | The project, its file, exact frames and timecode |
 | `src/storyboard.blood` | Optionally reads a site, asks the selected planner for a plan in beats and creates clips, voice lines and a music brief |
@@ -17,6 +19,7 @@ One [Blood](https://blood-lang.org/) 0.0.19 program runs the Mac editor, command
 | `src/style.blood` | What the planner is told about calm, upbeat, cinematic and hype videos, and the check that keeps a calm one calm |
 | `src/website.blood`, `bridges/web/` | Films pages and moving type in Chrome |
 | `src/audio.blood` | Voices, music and sound files: ducking, cue points, cutting a track so its drop lands on the cut, and making a file that is much too quiet louder |
+| `src/effects.blood` | Sound effects from the Sound tool of a ChatGPT plan. It starts `codex app-server` and calls the tool there, without a model in between |
 | `src/ffmpeg.blood` | Stills with camera moves, punch and flash, the export, contact sheets |
 | `src/providers.blood`, `src/catalog.blood`, `src/provider_settings.blood` | Provider selection, model discovery, direct writing and Director routes |
 | `src/gemini.blood`, `src/openai.blood`, `src/zen_video.blood`, `src/zen_voice.blood` | Generated media |
@@ -176,11 +179,11 @@ A plan says how many seconds the video should have. `measured` in `src/storyboar
 
 ### `after`, the picture a clip is made after
 
-When somebody changes a clip but wants to keep its look, `after` holds a picture of what it was, and `prompt` says what is different. The picture is part of the key, and goes to the model with the words. Typing a new prompt by hand empties it.
+When somebody changes a clip but wants to keep its look, `after` holds a picture of what it was, and `prompt` still describes the whole clip. The picture is part of the key, and goes to the model with the words. Typing a new prompt by hand empties it.
 
 ### `track`, what a sound is
 
-`voice`, `music` or `effect`. Music gets out of the way of voices, an effect does not: it starts within 10 ms and stands at its own `volume`. A file without `prompt` was brought along: an editor, an agent or a shell copied it into `assets/`. One more than 6 dB below the rest is copied louder, to -18 LUFS with its peak at most at -3 dBFS.
+`voice`, `music` or `effect`. Music gets out of the way of voices, an effect does not: it starts within 10 ms and stands at its own `volume`. An effect with a `prompt` is made from it, `ask_ms` long. A file without `prompt` was brought along: an editor, an agent or a shell copied it into `assets/`. One more than 6 dB below the rest is copied louder, to -18 LUFS with its peak at most at -3 dBFS.
 
 ### `transition`, how a clip comes in
 
@@ -207,7 +210,7 @@ JSON API:
   {
     "ok": true,
     "name": "dxd-crimson",
-    "version": "0.4.2",
+    "version": "0.5.0",
     "workspace": "/abs/path",
     "tools": {
       "blood": { "available": true, "path": "...", "detail": "..." },
@@ -263,7 +266,7 @@ JSON API:
 
 ## MCP (`crimson mcp`)
 
-JSON-RPC 2.0 over stdio. `tools/list` reports 27 tools. What an agent has to know before the first of them stands in `HOW_TO` in `src/mcp.blood`: above all that voice, music and models are set up, so it decides and does not ask. In addition to timeline editing and rendering, `crimson_selected` says what is open and selected in the editor, `crimson_add_sound` puts a sound file on the timeline, `crimson_cast` changes who is in a film, `crimson_models` lists account models, `crimson_provider` saves task choices, `crimson_canvas` and `crimson_motion` edit layout, `crimson_export_srt` writes local captions, and `crimson_assemble_video` accepts a batch of deliveries.
+JSON-RPC 2.0 over stdio. `tools/list` reports 27 tools. What an agent has to know before the first of them stands in `HOW_TO` in `src/mcp.blood`: above all that voice, music and models are set up, so it decides and does not ask. In addition to timeline editing and rendering, `crimson_selected` says what is open and selected in the editor, `crimson_add_sound` makes a sound effect or puts a sound file on the timeline, `crimson_cast` changes who is in a film, `crimson_models` lists account models, `crimson_provider` saves task choices, `crimson_canvas` and `crimson_motion` edit layout, `crimson_export_srt` writes local captions, and `crimson_assemble_video` accepts a batch of deliveries.
 
 The [Director](docs/providers.md) supports built-in model routes and an external OpenCode agent configured in `.opencode/agents/director.md`. Local SRT export never submits a transcription request.
 
