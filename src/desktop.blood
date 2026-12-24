@@ -1453,21 +1453,17 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
             s.writing = .None
         },
         .Add(kind) => add_clip(mut s, kind),
-        .Import => import_files(mut s),
+        .Import => {
+            if s.locked() { return }
+            // AVFoundation does not play the last four.
+            let types = "mp4 mov m4v png jpg jpeg heic webp mp3 wav m4a aac aiff flac${if std.os.target() is .MacOs { "" } else { " mkv webm ogg opus" }}"
+            let picked = pick_files(s, "import", "", "Add footage, photos or sound", "Add", "Footage, photos and sound", types, true)
+            add_files(mut s, picked)
+        },
         .PickPicture => {
-            let first_frame = if find_shot_index(s.p, s.sel) is .Some(i) { s.p.shots[i].kind == "gemini_veo" } else { false }
-            let picked = try ui.desktop.Host.open_files(ui.desktop.OpenFileOptions {
-                title: .Some(if first_frame { "Choose the first frame for this video" } else { "Choose a picture" }), prompt: .Some("Choose"), allows_multiple: false,
-                allowed_extensions: if first_frame { ["png", "jpg", "jpeg", "heic", "webp"] } else { ["png", "jpg", "jpeg", "heic", "webp", "svg"] },
-            })
-            if picked is .Ok(.Some(paths)) && !paths.is_empty() {
-                if first_frame {
-                    match (try import_reference(s.root, s.p.id, paths[0], 2048)) {
-                        .Ok(path) => set_field(mut s, .Picture, path),
-                        .Err(e) => say(mut s, e.message, true),
-                    }
-                } else { set_field(mut s, .Picture, paths[0]) }
-            }
+            let first = s.first_frame()
+            let picked = pick_files(s, "picture", s.sel, if first { "Choose the first frame for this video" } else { "Choose a picture" }, "Choose", "Pictures", if first { PICTURES } else { "$PICTURES svg" }, false)
+            if !picked.is_empty() { set_picture(mut s, picked[0]) }
         },
         .Member(ix) => {
             s.member = if s.member == .Some(ix) { .None } else { .Some(ix) }
@@ -1478,11 +1474,9 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
         },
         .Cast(ask) => change(mut s, ask),
         .PickFace => if s.open_member() is .Some(ix) {
-            let picked = try ui.desktop.Host.open_files(ui.desktop.OpenFileOptions {
-                title: .Some("Choose a picture of ${s.p.cast[ix].name}"), prompt: .Some("Choose"), allows_multiple: false,
-                allowed_extensions: ["png", "jpg", "jpeg", "heic", "webp"],
-            })
-            if picked is .Ok(.Some(paths)) && !paths.is_empty() { change(mut s, CastAsk { picture: .Some(paths[0].clone()) }) }
+            let name = s.p.cast[ix].name.clone()
+            let picked = pick_files(s, "face", name, "Choose a picture of $name", "Choose", "Pictures", PICTURES, false)
+            if !picked.is_empty() { change(mut s, CastAsk { picture: .Some(picked[0].clone()) }) }
         },
         .Set { field, text } => set_field(mut s, field, text),
         .Volume(v) => set_volume(mut s, v),
@@ -1513,7 +1507,8 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
             let spec = JobSpec { kind: "resolve", project: s.p.clone() }
             start(mut s, mut pool, move spec, "DaVinci Resolve", 0)
         },
-        .Reveal(path) => if (try ui.desktop.Host.reveal_file(path)) is .Err(_) { say(mut s, "That file is no longer there: $path", true) },
+        .Reveal(path) => if std.os.target() is .Linux { ask_desktop(DocumentRequest { action: "reveal", path }) }
+            else if (try ui.desktop.Host.reveal_file(path)) is .Err(_) { say(mut s, "That file is no longer there: $path", true) },
         .PlayFile(path) => { let _ = open_outside(path) },
         .OpenBlender(path) => if (try blender_open_gui(path)) is .Err(e) { say(mut s, e.message, true) },
         .ManageKey(id) => manage_key(mut s, mut pool, id),
@@ -1544,7 +1539,9 @@ priv fn tick(mut s: Studio, mut pool: Vec<std.sys.IoChild>) needs { Av, ui.deskt
             } else { on_event(mut s, j, e) }
             if e.done && j.kind == "direct" && ran { check_disk(mut s) }
             if e.done && j.kind == "export" && e.error.is_empty() {
-                let _ = try ui.desktop.notify(ui.desktop.Notification { title: "Your video is ready", body: s.p.name.clone() })
+                let title = "Your video is ready"
+                if std.os.target() is .MacOs { let _ = try ui.desktop.notify(ui.desktop.Notification { title, body: s.p.name.clone() }) }
+                else { ask_desktop(DocumentRequest { action: "notify", title, name: s.p.name.clone() }) }
             }
         }
         if !over {
@@ -1602,13 +1599,35 @@ priv fn import_reference(root: str, id: str, path: str, size: u64) -> str needs 
     dest.clone()
 }
 
-priv fn import_files(mut s: Studio) needs { ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Process } {
-    if s.locked() { return }
+priv const PICTURES: str = "png jpg jpeg heic webp"
+
+/// Asks for files, by the ends of their names. A Mac waits for the answer. Elsewhere it comes later, to `take_files`, with
+/// the `target` it is for.
+priv fn pick_files(s: Studio, action: str, target: str, title: str, button: str, kind: str, types: str, many: bool) -> Vec<str> needs { ui.desktop.Host, Av } {
+    if !(std.os.target() is .MacOs) {
+        ask_desktop(DocumentRequest { action: action.clone(), title: title.clone(), button: button.clone(), kind: kind.clone(), types: types.clone(), many, about: "${s.document}\n$target" })
+        return []
+    }
     let picked = try ui.desktop.Host.open_files(ui.desktop.OpenFileOptions {
-        title: .Some("Add footage, photos or sound"), prompt: .Some("Add"), allows_multiple: true,
-        allowed_extensions: ["mp4", "mov", "m4v", "png", "jpg", "jpeg", "heic", "webp", "mp3", "wav", "m4a", "aac", "aiff", "flac"],
+        title: .Some(title.clone()), prompt: .Some(button.clone()), allows_multiple: many, allowed_extensions: types.split(" ").map(|t| t.clone()),
     })
-    let .Ok(.Some(paths)) = picked else { return }
+    if picked is .Ok(.Some(paths)) { paths } else { [] }
+}
+
+/// Whether the picture of the selected clip is where a video starts from.
+priv fn Studio.first_frame(s: Studio) -> bool { if s.shot() is .Some(ix) { s.p.shots[ix].kind == "gemini_veo" } else { false } }
+
+/// Gives the selected clip its picture.
+priv fn set_picture(mut s: Studio, path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if !s.first_frame() { set_field(mut s, .Picture, path); return }
+    match (try import_reference(s.root, s.p.id, path, 2048)) {
+        .Ok(copy) => set_field(mut s, .Picture, copy),
+        .Err(e) => say(mut s, e.message, true),
+    }
+}
+
+priv fn add_files(mut s: Studio, paths: [str]) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if s.locked() || paths.is_empty() { return }
     s.hist.mark(s.p, s.sel, "")
     let last = ""
     for path in paths {
@@ -1830,8 +1849,9 @@ priv fn show_cast(mut s: Studio, mut sh: ui.Window) needs { ui.WindowHost, std.s
     }
 }
 
-/// Runs the editor window until it is closed (`Crimson.app` or `crimson app`).
-pub fn run_desktop_app(work_root: str, repo_root: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, Av, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+/// Runs the editor window until it is closed (`Crimson.app` or `crimson app`). It begins with `document`, if there is one.
+pub fn run_desktop_app(work_root: str, repo_root: str, document: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, Av, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let _ = Av.prepare()
     let r = ui.app.Runner.open<ui.app.Main, StudioMsg>()
     defer r.close()
     let pool = Vec.new_linear<std.sys.IoChild>()
@@ -1847,7 +1867,9 @@ pub fn run_desktop_app(work_root: str, repo_root: str) -> u8 needs { ui.WindowHo
         clean = false
         s.now = r.now_ns()
         r.sh.clear()
-        r.sh.window_with(ui.app.MAIN, "Crimson", ui.app.WindowSpec {
+        // A Mac has the name of the document there by itself. The first title is what Wayland knows the app by.
+        let title = if s.home || std.os.target() is .MacOs { "Crimson" } else { "${s.p.name} - Crimson" }
+        r.sh.window_with(ui.app.MAIN, title, ui.app.WindowSpec {
             kind: .Standard {
                 initial_size: ui.app.Size.new(WIN_W, WIN_H),
                 min: .Some(ui.app.Size.new(1080.0, 700.0)),
@@ -1866,6 +1888,7 @@ pub fn run_desktop_app(work_root: str, repo_root: str) -> u8 needs { ui.WindowHo
         if !started && s.host != 0 {
             started = true
             r.sh.at("start", s.now, .Started)
+            if !document.is_empty() { r.sh.at("document", s.now, StudioMsg.Document { action: "path", path: document.clone() }) }
         }
         r.reconcile_windows()
         if !opened {

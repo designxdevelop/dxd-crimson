@@ -13,7 +13,9 @@
 #include <shobjidl.h>
 #else
 #include <dlfcn.h>
+#include <unistd.h>
 #include <wayland-client.h>
+#include <xcb/xcb.h>
 #endif
 
 // ---- Replies: the window takes them one at a time --------------------------------------------
@@ -64,8 +66,9 @@ uint64_t crimson_av_reply(uint8_t *out, size_t cap) {
 // ---- What the editor wants -------------------------------------------------------------------
 
 /// `types` are the ends of file names, one space apart, and `kind` what such files are; both empty for a folder. `name` is
-/// what a new project may be called, `path` the folder to begin in, empty for the one from last time.
-typedef struct { char *action, *path, *name, *title, *button, *kind, *types; bool many; int turn; } Wish;
+/// what a new project may be called, `path` the folder to begin in, empty for the one from last time. `about` comes back
+/// with the answer, for the editor to know what it was for.
+typedef struct { char *action, *path, *name, *title, *button, *kind, *types, *about; bool many; int turn; } Wish;
 static atomic_int g_turn; // a dialog that is asked for again replaces the one that is open
 
 static bool saves(const Wish *w) { return !strcmp(w->action, "new") || !strcmp(w->action, "duplicate"); }
@@ -314,20 +317,50 @@ static char **ask_program(const Wish *w, const char *program, bool kde) {
     return list;
 }
 
+static uint32_t x_atom(xcb_connection_t *x, const char *name) {
+    xcb_intern_atom_reply_t *r = xcb_intern_atom_reply(x, xcb_intern_atom(x, 1, (uint16_t)strlen(name), name), NULL);
+    uint32_t atom = r ? r->atom : 0;
+    free(r);
+    return atom;
+}
+/// The editor's window in the words of a portal. Without it GNOME opens a dialog behind the window that asked.
+// ponytail: "" under Wayland, where only the toolkit could tell (xdg-foreign); those desktops bring a new window to the front
+static char *our_window(void) {
+    int nr = 0;
+    uint32_t found = 0;
+    xcb_connection_t *x = xcb_connect(NULL, &nr);
+    if (!xcb_connection_has_error(x)) {
+        uint32_t list = x_atom(x, "_NET_CLIENT_LIST"), owner = x_atom(x, "_NET_WM_PID");
+        for (xcb_screen_iterator_t at = xcb_setup_roots_iterator(xcb_get_setup(x)); at.rem && !found; xcb_screen_next(&at)) {
+            xcb_get_property_reply_t *all = xcb_get_property_reply(x, xcb_get_property(x, 0, at.data->root, list, XCB_ATOM_WINDOW, 0, 4096), NULL);
+            for (int i = 0; all && i < xcb_get_property_value_length(all) / 4 && !found; i++) {
+                uint32_t w = ((uint32_t *)xcb_get_property_value(all))[i];
+                xcb_get_property_reply_t *pid = xcb_get_property_reply(x, xcb_get_property(x, 0, w, owner, XCB_ATOM_CARDINAL, 0, 1), NULL);
+                if (pid && xcb_get_property_value_length(pid) == 4 && *(uint32_t *)xcb_get_property_value(pid) == (uint32_t)getpid()) found = w;
+                free(pid);
+            }
+            free(all);
+        }
+    }
+    xcb_disconnect(x);
+    return found ? format("x11:%x", found) : copy_str("");
+}
+
 static char **choose(const Wish *w, const char **trouble) {
     char **list = NULL;
     int n = 0;
     if (bus()) {
+        char *parent = our_window();
         char token[40];
         snprintf(token, sizeof token, "crimson%d", w->turn);
         Any values, chosen;
         if (saves(w)) {
-            values = g.values("('', %s, {'handle_token': <%s>, 'accept_label': <%s>, 'current_name': <%s>, 'current_folder': <%^ay>})", w->title, token, w->button, w->name, w->path);
+            values = g.values("(%s, %s, {'handle_token': <%s>, 'accept_label': <%s>, 'current_name': <%s>, 'current_folder': <%^ay>})", parent, w->title, token, w->button, w->name, w->path);
         } else if (!*w->types) {
-            values = g.values("('', %s, {'handle_token': <%s>, 'accept_label': <%s>, 'directory': <true>, 'current_folder': <%^ay>})", w->title, token, w->button, w->path);
+            values = g.values("(%s, %s, {'handle_token': <%s>, 'accept_label': <%s>, 'directory': <true>, 'current_folder': <%^ay>})", parent, w->title, token, w->button, w->path);
         } else {
             Buf b = { 0 };
-            puts_(&b, "('', %s, {'handle_token': <%s>, 'accept_label': <%s>, 'multiple': <%b>, 'filters': <[(%s, [");
+            puts_(&b, "(%s, %s, {'handle_token': <%s>, 'accept_label': <%s>, 'multiple': <%b>, 'filters': <[(%s, [");
             for (const char *c = w->types; *c;) {
                 puts_(&b, c == w->types ? "(uint32 0, '*." : ", (0, '*.");
                 for (; *c && *c != ' '; c++) putf(&b, *c >= 'a' && *c <= 'z' ? "[%c%c]" : "%c", *c, *c - 32); // *.[mM][pP]4
@@ -337,9 +370,10 @@ static char **choose(const Wish *w, const char **trouble) {
             puts_(&b, "]), ('All files', [(0, '*')])]>");
             if (*w->path) puts_(&b, ", 'current_folder': <%^ay>");
             puts_(&b, "})");
-            values = g.values(b.p, w->title, token, w->button, (int)w->many, w->kind, w->path);
+            values = g.values(b.p, parent, w->title, token, w->button, (int)w->many, w->kind, w->path);
             free(b.p);
         }
+        free(parent);
         int code = ask_portal("org.freedesktop.portal.FileChooser", saves(w) ? "SaveFile" : "OpenFile", values, token, w->turn, &chosen);
         char **uris = NULL;
         if (code == 0 && g.find(chosen, "uris", "^as", &uris)) {
@@ -439,6 +473,8 @@ static void grant(void *with) {
             Buf b = { 0 };
             puts_(&b, "{\"type\":\"files\",\"action\":");
             put_json(&b, w->action);
+            puts_(&b, ",\"about\":");
+            put_json(&b, w->about);
             puts_(&b, ",\"paths\":[");
             for (char **p = list; *p; p++) {
                 if (p != list) puts_(&b, ",");
@@ -450,7 +486,7 @@ static void grant(void *with) {
         for (char **p = list; p && *p; p++) free(*p);
         free(list);
     }
-    char *all[] = { w->action, w->path, w->name, w->title, w->button, w->kind, w->types };
+    char *all[] = { w->action, w->path, w->name, w->title, w->button, w->kind, w->types, w->about };
     for (size_t i = 0; i < sizeof all / sizeof *all; i++) free(all[i]);
     free(w);
 }
@@ -460,7 +496,7 @@ uint64_t crimson_av_document(const uint8_t *json, size_t n) {
     if (!doc_read(&d, json, n)) return 0;
     Wish *w = zalloc(sizeof *w);
     *w = (Wish){ copy_str(str(get(d.root, "action"))), copy_str(str(get(d.root, "path"))), copy_str(str(get(d.root, "name"))), copy_str(str(get(d.root, "title"))),
-        copy_str(str(get(d.root, "button"))), copy_str(str(get(d.root, "kind"))), copy_str(str(get(d.root, "types"))), num(get(d.root, "many"), 0) != 0, 0 };
+        copy_str(str(get(d.root, "button"))), copy_str(str(get(d.root, "kind"))), copy_str(str(get(d.root, "types"))), copy_str(str(get(d.root, "about"))), num(get(d.root, "many"), 0) != 0, 0 };
     doc_free(&d);
 #ifdef _WIN32
     HWND now = GetActiveWindow();
