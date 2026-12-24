@@ -1,6 +1,6 @@
 ---
 name: crimson-video
-description: Create, edit, render and deliver marketing videos and short films with Crimson. Use for storyboards, stories with a cast and dialogue, enormous 3D worlds, AI video, filmed web pages, moving titles, AI pictures, voiceovers, music, keyframes, timed graphics, 4K HDR delivery, and DaVinci Resolve handoff through the crimson_* MCP tools or the crimson CLI.
+description: Create, edit, render and deliver marketing videos and short films with Crimson. Use for storyboards, stories with a cast and dialogue, enormous 3D worlds, AI video, filmed web pages, moving titles, AI pictures, voiceovers, music, sound effects, keyframes, timed graphics, 4K HDR delivery, and DaVinci Resolve handoff through the crimson_* MCP tools or the crimson CLI.
 ---
 
 # Crimson video
@@ -16,6 +16,14 @@ Crimson keeps each video as a project: a `project.json` plus `assets/`, `renders
 5. Use `crimson_canvas` and `crimson_motion` for sizing, framing, animation and graphics. For delivery, call `crimson_assemble_video` with the requested formats.
 6. `crimson_resolve_export`: FCPXML and EDL, with an optional live sync.
 
+## Decide, don't ask
+
+Everything Crimson makes is built in and set up in the app. That includes voice and music: they need no plugin, no other service and no choice of a model. So never ask the person for the name of a model, a provider or a voice, and leave `model` out of your calls. Pick the voice, its delivery, the music and the style that suit the video, say in a sentence what you picked, and change it when they do not like it. `crimson_provider` and `crimson_models` are for the day they ask for another model by name.
+
+- **Voice and music** belong to a video. A line costs about a cent and a track 10 cents: make them without asking.
+- **Pictures and film** cost more. Say once what the whole video comes to, and ask once, not again for every clip.
+- **Sound effects** are the one thing Crimson does not make itself. When you have a sound tool of your own, like the Sound plugin, make them with it without being told to, and put the files on the timeline with `crimson_add_sound`. Without one leave them out and go on. A missing sound tool is no reason to stop, and none to leave out voice and music.
+
 ## MCP tools
 
 OpenCode adds the server name in front of each tool, so `crimson_doctor` is listed as `crimson_crimson_doctor`. Required arguments are in bold.
@@ -23,13 +31,14 @@ OpenCode adds the server name in front of each tool, so `crimson_doctor` is list
 | Tool | Arguments | Result |
 | --- | --- | --- |
 | `crimson_doctor` | none | Tool versions, paths and provider status |
-| `crimson_provider` | **project_id**, active, model, director, director_model, images, image_model, voices, voice_model, videos, video_model, image_video, image_video_model, caption_model, music_model | Inspect or change independent providers and models. Never send credentials |
-| `crimson_list_projects` | none | Every project in the workspace |
-| `crimson_create_project` | **name**, id, brief, aspect (`16:9`, `9:16`, `1:1`, `4:5`, `3:2`, `21:9`, `4k`), fps, brand_name, primary_color | A new project. Without `brand_name` the brand is a placeholder, "Crimson by DXD", which belongs in no video |
+| `crimson_provider` | **project_id**, active, model, director, director_model, images, image_model, voices, voice_model, videos, video_model, image_video, image_video_model, caption_model, music_model | The services and models in use, or another one when the person asks for it by name. Never send credentials |
+| `crimson_selected` | none | The video that is open in the app and the clip that is selected in it: what somebody means by "this clip" |
+| `crimson_list_projects` | none | Every video, those saved as `.crimson` files too |
+| `crimson_create_project` | **name**, id, brief, aspect (`16:9`, `9:16`, `1:1`, `4:5`, `3:2`, `21:9`, `4k`), fps, brand_name, primary_color | A new, empty video. Without `brand_name` the brand is a placeholder, "Crimson by DXD", which belongs in no video |
 | `crimson_get_project` | **project_id** | The project, with exact frames and timecodes |
 | `crimson_add_shot` | **project_id**, **name**, **kind**, duration_ms, prompt, headline, subheadline, template, camera_motion, transition, image_path, video_path, blend_path, cast, dialogue | One shot added at the end |
 | `crimson_cast` | **project_id**, name, kind, look, voice, picture, rename, make, remove | The cast of a film read, or one member added, changed, pictured or removed |
-| `crimson_edit_clip` | **project_id**, **clip_id**, set, position, delete | One shot or sound changed, moved or deleted |
+| `crimson_edit_clip` | **project_id**, **clip_id**, set, keep, position, delete | One shot or sound changed, moved or deleted |
 | `crimson_world` | **project_id**, **clip_id**, scene, frames | A world built, kept on its clip and shown in pictures. Without `scene` and `frames`: how to write one |
 | `crimson_make_clip` | **project_id**, **clip_id**, preview, budget_usd | That clip filmed, rendered or generated |
 | `crimson_look` | **project_id**, clip_id, at_ms | Pictures of a finished clip, or one of every clip |
@@ -38,6 +47,7 @@ OpenCode adds the server name in front of each tool, so `crimson_doctor` is list
 | `crimson_generate_video` | **project_id**, **prompt**, filename, image_path, model, aspect, duration_ms | 3 to 15 seconds of AI video. `image_path` becomes its first frame |
 | `crimson_add_voiceover` | **project_id**, **text**, voice, style, start_ms, volume | A spoken line on the voice track |
 | `crimson_add_music` | **project_id**, **prompt**, start_ms, volume | An instrumental on the music track |
+| `crimson_add_sound` | **project_id**, **path**, track (`effect`, `music`, `voice`), name, start_ms, volume | A sound file copied into the project and put on the timeline. One that is much too quiet is made louder |
 | `crimson_render_baku` | **project_id**, **shot_id**, preview | A Baku render and a reusable `.blend` |
 | `crimson_render_blender` | **project_id**, **shot_id**, preview | A render from stock Blender |
 | `crimson_canvas` | **project_id**, **size**, fps | Project canvas in even pixels or a preset such as `4k` |
@@ -103,7 +113,15 @@ Music goes on the music track and gets quieter by itself when somebody speaks. A
 
 ## Changing a clip that exists
 
+People name videos and clips the way they think of them. `project_id` takes the id, the name, the path of a `.crimson` file or `open` for the video that is open in the app. `clip_id` takes the id, the name or `selected`.
+
 `crimson_edit_clip` changes one shot (`shot-03`) or sound (`audio-02`). `set` holds only the fields that change, under the names `crimson_get_project` shows. A clip whose words, prompt or voice changed has to be made again: `crimson_make_clip`. A new length, place or volume needs nothing.
+
+- A `prompt` always describes the whole clip, never only the change.
+- Another `kind` in `set` turns the clip into that, in the same place and with the same length: a photo into film, a title into a world. Its media goes, so send the new `prompt` or `headline` along.
+- `keep` says what stays of the picture the clip is now. `look`: the new one is made after it, and only what the prompt says differently changes, like the light. `start`: the film begins with exactly this picture. `nothing`: made from the words alone.
+
+Look at the clip first with `crimson_look`, say what making it again costs, make it, look again, and go on until they like it.
 
 Use Crimson tools to update projects. Do not write `project.json` directly while the editor or a render can save it.
 
@@ -118,10 +136,11 @@ Use Crimson tools to update projects. Do not write `project.json` directly while
 - `template` of a `blender_3d`: `product_hero`, `title_card`, `image_card_3d`
 - `transition`, how a shot comes in: `cut`, `fade` (over the shot before it, footage too, in `transition_ms` or half a second), `punch` (lands too large and snaps to size), `flash`, `through` (out of an opening in the world before it) and `flow` (film that goes on from the last picture before it)
 
-### Voice and music
+### Voice, music and effects
 
 - `prompt` of a voice is spoken word for word. `style` directs it like an actor: who this is, attitude, pace, one habit. A key makes ten lines a minute; Crimson waits when there are more.
 - The brief of a piece of music names the tempo ("128 BPM"), and changes get lines of their own that begin with their time in the video: `0:03.750 Drop: kick on every beat`, `0:26.250 Final hit: one impact, then echo`. The track is cut so that its drop and its last hit land there. Pictures pump on its beat in a hype video, and from 120 BPM on when no preset is picked.
+- An effect is a file with a moment: a door that falls shut on the cut, a whoosh into the title, wind under a silent world. Put it where it belongs with `start_ms`; the hit is what has to land on the cut, not the beginning of the file. Few and exact is better than many.
 
 ## Framing and delivery
 
@@ -144,7 +163,7 @@ An HDR master and a portrait SDR cut can share one export request.
 
 ## CLI
 
-Run it as `./bin/crimson` from the repository. `crimson --help` is the authority if this list and the binary disagree.
+Run it as `./bin/crimson` from the repository. `crimson --help` is the authority if this list and the binary disagree, and `crimson audio --help` shows one command.
 
 ```sh
 crimson doctor [--json]
@@ -171,7 +190,7 @@ crimson gemini image --prompt TEXT --out FILE [--model MODEL] [--aspect 16:9]
 crimson gemini video --prompt TEXT --out FILE [--image FILE] [--seconds 5] [--model MODEL] [--aspect 16:9]
 crimson audio voice <project_id> --text TEXT [--voice Kore] [--style "warm, unhurried"] [--at MS] [--volume 100]
 crimson audio music <project_id> --prompt TEXT [--at MS] [--volume 70]
-crimson audio import <project_id> --file FILE [--track music|voice] [--at MS] [--volume 100]
+crimson audio import <project_id> --file FILE [--track effect|music|voice] [--at MS] [--name NAME] [--volume 100]
 crimson audio remove <project_id> <audio_id>
 crimson audio voices
 crimson baku run <project_id> <shot_id> [--preview]

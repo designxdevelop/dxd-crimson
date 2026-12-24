@@ -26,7 +26,9 @@ The agent plans the shots, builds 3D worlds and flies through them, films the pa
 The reel on [designxdevelop.com](https://designxdevelop.com/tools/crimson/) was made this way. [Its project](examples/dxd-buzz-reel-cut-2) is in this repository.
 
 - **No AI key** is needed for filmed pages, titles, 3D scenes and the worlds your agent writes, your own footage, motion and exports.
-- **With a key** in Settings, the agent can also use AI voices, music, pictures and video. Your [provider](docs/providers.md) may charge for them.
+- **With a key** in Settings, the agent can also use AI voices, music, pictures and video. It picks the voice and the music itself, with the models you chose in the app. Your [provider](docs/providers.md) may charge for them.
+- **Sound effects** come from your agent's own sound tool, like OpenAI's Sound plugin. It puts the files on Crimson's effects track.
+- **Change a clip by name.** "Make the wheat field night" or "turn the clip I have selected into film" works while the video is open in the app.
 - **The [Crimson skill](.opencode/skills/crimson-video/SKILL.md)** teaches an agent every tool, shot type and motion option.
 - **In the app**, ask the Director under **Ideas** for the same kind of changes.
 
@@ -90,7 +92,7 @@ Editing, recording, graphics, local captions and exporting work without an AI ke
 - **[Website videos](docs/website-motion.md)** from a URL. Film a page, follow a selector, choreograph scrolls and animate type in Chrome. For 3D scenes, use [Baku](https://trybaku.com) or [Blender](https://www.blender.org/).
 - **[Video masters and overlays](docs/exports.md)** in H.264, 10-bit HEVC, ProRes 422 HQ, ProRes 4444 or PNG sequences. Export SRT, FCPXML and EDL for finishing in [DaVinci Resolve](https://www.blackmagicdesign.com/products/davinciresolve). Live Resolve control requires Studio with scripting enabled.
 
-The cut has one main video track, voice and music tracks, and layers that can span cuts. Screen recordings and the silent Motion preview are SDR. PQ and HLG delivery retain HDR from supported source footage. Exporting an SDR clip in HDR cannot recover clipped highlights.
+The cut has one main video track, tracks for voice, music and sound effects, and layers that can span cuts. Screen recordings and the silent Motion preview are SDR. PQ and HLG delivery retain HDR from supported source footage. Exporting an SDR clip in HDR cannot recover clipped highlights.
 
 ## Optional models
 
