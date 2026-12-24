@@ -110,12 +110,16 @@ priv fn face_key(m: CastMember) -> str {
     if own_picture(m) { "$look+${std.path.file_name(m.picture) ?? ""}" } else if m.key.starts_with(look) { m.key.clone() } else { look }
 }
 
-/// The cast's part of a clip's fingerprints, empty without one.
+/// What the pictures that are sent along add to a clip's fingerprints: its cast, and the one it is made after.
 pub fn cast_key(p: Project, s: Shot) -> str {
     let out = ""
     for m in cast_of(p, s) { out.push("|${face_key(m)}") }
+    if made_after(s) { out.push("|after ${std.path.file_name(s.after) ?? ""}") }
     out
 }
+
+/// It keeps what is in an older picture of it.
+priv fn made_after(s: Shot) -> bool { !s.after.is_empty() && (s.kind == "gemini_image" || s.kind == "gemini_veo") }
 
 /// What happens in a clip, with numbers for the names of its cast: a new name makes nothing again.
 pub fn unnamed(s: Shot, text: str) -> str {
@@ -140,7 +144,7 @@ pub fn film_key(p: Project, s: Shot) -> str {
 /// cast, or the scene of a world.
 pub fn has_still(p: Project, s: Shot) -> bool {
     if is_world(s) { return own_scene(s).is_empty() }
-    s.kind == "gemini_image" || (s.kind == "gemini_veo" && flows_from(p, s).is_none() && picked_frame(s).is_empty() && !cast_of(p, s).is_empty())
+    s.kind == "gemini_image" || (s.kind == "gemini_veo" && flows_from(p, s).is_none() && picked_frame(s).is_empty() && (made_after(s) || !cast_of(p, s).is_empty()))
 }
 
 /// That is not there yet, or was made from other words.
@@ -175,14 +179,21 @@ priv fn introduced(m: CastMember) -> str { if m.look.trim().is_empty() { "- ${m.
 /// A still with members of the cast in it. The words name them, the pictures sent along show them.
 priv fn still_prompt(p: Project, s: Shot) -> str {
     let out = if s.kind == "gemini_veo" { "The first frame of a film shot, the moment before anything in it moves:" } else { "A picture for a film:" }
-    out.push("\n${image_prompt(p, s)}\n\nIn it:\n")
-    for m in cast_of(p, s) { out.push(introduced(m)) }
-    if takes_pictures(p.provider) {
+    let cast = cast_of(p, s)
+    out.push("\n${image_prompt(p, s)}\n")
+    if !cast.is_empty() { out.push("\nIn it:\n") }
+    for m in cast { out.push(introduced(m)) }
+    if takes_pictures(p.provider) && !cast.is_empty() {
         out.push("\nThe reference pictures show what they look like. Keep faces, hair, build, clothes, shapes and colors exactly as they are there. Where a picture and the words differ, the picture is right. A reference may show somebody twice, whole and close up: here everybody is seen once. Take only the looks from the references, not their ground, light or pose.\n")
     }
-    out.push("\nNobody else, unless the scene says so. One picture that fills the frame, without borders, panels or captions.")
+    if takes_pictures(p.provider) && made_after(s) {
+        out.push("\nThe picture called “$BEFORE” is this shot as it was. Change in it what the words above say differently, and keep everything else exactly: the place, the composition, the camera, the light, the materials and whoever is there. Lettering and borders in it do not belong to the shot.\n")
+    }
+    out.push("\n${if cast.is_empty() { "" } else { "Nobody else, unless the scene says so. " }}One picture that fills the frame, without borders, panels or captions.")
     out
 }
+
+priv const BEFORE: str = "This shot before"
 
 /// What the film model is told. It sees the first frame but knows nobody by name, so everybody is introduced.
 /// Outside of films the words go as they are.
@@ -267,13 +278,18 @@ pub fn next_still(root: str, repo_root: str, mut p: Project, ix: u64, mut again:
             let (mime, data) = zen_first_frame(m.picture)?
             refs.push(Reference { label: "${m.name} (${m.kind}):", mime, data })
         }
+        if made_after(s) {
+            if !(std.sys.Fs.exists(s.after) ?? false) || !is_within_dir(s.after, project_dir(root, p.id)?) { fail crimson_err("no_picture", "The picture this clip is made after is gone. Describe the clip again.") }
+            let (mime, data) = zen_first_frame(s.after)?
+            refs.push(Reference { label: "$BEFORE:", mime, data })
+        }
     }
     ensure_project_dirs(root, p.id)?
     let film = s.kind == "gemini_veo"
     let tmp = std.path.join(root, "tmp")
     s.image_path = std.path.join(project_subdir(root, p.id, "assets")?, "${if film { FIRST_FRAME } else { "" }}${s.id}-${now_ms()}.png")
     s.image_key = shot_image_key(p, s)
-    let log = if cast.is_empty() { project_image(p.provider, image_prompt(p, s), "", p.format, tmp, s.image_path)? }
+    let log = if cast.is_empty() && !made_after(s) { project_image(p.provider, image_prompt(p, s), "", p.format, tmp, s.image_path)? }
         else { film_image(p.provider, still_prompt(p, s), refs, if film { small(film_shape(p.provider, p.format.aspect)) } else { p.format.clone() }, tmp, s.image_path)? }
     if !cast.is_empty() && !takes_pictures(p.provider) { log.push("\nThis picture model only reads: it was told what the cast looks like, but not shown.") }
     again = false
