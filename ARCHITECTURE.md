@@ -210,7 +210,7 @@ JSON API:
   {
     "ok": true,
     "name": "dxd-crimson",
-    "version": "0.4.0",
+    "version": "0.4.1",
     "workspace": "/abs/path",
     "tools": {
       "blood": { "available": true, "path": "...", "detail": "..." },
@@ -295,7 +295,8 @@ A world is a short program on `bridges/baku/stage.js`, a film set for enormous p
 
 - **Who writes it.** `write_scene` in `src/world.blood` has the storyboard model write the program, builds it, shows the model four pictures and lets it correct them, up to five requests in all. Errors go back to it, too. Agents and the Director do the same themselves through the `crimson_world` tool, and `crimson world` does it from a shell. The program is kept as `assets/world-<shot>-<time>.js` and written again only when the words of the shot change.
 - **What is seen through the opening.** The clip behind it is made first (`making_order`), generated film two seconds longer than its shot (`film_lead`). It goes to Blender as one lossless file. The opening shows it exactly as a flat screen would, untouched by the light and the lens of the world, so the crossing is the same picture on both sides of the cut. Its sound comes up while the camera flies in.
-- **How it is rendered.** Cycles with 40 samples, noise removed, motion blur, on the graphics chip where Blender finds one. A draft has 12 samples, 640 pixels and 8 frames a second.
+- **How it is rendered.** Cycles with 40 samples, noise removed, motion blur, on the graphics chip where Blender finds one. A draft has 12 samples, 640 pixels and 8 frames a second. In a video beyond Full HD or 30 frames a second a world is made at that size, with every second or third frame, and the cut scales it up, unless the clip says `"full_size": true` (`render_size` in `src/baku.blood`).
+- **What may go wrong.** Baku gives the graphics card to a few Blenders at a time, for all programs of this Mac together, and about one render in ten fails for no reason. So `src/baku.blood` renders four frames at a time, waits for a place as long as it takes, asks again after an error, and carries on in a new Blender when one dies. Baku itself would start an empty Blender in the place of a dead one and render that: every command but `session.reset` therefore says `--no-start`. The frames wait in `renders/<shot>-<hash>-frames` until all of them are there. The hash covers all that can be seen in them, so the next render makes only the missing ones.
 
 ### 2. Blender 5.1+ Python Bridge (`bridges/blender/render_scene.py`)
 Invoked as:

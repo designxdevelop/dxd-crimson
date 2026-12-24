@@ -31,10 +31,13 @@ priv fn scene_guide(repo_root: str) -> str needs { std.sys.Fs } fails { CrimsonE
 
 priv fn told(s: Shot) -> str { "${kind_name(s)} “${s.name}”. ${if s.prompt.trim().is_empty() { s.headline } else { s.prompt.trim() }}" }
 
+/// How long a clip is with what is trimmed off its front.
+priv fn media_ms(s: Shot) -> u64 { s.trim_in_ms + s.duration_ms }
+
 /// What this one is for.
 priv fn scene_job(p: Project, s: Shot) -> str {
-    let f = p.format
-    let out = "# The job\n\n${s.prompt.trim()}\n\nIt lasts ${seconds_text(s.duration_ms)} seconds: ${scene_frames(s, f.fps)} frames, ${f.fps} a second. The picture is ${f.aspect}, ${f.width} by ${f.height}.\n"
+    let (w, h, fps, _) = render_size(p.format, s, false)
+    let out = "# The job\n\n${s.prompt.trim()}\n\nIt lasts ${seconds_text(s.duration_ms)} seconds: ${scene_frames(p.format, media_ms(s), fps)} frames, $fps a second. The picture is ${p.format.aspect}, $w by $h.\n"
     let words = s.headline.trim()
     out.push(if words.is_empty() { "It has no headline: no letters in it.\n" } else { "Its headline is “$words”. When the program uses PARAMS.headline, the words stand in the world. When it does not, they lie over the lower left of the picture, which then stays calm.\n" })
     if !s.image_path.is_empty() { out.push("PARAMS.image_path is a picture: ${screen_site(s) ?? "the clip's own"}. Show it on a screen().\n") }
@@ -59,23 +62,40 @@ priv fn bare_scene(said: str) -> str {
     std.text.join(lines.filter(|l| !l.starts_with("```")), "\n").trim()
 }
 
+/// The Blender that shows a world while it is being written.
+priv fn look_bench(root: str, p: Project, s: Shot) -> Bench needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    let dir = std.path.join(root, "tmp")
+    try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail crimson_err("fs_error", "Could not create $dir: $e") }
+    open_bench(bench_name(root, p.id, "look-${s.id}"), dir)?
+}
+
 /// Builds a scene and takes pictures of it, small and quick. "bad_scene" is the scene's own fault: another one may work.
 /// `at` are the frames to look at, four over the length of it when nobody says.
 priv fn look_at_scene(root: str, repo_root: str, p: Project, s: Shot, source: str, at: [u64], say: |str| -> ()) -> Rushes needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
-    let dir = std.path.join(root, "tmp")
-    try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail crimson_err("fs_error", "Could not create $dir: $e") }
-    let base = std.path.join(dir, "look-${s.id}-${now_ms()}")
-    let bench = open_bench(bench_name(root, p.id, "look-${s.id}"), dir)?
-    let (w, h, fps, _) = render_size(p.format, true, false)
+    let bench = look_bench(root, p, s)?
+    match (try look(bench, repo_root, p, s, source, at, |t| say(t))) {
+        .Ok(rushes) => rushes
+        .Err(e) => {
+            if e.code != "baku_failed" { fail e }
+            bench.close()
+            say("Starting Blender again")
+            look(bench, repo_root, p, s, source, at, |t| say(t))?
+        }
+    }
+}
+
+priv fn look(bench: Bench, repo_root: str, p: Project, s: Shot, source: str, at: [u64], say: |str| -> ()) -> Rushes needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let base = std.path.join(bench.dir, "look-${s.id}-${now_ms()}")
+    let (w, h, fps, _) = render_size(p.format, s, false)
     let long = std.num.max(w, h)
     let size = (w * 960 / long / 2 * 2, h * 960 / long / 2 * 2, fps, 24u64)
-    let frames = scene_frames(s, fps)
+    let frames = scene_frames(p.format, media_ms(s), fps)
     let film = "${base}-behind.mkv"
     defer remove_if_exists(film)
     defer remove_if_exists("${base}.js")
     let clip = film_behind(p, s, size, frames, film)?
     say("Building the scene")
-    let built = set_scene(bench, repo_root, p, s, source, base, size, frames, true, clip)?
+    let built = set_scene(bench, repo_root, scene_params(repo_root, p, s, size, frames, true, clip), source, base)?
     let out = Rushes { said: "The scene works. It has $frames frames." }
     if opens_into(p, s).is_some() {
         let arrival: Option<u64> = if built.get_view("result") is .Some(r) && r.get_view("arrival") is .Some(n) { n.as_u64() } else { .None }
@@ -88,7 +108,7 @@ priv fn look_at_scene(root: str, repo_root: str, p: Project, s: Shot, source: st
         let frame = std.num.clamp(n, 1, frames)
         say("Looking at frame $frame")
         let path = "${base}-$frame.jpg"
-        let _ = bench.ask(300, ["render.frame", "--frame", "$frame", "--path", path.clone(), "--file_format", "JPEG", "--attach", "none"])?
+        let _ = bench.render(["render.frame", "--frame", "$frame", "--path", path.clone(), "--file_format", "JPEG", "--attach", "none"], |t| say(t))?
         out.said.push("${if out.pictures.is_empty() { " The pictures are frame" } else { "," }} $frame")
         out.pictures.push(path)
     }
@@ -101,16 +121,29 @@ pub fn world_end(root: str, repo_root: str, p: Project, s: Shot, path: str) need
     if s.script_path.is_empty() { fail crimson_err("not_made_yet", "This film carries on from “${s.name}”, which has no scene yet. Make that clip first.") }
     let source = read_scene(select_baku_template_file(root, repo_root, p, s)?)?
     let base = std.path.join(project_subdir(root, p.id, "renders")?, "${s.id}-end-${now_ms()}")
-    let bench = open_bench(bench_name(root, p.id, "look-${s.id}"), std.path.parent(base) ?? "")?
-    let size = render_size(p.format, true, false)
-    let frames = scene_frames(s, size.2)
+    let bench = look_bench(root, p, s)?
+    let size = render_size(p.format, s, false)
+    let frames = scene_frames(p.format, media_ms(s), size.2)
+    let params = scene_params(repo_root, p, s, size, frames, false, .None)
     defer remove_if_exists("${base}.js")
-    let _ = set_scene(bench, repo_root, p, s, source, base, size, frames, false, .None)?
-    let _ = bench.ask(600, ["render.frame", "--frame", "$frames", "--path", path.clone(), "--attach", "none"])?
+    for last in [false, true] {
+        let over: Result<(), CrimsonError> = try {
+            let _ = set_scene(bench, repo_root, params, source, base)?
+            let _ = bench.render(["render.frame", "--frame", "$frames", "--path", path.clone(), "--attach", "none"], |_| {})?
+        }
+        let .Err(e) = over else { return }
+        if last || e.code != "baku_failed" { fail e }
+        bench.close()
+    }
 }
 
 /// Has the model write a scene, builds it, and shows it to the model until it is good. The last one that worked wins.
 priv fn write_scene(root: str, repo_root: str, p: Project, s: Shot, again: bool, say: |str| -> ()) -> (str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    // Blender has to answer before anybody is paid for a scene.
+    let bench = look_bench(root, p, s)?
+    bench.close()
+    defer bench.close()
+    let _ = bench.ask(90, ["session.reset"])?
     let job = "${scene_guide(repo_root)?}\n\n${scene_job(p, s)}"
     let had = if std.sys.Fs.exists(s.script_path) ?? false { read_scene(s.script_path)? } else { "" }
     let note = "Write this world. Put the whole program into \"scene\". \"seen\" is one sentence about your idea, \"good\" is false."
@@ -142,7 +175,8 @@ priv fn write_scene(root: str, repo_root: str, p: Project, s: Shot, again: bool,
             note = "This is your scene:\n\n```js\n$source\n```\n\n${rushes.said} $LOOKING\n\nSay in \"seen\", in two sentences, what is really in these pictures and what is wrong with them. When it is good, \"good\" is true and \"scene\" stays empty. Otherwise \"scene\" is the whole corrected program."
         } catch {
             CrimsonError { code, message } => {
-                if code != "bad_scene" { fail crimson_err(code, message) }
+                // A scene that brings down two Blenders in a row has something wrong with it, too.
+                if code != "bad_scene" && code != "baku_failed" { fail crimson_err(code, message) }
                 wrong = message.clone()
                 refs = []
                 note = "This is your scene:\n\n```js\n$source\n```\n\nIt does not work: $message\n\nPut the whole corrected program into \"scene\"."

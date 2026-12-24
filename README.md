@@ -49,7 +49,9 @@ The best shots are places nobody has been to. Crimson builds them in Blender and
 - **Through.** A world ends at an opening, and the next clip is already running behind it. The camera flies in, and there is no cut to see.
 - **Flow.** A film begins with the last picture of the clip before it, and goes on from there.
 
-Your agent, or the Director under **Ideas**, writes each world as a short program, looks at pictures of it and corrects it until it is right. Without one, your storyboard model does the same for about 20 cents a world. Rendering is free and happens on your Mac: about ten seconds for each frame at 1920 × 1080 on an M2 Max, so a world of five seconds takes about 20 minutes. Drafts take one.
+Your agent, or the Director under **Ideas**, writes each world as a short program, looks at pictures of it and corrects it until it is right. Without one, your storyboard model does the same for about 20 cents a world. Rendering is free and happens on your Mac: about ten seconds for each frame at 1920 × 1080 on an M2 Max, so a world of five seconds takes about 25 minutes. Drafts take one. You can stop a render, or quit: the next one goes on where it was.
+
+In a 4K video, or one with 60 frames a second, worlds are made in Full HD with up to 30 frames a second and scaled up. If one has to be sharper, choose the full size on its clip. In 4K at 60 frames that takes eight times as long.
 
 Worlds need [Baku](https://trybaku.com), a headless Blender. In the app, add a **3D** clip and describe the place.
 
@@ -61,7 +63,7 @@ A video needs no website. Ask for a film, a story or a scene of up to five minut
 
 Crimson writes the story, the lines and a cast. It makes one picture of every person, place and thing that comes back, and films each shot with those pictures, so they look the same throughout. Your dog, your product or a drawing can play a part, too, from a picture of your own. Change a look or a line, and only the clips it touches have to be made again.
 
-Pictures and film come from a paid model. With Google, a film costs about 7 cents a second, so three minutes come to about $13. The app shows the price on the button. `crimson render` and your agent say it first, and above $2 they make nothing until you name a budget:
+Pictures and film come from a paid model. With Google, a film costs about 7 cents a second, so three minutes come to about $13. In the app, **Make all** next to **Export** makes everything that is missing in one go and shows the total. `crimson render` and your agent say it first, and above $2 they make nothing until you name a budget:
 
 ```sh
 crimson init "The keeper" --id keeper

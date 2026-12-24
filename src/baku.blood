@@ -1,7 +1,8 @@
 namespace dxd_crimson
 
+/// What a scene knows about its clip.
 @derive(std.Json)
-priv struct BakuParams {
+pub struct BakuParams {
     pub headline: str,
     pub subheadline: str,
     pub droplet: bool,
@@ -89,18 +90,39 @@ pub fn open_bench(session: str, dir: str) -> Bench needs { std.sys.Env, std.sys.
     Bench { ba, session: session.clone(), dir: dir.clone() }
 }
 
-/// One command to Baku, and what it answers.
+/// One command to Baku, and what it answers. Only a reset may start a Blender: in the place of one that died, Baku would
+/// start another without a word, and render its emptiness.
 pub fn Bench.ask(b: Bench, timeout_s: u64, args: [str]) -> std.json.Value needs { std.sys.Process } fails { CrimsonError } {
     let all: Vec<str> = ["--session", b.session.clone()]
+    if args[0] != "session.reset" { all.push("--no-start") }
     for a in args { all.push(a.clone()) }
-    let out = run_cmd(b.ba, all, b.dir, timeout_s)?
+    let out = try { run_cmd(b.ba, all, b.dir, timeout_s)? } catch {
+        CrimsonError { message, .. } => fail crimson_err("baku_failed", if message.contains("timed out") { "Blender did not finish in time (${args[0]})." } else { message }),
+    }
     if exit_code_of(out.status) != 0 { fail baku_error(args[0], out) }
     try { std.json.Value.parse(out.stdout.trim())? } catch { std.json.Bad { .. } => .Null }
+}
+
+/// Has pictures rendered. When every place on the graphics card is taken, it waits for one as long as that takes. And one
+/// render in ten fails for no reason ("render base differs after load") or because its renderer died: asked again, it works.
+pub fn Bench.render(b: Bench, args: [str], say: |str| -> ()) -> std.json.Value needs { std.sys.Process } fails { CrimsonError } {
+    let left = 2u64
+    loop {
+        match (try b.ask(14_400, args)) {
+            .Ok(v) => return v
+            .Err(e) => {
+                if e.code == "busy" { say("Waiting for the graphics card") }
+                else if e.code == "baku_failed" && left > 0 { left -= 1 }
+                else { fail e }
+            }
+        }
+    }
 }
 
 pub fn Bench.close(b: Bench) needs { std.sys.Process } { let _ = try b.ask(15, ["session.shutdown"]) }
 
 /// Baku says in JSON what went wrong, and often what helps. "bad_scene" is the scene's own fault: another scene may work.
+/// "busy" passes, "stopped" was somebody's wish, and after "baku_failed" a new Blender may do better.
 priv fn baku_error(what: str, out: std.sys.Output) -> CrimsonError {
     let said = if out.stderr.trim().starts_with("{") { out.stderr.trim() } else { out.stdout.trim() }
     let v = try { std.json.Value.parse(said)? } catch { std.json.Bad { .. } => .Null }
@@ -108,24 +130,45 @@ priv fn baku_error(what: str, out: std.sys.Output) -> CrimsonError {
         let line = first_line(out.stderr).trim()
         return crimson_err("baku_failed", if line.is_empty() { "Blender did not finish in time ($what)." } else { "Blender: $line" })
     }
-    crimson_err(if what == "script.run" && json_text(e, "code") == "SCRIPT_ERROR" { "bad_scene" } else { "baku_failed" }, "${json_text(e, "message")} ${json_text(e, "fix_hint")}".trim())
+    let code = json_text(e, "code")
+    if code == "JOB_CANCELLED" || code == "SESSION_STOPPING" { return crimson_err("stopped", "This was stopped from somewhere else.") }
+    crimson_err(
+        if what == "script.run" && (code == "SCRIPT_ERROR" || code == "TIMEOUT") { "bad_scene" } else if code == "SESSION_CAPACITY" { "busy" } else { "baku_failed" },
+        "${json_text(e, "message")} ${json_text(e, "fix_hint")}".trim(),
+    )
 }
 
 /// How large and how fine a 3D clip is rendered: (width, height, fps, samples). A draft is choppy, not short: it has to
-/// fill its place on the timeline.
-pub fn render_size(f: Format, world: bool, preview: bool) -> (u64, u64, u64, u64) {
+/// fill its place on the timeline. Every picture of a world takes as long as a photograph, so in a video of any size it is
+/// Full HD with 30 of them a second at most, and the cut scales it up, unless the clip asks for all there is.
+pub fn render_size(f: Format, s: Shot, preview: bool) -> (u64, u64, u64, u64) {
     let (w, h) = (if f.width == 0 { 1920u64 } else { f.width }, if f.height == 0 { 1080u64 } else { f.height })
     let fps = if f.fps == 0 { 30u64 } else { f.fps }
-    if !preview { return (w, h, fps, if world { 40 } else { 16 }) }
+    let (world, long, short) = (is_world(s), std.num.max(w, h), std.num.min(w, h))
     // Pixels in pairs, and the film behind an opening keeps its shape.
-    let small = std.num.max(w, h)
-    (w * 640 / small / 2 * 2, h * 640 / small / 2 * 2, 8, if world { 12 } else { 8 })
+    if preview { return (w * 640 / long / 2 * 2, h * 640 / long / 2 * 2, 8, if world { 12 } else { 8 }) }
+    if !world || s.full_size || (long <= 1920 && short <= 1080 && fps <= 30) { return (w, h, fps, if world { 40 } else { 16 }) }
+    let (most, of) = if long * 1080 >= short * 1920 { (std.num.min(long, 1920u64), long) } else { (std.num.min(short, 1080u64), short) }
+    (w * most / of / 2 * 2, h * most / of / 2 * 2, fps / ((fps + 29) / 30), 40)
 }
 
-/// Sets a scene up in Blender. `source` finds the film set, bridges/baku/stage.js, beside itself.
-pub fn set_scene(b: Bench, repo_root: str, p: Project, shot: Shot, source: str, base: str, size: (u64, u64, u64, u64), frames: u64, draft: bool, clip: Option<BakuClip>) -> std.json.Value needs { std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+/// How many times as long a world takes in the video's own size and speed as without that: 1 when they are the same.
+pub fn full_size_takes(f: Format, s: Shot) -> u64 {
+    let (w, h, fps, _) = render_size(f, Shot { full_size: false, ..s.clone() }, false)
+    let (fw, fh, ffps, _) = render_size(f, Shot { full_size: true, ..s.clone() }, false)
+    if (w, h, fps) == (fw, fh, ffps) { 1 } else { std.num.max(2u64, (fw * fh * ffps + w * h * fps / 2) / (w * h * fps)) }
+}
+
+/// How many pictures a 3D clip of so many milliseconds has. At half the speed of the video the last one still covers the cut.
+pub fn scene_frames(f: Format, ms: u64, fps: u64) -> u64 {
+    let own = if f.fps == 0 { 30u64 } else { f.fps }
+    std.num.max(2u64, (ms_to_nearest_frame(if ms == 0 { 3000 } else { ms }, own) * fps + own - 1) / own)
+}
+
+/// What a scene is told: about its clip, the brand and the size it is rendered in.
+pub fn scene_params(repo_root: str, p: Project, shot: Shot, size: (u64, u64, u64, u64), frames: u64, draft: bool, clip: Option<BakuClip>) -> BakuParams needs { std.sys.Process } {
     let (width, height, fps, samples) = size
-    let params = BakuParams {
+    BakuParams {
         headline: shown_headline(p, shot),
         subheadline: shot.subheadline.clone(),
         droplet: has_droplet(shot),
@@ -138,6 +181,10 @@ pub fn set_scene(b: Bench, repo_root: str, p: Project, shot: Shot, source: str, 
         kit: std.path.join(repo_root, "bridges/baku"),
         clip: clip.clone(),
     }
+}
+
+/// Sets a scene up in Blender. `source` finds the film set, bridges/baku/stage.js, beside itself.
+pub fn set_scene(b: Bench, repo_root: str, params: BakuParams, source: str, base: str) -> std.json.Value needs { std.sys.Fs, std.sys.Process } fails { CrimsonError } {
     let file = "${base}.js"
     let stage = std.path.join(std.path.parent(base) ?? "", "stage.js")
     try {
@@ -145,8 +192,8 @@ pub fn set_scene(b: Bench, repo_root: str, p: Project, shot: Shot, source: str, 
         // On the first line of the scene, so that the lines Baku counts are the scene's own.
         std.sys.write_text(file, "const PARAMS = ${std.json.encode(params)}; $source")?
     } catch { e => fail crimson_err("fs_error", "Could not write the scene $file: $e") }
-    let _ = b.ask(90, ["session.reset", "--width", "$width", "--height", "$height", "--fps", "$fps", "--samples", "$samples"])?
-    try { b.ask(300, ["script.run", "--path", file.clone()])? } catch {
+    let _ = b.ask(90, ["session.reset", "--width", "${params.width}", "--height", "${params.height}", "--fps", "${params.fps}", "--samples", "${params.samples}"])?
+    try { b.ask(300, ["script.run", "--path", file.clone(), "--timeout_ms", "240000"])? } catch {
         CrimsonError { code, message } => fail crimson_err(code, message.replace(file, "the scene")),
     }
 }
@@ -159,9 +206,6 @@ pub fn film_behind(p: Project, s: Shot, size: (u64, u64, u64, u64), frames: u64,
     .Some(BakuClip { path: path.clone(), start, frames: n })
 }
 
-/// How long a 3D clip is at a speed, with what is trimmed off its front.
-pub fn scene_frames(s: Shot, fps: u64) -> u64 { std.num.max(2u64, ms_to_nearest_frame(if s.duration_ms == 0 { 3000 } else { s.trim_in_ms + s.duration_ms }, fps)) }
-
 pub fn read_scene(path: str) -> str needs { std.sys.Fs } fails { CrimsonError } {
     try { std.sys.Fs.read_text(path)? } catch {
         std.sys.IoError { .. } => fail crimson_err("missing_scene", "The 3D scene $path cannot be read."),
@@ -169,8 +213,36 @@ pub fn read_scene(path: str) -> str needs { std.sys.Fs } fails { CrimsonError } 
     }
 }
 
-/// So many pictures at a time, so that nothing runs for an hour without a word.
-priv const CHUNK: u64 = 12
+/// So many pictures at a time. The first of them takes hardly longer than the others, and everybody else who needs the
+/// graphics card gets it in between.
+priv const CHUNK: u64 = 4
+
+/// Where the pictures of a clip wait until all of them are there. The name says what they show, so a render that was
+/// interrupted goes on where it stopped, and one that shows something else starts over.
+priv fn frames_dir(shot: str, shows: str) -> str { "$shot-${std.hash.xxh64(std.bytes.of_str(shows), 0u64)}-frames" }
+
+/// Pictures of a clip that nobody will ask for again, also those of older versions ("shot-01-r1798059613957-frames").
+priv fn forget_frames(renders: str, shot: str, keep: str) needs { std.sys.Fs } {
+    for entry in std.sys.Fs.list(renders) ?? [] {
+        let name = entry.name.clone()
+        if name == keep || !name.starts_with("$shot-") || !name.ends_with("-frames") || name.len() < shot.len() + 9 { continue }
+        let of = name[shot.len() + 1..name.len() - 7]
+        // Another clip may be called "gate-end".
+        let number: Option<u64> = try std.num.parse_u64(if of.starts_with("r") { of[1..of.len()] } else { of })
+        if number.is_some() { let _ = try std.sys.Fs.remove_tree(std.path.join(renders, name)) }
+    }
+}
+
+/// The first picture that is still to be made. The last one that is there may have been cut off, so it is made again.
+priv fn first_missing(dir: str, frames: u64) -> u64 needs { std.sys.Fs } {
+    let n = 0u64
+    while n < frames {
+        let next = "${n + 1}"
+        if !(std.sys.Fs.exists(std.path.join(dir, "frame_${"0000"[0..4 - std.num.min(next.len(), 4)]}$next.png")) ?? false) { break }
+        n += 1
+    }
+    std.num.max(n, 1u64)
+}
 
 /// Renders a 3D clip with Baku (`ba`), a headless Blender. Returns the video, the .blend and a log.
 pub fn baku_render_shot(
@@ -183,43 +255,59 @@ pub fn baku_render_shot(
     say: |str| -> (),
 ) -> (str, str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
     let source = read_scene(select_baku_template_file(root, repo_root, p, shot)?)?
-    let bench = open_bench(bench_name(root, p.id, shot.id), project_subdir(root, p.id, "renders")?)?
+    let renders = project_subdir(root, p.id, "renders")?
+    let bench = open_bench(bench_name(root, p.id, shot.id), renders)?
+    // One that is still there belongs to a render nobody waits for any more.
+    bench.close()
     defer bench.close()
     let world = is_world(shot)
-    let (w, h, fps, samples) = render_size(p.format, world, preview)
-    let frames = std.num.max(2u64, ms_to_nearest_frame(if shot.duration_ms == 0 { 3000 } else { shot.duration_ms }, fps))
-
-    let film = "${base}-behind.mkv"
-    defer remove_if_exists(film)
+    let size = render_size(p.format, shot, preview)
+    let (w, h, fps, samples) = size
+    let frames = scene_frames(p.format, shot.duration_ms, fps)
     let next = opens_into(p, shot)
     if next is .Some(n) && n.video_path.is_empty() { fail crimson_err("not_made_yet", "This world opens into “${n.name}”, which is not made yet. Make that clip first.") }
-    let clip = film_behind(p, shot, (w, h, fps, samples), frames, film)?
-    say("Building the scene")
-    let _ = set_scene(bench, repo_root, p, shot, source, base, (w, h, fps, samples), frames, preview, clip)?
-    // For Blender's own window, later.
-    let blend = "${base}.blend"
-    remove_if_exists(blend)
-    let _ = bench.ask(120, ["session.save", "--path", blend.clone()])?
 
-    let dir = "${base}-frames"
+    let params = scene_params(repo_root, p, shot, size, frames, preview, .None)
+    let behind = if next is .Some(n) { "${n.video_path}+${n.trim_in_ms}" } else { "" }
+    let name = frames_dir(shot.id, "${std.json.encode(params)}|$behind|$source|${read_scene(std.path.join(repo_root, "bridges/baku/stage.js"))?}")
+    let dir = std.path.join(renders, name)
+    if !preview { forget_frames(renders, shot.id, name) }
     try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail crimson_err("fs_error", "Could not create $dir: $e") }
-    defer { let _ = try std.sys.Fs.remove_tree(dir) }
-    let (from, at) = (now_ms(), 1u64)
+    params.clip = film_behind(p, shot, size, frames, std.path.join(dir, "behind.mkv"))?
+    // For Blender's own window, later.
+    let blend = std.path.join(dir, "scene.blend")
+    let (from, first) = (now_ms(), first_missing(dir, frames))
+    let (at, stuck) = (first, 0u64)
     while at <= frames {
-        let spent = now_ms() - from
-        let left = if at == 1 { "" } else { ", ${about(spent * (frames + 1 - at) / (at - 1))} left" }
-        say("Frame $at of $frames$left")
-        let to = std.num.min(frames, at + CHUNK - 1)
-        let done = bench.ask(1800, ["render.sequence", "--out_dir", dir.clone(), "--frame_start", "$at", "--frame_end", "$to"])?
-        if world && done.get_view("blank_frames") is .Some(_) { fail crimson_err("bad_scene", "Nothing can be seen between frames $at and $to of this world. The camera is probably inside of something.") }
-        at = to + 1
+        let over: Result<(), CrimsonError> = try {
+            say(if stuck == 0 { "Building the scene" } else { "Starting Blender again" })
+            let _ = set_scene(bench, repo_root, params, source, std.path.join(dir, "scene"))?
+            remove_if_exists(blend)
+            let _ = bench.ask(120, ["session.save", "--path", blend.clone()])?
+            while at <= frames {
+                let left = if at == first { "" } else { ", ${about((now_ms() - from) * (frames + 1 - at) / (at - first))} left" }
+                say("Frame $at of $frames$left")
+                let to = std.num.min(frames, at + CHUNK - 1)
+                let done = bench.render(["render.sequence", "--out_dir", dir.clone(), "--frame_start", "$at", "--frame_end", "$to"], |t| say(t))?
+                if world && done.get_view("blank_frames") is .Some(_) { fail crimson_err("bad_scene", "Nothing can be seen between frames $at and $to of this world. The camera is probably inside of something.") }
+                at = to + 1
+            }
+        }
+        if over is .Err(e) {
+            // Another Blender takes over, unless the last one stopped at the same picture.
+            if e.code != "baku_failed" || stuck == at { fail e.clone() }
+            stuck = at
+            bench.close()
+        }
     }
     say("Putting the frames together")
-    let words = if world && !source.contains("headline") { "${base}-words.png" } else { "" }
-    defer remove_if_exists(words)
+    let words = if world && !source.contains("headline") { std.path.join(dir, "words.png") } else { "" }
     if !words.is_empty() && !words_layer(repo_root, p, shot, "lower_third", words)? { words = "" }
     ffmpeg_from_frames(dir, fps, frames, words, w, h, next, "${base}.mp4")?
-    ("${base}.mp4", blend, "Rendered $frames frames in ${w}x$h with $samples samples, in ${about(now_ms() - from)}.")
+    let _ = try std.sys.Fs.rename(blend, "${base}.blend")
+    let _ = try std.sys.Fs.remove_tree(dir)
+    let made = if first == 1 { "$frames frames" } else { "the last ${frames + 1 - first} of $frames frames" }
+    ("${base}.mp4", "${base}.blend", "Rendered $made in ${w}x$h with $samples samples, in ${about(now_ms() - from)}.")
 }
 
 /// "40 seconds", "7 minutes"
@@ -228,13 +316,64 @@ priv fn about(ms: u64) -> str {
     if s < 90 { "$s seconds" } else { "${(s + 30) / 60} minutes" }
 }
 
-test "Baku's own words come through, and a draft keeps the shape" {
-    let out = std.sys.Output { status: std.sys.Exit.Code { code: 1u8 }, stdout: "", stderr: "{\"error\":{\"code\":\"SCRIPT_ERROR\",\"message\":\"x.js:4:1: s.nothing is not a function.\",\"fix_hint\":\"Look it up.\"}}" }
-    let e = baku_error("script.run", out)
+priv fn said(code: str) -> std.sys.Output {
+    std.sys.Output { status: std.sys.Exit.Code { code: 1u8 }, stdout: "", stderr: "{\"error\":{\"code\":\"$code\",\"message\":\"x.js:4:1: s.nothing is not a function.\",\"fix_hint\":\"Look it up.\"}}" }
+}
+
+test "Baku's own words come through" {
+    let e = baku_error("script.run", said("SCRIPT_ERROR"))
     assert e.code == "bad_scene" && e.message == "x.js:4:1: s.nothing is not a function. Look it up."
-    assert baku_error("render.frame", out).code == "baku_failed"
+    assert baku_error("render.frame", said("SCRIPT_ERROR")).code == "baku_failed" && baku_error("render.frame", said("INVALID_STATE")).code == "baku_failed"
+    assert baku_error("render.frame", said("SESSION_CAPACITY")).code == "busy" && baku_error("render.frame", said("JOB_CANCELLED")).code == "stopped"
     assert baku_error("render.frame", std.sys.Output { status: std.sys.Exit.Code { code: 1u8 }, stdout: "", stderr: "" }).message.contains("in time")
-    assert render_size(Format {}, true, true) == (640u64, 360u64, 8u64, 12u64)
-    assert render_size(Format { width: 1080, height: 1350, fps: 24 }, true, true).0 == 512 && render_size(Format { fps: 24 }, true, false) == (1920u64, 1080u64, 24u64, 40u64)
     assert about(40_200) == "40 seconds" && about(400_000) == "7 minutes"
+}
+
+test "a world is Full HD in a video of any size, unless its clip asks for all of it" {
+    let world = Shot { id: "a", name: "A", kind: "baku_3d", template: "world" }
+    let card = Shot { id: "b", name: "B", kind: "baku_3d", template: "device_showcase" }
+    let huge = Format { width: 3840, height: 2160, fps: 60 }
+    assert render_size(Format {}, world, true) == (640u64, 360u64, 8u64, 12u64)
+    assert render_size(Format { width: 1080, height: 1350, fps: 24 }, world, true).0 == 512
+    assert render_size(Format { fps: 24 }, world, false) == (1920u64, 1080u64, 24u64, 40u64)
+    assert render_size(huge, world, false) == (1920u64, 1080u64, 30u64, 40u64)
+    assert render_size(huge, Shot { full_size: true, ..world.clone() }, false) == (3840u64, 2160u64, 60u64, 40u64)
+    assert render_size(huge, card, false) == (3840u64, 2160u64, 60u64, 16u64)
+    assert render_size(Format { width: 2160, height: 3840, fps: 50 }, world, false) == (1080u64, 1920u64, 25u64, 40u64)
+    assert render_size(Format { width: 2160, height: 2160, fps: 30 }, world, false) == (1080u64, 1080u64, 30u64, 40u64)
+    assert render_size(Format { width: 3840, height: 1608, fps: 48 }, world, false) == (1920u64, 804u64, 24u64, 40u64)
+    assert full_size_takes(huge, world) == 8 && full_size_takes(Format { fps: 60 }, world) == 2 && full_size_takes(Format {}, world) == 1 && full_size_takes(huge, card) == 1
+    // Every length covers its cut, and is never longer than it has to be.
+    for fps in [24u64, 25, 30, 50, 60] {
+        for n in 2..200u64 {
+            let f = Format { width: 3840, height: 2160, fps }
+            let slow = render_size(f, world, false).2
+            let made = scene_frames(f, frames_to_ms(n, fps), slow)
+            assert made * fps >= n * slow && (made == 2 || (made - 1) * fps < n * slow)
+        }
+    }
+    // The choice counts only where it makes a difference, and finished worlds stay finished.
+    let p = Project { id: "t", name: "T" }
+    let key = shot_render_key(p, world)
+    assert shot_render_key(p, Shot { full_size: true, ..world.clone() }) == key
+    p.format = huge
+    assert shot_render_key(p, Shot { full_size: true, ..world.clone() }) != shot_render_key(p, world)
+}
+
+test "an interrupted render goes on where it stopped" {
+    provide { std.sys.Host } {
+        let dir = "${temp_dir()}/crimson-frames-test-${std.sys.Process.pid()}"
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        std.sys.Fs.make_dir_all("$dir/shot-01-12-frames")?
+        assert first_missing("$dir/shot-01-12-frames", 5) == 1
+        for n in [1u64, 2, 3, 5] { std.sys.write_text("$dir/shot-01-12-frames/frame_000$n.png", "x")? }
+        assert first_missing("$dir/shot-01-12-frames", 5) == 3 && first_missing("$dir/shot-01-12-frames", 2) == 2
+        assert frames_dir("shot-01", "a") != frames_dir("shot-01", "b")
+        // What this clip left behind goes. What belongs to others stays, and so does what is needed.
+        for name in ["shot-01-r1798059613957-frames", "shot-01-77-frames", "shot-01-end-77-frames", "shot-011-77-frames", "shot-01-frames"] { std.sys.Fs.make_dir_all("$dir/$name")? }
+        forget_frames(dir, "shot-01", "shot-01-12-frames")
+        let left: Vec<str> = std.sys.Fs.list(dir)?.map(|e| e.name.clone())
+        for name in ["shot-01-12-frames", "shot-01-end-77-frames", "shot-011-77-frames", "shot-01-frames"] { assert left.contains(name) }
+        assert left.len() == 4
+    }
 }
