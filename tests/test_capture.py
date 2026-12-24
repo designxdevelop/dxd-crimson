@@ -79,17 +79,27 @@ def build(folder):
     return program
 
 
-def show(title=TITLE, picture=PICTURE):
+def look(r):
+    r.tell("look")
+    return r.hear("recorder", "choose")
+
+
+def show(r, title=TITLE, picture=PICTURE):
     p = subprocess.Popen(["ffplay", "-v", "error", "-noborder", "-left", str(AT[0]), "-top", str(AT[1]), "-window_title", title, "-f", "lavfi", "-i", picture],
                          stdin=subprocess.DEVNULL, env={**os.environ, "SDL_AUDIODRIVER": "dummy"})
-    time.sleep(2.5)
-    assert p.poll() is None, "ffplay did not start"
+    began = time.monotonic()
+    while title not in [s["name"] for s in look(r)["sources"]]:  # on a new machine that takes a while
+        assert p.poll() is None, "ffplay did not start"
+        if time.monotonic() - began > (40 if WINDOWS or shutil.which("openbox") else 3):
+            break  # without a window manager there is no list
+        time.sleep(0.2)
+    print("     %s: there after %.1f s" % (title, time.monotonic() - began))
+    time.sleep(1)
     return p
 
 
 def check(r, folder):
-    r.tell("look")
-    seen = r.hear("recorder", "choose")
+    seen = look(r)
     print("     sources:", [(s["id"], s["name"], s["w"], s["h"]) for s in seen["sources"]], seen["note"])
     display = next(s for s in seen["sources"] if s["display"])
     window = next((s for s in seen["sources"] if s["name"] == TITLE), None)
@@ -171,7 +181,7 @@ def check(r, folder):
 def check_window(r, folder, window, player, whole):
     """It is closed in the end: what there is until then is kept. When it can be read by itself, another one lies over it."""
     film = folder / "window.mp4"
-    cover = show("Something else", "color=0x101010:s=300x300,format=bgr0") if whole else None
+    cover = show(r, "Something else", "color=0x101010:s=300x300,format=bgr0") if whole else None
     r.start(film, window["id"])
     r.hear("recorder", "recording")
     time.sleep(2)
@@ -201,9 +211,9 @@ def main():
             manager = subprocess.Popen(["openbox", "--sm-disable"], stderr=subprocess.DEVNULL)
             time.sleep(1)
     program = build(folder)
-    player = show()
-    recorder = Recorder(program)
+    recorder, player = Recorder(program), None
     try:
+        player = show(recorder)
         window, whole = check(recorder, folder)
         if window:
             check_window(recorder, folder, window, player, whole)
@@ -212,8 +222,7 @@ def main():
             print("     no window manager here, so no list of windows")
     finally:
         recorder.p.kill()
-        player.kill()
-        for p in (manager, server):
+        for p in (player, manager, server):
             if p:
                 p.kill()
         if not keep:

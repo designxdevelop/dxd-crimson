@@ -369,7 +369,7 @@ char *cache_dir(void) {
 // ---- Programs -------------------------------------------------------------------------------
 
 #ifdef _WIN32
-struct Proc { HANDLE process, in, out, err; };
+struct Proc { HANDLE process, job, in, out, err; }; // the job holds what the program starts itself
 
 // The way programs of the Microsoft C library take their command line apart again.
 static void quote(Buf *b, const char *a) {
@@ -413,11 +413,13 @@ Proc *run(const char *const *argv, int pipes) {
     give[count++] = none;
     for (int i = 0; i < 3; i++) if (theirs[i] != none) give[count++] = theirs[i];
     SIZE_T size = 0;
-    InitializeProcThreadAttributeList(NULL, 1, 0, &size);
+    InitializeProcThreadAttributeList(NULL, 2, 0, &size);
     LPPROC_THREAD_ATTRIBUTE_LIST list = zalloc(size);
     PROCESS_INFORMATION child = { 0 };
-    if (ok && InitializeProcThreadAttributeList(list, 1, 0, &size)) {
+    p->job = CreateJobObjectW(NULL, NULL);
+    if (ok && p->job && InitializeProcThreadAttributeList(list, 2, 0, &size)) {
         UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, give, count * sizeof *give, NULL, NULL);
+        UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, &p->job, sizeof p->job, NULL, NULL);
         STARTUPINFOEXW s = { .StartupInfo = { .cb = sizeof s, .dwFlags = STARTF_USESTDHANDLES,
             .hStdInput = theirs[0], .hStdOutput = theirs[1], .hStdError = theirs[2] }, .lpAttributeList = list };
         ok = CreateProcessW(NULL, command, NULL, NULL, TRUE, EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW, NULL, NULL, &s.StartupInfo, &child);
@@ -434,6 +436,7 @@ Proc *run(const char *const *argv, int pipes) {
     if (p->in) CloseHandle(p->in);
     if (p->out) CloseHandle(p->out);
     if (p->err) CloseHandle(p->err);
+    if (p->job) CloseHandle(p->job);
     free(p);
     return NULL;
 }
@@ -451,7 +454,8 @@ bool proc_write(Proc *p, const void *src, size_t n) {
     return true;
 }
 void proc_close_in(Proc *p) { if (p->in) CloseHandle(p->in); p->in = NULL; }
-void proc_kill(Proc *p) { TerminateProcess(p->process, 1); }
+// Chocolatey's ffmpeg.exe, for one, only starts the real one, which would go on alone.
+void proc_kill(Proc *p) { TerminateJobObject(p->job, 1); }
 int proc_end(Proc *p) {
     proc_close_in(p);
     if (p->out) CloseHandle(p->out);
@@ -460,6 +464,7 @@ int proc_end(Proc *p) {
     WaitForSingleObject(p->process, INFINITE);
     GetExitCodeProcess(p->process, &code);
     CloseHandle(p->process);
+    CloseHandle(p->job);
     free(p);
     return (int)code;
 }
