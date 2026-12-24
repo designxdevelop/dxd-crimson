@@ -60,6 +60,8 @@ pub enum StudioMsg {
     Quit,
     /// A double-click on the empty part of the top bar.
     FillWindow,
+    /// Nothing has the keyboard: the timeline takes it, so that Space still plays.
+    Adrift,
     Press { x: f32, y: f32 },
     /// The pointer moved on or off the edge of a clip.
     Edge(bool),
@@ -203,6 +205,10 @@ pub struct Studio {
     pub loaded: str = "",
     pub painted: str = "",
     pub text_sent: str = "",
+    /// The prompt in the text view (`box_key`).
+    pub boxed: str = "",
+    /// Something in the window has the keyboard.
+    pub held: bool = false,
     /// Deadlines on the runner's clock; 0 is none.
     pub save_at: u64 = 0,
     pub make_at: u64 = 0,
@@ -1148,15 +1154,18 @@ priv fn enter(mut s: Studio, move p: Project) needs { std.sys.Fs } {
     s.sel = ""
     s.panel = .Style
     if s.p.shots.len() > 0 { select(mut s, s.p.shots[0].id.clone()) }
+    // An empty project begins with its description: type or paste right away.
+    else if !s.home { s.writing = .Some(.Pitch) }
 }
 
 // ---- Messages ------------------------------------------------------------------------------
 
 pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: StudioMsg, mut cmds: ui.Cmds<StudioMsg>) needs { ui.desktop.Host, ui.desktop.CredentialHost, Av, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     // Typing keeps the keyboard in its field. Anything else hands it back to the timeline, so that
-    // Space plays instead of pressing the last button again.
+    // Space plays instead of pressing the last button again. A prompt has a keyboard of its own: the
+    // timeline waits below it, and a click that leaves the prompt decides alone where the keyboard goes.
     let background = msg is .Wake | .Tick | .Save | .AutoMake | .CheckDisk | .HideNote | .CheckUpdate { asked: false } | .Edge(_) | .Volume(_) | .Scrub(_) | .Wheel { .. }
-    let in_field = msg is .Write(_) | .Set { field: .Name | .Headline | .Sub | .Length | .Delivery | .Address | .VideoName | .BrandName | .Tagline | .Typeface | .Color | .Back | .Ink, .. }
+    let in_field = msg is .Set { field: .Name | .Headline | .Sub | .Length | .Delivery | .Address | .VideoName | .BrandName | .Tagline | .Typeface | .Color | .Back | .Ink, .. }
     if s.home && !(msg is .Started | .Wake | .Tick | .HideNote | .CheckUpdate { .. } | .Open(_) | .Tool(_) | .ManageKey(_) | .Restart | .Later | .Quit | .Document { .. } | .PlayFile(_) | .Reveal(_) | .FillWindow) { return }
     if s.recording && msg is .Direct {
         say(mut s, "Stop recording before changing projects or using the Director.", false)
@@ -1177,6 +1186,7 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
             start(mut s, mut pool, JobSpec { kind: "update", target: if asked && s.update.is_empty() { "asked" } else { "" }, project: Project { id: "", name: "" } }, "Updates", 0)
         },
         .FillWindow => { let _ = Av.fill() },
+        .Adrift => {},
         .Later => { s.later = true },
         .Restart => {
             s.later = true
@@ -1205,14 +1215,7 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
                 if s.quit_after_capture && !s.recording && s.save_at == 0 { cmds.send(.Quit) }
             }
             if got.media { s.painted = "" }
-            if got.typed && s.writing is .Some(f) {
-                let text = read_text_box()
-                set_field(mut s, f, text)
-            }
-            if got.left {
-                s.writing = .None
-                cmds.focus(timeline_id())
-            }
+            if got.typed || got.left { from_box(mut s, got) }
             if got.settings && s.sheet != .Settings { cmds.send(.Open(.Settings)) }
             if got.update { cmds.send(.CheckUpdate { asked: true }) }
             if s.speed != 0 && s.sent_speed == s.speed && s.loaded_rev == s.rev {
@@ -1519,21 +1522,39 @@ priv fn paint_strip(mut s: Studio) needs { Av } {
 priv fn sync_text(mut s: Studio, at: Option<ui.Rect>) needs { Av } {
     if s.host == 0 { return }
     let want = ""
-    if s.writing is .Some(f) && at is .Some(r) {
+    let key = s.box_key()
+    if s.writing is .Some(f) {
         // Inside a scrolled panel only while all of it shows: the text view would lie over its neighbours.
-        let whole = !(s.sheet is .None) || f is .Pitch || (r.y >= TOP_H && r.y + r.h <= s.h - TL_H)
-        if whole {
+        if at is .Some(r) && (!(s.sheet is .None) || f is .Pitch || (r.y >= TOP_H && r.y + r.h <= s.h - TL_H)) {
             want = std.json.encode(TextBox {
-                key: "$f ${s.sel} ${s.p.id}", text: s.written(f), hint: s.hint(f),
+                key: key.clone(), text: s.written(f), hint: s.hint(f),
                 // A point smaller all around, so that the border stays in sight.
                 x: r.x + 1.0, y: r.y + 1.0, w: r.w - 2.0, h: r.h - 2.0, pad_x: PROMPT_PAD_X - 1.0, pad_y: PROMPT_PAD_Y - 1.0,
                 size: PROMPT_PT, line: PROMPT_LINE, ink: TEXT, faint: FAINT, bg: WELL, caret: CRIMSON,
             })
+        } else if s.boxed == key {
+            s.writing = .None // scrolled away
         }
     }
     if want == s.text_sent { return }
     let _ = Av.text_show(std.bytes.of_str(if want.is_empty() { std.json.encode(TextBox {}) } else { want }))
     s.text_sent = want
+    s.boxed = if s.text_sent.is_empty() { "" } else { key }
+}
+
+/// Names the prompt that is being written, "" for none.
+priv fn Studio.box_key(s: Studio) -> str { if s.writing is .Some(f) { "$f ${s.sel} ${s.p.id}" } else { "" } }
+
+/// The text view holds new text, or lost the keyboard. A quick click opens the next prompt before the
+/// last one has said so, and what that one says is old by then.
+priv fn from_box(mut s: Studio, got: Pulled) needs { Av } {
+    if s.writing is .Some(f) && s.boxed == s.box_key() {
+        if got.typed {
+            let text = read_text_box()
+            set_field(mut s, f, text)
+        }
+        if got.left { s.writing = .None }
+    }
 }
 
 /// What a prompt says now.
@@ -1639,6 +1660,19 @@ pub fn run_desktop_app(work_root: str, repo_root: str) -> u8 needs { ui.WindowHo
                         pump = move qp
                         continue
                     }
+                    // Everything is laid out now, and the wait for the next event has not begun.
+                    if r.find_slot(ui.app.MAIN) is .Some(slot) {
+                        let leased = r.take_slot(slot)
+                        if move leased is .Some(lw) {
+                            defer r.restore_slot(slot, move lw)
+                            let at: Option<ui.Rect> = if s.writing is .Some(f) { lw.session.scene.rect_of(prompt_id(f)) } else { .None }
+                            sync_text(mut s, at)
+                            // A click on an empty spot takes the keyboard away from everything.
+                            let held = !lw.session.scene.eph.focus.is_none()
+                            if s.held && !held && !s.home && s.sheet is .None { r.sh.at("adrift", s.now, .Adrift) }
+                            s.held = held
+                        }
+                    }
                     r.reconcile_wakes()
                     r.begin_post_route()
                     pump = r.poll_and_begin_route()
@@ -1671,14 +1705,6 @@ pub fn run_desktop_app(work_root: str, repo_root: str) -> u8 needs { ui.WindowHo
                     pump = r.end_on_any(slot, move sink)
                 }
                 .ShellChange { .. } => { pump = .Done }
-            }
-        }
-        if r.find_slot(ui.app.MAIN) is .Some(slot) {
-            let leased = r.take_slot(slot)
-            if move leased is .Some(lw) {
-                defer r.restore_slot(slot, move lw)
-                let at: Option<ui.Rect> = if s.writing is .Some(f) { lw.session.scene.rect_of(prompt_id(f)) } else { .None }
-                sync_text(mut s, at)
             }
         }
         clean = true
@@ -1852,6 +1878,41 @@ test "a finished clip can be made again, also when it costs nothing" {
     }
     want(mut s, "shot-03")
     assert s.queue.len() == 1
+}
+
+test "an empty project begins with its description, and only the open prompt can close itself" {
+    provide { std.sys.Host, Av } {
+        let s = studio_fixture()
+        let full = s.p.clone()
+        enter(mut s, Project { id: "e", name: "E" })
+        assert s.writing == .Some(.Pitch)
+        let left = unpack_pull(16 * 4_294_967_296)
+        assert left.left && !left.typed
+        // The prompt that was open before says goodbye.
+        s.boxed = "Prompt shot-03 other"
+        from_box(mut s, left)
+        assert s.writing == .Some(.Pitch)
+        s.boxed = s.box_key()
+        from_box(mut s, left)
+        assert s.writing.is_none()
+        enter(mut s, move full)
+        assert s.writing.is_none()
+        s.home = true
+        enter(mut s, Project { id: "", name: "Crimson" })
+        assert s.writing.is_none()
+        // Scrolled away: closed. Not laid out yet: still to come.
+        s.home = false
+        s.host = 1
+        s.h = 900.0
+        select(mut s, "shot-03")
+        s.writing = .Some(.Prompt)
+        sync_text(mut s, .None)
+        assert s.writing == .Some(.Prompt)
+        sync_text(mut s, .Some(ui.Rect { x: 900.0, y: 200.0, w: 200.0, h: 80.0 }))
+        assert !s.boxed.is_empty() && s.boxed == s.box_key()
+        sync_text(mut s, .Some(ui.Rect { x: 900.0, y: TOP_H - 1.0, w: 200.0, h: 80.0 }))
+        assert s.writing.is_none() && s.boxed.is_empty()
+    }
 }
 
 test "the timeline and every prompt can be found on screen" {
