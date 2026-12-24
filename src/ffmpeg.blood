@@ -261,15 +261,48 @@ pub fn ffmpeg_animate_image(
     "Animated still ($image_path) with ${shot.camera_motion} -> $out_path"
 }
 
+/// The picture a clip ends on.
+pub fn ffmpeg_last_picture(s: Shot, fps: u64, out_png: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    // Half a frame before the cut, so that rounding never takes the picture after it.
+    let end = (ms_to_nearest_frame(s.trim_in_ms + s.duration_ms, fps) * 2 - 1) * 500 / fps
+    if s.source_ms > 0 { end = std.num.min(end, s.source_ms) }
+    // Every picture goes over the one before. The last one stays.
+    run_ffmpeg(["-ss", secs(end - std.num.min(end, 500)), "-to", secs(end), "-i", s.video_path.clone(), "-an", "-pix_fmt", "rgb24", "-update", "1"], out_png, 60, true)?
+}
+
+/// One picture of a clip, or a picture made smaller, for a model to look at.
+pub fn ffmpeg_look(path: str, at_ms: u64, out_jpg: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    run_ffmpeg(["-ss", secs(at_ms), "-i", path.clone(), "-an", "-frames:v", "1", "-vf", "scale=960:960:force_original_aspect_ratio=decrease:force_divisible_by=2", "-q:v", "4"], out_jpg, 60, true)?
+}
+
+/// Film from Google says it is sRGB, which players brighten next to clips that say BT.709. The label is changed and
+/// the pictures stay as they are. A film that cannot be relabelled is still a film.
+pub fn ffmpeg_say_709(path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let out = "$path.709.mp4"
+    let done = try run_ffmpeg(["-i", path.clone(), "-c", "copy", "-bsf:v", "h264_metadata=transfer_characteristics=1", "-color_trc", "bt709", "-movflags", "+faststart"], out, 120, true)
+    if done.is_ok() { let _ = try std.sys.Fs.rename(out, path) }
+    remove_if_exists(out)
+}
+
 /// A rendered sequence as a clip. Dark skies need their grain, or they fall into bands: less compression than elsewhere.
-pub fn ffmpeg_from_frames(dir: str, fps: u64, frames: u64, words: str, w: u64, h: u64, out_path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+/// `behind` is the film a world opens into: it is heard from where it is seen, louder and louder up to the cut.
+pub fn ffmpeg_from_frames(dir: str, fps: u64, frames: u64, words: str, w: u64, h: u64, behind: Option<Shot>, out_path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
     let args: Vec<str> = ["-framerate", "$fps", "-i", std.path.join(dir, "frame_%04d.png"), "-f", "lavfi", "-i", SILENCE]
-    let chain = "[0:v]format=gbrp"
+    let (chain, sound) = ("[0:v]format=gbrp", "1:a")
     if !words.is_empty() {
         args.append_cloned(["-i", words.clone()])
         chain = "[2:v]scale=$w:$h[words];[0:v][words]overlay=0:0:format=auto"
     }
-    args.append_cloned(["-filter_complex", "$chain,$TO_709$SAY_709[v]", "-map", "[v]", "-map", "1:a", "-t", secs(frames_to_ms(frames, fps)),
+    chain = "$chain,$TO_709$SAY_709[v]"
+    let ms = frames_to_ms(frames, fps)
+    if behind is .Some(film) && film.trim_in_ms > 0 && (probe_media(film.video_path) ?? MediaInfo {}).audio {
+        let lead = std.num.min(film.trim_in_ms, ms)
+        let ix: u64 = if words.is_empty() { 2 } else { 3 }
+        chain.push(";[$ix:a]aformat=sample_rates=48000:channel_layouts=stereo,afade=t=in:d=${secs(lead)}:curve=qua,adelay=${ms - lead}:all=1[near];[1:a][near]amix=duration=first:normalize=0[a]")
+        args.append_cloned(["-ss", secs(film.trim_in_ms - lead), "-t", secs(lead), "-i", film.video_path.clone()])
+        sound = "[a]"
+    }
+    args.append_cloned(["-filter_complex", chain, "-map", "[v]", "-map", sound, "-t", secs(ms),
         "-c:v", "libx264", "-preset", "medium", "-crf", "13", "-g", "15",
         "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
         "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart"])
@@ -322,6 +355,8 @@ pub struct MediaInfo {
     /// Says which colour matrix it uses.
     pub tagged: bool = false,
     pub hdr: bool = false,
+    /// H.264 with the transfer curve of pictures, not of film.
+    pub srgb: bool = false,
     pub hev1: bool = false,
 }
 
@@ -337,6 +372,7 @@ priv fn read_probe(json: str) -> Option<MediaInfo> {
             info.codec = s.codec_name.clone()
             info.tagged = !s.color_space.is_empty() && s.color_space != "unknown"
             info.hev1 = s.codec_tag_string == "hev1"
+            info.srgb = s.color_transfer == "iec61966-2-1" && s.codec_name == "h264"
             info.hdr = s.color_transfer == "arib-std-b67" || s.color_transfer == "smpte2084"
             if !s.duration.is_empty() { length = s.duration.clone() }
         }
@@ -673,8 +709,9 @@ pub fn ffmpeg_assemble_project(
     aspect_override: str,
 ) -> (Project, str) needs { Av, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
     let (exports, log) = export_media(root, repo_root, p, aspect_override, false)?
-    p.exports = move exports
-    let saved = save_project(root, move p)?
+    let now = load_project(root, p.id)?
+    now.exports = move exports
+    let saved = save_project(root, move now)?
     (move saved, log)
 }
 

@@ -3,7 +3,7 @@
 const DEFAULT_MODEL = ''; // Use the project's Director route unless a one-time CLI model is supplied.
 const KIND_CODE = { website: 'WEBSITE', gemini_image: 'IMAGE', gemini_veo: 'VIDEO', baku_3d: 'BAKU', blender_3d: 'BLENDER', title_card: 'TITLE', media: 'MEDIA' };
 const TEMPLATES = {
-  baku_3d: ['product_turntable', 'title_monolith', 'device_showcase'],
+  baku_3d: ['world', 'product_turntable', 'title_monolith', 'device_showcase'],
   blender_3d: ['product_hero', 'title_card', 'image_card_3d'],
   title_card: ['title_card', 'title_accent', ...['soft', 'slam', 'stack', 'rows', 'quote'].flatMap((look) => [look, `${look}_accent`])],
 };
@@ -498,7 +498,7 @@ function paintTimeline() {
     nodes.push(clip);
     if (i < tl.shots.length - 1) {
       const enters = viewShot(tl.shots[i + 1].id)?.transition;
-      const cut = !['fade', 'punch', 'flash'].includes(enters);
+      const cut = !['fade', 'punch', 'flash', 'through', 'flow'].includes(enters);
       const badge = h('span', { className: `xfade${cut ? ' cut' : ''}` }, cut ? 'cut' : enters);
       badge.style.left = pct(t.end_frame);
       nodes.push(badge);
