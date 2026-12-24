@@ -124,6 +124,8 @@ def mock_baku(work, args):
         if code == "DEATH":
             scene.unlink()
             wrong("CONNECTION_ERROR", "daemon closed the socket before responding")
+        if code == "NO_CARD":
+            wrong("INVALID_STATE", "No GPU backend could be initialised; the scene is still available on CPU")
         if code:
             wrong(code)
     if command == "session.reset":
@@ -574,6 +576,13 @@ def test_a_world_gets_finished_whatever_baku_says(b):
     b.run("render", "w", "--shot", "gate")
     assert frames(b.baku())[0] == (4, 7), "It does not start over"
     assert picture_size(b.load("w")["shots"][0]["video_path"]) == "1920,1080,24/1,24" and not list(renders.glob("*-frames"))
+
+    # Without a graphics card that works, the same Blender goes on with the processor: a new one would try the card again.
+    b.edit("w", lambda p: p["shots"][0].update(duration_ms=400))
+    b.baku(*[["render.sequence", "NO_CARD"]] * 3)
+    b.run("render", "w", "--shot", "gate")
+    calls = [c["do"] for c in b.baku()]
+    assert calls.count("session.reset") == 2 and calls.count("session.shutdown") == 2 and calls[0] == calls[-1] == "session.shutdown", calls
 
     # Pictures of another scene are of no use, and go.
     b.edit("w", lambda p: p["shots"][0].update(duration_ms=1500))
