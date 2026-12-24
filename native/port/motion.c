@@ -1028,6 +1028,8 @@ struct Scene {
     Range range;
     bool opaque;
     V4 behind;
+    const Scene *below, *over; // instead of a clip: one comes in over another, and `amount` of it is there
+    float amount;
 };
 static bool active(const Scene *s, const J *layer, Spec *d) {
     if (layer->type != J_DICT) return false;
@@ -1056,6 +1058,16 @@ static void under_rows(void *ctx, int from, int to) {
     for (int y = from; y < to; y++) {
         V4 *p = px(f->p, 0, y);
         for (int x = 0; x < f->p->w; x++) if (p[x][3] != 1) p[x] += f->color * (1 - p[x][3]);
+    }
+}
+
+typedef struct { Pic *p; const Pic *over; float amount; } Fade;
+static void fade_rows(void *ctx, int from, int to) {
+    Fade *f = ctx;
+    for (int y = from; y < to; y++) {
+        V4 *p = px(f->p, 0, y);
+        const V4 *o = px((Pic *)f->over, 0, y);
+        for (int x = 0; x < f->p->w; x++) p[x] += (o[x] - p[x]) * f->amount;
     }
 }
 
@@ -1144,6 +1156,12 @@ static void render(const Scene *s, Pic *dst, Affine view) {
         Scene below = *s;
         below.count = at;
         frame(dst, &c, (Source){ .scene = &below, .box = whole((Box){ 0, 0, s->w, s->h }) }, &camera);
+    } else if (s->below) {
+        Pic over = pic_new(dst->x, dst->y, dst->w, dst->h, !s->opaque);
+        render(s->below, dst, view);
+        render(s->over, &over, view);
+        parallel(dst->h, 64, fade_rows, &(Fade){ dst, &over, s->amount });
+        pic_free(&over);
     } else {
         if (s->opaque) parallel(dst->h, 64, fill_rows, &(Fill){ dst, s->behind });
         if (s->clip) frame(dst, &c, (Source){ .frame = s->clip, .box = { 0, 0, s->clip->w * (s->clip->aspect > 0 ? s->clip->aspect : 1), s->clip->h } }, s->motion);
@@ -1152,17 +1170,32 @@ static void render(const Scene *s, Pic *dst, Affine view) {
     for (const J *l = first_layer(s); l && i < s->count; l = l->next, i++) if (i > at && active(s, l, &d)) add_layer(s, dst, &c, &d);
 }
 
-Pic composite(const Frame *source, int w, int h, const J *motion, const J *layers, double local_ms, double global_ms, bool transparent, Range range) {
-    Spec d = for_aspect(motion, w, h);
+static V4 behind(const Spec *d) {
+    uint8_t rgba[4];
+    float light[4];
+    color_of(word(d, "background"), 0x000000ff, rgba);
+    srgb_light(rgba, light);
+    return (V4){ light[0], light[1], light[2], 1 };
+}
+
+Pic composite(const Frame *source, int w, int h, const J *motion, const J *layers, double local_ms, double global_ms, bool transparent, Range range, const Under *under) {
+    Spec d = for_aspect(motion, w, h), e = { 0 };
     d.ms = local_ms;
     Scene s = { .motion = &d, .layers = layers, .count = INT_MAX, .clock = global_ms, .w = w, .h = h, .root_w = w, .root_h = h, .range = range, .opaque = !transparent };
     if (source && !val(&d, "hidden", 0)) s.clip = source;
-    if (!transparent) {
-        uint8_t rgba[4];
-        float light[4];
-        color_of(word(&d, "background"), 0x000000ff, rgba);
-        srgb_light(rgba, light);
-        s.behind = (V4){ light[0], light[1], light[2], 1 };
+    if (!transparent) s.behind = behind(&d);
+    Scene over = s, below = s;
+    if (under) {
+        e = for_aspect(under->motion, w, h);
+        e.ms = under->ms;
+        over.layers = below.layers = NULL;
+        below.motion = &e;
+        below.clip = under->source && !val(&e, "hidden", 0) ? under->source : NULL;
+        if (!transparent) { below.behind = behind(&e); s.behind = (V4){ 0, 0, 0, 1 }; }
+        s.clip = NULL;
+        s.below = &below;
+        s.over = &over;
+        s.amount = (float)under->amount;
     }
     Pic scene = pic_new(0, 0, w, h, transparent || layers);
     render(&s, &scene, (Affine){ 1, 0, 0, 1, 0, 0 });

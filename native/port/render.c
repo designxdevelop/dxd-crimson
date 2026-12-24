@@ -18,12 +18,26 @@ static int reversed(const J *motion) { return yes(get(motion, "reverse")) ? WIND
 
 typedef struct { Range range; bool transparent, graphics_only; } Look;
 /// The picture of a clip at `local` milliseconds, with the layers of the project at `global`. Without the clip when it
-/// cannot be read; the reader knows why.
-static Pic picture(Reader *r, const J *clip, const char *path, const J *motion, const J *layers, int w, int h, double local, double global, Look look, int back) {
+/// cannot be read; the reader knows why. A clip with `fade_ms` comes in over the one before it, which runs on past its
+/// cut and then holds its last frame. The first comes in over the background. Layers are not faded.
+static Pic picture(const Take takes[2], const char *path, const J *motion, const J *layers, int w, int h, double local, double global, Look look) {
+    const J *clip = takes[0].clip, *before = takes[1].clip;
     if (!*path) path = str(get(clip, "still"));
-    const Frame *f = reader_frame(r, look.graphics_only ? "" : path, source_time(clip, motion, local), back);
+    const Frame *f = reader_frame(takes[0].r, look.graphics_only ? "" : path, source_time(clip, motion, local, false), takes[0].back);
+    double fade = look.graphics_only ? 0 : num(get(clip, "fade_ms"), 0);
+    Under under = { .motion = motion, .ms = local };
+    if (local < fade) {
+        // Counted from the middle of a frame: the first one shows a little of this clip, the last a little of the one before.
+        under.amount = fmin(1, (local + 500 / fmax(1, num(get(clip, "fps"), 0))) / fade);
+        if (before) {
+            double on = past_end(before, local);
+            under.motion = dict(get(before, "motion"));
+            under.source = reader_frame(takes[1].r, clip_path(before), source_time(before, under.motion, on, true), takes[1].back);
+            under.ms = on + num(get(before, "motion_offset_ms"), 0);
+        }
+    }
     return composite(f, w, h, look.graphics_only ? NULL : motion, layers, local + num(get(clip, "motion_offset_ms"), 0), global,
-        look.transparent || look.graphics_only, look.range);
+        look.transparent || look.graphics_only, look.range, local < fade ? &under : NULL);
 }
 
 // ---- To the numbers of a file ---------------------------------------------------------------
@@ -106,7 +120,7 @@ static char *light_notes(const J *plan) {
     const J *clip = get(plan, "clips")->child;
     const char *path = str(get(clip, "path"));
     if (clip->next || (get(plan, "layers") && get(plan, "layers")->child) || yes(get(get(plan, "delivery"), "graphics_only")) || !*path
-        || (dict(get(clip, "motion")) && get(clip, "motion")->child) || num(get(clip, "in_ms"), 0) != 0) return NULL;
+        || (dict(get(clip, "motion")) && get(clip, "motion")->child) || num(get(clip, "in_ms"), 0) != 0 || num(get(clip, "fade_ms"), 0) > 0) return NULL;
     Media m;
     if (!media_probe(path, &m) || m.curve != CURVE_PQ || m.primaries != 2020 || !*m.screen) return NULL;
     double seconds = num(get(plan, "frames"), 0) / num(get(plan, "fps"), 1);
@@ -171,17 +185,26 @@ static char *encode_plan(const J *plan) {
 #undef ADD
 
     char *error = NULL;
-    Reader *reader = reader_new(0);
+    // Two readers take turns at every fade, so the clip before is still open where it ended.
+    Reader *readers[2] = { reader_new(0), reader_new(0) };
     Proc *out = run(argv, P_IN | P_ERR);
     if (!out) error = copy_str("ffmpeg is not installed, or cannot be started.");
-    const J *clip = clips->child;
+    const J *clip = clips->child, *before = NULL;
     double start = 0;
+    int turn = 0;
     bool live = yes(get(plan, "live")), full = false;
     for (int64_t i = 0; i < count && !error; i++) {
         double at = (double)i * rate_den * fps / rate_num;
-        while (clip->next && at >= start + num(get(clip, "frames"), 0)) { start += num(get(clip, "frames"), 0); clip = clip->next; }
-        Pic p = picture(reader, clip, str(get(clip, "path")), dict(get(clip, "motion")), layers, w, h, (at - start) * 1000 / fps, at * 1000 / fps, look, reversed(dict(get(clip, "motion"))));
-        if (reader_error(reader)) { error = copy_str(reader_error(reader)); pic_free(&p); break; }
+        while (clip->next && at >= start + num(get(clip, "frames"), 0)) {
+            start += num(get(clip, "frames"), 0);
+            before = clip;
+            clip = clip->next;
+            turn ^= num(get(clip, "fade_ms"), 0) > 0;
+        }
+        Take takes[2] = { { readers[turn], clip, reversed(dict(get(clip, "motion"))) }, { readers[!turn], before, reversed(dict(get(before, "motion"))) } };
+        Pic p = picture(takes, str(get(clip, "path")), dict(get(clip, "motion")), layers, w, h, (at - start) * 1000 / fps, at * 1000 / fps, look);
+        const char *why = reader_error(readers[turn]) ? reader_error(readers[turn]) : reader_error(readers[!turn]);
+        if (why) { error = copy_str(why); pic_free(&p); break; }
         k.p = &p;
         if (!k.out) k.out = zalloc(pack_size(&k));
         pack(&k);
@@ -204,7 +227,7 @@ static char *encode_plan(const J *plan) {
         if (!error && (code != 0 || full)) error = all ? format("The video could not be written: %s", last_line(said)) : copy_str("Video encode failed.");
         if (error && !png) remove_file(path);
     }
-    reader_free(reader);
+    for (int i = 0; i < 2; i++) reader_free(readers[i]);
     char *used[] = { size, each, scale, keys, bits, most, store_, names, tags, notes, x265, (char *)k.out };
     for (size_t i = 0; i < sizeof used / sizeof *used; i++) free(used[i]);
     return error;
@@ -243,8 +266,8 @@ static void eight_rows(void *ctx, int from, int to) {
     free(m);
 }
 void screen_pixels(const Pic *p, uint8_t *out, bool clear) { parallel(p->h, 16, eight_rows, &(Eight){ p, out, clear }); }
-void screen_picture(Reader *r, const J *clip, const J *layers, int w, int h, double local, double global, int back, uint8_t *out) {
-    Pic p = picture(r, clip, str(get(clip, "path")), dict(get(clip, "motion")), layers, w, h, local, global, (Look){ 0 }, back);
+void screen_picture(const Take takes[2], const J *layers, int w, int h, double local, double global, uint8_t *out) {
+    Pic p = picture(takes, str(get(takes[0].clip, "path")), dict(get(takes[0].clip, "motion")), layers, w, h, local, global, (Look){ 0 });
     screen_pixels(&p, out, false);
     pic_free(&p);
 }
@@ -283,7 +306,8 @@ static void preview(Reader *r, const J *request, const J *clip, Buf *b) {
     double local = num(get(request, "localMS"), 0), frame = 1000 / fmax(1, num(get(clip, "fps"), 0)), nearest = round(local / frame) * frame;
     if (fabs(local - nearest) < 1) local = nearest;
     int pw = (int)round(w), ph = (int)round(h);
-    Pic p = picture(r, clip, path, motion, get(request, "layers"), pw, ph, local, num(get(request, "timeMS"), 0), (Look){ 0 }, reversed(motion) ? 12 : 0);
+    Take takes[2] = { { r, clip, reversed(motion) ? 12 : 0 } };
+    Pic p = picture(takes, path, motion, get(request, "layers"), pw, ph, local, num(get(request, "timeMS"), 0), (Look){ 0 });
     uint8_t *px = zalloc((size_t)pw * (size_t)ph * 4);
     Buf jpeg = { 0 };
     screen_pixels(&p, px, false);

@@ -108,9 +108,11 @@ void srgb_light(const uint8_t rgba[4], float out[4]); // straight 8 bit color to
 typedef struct { int x, y, w, h; float *px; } Pic;
 typedef struct { double x, y, w, h; } Box;
 void pic_free(Pic *p);
-/// `source` may be NULL. All distances are relative to the canvas; time is in milliseconds. See docs/motion.md.
+/// What a clip comes in over, on its own clock, and how much of the clip is there already (0-1).
+typedef struct { const Frame *source; const J *motion; double ms, amount; } Under;
+/// `source` and `under` may be NULL. All distances are relative to the canvas; time is in milliseconds. See docs/motion.md.
 Pic composite(const Frame *source, int w, int h, const J *motion, const J *layers, double local_ms, double global_ms,
-              bool transparent, Range range);
+              bool transparent, Range range, const Under *under);
 
 typedef struct { int w, h; uint8_t *px; } Art; // premultiplied sRGB, rows run down
 typedef struct { double x, y; } Point;
@@ -168,9 +170,12 @@ bool reader_near(const Reader *r, const char *path, double seconds);
 double reader_first(const Reader *r); // where the first picture at hand begins
 void frame_layout(const Media *m, const uint8_t *data, Frame *f);
 Media media_sized(const Media *m, int w, int h); // the same, as ffmpeg hands it out when it is scaled
-/// Where a clip's own clock stands, with speed changes.
-double source_time(const J *clip, const J *motion, double local_ms);
+/// Where a clip's own clock stands, with speed changes. `past` is for a clip that runs on below a fade: it keeps the
+/// speed it ended with.
+double source_time(const J *clip, const J *motion, double local_ms, bool past);
+double past_end(const J *clip, double ms); // so long after the end of a clip, on its clock
 bool retimed(const J *motion);
+const char *clip_path(const J *clip);
 
 // ---- Finished pictures (render.c, card.c) ----
 bool png_save(const char *path, int w, int h, const uint8_t *rgba); // straight alpha
@@ -178,9 +183,11 @@ void screen_pixels(const Pic *p, uint8_t *rgba, bool clear); // `clear` keeps th
 /// Both return what went wrong. `cfg` is what bridges/title_card/render_card.js reads.
 char *title_card(const J *cfg, const char *out);
 char *photo_png(const char *path, const char *out, double most); // upright, no side longer than `most`; 0 keeps its size
-/// What the viewer shows of a clip: w x h pixels of RGBA, for a screen. Times in milliseconds, on the clip's clock and
-/// the project's; `back` as for reader_frame.
-void screen_picture(Reader *r, const J *clip, const J *layers, int w, int h, double local, double global, int back, uint8_t *out);
+/// A clip and its reader; `back` as for reader_frame.
+typedef struct { Reader *r; const J *clip; int back; } Take;
+/// What the viewer shows of the first clip: w x h pixels of RGBA, for a screen. Times in milliseconds, on the clip's clock
+/// and the project's. The second one is the clip before it, or NULL.
+void screen_picture(const Take takes[2], const J *layers, int w, int h, double local, double global, uint8_t *out);
 
 // ---- The editor's window (player.c, sound.c, strip.c, desk.c) ---------------------------------
 enum { SLOT_VIEWER = 1, SLOT_TIMELINE = 2 }; // see src/player.blood

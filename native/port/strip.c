@@ -56,7 +56,7 @@ static void keep(const Job *j, int64_t ms, uint8_t *px, bool clear) {
     unlock(l);
 }
 static uint8_t *small(const Frame *f, int w, int h) {
-    Pic p = composite(f, w, h, NULL, NULL, 0, 0, f->alpha, (Range){ 0 });
+    Pic p = composite(f, w, h, NULL, NULL, 0, 0, f->alpha, (Range){ 0 }, NULL);
     uint8_t *px = zalloc((size_t)w * (size_t)h * 4);
     screen_pixels(&p, px, f->alpha);
     pic_free(&p);
