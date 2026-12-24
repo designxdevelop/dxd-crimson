@@ -51,7 +51,7 @@ typedef struct Proc Proc;
 enum { P_IN = 1, P_OUT = 2, P_ERR = 4 };
 Proc *run(const char *const *argv, int pipes); // NULL when it cannot be started
 size_t proc_read(Proc *p, void *dst, size_t n);  // fills dst unless the program is done
-size_t proc_read_err(Proc *p, void *dst, size_t n); // what is there, 0 at the end
+size_t proc_read_err(Proc *p, void *dst, size_t n, int ms); // what is there; 0 at the end, or when nothing came for `ms`, unless that is below 0
 bool proc_write(Proc *p, const void *src, size_t n);
 void proc_close_in(Proc *p);
 void proc_kill(Proc *p);

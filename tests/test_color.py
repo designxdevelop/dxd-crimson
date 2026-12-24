@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,6 +25,10 @@ def command(*args, data=None, env=None):
     if run.returncode:
         raise RuntimeError(f"{args!r} failed\n{run.stdout.decode(errors='replace')}\n{run.stderr.decode(errors='replace')}")
     return run.stdout
+
+
+OPTIONS = command("ffmpeg", "-hide_banner", "-h", "long")  # not all of them are in FFmpeg 4.4 and 5.1
+SYNC = "-fps_mode" if b"-fps_mode" in OPTIONS else "-vsync"
 
 
 def fixture(path, color, temporal=False):
@@ -50,7 +55,7 @@ def probe(path):
 
 def pixels(path, fmt, frames=1):
     return array.array("H", command("ffmpeg", "-v", "error", "-i", path, "-frames:v", str(frames),
-                                    "-fps_mode", "passthrough", "-pix_fmt", fmt, "-f", "rawvideo", "-"))
+                                    SYNC, "passthrough", "-pix_fmt", fmt, "-f", "rawvideo", "-"))
 
 
 def levels(path):
@@ -67,11 +72,11 @@ def check_motion(path, expected):
     actual = data[WIDTH * 64 + 32::WIDTH * HEIGHT * 3]
     near(actual, expected)
     timing = json.loads(command("ffprobe", "-v", "error", "-select_streams", "v:0",
-                                "-show_entries", "frame=pts_time:stream=duration,avg_frame_rate",
+                                "-show_entries", "frame=best_effort_timestamp_time:stream=duration,avg_frame_rate",
                                 "-of", "json", path))
     assert timing["streams"][0]["avg_frame_rate"] == "30/1", timing
     assert abs(float(timing["streams"][0]["duration"]) - len(expected) / 30) < .0001, timing
-    near([float(frame["pts_time"]) for frame in timing["frames"]], [i / 30 for i in range(len(expected))], .0001)
+    near([float(frame["best_effort_timestamp_time"]) for frame in timing["frames"]], [i / 30 for i in range(len(expected))], .0001)
 
 
 def verify(home):
@@ -207,7 +212,7 @@ def verify(home):
     lossless = ["-c:v", "libx265", "-x265-params", "log-level=error:lossless=1:colorprim=bt709:transfer=bt709:colormatrix=bt709",
                 "-tag:v", "hvc1"]
     sparse, slow = assets / "sparse.mp4", assets / "slow.mp4"
-    command("ffmpeg", "-v", "error", "-i", temporal, "-vf", "setpts='if(gte(N,3),PTS+2.9/TB,PTS)'", "-fps_mode", "vfr", *lossless, sparse)
+    command("ffmpeg", "-v", "error", "-i", temporal, "-vf", "setpts='if(gte(N,3),PTS+2.9/TB,PTS)'", SYNC, "vfr", *lossless, sparse)
     command("ffmpeg", "-v", "error", "-i", temporal, "-vf", "setpts=6*PTS", "-r", "5", *lossless, slow)
     check_motion(export(sparse, "hevc", "sdr", timing={"trim_in_ms": 1500}), [LEVELS[2]] * 6)
     check_motion(export(slow, "hevc", "sdr", timing={"duration_ms": 1200}), [level for level in LEVELS for _ in range(6)])
@@ -220,10 +225,54 @@ def verify(home):
     frame = pixels(export(narrow, "hevc", "sdr", motion={"fit": "fit"}), "yuv444p10le")
     near([frame[WIDTH * 64 + x] for x in (275, 327)], [940, 64])
     rotated = assets / "rotated.mp4"
-    command("ffmpeg", "-v", "error", "-display_rotation", "90", "-i", wide, "-c", "copy", rotated)
+    turn = ["-display_rotation", "90", "-i", wide] if b"-display_rotation" in OPTIONS else ["-i", wide, "-metadata:s:v", "rotate=90"]
+    command("ffmpeg", "-v", "error", *turn, "-c", "copy", rotated)
     frame = pixels(export(rotated, "hevc", "sdr", motion={"fit": "fit"}), "yuv444p10le")
     near([frame[WIDTH * y + 192] for y in (10, 118)], [940, 64])
     print("Anamorphic and portrait fit verified")
+
+    # Whatever the times of a film's pictures are, ours show the one that the film shows at that moment. With FFmpeg 6.1, 8.1
+    # and 9.1 a picture that stood still hung the export and uneven ones came at the wrong time, and with every version a
+    # third of a film with whole milliseconds, as in .mkv and .webm, came late. Their numbers are written in twelve stripes.
+    numbered = b"".join(bytes(255 * (i >> 11 - x // 32 & 1) for x in range(WIDTH)) * HEIGHT for i in range(90))
+
+    def numbers(path):
+        data = command("ffmpeg", "-v", "error", "-i", path, SYNC, "passthrough", "-pix_fmt", "gray", "-f", "rawvideo", "-")
+        rows = [data[at:at + WIDTH:32] for at in range(WIDTH * 64 + 16, len(data), WIDTH * HEIGHT)]
+        return [sum((gray > 128) << 11 - i for i, gray in enumerate(row[:12])) for row in rows]
+
+    films = {"even.mp4": "PTS", "gap.mp4": "PTS+870*gte(N,40)", "gaps.mov": "PTS+300*floor(N/20)", "uneven.mp4": "N*21+mod(N*N*7,18)"}
+    if sys.platform != "darwin":  # which does not open these
+        films["late.mkv"] = "PTS+360000"
+    for name, clock in films.items():
+        source = assets / name
+        command("ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", "gray", "-s", f"{WIDTH}x{HEIGHT}", "-r", "30", "-i", "-",
+                "-vf", f"settb=1/300,setpts='{clock}',format=yuv420p", SYNC, "passthrough", "-enc_time_base", "1:300",
+                "-c:v", "libx264", "-qp", "0", source, data=numbered)
+        listed = json.loads(command("ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                                    "frame=best_effort_timestamp_time", "-of", "json", source))["frames"]
+        times = [float(frame["best_effort_timestamp_time"]) for frame in listed]
+        times = [time - times[0] for time in times]
+        for trim in (0, 1500):
+            shown = numbers(export(source, "h264", "sdr", timing={"trim_in_ms": trim, "duration_ms": int(times[-1] * 1000) + 40 - trim}))
+            due = [max(i for i, time in enumerate(times) if time <= trim / 1000 + at / 30 + .001) for at in range(len(shown))]
+            assert shown == due and len(due) >= times[-1] * 30 - trim * .03, (name, trim, list(zip(due, shown)))
+    print("Pictures of", ", ".join(films), "come at their time")
+
+    if sys.platform == "linux":
+        # Times that never come stop the export. It waited for them for good.
+        quiet = home / "quiet"
+        quiet.mkdir()
+        (quiet / "ffprobe").symlink_to(shutil.which("ffprobe"))
+        (quiet / "ffmpeg").write_text(f'#!/bin/sh\nexec {shutil.which("ffmpeg")} "$@" 3>&2 2>/dev/null\n')
+        (quiet / "ffmpeg").chmod(0o755)
+        try:
+            command(BINARY, "assemble", "bars", env={**env, "FFMPEG_BIN": str(quiet / "ffmpeg")})
+        except RuntimeError as error:
+            assert "does not say when its pictures are shown" in str(error), error
+        else:
+            raise AssertionError("An FFmpeg without times made a video")
+        print("An FFmpeg that does not say its times stops the export")
 
     # SDR keeps its numbers: a photo, a shape, a title card or footage of any label comes out of a video and a
     # PNG as it went in, with motion or without. The brand's black, 9, used to come out of a video as 22 when

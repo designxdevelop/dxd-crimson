@@ -61,4 +61,8 @@ ffmpeg -v error -y -ss 1 -i "$VIDEO" -frames:v 1 "$OUT/frame.png"
   for i in $(seq 1100); do mkfifo "p$i"; exec {held}<>"p$i"; done
   timeout -k 1 60 crimson assemble bars --codec hevc --color-space pq
 )
+# Colors, and that every picture of a film comes at its time. Each of these systems has another ffmpeg.
+export CRIMSON_BIN="$(command -v crimson)"
+python3 "$HERE/tests/test_color.py"
+for test in studio providers transcribe; do python3 "$HERE/tests/test_$test.py"; done
 [[ -z "${EMPTY:-}" ]]

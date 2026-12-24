@@ -538,7 +538,7 @@ static void grab(void *arg) {
         proc_kill(p);
         if (!got && !ended) {
             char said[2000];
-            size_t len = proc_read_err(p, said, sizeof said - 1);
+            size_t len = proc_read_err(p, said, sizeof said - 1, -1);
             said[len] = 0;
             if (len) snprintf(r.why, sizeof r.why, "%s", last_line(said));
             way++;
@@ -660,7 +660,7 @@ static char *finish(const char *film, char *const heard[2], double seconds, cons
 #undef ADD
     Proc *p = run(argv, P_ERR);
     char said[2000];
-    size_t len = p ? proc_read_err(p, said, sizeof said - 1) : 0;
+    size_t len = p ? proc_read_err(p, said, sizeof said - 1, -1) : 0;
     said[len] = 0;
     int code = p ? proc_end(p) : 1;
     free(most);
@@ -751,7 +751,7 @@ static void take(void *arg) {
         for (int i = 0; i < 2; i++) { ear_close(ears[i], seconds); ears[i] = NULL; }
         proc_close_in(out);
         char said[2000];
-        size_t len = proc_read_err(out, said, sizeof said - 1);
+        size_t len = proc_read_err(out, said, sizeof said - 1, -1);
         said[len] = 0;
         broken = proc_end(out) != 0 || broken;
         out = NULL;

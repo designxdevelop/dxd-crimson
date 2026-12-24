@@ -490,6 +490,9 @@ typedef struct { uint8_t *data; double t; } Held;
 /// Reading on is quicker than starting anew at a place up to that many seconds ahead: the picture there builds on
 /// earlier ones, up to ten seconds back.
 static const double AHEAD = 3;
+/// A picture is shown that much before its time: Matroska and WebM keep whole milliseconds, and QuickTime often 600ths of
+/// a second. A third of the pictures of such a film came a frame late, and the ones after them not at all.
+static const double EARLY = .001;
 struct Reader {
     int most;           // no side of a picture is longer than that; 0 leaves them as they are
     char *path;
@@ -551,20 +554,22 @@ static const char *file_name(const char *path) {
     return name;
 }
 
-/// The time of the next picture. ffmpeg prints it before the picture itself, so this never waits for long.
-static double next_time(Reader *r, double otherwise) {
+/// Puts the time of the picture that was just read into `t`, or leaves what is there when the film has none. ffmpeg
+/// prints it before it hands out the picture, so it has come by now; false when it has not.
+static bool next_time(Reader *r, double *t) {
     for (;;) {
-        char *from = r->log.p ? r->log.p + r->read : NULL, *at = from ? strstr(from, "pts_time:") : NULL;
-        char *end = at ? at + 9 + strspn(at + 9, " ") : NULL;
-        if (end && end[strcspn(end, " \r\n")]) {
-            char *stop;
-            double t = strtod(end, &stop);
-            r->read = (size_t)(end - r->log.p);
-            return stop == end ? otherwise : t - r->m.start;
+        char *from = r->log.p ? r->log.p + r->read : NULL, *end = from ? strstr(from, " pts_time:") : NULL;
+        if (end) { // the number before it is exact, while old versions round this one to a hundredth after 17 minutes
+            char *at = end, *stop;
+            while (at > from && at[-1] != ':') at--;
+            double us = strtod(at, &stop);
+            r->read = (size_t)(end + 10 - r->log.p);
+            if (stop == end) *t = us / 1e6 - r->m.start;
+            return true;
         }
         char part[8192];
-        size_t got = proc_read_err(r->p, part, sizeof part);
-        if (!got) return otherwise;
+        size_t got = proc_read_err(r->p, part, sizeof part, 2000);
+        if (!got) return false;
         if (r->read > 1 << 16) {
             memmove(r->log.p, r->log.p + r->read, r->log.n - r->read);
             r->log.n -= r->read;
@@ -596,7 +601,12 @@ static void read_next(Reader *r) {
     if (!r->next.data) r->next.data = zalloc(r->s.bytes);
     r->ready = r->p && proc_read(r->p, r->next.data, r->s.bytes) == r->s.bytes;
     if (!r->ready) return;
-    r->next.t = next_time(r, r->next.t + 1 / r->m.fps);
+    r->next.t += 1 / r->m.fps;
+    if (!next_time(r, &r->next.t)) { // better none than wrong ones
+        r->ready = false;
+        if (!r->error) r->error = format("Cannot read %s. This ffmpeg does not say when its pictures are shown.", file_name(r->path));
+        return;
+    }
     if (r->s.h264 && !r->s.rgb && r->s.depth == 8 && r->s.vs == 1) lower_colors(&r->s, r->next.data);
 }
 static void start_at(Reader *r, double t) {
@@ -604,8 +614,9 @@ static void start_at(Reader *r, double t) {
     double skip = t + r->m.start - r->m.file_start;
     char *from = format("%.6f", skip > 0 ? skip : 0), *size = r->s.w == r->m.w ? copy_str("") : format(",scale=%d:%d:flags=bilinear", r->s.w, r->s.h);
     // Every picture is wanted once, whatever its time says, so they get new times in even steps after the old ones are
-    // printed. A step is a day long: ffmpeg 8.1 and newer repeat a picture that is there for longer than one.
-    char *filter = format("showinfo=checksum=0,settb=100000,setpts=N%s", size);
+    // printed, in millionths of a second. A step is a day long, because ffmpeg 6.1, 8.1 and 9.1 repeat a picture that is
+    // there for longer than one, and say its time only once.
+    char *filter = format("settb=AVTB,showinfo=checksum=0,settb=100000,setpts=N%s", size);
     const char *argv[] = { tool("ffmpeg"), "-nostdin", "-hide_banner", "-nostats", "-loglevel", "info", "-copyts", "-ss", from, "-i", r->path, "-map", "0:V:0", "-an", "-sn", "-dn",
         "-vf", filter, "-r", "1/100000", "-f", "rawvideo", "-pix_fmt", r->s.pix, "-", NULL };
     r->p = run(argv, P_OUT | P_ERR);
@@ -639,7 +650,7 @@ static void open_path(Reader *r, const char *path) {
 bool reader_near(const Reader *r, const char *path, double seconds) {
     if (!r->path || r->error || strcmp(r->path, path)) return false;
     if (r->still) return true;
-    double t = fmax(0, fmin(seconds, r->m.duration - .00001)) + .000001;
+    double t = fmax(0, fmin(seconds, r->m.duration - .00001)) + EARLY;
     return r->count && t >= r->held[0].t && (!r->ready || t < r->next.t + AHEAD);
 }
 double reader_first(const Reader *r) { return r->still || r->error || !r->count ? 0 : r->held[0].t; }
@@ -651,9 +662,9 @@ const Frame *reader_frame(Reader *r, const char *path, double seconds, int back)
     double t = fmax(0, fmin(seconds, r->m.duration - .00001));
     Held *held = r->held;
     if (r->count && t <= held[r->count - 1].t) {
-        for (int i = r->count - 1; i >= 0; i--) if (held[i].t <= t + .000001) { frame_layout(&r->s, held[i].data, &r->frame); return &r->frame; }
+        for (int i = r->count - 1; i >= 0; i--) if (held[i].t <= t + EARLY) { frame_layout(&r->s, held[i].data, &r->frame); return &r->frame; }
     }
-    if (!r->p || (r->count && t + .000001 < held[0].t) || (r->ready && t >= r->next.t && r->count && t > r->next.t + AHEAD)) {
+    if (!r->p || (r->count && t + EARLY < held[0].t) || (r->ready && t >= r->next.t && r->count && t > r->next.t + AHEAD)) {
         // Screen recordings can pause for seconds between two pictures. Go back further until the one under the
         // playhead is found, instead of showing the next one early or reading a long video from its beginning.
         r->room = back ? (int)limit(floor(160. * 1024 * 1024 / (double)r->s.bytes), 1, back) : 1;
@@ -662,11 +673,11 @@ const Frame *reader_frame(Reader *r, const char *path, double seconds, int back)
         for (;;) {
             double begin = fmax(0, t - before);
             start_at(r, begin);
-            if (r->error || begin == 0 || (r->ready && r->next.t <= t + .000001)) break;
+            if (r->error || begin == 0 || (r->ready && r->next.t <= t + EARLY)) break;
             before *= 4;
         }
     }
-    while (r->ready && (!r->count || r->next.t <= t + .000001)) {
+    while (r->ready && (!r->count || r->next.t <= t + EARLY)) {
         if (r->count == r->room) { // the oldest one makes place
             Held oldest = held[0];
             memmove(held, held + 1, (size_t)(r->room - 1) * sizeof *held);

@@ -215,7 +215,7 @@ static Shot draw(Own own[2], const Edit *e, int64_t frame, int way, double rate)
     screen_picture(takes, e->layers, s.w, s.h, local, (double)frame * ms, s.px);
     // Backwards, the clip before shows as soon as this one begins to fade.
     double left = way < 0 ? local - fade : len * ms - local, end = source_time(clip, motion, way < 0 ? 0 : (len - 1) * ms, false), first = reader_first(r);
-    if (back && first > end + .001) prepare(path, first - .0005, WINDOW);
+    if (back && first > end + .001) prepare(path, first - .0015, WINDOW); // see EARLY in media.c
     else if (next && left >= 0 && left < 1500 * fmax(1, fabs(rate)))
         prepare(clip_path(next), way < 0 ? source_time(next, motion_of(next), past_end(next, fade - ms), true) : source_time(next, motion_of(next), 0, false), runs_back(next, way) ? WINDOW : 0);
     return s;
