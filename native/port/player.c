@@ -9,6 +9,7 @@
 #ifdef _WIN32
 #include <windows.h>
 extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
+extern uint64_t blood_ui_clear_external_texture(uint64_t host, uint64_t slot);
 extern uint64_t blood_ui_upload_external_pixels(uint64_t host, uint64_t slot, const uint8_t *pixels, uint64_t n, uint64_t w, uint64_t h, uint64_t row_bytes, uint64_t order);
 #else
 #include <fcntl.h>
@@ -309,6 +310,9 @@ static void make_good(void *unused) {
 // ---- What the editor asks for ---------------------------------------------------------------
 
 uint64_t crimson_av_open(uint64_t host) {
+#ifdef _WIN32
+    if (!host) return blood_ui_clear_external_texture(g_host, SLOT_VIEWER); // the window closes: waits until its pictures are through
+#endif
     g_host = host;
     if (!g_lock) {
         g_lock = lock_new();
