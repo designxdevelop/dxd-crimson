@@ -81,9 +81,19 @@ priv fn made_here(path: str, key: str, prefix: str) -> bool {
 
 pub const PORTRAIT: str = "cast-"
 pub const FIRST_FRAME: str = "first-frame-"
+pub const SCENE: str = "world-"
 
 /// The member's picture is the user's own.
 pub fn own_picture(m: CastMember) -> bool { !m.picture.is_empty() && !made_here(m.picture, m.key, PORTRAIT) }
+
+/// Somebody's own scene for a world, which is used as it is.
+pub fn own_scene(s: Shot) -> str { if made_here(s.script_path, s.image_key, SCENE) { "" } else { s.script_path.clone() } }
+
+/// When a scene was written here: its file is named after that.
+pub fn scene_time(path: str) -> u64 {
+    let parts = path.replace(".js", "").split("-")
+    std.num.parse_u64(parts[parts.len() - 1]) ?? 0
+}
 
 /// The first frame somebody picked for a film clip, which is used as it is.
 pub fn picked_frame(s: Shot) -> str { if made_here(s.image_path, s.image_key, FIRST_FRAME) { "" } else { s.image_path.clone() } }
@@ -116,6 +126,8 @@ pub fn unnamed(s: Shot, text: str) -> str {
 
 pub fn film_key(p: Project, s: Shot) -> str {
     let out = "${unnamed(s, s.prompt)}|${picked_frame(s)}${cast_key(p, s)}"
+    // Footage is dear: a new length, grade or brand color of the clip before does not buy it again.
+    if flows_from(p, s) is .Some(b) { out.push("|flow ${if is_world(b) { "${std.path.file_name(b.script_path) ?? ""} ${b.headline}" } else { std.path.file_name(b.video_path) ?? "" }}") }
     for (who, words) in spoken(p, s) {
         // Somebody who is only heard counts with their voice, whatever they look like.
         let place = if s.cast.find_index(|n| same_name(n, who)) is .Some(i) { "@$i" } else { "" }
@@ -124,16 +136,23 @@ pub fn film_key(p: Project, s: Shot) -> str {
     out
 }
 
-/// Crimson makes a still for this clip: the picture itself, or the first frame of a film with a cast.
+/// Something is made for this clip before the clip itself: the picture it moves over, the first frame of a film with a
+/// cast, or the scene of a world.
 pub fn has_still(p: Project, s: Shot) -> bool {
-    s.kind == "gemini_image" || (s.kind == "gemini_veo" && picked_frame(s).is_empty() && !cast_of(p, s).is_empty())
+    if is_world(s) { return own_scene(s).is_empty() }
+    s.kind == "gemini_image" || (s.kind == "gemini_veo" && flows_from(p, s).is_none() && picked_frame(s).is_empty() && !cast_of(p, s).is_empty())
 }
 
-/// That still is not there yet, or shows something else.
-pub fn still_due(p: Project, s: Shot) -> bool { has_still(p, s) && (s.image_path.is_empty() || s.image_key != shot_image_key(p, s)) }
+/// That is not there yet, or was made from other words.
+pub fn still_due(p: Project, s: Shot) -> bool {
+    has_still(p, s) && ((if is_world(s) { s.script_path.is_empty() } else { s.image_path.is_empty() }) || s.image_key != shot_image_key(p, s))
+}
 
-/// Making the clip now starts with a new still: it is due, or the clip is finished and this is another take.
-pub fn new_still(p: Project, s: Shot) -> bool { has_still(p, s) && (still_due(p, s) || !shot_needs_render(p, s)) }
+/// Making a clip that is finished means another take of it. One that is only a draft gets finished first.
+pub fn another_take(p: Project, s: Shot, preview: bool) -> bool { !shot_needs_render(p, s) && (preview || !shot_is_draft(s)) }
+
+/// Making the clip now starts with that: it is due, or this is another take.
+pub fn new_still(p: Project, s: Shot) -> bool { has_still(p, s) && (still_due(p, s) || another_take(p, s, false)) }
 
 /// Who has to get a picture before that still can be made.
 pub fn missing_cast(p: Project, s: Shot) -> Vec<str> {
@@ -170,10 +189,13 @@ priv fn still_prompt(p: Project, s: Shot) -> str {
 pub fn film_prompt(p: Project, s: Shot) -> str {
     let action = if s.prompt.is_empty() { "${p.brand.name} commercial motion shot: ${s.headline}" } else { s.prompt.clone() }
     let lines = spoken(p, s)
-    if p.cast.is_empty() && lines.is_empty() { return action }
+    let (flows, lead) = (flows_from(p, s).is_some(), film_lead(p, s))
+    if p.cast.is_empty() && lines.is_empty() && !flows && lead == 0 { return action }
     let cast = cast_of(p, s)
     let out = "One continuous shot from one camera, without a cut."
-    if has_still(p, s) || !picked_frame(s).is_empty() { out.push(" It begins with the attached picture, which is its first frame.") }
+    if has_still(p, s) || !picked_frame(s).is_empty() || flows { out.push(" It begins with the attached picture, which is its first frame.") }
+    if flows { out.push(" The camera is at rest at first and then sets off gently. Everything in that picture stays what it is: its place, light, weather and materials.") }
+    if lead > 0 { out.push(" From the first moment on the camera glides straight ahead at an even pace, at eye level, with a level horizon. In the first ${seconds_text(lead)} seconds nothing but that happens.") }
     out.push("\n\n$action\n")
     if !cast.is_empty() { out.push("\nIn it:\n") }
     for m in cast { out.push(introduced(m)) }
@@ -190,7 +212,7 @@ pub fn film_prompt(p: Project, s: Shot) -> str {
             out.push("- $name: \"$words\"\n")
         }
         // The clip can end before the film does. Its last words must not.
-        out.push("All of it is said within the first ${seconds_text(std.num.max(s.duration_ms, 1300) - 300)} seconds. Nobody says anything else.\n")
+        out.push("${if lead > 0 { "Nobody speaks in the first ${seconds_text(lead)} seconds, and all" } else { "All" }} of it is said within the first ${seconds_text(lead + std.num.max(s.duration_ms, 1300) - 300)} seconds. Nobody says anything else.\n")
     }
     out.push("\nThe only other sound is what would be heard in that place. No music, no subtitles, no lettering added.")
     out
@@ -227,8 +249,9 @@ pub fn make_portrait(root: str, p: Project, m: CastMember) -> (CastMember, str) 
 
 /// The next picture a clip waits for: of somebody in its cast, then its own still. One paid request at a time, so
 /// that each can be kept before the next one fails. `again` asks for another still of a clip that is finished.
-pub fn next_still(root: str, mut p: Project, ix: u64, mut again: bool) -> Option<JobEvent> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+pub fn next_still(root: str, repo_root: str, mut p: Project, ix: u64, mut again: bool, say: |str| -> ()) -> Option<JobEvent> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
     let s = p.shots[ix].clone()
+    if is_world(s) { return next_scene(root, repo_root, mut p, ix, mut again, |t| say(t))? }
     if !has_still(p, s) || (!again && !still_due(p, s) && (std.sys.Fs.exists(s.image_path) ?? false)) { return .None }
     let cast = cast_of(p, s)
     let refs: Vec<Reference> = []

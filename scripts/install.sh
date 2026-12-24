@@ -79,15 +79,23 @@ install() {
   echo "Open Crimson from your apps, or with: crimson"
   case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) echo "For the crimson command, add ~/.local/bin to your PATH." ;; esac
   missing=
-  for program in ffmpeg curl python3; do has "$program" || missing="$missing $program"; done
+  for program in curl python3; do has "$program" || missing="$missing $program"; done
   has chromium || has chromium-browser || has google-chrome-stable || has google-chrome || has brave || has microsoft-edge-stable || missing="$missing chromium"
+  # The ffmpeg that Fedora and openSUSE have writes no H.264.
+  full=
+  if ! ffmpeg -hide_banner -encoders 2>/dev/null | grep -q " libx264 "; then
+    if has pacman || has apt-get; then missing="$missing ffmpeg"
+    elif has dnf; then full="sudo dnf swap ffmpeg-free ffmpeg --allowerasing, once RPM Fusion is set up: https://rpmfusion.org/Configuration"
+    elif has zypper; then full="sudo zypper install opi && opi codecs"
+    else missing="$missing ffmpeg"; fi
+  fi
   if [ -n "$missing" ]; then
     echo "It works with these programs, which are not here yet:$missing. Get them with:"
     arch_names="$(echo "$missing" | sed 's/python3/python/')"
     # shellcheck disable=SC2086
     packages "$(echo $arch_names)" "$(echo $missing)" "$(echo $missing)" "$(echo $missing)"
-    case "$missing" in *ffmpeg*) if has dnf; then echo "On Fedora, ffmpeg with H.264 comes from RPM Fusion: https://rpmfusion.org/Configuration"; fi ;; esac
   fi
+  if [ -n "$full" ]; then echo "It needs an ffmpeg that writes H.264. Get it with: $full"; fi
 }
 
 # In a function, so a download that breaks off runs nothing.

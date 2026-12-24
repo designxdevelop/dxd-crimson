@@ -1,6 +1,6 @@
 # How Crimson is built
 
-One [Blood](https://blood-lang.org/) 0.0.19 program runs the Mac editor, command line, MCP server and loopback Web Studio. It calls Objective-C for AppKit, WebKit, ScreenCaptureKit, AVFoundation and the Core Image compositor. Other processes include FFmpeg, Chrome, Blender, Baku, DaVinci Resolve, OpenCode and provider clients.
+One [Blood](https://blood-lang.org/) 0.0.21 program runs the editor, command line, MCP server and loopback Web Studio. On a Mac it calls Objective-C for AppKit, WebKit, ScreenCaptureKit, AVFoundation and the Core Image compositor, [elsewhere](#linux-and-windows) a part of its own in C. Other processes include FFmpeg, Chrome, Blender, Baku, DaVinci Resolve, OpenCode and provider clients.
 
 | File | What it does |
 | --- | --- |
@@ -26,6 +26,8 @@ One [Blood](https://blood-lang.org/) 0.0.19 program runs the Mac editor, command
 | `src/baku.blood`, `src/blender.blood`, `src/resolve.blood`, `src/opencode.blood` | The other apps |
 | `src/mcp.blood`, `src/server.blood` | MCP over stdio, and the browser version on `127.0.0.1` |
 | `src/update.blood` | Keeps an installed app current |
+| `src/platform.blood`, `native/port/` | What macOS, Linux and Windows do differently |
+| `src/textbox.blood`, `src/menu.blood`, `src/secret.blood`, `src/icons.blood` | Parts of the editor that the Mac brings along: the box for prompts, the menu, the field for API keys, the icons |
 
 ## How a clip gets made
 
@@ -52,16 +54,24 @@ A storyboard counts in beats, so every cut falls on one. The music brief names a
 
 The model keeps the tempo exactly but not always the lengths. `src/audio.blood` finds the beats and the loud parts in what came back and cuts the track into pieces that put each cue where the video needs it. A cue is called what stands before its colon.
 
+## Linux and Windows
+
+The editor, the command line and the agents' tools are the same program on all three. What `native/*.m` does with Apple's frameworks, `native/port/*.c` does on Linux and Windows, behind the same functions: `media.c`, `player.c`, `sound.c` and `strip.c` play and show the footage, `render.c`, `motion.c`, `type.c` and `color.c` put pictures together with the numbers of Core Image, `card.c` draws title cards. Footage is read and written by the `ffmpeg` program, type is set by HarfBuzz and FreeType. `desk.c` has the dialogs: the desktop portal or zenity on Linux, the system's own on Windows. `ask.c` keeps API keys in the desktop's keyring, or in a file that only its owner can read where there is none, and in the Credential Manager on Windows.
+
+`.github/workflows/build.yml` builds and tests both. Linux is built on AlmaLinux 9, so the program runs wherever glibc is 2.34 or newer, and `tests/test_linux.sh` makes a video with the package on six systems. `scripts/linux-build-deps.sh` and `scripts/windows-build-deps.ps1` get what a build needs, `scripts/package-linux.sh` makes the archive that `scripts/install.sh` installs.
+
 ## Updates
 
 An installed app asks GitHub for the newest release at start and once a day. The download is unpacked into `~/Library/Caches/com.designxdevelop.crimson/update` and kept only if `codesign` finds the identifier and team of Design X Develop and `spctl` finds Apple's notarization. It goes in when you restart from the message, or when the app closes, by two renames that are undone if the second fails. An app signed by anyone else never asks.
+
+On Linux and Windows the archive has a file with an Ed25519 signature beside it, and nothing looks into an archive before that proves it to be ours. The public half of the key is in the program, but only in what GitHub builds for a release, so a Crimson you built yourself never asks. The new version waits in `.crimson-update` beside the app, once it has started there and said its version. On Linux it goes in by the same two renames. Windows moves no folder in which a program runs, so there the files change places one by one, and all go back if one of them cannot.
 
 The editor, the `crimson` command and the MCP server are one program, so one update serves all three:
 
 - At every start an app in an Applications folder sees to the `crimson` command in Terminal (`keep_command`). That is a link to the program inside the app. A `crimson` that is anything else stays.
 - `crimson update` and the `crimson_update` tool download and check a release the same way, then put it in at once. A lock on `update.lock` in the cache folder keeps two updates from getting in each other's way.
-- An open editor holds a shared lock on its own program file. An update from outside sees that, leaves the app alone and tells the editor with a distributed notification. The editor then shows the message to restart.
-- An MCP server looks at its program file whenever a request comes in. If an update has replaced it, it starts over as the new program, which answers that request.
+- An open editor holds a shared lock on its own program file. An update from outside sees that, leaves the app alone and tells the editor with a distributed notification, or on Linux and Windows by touching `update.bell` in the cache folder. The editor then shows the message to restart.
+- An MCP server looks at its program file whenever a request comes in. If an update has replaced it, it starts over as the new program, which answers that request. On Windows the new program is its child, and it only waits for that.
 - Commands in a terminal window and answers to agents mention a new version. For that they ask GitHub at most once a day and keep the answer in `newest` in the cache folder. Output for scripts stays as it was: the mention goes to stderr, and for agents into a content block of its own.
 
 To publish a version:
@@ -70,10 +80,13 @@ To publish a version:
 2. `./scripts/build-macos-app.sh` builds and signs `dist/Crimson.app`.
 3. `./scripts/notarize.sh` sends it to Apple with the account signed in to Xcode, waits, and staples the ticket. A few minutes.
 4. `ditto -c -k --norsrc --noextattr --noqtn --noacl --keepParent dist/Crimson.app Crimson-macOS-arm64.zip`, then attach that file to a GitHub release tagged `v<version>`. Its name must stay the same.
+5. Take the Linux and Windows archives from the build of that commit on GitHub, sign them with `CRIMSON_RELEASE_KEY=... blood run scripts/sign-release.blood -- <files>`, and attach each with its `.sig`.
+
+The release key is 32 random bytes as Base64 (`openssl rand -base64 32`), made once and kept with the other keys of the company, not in this repository. The script prints its public half. That goes into the repository variable `CRIMSON_PUBLIC_KEY` on GitHub, from where the build puts it into the program. Without that variable the builds do not update themselves. `python3 tests/test_update.py` tries all of this on Linux and Windows with a key and a server of its own.
 
 ## Where projects live
 
-Finder projects are `.crimson` packages containing `project.json` and the folders below. The Mac app also opens earlier project folders and their JSON files. The installed workspace defaults to `~/Movies/Crimson`. Checkouts default to `.crimson`. Use `CRIMSON_HOME` or `--workspace` to override it. Workspace projects use this layout.
+Finder projects are `.crimson` packages containing `project.json` and the folders below. The Mac app also opens earlier project folders and their JSON files. The installed workspace defaults to `~/Movies/Crimson`, or `Crimson` in the videos folder on Linux and Windows. Checkouts default to `.crimson`. Use `CRIMSON_HOME` or `--workspace` to override it. Workspace projects use this layout.
 
 ```
 projects/<id>/
@@ -135,7 +148,7 @@ The style, or else the tempo of the music, also says how hard pictures push. Pag
 
 - `website`: real pages with optional [selector targets and scroll timing](docs/website-motion.md). `prompt` is the address. `camera_motion` is `static`, `fly`, or `wall` with several addresses; anything else scrolls
 - `title_card`: type. `template` is `title_card` (still), `soft`, `slam`, `stack`, `rows` or `quote`; `title_accent`, `slam_accent` and so on put the brand's color behind it. A logo in `image_path` makes it an end card
-- `baku_3d`: Baku, with `bridges/baku/<template>.js` or a script of your own in `script_path`
+- `baku_3d`: Baku, with `bridges/baku/<template>.js` or a script of your own in `script_path`. The template `world` has no file: every world is a program of its own, see [Worlds](#worlds)
 - `blender_3d`: Blender, with `bridges/blender/render_scene.py` or your own `blend_path`
 - `gemini_image`: a generated still from the selected provider with a camera move (`zoom_in`, `zoom_out`, `pan_left`, `pan_right`, `static`)
 - `gemini_veo`: generated video from the selected video provider, from `prompt` and an optional first frame in `image_path`
@@ -174,9 +187,11 @@ A plan says how many seconds the video should have. `measured` in `src/storyboar
 
 ### `transition`, how a clip comes in
 
-`cut`, `punch` (lands too large and snaps to size), `flash`, or `fade`. Punch and flash are part of the clip's own media. Moving pages and moving type land by themselves, and footage takes neither.
+`cut`, `punch` (lands too large and snaps to size), `flash`, `fade`, `through` or `flow`. Punch and flash are part of the clip's own media. Moving pages and moving type land by themselves, and footage takes neither.
 
 A `fade` works for every clip, footage too. The player and the export draw it over the picture of the clip before, in linear light, so changing it makes no clip again. It takes `transition_ms`, or half a second when that is 0, and never more than half of the clip. The clip before runs on past its cut while its media lasts, then holds its last frame. The first clip fades in from the background. Layers stay above a fade, and the sound cuts. The browser version plays a cut there and exports the fade.
+
+`through` belongs to the clip right after a world. The film of that clip is seen through an opening of the world before its cut, and the camera ends inside it, so the last frame of the world is the picture before the first frame of the clip. `flow` belongs to generated film after a world or after other film: its first frame is the last picture of the clip before. Anywhere else both are a plain cut (`can_enter` in `src/model.blood`).
 
 ## The browser version (`crimson studio`, `127.0.0.1:4310`)
 
@@ -195,7 +210,7 @@ JSON API:
   {
     "ok": true,
     "name": "dxd-crimson",
-    "version": "0.3.4",
+    "version": "0.4.0",
     "workspace": "/abs/path",
     "tools": {
       "blood": { "available": true, "path": "...", "detail": "..." },
@@ -273,6 +288,14 @@ Templates:
 - `bridges/baku/product_turntable.js` — Studio cyclorama, glossy obsidian/metallic product hero monolith + glowing accent ring + orbital 3D camera animation.
 - `bridges/baku/title_monolith.js` — Extruded 3D typography (`headline` + `subheadline`) with dramatic crimson/brand rim lighting, reflective dark floor, and cinematic push-in camera move.
 - `bridges/baku/device_showcase.js` — Sleek chamfered 3D display slab framed in dark anodized aluminum; loads `PARAMS.image_path` (if provided) onto the emissive screen material (without one, an interface in the brand's colors), with smooth hero tilt & dolly.
+
+#### Worlds
+
+A world is a short program on `bridges/baku/stage.js`, a film set for enormous places: sky and sun, dunes, mountains, the sea, hewn stone, letters, liquid metal, screens, birds, and a camera that flies through them. `bridges/baku/worlds/GUIDE.md` explains it, and the worlds beside it are finished ones. Baku runs the program in a closed JavaScript without files or network, so a program a model wrote can be run safely.
+
+- **Who writes it.** `write_scene` in `src/world.blood` has the storyboard model write the program, builds it, shows the model four pictures and lets it correct them, up to five requests in all. Errors go back to it, too. Agents and the Director do the same themselves through the `crimson_world` tool, and `crimson world` does it from a shell. The program is kept as `assets/world-<shot>-<time>.js` and written again only when the words of the shot change.
+- **What is seen through the opening.** The clip behind it is made first (`making_order`), generated film two seconds longer than its shot (`film_lead`). It goes to Blender as one lossless file. The opening shows it exactly as a flat screen would, untouched by the light and the lens of the world, so the crossing is the same picture on both sides of the cut. Its sound comes up while the camera flies in.
+- **How it is rendered.** Cycles with 40 samples, noise removed, motion blur, on the graphics chip where Blender finds one. A draft has 12 samples, 640 pixels and 8 frames a second.
 
 ### 2. Blender 5.1+ Python Bridge (`bridges/blender/render_scene.py`)
 Invoked as:

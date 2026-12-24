@@ -707,3 +707,57 @@ bool browser_picture(const char *url, const char *png, int w, int h) {
     FileInfo i;
     return ok && file_info(png, &i) && i.size > 0;
 }
+
+// ---- Updates --------------------------------------------------------------------------------
+
+// An MCP server runs for days. The request it waited for stays unread, so the program that has taken this one's place by
+// then answers it.
+#ifdef _WIN32
+static bool file_index(const wchar_t *path, uint64_t *index) {
+    BY_HANDLE_FILE_INFORMATION f;
+    HANDLE h = CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    bool ok = h != INVALID_HANDLE_VALUE && GetFileInformationByHandle(h, &f);
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    if (ok) *index = (uint64_t)f.nFileIndexHigh << 32 | f.nFileIndexLow;
+    return ok;
+}
+uint64_t crimson_av_follow(void) {
+    static wchar_t me[4096];
+    static uint64_t was;
+    uint64_t now = 0;
+    if (!was && (!GetModuleFileNameW(NULL, me, 4095) || !file_index(me, &was))) return 0;
+    HANDLE pipes[3] = { GetStdHandle(STD_INPUT_HANDLE), GetStdHandle(STD_OUTPUT_HANDLE), GetStdHandle(STD_ERROR_HANDLE) };
+    if (GetFileType(pipes[0]) != FILE_TYPE_PIPE) return 0;
+    // Reading nothing waits until there is something, and leaves it there.
+    char none;
+    DWORD got;
+    ReadFile(pipes[0], &none, 0, &got, NULL);
+    if (!file_index(me, &now) || now == was) return 0;
+    // No process here can become another program, so the new one is a child with the same pipes, and this one only waits.
+    for (int i = 0; i < 3; i++) SetHandleInformation(pipes[i], HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+    STARTUPINFOW s = { .cb = sizeof s, .dwFlags = STARTF_USESTDHANDLES, .hStdInput = pipes[0], .hStdOutput = pipes[1], .hStdError = pipes[2] };
+    PROCESS_INFORMATION child;
+    wchar_t *line = _wcsdup(GetCommandLineW());
+    // Without a console here, Windows would open one for it.
+    if (!CreateProcessW(me, line, NULL, NULL, TRUE, GetConsoleWindow() ? 0 : CREATE_NO_WINDOW, NULL, NULL, &s, &child)) { free(line); return 0; }
+    DWORD code = 1;
+    WaitForSingleObject(child.hProcess, INFINITE);
+    GetExitCodeProcess(child.hProcess, &code);
+    ExitProcess(code);
+}
+#else
+static char **g_args;
+__attribute__((constructor)) static void keep_args(int n, char **args) { g_args = args; } // glibc and macOS pass them
+
+uint64_t crimson_av_follow(void) {
+    static char *me;
+    static struct stat was;
+    struct stat now;
+    // Once the app is replaced, the system would name the old one's new place.
+    if (!me) me = program_path();
+    if (!was.st_ino && stat(me, &was) != 0) return 0;
+    poll(&(struct pollfd){ .fd = STDIN_FILENO, .events = POLLIN }, 1, -1);
+    if (stat(me, &now) == 0 && now.st_ino != was.st_ino) execv(me, g_args);
+    return 0;
+}
+#endif

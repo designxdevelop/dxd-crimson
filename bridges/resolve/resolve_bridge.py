@@ -5,7 +5,10 @@
   ResolvePython resolve_bridge.py --mode render --project-json project.json [--fcpxml timeline.fcpxml]
       [--lut grade.cube] --render-out deliver.mp4 [--preset "H.264 Master"]
 
-ResolvePython: /Applications/DaVinci Resolve/DaVinci Resolve.app/Contents/Applications/ResolvePython
+ResolvePython comes with Resolve:
+  macOS    /Applications/DaVinci Resolve/DaVinci Resolve.app/Contents/Applications/ResolvePython
+  Windows  C:/Program Files/Blackmagic Design/DaVinci Resolve/ResolvePython/ResolvePython.exe
+  Linux    /opt/resolve/bin/ResolvePython
 
 sync    opens (or creates) this project's own Resolve project and adds a new timeline from the FCPXML,
         falling back to the shot media in project.json. Earlier timelines are never touched.
@@ -24,7 +27,10 @@ import sys
 import time
 import uuid
 
-LUT_ROOT = "/Library/Application Support/Blackmagic Design/DaVinci Resolve/LUT"
+LUT_ROOT = {
+    "darwin": "/Library/Application Support/Blackmagic Design/DaVinci Resolve/LUT",
+    "win32": os.path.join(os.environ.get("PROGRAMDATA", "C:\\ProgramData"), "Blackmagic Design", "DaVinci Resolve", "Support", "LUT"),
+}.get(sys.platform, "/opt/resolve/LUT")
 DEFAULT_PRESET = "H.264 Master"
 RENDER_TIMEOUT_S = 6 * 3600
 STALL_S = 30  # not rendering and not finished for this long: the job never started
@@ -199,8 +205,12 @@ def install_lut(path):
     stem, ext = os.path.splitext(os.path.basename(path))
     target = os.path.join(LUT_ROOT, "Crimson", f"{stem}-{digest}{ext}")
     if not os.path.isfile(target):
-        os.makedirs(os.path.dirname(target), exist_ok=True)
-        shutil.copyfile(path, target)
+        try:
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            shutil.copyfile(path, target)
+        except PermissionError:
+            raise BridgeError(f"Resolve takes LUTs only from {LUT_ROOT}, and you may not write there. "
+                              f"Make {os.path.dirname(target)} a folder of yours, then run this again")
     return target
 
 

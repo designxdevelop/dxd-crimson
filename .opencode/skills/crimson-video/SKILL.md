@@ -1,18 +1,18 @@
 ---
 name: crimson-video
-description: Create, edit, render and deliver marketing videos and short films with Crimson. Use for storyboards, stories with a cast and dialogue, filmed web pages, moving titles, 3D shots, AI pictures and video, voiceovers, music, keyframes, timed graphics, 4K HDR delivery, and DaVinci Resolve handoff through the crimson_* MCP tools or the crimson CLI.
+description: Create, edit, render and deliver marketing videos and short films with Crimson. Use for storyboards, stories with a cast and dialogue, enormous 3D worlds, AI video, filmed web pages, moving titles, AI pictures, voiceovers, music, keyframes, timed graphics, 4K HDR delivery, and DaVinci Resolve handoff through the crimson_* MCP tools or the crimson CLI.
 ---
 
 # Crimson video
 
-Crimson keeps each video as a project: a `project.json` plus `assets/`, `renders/`, `exports/` and `logs/` under `.crimson/projects/<project_id>/` (or `$CRIMSON_HOME/projects/<project_id>/`). The app, the MCP tools, the CLI and the Web Studio all work on those same files. The Mac app keeps its projects in `~/Movies/Crimson/projects/`.
+Crimson keeps each video as a project: a `project.json` plus `assets/`, `renders/`, `exports/` and `logs/` under `.crimson/projects/<project_id>/` (or `$CRIMSON_HOME/projects/<project_id>/`). The app, the MCP tools, the CLI and the Web Studio all work on those same files. The installed app keeps its projects in `~/Movies/Crimson/projects/`, on Linux and Windows in `Crimson/projects/` in the videos folder.
 
 ## Usual order
 
 1. `crimson_doctor`: check engines and key availability for the selected providers.
 2. `crimson_create_project`, or `crimson_list_projects` then `crimson_get_project`.
 3. `crimson_generate_storyboard`: one sentence with a web address in it is enough for a whole plan with shots, voice and music, in the `style` you name. A [short film](#short-films) needs no address. Or `crimson_add_shot` once per shot.
-4. `crimson_make_clip` for each clip. `crimson render <project_id>` makes everything that is missing or out of date, sound included, and exports. It says the price first and stops above $2 without `--budget`.
+4. `crimson_world` for each [world](#worlds-and-film), until it is as good as a film still. Then `crimson_make_clip` for each clip, and `crimson_look` to see what became of it. `crimson render <project_id>` makes everything that is missing or out of date, sound included, and exports. It says the price first and stops above $2 without `--budget`.
 5. Use `crimson_canvas` and `crimson_motion` for sizing, framing, animation and graphics. For delivery, call `crimson_assemble_video` with the requested formats.
 6. `crimson_resolve_export`: FCPXML and EDL, with an optional live sync.
 
@@ -30,7 +30,9 @@ OpenCode adds the server name in front of each tool, so `crimson_doctor` is list
 | `crimson_add_shot` | **project_id**, **name**, **kind**, duration_ms, prompt, headline, subheadline, template, camera_motion, transition, image_path, video_path, blend_path, cast, dialogue | One shot added at the end |
 | `crimson_cast` | **project_id**, name, kind, look, voice, picture, rename, make, remove | The cast of a film read, or one member added, changed, pictured or removed |
 | `crimson_edit_clip` | **project_id**, **clip_id**, set, position, delete | One shot or sound changed, moved or deleted |
+| `crimson_world` | **project_id**, **clip_id**, scene, frames | A world built, kept on its clip and shown in pictures. Without `scene` and `frames`: how to write one |
 | `crimson_make_clip` | **project_id**, **clip_id**, preview, budget_usd | That clip filmed, rendered or generated |
+| `crimson_look` | **project_id**, clip_id, at_ms | Pictures of a finished clip, or one of every clip |
 | `crimson_generate_storyboard` | **project_id**, brief, style, shot_count | Shots, voice lines and a music brief. They replace the current ones |
 | `crimson_generate_image` | **project_id**, **prompt**, filename, model, aspect | A generated still in `assets/` |
 | `crimson_generate_video` | **project_id**, **prompt**, filename, image_path, model, aspect, duration_ms | 3 to 15 seconds of AI video. `image_path` becomes its first frame |
@@ -57,7 +59,26 @@ OpenCode adds the server name in front of each tool, so `crimson_doctor` is list
 | `cinematic` | 60 to 90 BPM | 3 to 8 seconds | `soft`, few words | Long `fade`, a hard `cut` on the peak | Piano, strings, one swell |
 | `hype` | 128 BPM | 1 or 2 beats | `slam`, `stack`, `rows` | `punch`, `flash` on a drop | Build-up, drop, break, second drop |
 
-A calm video has no `punch`, `flash`, `slam`, `stack`, `rows`, `quote`, `fly` or `wall`, and no shot under two and a half seconds.
+In every style a video without a website is made of [worlds and film](#worlds-and-film), about half each, and one with a website has them where it counts. A calm video has no `punch`, `flash`, `slam`, `stack`, `rows`, `quote`, `fly` or `wall`, and no shot under two and a half seconds.
+
+## Worlds and film
+
+A slow zoom over a photograph is not a shot. A **world** is: an enormous place, built in 3D and lit like a photograph, that the camera travels through in one take. It is a shot of `kind` `baku_3d` with the `template` `world`. Its `prompt` says in two to four sentences the place, the hour and the light, the one impossible thing in it and how large that is, and the way of the camera. There are deserts, snow, mountains with or without a lake and the open sea; hewn stones, gates, columns, stairs, slabs; letters as tall as houses (the `headline`), liquid metal, a moon of any size, birds, snow, sand and embers; and a screen as large as a house, with the page whose address is in the `prompt` or the picture in `image_path`. There are no people, animals, forests or rooms: those are **film**, `gemini_veo`.
+
+1. `crimson_add_shot` with the kind, the template and the prompt.
+2. `crimson_world` with only `project_id` and `clip_id`. It explains the film set, shows six finished worlds and says what this one is for.
+3. Write the program and send it as `scene`. It is built in a few seconds, kept on the clip, and shown in four pictures. `frames` picks others. When it does not work the answer says why.
+4. Look: the subject whole and large, something near, something in the middle, a horizon, nothing burnt out, and one thing that cannot be. Correct it and send it again. Three rounds are normal.
+5. `crimson_make_clip` with `preview` for a quick draft. In full a world takes about ten seconds a frame at 1920 × 1080, four minutes for every second of it, so leave that to `crimson render` or the Export button at the end.
+
+When nobody writes a scene, `crimson_make_clip` and `crimson render` have the storyboard model write it, look at it and correct it, for about 20 cents.
+
+Two ways join worlds and film into one take. They are the `transition` of the second shot:
+
+- `through`: the world ends at an opening, a gate, a gap between columns, a ring of stones, behind which the next shot is already running, and the camera flies into it. The film behind it is made first and two seconds longer than its shot, because it is seen before its cut.
+- `flow`: film begins with the last picture of the world or film before it and goes on from there. Its `prompt` says what happens next, not what is in that picture.
+
+Begin with something we believe and end somewhere that cannot be, or the other way round, in one light and one direction of travel.
 
 ## Short films
 
@@ -68,13 +89,14 @@ A calm video has no `punch`, `flash`, `slam`, `stack`, `rows`, `quote`, `fly` or
 **The cast** is everybody and everything that comes back: a person, a place or a thing with a `name`, a `look` in 25 to 50 words and, for whoever speaks, a `voice`. An animal that acts is a person. Crimson makes one picture of each when a shot first needs it, and makes every shot they are in with those pictures. `crimson_cast` changes them:
 
 - another `look` or `picture` marks exactly the shots they are in as out of date, a new name (`rename`) marks none
-- `picture` is an image on this Mac, such as the person's own dog, product or drawing. `none` drops it again
+- `picture` is an image on this computer, such as the person's own dog, product or drawing. `none` drops it again
 - `make` makes the picture now, or another take of it
 
 **Every shot is one camera setup.** The `prompt` says how near we are, who does what, the light, and what is heard. Name the cast in it and in `cast`, but do not describe them again.
 
 - `gemini_veo`, 3 to 10 seconds, wherever somebody acts or speaks. `dialogue` has one line for each speaker, like `Tom: I thought nobody would ever write.` Allow 0.4 seconds a word and one second more. Its first frame is made with the cast, unless `image_path` has one
-- `gemini_image`, 3 to 6 seconds with a slow move, for places and details in which nobody moves
+- a [world](#worlds-and-film), 4 to 8 seconds, for the wide shot that shows how small everybody is, and for dreams, memories and the moment in which the story leaves the ground
+- `gemini_image`, 2 to 4 seconds with a slow move, only for a thing that lies still, and one shot in eight at most
 - one `title_card` for the name of the film, near the start
 
 Music goes on the music track and gets quieter by itself when somebody speaks. Ask for none in a prompt. Only Gemini's picture models, directly or through Zen, are shown the cast's pictures. The others read the looks as words, and faces drift.
@@ -92,9 +114,9 @@ Use Crimson tools to update projects. Do not write `project.json` directly while
 - `camera_motion` of a `website`: `static` holds the top of the page, `fly` swings it in, `wall` is a tilted wall of pages, anything else scrolls
 - `camera_motion` of an AI picture: `zoom_in`, `zoom_out`, `pan_left`, `pan_right`, `static`
 - `template` of a `title_card`: `title_card` stands still, `soft` brings up one line after the other and lets them rest, `slam` throws one word after the other, `stack` builds a sentence line by line, `rows` runs words past each other, `quote` lights up word by word. `title_accent`, `slam_accent` and so on put the brand color behind them
-- `template` of a `baku_3d`: `product_turntable`, `title_monolith`, `device_showcase`. The screen of `device_showcase` shows the picture in `image_path`, or the page whose address is in `prompt`
+- `template` of a `baku_3d`: `world` (see [worlds and film](#worlds-and-film)), `product_turntable`, `title_monolith`, `device_showcase`. The screen of `device_showcase` shows the picture in `image_path`, or the page whose address is in `prompt`
 - `template` of a `blender_3d`: `product_hero`, `title_card`, `image_card_3d`
-- `transition`, how a shot comes in: `cut`, `fade` (over the shot before it, footage too, in `transition_ms` or half a second), `punch` (lands too large and snaps to size), `flash`
+- `transition`, how a shot comes in: `cut`, `fade` (over the shot before it, footage too, in `transition_ms` or half a second), `punch` (lands too large and snaps to size), `flash`, `through` (out of an opening in the world before it) and `flow` (film that goes on from the last picture before it)
 
 ### Voice and music
 
@@ -139,10 +161,11 @@ crimson init "Launch Reel" [--id ID] [--brief TEXT] [--provider ID] [--aspect 16
 crimson list [--json]
 crimson show <project_id> [--json]
 crimson plan <project_id> [--brief TEXT] [--style calm|upbeat|cinematic|hype|"OWN WORDS"] [--shots 12] [--template]
-crimson shot add <project_id> --name NAME --kind KIND [--duration-ms 3000] [--prompt TEXT] [--headline TEXT] [--template NAME] [--transition cut|fade|punch|flash] [--cast "Rosa, Tom"] [--dialogue "Tom: I thought so."]
+crimson shot add <project_id> --name NAME --kind KIND [--duration-ms 3000] [--prompt TEXT] [--headline TEXT] [--template NAME] [--transition cut|fade|punch|flash|through|flow] [--cast "Rosa, Tom"] [--dialogue "Tom: I thought so."]
 crimson cast <project_id> [--json]
 crimson cast <project_id> NAME [--kind person|place|thing] [--look TEXT] [--voice TEXT] [--picture FILE|none] [--rename NAME] [--make] [--remove]
 
+crimson world <project_id> <shot_id> [--scene FILE.js] [--frames 1,48,96]
 crimson render <project_id> [--shot ID] [--preview] [--budget DOLLARS]
 crimson gemini image --prompt TEXT --out FILE [--model MODEL] [--aspect 16:9]
 crimson gemini video --prompt TEXT --out FILE [--image FILE] [--seconds 5] [--model MODEL] [--aspect 16:9]
@@ -168,7 +191,7 @@ crimson opencode direct <project_id> --prompt TEXT [--model MODEL]
 
 ## Baku and Psychoscript
 
-Baku (`ba`) runs a warm, headless Blender 5.3 that you drive with JavaScript. Try a built-in template first. Write a custom script when no template gives the shot you want.
+Baku (`ba`) runs a warm, headless Blender 5.3 that you drive with JavaScript. For places, landscapes and large things write a [world](#worlds-and-film) with `crimson_world`: its film set has the light, the ground and the camera ready. For a product or a device try a built-in template first, and write a script from nothing only when neither gives the shot you want.
 
 1. Prototype with the `baku` MCP server. OpenCode groups its tools under Code Mode as `tools.baku.<tool>`, with dots in Baku names written as underscores: `session_reset`, `script_run`, `render_frame`, `render_sequence`, `session_save`.
 2. Start with `session_reset` at the project's width, height and fps. Use a session name of your own, such as `launch-reel-shot-02`.
@@ -216,5 +239,5 @@ Render the shots before you export. A shot with no render has no clip to link, s
 - Import a local SRT with `crimson captions ID --import FILE.srt`. Only use `crimson captions ID --transcribe` when the user authorizes paid transcription of the exported audio through Zen.
 - **A web page does not film**: that needs Google Chrome. Without it moving titles become still cards.
 - **A shot has `status: "error"`**: read its `last_error`, fix the cause, and render that shot again.
-- **Titles**: still ones are set with macOS CoreText (`bridges/title_card/render_card.js`), moving ones are filmed in Chrome (`bridges/web/scene.html`). For extruded 3D typography, use `baku_3d` (`title_monolith`) or `blender_3d` (`title_card`).
+- **Titles**: still ones are set with macOS CoreText (`bridges/title_card/render_card.js`) or by Crimson itself elsewhere (`native/port/card.c`), moving ones are filmed in Chrome (`bridges/web/scene.html`). For extruded 3D typography, use `baku_3d` (`title_monolith`) or `blender_3d` (`title_card`).
 - **A Baku error**: it returns `code`, `message` and `fix_hint`. Apply the hint before you change anything else.

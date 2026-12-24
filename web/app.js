@@ -3,7 +3,7 @@
 const DEFAULT_MODEL = ''; // Use the project's Director route unless a one-time CLI model is supplied.
 const KIND_CODE = { website: 'WEBSITE', gemini_image: 'IMAGE', gemini_veo: 'VIDEO', baku_3d: 'BAKU', blender_3d: 'BLENDER', title_card: 'TITLE', media: 'MEDIA' };
 const TEMPLATES = {
-  baku_3d: ['product_turntable', 'title_monolith', 'device_showcase'],
+  baku_3d: ['world', 'product_turntable', 'title_monolith', 'device_showcase'],
   blender_3d: ['product_hero', 'title_card', 'image_card_3d'],
   title_card: ['title_card', 'title_accent', ...['soft', 'slam', 'stack', 'rows', 'quote'].flatMap((look) => [look, `${look}_accent`])],
 };
@@ -428,7 +428,7 @@ function paintViewer() {
   if (stage.dataset.key === key) return; // keeps a playing video running through repaints
   stage.dataset.key = key;
   if (!url) { stage.replaceChildren(fallback('Not rendered yet')); return; }
-  const onerror = () => stage.replaceChildren(shot ? slate(shot, 'File could not be loaded') : h('p', { className: 'empty' }, 'This browser could not preview the file. Download it to open it on your Mac.'));
+  const onerror = () => stage.replaceChildren(shot ? slate(shot, 'File could not be loaded') : h('p', { className: 'empty' }, 'This browser could not preview the file. Download it to open it on your computer.'));
   stage.replaceChildren(isVideo(path)
     ? loadVideo(h('video', { controls: true, playsInline: true, onerror, ontimeupdate: paintPlayhead }), url)
     : h('img', { src: url, alt: shot ? `Render of ${shot.name}` : store.tab === 'master' ? 'First frame of PNG sequence' : 'Contact sheet', onerror }));
@@ -457,7 +457,7 @@ function paintDownloads(pid) {
     picker.onchange = () => { store.batchIndex = Number(picker.value); paintViewer(); };
     links.unshift(picker);
   }
-  if (sequence) links.push(h('span', { className: 'sequence' }, 'PNG sequence on this Mac', h('code', {}, path.slice(0, path.lastIndexOf('/')))));
+  if (sequence) links.push(h('span', { className: 'sequence' }, 'PNG sequence on this computer', h('code', {}, path.slice(0, path.lastIndexOf('/')))));
   $('downloads').replaceChildren(...links);
 }
 
@@ -498,7 +498,7 @@ function paintTimeline() {
     nodes.push(clip);
     if (i < tl.shots.length - 1) {
       const enters = viewShot(tl.shots[i + 1].id)?.transition;
-      const cut = !['fade', 'punch', 'flash'].includes(enters);
+      const cut = !['fade', 'punch', 'flash', 'through', 'flow'].includes(enters);
       const badge = h('span', { className: `xfade${cut ? ' cut' : ''}` }, cut ? 'cut' : enters);
       badge.style.left = pct(t.end_frame);
       nodes.push(badge);
@@ -954,7 +954,7 @@ function paintMediaProvider() {
   const use = shot.kind === 'gemini_image' ? 'Image' : still ? 'Image to video' : 'Text to video';
   note.classList.toggle('warn', Boolean(missing));
   note.textContent = use + ' · ' + route.label + '. ' + (missing
-    ? 'Add this key in Mac Settings or configure it on the Studio server.'
+    ? 'Add this key in Crimson’s Settings or configure it on the Studio server.'
     : 'Provider charges may apply, even at preview quality.');
 }
 
@@ -1140,7 +1140,7 @@ function wire() {
     const segments = value.split(/[\/:#]/);
     const valid = !value || (value.length <= 192 && !value.includes('sk-') &&
       segments.every(s => !['.', '..'].includes(s) && /^(?!oc_|sk_|AIza|-)[\w.-]{1,160}$/.test(s)));
-    input.setCustomValidity(valid ? '' : 'Enter a model ID. Manage credentials in the Mac app’s Settings.');
+    input.setCustomValidity(valid ? '' : 'Enter a model ID. Manage credentials in Crimson’s Settings.');
   });
   directorForm.elements.model.value = DEFAULT_MODEL;
   $('chips').append(...CHIPS.map(([label, prompt]) => h('button', { type: 'button', onclick: () => { directorForm.elements.prompt.value = prompt; directorForm.elements.prompt.focus(); } }, label)));

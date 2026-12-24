@@ -79,6 +79,12 @@ def mock_curl(work, args):
             block = {"type": "text", "text": (work / "answer.json").read_text()}
         answer = {"status": (work / "status").read_text() if (work / "status").exists() else "completed",
                   "steps": [{"type": "model_output", "content": [block]}], "usage": {"input_tokens": 10, "output_tokens": 20}}
+    # A file named "meanwhile" holds the name of a video that somebody changes while Crimson waits for an answer.
+    if (work / "meanwhile").exists():
+        path = work / "home/projects" / (work / "meanwhile").read_text() / "project.json"
+        p = json.loads(path.read_text())
+        p["shots"][0]["subheadline"] += "+"
+        path.write_text(json.dumps(p))
     # A file named "refuse" holds words of the requests that Google turns down.
     if (work / "refuse").exists() and (work / "refuse").read_text() in call["kind"] + " " + call["prompt"]:
         status, answer = 400, {"error": {"message": "Refused by the double."}}
@@ -293,6 +299,30 @@ def test_nothing_paid_for_is_lost(b):
     said = b.run("render", "nobody", "--shot", "shot-02", ok=False)
     assert kinds(b.paid()) == ["picture"] and "The picture of Rosa was not made" in said, said
     b.refuse("")
+
+
+def test_what_somebody_changes_meanwhile_stays(b):
+    b.run("init", "busy")
+    b.edit("busy", film())
+    b.edit("busy", lambda p: p["shots"][0].update(subheadline=""))
+    (b.work / "meanwhile").write_text("busy")
+    b.run("render", "busy")
+    b.run("audio", "music", "busy", "--prompt", "Piano")
+    b.run("audio", "music", "busy", "--prompt", "Strings")
+    call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "crimson_make_clip", "arguments": {"project_id": "busy", "clip_id": "audio-01"}}}
+    b.run("mcp", stdin=json.dumps(call) + "\n")
+    p = b.load("busy")
+    assert kinds(b.paid()) == ["picture", "picture", "picture", "video", "picture", "picture", "video", "music", "music", "music"]
+    assert p["shots"][0]["subheadline"] == "+" * 10, p["shots"][0]
+    assert all(s["status"] == "rendered" for s in p["shots"]) and all(m["picture"] for m in p["cast"]) and p["exports"]["master_mp4"]
+    assert [a["id"] for a in p["audio_clips"]] == ["audio-01", "audio-02"] and all(a["path"] for a in p["audio_clips"])
+
+
+def test_many_save_at_once(b):
+    b.run("init", "crowd")
+    with ThreadPoolExecutor(16) as pool:
+        list(pool.map(lambda _: b.run("canvas", "crowd", "--fps", "24"), range(32)))
+    assert b.load("crowd")["format"]["fps"] == 24 and not list(b.file("crowd").parent.glob("*.tmp"))
 
 
 def test_the_app_gets_every_picture_as_it_comes(b):
