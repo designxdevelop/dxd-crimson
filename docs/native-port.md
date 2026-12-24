@@ -6,7 +6,7 @@ Crimson is written in Blood. What it wants from the system is C behind one list 
 
 `package.blood` names the C files and libraries of each system. Blood compiles and links them into the one program that is the editor, the command line and the MCP server.
 
-- **Media.** The `ffmpeg` and `ffprobe` programs read and write every file, from the PATH or from where `FFMPEG_BIN` points. Pictures and sound come and go through pipes as plain numbers, and everything in between happens in `native/port`.
+- **Media.** The `ffmpeg` and `ffprobe` programs read and write every file, from the PATH or from where `FFMPEG_BIN` points. Pictures and sound come and go through pipes as plain numbers, and everything in between happens in `native/port`. The reader counts on exactly one picture for every time that ffmpeg prints, so ffmpeg must not repeat any: any version from 4.4 on should do, and the color test is worth a run with a new one.
 - **Linux.** The program uses the system's FreeType, HarfBuzz, Fontconfig, Wayland and X11 libraries, and brings wgpu-native along for the window. GLib, PipeWire and what else not every desktop has is opened while it runs, so that Crimson starts without them.
 - **Windows.** FreeType and HarfBuzz are inside of the program. Everything else is a part of Windows, but for the C runtime, which lies beside the program. `Crimson.exe` and `bin\crimson.exe` are the same program, the first with a mark that keeps Windows from opening a console for it.
 - **`BLOOD_CC`.** Blood refuses inline assembly in the C code of packages, and its own window code and Microsoft's headers have some. `scripts/blood-cc` and `scripts/blood-cc.c` stand in for the compiler and allow it for just those files. They also build Crimson's C files for the same processors as Blood builds for.
@@ -46,12 +46,15 @@ The package is signed when `CRIMSON_CERTIFICATE` holds a certificate with its ke
 | --- | --- |
 | `blood test` | The program itself, without a window and without ffmpeg |
 | `python3 tests/test_color.py` | Films and photos in SDR, PQ and HLG, number by number, as on the Mac |
+| `python3 tests/test_studio.py` | The command line and Web Studio |
 | `python3 tests/test_panel.py` | Whom the server behind the panels talks to, and what it lets a page say |
 | `python3 tests/test_capture.py` | Records a real screen and looks at the film |
 | `python3 tests/test_update.py` | Updates, with a server and a key of its own |
 | `tests/test_linux.sh ARCHIVE` | Installs the package on a fresh system, draws the window and makes a video |
 | `tests/test_window.ps1` | The window on Windows with keyboard and mouse |
 | `tests/test_windows.ps1 ARCHIVE` | Installs the package for a new user, makes a video, opens the window, removes it |
+
+The tests of the services and the bridges, such as `test_films.py`, `test_zen_video.py` and `test_bridges.py`, run on Linux as they do on a Mac, with doubles instead of the services.
 
 `crimson app --headless-render FILE.png` draws the window into a file, without a screen.
 

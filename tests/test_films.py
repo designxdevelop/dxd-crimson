@@ -97,7 +97,7 @@ def mock_curl(work, args):
 def build(work):
     """A copy of the program that talks to the double. Which test is calling shows in the folder it runs in."""
     blood = shutil.which("blood") or str(Path.home() / ".blood" / "bin" / "blood")
-    for part in ("src", "native", "bridges", "web"):
+    for part in ("src", "native", "bridges", "web", "fonts"):
         shutil.copytree(ROOT / part, work / part)
     for part in ("package.blood", "package.lock"):
         shutil.copyfile(ROOT / part, work / part)
@@ -114,7 +114,7 @@ def build(work):
 
 
 def clean_env():
-    return {k: v for k, v in os.environ.items() if k in ("HOME", "PATH", "TMPDIR", "BLOOD_HOME", "BLOOD_TOOLCHAIN", "DEVELOPER_DIR")}
+    return {k: v for k, v in os.environ.items() if k in ("HOME", "PATH", "TMPDIR", "BLOOD_HOME", "BLOOD_TOOLCHAIN", "BLOOD_CC", "CRIMSON_CLANG", "DEVELOPER_DIR")}
 
 
 class Bench:

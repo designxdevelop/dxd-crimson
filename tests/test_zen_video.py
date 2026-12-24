@@ -156,7 +156,7 @@ def main():
     blood = shutil.which("blood") or str(Path.home() / ".blood" / "bin" / "blood")
     with tempfile.TemporaryDirectory(prefix="crimson zen video ") as name:
         work = Path(name).resolve()
-        for part in ("src", "native"):
+        for part in ("src", "native", "fonts"):
             shutil.copytree(ROOT / part, work / part)
         for part in ("package.blood", "package.lock"):
             shutil.copyfile(ROOT / part, work / part)
@@ -174,7 +174,7 @@ def main():
         (work / "src/zen_video_fixture_tests.blood").write_text(TEST.replace("__DIR__", json.dumps(str(work))))
         (work / "input.png").write_bytes(PNG)
         (work / "movie.bin").write_bytes(VIDEO)
-        env = {k: v for k, v in os.environ.items() if k in ("HOME", "PATH", "TMPDIR", "BLOOD_HOME", "BLOOD_TOOLCHAIN", "DEVELOPER_DIR")}
+        env = {k: v for k, v in os.environ.items() if k in ("HOME", "PATH", "TMPDIR", "BLOOD_HOME", "BLOOD_TOOLCHAIN", "BLOOD_CC", "CRIMSON_CLANG", "DEVELOPER_DIR")}
         env.update(OPENCODE_API_KEY=KEY, CRIMSON_HOME=str(work))
         run = subprocess.run([blood, "test", "-k", "offline paid video transport fixture", "--timeout", "90"],
                              cwd=work, env=env, capture_output=True, text=True, timeout=180)
