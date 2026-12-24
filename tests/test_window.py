@@ -95,6 +95,35 @@ def check_sizes(win):
     print("A new size: the window is laid out for it at once")
 
 
+def check_edits(win):
+    """A timeline, not a text field, owns the shortcuts. Use the real keyboard and context menu."""
+    def expect(cuts):
+        until = time.monotonic() + 5
+        while win.cuts() != cuts and time.monotonic() < until:
+            time.sleep(.1)
+        assert win.cuts() == cuts, (win.cuts(), cuts)
+
+    win.keys("shift+Right", "shift+Right", "shift+Right", "s")
+    expect([0, 30])
+    win.keys("ctrl+a", "ctrl+d")
+    expect([0, 30, 900, 930])
+    win.keys("ctrl+z")
+    expect([0, 30])
+    run("xdotool", "mousemove", "--window", win.id, "400", "750", "click", "3")
+    time.sleep(.5)
+    menu = win.look("context-menu")
+    win.keys("Escape")
+    time.sleep(.5)
+    closed = win.look()
+    # A menu above the second clip changes its pixels well above the timeline.
+    def panel(image):
+        return b"".join(image[(y * win.w + 400) * 3:(y * win.w + 650) * 3] for y in range(450, 600))
+    assert sum(a != b for a, b in zip(panel(menu), panel(closed))) > 5000, "no clip menu or Escape did not close it"
+    win.keys("ctrl+z", "Home")
+    expect([0])
+    print("Multiple clips duplicated and undone. Right click opened the clip menu and Escape closed it.")
+
+
 def check_pauses(win):
     """What the viewer shows after a pause is where a split falls."""
     random.seed(7)
@@ -170,6 +199,7 @@ def main():
             time.sleep(1)
             assert win.picture(win.look("start")) == 0, "the viewer does not show the film"
             check_sizes(win)
+            check_edits(win)
             check_pauses(win)
             check_signal(win)
             check_leftovers(home)

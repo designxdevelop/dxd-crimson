@@ -107,6 +107,16 @@ Wait-For 'both are being made' { Find 'Making 2 clips' }
 Wait-For 'both are made' { !(Find 'Making 2 clips') -and !(Find 'Making 1 clip') } 180
 Save-Screen project
 
+# Aim below the empty overlay lane, inside the first clip.
+Wait-For 'the overlay lane is empty' { $script:lane = Find 'Add a video or picture on top'; $lane }
+$bounds = $lane.Current.BoundingRectangle
+[void][Native.User]::SetCursorPos($bounds.X + $bounds.Width / 2, $bounds.Bottom + 35)
+foreach ($what in 8, 16) { [Native.User]::mouse_event($what, 0, 0, 0, 0) }
+Wait-For 'right-click opens the clip menu' { Find 'Put on top of the video' }
+Save-Screen clip-menu
+Send '{ESC}'
+Wait-For 'Escape closes the clip menu' { !(Find 'Put on top of the video') }
+
 Send '^+s'
 Wait-Dialog 'Duplicate Project As'
 Write-Name 'Zweite Fassung'

@@ -264,6 +264,27 @@ test('Studio opens the Motion editor and applies only confirmed edits', { skip }
   assert.equal(app.el('#dlg-editor').open, false);
 });
 
+test('Ctrl-click toggles a second Motion layer on Windows and Linux', { skip }, async t => {
+  const app = await studio(t);
+  const view = await app.open('motion', 'motion');
+  for (let i = 0; i < 2; i++) {
+    view.click('[data-menu=text]');
+    view.click('#menu [title="Title"]');
+  }
+  const selected = () => view.child.document.querySelectorAll('#tracks .bar-clip.selected[data-layer]').length;
+  assert.equal(selected(), 1);
+  const first = view.el('#tracks .bar-clip[data-layer]:not(.selected)').dataset.layer;
+  for (const n of [2, 1]) {
+    view.el(`#tracks .bar-clip[data-layer="${first}"]`).dispatchEvent(new view.child.MouseEvent('pointerdown', {
+      bubbles: true, button: 0, ctrlKey: true,
+    }));
+    assert.equal(selected(), n);
+  }
+  const keys = view.el('#shortcuts').textContent;
+  assert.match(keys, /Ctrl\+Alt\+V/);
+  assert.doesNotMatch(keys, /[⌘⌥⇧]/);
+});
+
 test('Motion rounds screen corners and edits positions in canvas pixels', { skip }, async t => {
   const app = await studio(t);
   const view = await app.open('layers', 'motion');

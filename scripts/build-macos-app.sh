@@ -44,6 +44,7 @@ VERSION="$("${ROOT}/bin/crimson" --version | awk '{print $2}')"
 plutil -replace CFBundleShortVersionString -string "${VERSION}" "${APP}/Contents/Info.plist"
 plutil -replace CFBundleVersion -string "${VERSION}" "${APP}/Contents/Info.plist"
 cp "${ROOT}/LICENSE" "${APP}/Contents/Resources/LICENSE.txt"
+cp "${ROOT}/THIRD-PARTY-NOTICES.txt" "${APP}/Contents/Resources/"
 cp "${ROOT}/opencode.json" "${APP}/Contents/Resources/opencode.json"
 cp -R "${ROOT}/bridges" "${APP}/Contents/Resources/bridges"
 cp -R "${ROOT}/web" "${APP}/Contents/Resources/web"
@@ -71,7 +72,7 @@ if [[ "${IDENTITY}" == "-" ]]; then
   codesign --force --deep --sign - --entitlements "${ROOT}/macos/Crimson.entitlements" "${APP}"
 else
   # Sign main executable and bundle with hardened runtime + secure timestamp
-  for tool in speech/listen ffmpeg/ffmpeg ffmpeg/ffprobe; do
+  for tool in speech/listen speech/whisper-cli ffmpeg/ffmpeg ffmpeg/ffprobe; do
     codesign --force --options runtime --timestamp --sign "${IDENTITY}" "${APP}/Contents/Resources/bridges/${tool}"
   done
   codesign --force --options runtime --timestamp \

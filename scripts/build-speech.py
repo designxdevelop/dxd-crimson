@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Build the offline Words listener for Windows or Linux. No model or audio goes into the app."""
+"""Build the offline Words listener. No model or audio goes into the app."""
 import hashlib
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import urllib.request
@@ -29,6 +30,8 @@ def main():
         build = work / "build"
         flags = ["-DBUILD_SHARED_LIBS=OFF", "-DCMAKE_BUILD_TYPE=Release", "-DWHISPER_BUILD_TESTS=OFF",
                  "-DWHISPER_BUILD_SERVER=OFF", "-DGGML_NATIVE=OFF", "-DGGML_OPENMP=OFF", "-DGGML_CCACHE=OFF"]
+        if sys.platform == "darwin":
+            flags += ["-DGGML_METAL=OFF", "-DCMAKE_OSX_DEPLOYMENT_TARGET=15.0"]
         if os.name == "nt":
             flags += ["-A", "x64", "-DCMAKE_POLICY_DEFAULT_CMP0091=NEW", "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded"]
         subprocess.run(["cmake", "-S", src, "-B", build, *flags], check=True)

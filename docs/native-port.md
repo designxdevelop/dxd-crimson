@@ -6,10 +6,10 @@ Crimson is written in Blood. What it wants from the system is C behind one list 
 
 `package.blood` names the C files and libraries of each system. Blood compiles and links them into the one program that is the editor, the command line and the MCP server.
 
-- **Media.** The `ffmpeg` and `ffprobe` programs read and write every file, from the PATH or from where `FFMPEG_BIN` points. Pictures and sound come and go through pipes as plain numbers, and everything in between happens in `native/port`. The reader counts on exactly one picture for every time that ffmpeg prints, so ffmpeg must not repeat any: any version from 4.4 on should do, and the color test is worth a run with a new one.
+- **Media.** The `ffmpeg` and `ffprobe` programs read and write every file, from the packaged `bridges/ffmpeg` folder, a configured `FFMPEG_BIN` or the PATH. Pictures and sound come and go through pipes as plain numbers, and everything in between happens in `native/port`. The reader counts on exactly one picture for every time that ffmpeg prints, so ffmpeg must not repeat any: any version from 4.4 on should do, and the color test is worth a run with a new one.
 - **Linux.** The program uses the system's FreeType, HarfBuzz, Fontconfig, Wayland and X11 libraries, and brings wgpu-native along for the window. GLib, PipeWire and what else not every desktop has is opened while it runs, so that Crimson starts without them.
 - **Windows.** FreeType and HarfBuzz are inside of the program. Everything else is a part of Windows, but for the C runtime, which lies beside the program. `Crimson.exe` and `bin\crimson.exe` are the same program, the first with a mark that keeps Windows from opening a console for it.
-- **`BLOOD_CC`.** Blood refuses inline assembly in the C code of packages, and its own window code and Microsoft's headers have some. `scripts/blood-cc` and `scripts/blood-cc.c` stand in for the compiler and allow it for just those files. They also build Crimson's C files for the same processors as Blood builds for.
+- **`BLOOD_CC`.** Blood refuses inline assembly in the C code of packages, and its own window code and Microsoft's headers have some. `scripts/blood-cc` and `scripts/blood-cc.c` stand in for the compiler and allow it for just those files. They also use Blood's CPU targets. Blood 0.0.21 understands right clicks, but its Windows, X11 and Wayland hosts discard them. For these hosts, `scripts/ui-pointer.py` gives Clang a temporary view of the mouse handlers that passes the button number through. The checked-out dependencies stay untouched. On a Blood upgrade, check these handlers and remove the workaround when all three hosts forward the button.
 
 ### Linux
 
@@ -20,20 +20,25 @@ scripts/linux-build-deps.sh                     # libraries, wgpu-native and Blo
 export BLOOD_CC="$PWD/scripts/blood-cc"
 blood pkg fetch && blood check && blood test
 mkdir -p bin && blood build --release dxd_crimson.main -o bin/crimson
+scripts/build-port-ffmpeg.sh
+python3 scripts/build-speech.py
 scripts/package-linux.sh                        # dist/Crimson-Linux-<arch>.tar.gz
 ```
 
 ### Windows
 
-With Visual Studio's C++ tools, LLVM, vcpkg and [Blood](https://blood-lang.org/) installed, in PowerShell:
+With Visual Studio's C++ tools, LLVM, vcpkg, Python 3, CMake, MSYS2 UCRT64 and [Blood](https://blood-lang.org/) installed, in PowerShell:
 
 ```powershell
 scripts\windows-build-deps.ps1                  # FreeType and HarfBuzz
-clang scripts/blood-cc.c -o blood-cc.exe
-$env:BLOOD_CC = "$pwd\blood-cc.exe"
+clang scripts/blood-cc.c -o scripts/blood-cc.exe
+$env:BLOOD_CC = "$pwd\scripts\blood-cc.exe"
 blood pkg fetch; blood check; blood test
 mkdir bin; blood build --release dxd_crimson.main -o bin/crimson.exe
+# Run scripts/build-port-ffmpeg.sh in MSYS2 UCRT64 first. See the Windows job for build dependencies.
+python scripts/build-speech.py
 scripts\package-windows.ps1                     # dist\Crimson-Windows-x86_64.zip
+scripts\build-installer.ps1                     # requires Inno Setup 6
 ```
 
 CI produces unsigned test builds. The release owner signs both Windows entry points after setting the icon and version, then signs the installer. No private signing material goes into CI.
@@ -51,7 +56,10 @@ CI produces unsigned test builds. The release owner signs both Windows entry poi
 | `python3 tests/test_capture.py` | Records a real screen and looks at the film |
 | `python3 tests/test_update.py` | Updates, with a server and a key of its own |
 | `tests/test_linux.sh ARCHIVE` | Installs the package on a fresh system, draws the window, makes a video, and runs the tests of colors, Studio, keys and captions with that system's ffmpeg |
-| `tests/test_window.ps1` | The window on Windows with keyboard and mouse |
+| `tests/test_window.ps1` | The window on Windows with keyboard, mouse, file dialogs and right-click menus |
+| `tests/test_window.py` | Linux window sizes, multiple selections, clip menus, pause and split, SIGTERM and process cleanup |
+| `tests/test_words_port.py` | Real local transcription, cached timestamps, a transcript edit, captions and export |
+| `tests/test_films.py` | Local stand-ins for film generation, chat with a clip, multiple takes and sound effects |
 | `tests/test_windows.ps1 ARCHIVE` | Installs the package for a new user, makes a video, opens the window, removes it |
 
 The tests of the services and the bridges, such as `test_films.py`, `test_zen_video.py` and `test_bridges.py`, run on Linux as they do on a Mac, with doubles instead of the services.

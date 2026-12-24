@@ -195,8 +195,7 @@ def stand_in(work, name, arg):
     command = [sys.executable, "-X", "utf8", str(Path(__file__).resolve()), arg]
     if os.name == "nt":
         prefix = json.dumps(subprocess.list2cmdline(command))
-        subprocess.run(["clang", f"-DDOUBLE_COMMAND=L{prefix}", ROOT / "tests/film_double.c",
-                        "shlwapi.lib", "-o", path], check=True)
+        subprocess.run(["clang", f"-DDOUBLE_COMMAND=L{prefix}", ROOT / "tests/film_double.c", "-o", path], check=True)
     else:
         path.write_text("#!/bin/sh\nexec " + shlex.join(command) + ' "$@"\n')
         path.chmod(0o700)
@@ -468,6 +467,32 @@ def test_the_app_gets_every_picture_as_it_comes(b):
     b.paid()
 
 
+def test_chat_stays_on_the_selected_clip(b):
+    b.run("init", "chat")
+    b.edit("chat", lambda p: p["shots"][0].update(kind="gemini_image", prompt="A white room.",
+                                                 image_path=(b.work / "picture.jpg").as_posix()))
+    original = b.load("chat")
+    spec = {"kind": "talk", "root": (b.work / "home").as_posix(), "repo_root": b.program.as_posix(),
+            "project": original, "target": "talk:shot-01", "text": "Still too bright",
+            "talk": [{"clip": "shot-01", "you": "Dim the lamps", "said": "Lamps dimmed."},
+                     {"clip": "shot-02", "you": "Off topic", "said": "Other clip."}]}
+
+    def reply(clip, ok):
+        edit = {"clip_id": clip, "field": "prompt", "value": "A dark room."}
+        (b.work / "answer.json").write_text(json.dumps({"answer": "Darker now.", "edits": [edit]}))
+        said = b.run("job", stdin=json.dumps(spec), ok=ok)
+        events = [json.loads(line[1:]) for line in said.splitlines() if line.startswith("@{")]
+        return events[-1]
+
+    done = reply("shot-01", True)
+    assert done["done"] and done["log"] == "Darker now." and done["edits"][0]["value"] == "A dark room.", done
+    asked, = b.paid()
+    assert "Still too bright" in asked["prompt"] and "Dim the lamps" in asked["prompt"]
+    assert "Off topic" not in asked["prompt"] and "image" in asked["prompt"]
+    assert "Only the selected clip" in reply("shot-02", False)["error"]
+    assert b.load("chat") == original  # The editor applies a proposal as one undoable change.
+
+
 def test_a_picture_of_your_own(b):
     b.run("init", "dog")
     own = b.work / "home/projects/dog/assets/reference-1.png"
@@ -726,6 +751,12 @@ def test_three_takes_of_everything(b):
     assert "This clip costs about $1.12" in ask(takes=4, budget_usd=1) and b.paid() == []
     ask(takes=2, budget_usd=1)
     assert kinds(b.paid()) == ["video"] * 2 and b.load("many")["takes_each"] == 2
+    saved = b.load("many")["shots"][0]["takes"]
+    b.edit("many", lambda p: p["shots"][0].update(prompt="A sunrise."))
+    ask(takes=4, budget_usd=2)
+    updated = b.load("many")["shots"][0]["takes"]
+    assert kinds(b.paid()) == ["video"] * 4 and len(updated) == len(saved) + 4
+    assert all(Path(t["video_path"]).is_file() for t in updated) and all(t in updated for t in saved)
     # The app makes them side by side: every one is a file of its own, with a first frame of its own.
     b.edit("many", lambda p: p["shots"][1].update(prompt="Rosa laughs."))
     job = lambda n: b.run("job", stdin=json.dumps({"kind": "shot", "root": str(b.work / "home"), "repo_root": str(b.program), "project": b.load("many"), "target": "her", "again": n > 0}))
