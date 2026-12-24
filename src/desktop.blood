@@ -210,6 +210,8 @@ pub struct Studio {
     pub faces: Vec<CastPicture> = [],
     /// The member of the cast whose fields are open.
     pub member: Option<u64> = .None,
+    /// It, or another project, has just been opened: the style panel scrolls there once it is laid out.
+    pub reveal: bool = false,
 
     /// The Crimson.app this window belongs to; empty when it was built from source.
     pub app: str = "",
@@ -962,6 +964,7 @@ priv fn change(mut s: Studio, move ask: CastAsk) needs { std.sys.Env, std.sys.Fs
     touched(mut s)
     if s.p.cast.len() > before {
         s.member = .Some(before)
+        s.reveal = true
         s.typing = .Some(Typing { field: .MemberName, text: "", value: s.p.cast[before].name.clone() })
         s.asking = true
     }
@@ -1289,6 +1292,7 @@ priv fn enter(mut s: Studio, move p: Project) needs { std.sys.Fs } {
     s.ask = ""
     s.asking = false
     s.member = .None
+    s.reveal = true
     s.answer = ""
     s.failed = []
     s.on_edge = false
@@ -1389,20 +1393,6 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
         .HideNote => { s.note = .None },
         .Edge(on) => { s.on_edge = on },
         .Write(f) => { s.writing = .Some(f) },
-        .Member(ix) => {
-            s.member = if s.member == .Some(ix) { .None } else { .Some(ix) }
-            s.hist.tag = ""
-            s.typing = .None
-            s.writing = .None
-        },
-        .Cast(ask) => change(mut s, ask),
-        .PickFace => if s.open_member() is .Some(ix) {
-            let picked = try ui.desktop.Host.open_files(ui.desktop.OpenFileOptions {
-                title: .Some("Choose a picture of ${s.p.cast[ix].name}"), prompt: .Some("Choose"), allows_multiple: false,
-                allowed_extensions: ["png", "jpg", "jpeg", "heic", "webp"],
-            })
-            if picked is .Ok(.Some(paths)) && !paths.is_empty() { change(mut s, CastAsk { picture: .Some(paths[0].clone()) }) }
-        },
         .Quit => {
             if s.recording {
                 if !s.quit_after_capture {
@@ -1465,6 +1455,21 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
                     }
                 } else { set_field(mut s, .Picture, paths[0]) }
             }
+        },
+        .Member(ix) => {
+            s.member = if s.member == .Some(ix) { .None } else { .Some(ix) }
+            s.reveal = s.member.is_some()
+            s.hist.tag = ""
+            s.typing = .None
+            s.writing = .None
+        },
+        .Cast(ask) => change(mut s, ask),
+        .PickFace => if s.open_member() is .Some(ix) {
+            let picked = try ui.desktop.Host.open_files(ui.desktop.OpenFileOptions {
+                title: .Some("Choose a picture of ${s.p.cast[ix].name}"), prompt: .Some("Choose"), allows_multiple: false,
+                allowed_extensions: ["png", "jpg", "jpeg", "heic", "webp"],
+            })
+            if picked is .Ok(.Some(paths)) && !paths.is_empty() { change(mut s, CastAsk { picture: .Some(paths[0].clone()) }) }
         },
         .Set { field, text } => set_field(mut s, field, text),
         .Volume(v) => set_volume(mut s, v),
@@ -1677,6 +1682,18 @@ pub fn strip_json(s: Studio) -> str {
     std.json.encode(Strip { w, h: TRACKS_H, scale: s.scale, bg: PANEL, items })
 }
 
+/// Scrolls the panel until all of the open member of the cast is in it, or at least the top. Without one it goes
+/// back to its beginning. True when it moved.
+priv fn show_member(s: Studio, mut scene: ui.Scene<StudioMsg>, now: u64) -> bool {
+    let .Some(ix) = s.open_member() else { return scene.eph.scroll_by(fields_id(), -scene.scroll_of(fields_id()), 0.0, now) }
+    let .Some(panel) = scene.rect_of(fields_id()) else { return false }
+    let .Some(top) = scene.rect_of(fields_id().index(ix)) else { return false }
+    let .Some(end) = scene.rect_of(fields_id().child("out")) else { return false }
+    let hidden = std.f32.max(0.0, end.y + end.h + 12.0 - panel.y - panel.h)
+    let by = std.f32.min(top.y - panel.y - 8.0, hidden)
+    by.abs() > 0.5 && scene.eph.scroll_by(fields_id(), by, scene.scroll_of(fields_id()) + hidden, now)
+}
+
 priv fn paint_strip(mut s: Studio) needs { Av } {
     if s.host == 0 { return }
     let strip = strip_json(s)
@@ -1860,6 +1877,8 @@ pub fn run_desktop_app(work_root: str, repo_root: str) -> u8 needs { ui.WindowHo
                             defer r.restore_slot(slot, move lw)
                             let at: Option<ui.Rect> = if s.writing is .Some(f) { lw.session.scene.rect_of(prompt_id(f)) } else { .None }
                             sync_text(mut s, at)
+                            if s.reveal && show_member(s, mut lw.session.scene, r.now_ns()) { r.sh.at("reveal", s.now, .Wake) }
+                            s.reveal = false
                             // A click on an empty spot takes the keyboard away from everything.
                             let held = !lw.session.scene.eph.focus.is_none()
                             if s.held && !held && !s.home && s.sheet is .None { r.sh.at("adrift", s.now, .Adrift) }
@@ -2121,32 +2140,55 @@ test "somebody new gets a name when it is finished, everywhere and in one step" 
     }
 }
 
+test "an opened member of the cast comes into sight" {
+    let s = studio_fixture()
+    s.panel = .Style
+    for name in ["Ida", "Pip", "The coast", "Cookie", "Rosa", "Lamp"] { s.p.cast.push(CastMember { name: name.clone() }) }
+    // The last one below the panel, the first one above it.
+    for (ix, scrolled) in [(5u64, 0.0f32), (0u64, 400.0f32)] {
+        s.member = .Some(ix)
+        let scene = ui.Scene.open<StudioMsg>(2048u64, WIN_W, WIN_H)
+        let _ = scene.step_outline_with(s, mut ui.FakeShell {}, ui.OutlineText {}, draw_studio)
+        let _ = scene.eph.scroll_by(fields_id(), scrolled, 400.0, 0u64)
+        let _ = scene.step_outline_with(s, mut ui.FakeShell {}, ui.OutlineText {}, draw_studio)
+        assert show_member(s, mut scene, 0u64)
+        let _ = scene.step_outline_with(s, mut ui.FakeShell {}, ui.OutlineText {}, draw_studio)
+        let .Some(panel) = scene.rect_of(fields_id()) else { assert false; return }
+        for id in [fields_id().index(ix), member_name_id(), fields_id().child("out")] {
+            let .Some(r) = scene.rect_of(id) else { assert false; return }
+            assert r.y >= panel.y && r.y + r.h <= panel.y + panel.h
+        }
+        assert !show_member(s, mut scene, 0u64)
+        s.member = .None
+        assert show_member(s, mut scene, 0u64) && scene.scroll_of(fields_id()) == 0.0
+    }
+}
+
 test "the cast and what it says can be changed on screen" {
     let s = studio_fixture()
     s.p.shots = [film_clip("a", "Ida")]
     s.panel = .Style
-    let side = ui.Id.root().child("frame").child("window").child("body").child("side")
-    assert on_screen(s, [side.child("fields").child("cast_add").child("person")]) && !on_screen(s, [member_name_id()])
+    assert on_screen(s, [fields_id().child("cast_add").child("person")]) && !on_screen(s, [member_name_id()])
     s.p.cast = [CastMember { name: "Ida" }, CastMember { name: "Lamp", kind: "thing" }]
     s.member = .Some(1)
-    assert on_screen(s, [member_name_id(), prompt_id(.Looks), side.child("fields").child("foot").child("make")])
+    assert on_screen(s, [prompt_id(.Brief), member_name_id(), prompt_id(.Looks), fields_id().child("foot").child("make")])
     set_field(mut s, .Looks, "Red, dented")
     s.member = .Some(0)
     set_field(mut s, .Looks, "A white braid")
     assert s.p.cast.map(|m| m.look.clone()) == ["A white braid", "Red, dented"]
     // A picture of the user's own is not made.
     s.p.cast[0].picture = "/x/reference-1.png"
-    assert !on_screen(s, [side.child("fields").child("foot")])
+    assert !on_screen(s, [fields_id().child("foot")])
 
     select(mut s, "a")
-    assert on_screen(s, [prompt_id(.Dialogue), side.child("fields").child("in").child("Lamp")])
+    assert on_screen(s, [prompt_id(.Prompt), prompt_id(.Dialogue), clip_id().child("in").child("Lamp")])
     set_field(mut s, .InIt, "Lamp")
     set_field(mut s, .InIt, "Ida")
     set_field(mut s, .Dialogue, "Ida: Is anybody there?")
     assert s.p.shots[0].cast == ["Lamp"] && s.written(.Dialogue) == "Ida: Is anybody there?"
-    assert on_screen(s, [side.child("fields").child("off Ida")]) && !on_screen(s, [side.child("fields").child("long")])
+    assert on_screen(s, [clip_id().child("off Ida")]) && !on_screen(s, [clip_id().child("long")])
     s.p.shots[0].duration_ms = 1000
-    assert on_screen(s, [side.child("fields").child("long")])
+    assert on_screen(s, [clip_id().child("long")])
 }
 
 test "a finished clip can be made again, also when it costs nothing" {
@@ -2227,14 +2269,14 @@ test "a style is picked or written, and both are the one the project keeps" {
 
     let body = ui.Id.root().child("frame").child("window").child("body")
     s.panel = .Ideas
-    assert on_screen(s, [body.child("side").child("fields").child("style").child("From the brief"), body.child("side").child("fields").child("words")])
+    assert on_screen(s, [prompt_id(.Brief), prompt_id(.Ask), body.child("side").child("fields").child("style").child("From the brief"), body.child("side").child("fields").child("words")])
     let row = body.child("viewer").child("stage").child("welcome").child("style")
     assert on_screen(new_studio("/nowhere", "/nowhere", Project { id: "e", name: "E" }), [row.child("chips").child("Calm"), row.child("words")])
 }
 
 test "every clip can fade in, and a planned fade keeps its length" {
     let s = studio_fixture()
-    let enter = ui.Id.root().child("frame").child("window").child("body").child("side").child("fields").child("enter")
+    let enter = clip_id().child("enter")
     select(mut s, "shot-01")
     assert on_screen(s, [enter.child("cut"), enter.child("fade")]) && !on_screen(s, [enter.child("punch")]) && !on_screen(s, [enter.child("flash")])
     select(mut s, "shot-03")
