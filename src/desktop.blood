@@ -920,12 +920,26 @@ priv fn start(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move spec: JobSpec,
     }
 }
 
-/// Starts waiting clips, three at a time.
+/// Somebody in this clip is getting their picture in another job. Making it a second time would cost twice and
+/// give two faces, so the clip waits for it.
+priv fn waits_for_cast(s: Studio, id: str) -> bool {
+    let .Some(ix) = find_shot_index(s.p, id) else { return false }
+    let need = missing_cast(s.p, s.p.shots[ix])
+    if need.is_empty() { return false }
+    s.jobs.any(|j| j.project == s.p.id && (need.any(|n| j.target == "$CAST_JOB$n")
+        || (if find_shot_index(s.p, j.target) is .Some(at) { missing_cast(s.p, s.p.shots[at]).any(|n| need.contains(n)) } else { false })))
+}
+
+/// Starts what waits, three at a time.
 priv fn run_queue(mut s: Studio, mut pool: Vec<std.sys.IoChild>) needs { std.sys.Env, std.sys.Process } {
-    while !s.queue.is_empty() && s.jobs.count(|j| j.kind == "shot" || j.kind == "audio") < 3 {
-        let id = s.queue.try_remove(0) ?? ""
+    while s.jobs.count(|j| j.kind == "shot" || j.kind == "audio" || j.kind == "cast") < 3 {
+        let .Some(next) = s.queue.find_index(|q| !waits_for_cast(s, q)) else { return }
+        let id = s.queue.try_remove(next) ?? ""
         let p = s.p.clone()
-        if find_shot_index(p, id) is .Some(ix) {
+        if id.starts_with(CAST_JOB) {
+            let name = id[CAST_JOB.len()..id.len()].clone()
+            start(mut s, mut pool, JobSpec { kind: "cast", project: move p, target: id }, name, 0)
+        } else if find_shot_index(p, id) is .Some(ix) {
             let sh = p.shots[ix].clone()
             start(mut s, mut pool, JobSpec { kind: "shot", project: move p, target: id }, sh.name, 0)
         } else if find_audio_index(p, id) is .Some(ix) {
@@ -943,12 +957,13 @@ priv fn want(mut s: Studio, id: str) {
         if wordless(c.kind, c.prompt) { return ask_words(mut s, id, c.kind) }
         if c.kind == "gemini_image" { provider = s.p.provider.images.clone() }
         if c.kind == "gemini_veo" {
-            let (id, model) = video_route(s.p.provider, !c.image_path.is_empty())
+            let (id, model) = video_route(s.p.provider, has_still(s.p, c) || !c.image_path.is_empty())
             provider = id
             if provider == "zen" && (try zen_video_seconds(model, c.duration_ms)) is .Err(e) {
                 say(mut s, e.message, true)
                 return
             }
+            if new_still(s.p, c) && !s.connected(s.p.provider.images) { provider = s.p.provider.images.clone() }
         }
         s.p.shots[ix].last_error = ""
     } else if find_audio_index(s.p, id) is .Some(ix) {
@@ -956,7 +971,7 @@ priv fn want(mut s: Studio, id: str) {
         if wordless(c.track, c.prompt) { return ask_words(mut s, id, c.track) }
         provider = if c.track == "voice" { s.p.provider.voices.clone() } else { "gemini" }
         s.p.audio_clips[ix].last_error = ""
-    }
+    } else if id.starts_with(CAST_JOB) { provider = s.p.provider.images.clone() }
     if !provider.is_empty() && !s.connected(provider) {
         s.sheet = .Settings
         say(mut s, "Add a ${provider_label(provider)} key for this clip.", false)
@@ -991,11 +1006,28 @@ priv fn land(mut s: Studio, j: Job, e: JobEvent) needs { std.sys.Fs, std.sys.Clo
         // The video was closed while this was being made.
         let _: Result<Project, CrimsonError> = try {
             let other = load_project(s.root, j.project)?
+            apply_stills(mut other, e)
             if e.shot is .Some(done) { let _ = apply_shot_media(mut other, done) }
             if e.audio is .Some(done) { let _ = apply_audio_media(mut other, done) }
             save_project(s.root, move other)?
         }
         return
+    }
+    if !e.cast.is_empty() || e.still.is_some() {
+        // Asked for by hand, a new picture also replaces one that still fits.
+        if j.kind == "cast" && e.cast.len() == 1 && find_member(s.p, e.cast[0].name) is .Some(ix) && !needs_picture(s.p.cast[ix]) && !own_picture(s.p.cast[ix]) {
+            s.hist.mark(s.p, s.sel, "")
+            s.p.cast[ix].picture = e.cast[0].picture.clone()
+            s.p.cast[ix].key = e.cast[0].key.clone()
+        }
+        apply_stills(mut s.p, e)
+        s.hist.keep_stills(e)
+        if s.gesture is .Some(g) {
+            let base = g.base.clone()
+            base.cast = s.p.cast.clone()
+            apply_stills(mut base, e)
+            set_base(mut s, move base)
+        }
     }
     if e.shot is .Some(done) {
         let .Some(ix) = find_shot_index(s.p, done.id) else { return }
@@ -1030,7 +1062,7 @@ priv fn set_base(mut s: Studio, move base: Project) {
 }
 
 priv fn on_event(mut s: Studio, j: Job, e: JobEvent) needs { std.sys.Fs, std.sys.Clock } {
-    if e.shot.is_some() || e.audio.is_some() { land(mut s, j, e) }
+    if e.shot.is_some() || e.audio.is_some() || e.still.is_some() || !e.cast.is_empty() { land(mut s, j, e) }
     if e.health is .Some(h) { s.health = .Some(h.clone()) }
     if e.exports is .Some(x) && j.project == s.p.id {
         s.p.exports = x.clone()
@@ -1059,6 +1091,15 @@ priv fn on_event(mut s: Studio, j: Job, e: JobEvent) needs { std.sys.Fs, std.sys
         if j.project == s.p.id && find_shot_index(s.p, j.target) is .Some(ix) {
             s.failed.push(shot_render_key(s.p, s.p.shots[ix]))
             s.p.shots[ix].last_error = why.clone()
+            // Pictures come first, so this one's failed. The others that wait for it would fail the same way.
+            if missing_cast(s.p, s.p.shots[ix]).get_cloned(0) is .Some(who) {
+                for id in s.queue.clone() {
+                    let .Some(at) = find_shot_index(s.p, id) else { continue }
+                    if !missing_cast(s.p, s.p.shots[at]).contains(who) { continue }
+                    s.p.shots[at].last_error = why.clone()
+                    if s.queue.find_index(|q| q == id) is .Some(q) { let _ = s.queue.try_remove(q) }
+                }
+            }
             touched(mut s)
         } else if j.project == s.p.id && find_audio_index(s.p, j.target) is .Some(ix) {
             s.p.audio_clips[ix].last_error = why.clone()
@@ -1867,6 +1908,34 @@ test "nothing is paid for without a description" {
 }
 
 /// Whether the window has laid something out under each of these ids.
+priv fn film_clip(id: str, who: str) -> Shot { Shot { id: id.clone(), name: id.clone(), kind: "gemini_veo", prompt: "Walks", cast: [who.clone()] } }
+
+test "nobody in a film gets their picture made twice, and one that fails stops everyone who waits for it" {
+    let s = studio_fixture()
+    s.p.cast = [CastMember { name: "Rosa", look: "a white braid" }, CastMember { name: "Tom", look: "a red beard" }]
+    s.p.shots = [film_clip("a", "Rosa"), film_clip("b", "Rosa"), film_clip("c", "Tom"), film_clip("d", "Tom")]
+    s.hist.mark(s.p, "", "")
+    let a = Job { kind: "shot", project: s.p.id.clone(), target: "a", label: "A" }
+    s.jobs = [a.clone()]
+    s.queue = ["b", "d"]
+    assert waits_for_cast(s, "b") && !waits_for_cast(s, "c")
+    provide { std.sys.Host } {
+        let rosa = CastMember { name: "Rosa", look: "a white braid", picture: "/x/cast-1.png", key: look_key(s.p.cast[0]) }
+        on_event(mut s, a, JobEvent { cast: [rosa.clone()] })
+        assert s.p.cast[0].picture == "/x/cast-1.png" && s.hist.undo[0].p.cast[0].picture == "/x/cast-1.png" && s.hist.undo.len() == 1
+        assert !waits_for_cast(s, "b")
+        // Another take asked for by hand can be undone, and it is another face.
+        let was = shot_render_key(s.p, s.p.shots[0])
+        rosa.picture = "/x/cast-2.png"
+        rosa.key = "${rosa.key}-2"
+        on_event(mut s, Job { kind: "cast", project: s.p.id.clone(), target: "cast:Rosa", label: "Rosa" }, JobEvent { cast: [rosa], done: true })
+        assert s.p.cast[0].picture == "/x/cast-2.png" && s.hist.undo.len() == 2 && shot_render_key(s.p, s.p.shots[0]) != was
+        let c = Job { kind: "shot", project: s.p.id.clone(), target: "c", label: "C" }
+        on_event(mut s, c, JobEvent { error: "The picture of Tom was not made", done: true })
+        assert s.queue == ["b"] && s.p.shots[3].last_error == s.p.shots[2].last_error && s.p.shots[1].last_error.is_empty()
+    }
+}
+
 priv fn on_screen(s: Studio, ids: [ui.Id]) -> bool {
     let scene = ui.Scene.open<StudioMsg>(2048u64, WIN_W, WIN_H)
     let _ = scene.step_outline_with(s, mut ui.FakeShell {}, ui.OutlineText {}, draw_studio)
