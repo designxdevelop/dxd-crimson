@@ -17,7 +17,11 @@ func listen(_ file: String, _ language: String?) async throws -> (String, [[Any]
         throw Problem(words: "This Mac cannot write down \(Locale.current.localizedString(forIdentifier: wanted.identifier) ?? wanted.identifier).")
     }
     let transcriber = SpeechTranscriber(locale: locale, transcriptionOptions: [], reportingOptions: [], attributeOptions: [.audioTimeRange])
-    if let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) { try await request.downloadAndInstall() }
+    // On a new Mac the locale may not be registered yet when the first request checks its download.
+    if await AssetInventory.status(forModules: [transcriber]) != .installed {
+        _ = try await AssetInventory.reserve(locale: locale)
+        if let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) { try await request.downloadAndInstall() }
+    }
     guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber]) else { throw Problem(words: "Speech recognition is not ready on this Mac. Try again in a minute.") }
 
     // The analyzer reads sound files, not films: hand it the sound alone, in the form it likes.

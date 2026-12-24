@@ -126,6 +126,9 @@ Pic composite(const Frame *source, int w, int h, const J *motion, const J *layer
 
 typedef struct { int w, h; uint8_t *px; } Art; // premultiplied sRGB, rows run down
 typedef struct { double x, y; } Point;
+/// A text part's offsets, scale, rotation, opacity and blur, in the units of the Motion editor.
+typedef struct { double x, y, scale, rotation, opacity, blur; } Pose;
+bool animate(const J *animator, int n, double ms, double duration, Pose *out);
 typedef struct Text {
     const char *text, *font, *align;
     double size, weight, tracking, reveal; // canvas pixels, 100-900, share of size, 0-1
@@ -133,10 +136,18 @@ typedef struct Text {
     uint8_t ink[4], highlight[4];
     Box box;                               // to fit into
     Point scale;                           // art pixels per canvas pixel
+    const J *animator;
+    double ms, duration;
+    Box panel;
+    uint8_t background[4];
+    double radius;
+    bool hug;
     bool line;                             // no box: lines as they are, the first with its baseline at box.y
 } Text;
 /// Returns the width of the widest line. Without art nothing is drawn.
 double draw_text(Art *a, const Text *t);
+void text_panel(Art *a, const Text *t, Box box);
+void blur_text(Art *a, const Art *layer, double sigma);
 char *font_path(const char *name, int weight); // the file of a font; NULL when this computer does not have it
 void draw_polygon(Art *a, const Point *p, int n, const uint8_t rgba[4]);
 /// Lines with round ends and corners, `radius` to each side; `counts` says how many points each has.

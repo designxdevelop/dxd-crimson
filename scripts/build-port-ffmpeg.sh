@@ -44,7 +44,10 @@ cp "$work/zlib-build/libz"*.a "$prefix/lib/libz.a"
 # All HEVC exports are Main 10. Use a static library so the host's HEVC package is immaterial.
 # CMake 4 retired the compatibility modes used by the upstream build.
 sed -i -E '/cmake_policy.*(CMP0025|CMP0054).*OLD/d' "$work/x265/source/CMakeLists.txt"
-cmake -S "$work/x265/source" -B "$work/x265-build" -DCMAKE_INSTALL_PREFIX="$prefix" -DCMAKE_INSTALL_LIBDIR=lib \
+# GCC 11 on our Linux baseline can assemble Armv8 code but does not accept -march=armv9-a.
+arch=()
+if [[ $(uname -m) == aarch64 ]]; then arch=(-DENABLE_SVE2=OFF); fi
+cmake -S "$work/x265/source" -B "$work/x265-build" "${arch[@]}" -DCMAKE_INSTALL_PREFIX="$prefix" -DCMAKE_INSTALL_LIBDIR=lib \
   -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DENABLE_SHARED=OFF -DENABLE_CLI=OFF -DHIGH_BIT_DEPTH=ON -DENABLE_LIBNUMA=OFF -DENABLE_HDR10_PLUS=OFF
 cmake --build "$work/x265-build" --target install -j "$jobs"
 

@@ -369,6 +369,7 @@ def verify(home):
     logo = assets / "logo"
     for kind, picture, broken in [("title_card", photo, b"no picture"), ("title_card", photo, None), ("media", photo, b"no picture"),
                                   ("media", photo, photo.read_bytes()[:200]), ("media", jpeg if phone else photo, b"no picture"), ("media", photo, None)]:
+        print("Checking", kind, picture.name, "after", "removal" if broken is None else f"replacement with {len(broken)} bytes", flush=True)
         path = logo.with_suffix(picture.suffix)
         shutil.copyfile(picture, path)
         clip = finish({"kind": kind, "image_path": str(path)})[1]

@@ -1,4 +1,4 @@
-"""Every test of the Mac app, two at a time, in the folder it is called from."""
+"""Run the media round trips alone, then the rest of the Mac suites two at a time."""
 import os, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 env = {**os.environ, "PATH": os.path.expanduser("~/.blood/bin:") + os.environ["PATH"], "NODE_PATH": "/tmp/jsdom/node_modules",
@@ -7,7 +7,7 @@ tests = {"color": ["python3", "tests/test_color.py"], "studio": ["python3", "tes
   "bridges": ["python3", "-m", "unittest", "tests/test_bridges.py", "tests/test_website_motion.py"], "providers": ["python3", "tests/test_providers.py"],
   "transcribe": ["python3", "tests/test_transcribe.py"], "zen_video": ["python3", "tests/test_zen_video.py"], "documents": ["tests/test_documents.sh"],
   "films": ["python3", "tests/test_films.py"], "capture": ["tests/test_capture.sh"], "motion": ["tests/test_motion.sh"], "voice": ["tests/test_voice.sh"], "panels": ["tests/test_panels.sh"],
-  "motion_ui": ["node", "--test", "tests/test_motion_ui.js"], "web_panels": ["node", "--test", "tests/test_web_panels.js"], "over": ["python3", "tests/test_over.py"], "words": ["python3", "tests/test_words.py"]}
+  "pixels": ["python3", "tests/test_motion_pixels.py"], "motion_ui": ["node", "--test", "tests/test_motion_ui.js"], "web_panels": ["node", "--test", "tests/test_web_panels.js"], "over": ["python3", "tests/test_over.py"], "words": ["python3", "tests/test_words.py"]}
 def one(name):
     t = time.time()
     with open(f"/tmp/{name}.txt", "w") as log:
@@ -16,7 +16,8 @@ def one(name):
     said = open(f"/tmp/{name}.txt", errors="replace").read().strip().splitlines()
     print(f"{'ok  ' if code == 0 else 'FAIL'} {name:11} {time.time() - t:5.1f} s  {said[-1][:120] if said else ''}", flush=True)
     return code, name, said
-with ThreadPoolExecutor(2) as pool: done = list(pool.map(one, tests))
+done = [one("color")]
+with ThreadPoolExecutor(2) as pool: done.extend(pool.map(one, (name for name in tests if name != "color")))
 for code, name, said in done:
     if code: print(f"\n===== {name}: {code}", *said[-60:], sep="\n")
 sys.exit(any(code for code, _, _ in done))
