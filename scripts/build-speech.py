@@ -31,8 +31,6 @@ def main():
                  "-DWHISPER_BUILD_SERVER=OFF", "-DGGML_NATIVE=OFF", "-DGGML_OPENMP=OFF", "-DGGML_CCACHE=OFF"]
         if os.name == "nt":
             flags += ["-A", "x64", "-DCMAKE_POLICY_DEFAULT_CMP0091=NEW", "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded"]
-        else:
-            flags += ["-DCMAKE_EXE_LINKER_FLAGS=-static-libstdc++ -static-libgcc"]
         subprocess.run(["cmake", "-S", src, "-B", build, *flags], check=True)
         subprocess.run(["cmake", "--build", build, "--config", "Release", "--target", "whisper-cli", "--parallel", "4"], check=True)
         name = "whisper-cli.exe" if os.name == "nt" else "whisper-cli"

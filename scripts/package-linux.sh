@@ -8,6 +8,9 @@ WGPU="${WGPU_LIB:-/usr/local/lib/libwgpu_native.so}"
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 APP="$STAGE/Crimson"
+for file in bridges/ffmpeg/{ffmpeg,ffprobe,COPYING.txt} bridges/speech/{whisper-cli,whisper-LICENSE.txt}; do
+  test -s "$file" || { echo "Build $file before packaging." >&2; exit 1; }
+done
 mkdir -p "$APP/bin" "$APP/lib" "$APP/share" dist
 
 cp bin/crimson "$APP/bin/crimson"

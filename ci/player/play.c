@@ -62,21 +62,22 @@ uint64_t blood_linux_image(uint64_t host, uint64_t image, const uint8_t *px, uin
 static int fd; static uint64_t last; static int media, ended, pulls;
 
 // ---- The editor: what .Wake and sync_player in src/desktop.blood do ----
-static struct { int64_t head, total; int speed, sent; int64_t seek; bool leads; } ed = { .seek = -1 };
+static struct { int64_t head, total; int speed, sent; int64_t seek; } ed = { .seek = -1 };
 static void ed_wake(void) {
     int before = count;
     last = crimson_av_pull(); pulls++;
     int64_t frame = (int64_t)(last & 0xffffffff); bool end = last >> 33 & 1;
     if (count > before) seen[count - 1].head = (int)frame;
     media += last >> 34 & 1; ended += end;
-    if (ed.leads) {
+    if (ed.speed != 0 && ed.sent == ed.speed) {
         ed.head = frame;
-        if (end || (ed.speed < 0 && frame == 0)) { if (end) { ed.head = ed.total; ed.leads = false; } ed.speed = 0; }
+        if (end || (ed.speed < 0 && frame == 0)) { if (end) ed.head = ed.total; ed.speed = 0; }
     }
 }
 static void ed_draw(void) {
-    if (ed.seek >= 0) { crimson_av_seek((uint64_t)ed.seek); ed.seek = -1; ed.leads = false; }
-    if (ed.speed) ed.leads = true;
+    // sync_player freezes the last playhead position the editor displayed before a pause.
+    if (!ed.speed && ed.sent && ed.seek < 0) ed.seek = ed.head;
+    if (ed.seek >= 0) { crimson_av_seek((uint64_t)ed.seek); ed.seek = -1; }
     if (ed.speed != ed.sent) { crimson_av_play(ed.speed); ed.sent = ed.speed; }
 }
 static void ed_go(int64_t f) { ed.head = f > ed.total ? ed.total : f; ed.seek = ed.head; }

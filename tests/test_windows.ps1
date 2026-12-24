@@ -25,7 +25,6 @@ function Wait-Window($seconds) {
   }
 }
 
-$ffmpeg = Split-Path (Get-Command ffmpeg).Source
 $person = "C:\Users Test\Jörg"
 Remove-Item -Recurse -Force $person -ErrorAction SilentlyContinue
 $env:USERPROFILE = $person
@@ -34,7 +33,7 @@ $env:APPDATA = "$person\AppData\Roaming"
 $env:TEMP = $env:TMP = "$person\AppData\Local\Temp"
 New-Item -ItemType Directory $env:TEMP, $env:APPDATA -Force | Out-Null
 # Nothing else that the computer happens to have.
-$env:Path = "$env:SystemRoot\System32;$env:SystemRoot;$env:SystemRoot\System32\WindowsPowerShell\v1.0;$ffmpeg"
+$env:Path = "$env:SystemRoot\System32;$env:SystemRoot;$env:SystemRoot\System32\WindowsPowerShell\v1.0"
 $app = "$env:LOCALAPPDATA\Programs\Crimson"
 $link = "$([Environment]::GetFolderPath('Programs', 'Create'))\Crimson.lnk"
 $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
@@ -53,7 +52,7 @@ $info = (Get-Item "$app\Crimson.exe").VersionInfo
 Assert 'the program says who it is' ($info.ProductName -eq 'Crimson' -and $info.FileVersion -like "$(Get-Content "$app\share\VERSION")*")
 Get-AuthenticodeSignature "$app\Crimson.exe", "$app\bin\crimson.exe" | Format-Table Status, StatusMessage, SignerCertificate | Out-String
 
-$env:Path += ";$app\bin"
+$env:Path += ";$app\bin;$app\share\bridges\ffmpeg"
 Set-Location $person
 crimson --version
 crimson doctor

@@ -80,7 +80,7 @@ class Window:
 
 def check_sizes(win):
     """The window has to look right by itself, and not only when something else happens."""
-    for w, h in [(1100, 760), (1500, 940), (1240, 700), (1440, 900)]:
+    for w, h in [(1100, 760), (1500, 940), (720, 760), (480, 520), (1240, 700), (1440, 900)]:
         win.size(w, h)
         time.sleep(.7)
         alone = win.look(f"size-{w}x{h}")

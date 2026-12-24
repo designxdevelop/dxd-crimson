@@ -99,6 +99,11 @@ uint64_t crimson_port(const uint8_t *what, size_t what_len, const uint8_t *reque
     const char *account = str(get(q, "account"));
     bool named = *account && !strpbrk(account, "/\\.");
     if (!strcmp(verb, "tools")) configure_tools(str(get(q, "path")), str(get(q, "out")));
+#ifdef _WIN32
+    else if (!strcmp(verb, "terminal")) {
+        if (!terminal(str(get(q, "dir")), get(q, "args"))) reply = copy_str("The terminal did not open.");
+    }
+#endif
     else if (!strcmp(verb, "card")) reply = title_card(get(q, "card"), str(get(q, "out")));
     else if (!strcmp(verb, "photo")) reply = photo_png(str(get(q, "path")), str(get(q, "out")), num(get(q, "most"), 0));
     else if (!strcmp(verb, "font")) reply = font_path(str(get(q, "name")), 700);

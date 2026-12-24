@@ -228,6 +228,8 @@ pub struct Studio {
     pub menu: Option<(f32, f32)> = .None,
 
     pub panel: Panel = .Style,
+    /// Narrow windows share the stage between the viewer and the inspector.
+    pub aside: bool = false,
     pub words: WordsPane,
     pub sheet: Sheet = .None,
     pub tool: str = "",
@@ -315,6 +317,9 @@ priv const MS: u64 = 1_000_000
 /// What lies under the tracks.
 pub const TIMELINE_FOOT: f32 = 8.0
 priv const DAY: u64 = 86_400_000 * MS
+
+pub fn Studio.small(s: Studio) -> bool { s.w < 984.0 }
+pub fn Studio.low(s: Studio) -> bool { s.h < 680.0 }
 
 pub fn new_studio(root: str, repo_root: str, move p: Project) -> Studio {
     let tl = compute_timeline(p)
@@ -574,7 +579,7 @@ pub fn select(mut s: Studio, id: str) {
         s.typing = .None
         s.writing = .None
     }
-    if !id.is_empty() { s.panel = .Clip } else if s.panel is .Clip { s.panel = .Style }
+    if !id.is_empty() { s.panel = .Clip } else if s.panel is .Clip { s.panel = .Style; s.aside = false }
 }
 
 /// Puts the playhead on a frame.
@@ -1254,6 +1259,7 @@ priv fn on_event(mut s: Studio, j: Job, e: JobEvent) needs { std.sys.Fs, std.sys
         touched(mut s)
         go(mut s, 0)
         if s.p.shots.len() > 0 { select(mut s, s.p.shots[0].id.clone()) }
+        s.aside = false
         s.zoom = 0.0
     }
     if !e.done || j.kind == "doctor" { return }
@@ -1496,6 +1502,7 @@ priv fn enter(mut s: Studio, move p: Project) needs { std.sys.Fs } {
     go(mut s, 0)
     s.sel = ""
     s.panel = .Style
+    s.aside = false
     if s.p.shots.len() > 0 { select(mut s, s.p.shots[0].id.clone()) }
     // An empty project begins with its description: type or paste right away.
     else if !s.home { s.writing = .Some(.Pitch) }
@@ -1503,7 +1510,7 @@ priv fn enter(mut s: Studio, move p: Project) needs { std.sys.Fs } {
 
 // ---- Messages ------------------------------------------------------------------------------
 
-pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: StudioMsg, mut cmds: ui.Cmds<StudioMsg>) needs { ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, Av, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: StudioMsg, mut cmds: ui.Cmds<StudioMsg>) needs { ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, Av, Port, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     // Typing keeps the keyboard in its field. Anything else hands it back to the timeline, so that
     // Space plays instead of pressing the last button again. A prompt has a keyboard of its own: the
     // timeline waits below it, and a click that leaves the prompt decides alone where the keyboard goes.
@@ -1573,7 +1580,7 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
             if got.update { cmds.send(.CheckUpdate { asked: true }) }
             if std.os.target() is .MacOs && got.menu && !s.home && s.sheet is .None {
                 let spot = Av.spot()
-                let x = (spot / 65_536).to_f32() / 65_535.0 * s.w - HEAD_W
+                let x = (spot / 65_536).to_f32() / 65_535.0 * s.w - rail_w(s) - 1.0 - HEAD_W
                 let y = (spot % 65_536).to_f32() / 65_535.0 * s.h - (s.h - s.tracks_h() - TIMELINE_FOOT)
                 cmds.send(if x >= 0.0 && y >= 0.0 && y < s.tracks_h() { .Menu { x, y } } else { .CloseMenu })
             }
@@ -1632,7 +1639,7 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
         .Menu { x, y } => {
             drop_drag(mut s, false)
             if s.hit(x, y) is .Some((id, _)) { if !s.is_picked(id) { select(mut s, id) } } else { select(mut s, "") }
-            s.menu = .Some((x + HEAD_W, s.h - s.tracks_h() - TIMELINE_FOOT + y))
+            s.menu = .Some((x + rail_w(s) + 1.0 + HEAD_W, s.h - s.tracks_h() - TIMELINE_FOOT + y))
         },
         .CloseMenu => { s.menu = .None },
         .Tall(h) => {
@@ -1677,14 +1684,19 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
             if a is .Lift { if !s.locked() { lift(mut s, s.sel.clone(), .None) } } else { act(mut s, a) }
             if a is .Delete | .DeleteGap | .Cut { for id in gone { if !on_timeline(s.p, id) { stop(mut s, mut pool, id) } } }
         },
-        .Show(panel) => { s.panel = panel; s.writing = .None },
+        .Show(panel) => {
+            s.aside = s.small() && !(s.aside && s.panel == panel)
+            if panel is .Clip && s.sel.is_empty() && s.showing() is .Some(ix) { select(mut s, s.p.shots[ix].id.clone()) }
+            s.panel = panel
+            s.writing = .None
+        },
         .Open(sheet) => {
             s.sheet = if s.sheet == sheet { .None } else { sheet }
             s.writing = .None
             s.line = .None
         },
         .Reach(i) => { s.line = .Some(i) },
-        .Add(kind) => add_clip(mut s, kind),
+        .Add(kind) => { add_clip(mut s, kind); s.aside = s.small() },
         .Import => {
             if s.locked() { return }
             // AVFoundation does not play the last four.
@@ -1792,6 +1804,8 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
     // However the sheet was closed, the key goes with it.
     if !(s.sheet is .Key) { s.secret = Secret {} }
     run_queue(mut s, mut pool)
+    // What has to be filled in next is in the panel.
+    if s.small() && (s.asking || (s.writing is .Some(f) && !(f is .Pitch))) { s.aside = true }
     if !s.home && !background && !in_field && s.sheet is .None {
         let writing: Option<Field> = if std.os.target() is .MacOs { .None } else { s.writing }
         cmds.focus(if s.asking { if s.panel is .Style { member_name_id() } else { address_id() } } else if writing is .Some(f) { prompt_id(f) } else { timeline_id() })
@@ -2232,7 +2246,7 @@ priv fn tell(mut s: Studio) needs { std.sys.Fs, std.sys.Process } {
 }
 
 /// Runs the editor window until it is closed (`Crimson.app` or `crimson app`). It begins with `document`, if there is one.
-pub fn run_desktop_app(work_root: str, repo_root: str, document: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, Av, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+pub fn run_desktop_app(work_root: str, repo_root: str, document: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, Av, Port, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let _ = Av.prepare()
     let r = ui.app.Runner.open<ui.app.Main, StudioMsg>()
     defer r.close()
@@ -2260,7 +2274,7 @@ pub fn run_desktop_app(work_root: str, repo_root: str, document: str) -> u8 need
         r.sh.window_with(ui.app.MAIN, title, ui.app.WindowSpec {
             kind: .Standard {
                 initial_size: ui.app.Size.new(WIN_W, WIN_H),
-                min: .Some(ui.app.Size.new(1080.0, 700.0)),
+                min: .Some(ui.app.Size.new(480.0, 520.0)),
                 toolbar: .Unified { sidebar_w: 0.0 },
             },
         })
@@ -2297,6 +2311,7 @@ pub fn run_desktop_app(work_root: str, repo_root: str, document: str) -> u8 need
             s.w = info.w
             s.h = info.h
             s.scale = info.scale
+            if !s.small() { s.aside = false }
             r.invalidate(ui.app.MAIN)
         }
         let pump = r.begin_pre_shell()
@@ -2365,31 +2380,42 @@ pub fn run_desktop_app(work_root: str, repo_root: str, document: str) -> u8 need
 }
 
 /// Draws the window offscreen into a PNG, for looking at the layout without opening it.
-pub fn run_desktop_headless_render(work_root: str, repo_root: str, out_png: str, panel: str) -> u8 needs { ui.WindowHost, Av, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
-    let sh = ui.Window.open(WIN_W, WIN_H, "Crimson", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
+pub fn run_desktop_headless_render(work_root: str, repo_root: str, out_png: str, panel: str, size: str) -> u8 needs { ui.WindowHost, Av, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let sides = size.split("x")
+    let win_w = if sides.len() == 2 { std.num.parse_f64(sides[0]) ?? 1440.0 } else { 1440.0 }
+    let win_h = if sides.len() == 2 { std.num.parse_f64(sides[1]) ?? 900.0 } else { 900.0 }
+    let (win_w, win_h) = (std.f32.clamp(win_w.to_f32(), 480.0, 3840.0), std.f32.clamp(win_h.to_f32(), 520.0, 2160.0))
+    let sh = ui.Window.open(win_w, win_h, "Crimson", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
     if !sh.is_open() {
         std.sys.Stdio.eprintln("crimson: no offscreen window")
         return 2u8
     }
     defer sh.close()
     let s = home_studio(work_root, repo_root)
+    s.w = win_w
+    s.h = win_h
+    s.inset = if std.os.target() is .MacOs { 80.0 } else { 0.0 }
     attach(mut s, mut sh)
     s.recents = gather_recent(work_root, [])
     s.wall_ms = now_ms()
     if panel == "settings" { s.sheet = .Settings; s.health = .Some(run_doctor()) }
     if panel == "menu" { s.sheet = .Menu }
     if panel == "about" { s.sheet = .About }
-    if panel == "editor" || panel == "style" {
+    if panel == "editor" || panel == "style" || panel == "words" || panel == "clip" || panel == "ideas" {
         let all = list_projects(work_root) ?? []
         if !all.is_empty() && (try load_project(work_root, all[0].id)) is .Ok(p) {
             s.home = false
             enter(mut s, move p)
             if panel == "style" { s.panel = .Style }
+            if panel == "ideas" { s.panel = .Ideas }
+            if panel == "words" { s.panel = .Words }
+            if panel == "clip" && !s.p.shots.is_empty() { select(mut s, s.p.shots[0].id.clone()) }
+            s.aside = s.small() && panel != "editor"
             paint_strip(mut s)
             show_cast(mut s, mut sh)
         }
     }
-    let scene = ui.Scene.open<StudioMsg>(2048u64, WIN_W, WIN_H)
+    let scene = ui.Scene.open<StudioMsg>(2048u64, win_w, win_h)
     scene.prefer(.Instant)
     let kind = scene.step_host_with(s, mut sh, draw_studio)
     let _ = sh.flush_offscreen(scene.slab.v.decl.bytes.view_of(), kind, false)
@@ -2646,7 +2672,7 @@ test "layers that lie over each other are one bar until somebody wants to see th
     drag(mut s, s.x_of(40), y + 4.0)
     assert s.picked().len() == 6 && s.picked().contains("t4")
     drop_drag(mut s, true)
-    let window = ui.Id.root().child("frame").child("window").child("timeline").child("tracks")
+    let window = window_id().child("timeline").child("tracks")
     assert on_screen(s, [window.child("heads").child("over").child("fold")])
     // A click opens it, the arrow in front closes it.
     press(mut s, s.x_of(45), y, ui.Mods {})
@@ -2727,7 +2753,7 @@ test "one click makes everything that is missing, and a world only after the cli
     // The title makes itself, and nobody has said yet what the last picture shows.
     assert s.todo() == ["film", "world", "photo", "music"]
     assert all_price(s, false) == "Make all 4 clips · 75¢" && all_price(s, true) == "Make all 4 · 75¢"
-    let window = ui.Id.root().child("frame").child("window")
+    let window = window_id()
     let body = window.child("body")
     let slate = body.child("viewer").child("stage").child("picture").child("slate")
     assert on_screen(s, [window.child("top").child("all"), slate.child("all"), slate.child("make"), window.child("timeline").child("top").child("tools").child("make")])
@@ -2787,6 +2813,37 @@ test "nobody in a film gets their picture made twice, and one that fails stops e
 }
 
 /// Whether the window has laid something out under each of these ids.
+test "the rail spans the window and leaves the timeline, clock and viewer their full width" {
+    let s = studio_fixture()
+    let rail = ui.Id.root().child("frame").child("editor").child("rail")
+    let win = window_id()
+    for (w, h) in [(1440.0f32, 900.0f32), (1024.0f32, 700.0f32), (720.0f32, 760.0f32), (480.0f32, 520.0f32)] {
+        s.w = w
+        s.h = h
+        for inset in [0.0f32, 80.0f32] {
+            s.inset = inset
+            let scene = ui.Scene.open<StudioMsg>(2048u64, w, h)
+            let _ = scene.step_outline_with(s, mut ui.FakeShell {}, ui.OutlineText {}, draw_studio)
+            let .Some(r) = scene.rect_of(rail) else { assert false; return }
+            assert r.x == 0.0 && r.y == 0.0 && r.h == h && r.w == rail_w(s)
+            for key in ["ideas", "record", "motion", "words", "style"] {
+                let .Some(tile) = scene.rect_of(rail.child(key)) else { assert false; return }
+                assert tile.y >= (if inset > 0.0 { TOP_H } else { 0.0 }) && tile.y + tile.h <= h
+            }
+            let .Some(lanes) = scene.rect_of(timeline_id()) else { assert false; return }
+            assert lanes.x == r.w + 1.0 + HEAD_W && lanes.w == s.track_w()
+            let viewer = win.child("body").child("viewer")
+            let bar = if s.small() { win.child("transport") } else { viewer.child("transport") }
+            let .Some(time) = scene.rect_of(bar.child("time").child("all")) else { assert false; return }
+            let .Some(play) = scene.rect_of(bar.child("play")) else { assert false; return }
+            assert time.x > r.w && time.x + time.w <= play.x && play.x + play.w < w
+            let .Some(pic) = scene.rect_of(viewer.child("stage").child("picture")) else { assert false; return }
+            assert pic.x > r.w && pic.x + pic.w < w && pic.y + pic.h <= time.y
+            if w == 720.0 { assert pic.w > 560.0 }
+        }
+    }
+}
+
 priv fn on_screen(s: Studio, ids: [ui.Id]) -> bool {
     let scene = ui.Scene.open<StudioMsg>(2048u64, WIN_W, WIN_H)
     let _ = scene.step_outline_with(s, mut ui.FakeShell {}, ui.OutlineText {}, draw_studio)
@@ -2882,7 +2939,7 @@ test "the cast and what it says can be changed on screen" {
 
 test "a finished clip can be made again, also when it costs nothing" {
     let s = studio_fixture()
-    let make = ui.Id.root().child("frame").child("window").child("body").child("side").child("foot").child("make")
+    let make = window_id().child("body").child("side").child("foot").child("make")
     s.p.shots[1].video_path = "/b.mp4"
     // A title card makes itself at every change.
     select(mut s, "shot-02")
@@ -3018,7 +3075,7 @@ test "a style is picked or written, and both are the one the project keeps" {
     act(mut s, .Undo)
     assert s.p.style.is_empty()
 
-    let body = ui.Id.root().child("frame").child("window").child("body")
+    let body = window_id().child("body")
     s.panel = .Ideas
     assert on_screen(s, [prompt_id(.Brief), prompt_id(.Ask), body.child("side").child("fields").child("style").child("From the brief"), body.child("side").child("fields").child("words")])
     let row = body.child("viewer").child("stage").child("welcome").child("style")
