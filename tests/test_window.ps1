@@ -11,6 +11,9 @@ Add-Type -Namespace Native -Name User -MemberDefinition @'
 [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr window, System.Text.StringBuilder text, int room);
 [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
 [DllImport("user32.dll")] public static extern void mouse_event(uint what, int x, int y, uint data, IntPtr extra);
+[StructLayout(LayoutKind.Sequential)] public struct Gui { public int size, flags; public IntPtr active, focus, capture, menu, move, caret; public int left, top, right, bottom; }
+[DllImport("user32.dll")] public static extern bool GetGUIThreadInfo(int thread, ref Gui gui);
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SendMessage(IntPtr window, uint what, IntPtr room, System.Text.StringBuilder text);
 '@
 $ui = [System.Windows.Automation.AutomationElement]
 
@@ -23,11 +26,21 @@ function Save-Screen($name) {
 # What is in front: a dialog, when one is open.
 function Get-Front { $t = [Text.StringBuilder]::new(256); [void][Native.User]::GetWindowText([Native.User]::GetForegroundWindow(), $t, 256); "$t" }
 function Get-Title { $app.Refresh(); $app.MainWindowTitle }
-function Wait-For($what, [scriptblock]$so) {
-  foreach ($i in 1..100) { if (& $so) { "ok    $what" | Out-Host; return }; Start-Sleep -Milliseconds 200 }
+function Wait-For($what, [scriptblock]$so, $seconds = 20) {
+  $end = (Get-Date).AddSeconds($seconds)
+  while ((Get-Date) -lt $end) { if (& $so) { "ok    $what" | Out-Host; return }; Start-Sleep -Milliseconds 200 }
   Save-Screen trouble
   throw "not so: $what. In front is '$(Get-Front)'."
 }
+# What the field with the caret says, nothing at all without one.
+function Get-Field {
+  $gui = [Native.User+Gui]::new()
+  $gui.size = [Runtime.InteropServices.Marshal]::SizeOf($gui)
+  if (![Native.User]::GetGUIThreadInfo(0, [ref]$gui) -or $gui.caret -eq 0) { return }
+  $t = [Text.StringBuilder]::new(1024); [void][Native.User]::SendMessage($gui.caret, 13, 1024, $t); "$t"
+}
+# A dialog is ready for a name when the caret is in its field.
+function Wait-Dialog($title) { Wait-For "Windows asks: $title" { (Get-Front) -eq $title -and $null -ne (Get-Field) } }
 function Find($name) { $ui::FromHandle($main).FindFirst('Descendants', [System.Windows.Automation.PropertyCondition]::new($ui::NameProperty, $name)) }
 function Push($name) {
   Wait-For "there is '$name'" { $script:it = Find $name; $it }
@@ -38,6 +51,8 @@ function Push($name) {
 }
 function Send($keys) { [System.Windows.Forms.SendKeys]::SendWait($keys); Start-Sleep -Milliseconds 300 }
 function Write-Text($text) { Send ($text -replace '[+^%~(){}\[\]]', '{$0}') }
+# A dialog empties its field when it has read its folder, so perhaps in the middle of the name.
+function Write-Name($text) { Wait-For "it takes $text" { Send '^a'; Write-Text $text; Start-Sleep 1; (Get-Field) -eq $text } }
 function Start-Crimson {
   $script:app = Start-Process $Program (@('app') + $args) -PassThru -NoNewWindow -RedirectStandardError "$results\app.log"
   $null = $app.Handle # or nobody knows how it ended
@@ -50,10 +65,10 @@ function Wait-End($what) {
 }
 function Get-Key { '{"account":"openai_api_key"}' | & $Program native secret }
 
-$person = "$env:TEMP\Jörg Test"
+# Not USERPROFILE: without the desktop in there, Windows' dialogs complain.
+$person = "$env:PUBLIC\Jörg Test"
 Remove-Item -Recurse -Force $person -ErrorAction SilentlyContinue
 $videos = (New-Item -ItemType Directory "$person\Videos\Crimson").FullName
-$env:USERPROFILE = $person
 $env:LOCALAPPDATA = "$person\AppData\Local"
 $env:CRIMSON_HOME = $videos
 $harvest = "$videos\Ernte im März.crimson"
@@ -67,8 +82,8 @@ Save-Screen about
 Send '{ESC}'
 
 Send '^n'
-Wait-For 'Windows asks for the name of a new project' { (Get-Front) -eq 'New Project' }
-Write-Text 'Ernte im März'
+Wait-Dialog 'New Project'
+Write-Name 'Ernte im März'
 Save-Screen new
 Send '~'
 Wait-For 'it opens, and the window has its name' { (Get-Title) -eq 'Ernte im März - Crimson' }
@@ -80,19 +95,21 @@ foreach ($name in 'Äpfel', 'Birnen') {
   $img.Save("$person\$name.png")
 }
 Send '^i'
-Wait-For 'Windows asks for files' { (Get-Front) -eq 'Add footage, photos or sound' }
-Write-Text $person
+Wait-Dialog 'Add footage, photos or sound'
+Write-Name $person
 Send '~'
-Start-Sleep 1
-Write-Text '"Äpfel.png" "Birnen.png"'
+Start-Sleep 2
+Write-Name '"Äpfel.png" "Birnen.png"'
 Save-Screen import
 Send '~'
 Wait-For 'both are clips now' { $p = Get-Content -Raw "$harvest\projects\*\project.json"; $p -match 'Äpfel' -and $p -match 'Birnen' }
+Wait-For 'both are being made' { Find 'Making 2 clips' }
+Wait-For 'both are made' { !(Find 'Making 2 clips') -and !(Find 'Making 1 clip') } 180
 Save-Screen project
 
 Send '^+s'
-Wait-For 'Windows asks for the name of a copy' { (Get-Front) -eq 'Duplicate Project As' }
-Write-Text 'Zweite Fassung'
+Wait-Dialog 'Duplicate Project As'
+Write-Name 'Zweite Fassung'
 Save-Screen copy
 Send '~'
 Wait-For 'the copy opens' { (Get-Title) -eq 'Zweite Fassung - Crimson' }
@@ -105,12 +122,14 @@ Save-Screen explorer
 $shell.Windows() | ForEach-Object { $_.Quit() }
 
 Push Menu
-Push 'Close Project'
+Push 'Close Project Ctrl+W'
 Wait-For 'the start screen has both' { (Find 'Show Ernte im März in Explorer') -and (Find 'Show Zweite Fassung in Explorer') }
 Save-Screen recent
 Send '^o'
-Wait-For 'Windows asks for a project' { (Get-Front) -eq 'Open Project' }
-Write-Text $harvest
+Wait-Dialog 'Open Project'
+Write-Name $harvest
+Send '~' # goes into the folder
+Start-Sleep 2
 Save-Screen open
 Send '~'
 Wait-For 'the first one opens again' { (Get-Title) -eq 'Ernte im März - Crimson' }
@@ -132,11 +151,19 @@ Push 'Manage'
 Push 'Forget saved key'
 Wait-For 'it is forgotten' { !(Get-Key) }
 Send '{ESC}'
-Send '^q'
-Wait-End 'it quits'
+
+Push Menu
+Push 'About Crimson'
+Push 'Source code'
+Wait-For 'its link opens in the browser' { $script:browser = Get-CimInstance Win32_Process | Where-Object { $_.Name -ne 'rundll32.exe' -and $_.CommandLine -like '*github.com/designxdevelop/dxd-crimson*' }; $browser }
+Stop-Process -Id $browser.ProcessId -Force -ErrorAction SilentlyContinue
+[void]$app.CloseMainWindow()
+Wait-End 'its close button closes it'
 
 Start-Crimson "`"$harvest`""
 Wait-For 'a command opens it with a project' { (Get-Title) -eq 'Ernte im März - Crimson' }
-[void]$app.CloseMainWindow()
-Wait-End 'its close button closes it'
-Remove-Item -Recurse -Force $person
+Push Menu
+Send '^q'
+Wait-End 'it quits'
+# FFmpeg still finishes the clip it is making.
+Wait-For 'nothing is left of it' { Remove-Item -Recurse -Force $person -ErrorAction SilentlyContinue; !(Test-Path $person) } 120

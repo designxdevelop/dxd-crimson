@@ -1,7 +1,7 @@
-"""Make films with a cast against a local double of Gemini and count what would have been paid for.
+"""Make films with a cast, and worlds, against local doubles of Gemini and Baku. Counts what would have been paid for.
 
-Run with python3 tests/test_films.py. No Crimson app, network request or Keychain lookup: a temporary copy of
-the program calls this file instead of curl. Needs ffmpeg.
+Run with python3 tests/test_films.py. No Crimson app, network request, Keychain lookup or Blender: a temporary copy of
+the program calls this file instead of curl and ba. Needs ffmpeg.
 """
 import base64
 from concurrent.futures import ThreadPoolExecutor
@@ -94,6 +94,58 @@ def mock_curl(work, args):
     sys.stdout.write(json.dumps(answer) + "\n" + str(status))
 
 
+def mock_baku(work, args):
+    """Baku without a Blender. A list in trouble.json says what goes wrong next: [["render.frame", "INVALID_STATE"], …]"""
+    os.environ["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+    assert args[0] == "--session", args
+    name, start, args = args[1], "--no-start" not in args, [a for a in args[2:] if a != "--no-start"]
+    command, given = args[0], {k[2:]: v for k, v in zip(args[1::2], args[2::2])}
+    scene, trouble = work / f"{name}.session", work / "trouble.json"
+    with (work / "baku.jsonl").open("a") as log:
+        log.write(json.dumps({"do": command, "session": name, **given}) + "\n")
+
+    def wrong(code, message="Something is wrong."):
+        sys.stderr.write(json.dumps({"ok": False, "error": {"code": code, "message": message, "fix_hint": ""}}))
+        sys.exit(1)
+    if command == "session.shutdown":
+        if not scene.exists():
+            wrong("NOT_FOUND")
+        scene.unlink()
+        return sys.stdout.write("{}")
+    if not scene.exists():
+        # The real one starts an empty Blender here when it may, and renders that.
+        assert command == "session.reset" or not start, f"{command} may start an empty Blender"
+        if command != "session.reset":
+            wrong("CONNECTION_ERROR")
+    ahead = json.loads(trouble.read_text()) if trouble.exists() else []
+    if ahead and ahead[0][0] == command:
+        code = ahead.pop(0)[1]
+        trouble.write_text(json.dumps(ahead))
+        if code == "DEATH":
+            scene.unlink()
+            wrong("CONNECTION_ERROR", "daemon closed the socket before responding")
+        if code:
+            wrong(code)
+    if command == "session.reset":
+        scene.write_text(json.dumps(given))
+    size = json.loads(scene.read_text())
+    if command.startswith("render."):
+        assert "built" in size, "Rendered without a scene"
+        picture = work / f"{size['width']}x{size['height']}.png"
+        if not picture.exists():
+            ffmpeg("-f", "lavfi", "-i", f"color=red:s={size['width']}x{size['height']}", "-frames:v", "1", picture)
+    if command == "script.run":
+        assert Path(given["path"]).read_text().startswith("const PARAMS = ")
+        scene.write_text(json.dumps({**size, "built": True}))
+        return sys.stdout.write(json.dumps({"result": {"arrival": 3}}))
+    if command == "render.sequence":
+        for n in range(int(given["frame_start"]), int(given["frame_end"]) + 1):
+            shutil.copyfile(picture, Path(given["out_dir"]) / f"frame_{n:04}.png")
+    elif "path" in given:
+        shutil.copyfile(picture if command == "render.frame" else scene, given["path"])
+    sys.stdout.write("{}")
+
+
 def build(work):
     """A copy of the program that talks to the double. Which test is calling shows in the folder it runs in."""
     blood = shutil.which("blood") or str(Path.home() / ".blood" / "bin" / "blood")
@@ -104,6 +156,9 @@ def build(work):
     double = work / "curl-double"
     double.write_text("#!/bin/sh\nexec " + shlex.join([sys.executable, str(Path(__file__).resolve()), "--mock"]) + ' "$@"\n')
     double.chmod(0o700)
+    baku = work / "baku-double"
+    baku.write_text("#!/bin/sh\nexec " + shlex.join([sys.executable, str(Path(__file__).resolve()), "--baku"]) + ' "$@"\n')
+    baku.chmod(0o700)
     for name, old, new in (("providers", "std.sys.command(curl_bin())", f"std.sys.command({json.dumps(str(double))})"), ("doctor", '"/usr/bin/security"', '"/usr/bin/false"')):
         path = work / f"src/{name}.blood"
         text = path.read_text()
@@ -123,7 +178,7 @@ class Bench:
     def __init__(self, program, work):
         work.mkdir()
         self.program, self.work = program, work
-        self.env = {**clean_env(), **KEYS, "CRIMSON_HOME": str(work / "home"), "CRIMSON_ROOT": str(program)}
+        self.env = {**clean_env(), **KEYS, "CRIMSON_HOME": str(work / "home"), "CRIMSON_ROOT": str(program), "BAKU_BIN": str(program / "baku-double")}
         for name in ("picture.png", "picture.jpg"):
             ffmpeg("-f", "lavfi", "-i", "testsrc=s=1376x768", "-frames:v", "1", work / name)
 
@@ -151,6 +206,14 @@ class Bench:
         log = self.work / "calls.jsonl"
         calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
         log.unlink(missing_ok=True)
+        return calls
+
+    def baku(self, *trouble):
+        """What Baku was asked since the last look, and what it stumbles over next."""
+        log = self.work / "baku.jsonl"
+        calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+        log.unlink(missing_ok=True)
+        (self.work / "trouble.json").write_text(json.dumps(trouble))
         return calls
 
     def refuse(self, words):
@@ -464,6 +527,104 @@ def test_other_picture_models(b):
     assert [c["pictures"] for c in calls] == [0, 0, 2, 1] and calls[2]["url"] == ZEN
 
 
+def frames(calls):
+    return [(int(c["frame_start"]), int(c["frame_end"])) for c in calls if c["do"] == "render.sequence"]
+
+
+def picture_size(path):
+    out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v", "-count_frames", "-show_entries", "stream=width,height,r_frame_rate,nb_read_frames", "-of", "csv=p=0", path],
+                         check=True, capture_output=True, text=True).stdout.strip()
+    return out
+
+
+def test_a_world_gets_finished_whatever_baku_says(b):
+    b.run("init", "w")
+    b.run("canvas", "w", "--fps", "24")
+    b.edit("w", lambda p: p.update(shots=[{"id": "gate", "name": "Gate", "kind": "baku_3d", "template": "world", "prompt": "A gate.", "duration_ms": 500}]))
+    scene = b.work / "gate.js"
+    scene.write_text("return 1;\n")
+    # No place on the graphics card, twice; an error for no reason; a Blender that dies. Nobody has to know.
+    b.baku(["render.frame", "SESSION_CAPACITY"], ["render.frame", "SESSION_CAPACITY"], ["render.frame", "INVALID_STATE"], ["render.frame", ""], ["render.frame", "DEATH"])
+    said = b.run("world", "w", "gate", "--scene", str(scene))
+    assert "Waiting for the graphics card" in said and "Starting Blender again" in said and "has this scene now" in said, said
+    assert [c["do"] for c in b.baku()].count("session.reset") == 2
+    # A scene that is wrong is wrong, and is not tried again.
+    b.baku(["script.run", "SCRIPT_ERROR"])
+    b.run("world", "w", "gate", "--scene", str(scene), ok=False)
+    assert [c["do"] for c in b.baku()].count("script.run") == 1
+
+    b.baku(["render.sequence", ""], ["render.sequence", "SESSION_CAPACITY"], ["render.sequence", "INVALID_STATE"], ["render.sequence", ""], ["render.sequence", "DEATH"])
+    b.run("render", "w", "--shot", "gate")
+    calls = b.baku()
+    assert frames(calls) == [(1, 4), (5, 8), (5, 8), (5, 8), (9, 12), (9, 12), (9, 12), (9, 12)], frames(calls)
+    assert calls[0]["do"] == "session.shutdown", "Somebody else's render of this clip may still be running"
+    clip = b.load("w")["shots"][0]
+    assert picture_size(clip["video_path"]) == "1920,1080,24/1,12" and Path(clip["blend_path"]).exists()
+    renders = b.file("w").parent / "renders"
+    # Only the Blender of the last look stays warm, for the next one.
+    assert not list(renders.glob("*-frames")) and all("-look-" in s.name for s in b.work.glob("*.session")), "Nothing is left lying around"
+
+    # Two Blenders in a row fail at the same picture. That is an error, and what is there is kept for the next time.
+    def longer(p):
+        p["shots"][0]["duration_ms"] = 1000
+    b.edit("w", longer)
+    b.baku(["render.sequence", ""], *[["render.sequence", "INVALID_STATE"]] * 6)
+    b.run("render", "w", "--shot", "gate", ok=False)
+    assert frames(b.baku())[-1] == (5, 8) and len(list(renders.glob("gate-*-frames/frame_*.png"))) == 4
+    b.run("render", "w", "--shot", "gate")
+    assert frames(b.baku())[0] == (4, 7), "It does not start over"
+    assert picture_size(b.load("w")["shots"][0]["video_path"]) == "1920,1080,24/1,24" and not list(renders.glob("*-frames"))
+
+    # Pictures of another scene are of no use, and go.
+    b.edit("w", lambda p: p["shots"][0].update(duration_ms=1500))
+    b.baku(["render.sequence", ""], ["render.sequence", "JOB_CANCELLED"])
+    assert "stopped" in b.run("render", "w", "--shot", "gate", ok=False)
+    assert len(frames(b.baku())) == 2, "What somebody stopped is not started again"
+    b.edit("w", lambda p: p["shots"][0].update(headline="Go on"))
+    b.run("render", "w", "--shot", "gate")
+    assert frames(b.baku())[0] == (1, 4) and not list(renders.glob("*-frames"))
+
+
+def test_a_world_in_4k(b):
+    b.run("init", "big")
+    b.run("canvas", "big", "--size", "4k", "--fps", "60")
+    scene = b.work / "own.js"
+    scene.write_text("return 1;\n")
+    b.edit("big", lambda p: p.update(shots=[{"id": "a", "name": "A", "kind": "baku_3d", "template": "world", "prompt": "A gate.", "duration_ms": 350}]))
+    b.run("world", "big", "a", "--scene", str(scene))
+    b.run("render", "big", "--shot", "a")
+    # 21 pictures of the video are 11 of the world.
+    p = b.load("big")
+    assert picture_size(p["shots"][0]["video_path"]) == "1920,1080,30/1,11", picture_size(p["shots"][0]["video_path"])
+    b.run("render", "big")
+    assert b.load("big")["shots"][0]["video_path"] == p["shots"][0]["video_path"], "It is finished"
+    assert picture_size(b.load("big")["exports"]["master_mp4"]) == "3840,2160,60/1,21"
+    b.edit("big", lambda p: p["shots"][0].update(full_size=True))
+    b.baku()
+    b.run("render", "big")
+    assert frames(b.baku())[-1] == (21, 21) and picture_size(b.load("big")["shots"][0]["video_path"]) == "3840,2160,60/1,21"
+
+
+def test_a_scene_is_paid_for_once(b):
+    b.run("init", "pay")
+    b.edit("pay", lambda p: p.update(shots=[{"id": "a", "name": "A", "kind": "baku_3d", "template": "world", "prompt": "A gate.", "duration_ms": 500}]))
+    (b.work / "answer.json").write_text(json.dumps({"seen": "A gate.", "good": True, "scene": "return 1;"}))
+    # Nobody is asked for a scene while Blender does not answer.
+    b.baku(["session.reset", "INTERNAL_ERROR"])
+    b.run("render", "pay", "--shot", "a", ok=False)
+    assert b.paid() == []
+    # The model writes it and looks at it once, whatever Baku stumbles over.
+    b.baku(["render.frame", "SESSION_CAPACITY"], ["render.frame", "INVALID_STATE"], ["render.frame", "DEATH"], ["render.sequence", "DEATH"])
+    b.run("render", "pay", "--shot", "a")
+    assert kinds(b.paid()) == ["text", "text"] and b.load("pay")["shots"][0]["status"] == "rendered"
+    # And again from the start, when the scene itself brings Blender down: then the model is told to write another one.
+    b.edit("pay", lambda p: p["shots"][0].update(prompt="A tower."))
+    b.baku(["script.run", "DEATH"], ["script.run", "DEATH"])
+    b.run("render", "pay", "--shot", "a")
+    assert kinds(b.paid()) == ["text"] * 3 and b.load("pay")["shots"][0]["status"] == "rendered"
+    assert not list(b.work.glob("*.session"))
+
+
 def main():
     tests = {name[5:].replace("_", " "): test for name, test in globals().items() if name.startswith("test_")}
     with tempfile.TemporaryDirectory(prefix="crimson films ") as name, ThreadPoolExecutor(4) as pool:
@@ -477,10 +638,10 @@ def main():
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["--mock"]:
-        target = Path.cwd()
+    if sys.argv[1:2] in (["--mock"], ["--baku"]):
+        target = Path.cwd() if sys.argv[1] == "--mock" else Path(os.environ["CRIMSON_HOME"]).parent
         try:
-            mock_curl(target, sys.argv[2:])
+            (mock_curl if sys.argv[1] == "--mock" else mock_baku)(target, sys.argv[2:])
         except Exception:
             (target / "failure").write_text(traceback.format_exc())
             sys.exit(2)

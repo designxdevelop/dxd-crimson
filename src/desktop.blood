@@ -54,6 +54,8 @@ pub enum Field {
     Pitch,
     /// Who of the cast is in a clip (a name goes in or out), and what is said in it.
     InIt, Dialogue,
+    /// A world in the video's own size and speed.
+    FullSize,
     /// The open member of the cast.
     MemberName, Looks, MemberVoice,
 }
@@ -105,6 +107,8 @@ pub enum StudioMsg {
     Make(str),
     MakeAll,
     Stop(str),
+    /// Everything that is being made or waits for it.
+    StopAll,
     Document { action: str, path: str },
     Plan,
     Direct,
@@ -481,10 +485,18 @@ pub enum Making {
 
 pub fn Studio.making(s: Studio, id: str) -> Making {
     for j in s.jobs {
-        if j.project == s.p.id && (j.target == id || j.now == id) { return .Running(if j.now.is_empty() { job_progress(j) } else { .None }) }
+        if j.project == s.p.id && (j.target == id || j.now == id) { return .Running(if j.now.is_empty() { job_progress(j) } else { frames_said(j.step) }) }
         if makes_face(s, j, id) { return .Running(.None) }
     }
     if s.queue.any(|q| q == id) { .Waiting } else { .No }
+}
+
+/// What is being done for a clip right now: "Frame 13 of 120, 20 minutes left". An export says whose clip it is first.
+pub fn Studio.step(s: Studio, id: str) -> str {
+    let .Some(at) = s.jobs.find_index(|j| j.project == s.p.id && j.now == id) else { return "" }
+    let name = if find_shot_index(s.p, id) is .Some(ix) { "${s.p.shots[ix].name}: " } else { "" }
+    let step = s.jobs[at].step.clone()
+    if !name.is_empty() && step.starts_with(name) { step[name.len()..step.len()].clone() } else { step }
 }
 
 /// The Director is changing the project on disk, so nothing else may.
@@ -516,13 +528,22 @@ priv fn wordless(kind: str, prompt: str) -> bool {
 /// A clip that cannot be made before somebody says what it is. A world is also said by its scene.
 priv fn unsaid(c: Shot) -> bool { wordless(c.kind, c.prompt) || (is_world(c) && c.prompt.trim().is_empty() && c.script_path.is_empty()) }
 
-/// Everything that is not made, or no longer matches: (clips, what making it costs in cents).
+/// Everything that is not made, or no longer matches, in the order it is made: (clips, what making it costs in cents).
 pub fn Studio.unmade(s: Studio) -> (Vec<str>, u64) {
     let ids: Vec<str> = []
-    for sh in s.p.shots { if shot_needs_render(s.p, sh) && !unsaid(sh) { ids.push(sh.id.clone()) } }
+    for ix in making_order(s.p) {
+        let sh = s.p.shots[ix]
+        if shot_needs_render(s.p, sh) && !unsaid(sh) { ids.push(sh.id.clone()) }
+    }
     for c in s.p.audio_clips { if audio_needs_render(c) && !wordless(c.track, c.prompt) { ids.push(c.id.clone()) } }
     let cents = cents_for(s.p, ids)
     (ids, cents)
+}
+
+/// What "Make all" makes: all of that, without what is on its way or makes itself.
+pub fn Studio.todo(s: Studio) -> Vec<str> {
+    let soon = auto_makes(s)
+    s.unmade().0.filter(|id| s.making(id) is .No && !soon.contains(id))
 }
 
 /// What a field shows: the text being typed, as long as it still stands for the value.
@@ -887,7 +908,7 @@ pub fn set_field(mut s: Studio, field: Field, text: str) {
         return
     }
     // Typing in one field is one undo step; every pick from a list is its own.
-    let pick = field is .Engine | .Look | .Motion | .Entrance | .Voice | .Shape | .Fps | .Style | .InIt
+    let pick = field is .Engine | .Look | .Motion | .Entrance | .Voice | .Shape | .Fps | .Style | .InIt | .FullSize
     s.hist.mark(s.p, s.sel, if pick { "" } else { "$field ${s.sel}" })
     let value = text.clone()
     match field {
@@ -921,6 +942,7 @@ priv fn set_shot_field(mut p: Project, ix: u64, fps: u64, field: Field, text: st
         .Prompt => { p.shots[ix].prompt = text.clone() },
         .Dialogue => { p.shots[ix].dialogue = text.clone() },
         .InIt => if p.shots[ix].cast.find_index(|n| same_name(n, text)) is .Some(at) { let _ = p.shots[ix].cast.try_remove(at) } else { p.shots[ix].cast.push(text.clone()) },
+        .FullSize => { p.shots[ix].full_size = !text.is_empty() },
         .Headline => { p.shots[ix].headline = text.clone() },
         .Sub => { p.shots[ix].subheadline = text.clone() },
         .Engine => { p.shots[ix].kind = text.clone() },
@@ -1059,6 +1081,24 @@ priv fn waits_for_cast(s: Studio, id: str) -> bool {
     s.jobs.any(|j| need.any(|n| makes_face(s, j, "$CAST_JOB$n")))
 }
 
+/// The clip this one opens into or carries on from, as long as there is nothing of it to see.
+priv fn missing_first(s: Studio, id: str) -> Option<u64> {
+    let .Some(ix) = find_shot_index(s.p, id) else { return .None }
+    let .Some(at) = waits_for(s.p, ix) else { return .None }
+    if s.p.shots[at].video_path.is_empty() { .Some(at) } else { .None }
+}
+
+/// That clip is on its way, so this one has to wait.
+priv fn waits_for_clip(s: Studio, id: str) -> bool {
+    let .Some(ix) = find_shot_index(s.p, id) else { return false }
+    let .Some(at) = waits_for(s.p, ix) else { return false }
+    !(s.making(s.p.shots[at].id) is .No)
+}
+
+priv fn comes_first(s: Studio, at: u64) -> str { "Make “${s.p.shots[at].name}” first. This clip leads into it or carries on from it." }
+
+pub fn makes_clip(j: Job) -> bool { j.kind == "shot" || j.kind == "audio" || j.kind == "cast" }
+
 /// Whether a job makes the picture of this member: on its own, or because its clip needs it first.
 priv fn makes_face(s: Studio, j: Job, id: str) -> bool {
     if j.project != s.p.id || !id.starts_with(CAST_JOB) { return false }
@@ -1067,9 +1107,15 @@ priv fn makes_face(s: Studio, j: Job, id: str) -> bool {
 
 /// Starts what waits, three at a time.
 priv fn run_queue(mut s: Studio, mut pool: Vec<std.sys.IoChild>) needs { std.sys.Env, std.sys.Process } {
-    while s.jobs.count(|j| j.kind == "shot" || j.kind == "audio" || j.kind == "cast") < 3 {
-        let .Some(next) = s.queue.find_index(|q| !waits_for_cast(s, q)) else { return }
+    while s.jobs.count(|j| makes_clip(j)) < 3 {
+        let .Some(next) = s.queue.find_index(|q| !waits_for_cast(s, q) && !waits_for_clip(s, q)) else { return }
         let id = s.queue.try_remove(next) ?? ""
+        // It was stopped, or it failed.
+        if missing_first(s, id) is .Some(at) && find_shot_index(s.p, id) is .Some(ix) {
+            s.p.shots[ix].last_error = comes_first(s, at)
+            touched(mut s)
+            continue
+        }
         let p = s.p.clone()
         if id.starts_with(CAST_JOB) {
             let name = id[CAST_JOB.len()..id.len()].clone()
@@ -1090,6 +1136,7 @@ priv fn want(mut s: Studio, id: str) {
     if find_shot_index(s.p, id) is .Some(ix) {
         let c = s.p.shots[ix].clone()
         if unsaid(c) { return ask_words(mut s, id, c.kind) }
+        if missing_first(s, id) is .Some(at) && s.making(s.p.shots[at].id) is .No { return say(mut s, comes_first(s, at), true) }
         if c.kind == "gemini_image" { provider = s.p.provider.images.clone() }
         if c.kind == "gemini_veo" {
             let (id, model) = video_route(s.p.provider, has_still(s.p, c) || !c.image_path.is_empty())
@@ -1266,7 +1313,7 @@ priv fn on_event(mut s: Studio, j: Job, e: JobEvent) needs { std.sys.Fs, std.sys
         say(mut s, first_line(e.log), false)
     } else if j.kind == "plan" {
         let note = if e.plan is .Some(plan) { plan.note.clone() } else { "" }
-        say(mut s, "Here is a storyboard. ${if note.is_empty() { "Change anything, then make the clips. " } else { "" }}${making_costs(s.p)} $note".trim(), false)
+        say(mut s, "Here is a storyboard. ${if note.is_empty() { "Change anything, then choose Make all. " } else { "" }}${making_costs(s.p)} $note".trim(), false)
         s.note_until = s.now + 14_000 * MS
     } else if j.kind == "direct" {
         s.answer = e.log.trim()
@@ -1456,6 +1503,7 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
             save_now(mut s)
             if s.save_at != 0 { return }
             while pool.try_pop() is .Some(c) { c.abort() }
+            for j in s.jobs { end_blender(s.root, j) }
             s.jobs = []
             if !s.update.is_empty() { let _ = swap_update(s.app, s.update) }
             cmds.quit()
@@ -1523,11 +1571,14 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
         .Volume(v) => set_volume(mut s, v),
         // A name that was still being typed has just changed.
         .Make(id) => want(mut s, if id.starts_with(CAST_JOB) && s.open_member() is .Some(ix) { "$CAST_JOB${s.p.cast[ix].name}" } else { id }),
-        .MakeAll => {
-            let (ids, _) = s.unmade()
-            for id in ids { want(mut s, id) }
-        },
+        .MakeAll => for id in s.todo() { want(mut s, id) },
         .Stop(id) => stop(mut s, mut pool, id),
+        .StopAll => {
+            s.queue.clear()
+            let ids: Vec<str> = []
+            for j in s.jobs { if makes_clip(j) { ids.push(j.target.clone()) } }
+            for id in ids { stop(mut s, mut pool, id) }
+        },
         .Document { action, path } => {
             if (try document_action(mut s, action, path, mut cmds)) is .Err(e) { say(mut s, e.message, true) }
         },
@@ -1619,11 +1670,16 @@ priv fn stop(mut s: Studio, mut pool: Vec<std.sys.IoChild>, id: str) needs { std
     if j.kind == "export" {
         if (try project_subdir(s.root, j.project, "exports")) is .Ok(dir) { remove_if_exists(std.path.join(dir, "${j.project}-master.part.mp4")) }
     }
-    // Baku keeps its scene open in a server of its own, outside the job's process group.
-    if j.kind == "shot" && resolve_ba_bin() is .Some(ba) {
-        let _ = try run_cmd(ba, ["--session", bench_name(s.root, j.project, j.target), "session.shutdown"], "", 5)
-    }
+    end_blender(s.root, j)
     if j.kind == "direct" { check_disk(mut s) }
+}
+
+/// Baku keeps its scenes open in servers of their own, outside the job's process group. They would go on rendering.
+priv fn end_blender(root: str, j: Job) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let clip = if j.kind == "shot" { j.target.clone() } else { j.now.clone() }
+    if clip.is_empty() { return }
+    let .Some(ba) = resolve_ba_bin() else { return }
+    for name in [clip.clone(), "look-$clip"] { let _ = try run_cmd(ba, ["--session", bench_name(root, j.project, name), "session.shutdown"], "", 5) }
 }
 
 priv fn plan(mut s: Studio, mut pool: Vec<std.sys.IoChild>) needs { std.sys.Env, std.sys.Process } {
@@ -1694,7 +1750,8 @@ priv fn add_files(mut s: Studio, paths: [str]) needs { std.sys.Env, std.sys.Fs, 
     let last = ""
     for path in paths {
         let .Some(info) = probe_media(path) else {
-            say(mut s, "Crimson cannot read ${std.path.file_name(path) ?? path}", true)
+            let name = std.path.file_name(path) ?? path
+            say(mut s, if resolve_ffmpeg_bin().is_some() { "Crimson cannot read $name" } else { "Crimson needs FFmpeg to read $name. Get it in Settings." }, true)
             continue
         }
         if info.video {
@@ -1917,6 +1974,8 @@ pub fn run_desktop_app(work_root: str, repo_root: str, document: str) -> u8 need
     let _ = Av.prepare()
     let r = ui.app.Runner.open<ui.app.Main, StudioMsg>()
     defer r.close()
+    // On Windows the toolkit takes the window off the screen and then waits for its last picture, which waits for the screen.
+    defer { if std.os.target() is .Windows { let _ = Av.open(0) } }
     let pool = Vec.new_linear<std.sys.IoChild>()
     defer { pool.drain_with({ move c => c.abort() }) }
     let s = home_studio(work_root, repo_root)
@@ -1942,9 +2001,9 @@ pub fn run_desktop_app(work_root: str, repo_root: str, document: str) -> u8 need
                 toolbar: .Unified { sidebar_w: 0.0 },
             },
         })
-        r.sh.on_quit(.Quit)
-        // The window stays until the app may quit: there may be something to finish or to ask. AppKit takes it away at once.
+        // Without this the window is gone before the last change is saved, or before it could ask. AppKit takes it away at once.
         if !(std.os.target() is .MacOs) { r.sh.on_close(.Quit) }
+        r.sh.on_quit(.Quit)
         if s.fd != 0 { r.sh.fd(s.fd.to_i32(), .Wake) }
         if !s.jobs.is_empty() { r.sh.every("jobs", std.time.millis(150), .Tick) }
         if !s.home { r.sh.every("disk", std.time.seconds(2), .CheckDisk) }
@@ -2180,6 +2239,41 @@ test "nothing is paid for without a description" {
     s.p.shots[2].prompt = "A red drop on black glass"
     want(mut s, "shot-03")
     assert s.queue.len() == 1 && all_described(mut s) && s.unmade().1 == 3
+}
+
+test "one click makes everything that is missing, and a world only after the clip it opens into" {
+    let s = studio_fixture()
+    s.p.shots = [
+        Shot { id: "world", name: "Gate", kind: "baku_3d", template: "world", prompt: "A gate in the sea", duration_ms: 4000 },
+        Shot { id: "film", name: "Walk", kind: "gemini_veo", prompt: "She walks", transition: "through", duration_ms: 4000 },
+        Shot { id: "title", name: "Title", kind: "title_card", duration_ms: 1000 },
+        Shot { id: "photo", name: "Photo", kind: "gemini_image", prompt: "A red drop", duration_ms: 1000 },
+        Shot { id: "blank", name: "Blank", kind: "gemini_image", duration_ms: 1000 },
+    ]
+    s.p.audio_clips = [AudioClip { id: "music", track: "music", prompt: "Slow strings", duration_ms: 2000 }]
+    s.tl = compute_timeline(s.p)
+    // The title makes itself, and nobody has said yet what the last picture shows.
+    assert s.todo() == ["film", "world", "photo", "music"]
+    assert all_price(s, false) == "Make all 4 clips · 75¢" && all_price(s, true) == "Make all 4 · 75¢"
+    let window = ui.Id.root().child("frame").child("window")
+    let body = window.child("body")
+    let slate = body.child("viewer").child("stage").child("picture").child("slate")
+    assert on_screen(s, [window.child("top").child("all"), slate.child("all"), slate.child("make"), window.child("timeline").child("tools").child("make")])
+    s.panel = .Ideas
+    assert on_screen(s, [body.child("side").child("fields").child("all")])
+    s.p.provider.images = "zen"
+    assert all_price(s, false) == "Make all 4 clips · 72¢ + Zen"
+
+    want(mut s, "world")
+    assert s.queue.is_empty() && s.note is .Some(n) && n.bad
+    for id in s.todo() { want(mut s, id) }
+    assert s.queue == ["film", "world", "photo", "music"] && s.todo().is_empty() && all_price(s, false).is_empty()
+    assert waits_for_clip(s, "world") && !waits_for_clip(s, "film") && !waits_for_clip(s, "photo")
+    // Stopped or failed, there is still nothing to open into. Made, there is.
+    s.queue = ["world"]
+    assert !waits_for_clip(s, "world") && missing_first(s, "world") == .Some(1)
+    s.p.shots[1].video_path = "/f.mp4"
+    assert missing_first(s, "world").is_none()
 }
 
 priv fn film_clip(id: str, who: str) -> Shot { Shot { id: id.clone(), name: id.clone(), kind: "gemini_veo", prompt: "Walks", cast: [who.clone()] } }

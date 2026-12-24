@@ -920,12 +920,13 @@ export class Stage {
     mesh.from_pydata(verts, [], faces);
     mesh.update();
     const ob = this.link('Spark', mesh, shine('Spark', 90));
-    const so = (f) => Math.max(0, Math.min(1, (f - a) / Math.max(1, b - a))) ** rush;
+    const when = (f) => Math.max(0, Math.min(1, (f - a) / Math.max(1, b - a)));
+    const way = (t) => track(t ** rush);
     // Far away it stays a point of light, not less.
     const wide = (p) => Math.max(size / 2, Math.hypot(...p) * 0.0028);
     const keys = [[], [], [], []];
     for (let f = 1; f <= last; f++) {
-      const p = track(so(f));
+      const p = way(when(f));
       for (let k = 0; k < 3; k++) keys[k].push([f, p[k]]);
       keys[3].push([f, f < a - 1 || f > b ? 0 : wide(p)]);
     }
@@ -936,14 +937,15 @@ export class Stage {
     data.bevel_resolution = 2;
     data.bevel_factor_mapping_start = data.bevel_factor_mapping_end = 'RESOLUTION';
     const line = data.splines.new('POLY');
-    const n = 90;
+    // Equal steps in time, not in length: close together where the light is still slow, so that the tail bends without corners.
+    const n = 240;
     line.points.add(n - 1);
-    for (let i = 0; i < n; i++) { const p = track(i / (n - 1)); line.points[i].co = [...p, 1]; line.points[i].radius = wide(p) * 0.08; }
+    for (let i = 0; i < n; i++) { const p = way(i / (n - 1)); line.points[i].co = [...p, 1]; line.points[i].radius = wide(p) * 0.08; }
     data.materials.append(shine('Spark tail', 9));
     const thread = D.objects.new('Spark tail', data);
     this.scene.collection.objects.link(thread);
     const [heads, ends] = [[], []];
-    for (let f = 1; f <= last; f++) { heads.push([f, so(f)]); ends.push([f, so(f - tail * this.P.fps)]); }
+    for (let f = 1; f <= last; f++) { heads.push([f, when(f)]); ends.push([f, when(f - tail * this.P.fps)]); }
     animate(data, 'bevel_factor_end', null, heads, 'LINEAR');
     animate(data, 'bevel_factor_start', null, ends, 'LINEAR');
     return ob;
