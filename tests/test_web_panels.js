@@ -430,6 +430,35 @@ test('first frames from project assets switch the active video provider without 
   assert.match(app.el('#shot-provider').textContent, /Text to video · Google Gemini/);
 });
 
+test('a film clip is saved with who is in it and what they say, and Render All names the price first', { skip }, async t => {
+  const app = await studio(t, project => {
+    project.cast = [{ name: 'Rosa', kind: 'person' }, { name: 'Tom', kind: 'person' }];
+    Object.assign(project.shots[0], { kind: 'gemini_veo', cast: ['Rosa'], dialogue: 'Rosa: Hello.', volume: 80 });
+  });
+  const { cast, dialogue } = app.el('#shot-form').elements;
+  assert.deepEqual([cast.value, cast.placeholder, dialogue.value], ['Rosa', 'Rosa, Tom', 'Rosa: Hello.']);
+  app.change('#shot-form [name=headline]', 'Letter');
+  app.el('#shot-form').requestSubmit();
+  await app.flush();
+  assert.deepEqual(app.last('/shots/intro').cast, ['Rosa']);
+  app.change('#shot-form [name=cast]', 'Tom, ');
+  assert.equal(cast.value, 'Tom, ', 'Typing goes on');
+  app.change('#shot-form [name=cast]', 'Tom, Rosa');
+  app.change('#shot-form [name=dialogue]', 'Tom: Read it.\nRosa: No.');
+  app.el('#shot-form').requestSubmit();
+  await app.flush();
+  assert.deepEqual([app.project.shots[0].cast, app.project.shots[0].dialogue], [['Tom', 'Rosa'], 'Tom: Read it.\nRosa: No.']);
+
+  app.config.estimate.making = 'Making it costs about $13.02.';
+  let asked = '';
+  app.w.confirm = text => { asked = text; return false; };
+  app.click('#btn-render-all');
+  await app.flush();
+  assert.match(asked, /\$13\.02/);
+  assert.equal(app.calls.some(c => c.url.endsWith('/render-all')), false);
+  assert.equal(app.el('#btn-render-all').disabled, false);
+});
+
 test('browser image import uses only a normalized PNG and the server-owned project path', { skip }, async t => {
   const app = await studio(t, project => {
     project.shots[0].kind = 'gemini_veo';

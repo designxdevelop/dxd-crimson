@@ -1,0 +1,436 @@
+namespace dxd_crimson
+
+// The people, places and things that come back in a film. Each has one picture, and every still and first frame
+// they are in is made with it, so they look the same from the first shot to the last.
+
+pub const CAST_KINDS: [str; 3] = ["person", "place", "thing"]
+
+priv fn same_name(a: str, b: str) -> bool {
+    std.text.lower(a.trim().replace("’", "'")) == std.text.lower(b.trim().replace("’", "'"))
+}
+
+pub fn find_member(p: Project, name: str) -> Option<u64> { p.cast.find_index(|m| same_name(m.name, name)) }
+
+/// Those of `said` who are in the cast, spelled as they are there.
+pub fn in_cast(p: Project, said: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in said { if find_member(p, name) is .Some(ix) && !out.contains(p.cast[ix].name) { out.push(p.cast[ix].name.clone()) } }
+    out
+}
+
+/// The same for names somebody typed or an agent sent: one that nobody has is refused, not left out.
+pub fn cast_from(p: Project, said: Vec<str>) -> Vec<str> fails { CrimsonError } {
+    let names = said.map(|n| n.trim()).filter(|n| !n.is_empty())
+    for name in names { if find_member(p, name).is_none() { fail nobody(p, name) } }
+    in_cast(p, names)
+}
+
+priv fn nobody(p: Project, name: str) -> CrimsonError {
+    let there = if p.cast.is_empty() { "It is empty so far." } else { "There is ${std.text.join(p.cast.map(|m| m.name.clone()), ", ")}." }
+    crimson_err("bad_cast", "$name is not in the cast of this video. $there")
+}
+
+/// Who of the cast is in a clip. Only pictures and film are made with them.
+pub fn cast_of(p: Project, s: Shot) -> Vec<CastMember> {
+    if s.kind != "gemini_image" && s.kind != "gemini_veo" { return [] }
+    let out: Vec<CastMember> = []
+    for name in s.cast { if find_member(p, name) is .Some(ix) { out.push(p.cast[ix].clone()) } }
+    out
+}
+
+// ---- What they say -------------------------------------------------------------------------
+
+/// "Tom: I thought so." in two. A line without a name is all words.
+priv fn speaker(line: str) -> (str, str) {
+    if (try std.text.split_once(line, ": ")) is .Ok(cut) {
+        let (who, said) = (cut.before.trim(), cut.after.trim())
+        // Marks around all of it say nothing. Marks around a part of it do.
+        let bare = std.text.trim_matches(said, "\"“”")
+        let words = if ["\"", "“", "”"].any(|c| bare.contains(c)) { said } else { bare }
+        if !who.is_empty() && !words.is_empty() && who.split_whitespace().len() <= 4 { return (who, words) }
+    }
+    ("", line.trim())
+}
+
+/// The dialogue of a clip as (who, words). A line without a name belongs to the one person in it.
+pub fn spoken(p: Project, s: Shot) -> Vec<(str, str)> {
+    if s.kind != "gemini_veo" { return [] }
+    let people = cast_of(p, s).filter(|m| m.kind == "person")
+    let out: Vec<(str, str)> = []
+    for line in s.dialogue.lines() {
+        if line.trim().is_empty() { continue }
+        let (who, words) = speaker(line)
+        out.push((if who.is_empty() && people.len() == 1 { people[0].name.clone() } else { who }, words))
+    }
+    out
+}
+
+/// What it takes to say it: 0.4 seconds a word, and a second of air.
+pub fn dialogue_ms(dialogue: str) -> u64 {
+    let words: u64 = 0
+    for line in dialogue.lines() { words += speaker(line).1.split_whitespace().len() }
+    if words == 0 { 0 } else { words * 400 + 1000 }
+}
+
+// ---- What was made from what ---------------------------------------------------------------
+
+/// Crimson's own files say what they are in their name, so a picture somebody puts in their place is never taken for one.
+priv fn made_here(path: str, key: str, prefix: str) -> bool {
+    !key.is_empty() && (std.path.file_name(path) ?? "").starts_with(prefix)
+}
+
+pub const PORTRAIT: str = "cast-"
+pub const FIRST_FRAME: str = "first-frame-"
+
+/// The member's picture is the user's own.
+pub fn own_picture(m: CastMember) -> bool { !m.picture.is_empty() && !made_here(m.picture, m.key, PORTRAIT) }
+
+/// The first frame somebody picked for a film clip, which is used as it is.
+pub fn picked_frame(s: Shot) -> str { if made_here(s.image_path, s.image_key, FIRST_FRAME) { "" } else { s.image_path.clone() } }
+
+pub fn look_key(m: CastMember) -> str { "${std.hash.xxh64(std.bytes.of_str("${m.kind}|${m.look}"), 0u64)}" }
+
+/// No picture yet, or one of an older look.
+pub fn needs_picture(m: CastMember) -> bool { !own_picture(m) && (m.picture.is_empty() || !m.key.starts_with(look_key(m))) }
+
+/// What a member looks like now. The first picture of a look changes nothing about it; another take of it, another
+/// look or a picture of the user's own does.
+priv fn face_key(m: CastMember) -> str {
+    let look = look_key(m)
+    if own_picture(m) { "$look+${std.path.file_name(m.picture) ?? ""}" } else if m.key.starts_with(look) { m.key.clone() } else { look }
+}
+
+/// The cast's part of a clip's fingerprints, empty without one.
+pub fn cast_key(p: Project, s: Shot) -> str {
+    let out = ""
+    for m in cast_of(p, s) { out.push("|${face_key(m)}") }
+    out
+}
+
+/// What happens in a clip, with numbers for the names of its cast: a new name makes nothing again.
+pub fn unnamed(s: Shot, text: str) -> str {
+    let out = text.clone()
+    for i in 0..s.cast.len() { out = swap_name(out, s.cast[i], "@$i") }
+    out
+}
+
+pub fn film_key(p: Project, s: Shot) -> str {
+    let out = "${unnamed(s, s.prompt)}|${picked_frame(s)}${cast_key(p, s)}"
+    for (who, words) in spoken(p, s) {
+        // Somebody who is only heard counts with their voice, whatever they look like.
+        let place = if s.cast.find_index(|n| same_name(n, who)) is .Some(i) { "@$i" } else { "" }
+        out.push("|${if find_member(p, who) is .Some(ix) { "$place+${p.cast[ix].voice}" } else { who }}: $words")
+    }
+    out
+}
+
+/// Crimson makes a still for this clip: the picture itself, or the first frame of a film with a cast.
+pub fn has_still(p: Project, s: Shot) -> bool {
+    s.kind == "gemini_image" || (s.kind == "gemini_veo" && picked_frame(s).is_empty() && !cast_of(p, s).is_empty())
+}
+
+/// That still is not there yet, or shows something else.
+pub fn still_due(p: Project, s: Shot) -> bool { has_still(p, s) && (s.image_path.is_empty() || s.image_key != shot_image_key(p, s)) }
+
+/// Making the clip now starts with a new still: it is due, or the clip is finished and this is another take.
+pub fn new_still(p: Project, s: Shot) -> bool { has_still(p, s) && (still_due(p, s) || !shot_needs_render(p, s)) }
+
+/// Who has to get a picture before that still can be made.
+pub fn missing_cast(p: Project, s: Shot) -> Vec<str> {
+    if !new_still(p, s) || !takes_pictures(p.provider) { return [] }
+    cast_of(p, s).filter(|m| needs_picture(m)).map(|m| m.name.clone())
+}
+
+// ---- What the models are told --------------------------------------------------------------
+
+priv fn portrait_prompt(m: CastMember) -> str {
+    let view = if m.kind == "place" { "The place as a wide view from eye level, empty: nobody is there" }
+        else if m.kind == "thing" { "The thing whole and alone, on a plain light gray ground" }
+        else { "Two views of the same character side by side on a plain light gray ground: on the left the whole body from head to feet, standing relaxed and facing us, on the right the face close up with a calm look" }
+    "A reference picture for a film, made to recognize ${m.name} by.\n$view.\n\n${m.name}: ${m.look}\n\nEven, soft light. Photographed, unless the description says it is drawn or animated. No other people or things, no lettering, no captions, no borders."
+}
+
+/// A picture of the user's own may be all there is to say about somebody.
+priv fn introduced(m: CastMember) -> str { if m.look.trim().is_empty() { "- ${m.name}\n" } else { "- ${m.name}: ${m.look}\n" } }
+
+/// A still with members of the cast in it. The words name them, the pictures sent along show them.
+priv fn still_prompt(p: Project, s: Shot) -> str {
+    let out = if s.kind == "gemini_veo" { "The first frame of a film shot, the moment before anything in it moves:" } else { "A picture for a film:" }
+    out.push("\n${image_prompt(p, s)}\n\nIn it:\n")
+    for m in cast_of(p, s) { out.push(introduced(m)) }
+    if takes_pictures(p.provider) {
+        out.push("\nThe reference pictures show what they look like. Keep faces, hair, build, clothes, shapes and colors exactly as they are there. Where a picture and the words differ, the picture is right. A reference may show somebody twice, whole and close up: here everybody is seen once. Take only the looks from the references, not their ground, light or pose.\n")
+    }
+    out.push("\nNobody else, unless the scene says so. One picture that fills the frame, without borders, panels or captions.")
+    out
+}
+
+/// What the film model is told. It sees the first frame but knows nobody by name, so everybody is introduced.
+/// Outside of films the words go as they are.
+pub fn film_prompt(p: Project, s: Shot) -> str {
+    let action = if s.prompt.is_empty() { "${p.brand.name} commercial motion shot: ${s.headline}" } else { s.prompt.clone() }
+    let lines = spoken(p, s)
+    if p.cast.is_empty() && lines.is_empty() { return action }
+    let cast = cast_of(p, s)
+    let out = "One continuous shot from one camera, without a cut."
+    if has_still(p, s) || !picked_frame(s).is_empty() { out.push(" It begins with the attached picture, which is its first frame.") }
+    out.push("\n\n$action\n")
+    if !cast.is_empty() { out.push("\nIn it:\n") }
+    for m in cast { out.push(introduced(m)) }
+    if lines.is_empty() {
+        out.push("\nNobody speaks.\n")
+    } else {
+        out.push("\nThese words are spoken, in this order, in sync with the lips:\n")
+        for (who, words) in lines {
+            let name = if who.is_empty() { "A voice" } else { who.clone() }
+            if find_member(p, who) is .Some(ix) {
+                if !p.cast[ix].voice.trim().is_empty() { name.push(" (voice: ${p.cast[ix].voice.trim()})") }
+                if !cast.any(|m| m.name == p.cast[ix].name) { name.push(", heard but not seen") }
+            }
+            out.push("- $name: \"$words\"\n")
+        }
+        // The clip can end before the film does. Its last words must not.
+        out.push("All of it is said within the first ${seconds_text(std.num.max(s.duration_ms, 1300) - 300)} seconds. Nobody says anything else.\n")
+    }
+    out.push("\nThe only other sound is what would be heard in that place. No music, no subtitles, no lettering added.")
+    out
+}
+
+// ---- Making the pictures -------------------------------------------------------------------
+
+/// A picture for a film, made with pictures of its cast where the model takes any.
+priv fn film_image(c: ProviderConfig, prompt: str, refs: [Reference], format: Format, tmp: str, path: str) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    if c.images == "zen" { return zen_image(c, prompt, refs, "", format, path)? }
+    if c.images == "gemini" { return gemini_generate_image(prompt, refs, c.gemini_image_model, format.aspect, tmp, path)? }
+    project_image(c, prompt, "", format, tmp, path)?
+}
+
+/// Films come in 720p and references are only looked at: the smallest pictures will do.
+priv fn small(aspect: str) -> Format { reshape(Format { width: 1024, height: 576 }, aspect) }
+
+/// Makes a member's picture from their look.
+pub fn make_portrait(root: str, p: Project, m: CastMember) -> (CastMember, str) needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    if m.look.trim().is_empty() { fail crimson_err("no_look", "Say what ${m.name} looks like first.") }
+    ensure_project_dirs(root, p.id)?
+    let stamp = now_ms()
+    let done = m.clone()
+    done.picture = std.path.join(project_subdir(root, p.id, "assets")?, "$PORTRAIT$stamp.png")
+    // The first picture of a look is that look. The next one changes it.
+    done.key = if needs_picture(m) { look_key(m) } else { "${look_key(m)}-$stamp" }
+    let log = try {
+        film_image(p.provider, portrait_prompt(m), [], if m.kind == "place" { small("16:9") } else { Format { width: 1024, height: 768, aspect: "4:3" } }, std.path.join(root, "tmp"), done.picture)?
+    } catch {
+        e => fail crimson_err(e.code, "The picture of ${m.name} was not made: ${e.message}"),
+    }
+    (move done, log)
+}
+
+/// The next picture a clip waits for: of somebody in its cast, then its own still. One paid request at a time, so
+/// that each can be kept before the next one fails. `again` asks for another still of a clip that is finished.
+pub fn next_still(root: str, mut p: Project, ix: u64, mut again: bool) -> Option<JobEvent> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    let s = p.shots[ix].clone()
+    if !has_still(p, s) || (!again && !still_due(p, s) && (std.sys.Fs.exists(s.image_path) ?? false)) { return .None }
+    let cast = cast_of(p, s)
+    let refs: Vec<Reference> = []
+    if takes_pictures(p.provider) {
+        for m in cast {
+            let there = std.sys.Fs.exists(m.picture) ?? false
+            if needs_picture(m) || (!there && !own_picture(m)) {
+                let (done, log) = make_portrait(root, p, m)?
+                if find_member(p, m.name) is .Some(at) { p.cast[at] = done.clone() }
+                return .Some(JobEvent { cast: [done], log })
+            }
+            if !there || !is_within_dir(m.picture, project_dir(root, p.id)?) { fail crimson_err("no_picture", "The picture of ${m.name} is gone. Choose it again.") }
+            let (mime, data) = zen_first_frame(m.picture)?
+            refs.push(Reference { label: "${m.name} (${m.kind}):", mime, data })
+        }
+    }
+    ensure_project_dirs(root, p.id)?
+    let film = s.kind == "gemini_veo"
+    let tmp = std.path.join(root, "tmp")
+    s.image_path = std.path.join(project_subdir(root, p.id, "assets")?, "${if film { FIRST_FRAME } else { "" }}${s.id}-${now_ms()}.png")
+    s.image_key = shot_image_key(p, s)
+    let log = if cast.is_empty() { project_image(p.provider, image_prompt(p, s), "", p.format, tmp, s.image_path)? }
+        else { film_image(p.provider, still_prompt(p, s), refs, if film { small(film_shape(p.provider, p.format.aspect)) } else { p.format.clone() }, tmp, s.image_path)? }
+    if !cast.is_empty() && !takes_pictures(p.provider) { log.push("\nThis picture model only reads: it was told what the cast looks like, but not shown.") }
+    again = false
+    p.shots[ix] = s.clone()
+    .Some(JobEvent { still: .Some(s), log })
+}
+
+// ---- Changing the cast ---------------------------------------------------------------------
+
+/// Replaces a name where it stands as a word of its own: in "Tom's", not in "Tomorrow".
+priv fn swap_name(text: str, from: str, to: str) -> str {
+    if from.trim().is_empty() { return text.clone() }
+    let out = ""
+    let at: u64 = 0
+    while (try text.find_from(from, at)) is .Ok(hit) {
+        let end = hit + from.len()
+        let inside = (hit > 0 && in_word(text, text.floor_char_boundary(hit - 1))) || (end < text.len() && in_word(text, end))
+        out.push(text[at..hit])
+        out.push(if inside { from } else { to })
+        at = end
+    }
+    out.push(text[at..text.len()])
+    out
+}
+
+priv fn in_word(text: str, at: u64) -> bool {
+    let c: u32 = std.text.decode_char(text, at).c
+    // Past ASCII, signs like ’ and … are in these two blocks. The rest are letters.
+    if c >= 128u32 { return !(c < 192u32 || (c >= 0x2000u32 && c < 0x3040u32)) }
+    (c >= 48u32 && c <= 57u32) || (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32)
+}
+
+/// A name that can be given to the member at `ix` (or to a new one). It stands in front of lines and in lists.
+pub fn member_name(p: Project, ix: Option<u64>, name: str) -> str fails { CrimsonError } {
+    let new = name.trim()
+    if new.is_empty() || new.len() > 60 || new.contains(":") || new.contains(",") || new.contains("\n") {
+        fail crimson_err("bad_name", "A name is one short line without a colon or a comma.")
+    }
+    if find_member(p, new) is .Some(other) && ix != .Some(other) { fail crimson_err("bad_name", "There is already a ${p.cast[other].name} in this video.") }
+    new
+}
+
+/// Another name, everywhere it stands: in the cast, in the clips they are in, and in front of their lines.
+pub fn rename_member(mut p: Project, ix: u64, name: str) fails { CrimsonError } {
+    let new = member_name(p, .Some(ix), name)?
+    let old = std.mem.replace(mut p.cast[ix].name, new.clone())
+    for i in 0..p.shots.len() {
+        let s = p.shots[i].clone()
+        if s.cast.any(|n| same_name(n, old)) {
+            s.prompt = swap_name(s.prompt, old, new)
+            s.cast = s.cast.map(|n| if same_name(n, old) { new.clone() } else { n.clone() })
+        }
+        let lines: Vec<str> = s.dialogue.split("\n").map(|line| {
+            let (who, words) = speaker(line)
+            if same_name(who, old) { "$new: $words" } else { line.clone() }
+        })
+        s.dialogue = std.text.join(lines, "\n")
+        replace_shot_at(mut p.shots, i, move s)
+    }
+}
+
+/// Takes somebody out of the cast and of every clip.
+pub fn remove_member(mut p: Project, ix: u64) {
+    let Some(gone) = p.cast.try_remove(ix) else { return }
+    for i in 0..p.shots.len() { p.shots[i].cast = p.shots[i].cast.filter(|n| !same_name(n, gone.name)) }
+}
+
+/// What the command line and agents ask for somebody in the cast. What is left out stays as it is.
+@derive(Eq, std.Json)
+pub struct CastAsk {
+    pub name: str = "",
+    pub rename: Option<str> = .None,
+    pub kind: Option<str> = .None,
+    pub look: Option<str> = .None,
+    pub voice: Option<str> = .None,
+    /// An image file to copy into the project, or "none" to go back to a picture that is made.
+    pub picture: Option<str> = .None,
+    pub make: bool = false,
+    pub remove: bool = false,
+}
+
+/// Changes whoever has the name, or adds them. Saving is the caller's.
+pub fn change_cast(root: str, mut p: Project, ask: CastAsk) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    let ix: u64 = p.cast.len()
+    if find_member(p, ask.name) is .Some(there) { ix = there }
+    if ask.remove {
+        if ix == p.cast.len() { fail nobody(p, ask.name) }
+        remove_member(mut p, ix)
+        return "${ask.name} is out of the cast and out of every clip."
+    }
+    if ix == p.cast.len() { p.cast.push(CastMember { name: member_name(p, .None, ask.name)? }) }
+    if ask.rename is .Some(name) { rename_member(mut p, ix, name)? }
+    let m = p.cast[ix].clone()
+    if ask.kind is .Some(kind) {
+        if !CAST_KINDS.any(|k| k == kind) { fail crimson_err("bad_kind", "Whoever and whatever is in the cast is a person, a place or a thing.") }
+        m.kind = kind.clone()
+    }
+    if ask.look is .Some(look) { m.look = look.trim() }
+    if ask.voice is .Some(voice) { m.voice = voice.trim() }
+    if ask.picture is .Some(file) {
+        ensure_project_dirs(root, p.id)?
+        m.picture = if file.trim().is_empty() || file == "none" { "" } else { import_reference(root, p.id, file, 1024)? }
+        m.key = ""
+    }
+    let log = ""
+    if ask.make { let (done, said) = make_portrait(root, p, m)?; m = done; log = "\n$said" }
+    p.cast[ix] = m
+    "${cast_line(p.cast[ix])}$log"
+}
+
+pub fn cast_line(m: CastMember) -> str {
+    let picture = if own_picture(m) { "own picture" } else if m.picture.is_empty() { "no picture yet" } else if needs_picture(m) { "older picture" } else { "picture" }
+    "${m.name}  [${m.kind}]  [$picture]  ${m.look}${if m.voice.is_empty() { "" } else { "  Voice: ${m.voice}" }}"
+}
+
+priv fn cast_fixture() -> Project {
+    Project {
+        id: "t", name: "T",
+        cast: [
+            CastMember { name: "Rosa", look: "about 70, white braid, yellow raincoat", voice: "low and dry" },
+            CastMember { name: "Tom", look: "about 30, red beard, navy sweater" },
+            CastMember { name: "The bottle", kind: "thing", look: "green glass, cork, a rolled letter inside" },
+        ],
+        shots: [
+            Shot { id: "shot-01", name: "A", kind: "gemini_image", prompt: "Rosa’s hand reaches for the bottle. Rosalind is not here.", cast: ["Rosa", "The bottle"] },
+            Shot { id: "shot-02", name: "B", kind: "gemini_veo", prompt: "Tom reads", cast: ["Tom"], dialogue: "I thought so.\nRosa: Hello, Tom!" },
+            Shot { id: "shot-03", name: "C", kind: "gemini_veo", prompt: "Waves" },
+        ],
+    }
+}
+
+priv fn keys(p: Project) -> Vec<str> { p.shots.map(|s| shot_render_key(p, s)) }
+
+test "a changed look marks exactly the clips with that member, and making pictures marks none" {
+    let p = cast_fixture()
+    let first = keys(p)
+    // The first picture of a look.
+    p.cast[0].picture = "/x/assets/cast-5.png"
+    p.cast[0].key = look_key(p.cast[0])
+    assert !needs_picture(p.cast[0]) && needs_picture(p.cast[1]) && keys(p) == first
+    // Another take of it.
+    p.cast[0].key = "${look_key(p.cast[0])}-7"
+    let take = keys(p)
+    assert !needs_picture(p.cast[0]) && take[0] != first[0] && take[2] == first[2]
+    p.cast[0].look = "about 70, short white hair"
+    assert needs_picture(p.cast[0]) && keys(p)[0] != take[0] && keys(p)[2] == first[2]
+
+    // A picture of the user's own has no key, or an old one that says nothing about it.
+    let q = cast_fixture()
+    q.cast[1].picture = "/x/assets/reference-1.png"
+    q.cast[1].key = "123"
+    assert own_picture(q.cast[1]) && !needs_picture(q.cast[1]) && keys(q)[0] == first[0] && keys(q)[1] != first[1]
+    // Another voice is heard in the clip where they speak, another look is not seen there.
+    let r = cast_fixture()
+    r.cast[0].look = "somebody else"
+    assert keys(r)[1] == first[1]
+    r.cast[0].voice = "bright"
+    assert keys(r)[1] != first[1]
+}
+
+test "a new name goes everywhere and makes nothing again" {
+    let p = cast_fixture()
+    let before = p.shots.map(|s| "${shot_render_key(p, s)} ${shot_image_key(p, s)}")
+    rename_member(mut p, 0, " Marta ")?
+    assert p.shots[0].prompt == "Marta’s hand reaches for the bottle. Rosalind is not here."
+    assert p.shots[0].cast[0] == "Marta" && p.shots[1].dialogue == "I thought so.\nMarta: Hello, Tom!"
+    assert p.shots.map(|s| "${shot_render_key(p, s)} ${shot_image_key(p, s)}") == before
+    for wrong in ["", "tom", "A: B", "A, B"] { assert (try rename_member(mut p, 0, wrong)).is_err() }
+    rename_member(mut p, 0, "MARTA")?
+    remove_member(mut p, 0)
+    assert p.shots[0].cast == ["The bottle"] && p.cast.len() == 2
+}
+
+test "who says what, and how long it takes" {
+    let p = cast_fixture()
+    let lines = spoken(p, p.shots[1])
+    assert lines[0].0 == "Tom" && lines[0].1 == "I thought so." && lines[1].0 == "Rosa" && lines[1].1 == "Hello, Tom!"
+    assert dialogue_ms(p.shots[1].dialogue) == 5 * 400 + 1000 && dialogue_ms("\n") == 0
+    let time = Shot { id: "x", name: "X", kind: "gemini_veo", dialogue: "It’s 10:30." }
+    assert spoken(p, time)[0].0.is_empty() && spoken(p, time)[0].1 == "It’s 10:30."
+    assert film_prompt(p, Shot { duration_ms: 4167, ..p.shots[1] }).contains("within the first 3.9 seconds")
+    assert speaker("Tom: “I thought so.”").1 == "I thought so." && speaker("Tom: “Hello?” That’s all.").1 == "“Hello?” That’s all."
+}

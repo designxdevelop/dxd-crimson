@@ -15,7 +15,17 @@ priv struct BakuParams {
     pub fps: u64,
     pub frames: u64,
     pub samples: u64,
+    /// Where the film set keeps its own files.
+    pub kit: str,
+    /// Small, choppy and quick: a scene may leave out what nobody will see.
+    pub draft: bool,
+    pub clip: Option<BakuClip>,
 }
+
+/// What a world opens into at its end: the next clip as one lossless file, in the size and the speed of the render. Its
+/// first picture belongs to the frame `start` of the world.
+@derive(std.Json)
+pub struct BakuClip { pub path: str, pub start: u64, pub frames: u64 }
 
 priv fn is_within_dir(path: str, allowed_dir: str) -> bool needs { std.sys.Fs } {
     let resolved_p = real_path(path)
@@ -39,12 +49,15 @@ priv fn select_baku_template_file(root: str, repo_root: str, p: Project, shot: S
         }
         return shot.script_path.clone()
     }
+    if is_world(shot) { fail crimson_err("no_scene", "This world has no scene yet. Make the clip, or have the Director build it.") }
     let fname = if shot.template == "title_monolith" || shot.template == "title_card" {
         "title_monolith.js"
     } else if shot.template == "device_showcase" || shot.template == "image_card_3d" {
         "device_showcase.js"
-    } else {
+    } else if shot.template == "product_turntable" || shot.template == "product_hero" || shot.template.is_empty() {
         "product_turntable.js"
+    } else {
+        fail crimson_err("unknown_look", "There is no 3D look called ${shot.template}. Use world, device_showcase, title_monolith or product_turntable.")
     }
     std.path.join(repo_root, "bridges/baku/$fname")
 }
@@ -62,46 +75,52 @@ pub fn font_file(repo_root: str, family: str) -> str needs { std.sys.Process } {
     first_line(out.stdout)
 }
 
-/// Renders a 3D marketing shot using Baku (`ba`) headless Blender 5.3 + Psychoscript.
-/// Returns `(video_or_image_path, saved_blend_path, log)`.
-pub fn baku_render_shot(
-    root: str,
-    repo_root: str,
-    p: Project,
-    shot: Shot,
-    preview: bool,
-    base: str,
-) -> (str, str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
-    let .Some(ba_bin) = resolve_ba_bin() else {
-        fail crimson_err("missing_baku", "Baku CLI (`ba`) not found. Install from https://trybaku.com or set BAKU_BIN")
-    }
-    ensure_project_dirs(root, p.id)?
-    let renders_dir = project_subdir(root, p.id, "renders")?
+/// A Blender that stays warm between calls. Baku knows it by its name and ends it when nobody asks for ten minutes.
+pub struct Bench { pub ba: str, pub session: str, pub dir: str }
 
-    let tpl_path = select_baku_template_file(root, repo_root, p, shot)?
-    let tpl_src = try {
-        std.sys.Fs.read_text(tpl_path)?
-    } catch {
-        std.sys.IoError { .. } => fail crimson_err("missing_template", "failed reading Baku Psychoscript template at $tpl_path"),
-        std.Malformed { .. } => fail crimson_err("invalid_template", "Baku template at $tpl_path is not valid UTF-8"),
+pub fn open_bench(session: str, dir: str) -> Bench needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    let .Some(ba) = resolve_ba_bin() else {
+        fail crimson_err("missing_baku", "3D scenes are made with Baku, which is not installed. Get it from https://trybaku.com or set BAKU_BIN.")
     }
+    Bench { ba, session: session.clone(), dir: dir.clone() }
+}
 
-    let base_w = if p.format.width == 0 { 1920 } else { p.format.width }
-    let base_h = if p.format.height == 0 { 1080 } else { p.format.height }
-    let (w, h): (u64, u64) = if preview {
-        if base_h > base_w { (360, 640) }
-        else if base_w == base_h { (512, 512) }
-        else { (640, 360) }
-    } else {
-        (base_w, base_h)
+/// One command to Baku, and what it answers.
+pub fn Bench.ask(b: Bench, timeout_s: u64, args: [str]) -> std.json.Value needs { std.sys.Process } fails { CrimsonError } {
+    let all: Vec<str> = ["--session", b.session.clone()]
+    for a in args { all.push(a.clone()) }
+    let out = run_cmd(b.ba, all, b.dir, timeout_s)?
+    if exit_code_of(out.status) != 0 { fail baku_error(args[0], out) }
+    try { std.json.Value.parse(out.stdout.trim())? } catch { std.json.Bad { .. } => .Null }
+}
+
+pub fn Bench.close(b: Bench) needs { std.sys.Process } { let _ = try b.ask(15, ["session.shutdown"]) }
+
+/// Baku says in JSON what went wrong, and often what helps. "bad_scene" is the scene's own fault: another scene may work.
+priv fn baku_error(what: str, out: std.sys.Output) -> CrimsonError {
+    let said = if out.stderr.trim().starts_with("{") { out.stderr.trim() } else { out.stdout.trim() }
+    let v = try { std.json.Value.parse(said)? } catch { std.json.Bad { .. } => .Null }
+    let .Some(e) = v.get_view("error") else {
+        let line = first_line(out.stderr).trim()
+        return crimson_err("baku_failed", if line.is_empty() { "Blender did not finish in time ($what)." } else { "Blender: $line" })
     }
-    // A draft is choppy, not short: it has to fill its place on the timeline.
-    let fps = if preview { 8 } else if p.format.fps == 0 { 30 } else { p.format.fps }
-    let dur_ms = if shot.duration_ms == 0 { 3000 } else { shot.duration_ms }
-    let rounded = ms_to_nearest_frame(dur_ms, fps)
-    let frames = if rounded < 2 { 2 } else { rounded }
-    let samples = if preview { 8 } else { 16 }
+    crimson_err(if what == "script.run" && json_text(e, "code") == "SCRIPT_ERROR" { "bad_scene" } else { "baku_failed" }, "${json_text(e, "message")} ${json_text(e, "fix_hint")}".trim())
+}
 
+/// How large and how fine a 3D clip is rendered: (width, height, fps, samples). A draft is choppy, not short: it has to
+/// fill its place on the timeline.
+priv fn render_size(f: Format, world: bool, preview: bool) -> (u64, u64, u64, u64) {
+    let (w, h) = (if f.width == 0 { 1920u64 } else { f.width }, if f.height == 0 { 1080u64 } else { f.height })
+    let fps = if f.fps == 0 { 30u64 } else { f.fps }
+    if !preview { return (w, h, fps, if world { 40 } else { 16 }) }
+    // Pixels in pairs, and the film behind an opening keeps its shape.
+    let small = std.num.max(w, h)
+    (w * 640 / small / 2 * 2, h * 640 / small / 2 * 2, 8, if world { 12 } else { 8 })
+}
+
+/// Sets a scene up in Blender. `source` finds the film set, bridges/baku/stage.js, beside itself.
+pub fn set_scene(b: Bench, repo_root: str, p: Project, shot: Shot, source: str, base: str, size: (u64, u64, u64, u64), frames: u64, draft: bool, clip: Option<BakuClip>) -> std.json.Value needs { std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    let (width, height, fps, samples) = size
     let params = BakuParams {
         headline: shown_headline(p, shot),
         subheadline: shot.subheadline.clone(),
@@ -111,124 +130,99 @@ pub fn baku_render_shot(
         bg_color: p.brand.bg_color.clone(),
         image_path: shot.image_path.clone(),
         font_path: font_file(repo_root, p.brand.font),
-        width: w,
-        height: h,
-        fps,
-        frames,
-        samples,
+        width, height, fps, frames, samples, draft,
+        kit: std.path.join(repo_root, "bridges/baku"),
+        clip: clip.clone(),
     }
-
-    let combined = "const PARAMS = ${std.json.encode(params)};\n\n"
-    combined.push(tpl_src)
-
-    let script_file = "${base}.js"
+    let file = "${base}.js"
+    let stage = std.path.join(std.path.parent(base) ?? "", "stage.js")
     try {
-        std.sys.write_text(script_file, combined)?
-    } catch {
-        e => fail crimson_err("fs_error", "failed writing Baku script $script_file: $e"),
+        std.sys.Fs.copy_file(std.path.join(repo_root, "bridges/baku/stage.js"), stage)?
+        // On the first line of the scene, so that the lines Baku counts are the scene's own.
+        std.sys.write_text(file, "const PARAMS = ${std.json.encode(params)}; $source")?
+    } catch { e => fail crimson_err("fs_error", "Could not write the scene $file: $e") }
+    let _ = b.ask(90, ["session.reset", "--width", "$width", "--height", "$height", "--fps", "$fps", "--samples", "$samples"])?
+    try { b.ask(300, ["script.run", "--path", file.clone()])? } catch {
+        CrimsonError { code, message } => fail crimson_err(code, message.replace(file, "the scene")),
     }
+}
 
-    let session_name = "crimson-${p.id}-${shot.id}"
-    let log = std.bytes.Bytes.new()
-
-    // 1. Reset warm Baku Blender 5.3 session to exact dimensions/fps/samples
-    let reset_out = run_cmd(
-        ba_bin,
-        [
-            "--session", session_name.clone(),
-            "session.reset",
-            "--width", "$w",
-            "--height", "$h",
-            "--fps", "$fps",
-            "--samples", "$samples",
-        ],
-        renders_dir,
-        60,
-    )?
-    if exit_code_of(reset_out.status) != 0 {
-        fail crimson_err("baku_reset_failed", "ba session.reset failed: ${reset_out.stderr}\n${reset_out.stdout}")
+pub fn read_scene(path: str) -> str needs { std.sys.Fs } fails { CrimsonError } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail crimson_err("missing_scene", "The 3D scene $path cannot be read."),
+        std.Malformed { .. } => fail crimson_err("bad_scene", "The 3D scene $path is not text."),
     }
-    log.push_str("[baku reset] ${first_line(reset_out.stdout)}\n")
+}
 
-    // 2. Run Psychoscript template
-    let run_out = run_cmd(
-        ba_bin,
-        ["--session", session_name.clone(), "script.run", "--path", script_file.clone()],
-        renders_dir,
-        120,
-    )?
-    if exit_code_of(run_out.status) != 0 {
-        let _ = try { run_cmd(ba_bin, ["--session", session_name.clone(), "session.shutdown"], renders_dir, 15)? } catch { CrimsonError { .. } => std.sys.Output { status: std.sys.Exit.Code { code: 0u8 }, stdout: "", stderr: "" } }
-        fail crimson_err("baku_script_failed", "ba script.run failed: ${run_out.stderr}\n${run_out.stdout}")
+/// So many pictures at a time, so that nothing runs for an hour without a word.
+priv const CHUNK: u64 = 12
+
+/// Renders a 3D clip with Baku (`ba`), a headless Blender. Returns the video, the .blend and a log.
+pub fn baku_render_shot(
+    root: str,
+    repo_root: str,
+    p: Project,
+    shot: Shot,
+    preview: bool,
+    base: str,
+    say: |str| -> (),
+) -> (str, str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let source = read_scene(select_baku_template_file(root, repo_root, p, shot)?)?
+    let bench = open_bench("crimson-${p.id}-${shot.id}", project_subdir(root, p.id, "renders")?)?
+    defer bench.close()
+    let world = is_world(shot)
+    let (w, h, fps, samples) = render_size(p.format, world, preview)
+    let frames = std.num.max(2u64, ms_to_nearest_frame(if shot.duration_ms == 0 { 3000 } else { shot.duration_ms }, fps))
+
+    let film = "${base}-behind.mkv"
+    defer remove_if_exists(film)
+    let clip: Option<BakuClip> = .None
+    if opens_into(p, shot) is .Some(next) {
+        if next.video_path.is_empty() { fail crimson_err("not_made_yet", "This world opens into “${next.name}”, which is not made yet. Make that clip first.") }
+        let (start, n) = ffmpeg_film_behind(next, w, h, fps, frames, film)?
+        clip = .Some(BakuClip { path: film.clone(), start, frames: n })
     }
-    log.push_str("[baku script] ${first_line(run_out.stdout)}\n")
+    say("Building the scene")
+    let _ = set_scene(bench, repo_root, p, shot, source, base, (w, h, fps, samples), frames, preview, clip)?
+    // For Blender's own window, later.
+    let blend = "${base}.blend"
+    remove_if_exists(blend)
+    let _ = bench.ask(120, ["session.save", "--path", blend.clone()])?
 
-    // 3. Save reusable .blend handoff file (for opening in Blender GUI later!)
-    let blend_out_path = "${base}.blend"
-    remove_if_exists(blend_out_path)
-    let save_out = run_cmd(
-        ba_bin,
-        ["--session", session_name.clone(), "session.save", "--path", blend_out_path.clone()],
-        renders_dir,
-        60,
-    )?
-    if exit_code_of(save_out.status) == 0 {
-        log.push_str("[baku save] $blend_out_path\n")
+    let dir = "${base}-frames"
+    try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail crimson_err("fs_error", "Could not create $dir: $e") }
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    let (from, at) = (now_ms(), 1u64)
+    while at <= frames {
+        let spent = now_ms() - from
+        let left = if at == 1 { "" } else { ", ${about(spent * (frames + 1 - at) / (at - 1))} left" }
+        say("Frame $at of $frames$left")
+        let to = std.num.min(frames, at + CHUNK - 1)
+        let done = bench.ask(1800, ["render.sequence", "--out_dir", dir.clone(), "--frame_start", "$at", "--frame_end", "$to"])?
+        if world && done.get_view("blank_frames") is .Some(_) { fail crimson_err("bad_scene", "Nothing can be seen between frames $at and $to of this world. The camera is probably inside of something.") }
+        at = to + 1
     }
+    say("Putting the frames together")
+    let words = if world && !source.contains("headline") { "${base}-words.png" } else { "" }
+    defer remove_if_exists(words)
+    if !words.is_empty() && !words_layer(repo_root, p, shot, "lower_third", words)? { words = "" }
+    ffmpeg_from_frames(dir, fps, frames, words, w, h, "${base}.mp4")?
+    ("${base}.mp4", blend, "Rendered $frames frames in ${w}x$h with $samples samples, in ${about(now_ms() - from)}.")
+}
 
-    // 4. Render animated sequence directly to MP4 (ba 0.6.1 uses snake_case flags!)
-    let seq_dir = "${base}-frames"
-    try {
-        std.sys.Fs.make_dir_all(seq_dir)?
-    } catch {
-        e => fail crimson_err("fs_error", "failed creating frame output dir $seq_dir: $e"),
-    }
-    let out_mp4 = "${base}.mp4"
-    remove_if_exists(out_mp4)
+/// "40 seconds", "7 minutes"
+priv fn about(ms: u64) -> str {
+    let s = (ms + 500) / 1000
+    if s < 90 { "$s seconds" } else { "${(s + 30) / 60} minutes" }
+}
 
-    let render_out = run_cmd(
-        ba_bin,
-        [
-            "--session", session_name.clone(),
-            "render.sequence",
-            "--out_dir", seq_dir.clone(),
-            "--frame_start", "1",
-            "--frame_end", "$frames",
-            "--encode_mp4", out_mp4.clone(),
-        ],
-        renders_dir,
-        600,
-    )?
-    if exit_code_of(render_out.status) != 0 {
-        // Fallback: render single hero frame PNG and animate smoothly with FFmpeg
-        let hero_png = "${base}-hero.png"
-        remove_if_exists(hero_png)
-        let frame_out = run_cmd(
-            ba_bin,
-            ["--session", session_name.clone(), "render.frame", "--path", hero_png.clone(), "--frame", "1", "--attach", "none"],
-            renders_dir,
-            180,
-        )?
-        if exit_code_of(frame_out.status) != 0 {
-            let _ = try { run_cmd(ba_bin, ["--session", session_name.clone(), "session.shutdown"], renders_dir, 15)? } catch { CrimsonError { .. } => std.sys.Output { status: std.sys.Exit.Code { code: 0u8 }, stdout: "", stderr: "" } }
-            fail crimson_err(
-                "baku_render_failed",
-                "ba render.sequence failed (${render_out.stderr}) and fallback render.frame failed (${frame_out.stderr})",
-            )
-        }
-        let anim_msg = ffmpeg_animate_image(repo_root, p, shot, hero_png, out_mp4)?
-        log.push_str("[baku fallback] sequence failed; rendered hero frame + animated: $anim_msg\n")
-    } else {
-        log.push_str("[baku render] ${first_line(render_out.stdout)}\n")
-    }
-
-    // 5. Shut down Baku session cleanly (`session.shutdown` in ba 0.6.1)
-    let _ = try {
-        run_cmd(ba_bin, ["--session", session_name, "session.shutdown"], renders_dir, 15)?
-    } catch {
-        CrimsonError { .. } => std.sys.Output { status: std.sys.Exit.Code { code: 0u8 }, stdout: "", stderr: "" },
-    }
-
-    let log_str = bytes_to_str_lossy(move log)
-    (out_mp4, blend_out_path, log_str)
+test "Baku's own words come through, and a draft keeps the shape" {
+    let out = std.sys.Output { status: std.sys.Exit.Code { code: 1u8 }, stdout: "", stderr: "{\"error\":{\"code\":\"SCRIPT_ERROR\",\"message\":\"x.js:4:1: s.nothing is not a function.\",\"fix_hint\":\"Look it up.\"}}" }
+    let e = baku_error("script.run", out)
+    assert e.code == "bad_scene" && e.message == "x.js:4:1: s.nothing is not a function. Look it up."
+    assert baku_error("render.frame", out).code == "baku_failed"
+    assert baku_error("render.frame", std.sys.Output { status: std.sys.Exit.Code { code: 1u8 }, stdout: "", stderr: "" }).message.contains("in time")
+    assert render_size(Format {}, true, true) == (640u64, 360u64, 8u64, 12u64)
+    assert render_size(Format { width: 1080, height: 1350, fps: 24 }, true, true).0 == 512 && render_size(Format { fps: 24 }, true, false) == (1920u64, 1080u64, 24u64, 40u64)
+    assert about(40_200) == "40 seconds" && about(400_000) == "7 minutes"
 }

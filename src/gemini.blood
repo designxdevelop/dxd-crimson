@@ -162,7 +162,40 @@ priv fn zen_image_aspect(f: Format) -> str {
     if f.width == f.height { "1:1" } else if f.width > f.height { "16:9" } else { "9:16" }
 }
 
-priv fn zen_image_request(endpoint: str, model: str, prompt: str, f: Format) -> str {
+/// A picture sent along with a request, after the words that say what it shows.
+pub struct Reference {
+    pub label: str,
+    pub mime: str,
+    pub data: str,
+}
+
+priv fn picture_parts(mut w: std.json.Writer, prompt: str, refs: [Reference]) {
+    w.key("parts")
+    w.begin_array()
+    for r in refs {
+        w.begin_object()
+        w.field_str("text", r.label)
+        w.end_object()
+        w.begin_object()
+        w.key("inlineData")
+        w.begin_object()
+        w.field_str("mimeType", r.mime)
+        w.field_str("data", r.data)
+        w.end_object()
+        w.end_object()
+    }
+    w.begin_object()
+    w.field_str("text", prompt)
+    w.end_object()
+    w.end_array()
+}
+
+/// The picture model can look at the cast. The others only read about it.
+pub fn takes_pictures(c: ProviderConfig) -> bool {
+    c.images == "gemini" || (c.images == "zen" && zen_google_endpoint(zen_image_endpoint(c.zen_image_model) ?? ""))
+}
+
+priv fn zen_image_request(endpoint: str, model: str, prompt: str, refs: [Reference], f: Format) -> str {
     let aspect = zen_image_aspect(f)
     let longest = std.num.max(f.width, f.height)
     let tier = if longest > 2048 { "4K" } else if longest > 1024 { "2K" } else { "1K" }
@@ -173,12 +206,7 @@ priv fn zen_image_request(endpoint: str, model: str, prompt: str, f: Format) -> 
         w.begin_array()
         w.begin_object()
         w.field_str("role", "user")
-        w.key("parts")
-        w.begin_array()
-        w.begin_object()
-        w.field_str("text", prompt)
-        w.end_object()
-        w.end_array()
+        picture_parts(mut w, prompt, refs)
         w.end_object()
         w.end_array()
         w.key("generationConfig")
@@ -256,11 +284,11 @@ priv fn save_zen_image(bytes: Vec<u8>, path: str) needs { std.sys.Process, std.s
     }
 }
 
-pub fn zen_image(config: ProviderConfig, prompt: str, model: str, format: Format, path: str) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+pub fn zen_image(config: ProviderConfig, prompt: str, refs: [Reference], model: str, format: Format, path: str) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
     if prompt.trim().is_empty() { fail crimson_err("empty_prompt", "Describe the image first.") }
     let name = if model.trim().is_empty() { config.zen_image_model.clone() } else { model.trim() }
     let endpoint = zen_image_endpoint(name)?
-    let body = zen_image_request(endpoint, name, prompt, format)
+    let body = zen_image_request(endpoint, name, prompt, refs, format)
     let response = zen_post(endpoint, body, 420)?
     save_zen_image(zen_image_bytes(endpoint, response)?, path)?
     "Generated Zen image ($name) -> $path"
@@ -276,6 +304,7 @@ priv fn need_gemini_key() -> str needs { std.sys.Env, std.sys.Process } fails { 
 /// Generates a marketing keyframe/texture/backdrop via Google Gemini Image Gen.
 pub fn gemini_generate_image(
     prompt: str,
+    refs: [Reference],
     model: str,
     aspect: str,
     scratch_dir: str,
@@ -295,12 +324,7 @@ pub fn gemini_generate_image(
     w.key("contents")
     w.begin_array()
     w.begin_object()
-    w.key("parts")
-    w.begin_array()
-    w.begin_object()
-    w.field_str("text", "Create a high-craft commercial visual: ${prompt}")
-    w.end_object()
-    w.end_array()
+    picture_parts(mut w, prompt, refs)
     w.end_object()
     w.end_array()
     w.key("generationConfig")
@@ -398,7 +422,10 @@ pub fn gemini_answer(prompt: str, schema: str, model: str, scratch_dir: str) -> 
     w.field_str("thinking_level", "low")
     w.end_object()
     w.end_object()
-    let answer = gemini_curl_post("${GEMINI_API_BASE}/interactions", api_key, w.finish(), scratch_dir, 240)?
+    let answer = gemini_curl_post("${GEMINI_API_BASE}/interactions", api_key, w.finish(), scratch_dir, 600)?
+    if (try std.json.Value.parse(answer)) is .Ok(v) && json_text(v, "status") == "incomplete" {
+        fail crimson_err("cut_off", "The answer was cut off before its end, so nothing was changed. Ask for a shorter video or fewer clips.")
+    }
     let text = read_text(answer)
     if text.trim().is_empty() || text.contains(api_key) { fail crimson_err("gemini_empty", "Gemini returned no usable answer. Try again.") }
     (text, token_count(answer))
@@ -415,7 +442,7 @@ priv fn token_count(answer: str) -> str {
     "${sum[0]} tokens in, ${sum[1]} out"
 }
 
-priv fn json_text(v: std.json.Value, key: str) -> str {
+fn json_text(v: std.json.Value, key: str) -> str {
     let .Some(field) = v.get_view(key) else { return "" }
     field.as_str() ?? ""
 }
@@ -448,6 +475,9 @@ priv fn gemini_interact(api_key: str, body: str, kind: str, scratch_dir: str, ou
     fail crimson_err("gemini_timeout", "Gemini took longer than five minutes to hand over this $kind")
 }
 
+/// The shape Omni's films come in.
+pub fn gemini_film_shape(aspect: str) -> str { if aspect == "9:16" { "9:16" } else { "16:9" } }
+
 /// Generates a video clip, with sound, from text or from a still that becomes its first frame.
 pub fn gemini_generate_video(
     prompt: str,
@@ -461,7 +491,7 @@ pub fn gemini_generate_video(
     let api_key = need_gemini_key()?
     let m = current_model(model, ProviderConfig {}.gemini_video_model)
     if !valid_provider_model(m) || m.contains(api_key) { fail crimson_err("invalid_model", "Check the Gemini model ID.") }
-    let safe_aspect = if aspect == "9:16" { "9:16" } else { "16:9" }
+    let safe_aspect = gemini_film_shape(aspect)
     // Whole seconds, 3 to 15. The cut trims it to the frame.
     let up = (dur_ms + 999) / 1000
     let secs = if up < 3 { 3 } else if up > 15 { 15 } else { up }
@@ -635,19 +665,19 @@ test "provider Zen images use provider-specific settings and never follow remote
     for name in ["gemini-nano-banana-2.1", "gemini-nano-banana-3"] {
         let endpoint = zen_image_endpoint(name)?
         assert endpoint == "https://opencode.ai/inference/google/v1beta/models/$name:generateContent"
-        let raw = zen_image_request(endpoint, name, prompt, portrait)
+        let raw = zen_image_request(endpoint, name, prompt, [], portrait)
         let request = std.json.Value.parse(raw)?
         assert request.get_view("model").is_none() && request.get_view("contents").is_some()
         assert raw.contains(std.json.encode(prompt))
         assert raw.contains("\"responseModalities\":[\"IMAGE\"]") && raw.contains("\"aspectRatio\":\"9:16\"")
         assert raw.contains("\"imageSize\":\"4K\"")
-        assert zen_image_request(endpoint, name, prompt, landscape).contains("\"imageSize\":\"2K\"")
-        assert zen_image_request(endpoint, name, prompt, Format { width: 768, height: 768, aspect: "1:1" }).contains("\"imageSize\":\"1K\"")
+        assert zen_image_request(endpoint, name, prompt, [], landscape).contains("\"imageSize\":\"2K\"")
+        assert zen_image_request(endpoint, name, prompt, [], Format { width: 768, height: 768, aspect: "1:1" }).contains("\"imageSize\":\"1K\"")
     }
     for (model, endpoint) in [("gpt-image-2.5-sunburst", ZEN_OPENAI_IMAGES), ("grok-imagine-image-2.0", ZEN_XAI_IMAGES),
             ("minimax-h3-image", ZEN_MINIMAX_IMAGES), ("seedream-5.5", ZEN_SEEDREAM_IMAGES)] {
         assert zen_image_endpoint(model)? == endpoint
-        let raw = zen_image_request(endpoint, model, prompt, portrait)
+        let raw = zen_image_request(endpoint, model, prompt, [], portrait)
         let request = std.json.Value.parse(raw)?
         assert api_str(request, "model") == model && api_str(request, "prompt") == prompt
         assert api_count(request, "n") == 1 && !raw.contains("stream")

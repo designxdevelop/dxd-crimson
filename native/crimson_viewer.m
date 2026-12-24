@@ -17,7 +17,7 @@
 + (instancetype)viewerForEdit:(NSDictionary *)edit wake:(void (^)(void))wake {
     BOOL advanced = [edit[@"layers"] count] > 0;
     for (NSDictionary *clip in edit[@"video"]) {
-        if ([clip[@"motion"] isKindOfClass:NSDictionary.class] && [clip[@"motion"] count]) advanced = YES;
+        if (([clip[@"motion"] isKindOfClass:NSDictionary.class] && [clip[@"motion"] count]) || [clip[@"fade_ms"] doubleValue] > 0) advanced = YES;
     }
     if (!advanced) return nil;
     CrimsonViewer *v = [CrimsonViewer new];
@@ -36,10 +36,11 @@
 
 - (CVPixelBufferRef)render:(int64_t)frame CF_RETURNS_RETAINED {
     double fps = MAX(1, [_edit[@"fps"] doubleValue]);
-    for (NSDictionary *clip in _edit[@"video"]) {
-        int64_t start = [clip[@"at"] longLongValue];
-        if (frame < start || frame >= start + [clip[@"len"] longLongValue]) continue;
-        CIImage *result = [_reader picture:clip layers:_edit[@"layers"] size:_size local:(frame - start) * 1000.0 / fps
+    NSArray<NSDictionary *> *clips = _edit[@"video"];
+    for (NSUInteger i = 0; i < clips.count; i++) {
+        int64_t start = [clips[i][@"at"] longLongValue];
+        if (frame < start || frame >= start + [clips[i][@"len"] longLongValue]) continue;
+        CIImage *result = [_reader picture:clips at:i layers:_edit[@"layers"] size:_size local:(frame - start) * 1000.0 / fps
                                     global:frame * 1000.0 / fps hdr:NO alpha:NO graphicsOnly:NO];
         if (!result || !CrimsonContext()) return NULL;
         CVPixelBufferRef pb = NULL;

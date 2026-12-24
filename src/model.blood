@@ -33,6 +33,14 @@ pub struct Brand {
     pub font: str = "",
 }
 
+/// Nobody has said yet whose video this is: the name is still the placeholder.
+pub fn nameless(b: Brand) -> bool { b.name.trim().is_empty() || b.name == Brand {}.name }
+
+/// The brand as whoever writes a video gets to see it, without the words of the placeholder.
+pub fn said_brand(b: Brand) -> Brand {
+    if nameless(b) { Brand { name: "", tagline: "", ..b.clone() } } else { b.clone() }
+}
+
 @derive(std.Json, std.Eq)
 pub struct Format {
     pub width: u64 = 1920,
@@ -112,6 +120,25 @@ pub struct Shot {
     pub render_key: str = "",
     /// Fingerprint of the prompt an AI image was made from. The image costs money, the move over it does not.
     pub image_key: str = "",
+    /// Who of the project's cast is in it, by name.
+    pub cast: Vec<str> = [],
+    /// What is said in a film clip, one line per speaker: "Tom: I thought so."
+    pub dialogue: str = "",
+}
+
+/// Somebody or something that comes back in a film and has to look the same every time.
+@derive(std.Json, std.Eq)
+pub struct CastMember {
+    pub name: str,
+    /// One of CAST_KINDS.
+    pub kind: str = "person",
+    /// What never changes: age, build, face, hair, clothes, colors, materials.
+    pub look: str = "",
+    /// How they sound when they speak.
+    pub voice: str = "",
+    pub picture: str = "",
+    /// Fingerprint of the look the picture was made from. A picture of the user's own has none.
+    pub key: str = "",
 }
 
 /// A clip on the voice or music track, placed in milliseconds on the timeline.
@@ -161,9 +188,12 @@ pub struct Project {
     pub id: str,
     pub name: str,
     pub brief: str = "",
+    /// How the video feels: one of STYLES, or the user's own words. Empty follows the brief, or the lot when the brief does not say.
+    pub style: str = "",
     pub brand: Brand = Brand {},
     pub format: Format = Format {},
     pub provider: ProviderConfig = ProviderConfig {},
+    pub cast: Vec<CastMember> = [],
     /// Older projects kept one music file here; loading moves it onto the music track.
     pub audio_track: str = "",
     pub shots: Vec<Shot> = [],
@@ -290,7 +320,7 @@ pub fn image_prompt(p: Project, s: Shot) -> str {
 }
 
 pub fn shot_image_key(p: Project, s: Shot) -> str {
-    "${std.hash.xxh64(std.bytes.of_str("${image_prompt(p, s)}|${p.format.aspect}"), 0u64)}"
+    "${std.hash.xxh64(std.bytes.of_str("${unnamed(s, image_prompt(p, s))}|${p.format.aspect}${cast_key(p, s)}"), 0u64)}"
 }
 
 /// The words on a clip are the words that were typed. Only where the lettering is the whole picture
@@ -300,9 +330,9 @@ pub fn shown_headline(p: Project, s: Shot) -> str {
     if s.headline.trim().is_empty() && lettering { p.brand.name.clone() } else { s.headline.clone() }
 }
 
-/// What a title's words do: "still", "slam", "stack", "rows" or "quote".
+/// What a title's words do: "still", "soft", "slam", "stack", "rows" or "quote".
 pub fn title_look(template: str) -> str {
-    for look in ["slam", "stack", "rows", "quote"] {
+    for look in ["soft", "slam", "stack", "rows", "quote"] {
         if template == look || template == "${look}_accent" { return look.clone() }
     }
     "still"
@@ -333,6 +363,23 @@ pub fn entrance(s: Shot) -> str {
     if !footage && (s.transition == "flash" || (s.transition == "punch" && !is_scene(s))) { s.transition.clone() } else { "" }
 }
 
+/// How long a clip comes in over the picture of the clip before it, 0 without a fade. The player and the export
+/// draw it, so it changes nothing about the clip's media and works for footage too.
+pub fn fade_ms(s: Shot) -> u64 {
+    if s.transition != "fade" { return 0 }
+    std.num.min(if s.transition_ms == 0 { 500u64 } else { s.transition_ms }, s.duration_ms / 2)
+}
+
+/// A place to move through: a scene of its own, built on bridges/baku/stage.js and rendered like a photograph.
+pub fn is_world(s: Shot) -> bool { s.kind == "baku_3d" && s.template == "world" }
+
+/// The clip a world opens into at its end: the next one, when that comes in "through" it.
+pub fn opens_into(p: Project, s: Shot) -> Option<Shot> {
+    if !is_world(s) { return .None }
+    let .Some(ix) = find_shot_index(p, s.id) else { return .None }
+    if ix + 1 < p.shots.len() && p.shots[ix + 1].transition == "through" { .Some(p.shots[ix + 1].clone()) } else { .None }
+}
+
 /// "Powered by Blood" never comes without its drop.
 pub fn has_droplet(s: Shot) -> bool {
     std.text.lower(s.subheadline.trim()) == "powered by blood"
@@ -344,17 +391,19 @@ pub fn shot_render_key(p: Project, s: Shot) -> str {
     let f = p.format
     let title = shown_headline(p, s)
     let picture = if s.kind == "gemini_image" {
-        "${s.prompt}|${s.camera_motion}|${s.headline}|${s.subheadline}"
+        "${unnamed(s, s.prompt)}|${s.camera_motion}|${s.headline}|${s.subheadline}${cast_key(p, s)}"
     } else if s.kind == "website" {
         "${s.prompt}|${page_move(s)}|${s.headline}|${s.subheadline}"
     } else if s.kind == "gemini_veo" {
-        "${s.prompt}|${s.image_path}"
+        film_key(p, s)
     } else if s.kind == "media" {
         "${s.image_path}|${s.camera_motion}|${s.headline}|${s.subheadline}"
     } else if s.kind == "baku_3d" || s.kind == "blender_3d" {
         // Rendering saves its scene in renders/; any other .blend is the user's own and decides the picture.
         let own = if s.blend_path.contains("/renders/") { "" } else { s.blend_path.clone() }
-        "$title|${s.subheadline}|${s.template}|${s.script_path}|${s.image_path}|$own|${screen_site(s) ?? ""}"
+        // The end of a world shows the beginning of the next clip, to the frame.
+        let film = if opens_into(p, s) is .Some(n) { "|${std.path.file_name(n.video_path) ?? ""}+${n.trim_in_ms}-${s.trim_in_ms + s.duration_ms}" } else { "" }
+        "$title|${s.subheadline}|${s.template}|${s.script_path}|${s.image_path}|$own|${screen_site(s) ?? ""}$film"
     } else {
         "$title|${s.subheadline}|${s.image_path}|${on_brand_color(s.template)}${if is_scene(s) { title_look(s.template) } else { "" }}"
     }
@@ -396,19 +445,20 @@ pub fn audio_needs_render(c: AudioClip) -> bool {
 }
 
 /// The storyboard to start from when no AI writes one. Every clip in it is made on this Mac, without a key.
-pub fn default_starter_shots(brand: Brand, brief: str) -> Vec<Shot> {
+pub fn default_starter_shots(p: Project, brief: str) -> Vec<Shot> {
+    let (push, brand) = (push_of(p), p.brand.clone())
     let opening = Shot {
         id: "shot-01",
         name: "Opening",
         kind: "title_card",
-        duration_ms: 2000,
+        duration_ms: if push == 2 { 2000 } else { 3000 },
         headline: brand.name.clone(),
-        template: "slam",
+        template: if push == 2 { "slam" } else { "soft" },
     }
     let middle = if site_in(brief) is .Some(url) {
         Shot { id: "shot-02", name: "Website", kind: "website", duration_ms: 4000, prompt: url, camera_motion: "scroll" }
     } else {
-        Shot { id: "shot-02", name: "Message", kind: "title_card", duration_ms: 3000, headline: "Say one thing.\nMake it move.", template: "stack_accent" }
+        Shot { id: "shot-02", name: "Message", kind: "title_card", duration_ms: 3000, headline: "Say one thing.\nSay it well.", template: if push == 0 { "soft" } else { "stack_accent" } }
     }
     let closing = Shot {
         id: "shot-03",
@@ -420,5 +470,35 @@ pub fn default_starter_shots(brand: Brand, brief: str) -> Vec<Shot> {
         template: "title_card",
         camera_motion: "static",
     }
-    [move opening, move middle, move closing]
+    if push == 0 { middle.transition = "fade"; closing.transition = "fade" }
+    let all: Vec<Shot> = [move opening, move middle, move closing]
+    if preset_of(p.style) == "calm" { calm_shots(all, p.format.fps) } else { all }
+}
+
+test "clips made by older versions stay made, and a fade or a style makes nothing again" {
+    let p = Project { id: "t", name: "T", style: "calm" }
+    let shots: Vec<Shot> = [
+        Shot { id: "a", name: "A", headline: "One", template: "slam_accent", transition: "punch" },
+        Shot { id: "b", name: "B", kind: "website", prompt: "https://example.com", transition: "punch" },
+        Shot { id: "c", name: "C", kind: "gemini_image", prompt: "A lake", transition: "flash" },
+        Shot { id: "d", name: "D", kind: "media", video_path: "/d.mp4", transition: "cut" },
+        Shot { id: "e", name: "E", kind: "gemini_veo", prompt: "Waves" },
+        Shot { id: "f", name: "F", kind: "gemini_veo", prompt: "Waves", image_path: "/p/assets/reference-1.png" },
+        // Was a picture before somebody brought it to life.
+        Shot { id: "g", name: "G", kind: "gemini_veo", prompt: "Waves", image_path: "/p/assets/shot-01-5.png", image_key: "77" },
+    ]
+    assert shots.map(|s| shot_render_key(p, s)) == ["title_card-1956759144731922744", "website-18211385851323839688", "gemini_image-17297560411311743213", "media-3923425553123069911",
+        "gemini_veo-10841231575386106890", "gemini_veo-11275488766518458783", "gemini_veo-1651811348712878011"]
+    assert shot_image_key(p, shots[4]) == "8552774032510007966" && !shots.any(|s| s.kind == "gemini_veo" && has_still(p, s))
+    for s in shots {
+        let cut = s.clone()
+        cut.transition = "cut"
+        let faded = Shot { transition: "fade", ..cut.clone() }
+        assert shot_render_key(p, faded) == shot_render_key(p, cut) && entrance(faded).is_empty()
+        assert fade_ms(faded) == 500 && fade_ms(s) == 0
+        faded.duration_ms = 700
+        assert fade_ms(faded) == 350
+        faded.transition_ms = 200
+        assert fade_ms(faded) == 200
+    }
 }

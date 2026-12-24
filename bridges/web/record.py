@@ -3,10 +3,11 @@
 
     record.py read  URL [--logo OUT.png]            what the page says: words, links, colors, as JSON
     record.py still URL OUT.png WxH [--dark]
-    record.py film  URL OUT.mp4 WxH FPS FRAMES [--dark] [--hold] [--web-motion PLAN.json --web-start-ms MS] [--words STRIP.png --ground #rrggbb] [--ffmpeg PATH]
+    record.py film  URL OUT.mp4 WxH FPS FRAMES [--dark] [--hold] [--glide SPEED,START] [--web-motion PLAN.json --web-start-ms MS] [--words STRIP.png --ground #rrggbb] [--ffmpeg PATH]
     record.py scene LOOK.json OUT.mp4 WxH FPS FRAMES [--dark] [--words STRIP.png --ground #rrggbb] [--ffmpeg PATH]
 
-Filming scrolls down from the top, or from the #part the address names. --hold stays put.
+Filming scrolls down from the top, or from the #part the address names. --hold stays put. --glide is how
+fast: screens a second, and the part of that speed the first frame already has.
 --web-motion replaces that default with a measured path (see docs/website-motion.md). The strip with
 the words goes under the page, which gets the rest of the picture. A scene is moving type or moving
 pages, drawn by scene.html; its "pages" are photographed first. While it films, the page's clock only
@@ -175,7 +176,8 @@ window.__page = {
     }
   },
   large() {
-    return [...document.querySelectorAll('img, video, canvas')].map(e => [e, e.getBoundingClientRect()])
+    // A video nobody can see yet waits for a click or the mouse and has nothing to show.
+    return [...document.querySelectorAll('img, video, canvas')].filter(e => e.tagName !== 'VIDEO' || getComputedStyle(e).opacity > 0).map(e => [e, e.getBoundingClientRect()])
       .filter(([, r]) => r.width > innerWidth * 0.45 && r.height > innerHeight * 0.35 && r.top < innerHeight * 1.6).sort((a, b) => a[1].top - b[1].top)[0];
   },
   // A page with one large picture near the top is about what is in it. The film shows that, as wide as it is
@@ -475,9 +477,9 @@ def address(text):
     return url
 
 
-def ease(u):
+def ease(u, start):
     # Already moving when the clip begins, so the cut has energy, and gently slower at the end.
-    return 0.4 * u + 0.6 * (3 * u * u - 2 * u * u * u)
+    return start * u + (1 - start) * (3 * u * u - 2 * u * u * u)
 
 
 class WebStop(NamedTuple):
@@ -603,7 +605,7 @@ def scroll_position(points, ms):
     return left.y
 
 
-def film(chrome, fps, frames, hold, stops=None, start_ms=0):
+def film(chrome, fps, frames, hold, stops=None, start_ms=0, glide=(0.62, 0.4)):
     """Sets the page up and returns what brings it to a frame."""
     if stops:
         # Explicit paths follow the page as rendered. Skip the automatic hero
@@ -621,11 +623,11 @@ def film(chrome, fps, frames, hold, stops=None, start_ms=0):
     if more is not None:
         time.sleep(0.4)
     top, end, tall = [0, more, chrome.js("innerHeight")] if more is not None else chrome.js("(e => [%s, e.scrollHeight - innerHeight, innerHeight])(__page.scroller())" % ("e.scrollTop" if hold else "__page.opening()"))
-    far = 0 if hold else max(0, min(end - top, tall * 0.62 * frames / fps))
+    far = 0 if hold else max(0, min(end - top, tall * glide[0] * frames / fps))
     chrome.js("__crimson.hold()")
 
     def step(i):
-        y = "null" if hold else "%.2f" % (top + far * ease(i / max(1, frames - 1)))
+        y = "null" if hold else "%.2f" % (top + far * ease(i / max(1, frames - 1), glide[1]))
         chrome.js("__crimson.step(%.4f, %s)" % (1000 / fps if i else 0, y))
     return step
 
@@ -733,7 +735,7 @@ def main(argv):
         if i >= len(argv) or argv[i].startswith("--") or argv.count(name) > 1:
             raise Problem(f"Supply one value for {name}.")
         return argv.pop(i)
-    words, ground, ffmpeg, logo = option("--words"), option("--ground", "#000000"), option("--ffmpeg", "ffmpeg"), option("--logo")
+    words, ground, ffmpeg, logo, glide = option("--words"), option("--ground", "#000000"), option("--ffmpeg", "ffmpeg"), option("--logo"), option("--glide", "0.62,0.4")
     plan, start = option("--web-motion"), option("--web-start-ms")
     Chrome.chosen = option("--chrome", "")
     # A page is read as it looks in the dark, if it can: that is how it will look best on a screen full of video.
@@ -745,6 +747,8 @@ def main(argv):
         raise Problem("Use --web-motion and its optional --web-start-ms only on a website film.")
     if start is not None and not re.fullmatch(r"-?[0-9]{1,12}", start):
         raise Problem("Use whole milliseconds for --web-start-ms.")
+    if not re.fullmatch(r"\d(\.\d+)?,[01](\.\d+)?", glide):
+        raise Problem("Use SPEED,START for --glide, like 0.62,0.4.")
     stops = load_web_motion(plan) if plan is not None else []
     url = "" if a[0] == "scene" else address(a[1])
     if len(a) > 3 and not re.fullmatch(r"[1-9][0-9]{0,4}x[1-9][0-9]{0,4}", a[3]):
@@ -783,7 +787,7 @@ def main(argv):
                 f.write(chrome.picture())
         else:
             fps, frames = int(a[4]), int(a[5])
-            step = film(chrome, fps, frames, hold, stops, int(start or 0))
+            step = film(chrome, fps, frames, hold, stops, int(start or 0), [float(n) for n in glide.split(",")])
             write(chrome, step, a[2], w, h, fps, frames, words, band, ground, ffmpeg)
     finally:
         chrome.close()

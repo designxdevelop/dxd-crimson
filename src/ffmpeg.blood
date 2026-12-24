@@ -162,10 +162,12 @@ pub fn ffmpeg_render_title_card(
         args.append_cloned(["-f", "lavfi", "-i", "color=c=${sanitize_hex_for_ffmpeg(p.brand.bg_color, "0x0b0b10")}:s=${w}x${h}:r=${fps}"])
         draw = "drawbox=x=${(w - bar_w) / 2}:y=${(h - bar_h) / 2}:w=${bar_w}:h=${bar_h}:color=${sanitize_hex_for_ffmpeg(p.brand.primary_color, "0xff2e4c")}:t=fill,"
     }
+    // Lands on the cut a little too large and settles at once, unless the video is a quiet one.
+    let landing = if push_of(p) == 0 { "" } else { "+0.07*exp(-on/${fps}*8)" }
     args.append_cloned([
         "-f", "lavfi", "-i", SILENCE,
-        // Lands on the cut a little too large, settles at once, then keeps drifting closer.
-        "-vf", "${draw}${glide("1+0.03*on/$frames+0.07*exp(-on/${fps}*8)", CENTRE)},$TO_709$SAY_709",
+        // Then it keeps drifting closer.
+        "-vf", "${draw}${glide("1+0.03*on/$frames$landing", CENTRE)},$TO_709$SAY_709",
         "-t", secs(dur_ms),
     ])
     run_ffmpeg(args, out_path, 120, false)?
@@ -183,15 +185,15 @@ priv fn glide(zoom: str, x: str) -> str {
 priv const CENTRE: str = "(1-1/Z)/2"
 
 /// Bakes the way a clip comes in into it. "punch" lands a third too large, snaps to size, blurred the way a
-/// camera would see it, and jumps a little with every beat after that. "flash" does the same out of a burst
-/// of light.
+/// camera would see it, and jumps a little with every beat of fast music after that. "flash" does the same out
+/// of a burst of light.
 pub fn ffmpeg_enter(p: Project, shot: Shot, path: str, out_path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
     let fps = if p.format.fps == 0 { 30 } else { p.format.fps }
     // Four moments for every picture; three of them make its blur.
     let fine = fps * 4
     let n = fps * 2 / 5
-    let bpm = tempo_of(p)
-    let rest = if bpm > 0.0 { glide("1+0.035*gte((on+$n)/$fps,${60.0 / bpm})*exp(-12*mod((on+$n)/$fps,${60.0 / bpm}))", CENTRE) } else { "format=gbrp" }
+    let beat = pulse_of(p)
+    let rest = if beat > 0.0 { glide("1+0.035*gte((on+$n)/$fps,$beat)*exp(-12*mod((on+$n)/$fps,$beat))", CENTRE) } else { "format=gbrp" }
     let chain = if is_scene(shot) { "[0:v]fps=$fps,format=gbrp" } else {
         "[0:v]fps=$fps,split[a][b];[a]trim=end_frame=$n,setpts=PTS-STARTPTS,fps=$fine,${glide("1+0.35*exp(-on/$fine*22)", CENTRE)},tmix=frames=3,select='eq(mod(n,4),3)',setpts=N/$fps/TB,fps=$fps[a];[b]trim=start_frame=$n,setpts=PTS-STARTPTS,$rest[b];[a][b]concat=n=2:v=1:a=0"
     }
@@ -257,6 +259,34 @@ pub fn ffmpeg_animate_image(
         e => fail crimson_err(e.code, "Could not make a clip of $image_path. The picture may be broken.\n${e.message}"),
     }
     "Animated still ($image_path) with ${shot.camera_motion} -> $out_path"
+}
+
+/// A rendered sequence as a clip. Dark skies need their grain, or they fall into bands: less compression than elsewhere.
+pub fn ffmpeg_from_frames(dir: str, fps: u64, frames: u64, words: str, w: u64, h: u64, out_path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    let args: Vec<str> = ["-framerate", "$fps", "-i", std.path.join(dir, "frame_%04d.png"), "-f", "lavfi", "-i", SILENCE]
+    let chain = "[0:v]format=gbrp"
+    if !words.is_empty() {
+        args.append_cloned(["-i", words.clone()])
+        chain = "[2:v]scale=$w:$h[words];[0:v][words]overlay=0:0:format=auto"
+    }
+    args.append_cloned(["-filter_complex", "$chain,$TO_709$SAY_709[v]", "-map", "[v]", "-map", "1:a", "-t", secs(frames_to_ms(frames, fps)),
+        "-c:v", "libx264", "-preset", "medium", "-crf", "13", "-g", "15",
+        "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart"])
+    run_ffmpeg(args, out_path, 600, true)?
+}
+
+/// The film that is seen through the opening of a world, as the one file Blender takes: every picture whole, in the size
+/// and speed of the render. When the world ends, it is as far as the cut: `(start, frames)` is the frame of the world it
+/// starts at and how many there are. Before that its first picture stands still.
+pub fn ffmpeg_film_behind(next: Shot, w: u64, h: u64, fps: u64, world_frames: u64, out_path: str) -> (u64, u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    let lead = std.num.min(ms_to_nearest_frame(next.trim_in_ms, fps), world_frames)
+    let n = std.num.max(1u64, lead)
+    // Up the way the export does it, so that nothing gets sharper or softer on the cut.
+    let fill = "scale=$w:$h:force_original_aspect_ratio=increase:flags=bilinear+accurate_rnd+full_chroma_int,crop=$w:$h"
+    run_ffmpeg(["-i", next.video_path.clone(), "-an", "-vf", "trim=start=${secs(next.trim_in_ms - std.num.min(next.trim_in_ms, frames_to_ms(lead, fps)))},setpts=PTS-STARTPTS,fps=$fps,$fill,format=gbrp",
+        "-frames:v", "$n", "-c:v", "ffv1", "-level", "3", "-g", "1"], out_path, 600, true)?
+    (world_frames + 1 - lead, n)
 }
 
 @derive(std.Json)
@@ -385,6 +415,12 @@ pub fn audio_envelope(p: Project, ix: u64, total_ms: u64) -> Vec<GainPoint> {
             if v.track == "voice" && !v.path.is_empty() && v.volume > 0 && v.duration_ms > 0 {
                 voices.push((v.start_ms, v.start_ms + v.duration_ms))
             }
+        }
+        // Film that talks counts as a voice for as long as it runs.
+        let tl = compute_timeline(p)
+        for i in 0..p.shots.len() {
+            let s = p.shots[i]
+            if !s.video_path.is_empty() && s.volume > 0 && !retimed(s.motion) && !spoken(p, s).is_empty() { voices.push((tl.shots[i].start_ms, tl.shots[i].end_ms)) }
         }
     }
     for (a, b) in voices {
@@ -561,7 +597,8 @@ pub fn export_media(
         if frames == 0 { continue }
         let path = s.video_path.clone()
         let temp = std.path.join(renders, "${s.id}-delivery-$stamp")
-        let generated = s.kind == "title_card" || s.kind == "website" || s.kind == "baku_3d" || s.kind == "blender_3d"
+        // A world is treated as footage: an hour of rendering is no price for another shape.
+        let generated = s.kind == "title_card" || s.kind == "website" || (s.kind == "baku_3d" && !is_world(s)) || s.kind == "blender_3d"
         let photo = !s.image_path.is_empty() && (s.kind == "media" || s.kind == "gemini_image")
         let use_original = photo && s.motion.len() > 0 && s.headline.is_empty() && s.subheadline.is_empty()
         if photo && (use_original || redraw) && !d.graphics_only { require_picture(s)? }
@@ -570,7 +607,7 @@ pub fn export_media(
         } else if use_original {
             path = s.image_path.clone()
         } else if redraw && generated && !path.is_empty() && d.quality != "draft" {
-            let (rendered, _) = render_shot_media(root, repo_root, target, s, false)?
+            let (rendered, _) = render_shot_media(root, repo_root, target, s, false, |_| {})?
             path = rendered.video_path.clone()
             if path != s.video_path && path.starts_with("$renders/") { made.push(path.clone()) }
         } else if (photo && redraw) || path.is_empty() || !(std.sys.Fs.exists(path) ?? false) {
@@ -597,7 +634,7 @@ pub fn export_media(
         }
         let gain = if retimed(s.motion) { 0u64 } else { s.volume }
         cuts.push(Cut { path, info, trim_ms: s.trim_in_ms, frames, volume: gain })
-        pictures.push(PictureClip { path: picture, frames, in_ms: s.trim_in_ms, motion_offset_ms: s.motion_offset_ms, motion_span_ms: s.motion_span_ms, len_ms: frames_to_ms(frames, tl.fps), fps: tl.fps, motion: s.motion.clone() })
+        pictures.push(PictureClip { path: picture, frames, in_ms: s.trim_in_ms, motion_offset_ms: s.motion_offset_ms, motion_span_ms: s.motion_span_ms, len_ms: frames_to_ms(frames, tl.fps), fps: tl.fps, fade_ms: fade_ms(s), motion: s.motion.clone() })
     }
     for ix in 0..cut.audio_clips.len() {
         let c = cut.audio_clips[ix]
@@ -670,4 +707,18 @@ test "music fades out with the video and ducks under a voice" {
     // A voice is never ducked, and a muted clip makes no sound at all.
     assert audio_envelope(p, 1, 10000)[1].gain == 1.0
     assert audio_envelope(p, 2, 10000).is_empty()
+
+    // Film in which somebody speaks does the same, once it is made and can be heard.
+    p.shots = [
+        Shot { id: "a", name: "A", kind: "gemini_veo", duration_ms: 4000, video_path: "/a.mp4" },
+        Shot { id: "b", name: "B", kind: "gemini_veo", duration_ms: 4000, video_path: "/b.mp4", dialogue: "Tom: Come in!" },
+    ]
+    p.audio_clips.truncate(1)
+    let spoken_at: Vec<u64> = audio_envelope(p, 0, 10000).map(|g| g.ms)
+    assert spoken_at == [0, 30, 3800, 4000, 8000, 8250, 8800, 10000]
+    p.shots[1].volume = 0
+    assert audio_envelope(p, 0, 10000).len() == 4
+    p.shots[1].volume = 100
+    p.shots[1].video_path = ""
+    assert audio_envelope(p, 0, 10000).len() == 4
 }

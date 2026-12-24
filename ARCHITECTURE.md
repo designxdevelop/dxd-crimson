@@ -11,6 +11,8 @@ One [Blood](https://blood-lang.org/) 0.0.19 program runs the Mac editor, command
 | `src/edit.blood` | Trim, split, reorder, undo, and the fields an agent may change |
 | `src/model.blood`, `src/store.blood`, `src/timing.blood` | The project, its file, exact frames and timecode |
 | `src/storyboard.blood` | Optionally reads a site, asks the selected planner for a plan in beats and creates clips, voice lines and a music brief |
+| `src/cast.blood` | The cast of a film: its pictures, first frames, what a film model is told, and which clips a change touches |
+| `src/style.blood` | What the planner is told about calm, upbeat, cinematic and hype videos, and the check that keeps a calm one calm |
 | `src/website.blood`, `bridges/web/` | Films pages and moving type in Chrome |
 | `src/audio.blood` | Voices and music: ducking, cue points, and cutting a track so its drop lands on the cut |
 | `src/ffmpeg.blood` | Stills with camera moves, punch and flash, the export, contact sheets |
@@ -91,6 +93,7 @@ The store resolves project-managed paths when opening a package, including neste
   "id": "launch",
   "name": "Launch reel",
   "brief": "A 20 second launch video for https://example.com",
+  "style": "",
   "brand": { "name": "Example", "tagline": "", "primary_color": "#ff2e4c", "accent_color": "#f4f4f8", "bg_color": "#0b0b10", "font": "" },
   "format": { "width": 1920, "height": 1080, "fps": 30, "aspect": "16:9" },
   "shots": [
@@ -112,6 +115,7 @@ The store resolves project-managed paths when opening a package, including neste
       "template": "slam"
     }
   ],
+  "cast": [],
   "audio_clips": [
     { "id": "audio-01", "track": "voice", "prompt": "Watch this.", "voice": "Puck", "style": "deadpan", "start_ms": 0 },
     { "id": "audio-02", "track": "music", "prompt": "128 BPM. Festival EDM, instrumental.\n0:01.875 Drop: kick on every beat", "volume": 70 }
@@ -119,19 +123,60 @@ The store resolves project-managed paths when opening a package, including neste
 }
 ```
 
+### `style`, how the video feels
+
+`calm`, `upbeat`, `cinematic`, `hype`, or your own words. An empty one follows the brief, and when the brief does not say how the video should feel, one of the four is drawn at random. The planner gets the recipe of the style that was picked, otherwise all four, and it names the one it worked from. What the brief says goes before a style.
+
+Calm is made sure of after the planner has answered, when it was picked and when the planner worked from it: no `punch`, no `flash`, only `title_card` and `soft` titles, pages that scroll or hold, at most 100 BPM, and no shot under two and a half seconds. A shorter one joins a neighbour, so the video keeps its length and the narrator's lines their places. The starter storyboard goes through the same check. Your own edits and the Director's do not.
+
+The style, or else the tempo of the music, also says how hard pictures push. Pages scroll slower in a quiet video. Pictures pump on the beat in hype, and from 120 BPM on when no preset is picked.
+
 ### `kind`, what a clip is
 
 - `website`: real pages with optional [selector targets and scroll timing](docs/website-motion.md). `prompt` is the address. `camera_motion` is `static`, `fly`, or `wall` with several addresses; anything else scrolls
-- `title_card`: type. `template` is `title_card` (still), `slam`, `stack`, `rows` or `quote`; `title_accent`, `slam_accent` and so on put the brand's color behind it. A logo in `image_path` makes it an end card
+- `title_card`: type. `template` is `title_card` (still), `soft`, `slam`, `stack`, `rows` or `quote`; `title_accent`, `slam_accent` and so on put the brand's color behind it. A logo in `image_path` makes it an end card
 - `baku_3d`: Baku, with `bridges/baku/<template>.js` or a script of your own in `script_path`
 - `blender_3d`: Blender, with `bridges/blender/render_scene.py` or your own `blend_path`
 - `gemini_image`: a generated still from the selected provider with a camera move (`zoom_in`, `zoom_out`, `pan_left`, `pan_right`, `static`)
 - `gemini_veo`: generated video from the selected video provider, from `prompt` and an optional first frame in `image_path`
 - `media`: a picture or video you imported
 
+### `cast`, who comes back
+
+A film keeps the people, places and things that have to look the same in every shot. A clip names them, and has what they say:
+
+```json
+{
+  "cast": [
+    { "name": "Ida", "kind": "person", "look": "About 70, small and wiry, a white braid, …", "voice": "low and dry", "picture": "assets/cast-….png", "key": "…" }
+  ],
+  "shots": [
+    {
+      "id": "shot-04",
+      "kind": "gemini_veo",
+      "prompt": "Close, on the steps. Ida pulls a rolled letter from the bottle and reads.",
+      "cast": ["Ida"],
+      "dialogue": "Ida: Is anybody there?"
+    }
+  ]
+}
+```
+
+- `picture` shows a member alone, on a plain ground, or a place without people. It is made the first time a clip needs it, and `key` says which `kind` and `look` it was made from. A picture without a `key` is the user's own and is never made again.
+- A `gemini_image` is made with the pictures of everybody in it attached. A `gemini_veo` gets a first frame made the same way, and the film starts from it. The frame is in `image_path` with its own `image_key`. One without a key was picked by hand and is used as it is.
+- Only Gemini's picture models, directly or through Zen, are shown pictures. For the others the looks go in as words, and no pictures of the cast are made.
+- `shot_render_key` includes the looks and pictures of the members in the clip, so a changed look makes exactly their clips out of date. It leaves out what the making itself adds, and names, so neither a first picture nor another name does. A clip without a cast has the key it had before there was one.
+- `dialogue` has a line for each speaker, `Name: words`. The film model gets it with the speakers' voices, and is asked for no music, subtitles or lettering. The music gets out of its way in the player and the export, as it does for a voice line.
+
+The price of a clip counts the first frame and the cast's pictures that are still missing, each picture once. `making_costs` is the sum for the video. `crimson render` and `crimson_make_clip` make nothing when it is above $2 and no budget was given.
+
+A plan says how many seconds the video should have. `measured` in `src/storyboard.blood` stretches or shrinks its shots by whole beats until it has them, up to 300, and never below the time its lines take. An answer that was cut off is an error, and the project stays as it was.
+
 ### `transition`, how a clip comes in
 
-`cut`, `punch` (lands too large and snaps to size) or `flash`. Moving pages and moving type land by themselves, and footage always cuts.
+`cut`, `punch` (lands too large and snaps to size), `flash`, or `fade`. Punch and flash are part of the clip's own media. Moving pages and moving type land by themselves, and footage takes neither.
+
+A `fade` works for every clip, footage too. The player and the export draw it over the picture of the clip before, in linear light, so changing it makes no clip again. It takes `transition_ms`, or half a second when that is 0, and never more than half of the clip. The clip before runs on past its cut while its media lasts, then holds its last frame. The first clip fades in from the background. Layers stay above a fade, and the sound cuts. The browser version plays a cut there and exports the fade.
 
 ## The browser version (`crimson studio`, `127.0.0.1:4310`)
 
@@ -150,7 +195,7 @@ JSON API:
   {
     "ok": true,
     "name": "dxd-crimson",
-    "version": "0.3.3",
+    "version": "0.3.4",
     "workspace": "/abs/path",
     "tools": {
       "blood": { "available": true, "path": "...", "detail": "..." },
@@ -174,7 +219,7 @@ JSON API:
 - `POST /api/projects/:id/shots` -> body `ShotInput` -> `201 { "project": Project, "timeline": TimelineSummary }`
 - `PUT /api/projects/:id/shots/:shot_id` -> body `ShotInput` -> `200 { "project": Project, "timeline": TimelineSummary }`
 - `DELETE /api/projects/:id/shots/:shot_id` -> `200 { "project": Project, "timeline": TimelineSummary }`
-- `POST /api/projects/:id/plan` -> body `{ "brief"?: string, "via"?: "gemini"|"opencode"|"template", "shot_count"?: number }` (0 lets the planner decide) -> `200 { "ok": true, "project": Project, "timeline": TimelineSummary, "log": "..." }`
+- `POST /api/projects/:id/plan` -> body `{ "brief"?: string, "style"?: string, "via"?: "gemini"|"opencode"|"template", "shot_count"?: number }` (without `style` the project keeps the one it has, 0 lets the planner decide) -> `200 { "ok": true, "project": Project, "timeline": TimelineSummary, "log": "..." }`
 - `POST /api/projects/:id/shots/:shot_id/render` -> body `{ "preview"?: boolean }` -> `200 { "ok": boolean, "project": Project, "timeline": TimelineSummary, "output_path": "...", "log": "..." }`
 - `POST /api/projects/:id/render-all` -> body `{ "preview"?: boolean }` -> `200 { "ok": boolean, "project": Project, "timeline": TimelineSummary, "master_mp4": "...", "fcpxml_path": "...", "edl_path": "...", "log": "..." }`
 - `POST /api/projects/:id/assemble` -> body `{ "aspect"?: "16:9"|"9:16"|"1:1" }` -> `200 { "ok": boolean, "project": Project, "master_mp4": "...", "contact_sheet": "...", "log": "..." }`
@@ -206,7 +251,7 @@ JSON API:
 
 ## MCP (`crimson mcp`)
 
-JSON-RPC 2.0 over stdio. `tools/list` reports 22 tools. In addition to timeline editing and rendering, `crimson_models` lists account models, `crimson_provider` saves task choices, `crimson_canvas` and `crimson_motion` edit layout, `crimson_export_srt` writes local captions, and `crimson_assemble_video` accepts a batch of deliveries.
+JSON-RPC 2.0 over stdio. `tools/list` reports 23 tools. In addition to timeline editing and rendering, `crimson_cast` changes who is in a film, `crimson_models` lists account models, `crimson_provider` saves task choices, `crimson_canvas` and `crimson_motion` edit layout, `crimson_export_srt` writes local captions, and `crimson_assemble_video` accepts a batch of deliveries.
 
 The [Director](docs/providers.md) supports built-in model routes and an external OpenCode agent configured in `.opencode/agents/director.md`. Local SRT export never submits a transcription request.
 

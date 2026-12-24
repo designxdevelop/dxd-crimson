@@ -141,7 +141,7 @@ def verify(tmp):
         updated = request("PUT", BASE, data)
         assert updated["timeline"]["total_frames"] == FRAMES
         estimate = request("GET", BASE + "/estimate")
-        assert estimate == {"unmade": 0, "cents": 0, "silent": 0, "variable": False}, estimate
+        assert estimate == {"unmade": 0, "cents": 0, "silent": 0, "variable": False, "making": ""}, estimate
         upload = request("POST", BASE + "/motion-image", {"png": base64.b64encode(red).decode()})
         logo = Path(upload["path"])
         assert logo.parent == project / "assets" and logo.read_bytes() == red
@@ -192,6 +192,17 @@ def verify(tmp):
         request("POST", BASE + "/preview", {**frame, "layers": [{"type": "image", "path": str(patch)}]}, status=400)
         assert manifest.read_bytes() == before, "invalid input changed a saved project"
         assert request("GET", BASE)["project"]["layers"] == layers
+
+        # A form that knows nothing about the cast keeps it.
+        request("PUT", BASE, {**request("GET", BASE)["project"], "cast": [{"name": "Rosa", "look": "About 70."}]})
+        clip = request("POST", BASE + "/shots", {"kind": "gemini_veo", "cast": ["rosa"], "dialogue": "Rosa: Hello."}, status=201)["project"]["shots"][-1]
+        path = f"{BASE}/shots/{clip['id']}"
+        clip = request("PUT", path, {"kind": "gemini_veo", "prompt": "Rosa reads."})["project"]["shots"][-1]
+        assert clip["cast"] == ["Rosa"] and clip["dialogue"] == "Rosa: Hello." and clip["prompt"] == "Rosa reads.", clip
+        request("PUT", path, {**clip, "cast": ["Nobody"]}, status=400)
+        clip = request("PUT", path, {**clip, "cast": [], "dialogue": ""})["project"]["shots"][-1]
+        assert not clip["cast"] and not clip["dialogue"]
+        assert request("GET", BASE + "/estimate")["making"] == "Making it costs about 21¢."
 
 
 if __name__ == "__main__":

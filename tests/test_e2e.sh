@@ -64,8 +64,9 @@ lines = [l for l in sys.argv[1].splitlines() if l.strip()]
 assert len(lines) == 3, f"expected 3 MCP responses, got {len(lines)}"
 r1, r2, r3 = [json.loads(l) for l in lines]
 assert r1["result"]["serverInfo"]["name"] == "dxd-crimson"
-tools = [t["name"] for t in r2["result"]["tools"]]
+tools = {t["name"]: t["inputSchema"]["properties"] for t in r2["result"]["tools"]}
 assert "crimson_render_baku" in tools and "crimson_resolve_export" in tools
+assert "style" in tools["crimson_generate_storyboard"] and "fade" in tools["crimson_add_shot"]["transition"]["enum"]
 assert "e2e-reel" in r3["result"]["content"][0]["text"]
 print("MCP verified:", len(tools), "tools, listed e2e-reel")
 PY
@@ -98,6 +99,35 @@ test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: text/pl
 test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{bad' "http://127.0.0.1:${PORT}/api/projects/e2e-reel/plan")" = "400"
 test "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/api/projects/e2e-reel/media/logs/anything.txt")" = "403"
 echo "HTTP security gates verified (Host 403, Origin 403, Content-Type 415, Bad JSON 400, logs bucket 403)!"
+
+echo "=== 7. A style from the Terminal, an agent and the browser ==="
+# What the project keeps, and how its opening title moves.
+style_is() {
+  python3 - "${CRIMSON_HOME}/projects/e2e-style/project.json" "$@" <<'PY'
+import json, sys
+p = json.load(open(sys.argv[1]))
+assert [p["style"], p["shots"][0]["template"]] == sys.argv[2:], (p["style"], p["shots"])
+if p["style"] == "calm": assert {s["transition"] for s in p["shots"]} <= {"cut", "fade"}
+PY
+}
+plan_over_http() {
+  curl -fsS -o /dev/null -X POST -H 'Content-Type: application/json' -d "$1" "http://127.0.0.1:${PORT}/api/projects/e2e-style/plan"
+}
+"${BIN}" init "Style" --id e2e-style --brief "Who we are, in plain words"
+"${BIN}" plan e2e-style --template --style " Calm "
+style_is calm soft
+"${BIN}" plan e2e-style --template --style "quiet nature documentary"
+"${BIN}" plan e2e-style --template
+style_is "quiet nature documentary" soft
+# This cannot be a key, so nothing is looked up or sent, and the starter storyboard answers.
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"crimson_generate_storyboard","arguments":{"project_id":"e2e-style","style":"Hype"}}}' \
+  | GEMINI_API_KEY="no key" "${BIN}" mcp | grep "starter storyboard" > /dev/null
+style_is hype slam
+plan_over_http '{"via":"template","style":"Calm"}'
+plan_over_http '{"via":"template"}'
+style_is calm soft
+plan_over_http '{"via":"template","style":""}'
+style_is "" soft
 
 if [[ -f "${ROOT}/web/index.html" ]]; then
   curl -fsS "http://127.0.0.1:${PORT}/" | grep -qi "CRIMSON"

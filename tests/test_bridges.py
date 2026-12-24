@@ -529,7 +529,7 @@ class SourceTest(unittest.TestCase):
 
     def test_baku_templates_share_one_rig(self):
         rigs = {p.read_text().split("// ---- shared rig")[1].split("// ---- end shared rig")[0]
-                for p in (BRIDGES / "baku").glob("*.js")}
+                for p in (BRIDGES / "baku").glob("*.js") if p.name != "stage.js"}
         self.assertEqual(len(rigs), 1)
 
 

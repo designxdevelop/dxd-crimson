@@ -6,12 +6,12 @@ namespace dxd_crimson
 
 @derive(std.Json)
 pub struct JobSpec {
-    /// "shot", "audio", "export", "resolve", "plan", "direct", "doctor" or "update"
+    /// "shot", "audio", "cast", "export", "resolve", "plan", "direct", "doctor" or "update"
     pub kind: str,
     pub root: str = "",
     pub repo_root: str = "",
     pub project: Project,
-    /// The clip to make, for "shot" and "audio".
+    /// The clip to make, for "shot" and "audio". For "cast" it is CAST_JOB and the member's name.
     pub target: str = "",
     pub preview: bool = false,
     /// What to tell the planner or the Director.
@@ -29,6 +29,9 @@ pub struct JobEvent {
     pub target: str = "",
     pub shot: Option<Shot> = .None,
     pub audio: Option<AudioClip> = .None,
+    /// Members of the cast with a new picture, and a clip whose still is there while the rest is being made.
+    pub cast: Vec<CastMember> = [],
+    pub still: Option<Shot> = .None,
     pub plan: Option<Plan> = .None,
     pub exports: Option<Exports> = .None,
     pub health: Option<HealthReport> = .None,
@@ -43,6 +46,15 @@ pub struct JobEvent {
 
 priv fn report(e: JobEvent) needs { std.sys.Stdio } {
     out_ln("@${std.json.encode(e)}")
+}
+
+/// In front of a name, so that a member and a clip are never mixed up.
+pub const CAST_JOB: str = "cast:"
+
+/// Makes the pictures a clip needs first and hands over each as soon as it is there.
+priv fn stills_first(root: str, mut p: Project, ix: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { CrimsonError } {
+    let again = !shot_needs_render(p, p.shots[ix])
+    while next_still(root, mut p, ix, mut again)? is .Some(made) { report(made) }
 }
 
 /// `crimson job`: the child's side.
@@ -80,8 +92,15 @@ priv fn do_job(spec: JobSpec) -> JobEvent needs { Av, std.sys.Env, std.sys.Fs, s
     if spec.kind == "update" { return JobEvent { update: fetch_update()?, done: true } }
     if spec.kind == "shot" {
         let .Some(ix) = find_shot_index(p, spec.target) else { fail crimson_err("shot_not_found", "The clip is gone") }
-        let (shot, log) = render_shot_media(spec.root, spec.repo_root, p, p.shots[ix], spec.preview)?
+        let cut = p.clone()
+        stills_first(spec.root, mut cut, ix)?
+        let (shot, log) = render_shot_media(spec.root, spec.repo_root, cut, cut.shots[ix], spec.preview, |step| report(JobEvent { step: step.clone(), target: spec.target.clone() }))?
         return JobEvent { shot: .Some(shot), log, done: true }
+    }
+    if spec.kind == "cast" {
+        let .Some(ix) = find_member(p, spec.target[CAST_JOB.len()..spec.target.len()]) else { fail crimson_err("not_in_cast", "They are no longer in the cast") }
+        let (done, log) = make_portrait(spec.root, p, p.cast[ix])?
+        return JobEvent { cast: [done], log, done: true }
     }
     if spec.kind == "audio" {
         let .Some(ix) = find_audio_index(p, spec.target) else { fail crimson_err("audio_not_found", "The clip is gone") }
@@ -111,12 +130,14 @@ priv fn do_job(spec: JobSpec) -> JobEvent needs { Av, std.sys.Env, std.sys.Fs, s
         let s = cut.shots[ix].clone()
         report(JobEvent { step: "Rendering ${s.name}${if todo.len() > 1 { " (${n + 1} of ${todo.len()})" } else { "" }}", target: s.id.clone() })
         try {
-            let (done, _) = render_shot_media(spec.root, spec.repo_root, cut, s, spec.preview)?
+            stills_first(spec.root, mut cut, ix)?
+            let (done, _) = render_shot_media(spec.root, spec.repo_root, cut, cut.shots[ix], spec.preview, |step| report(JobEvent { step: "${s.name}: $step", target: s.id.clone() }))?
             let _ = apply_shot_media(mut cut, done)
             report(JobEvent { shot: .Some(done) })
         } catch {
             CrimsonError { message, .. } => {
                 log.push("${s.name} did not render: $message\n")
+                s = cut.shots[ix].clone()
                 s.status = "error"
                 s.last_error = message.clone()
                 report(JobEvent { shot: .Some(s) })

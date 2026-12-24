@@ -68,11 +68,16 @@ priv struct ShotInputReq {
     pub camera_motion: str = "zoom_in",
     pub motion: std.json.Value = .Null,
     pub status: str = "draft",
+    /// Left out, both stay as they are.
+    pub cast: Option<Vec<str>> = .None,
+    pub dialogue: Option<str> = .None,
 }
 
 @derive(std.Json)
 priv struct PlanReq {
     pub brief: str = "",
+    /// Left out, the project keeps the style it has. Empty follows the brief, or the lot.
+    pub style: Option<str> = .None,
     pub via: str = "gemini",
     /// 0 lets the planner decide.
     pub shot_count: u64 = 0,
@@ -454,6 +459,8 @@ priv layer StudioExchange(work_root: str, repo_root: str, port: u16): http.Excha
                     camera_motion: inp.camera_motion,
                     motion: inp.motion,
                     status: "draft",
+                    cast: cast_from(p, inp.cast ?? [])?,
+                    dialogue: inp.dialogue ?? "",
                 }
                 p.shots.push(move sh)
                 let saved = save_project(work_root, move p)?
@@ -476,6 +483,9 @@ priv layer StudioExchange(work_root: str, repo_root: str, port: u16): http.Excha
                             if find_shot_index(p, sid) is .Some(idx) {
                                 // Edits the stored shot, so what this form does not know about (trims, volume) survives.
                                 let updated = p.shots[idx].clone()
+                                if inp.dialogue is .Some(lines) { updated.dialogue = lines.clone() }
+                                // A frame that is picked by hand is not the one Crimson made.
+                                if inp.kind == "gemini_veo" && inp.image_path != updated.image_path { updated.image_key = "" }
                                 if inp.video_path != updated.video_path {
                                     updated.trim_in_ms = 0
                                     updated.source_ms = 0
@@ -496,8 +506,12 @@ priv layer StudioExchange(work_root: str, repo_root: str, port: u16): http.Excha
                                 updated.transition_ms = inp.transition_ms
                                 updated.camera_motion = inp.camera_motion
                                 if !inp.status.is_empty() { updated.status = inp.status }
-                                replace_shot_at(mut p.shots, idx, move updated)
-                                match (try save_project(work_root, move p)) {
+                                let put: Result<Project, CrimsonError> = try {
+                                    if inp.cast is .Some(names) && names != updated.cast { updated.cast = cast_from(p, names)? }
+                                    replace_shot_at(mut p.shots, idx, move updated)
+                                    save_project(work_root, move p)?
+                                }
+                                match move put {
                                     .Ok(saved) => {
                                         let tl = compute_timeline(saved)
                                         http.Response.json(200u16, ProjectEnvelope { project: move saved, timeline: move tl })
@@ -542,16 +556,22 @@ priv layer StudioExchange(work_root: str, repo_root: str, port: u16): http.Excha
                 let pr = parse_json_or_default<PlanReq>(txt, PlanReq {})?
                 let p = load_project(work_root, pid)?
                 let brief = if pr.brief.is_empty() { p.brief.clone() } else { pr.brief.clone() }
+                p.style = style_named(pr.style ?? p.style)
                 if pr.via == "opencode" {
+                    p = save_project(work_root, move p)?
                     let size = if pr.shot_count == 0 { "" } else { "${pr.shot_count}-shot " }
-                    let dir_prompt = "Plan a ${size}marketing storyboard for this project based on the brief: ${brief}. Update project.json shots directly using crimson MCP tools or editing the project file."
+                    let dir_prompt = "Plan a ${size}storyboard for this project based on the brief: ${brief}. ${if p.style.is_empty() { "The brief decides its style. If it says nothing about that, make it ${any_style()}" } else { "Its style: ${p.style}" }}. Update project.json shots directly using crimson MCP tools or editing the project file."
                     let oc = opencode_direct_project(work_root, repo_root, p, dir_prompt, p.provider.opencode_model)?
                     let reloaded = load_project(work_root, pid)?
+                    if oc.ok && p.style == "calm" && reloaded.shots != p.shots {
+                        reloaded.shots = calm_shots(reloaded.shots, reloaded.format.fps)
+                        reloaded = save_project(work_root, move reloaded)?
+                    }
                     let tl = compute_timeline(reloaded)
                     PlanResp { ok: oc.ok, project: move reloaded, timeline: move tl, log: "${oc.log}\n${oc.output}" }
                 } else {
                     let (plan, msg) = if pr.via == "template" {
-                        (Plan { shots: default_starter_shots(p.brand, brief) }, "This is the starter storyboard.")
+                        (Plan { shots: default_starter_shots(p, brief) }, "This is the starter storyboard.")
                     } else {
                         plan_storyboard(work_root, repo_root, p, brief, pr.shot_count)?
                     }
@@ -559,7 +579,8 @@ priv layer StudioExchange(work_root: str, repo_root: str, port: u16): http.Excha
                     apply_plan(mut p, plan)
                     let saved = save_project(work_root, move p)?
                     let tl = compute_timeline(saved)
-                    PlanResp { ok: true, project: move saved, timeline: move tl, log: msg }
+                    let log = "$msg ${making_costs(saved)}".trim()
+                    PlanResp { ok: true, project: move saved, timeline: move tl, log }
                 }
             }
             match action {
