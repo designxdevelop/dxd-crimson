@@ -485,8 +485,9 @@ static void cast_end(void) {
 
 static bool on_wayland(void) {
     char *d = env("WAYLAND_DISPLAY");
+    bool yes = d;
     free(d);
-    return d;
+    return yes;
 }
 /// Whether there is a list to choose from here. The desktop's own dialog needs none.
 static bool may_pick(const char **note) {

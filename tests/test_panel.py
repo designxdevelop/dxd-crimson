@@ -192,6 +192,15 @@ def main():
         c.close()
         assert panel.reply(8) == {"type": "cancel"}
 
+        # A page that goes says so, which is quicker; one that comes back within the second was only loaded again.
+        page, ears = opened("output")
+        assert panel.say(page, {"type": "stay"}) == {} and panel.reply() == {"type": "stay"}
+        assert panel.say(page, {"type": "bye"}) == {}
+        page = panel.hello()["page"]
+        ears = panel.hear(page)
+        assert panel.silent(1.5)
+        assert panel.say(page, {"type": "bye"}) == {} and panel.reply(2) == {"type": "cancel"}
+
         page, (c, r, heard) = opened("providers")
         assert panel.say(page, {"type": "models", "provider": "zen\",\"x\":\""}) == {} and panel.reply() == {"type": "models", "project_id": "tour", "provider": ""}
         assert panel.tell({"kind": "catalog", "catalog": [1], "error": ""}) == 1 and heard.get(timeout=5)["data"]["catalog"] == [1]

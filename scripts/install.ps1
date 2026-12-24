@@ -28,7 +28,7 @@ function Install-Crimson([bool]$remove) {
   $link = Join-Path ([Environment]::GetFolderPath('Programs', 'Create')) 'Crimson.lnk'
   # New files wait here, and the old app goes here, so that there is always a whole one.
   $new = Join-Path $programs ".crimson-$PID"
-  # Windows lets go of a folder in which a program runs, but lets nobody write to the program itself.
+  # Windows may let go of a folder in which a program runs, but lets nobody write to the program itself.
   function Move-Away {
     try {
       Get-ChildItem $app -Recurse -Filter *.exe | ForEach-Object { [IO.File]::Open($_.FullName, 'Open', 'ReadWrite', 'None').Close() }
