@@ -21,13 +21,15 @@ pub struct FullRenderResult {
 }
 
 /// Makes one shot's media and returns the shot pointing at it. Files only: saving the project is the
-/// caller's, so the editor can render in the background while the project keeps changing.
+/// caller's, so the editor can render in the background while the project keeps changing. The stills that
+/// cost money come from `next_still` first.
 pub fn render_shot_media(
     root: str,
     repo_root: str,
     p: Project,
     shot: Shot,
     preview: bool,
+    say: |str| -> (),
 ) -> (Shot, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
     ensure_project_dirs(root, p.id)?
     let stamp = now_ms()
@@ -47,30 +49,32 @@ pub fn render_shot_media(
     // These bring their own picture.
     if shot.kind != "gemini_image" && shot.kind != "website" && screen_site(shot).is_none() { require_picture(shot)? }
     if shot.kind == "gemini_image" {
-        // Keep the image unless its prompt changed, or nothing did, which means another take was asked for.
-        let have = shot.image_key == shot_image_key(p, shot) && (try { std.sys.Fs.exists(shot.image_path)? } catch { std.sys.IoError { .. } => false })
-        if !have || !shot_needs_render(p, shot) {
-            done.image_path = std.path.join(project_subdir(root, p.id, "assets")?, "${shot.id}-${stamp}.png")
-            done.image_key = shot_image_key(p, shot)
-            log = project_image(p.provider, image_prompt(p, shot), "", p.format, gemini_tmp, done.image_path)?
-            log.push("\n")
-        }
-        log.push(ffmpeg_animate_image(repo_root, p, want, done.image_path, out)?)
+        log = ffmpeg_animate_image(repo_root, p, want, shot.image_path, out)?
     } else if shot.kind == "gemini_veo" {
-        let prompt = if !shot.prompt.is_empty() { shot.prompt.clone() } else { "${p.brand.name} commercial motion shot: ${shot.headline}" }
-        if !shot.image_path.is_empty() && !is_within_dir(shot.image_path, project_dir(root, p.id)?) {
+        // A frame made for a cast that is no longer in the clip is left out.
+        let frame = if has_still(p, shot) { shot.image_path.clone() } else { picked_frame(shot) }
+        if flows_from(p, shot) is .Some(before) {
+            say("Taking the last picture of ${before.name}")
+            frame = std.path.join(project_subdir(root, p.id, "assets")?, "$FIRST_FRAME${shot.id}-$stamp.png")
+            last_picture(root, repo_root, p, before, frame)?
+            done.image_path = frame.clone()
+            done.image_key = shot_image_key(p, shot)
+            say("Filming")
+        }
+        if !frame.is_empty() && !is_within_dir(frame, project_dir(root, p.id)?) {
             fail crimson_err("forbidden_image_path", "the reference image_path must reside inside the project directory")
         }
-        log = project_video(p.provider, prompt, "", shot.image_path, p.format.aspect, shot.duration_ms, gemini_tmp, out)?
         // New footage: the old in point means nothing in it.
-        done.trim_in_ms = 0
+        done.trim_in_ms = film_lead(p, shot)
+        log = project_video(p.provider, film_prompt(p, shot), "", frame, p.format.aspect, done.trim_in_ms + shot.duration_ms, gemini_tmp, out)?
+        if (probe_media(out) ?? MediaInfo {}).srgb { ffmpeg_say_709(out) }
     } else if shot.kind == "website" || (is_scene(shot) && resolve_chrome_bin().is_some()) {
         log = film_web(repo_root, p, want, out)?
     } else if shot.kind == "baku_3d" || shot.kind == "blender_3d" {
         if screen_site(shot) is .Some(url) {
             // The page on the screen is photographed once, and again when another take is asked for.
             let have = shot.image_key == shot_image_key(p, shot) && (try { std.sys.Fs.exists(shot.image_path)? } catch { std.sys.IoError { .. } => false })
-            if !have || !shot_needs_render(p, shot) {
+            if !have || another_take(p, shot, preview) {
                 done.image_path = std.path.join(project_subdir(root, p.id, "assets")?, "${shot.id}-${stamp}.png")
                 done.image_key = shot_image_key(p, shot)
                 picture_site(repo_root, p, url, done.image_path)?
@@ -78,7 +82,7 @@ pub fn render_shot_media(
             want.image_path = done.image_path.clone()
         }
         let (vid, blend, r_log) = if shot.kind == "baku_3d" {
-            baku_render_shot(root, repo_root, p, want, preview, base)?
+            baku_render_shot(root, repo_root, p, want, preview, base, |s| say(s))?
         } else {
             blender_render_shot(root, repo_root, p, want, preview, base)?
         }
@@ -113,7 +117,16 @@ pub fn render_shot_media(
     (move done, log)
 }
 
-/// Renders one shot and saves the project with the result, or with the error on the shot.
+/// The picture a clip ends on, for the film that carries on from it.
+priv fn last_picture(root: str, repo_root: str, p: Project, s: Shot, path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    // A world ends the same way however it was rendered: film is not bought from a draft.
+    if is_world(s) && (shot_needs_render(p, s) || shot_is_draft(s)) { return world_end(root, repo_root, p, s, path)? }
+    if s.video_path.is_empty() { fail crimson_err("not_made_yet", "This film carries on from “${s.name}”, which is not made yet. Make that clip first.") }
+    ffmpeg_last_picture(s, p.format.fps, path)?
+}
+
+/// Renders one shot and saves the project with the result, or with the error on the shot. That takes a while, and
+/// somebody may change the video meanwhile: every result goes onto the video as it is by then.
 pub fn render_single_shot(
     root: str,
     repo_root: str,
@@ -124,20 +137,30 @@ pub fn render_single_shot(
     let .Some(idx) = find_shot_index(p, shot_id) else {
         fail crimson_err("shot_not_found", "shot '$shot_id' not found in project '${p.id}'")
     }
-    let shot = p.shots[idx].clone()
+    let p = save_project(root, move p)?
+    let again = another_take(p, p.shots[idx], preview)
+    let notes = ""
     let (next, ok, log): (Shot, bool, str) = try {
-        let (done, log) = render_shot_media(root, repo_root, p, shot, preview)?
-        (move done, true, log)
+        while next_still(root, repo_root, mut p, idx, mut again, |_| {})? is .Some(made) {
+            notes.push("${made.log}\n")
+            let now = load_project(root, p.id)?
+            apply_stills(mut now, made)
+            let _ = save_project(root, move now)?
+        }
+        let (done, log) = render_shot_media(root, repo_root, p, p.shots[idx], preview, |_| {})?
+        (move done, true, "$notes$log")
     } catch {
         CrimsonError { code, message } => {
+            let shot = p.shots[idx].clone()
             shot.status = "error"
             shot.last_error = message.clone()
             (move shot, false, "[$code] $message")
         },
     }
     let output_path = if ok { next.video_path.clone() } else { "" }
-    replace_shot_at(mut p.shots, idx, move next)
-    let saved = save_project(root, move p)?
+    let now = load_project(root, p.id)?
+    if !apply_shot_media(mut now, next) { fail crimson_err("shot_not_found", "“${next.name}” was deleted while it was being made.") }
+    let saved = save_project(root, move now)?
     let tl = compute_timeline(saved)
     ShotRenderResult { ok, project: move saved, timeline: move tl, output_path, log }
 }
@@ -151,15 +174,9 @@ pub fn render_all_and_assemble(
     preview: bool,
 ) -> FullRenderResult needs { Av, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
     let log_buf = std.bytes.Bytes.new()
-    let shot_ids: Vec<str> = []
     resolve_media_lengths(mut p)
-    for s in p.shots {
-        if shot_needs_render(p, s) || (!preview && shot_is_draft(s)) {
-            shot_ids.push(s.id.clone())
-        } else {
-            log_buf.push_str("=== ${s.id} (up to date) ===\n")
-        }
-    }
+    let shot_ids = shots_to_render(p, preview)
+    for s in p.shots { if !shot_ids.contains(s.id) { log_buf.push_str("=== ${s.id} (up to date) ===\n") } }
     let cur = p
     let all_ok = true
 
@@ -174,7 +191,9 @@ pub fn render_all_and_assemble(
         if !audio_needs_render(c) { continue }
         try {
             let (done, log) = generate_audio_media(root, cur, c)?
+            cur = load_project(root, cur.id)?
             let _ = apply_audio_media(mut cur, done)
+            cur = save_project(root, cur.clone())?
             log_buf.push_str("=== ${c.id} (ok=true) ===\n$log\n")
         } catch {
             e => { all_ok = false; log_buf.push_str("=== ${c.id} (ok=false) ===\n${e.message}\n") }

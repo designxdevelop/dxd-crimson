@@ -135,9 +135,11 @@ Run `crimson provider launch` to inspect the saved choices. Image, voice and vid
 
 ## What the Director can do
 
-The built-in Director can answer creative questions and edit existing clips. It can change titles, transitions, shot order and duration, camera moves on pages and still images, audio start times, names and volume. A request can contain up to 64 field changes. Numeric values are range checked and timing snaps to frames. The whole edit is rejected if a change is invalid or the saved project has changed while the provider was responding.
+The built-in Director can answer creative questions and edit existing clips. It can change titles, transitions, shot order and duration, the words worlds, pictures and film are made from, who is in them and what is said, camera moves on pages and still images, audio start times, names and volume. A request can contain up to 64 field changes. Numeric values are range checked and timing snaps to frames. The whole edit is rejected if a change is invalid or the saved project has changed while the provider was responding.
 
 The built-in Director receives the request and a text summary of the project, brand, canvas, shots and audio timing. It cannot run commands, select arbitrary paths, delete clips, generate media or export. Storyboard planning sends the brief, format and applicable brand or website details. A website in a brief is read before planning. Avoid putting credentials, private links or confidential material in prompts or project copy.
+
+The OpenCode Director sees what it makes. It builds the scene of a [world](../README.md#fly-through-worlds), gets pictures of it and corrects it, and it looks at finished clips before it decides on another take. Choose a model that takes images. One request may run for forty minutes.
 
 For an agent with MCP tools, install and authenticate OpenCode separately. Specify a provider-qualified OpenCode model to select its CLI explicitly from any project.
 

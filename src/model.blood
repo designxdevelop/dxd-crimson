@@ -118,8 +118,28 @@ pub struct Shot {
     pub volume: u64 = 100,
     /// Fingerprint of what the media was rendered from, so the editor can tell when it is out of date.
     pub render_key: str = "",
-    /// Fingerprint of the prompt an AI image was made from. The image costs money, the move over it does not.
+    /// Fingerprint of the words an AI image, or the scene of a world, was made from. Those cost money, the move over
+    /// the one and the rendering of the other do not.
     pub image_key: str = "",
+    /// Who of the project's cast is in it, by name.
+    pub cast: Vec<str> = [],
+    /// What is said in a film clip, one line per speaker: "Tom: I thought so."
+    pub dialogue: str = "",
+}
+
+/// Somebody or something that comes back in a film and has to look the same every time.
+@derive(std.Json, std.Eq)
+pub struct CastMember {
+    pub name: str,
+    /// One of CAST_KINDS.
+    pub kind: str = "person",
+    /// What never changes: age, build, face, hair, clothes, colors, materials.
+    pub look: str = "",
+    /// How they sound when they speak.
+    pub voice: str = "",
+    pub picture: str = "",
+    /// Fingerprint of the look the picture was made from. A picture of the user's own has none.
+    pub key: str = "",
 }
 
 /// A clip on the voice or music track, placed in milliseconds on the timeline.
@@ -174,6 +194,7 @@ pub struct Project {
     pub brand: Brand = Brand {},
     pub format: Format = Format {},
     pub provider: ProviderConfig = ProviderConfig {},
+    pub cast: Vec<CastMember> = [],
     /// Older projects kept one music file here; loading moves it onto the music track.
     pub audio_track: str = "",
     pub shots: Vec<Shot> = [],
@@ -300,7 +321,7 @@ pub fn image_prompt(p: Project, s: Shot) -> str {
 }
 
 pub fn shot_image_key(p: Project, s: Shot) -> str {
-    "${std.hash.xxh64(std.bytes.of_str("${image_prompt(p, s)}|${p.format.aspect}"), 0u64)}"
+    "${std.hash.xxh64(std.bytes.of_str("${unnamed(s, image_prompt(p, s))}|${p.format.aspect}${cast_key(p, s)}"), 0u64)}"
 }
 
 /// The words on a clip are the words that were typed. Only where the lettering is the whole picture
@@ -350,6 +371,57 @@ pub fn fade_ms(s: Shot) -> u64 {
     std.num.min(if s.transition_ms == 0 { 500u64 } else { s.transition_ms }, s.duration_ms / 2)
 }
 
+/// A place to move through: a scene of its own, built on bridges/baku/stage.js and rendered like a photograph.
+pub fn is_world(s: Shot) -> bool { s.kind == "baku_3d" && s.template == "world" }
+
+/// The clip a world opens into at its end: the next one, when that comes in "through" it.
+pub fn opens_into(p: Project, s: Shot) -> Option<Shot> {
+    if !is_world(s) { return .None }
+    let .Some(ix) = find_shot_index(p, s.id) else { return .None }
+    if ix + 1 < p.shots.len() && p.shots[ix + 1].transition == "through" { .Some(p.shots[ix + 1].clone()) } else { .None }
+}
+
+pub fn clip_before(p: Project, s: Shot) -> Option<Shot> {
+    let .Some(ix) = find_shot_index(p, s.id) else { return .None }
+    if ix == 0 { .None } else { .Some(p.shots[ix - 1].clone()) }
+}
+
+/// Only a world can be gone through, and only film flows, out of a world or other film.
+pub fn can_enter(before: Option<Shot>, s: Shot, how: str) -> bool {
+    let .Some(b) = before else { return how != "through" && how != "flow" }
+    if how == "through" { is_world(b) && s.kind != "title_card" }
+    else if how == "flow" { s.kind == "gemini_veo" && (is_world(b) || b.kind == "gemini_veo") }
+    else { true }
+}
+
+/// The clip a film carries on from: it "flows" out of the one before, whose last picture is its first.
+pub fn flows_from(p: Project, s: Shot) -> Option<Shot> {
+    if s.kind == "gemini_veo" && s.transition == "flow" { clip_before(p, s) } else { .None }
+}
+
+/// Film that comes in through a world is seen behind the opening before its cut, so it is made that much longer.
+pub fn film_lead(p: Project, s: Shot) -> u64 {
+    if s.kind != "gemini_veo" { return 0 }
+    let .Some(before) = clip_before(p, s) else { return 0 }
+    if opens_into(p, before).is_some() { 2000 } else { 0 }
+}
+
+/// The clip that has to be there before the one at `ix` can be made.
+pub fn waits_for(p: Project, ix: u64) -> Option<u64> {
+    if opens_into(p, p.shots[ix]).is_some() { .Some(ix + 1) } else if flows_from(p, p.shots[ix]).is_some() { .Some(ix - 1) } else { .None }
+}
+
+/// All clips in the order they are made: as they stand, but whatever a world opens into comes before that world.
+pub fn making_order(p: Project) -> Vec<u64> {
+    let (out, held): (Vec<u64>, Vec<u64>) = ([], [])
+    for ix in 0..p.shots.len() {
+        held.push(ix)
+        if opens_into(p, p.shots[ix]).is_some() { continue }
+        while held.try_pop() is .Some(i) { out.push(i) }
+    }
+    out
+}
+
 /// "Powered by Blood" never comes without its drop.
 pub fn has_droplet(s: Shot) -> bool {
     std.text.lower(s.subheadline.trim()) == "powered by blood"
@@ -361,17 +433,21 @@ pub fn shot_render_key(p: Project, s: Shot) -> str {
     let f = p.format
     let title = shown_headline(p, s)
     let picture = if s.kind == "gemini_image" {
-        "${s.prompt}|${s.camera_motion}|${s.headline}|${s.subheadline}"
+        "${unnamed(s, s.prompt)}|${s.camera_motion}|${s.headline}|${s.subheadline}${cast_key(p, s)}"
     } else if s.kind == "website" {
         "${s.prompt}|${page_move(s)}|${s.headline}|${s.subheadline}"
     } else if s.kind == "gemini_veo" {
-        "${s.prompt}|${s.image_path}"
+        film_key(p, s)
     } else if s.kind == "media" {
         "${s.image_path}|${s.camera_motion}|${s.headline}|${s.subheadline}"
     } else if s.kind == "baku_3d" || s.kind == "blender_3d" {
         // Rendering saves its scene in renders/; any other .blend is the user's own and decides the picture.
         let own = if s.blend_path.contains("/renders/") { "" } else { s.blend_path.clone() }
-        "$title|${s.subheadline}|${s.template}|${s.script_path}|${s.image_path}|$own|${screen_site(s) ?? ""}"
+        // The end of a world shows the beginning of the next clip, to the frame.
+        let film = if opens_into(p, s) is .Some(n) { "|${std.path.file_name(n.video_path) ?? ""}+${n.trim_in_ms}-${s.trim_in_ms + s.duration_ms}" } else { "" }
+        // The words count where the scene was written from them.
+        let words = if is_world(s) && has_still(p, s) { "|${s.prompt}" } else { "" }
+        "$title|${s.subheadline}|${s.template}|${s.script_path}|${s.image_path}|$own|${screen_site(s) ?? ""}$film$words"
     } else {
         "$title|${s.subheadline}|${s.image_path}|${on_brand_color(s.template)}${if is_scene(s) { title_look(s.template) } else { "" }}"
     }
@@ -450,8 +526,14 @@ test "clips made by older versions stay made, and a fade or a style makes nothin
         Shot { id: "b", name: "B", kind: "website", prompt: "https://example.com", transition: "punch" },
         Shot { id: "c", name: "C", kind: "gemini_image", prompt: "A lake", transition: "flash" },
         Shot { id: "d", name: "D", kind: "media", video_path: "/d.mp4", transition: "cut" },
+        Shot { id: "e", name: "E", kind: "gemini_veo", prompt: "Waves" },
+        Shot { id: "f", name: "F", kind: "gemini_veo", prompt: "Waves", image_path: "/p/assets/reference-1.png" },
+        // Was a picture before somebody brought it to life.
+        Shot { id: "g", name: "G", kind: "gemini_veo", prompt: "Waves", image_path: "/p/assets/shot-01-5.png", image_key: "77" },
     ]
-    assert shots.map(|s| shot_render_key(p, s)) == ["title_card-1956759144731922744", "website-18211385851323839688", "gemini_image-17297560411311743213", "media-3923425553123069911"]
+    assert shots.map(|s| shot_render_key(p, s)) == ["title_card-1956759144731922744", "website-18211385851323839688", "gemini_image-17297560411311743213", "media-3923425553123069911",
+        "gemini_veo-10841231575386106890", "gemini_veo-11275488766518458783", "gemini_veo-1651811348712878011"]
+    assert shot_image_key(p, shots[4]) == "8552774032510007966" && !shots.any(|s| s.kind == "gemini_veo" && has_still(p, s))
     for s in shots {
         let cut = s.clone()
         cut.transition = "cut"

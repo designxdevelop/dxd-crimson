@@ -21,11 +21,11 @@ Any other MCP client can start the same command. Then say what you want:
 
 > Make a 30-second reel for example.com. High energy, EDM, a smug voiceover. Give me a vertical version too.
 
-The agent plans the shots, films the pages, sets the titles, renders 3D scenes, adds voice and music, and exports an MP4. Keep directing in the same chat: "hold the logo still", "less smug". What you get is a normal project, so you can open it in Crimson and change any clip by hand. If it is already open, the editor picks up what the agent changes.
+The agent plans the shots, builds 3D worlds and flies through them, films the pages, sets the titles, adds voice and music, and exports an MP4. Keep directing in the same chat: "hold the logo still", "less smug". What you get is a normal project, so you can open it in Crimson and change any clip by hand. If it is already open, the editor picks up what the agent changes.
 
 The reel on [designxdevelop.com](https://designxdevelop.com/tools/crimson/) was made this way. [Its project](examples/dxd-buzz-reel-cut-2) is in this repository.
 
-- **No AI key** is needed for filmed pages, titles, 3D scenes, your own footage, motion and exports.
+- **No AI key** is needed for filmed pages, titles, 3D scenes and the worlds your agent writes, your own footage, motion and exports.
 - **With a key** in Settings, the agent can also use AI voices, music, pictures and video. Your [provider](docs/providers.md) may charge for them.
 - **The [Crimson skill](.opencode/skills/crimson-video/SKILL.md)** teaches an agent every tool, shot type and motion option.
 - **In the app**, ask the Director under **Ideas** for the same kind of changes.
@@ -42,6 +42,34 @@ crimson render teaser
 
 The brief decides how the video feels, and if it does not say, Crimson picks a style at random. Or say it yourself: `--style calm`, `upbeat`, `cinematic`, `hype`, or your own words, like `--style "quiet nature documentary"`. The app has the same choice beside **Create storyboard**.
 
+## Fly through worlds
+
+The best shots are places nobody has been to. Crimson builds them in Blender and renders them like photographs: a stone gate in the open sea, letters as tall as houses in the dunes, a moon that fills the sky, your website on a screen the size of a building. Between them it films what lives, with AI video, and joins the two into one take:
+
+- **Through.** A world ends at an opening, and the next clip is already running behind it. The camera flies in, and there is no cut to see.
+- **Flow.** A film begins with the last picture of the clip before it, and goes on from there.
+
+Your agent, or the Director under **Ideas**, writes each world as a short program, looks at pictures of it and corrects it until it is right. Without one, your storyboard model does the same for about 20 cents a world. Rendering is free and happens on your Mac: about ten seconds for each frame at 1920 × 1080 on an M2 Max, so a world of five seconds takes about 20 minutes. Drafts take one.
+
+Worlds need [Baku](https://trybaku.com), a headless Blender. In the app, add a **3D** clip and describe the place.
+
+## Make a short film
+
+A video needs no website. Ask for a film, a story or a scene of up to five minutes, in the app or from your agent:
+
+> A three-minute short film about an old lighthouse keeper who finds a message in a bottle and answers it.
+
+Crimson writes the story, the lines and a cast. It makes one picture of every person, place and thing that comes back, and films each shot with those pictures, so they look the same throughout. Your dog, your product or a drawing can play a part, too, from a picture of your own. Change a look or a line, and only the clips it touches have to be made again.
+
+Pictures and film come from a paid model. With Google, a film costs about 7 cents a second, so three minutes come to about $13. The app shows the price on the button. `crimson render` and your agent say it first, and above $2 they make nothing until you name a budget:
+
+```sh
+crimson init "The keeper" --id keeper
+crimson plan keeper --brief "A one-minute short film about an old lighthouse keeper who finds a message in a bottle and answers it."
+crimson cast keeper                # who is in it, and what they look like
+crimson render keeper --budget 5
+```
+
 ## Your first edit
 
 1. On **macOS 15 or later**, unzip Crimson and move it to Applications. Install FFmpeg and ffprobe with `brew install ffmpeg` using [Homebrew](https://brew.sh/).
@@ -54,6 +82,7 @@ Editing, recording, graphics, local captions and exporting work without an AI ke
 
 ## What you can make
 
+- **[3D worlds](#fly-through-worlds)** the size of a landscape, rendered like photographs, that open into film.
 - **[Screen demos](docs/recording.md)** with cursor and click highlights. Trim, split, reorder and snap clips. Mix narration and music with automatic ducking.
 - **[Motion graphics](docs/motion-editor.md)** with text, images, shapes, masks, camera moves, pointers and custom easing. Adjust a portrait layout independently of your widescreen cut. Import simple Lottie artwork or turn SRT and WebVTT cues into editable titles.
 - **[Website videos](docs/website-motion.md)** from a URL. Film a page, follow a selector, choreograph scrolls and animate type in Chrome. For 3D scenes, use [Baku](https://trybaku.com) or [Blender](https://www.blender.org/).
@@ -118,6 +147,7 @@ Install [Blood](https://blood-lang.org/) 0.0.19 and Xcode's command line tools.
 ./scripts/build-macos-app.sh            # bundles dist/Crimson.app
 python3 tests/test_color.py             # HDR, alpha, playback and framing
 python3 tests/test_studio.py            # CLI and loopback web editor
+python3 tests/test_films.py             # Short films, with a stand-in for the paid models
 ./tests/test_panels.sh                  # Mac editor sheets
 ```
 

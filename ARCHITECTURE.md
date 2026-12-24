@@ -11,6 +11,7 @@ One [Blood](https://blood-lang.org/) 0.0.19 program runs the Mac editor, command
 | `src/edit.blood` | Trim, split, reorder, undo, and the fields an agent may change |
 | `src/model.blood`, `src/store.blood`, `src/timing.blood` | The project, its file, exact frames and timecode |
 | `src/storyboard.blood` | Optionally reads a site, asks the selected planner for a plan in beats and creates clips, voice lines and a music brief |
+| `src/cast.blood` | The cast of a film: its pictures, first frames, what a film model is told, and which clips a change touches |
 | `src/style.blood` | What the planner is told about calm, upbeat, cinematic and hype videos, and the check that keeps a calm one calm |
 | `src/website.blood`, `bridges/web/` | Films pages and moving type in Chrome |
 | `src/audio.blood` | Voices and music: ducking, cue points, and cutting a track so its drop lands on the cut |
@@ -114,6 +115,7 @@ The store resolves project-managed paths when opening a package, including neste
       "template": "slam"
     }
   ],
+  "cast": [],
   "audio_clips": [
     { "id": "audio-01", "track": "voice", "prompt": "Watch this.", "voice": "Puck", "style": "deadpan", "start_ms": 0 },
     { "id": "audio-02", "track": "music", "prompt": "128 BPM. Festival EDM, instrumental.\n0:01.875 Drop: kick on every beat", "volume": 70 }
@@ -133,17 +135,50 @@ The style, or else the tempo of the music, also says how hard pictures push. Pag
 
 - `website`: real pages with optional [selector targets and scroll timing](docs/website-motion.md). `prompt` is the address. `camera_motion` is `static`, `fly`, or `wall` with several addresses; anything else scrolls
 - `title_card`: type. `template` is `title_card` (still), `soft`, `slam`, `stack`, `rows` or `quote`; `title_accent`, `slam_accent` and so on put the brand's color behind it. A logo in `image_path` makes it an end card
-- `baku_3d`: Baku, with `bridges/baku/<template>.js` or a script of your own in `script_path`
+- `baku_3d`: Baku, with `bridges/baku/<template>.js` or a script of your own in `script_path`. The template `world` has no file: every world is a program of its own, see [Worlds](#worlds)
 - `blender_3d`: Blender, with `bridges/blender/render_scene.py` or your own `blend_path`
 - `gemini_image`: a generated still from the selected provider with a camera move (`zoom_in`, `zoom_out`, `pan_left`, `pan_right`, `static`)
 - `gemini_veo`: generated video from the selected video provider, from `prompt` and an optional first frame in `image_path`
 - `media`: a picture or video you imported
 
+### `cast`, who comes back
+
+A film keeps the people, places and things that have to look the same in every shot. A clip names them, and has what they say:
+
+```json
+{
+  "cast": [
+    { "name": "Ida", "kind": "person", "look": "About 70, small and wiry, a white braid, …", "voice": "low and dry", "picture": "assets/cast-….png", "key": "…" }
+  ],
+  "shots": [
+    {
+      "id": "shot-04",
+      "kind": "gemini_veo",
+      "prompt": "Close, on the steps. Ida pulls a rolled letter from the bottle and reads.",
+      "cast": ["Ida"],
+      "dialogue": "Ida: Is anybody there?"
+    }
+  ]
+}
+```
+
+- `picture` shows a member alone, on a plain ground, or a place without people. It is made the first time a clip needs it, and `key` says which `kind` and `look` it was made from. A picture without a `key` is the user's own and is never made again.
+- A `gemini_image` is made with the pictures of everybody in it attached. A `gemini_veo` gets a first frame made the same way, and the film starts from it. The frame is in `image_path` with its own `image_key`. One without a key was picked by hand and is used as it is.
+- Only Gemini's picture models, directly or through Zen, are shown pictures. For the others the looks go in as words, and no pictures of the cast are made.
+- `shot_render_key` includes the looks and pictures of the members in the clip, so a changed look makes exactly their clips out of date. It leaves out what the making itself adds, and names, so neither a first picture nor another name does. A clip without a cast has the key it had before there was one.
+- `dialogue` has a line for each speaker, `Name: words`. The film model gets it with the speakers' voices, and is asked for no music, subtitles or lettering. The music gets out of its way in the player and the export, as it does for a voice line.
+
+The price of a clip counts the first frame and the cast's pictures that are still missing, each picture once. `making_costs` is the sum for the video. `crimson render` and `crimson_make_clip` make nothing when it is above $2 and no budget was given.
+
+A plan says how many seconds the video should have. `measured` in `src/storyboard.blood` stretches or shrinks its shots by whole beats until it has them, up to 300, and never below the time its lines take. An answer that was cut off is an error, and the project stays as it was.
+
 ### `transition`, how a clip comes in
 
-`cut`, `punch` (lands too large and snaps to size), `flash`, or `fade`. Punch and flash are part of the clip's own media. Moving pages and moving type land by themselves, and footage takes neither.
+`cut`, `punch` (lands too large and snaps to size), `flash`, `fade`, `through` or `flow`. Punch and flash are part of the clip's own media. Moving pages and moving type land by themselves, and footage takes neither.
 
 A `fade` works for every clip, footage too. The player and the export draw it over the picture of the clip before, in linear light, so changing it makes no clip again. It takes `transition_ms`, or half a second when that is 0, and never more than half of the clip. The clip before runs on past its cut while its media lasts, then holds its last frame. The first clip fades in from the background. Layers stay above a fade, and the sound cuts. The browser version plays a cut there and exports the fade.
+
+`through` belongs to the clip right after a world. The film of that clip is seen through an opening of the world before its cut, and the camera ends inside it, so the last frame of the world is the picture before the first frame of the clip. `flow` belongs to generated film after a world or after other film: its first frame is the last picture of the clip before. Anywhere else both are a plain cut (`can_enter` in `src/model.blood`).
 
 ## The browser version (`crimson studio`, `127.0.0.1:4310`)
 
@@ -162,7 +197,7 @@ JSON API:
   {
     "ok": true,
     "name": "dxd-crimson",
-    "version": "0.3.4",
+    "version": "0.4.0",
     "workspace": "/abs/path",
     "tools": {
       "blood": { "available": true, "path": "...", "detail": "..." },
@@ -218,7 +253,7 @@ JSON API:
 
 ## MCP (`crimson mcp`)
 
-JSON-RPC 2.0 over stdio. `tools/list` reports 22 tools. In addition to timeline editing and rendering, `crimson_models` lists account models, `crimson_provider` saves task choices, `crimson_canvas` and `crimson_motion` edit layout, `crimson_export_srt` writes local captions, and `crimson_assemble_video` accepts a batch of deliveries.
+JSON-RPC 2.0 over stdio. `tools/list` reports 23 tools. In addition to timeline editing and rendering, `crimson_cast` changes who is in a film, `crimson_models` lists account models, `crimson_provider` saves task choices, `crimson_canvas` and `crimson_motion` edit layout, `crimson_export_srt` writes local captions, and `crimson_assemble_video` accepts a batch of deliveries.
 
 The [Director](docs/providers.md) supports built-in model routes and an external OpenCode agent configured in `.opencode/agents/director.md`. Local SRT export never submits a transcription request.
 
@@ -240,6 +275,14 @@ Templates:
 - `bridges/baku/product_turntable.js` — Studio cyclorama, glossy obsidian/metallic product hero monolith + glowing accent ring + orbital 3D camera animation.
 - `bridges/baku/title_monolith.js` — Extruded 3D typography (`headline` + `subheadline`) with dramatic crimson/brand rim lighting, reflective dark floor, and cinematic push-in camera move.
 - `bridges/baku/device_showcase.js` — Sleek chamfered 3D display slab framed in dark anodized aluminum; loads `PARAMS.image_path` (if provided) onto the emissive screen material (without one, an interface in the brand's colors), with smooth hero tilt & dolly.
+
+#### Worlds
+
+A world is a short program on `bridges/baku/stage.js`, a film set for enormous places: sky and sun, dunes, mountains, the sea, hewn stone, letters, liquid metal, screens, birds, and a camera that flies through them. `bridges/baku/worlds/GUIDE.md` explains it, and the worlds beside it are finished ones. Baku runs the program in a closed JavaScript without files or network, so a program a model wrote can be run safely.
+
+- **Who writes it.** `write_scene` in `src/world.blood` has the storyboard model write the program, builds it, shows the model four pictures and lets it correct them, up to five requests in all. Errors go back to it, too. Agents and the Director do the same themselves through the `crimson_world` tool, and `crimson world` does it from a shell. The program is kept as `assets/world-<shot>-<time>.js` and written again only when the words of the shot change.
+- **What is seen through the opening.** The clip behind it is made first (`making_order`), generated film two seconds longer than its shot (`film_lead`). It goes to Blender as one lossless file. The opening shows it exactly as a flat screen would, untouched by the light and the lens of the world, so the crossing is the same picture on both sides of the cut. Its sound comes up while the camera flies in.
+- **How it is rendered.** Cycles with 40 samples, noise removed, motion blur, on the graphics chip where Blender finds one. A draft has 12 samples, 640 pixels and 8 frames a second.
 
 ### 2. Blender 5.1+ Python Bridge (`bridges/blender/render_scene.py`)
 Invoked as:

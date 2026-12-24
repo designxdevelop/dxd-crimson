@@ -520,6 +520,25 @@ class BakuBridgeTest(TempDir):
         error = self.ba("script.run", "--path", self.write("bad.js", "throw new Error('boom')"), code=1)
         self.assertEqual((error["ok"], error["error"]["code"]), (False, "SCRIPT_ERROR"))
 
+    def test_every_world_can_be_built(self):
+        """The set and its scenes, small: each one gets a camera, and the gate opens onto the next clip."""
+        shutil.copyfile(BRIDGES / "baku" / "stage.js", self.tmp / "stage.js")
+        params = {**LOOK, "headline": "DEEP", "image_path": self.picture(), "width": 320, "height": 180, "fps": 24, "frames": 24,
+                  "samples": 4, "draft": True, "clip": None, "kit": str(BRIDGES / "baku")}
+        worlds = sorted((BRIDGES / "baku" / "worlds").glob("*.js"))
+        self.assertGreaterEqual(len(worlds), 6)
+        for world in worlds:
+            with self.subTest(world.stem):
+                script = self.write(f"{world.stem}.js", f"const PARAMS = {json.dumps(params)};\n" + world.read_text())
+                self.ba("session.reset", "--width", "320", "--height", "180", "--fps", "24", "--samples", "4")
+                result = self.ba("script.run", "--path", script)["result"]
+                self.assertEqual((result["frames"], result["camera"]), (24, "Camera"), result)
+                if world.stem == "gate":
+                    self.assertTrue(12 < result["arrival"] <= 24, result)
+                    png = str(self.tmp / "gate.png")
+                    self.ba("render.frame", "--frame", "12", "--path", png, "--attach", "none")
+                    self.assertPicture(png, (320, 180))
+
 
 class SourceTest(unittest.TestCase):
     def test_no_former_name(self):
@@ -529,7 +548,7 @@ class SourceTest(unittest.TestCase):
 
     def test_baku_templates_share_one_rig(self):
         rigs = {p.read_text().split("// ---- shared rig")[1].split("// ---- end shared rig")[0]
-                for p in (BRIDGES / "baku").glob("*.js")}
+                for p in (BRIDGES / "baku").glob("*.js") if p.name != "stage.js"}
         self.assertEqual(len(rigs), 1)
 
 
