@@ -18,7 +18,7 @@ elif command -v dnf; then
   dnf -y -q install "https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm" >/dev/null
   dnf -y -q install --allowerasing ffmpeg curl python3 chromium libwayland-client libxkbcommon libxcb harfbuzz fontconfig freetype vulkan-loader mesa-vulkan-drivers dejavu-sans-fonts >/dev/null
 elif command -v zypper; then
-  zypper -q -n install curl python3 chromium libwayland-client0 libxkbcommon0 libxcb1 libxcb-randr0 libharfbuzz0 fontconfig libfreetype6 libvulkan1 libvulkan_lvp dejavu-fonts ffmpeg gawk findutils >/dev/null
+  zypper -q -n install curl python3 chromium libwayland-client0 libxkbcommon0 libxcb1 libxcb-randr0 libharfbuzz0 fontconfig libfreetype6 libvulkan1 libvulkan_lvp dejavu-fonts ffmpeg gawk findutils opi >/dev/null
 fi
 
 export HOME="${HOME:-/root}" PATH="$HOME/.local/bin:$PATH"
@@ -26,6 +26,11 @@ CRIMSON_ARCHIVE="$ARCHIVE" sh "$HERE/scripts/install.sh"
 cd /
 crimson --version
 crimson doctor || true
+# openSUSE's own ffmpeg writes no H.264. Crimson says how to get the full one, and that has to work.
+if command -v zypper; then
+  crimson doctor | grep "opi codecs"
+  opi -n codecs >/dev/null
+fi
 crimson app --headless-render "$OUT/home.png"
 # One plain color means that nothing was drawn. wgpu refuses the software driver of older systems on some processors.
 (( $(stat -c %s "$OUT/home.png") > 20000 )) || { echo "The window stayed empty"; EMPTY=1; }
