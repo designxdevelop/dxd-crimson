@@ -25,7 +25,7 @@ OpenCode adds the server name in front of each tool, so `crimson_doctor` is list
 | `crimson_doctor` | none | Tool versions, paths and provider status |
 | `crimson_provider` | **project_id**, active, model, director, director_model, images, image_model, voices, voice_model, videos, video_model, image_video, image_video_model, caption_model, music_model | Inspect or change independent providers and models. Never send credentials |
 | `crimson_list_projects` | none | Every project in the workspace |
-| `crimson_create_project` | **name**, id, brief, aspect (`16:9`, `9:16`, `1:1`, `4:5`, `3:2`, `21:9`, `4k`), fps, brand_name, primary_color | A new project |
+| `crimson_create_project` | **name**, id, brief, aspect (`16:9`, `9:16`, `1:1`, `4:5`, `3:2`, `21:9`, `4k`), fps, brand_name, primary_color | A new project. Without `brand_name` the brand is a placeholder, "Crimson by DXD", which belongs in no video |
 | `crimson_get_project` | **project_id** | The project, with exact frames and timecodes |
 | `crimson_add_shot` | **project_id**, **name**, **kind**, duration_ms, prompt, headline, subheadline, template, camera_motion, transition, image_path, video_path, blend_path | One shot added at the end |
 | `crimson_edit_clip` | **project_id**, **clip_id**, set, position, delete | One shot or sound changed, moved or deleted |

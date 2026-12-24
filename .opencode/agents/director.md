@@ -37,7 +37,7 @@ When the request is for direction or feedback only, give it without changing the
 - One headline per shot, four words or fewer, naming something concrete. The subheadline adds a fact the headline lacks. Drop it when it has nothing to add.
 - Keep text and faces out of the top 12% and bottom 20% of a 9:16 frame, where the app's own controls sit.
 - Never invent product claims, numbers, customers or quotes. Use what the brief gives you, and ask for the fact when the shot needs one.
-- End on one call to action, with the brand name and nothing competing with it.
+- End on one call to action, with the brand name and nothing competing with it. A brand called "Crimson by DXD", "Powered by Blood" is the placeholder of a new project and belongs in no video: take the name from the brief, or end without one.
 
 ## Choosing an engine
 
