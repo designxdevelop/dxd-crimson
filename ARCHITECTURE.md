@@ -197,7 +197,7 @@ JSON API:
   {
     "ok": true,
     "name": "dxd-crimson",
-    "version": "0.3.4",
+    "version": "0.4.0",
     "workspace": "/abs/path",
     "tools": {
       "blood": { "available": true, "path": "...", "detail": "..." },
