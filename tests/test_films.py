@@ -662,6 +662,45 @@ def test_a_scene_is_paid_for_once(b):
     assert not list(b.work.glob("*.session"))
 
 
+def test_three_takes_of_everything(b):
+    b.run("init", "many")
+    b.edit("many", lambda p: p.update(
+        cast=[{"name": "Rosa", "kind": "person", "look": "About 70, white braid."}],
+        shots=[{"id": "sea", "name": "Sea", "kind": "gemini_veo", "prompt": "A calm sea.", "duration_ms": 4000},
+               {"id": "her", "name": "Her", "kind": "gemini_veo", "prompt": "Rosa waits.", "cast": ["Rosa"], "duration_ms": 4000},
+               {"id": "drop", "name": "Drop", "kind": "gemini_image", "prompt": "A red drop.", "duration_ms": 1000},
+               {"id": "end", "name": "End", "kind": "title_card", "headline": "End", "duration_ms": 1000}]))
+    # Three times two films of 28 cents, a first frame each for one of them and a picture, and Rosa once.
+    said = b.run("render", "many", "--takes", "3", "--budget", "1", ok=False)
+    assert "3 takes of every film and picture, costs about $1.89" in said and b.paid() == [], said
+    b.run("render", "many", "--takes", "3", "--budget", "1.89")
+    assert sorted(kinds(b.paid())) == ["picture"] * 7 + ["video"] * 6
+    p = b.load("many")
+    takes = [s["takes"] for s in p["shots"]]
+    assert p["takes_each"] == 3 and [len(t) for t in takes] == [3, 3, 3, 0]
+    assert len({t["video_path"] for t in takes[0]}) == 3 and len({t["image_path"] for t in takes[1]}) == 3 and len({t["image_path"] for t in takes[2]}) == 3
+    assert all(Path(t["video_path"]).exists() for shot in takes for t in shot) and p["shots"][0]["video_path"] == takes[0][-1]["video_path"]
+    # Nothing twice. New words get three again, and one more of what is finished stays one.
+    b.run("render", "many")
+    assert b.paid() == []
+    b.edit("many", lambda p: p["shots"][0].update(prompt="A storm."))
+    b.run("render", "many", "--shot", "sea")
+    b.run("render", "many", "--shot", "sea")
+    assert kinds(b.paid()) == ["video"] * 4 and len(b.load("many")["shots"][0]["takes"]) == 7
+    # An agent is told the price of all of them, and the video keeps what it asked for.
+    b.edit("many", lambda p: p["shots"][0].update(prompt="Rain."))
+    ask = lambda **more: b.run("mcp", stdin=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "crimson_make_clip", "arguments": {"project_id": "many", "clip_id": "sea", **more}}}) + "\n")
+    assert "This clip costs about $1.12" in ask(takes=4, budget_usd=1) and b.paid() == []
+    ask(takes=2, budget_usd=1)
+    assert kinds(b.paid()) == ["video"] * 2 and b.load("many")["takes_each"] == 2
+    # The app makes them side by side: every one is a file of its own, with a first frame of its own.
+    b.edit("many", lambda p: p["shots"][1].update(prompt="Rosa laughs."))
+    job = lambda n: b.run("job", stdin=json.dumps({"kind": "shot", "root": str(b.work / "home"), "repo_root": str(b.program), "project": b.load("many"), "target": "her", "again": n > 0}))
+    with ThreadPoolExecutor(3) as pool:
+        done = [json.loads(out.strip().splitlines()[-1][1:])["shot"] for out in pool.map(job, range(3))]
+    assert len({s["video_path"] for s in done}) == len({s["image_path"] for s in done}) == 3 and sorted(kinds(b.paid())) == ["picture"] * 3 + ["video"] * 3
+
+
 def test_a_sound_effect_in_words(b):
     b.run("init", "fx")
     b.run("audio", "effect", "fx", "--prompt", "A door as heavy as a house. It isn't \"small\"", "--seconds", "1.5", "--at", "700")

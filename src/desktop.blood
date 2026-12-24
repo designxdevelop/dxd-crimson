@@ -42,6 +42,8 @@ pub enum Field {
     /// The picture a clip is built around: the logo of a title, what a 3D screen shows.
     Picture,
     VideoName, Brief, BrandName, Tagline, Typeface, Color, Back, Ink, Shape, Fps,
+    /// How many versions of every AI film and picture are made at once.
+    Takes,
     /// The style of the video, picked from the presets or in the user's own words.
     Style, StyleWords,
     Ask,
@@ -353,9 +355,9 @@ pub const PICTURE_CENTS: u64 = 3
 pub fn shot_cents(p: Project, s: Shot) -> u64 {
     // Only a new picture costs money, a new move over the same one does not.
     let still = if !new_still(p, s) { 0u64 } else if is_world(s) { SCENE_CENTS } else { PICTURE_CENTS }
-    if s.kind != "gemini_veo" { return still }
     let secs = (film_lead(p, s) + s.duration_ms + 999) / 1000
-    still + (if secs < 3 { 3 } else if secs > 15 { 15 } else { secs }) * 7
+    let film = if s.kind != "gemini_veo" { 0u64 } else { (if secs < 3 { 3u64 } else if secs > 15 { 15u64 } else { secs }) * 7 }
+    still + film + (takes_due(p, s) - 1) * (film + if has_still(p, s) { PICTURE_CENTS } else { 0u64 })
 }
 
 /// An effect is part of the ChatGPT plan.
@@ -384,7 +386,8 @@ pub fn to_make(p: Project, preview: bool) -> Vec<str> {
 /// "Making it costs about $4.38", or nothing for a video that is free to make.
 pub fn making_costs(p: Project) -> str {
     let cents = cents_for(p, to_make(p, false))
-    if cents == 0 { "" } else { "Making it costs about ${cents_text(cents)}${other_rates(p)}." }
+    let times = takes_said(p, to_make(p, false))
+    if cents == 0 { "" } else { "Making it costs about ${cents_text(cents)}${if times.is_empty() { "" } else { " with $times of every film and picture" }}${other_rates(p)}." }
 }
 
 /// The prices are Google's. Others charge what they charge.
@@ -840,7 +843,7 @@ pub fn set_field(mut s: Studio, field: Field, text: str) {
         return
     }
     // Typing in one field is one undo step; every pick from a list is its own.
-    let pick = field is .Engine | .Look | .Motion | .Entrance | .Voice | .Track | .Shape | .Fps | .Style | .InIt | .FullSize
+    let pick = field is .Engine | .Look | .Motion | .Entrance | .Voice | .Track | .Shape | .Fps | .Takes | .Style | .InIt | .FullSize
     s.hist.mark(s.p, s.sel, if pick { "" } else { "$field ${s.sel}" })
     let value = text.clone()
     match field {
@@ -854,6 +857,7 @@ pub fn set_field(mut s: Studio, field: Field, text: str) {
         .Back => { s.p.brand.bg_color = said_color(text, s.p.brand.bg_color); value = s.p.brand.bg_color.clone() },
         .Ink => { s.p.brand.accent_color = said_color(text, s.p.brand.accent_color); value = s.p.brand.accent_color.clone() },
         .Shape => { s.p.format = reshape(s.p.format, text) },
+        .Takes => { s.p.takes_each = std.num.parse_u64(text) ?? 1 },
         .Looks => if s.open_member() is .Some(ix) { s.p.cast[ix].look = text.clone() },
         .MemberVoice => if s.open_member() is .Some(ix) { s.p.cast[ix].voice = text.clone() },
         .Fps => { s.p.format.fps = try { std.num.parse_u64(text)? } catch { std.Malformed { .. } => s.p.format.fps, std.Overflow { .. } => s.p.format.fps } },
@@ -1074,7 +1078,9 @@ priv fn run_queue(mut s: Studio, mut pool: Vec<std.sys.IoChild>) needs { std.sys
             start(mut s, mut pool, JobSpec { kind: "cast", project: move p, target: id }, name, 0)
         } else if find_shot_index(p, id) is .Some(ix) {
             let sh = p.shots[ix].clone()
-            start(mut s, mut pool, JobSpec { kind: "shot", project: move p, target: id }, sh.name, 0)
+            // Next to a take that is on its way, this one gets a picture of its own.
+            let again = s.jobs.any(|j| j.project == p.id && j.target == id)
+            start(mut s, mut pool, JobSpec { kind: "shot", project: move p, target: id, again }, sh.name, 0)
         } else if find_audio_index(p, id) is .Some(ix) {
             let c = p.audio_clips[ix].clone()
             start(mut s, mut pool, JobSpec { kind: "audio", project: move p, target: id }, c.name, 0)
@@ -1082,7 +1088,11 @@ priv fn run_queue(mut s: Studio, mut pool: Vec<std.sys.IoChild>) needs { std.sys
     }
 }
 
-priv fn want(mut s: Studio, id: str) { if s.making(id) is .No { queue(mut s, id) } }
+priv fn want(mut s: Studio, id: str) {
+    if !(s.making(id) is .No) { return }
+    let times = if find_shot_index(s.p, id) is .Some(ix) { takes_due(s.p, s.p.shots[ix]) } else { 1 }
+    for _ in 0..times { queue(mut s, id) }
+}
 
 priv fn queue(mut s: Studio, id: str) {
     let provider = ""
@@ -1332,7 +1342,7 @@ priv fn hear(mut s: Studio, j: Job, e: JobEvent) {
                 s.p = p
                 s.typing = .None
                 // Somebody agreed to the price of the old one.
-                if s.queue.find_index(|q| q == id) is .Some(q) && cents_for(was, [id.clone()]) != cents_for(s.p, [id.clone()]) { let _ = s.queue.try_remove(q) }
+                if cents_for(was, [id.clone()]) != cents_for(s.p, [id.clone()]) { s.queue = s.queue.filter(|q| q != id) }
                 touched(mut s)
                 s.talk[at].rev = s.rev
             }
@@ -2570,6 +2580,16 @@ test "one click makes everything that is missing, and a world only after the cli
     assert on_screen(s, [body.child("side").child("fields").child("all")])
     s.p.provider.images = "zen"
     assert all_price(s, false) == "Make all 4 clips · 72¢ + Zen"
+
+    // Three takes: of the film and the picture, on every button that makes them.
+    s.p.provider.images = "gemini"
+    set_field(mut s, .Takes, "3")
+    assert all_price(s, false) == "Make all 4 clips, 3 takes · $$1.65"
+    let threefold = s.clone()
+    for id in threefold.todo() { want(mut threefold, id) }
+    assert threefold.queue == ["film", "film", "film", "world", "photo", "photo", "photo", "music"]
+    act(mut s, .Undo)
+    assert s.p.takes_each == 1
 
     want(mut s, "world")
     assert s.queue.is_empty() && s.note is .Some(n) && n.bad

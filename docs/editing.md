@@ -33,4 +33,6 @@ An agent can do the same: "Cut this interview down to the part about the lightho
 
 Film, AI pictures and worlds come out different every time. **3 more takes** makes three and says what they cost. The numbers above the clip's settings switch between all takes you have, and going back to one costs nothing.
 
+To try a lot quickly, set **Takes per film and picture** in Ideas to 2, 3 or 4. From then on Crimson makes that many of every AI film and picture in this video at once, and every price it shows counts them all. Worlds are made once, because each one renders for a long time, and so is whatever an export still has to make. For agents and the command line it is `--takes 3`, or just say so.
+
 For a hand-over to DaVinci Resolve, note that the [timeline file](exports.md#captions-and-resolve) holds the row of clips and the sound. What lies on top is only in a finished export.
