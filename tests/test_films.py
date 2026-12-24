@@ -125,19 +125,23 @@ def mock_baku(work, args):
             scene.unlink()
             wrong("CONNECTION_ERROR", "daemon closed the socket before responding")
         if code == "NO_CARD":
+            scene.write_text(json.dumps({**json.loads(scene.read_text()), "card": False}))
             wrong("INVALID_STATE", "No GPU backend could be initialised; the scene is still available on CPU")
         if code:
             wrong(code)
     if command == "session.reset":
-        scene.write_text(json.dumps(given))
+        scene.write_text(json.dumps({**given, "card": not scene.exists() or json.loads(scene.read_text())["card"]}))
     size = json.loads(scene.read_text())
+    if command == "session.info":
+        return sys.stdout.write(json.dumps({"gpu": {"enabled": size["card"]}}))
     if command.startswith("render."):
         assert "built" in size, "Rendered without a scene"
         picture = work / f"{size['width']}x{size['height']}.png"
         if not picture.exists():
             ffmpeg("-f", "lavfi", "-i", f"color=red:s={size['width']}x{size['height']}", "-frames:v", "1", picture)
     if command == "script.run":
-        assert Path(given["path"]).read_text().startswith("const PARAMS = ")
+        source = Path(given["path"]).read_text()
+        assert source.startswith("const PARAMS = ") and f'"card":{json.dumps(size["card"])}' in source, source[:900]
         scene.write_text(json.dumps({**size, "built": True}))
         return sys.stdout.write(json.dumps({"result": {"arrival": 3}}))
     if command == "render.sequence":

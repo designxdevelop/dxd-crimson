@@ -18,7 +18,8 @@ const PARAMS = {"headline":"Crimson by DXD","subheadline":"Powered by Blood","dr
 
 Every key is optional. Missing or `null` keys use the values above, except that `headline` and `subheadline`
 default to empty (`title_monolith` then sets `Crimson by DXD`). `droplet` puts a drop in the primary colour after the
-second line; it is off by default. `image_path` must be absolute; a missing file fails the run.
+second line; it is off by default. `image_path` must be absolute; a missing file fails the run. `card` is `false` where
+Blender has no graphics card to use (`gpu.enabled` of `session.info`): then Cycles renders on the processor.
 
 ## Commands
 
