@@ -5,6 +5,8 @@
 #import <assert.h>
 #import <stdio.h>
 
+uint64_t crimson_av_encode(const uint8_t *plan, size_t n, uint8_t *error, size_t cap);
+
 typedef struct { float r, g, b, a; } Pixel;
 static CIContext *context;
 static CGColorSpaceRef linear;
@@ -189,7 +191,7 @@ static void testPreview(NSString *directory) {
     shot[@"motion"] = fit;
     clip = CrimsonClip(shot);
     assert([clip[@"path"] isEqual:original]);
-    CIImage *image = [reader picture:clip layers:nil size:canvas local:0 global:0 hdr:NO alpha:YES graphicsOnly:NO];
+    CIImage *image = [reader picture:@[clip] at:0 layers:nil size:canvas local:0 global:0 hdr:NO alpha:YES graphicsOnly:NO];
     near(pixel(image, 20, 20).a, 0);
     near(pixel(image, 100, 50).b, 1);
     preview = [reader preview:@{@"width":@200, @"height":@100, @"motion":@{}} clip:clip];
@@ -198,6 +200,85 @@ static void testPreview(NSString *directory) {
     assert([CrimsonClip(shot)[@"path"] isEqual:render.path]);
     assert(([reader preview:@{@"width":@0, @"height":@100} clip:clip][@"error"]));
     assert(([reader preview:@{@"width":@2049, @"height":@100} clip:clip][@"error"]));
+}
+
+static NSString *export(NSString *path, NSArray<NSDictionary *> *clips, NSArray *layers, BOOL alpha) {
+    int frames = 0;
+    for (NSDictionary *clip in clips) frames += [clip[@"frames"] intValue];
+    NSData *plan = [NSJSONSerialization dataWithJSONObject:@{@"fps":@30, @"num":@30, @"den":@1, @"frames":@(frames),
+        @"width":@(canvas.width), @"height":@(canvas.height), @"path":path, @"clips":clips, @"layers":layers, @"live":@NO,
+        @"delivery":@{@"codec":@"prores4444", @"color":@"sdr", @"alpha":@(alpha), @"graphics_only":@NO}} options:0 error:nil];
+    uint8_t error[512] = {};
+    if (crimson_av_encode(plan.bytes, plan.length, error, sizeof(error) - 1)) { fprintf(stderr, "export: %s\n", error); abort(); }
+    return path;
+}
+
+static void testFade(NSString *directory) {
+    NSDictionary *(^cut)(NSString *, int, int, int, NSDictionary *) = ^(NSString *path, int in, int frames, int fade, NSDictionary *motion) {
+        return @{@"path":path, @"in_ms":@((in * 1000 + 29) / 30), @"frames":@(frames), @"len_ms":@(frames * 1000 / 30), @"fps":@30,
+                 @"fade_ms":@(fade), @"motion":motion};
+    };
+    Pixel (^at)(NSArray *, int, int) = ^(NSArray *clips, int frame, int x) {
+        static CrimsonFrames *reader; // One for all, so that every look also jumps, forward and back.
+        if (!reader) reader = [CrimsonFrames new];
+        int index = 0, start = 0;
+        while (frame >= start + [clips[index][@"frames"] intValue]) start += [clips[index++][@"frames"] intValue];
+        Pixel p = pixel([reader picture:clips at:index layers:nil size:canvas local:(frame - start) * 1000. / 30 global:0
+                                    hdr:NO alpha:YES graphicsOnly:NO], x, 50);
+        assert(!reader.error);
+        return p;
+    };
+    NSMutableArray<NSString *> *stills = [NSMutableArray new];
+    for (int i = 0; i < 3; i++) {
+        [stills addObject:[directory stringByAppendingFormat:@"/color-%d.png", i]];
+        assert([context writePNGRepresentationOfImage:source(canvas, i == 0, i == 1, i == 2, 1) toURL:[NSURL fileURLWithPath:stills[i]]
+            format:kCIFormatRGBA8 colorSpace:linear options:@{} error:nil]);
+    }
+    NSString *red = stills[0], *green = stills[1], *blue = stills[2];
+
+    // Red to blue in 15 frames, in linear light, below a white shape. The export and the viewer draw with the same call.
+    NSDictionary *badge = @{@"type":@"shape", @"color":@"#ffffff", @"x":@10, @"width":@10, @"height":@100};
+    NSString *file = export([directory stringByAppendingPathComponent:@"fade.mov"],
+        @[cut(red, 0, 20, 500, @{}), cut(blue, 0, 30, 500, @{})], @[badge], NO);
+    NSArray *video = @[cut(file, 0, 50, 0, @{})];
+    for (int i = 0; i < 15; i++) {
+        near(at(video, i, 100).r, (i + .5) / 15); // The first clip comes up from the background.
+        near(at(video, 20 + i, 100).r, 1 - (i + .5) / 15);
+        near(at(video, 20 + i, 100).b, (i + .5) / 15);
+        near(at(video, 20 + i, 20).g, 1);
+    }
+    near(at(video, 19, 100).r, 1);
+    near(at(video, 35, 100).b, 1);
+    near(at(video, 35, 100).r, 0);
+
+    // Footage goes on below the fade: ten frames of red, of which the cut ends, and then ten of green.
+    NSString *footage = export([directory stringByAppendingPathComponent:@"footage.mov"], @[cut(red, 0, 10, 0, @{}), cut(green, 0, 10, 0, @{})], @[], NO);
+    NSArray *edits = @[@[cut(footage, 0, 10, 0, @{}), cut(blue, 0, 30, 500, @{})],
+        @[cut(footage, 10, 10, 0, @{}), cut(blue, 0, 30, 500, @{})], // Nothing left: the last frame holds.
+        @[cut(footage, 0, 5, 0, @{@"speed":@200}), cut(blue, 0, 30, 500, @{})],
+        @[cut(footage, 10, 10, 0, @{@"reverse":@YES}), cut(blue, 0, 30, 500, @{})]];
+    for (NSUInteger i = 0; i < edits.count; i++) {
+        int start = [edits[i][0][@"frames"] intValue];
+        Pixel before = at(edits[i], start - 1, 100), first = at(edits[i], start, 100), middle = at(edits[i], start + 7, 100);
+        near(i % 2 ? before.g : before.r, 1);
+        near(i == 3 ? first.r : first.g, 1 - 1 / 30.);
+        near(i == 3 ? middle.r : middle.g, .5);
+        near(middle.b, .5);
+    }
+
+    // Three clips and two fades, with a clip that is half as large: what was clear stays clear.
+    NSDictionary *small = @{@"scale":@50};
+    file = export([directory stringByAppendingPathComponent:@"clear.mov"],
+        @[cut(red, 0, 10, 0, small), cut(footage, 0, 20, 366, @{}), cut(blue, 0, 20, 366, small)], @[], YES);
+    video = @[cut(file, 0, 50, 0, @{})];
+    near(at(video, 5, 10).a, 0);
+    near(at(video, 35, 10).a, .5);
+    near(at(video, 35, 10).g, .5);
+    near(at(video, 35, 100).a, 1);
+    near(at(video, 35, 100).b, .5);
+    near(at(video, 15, 10).a, .5);
+    near(at(video, 45, 10).a, 0);
+    near(at(video, 45, 100).b, 1);
 }
 
 static void testEffects(void) {
@@ -272,6 +353,7 @@ int main(int argc, const char *argv[]) {
         assert(argc == 2);
         testImages([NSString stringWithUTF8String:argv[1]]);
         testPreview([NSString stringWithUTF8String:argv[1]]);
+        testFade([NSString stringWithUTF8String:argv[1]]);
         testEffects();
         testSizing();
         testConcurrentFrames();

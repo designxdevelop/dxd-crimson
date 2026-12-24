@@ -11,7 +11,7 @@ Crimson keeps each video as a project: a `project.json` plus `assets/`, `renders
 
 1. `crimson_doctor`: check engines and key availability for the selected providers.
 2. `crimson_create_project`, or `crimson_list_projects` then `crimson_get_project`.
-3. `crimson_generate_storyboard`: one sentence with a web address in it is enough for a whole plan with shots, voice and music. Or `crimson_add_shot` once per shot.
+3. `crimson_generate_storyboard`: one sentence with a web address in it is enough for a whole plan with shots, voice and music, in the `style` you name. Or `crimson_add_shot` once per shot.
 4. `crimson_make_clip` for each clip. `crimson render <project_id>` makes everything that is missing or out of date, sound included, and exports.
 5. Use `crimson_canvas` and `crimson_motion` for sizing, framing, animation and graphics. For delivery, call `crimson_assemble_video` with the requested formats.
 6. `crimson_resolve_export`: FCPXML and EDL, with an optional live sync.
@@ -25,12 +25,12 @@ OpenCode adds the server name in front of each tool, so `crimson_doctor` is list
 | `crimson_doctor` | none | Tool versions, paths and provider status |
 | `crimson_provider` | **project_id**, active, model, director, director_model, images, image_model, voices, voice_model, videos, video_model, image_video, image_video_model, caption_model, music_model | Inspect or change independent providers and models. Never send credentials |
 | `crimson_list_projects` | none | Every project in the workspace |
-| `crimson_create_project` | **name**, id, brief, aspect (`16:9`, `9:16`, `1:1`, `4:5`, `3:2`, `21:9`, `4k`), fps, brand_name, primary_color | A new project |
+| `crimson_create_project` | **name**, id, brief, aspect (`16:9`, `9:16`, `1:1`, `4:5`, `3:2`, `21:9`, `4k`), fps, brand_name, primary_color | A new project. Without `brand_name` the brand is a placeholder, "Crimson by DXD", which belongs in no video |
 | `crimson_get_project` | **project_id** | The project, with exact frames and timecodes |
 | `crimson_add_shot` | **project_id**, **name**, **kind**, duration_ms, prompt, headline, subheadline, template, camera_motion, transition, image_path, video_path, blend_path | One shot added at the end |
 | `crimson_edit_clip` | **project_id**, **clip_id**, set, position, delete | One shot or sound changed, moved or deleted |
 | `crimson_make_clip` | **project_id**, **clip_id**, preview | That clip filmed, rendered or generated |
-| `crimson_generate_storyboard` | **project_id**, brief, shot_count | Shots, voice lines and a music brief. They replace the current ones |
+| `crimson_generate_storyboard` | **project_id**, brief, style, shot_count | Shots, voice lines and a music brief. They replace the current ones |
 | `crimson_generate_image` | **project_id**, **prompt**, filename, model, aspect | A generated still in `assets/` |
 | `crimson_generate_video` | **project_id**, **prompt**, filename, image_path, model, aspect, duration_ms | 3 to 15 seconds of AI video. `image_path` becomes its first frame |
 | `crimson_add_voiceover` | **project_id**, **text**, voice, style, start_ms, volume | A spoken line on the voice track |
@@ -45,6 +45,19 @@ OpenCode adds the server name in front of each tool, so `crimson_doctor` is list
 
 `crimson_render_baku` and `crimson_render_blender` set the shot's `kind` to their own engine first.
 
+## Style
+
+`style` is `calm`, `upbeat`, `cinematic`, `hype`, or how the video should feel in the user's own words, and it stays with the project. Without one the brief decides, and when it does not say how the video should feel, one of the four is drawn at random. What the brief says goes before a style. Nothing is hype unless somebody asks for it outright or it was drawn. The planner knows all of this. When you plan shots yourself, start from here:
+
+| Style | Tempo | A shot lasts | Titles | Comes in | Music |
+| --- | --- | --- | --- | --- | --- |
+| `calm` | 70 to 92 BPM | 4 to 8 seconds | `soft` | `fade`, `cut` within one subject | One level: guitar, piano, soft pads |
+| `upbeat` | 104 to 118 BPM | 1.5 to 4 seconds | `stack`, `soft`, one `quote` | `cut`, a `punch` now and then | A groove with small lifts: indie pop, funk, light house |
+| `cinematic` | 60 to 90 BPM | 3 to 8 seconds | `soft`, few words | Long `fade`, a hard `cut` on the peak | Piano, strings, one swell |
+| `hype` | 128 BPM | 1 or 2 beats | `slam`, `stack`, `rows` | `punch`, `flash` on a drop | Build-up, drop, break, second drop |
+
+A calm video has no `punch`, `flash`, `slam`, `stack`, `rows`, `quote`, `fly` or `wall`, and no shot under two and a half seconds.
+
 ## Changing a clip that exists
 
 `crimson_edit_clip` changes one shot (`shot-03`) or sound (`audio-02`). `set` holds only the fields that change, under the names `crimson_get_project` shows. A clip whose words, prompt or voice changed has to be made again: `crimson_make_clip`. A new length, place or volume needs nothing.
@@ -57,15 +70,15 @@ Use Crimson tools to update projects. Do not write `project.json` directly while
 - `prompt` of a `website`: the address. Several addresses with spaces between them make a wall. With one address a wall shows that site's own pages
 - `camera_motion` of a `website`: `static` holds the top of the page, `fly` swings it in, `wall` is a tilted wall of pages, anything else scrolls
 - `camera_motion` of an AI picture: `zoom_in`, `zoom_out`, `pan_left`, `pan_right`, `static`
-- `template` of a `title_card`: `title_card` stands still, `slam` throws one word after the other, `stack` builds a sentence line by line, `rows` runs words past each other, `quote` lights up word by word. `title_accent`, `slam_accent` and so on put the brand color behind them
+- `template` of a `title_card`: `title_card` stands still, `soft` brings up one line after the other and lets them rest, `slam` throws one word after the other, `stack` builds a sentence line by line, `rows` runs words past each other, `quote` lights up word by word. `title_accent`, `slam_accent` and so on put the brand color behind them
 - `template` of a `baku_3d`: `product_turntable`, `title_monolith`, `device_showcase`. The screen of `device_showcase` shows the picture in `image_path`, or the page whose address is in `prompt`
 - `template` of a `blender_3d`: `product_hero`, `title_card`, `image_card_3d`
-- `transition`, how a shot comes in: `cut`, `punch` (lands too large and snaps to size), `flash`
+- `transition`, how a shot comes in: `cut`, `fade` (over the shot before it, footage too, in `transition_ms` or half a second), `punch` (lands too large and snaps to size), `flash`
 
 ### Voice and music
 
 - `prompt` of a voice is spoken word for word. `style` directs it like an actor: who this is, attitude, pace, one habit. A key makes ten lines a minute; Crimson waits when there are more.
-- The brief of a piece of music names the tempo ("128 BPM"), and changes get lines of their own that begin with their time in the video: `0:03.750 Drop: kick on every beat`, `0:26.250 Final hit: one impact, then echo`. The track is cut so that its drop and its last hit land there, and pictures pump on its beat.
+- The brief of a piece of music names the tempo ("128 BPM"), and changes get lines of their own that begin with their time in the video: `0:03.750 Drop: kick on every beat`, `0:26.250 Final hit: one impact, then echo`. The track is cut so that its drop and its last hit land there. Pictures pump on its beat in a hype video, and from 120 BPM on when no preset is picked.
 
 ## Framing and delivery
 
@@ -104,8 +117,8 @@ crimson provider <project_id> [--active gemini|openai|anthropic|zen] [--model ID
 crimson init "Launch Reel" [--id ID] [--brief TEXT] [--provider ID] [--aspect 16:9|9:16|1:1|4:5|3:2|21:9] [--size 4k|WxH] [--fps 30] [--brand NAME] [--color "#ff2e4c"]
 crimson list [--json]
 crimson show <project_id> [--json]
-crimson plan <project_id> [--brief TEXT] [--shots 12] [--template]
-crimson shot add <project_id> --name NAME --kind KIND [--duration-ms 3000] [--prompt TEXT] [--headline TEXT] [--template NAME]
+crimson plan <project_id> [--brief TEXT] [--style calm|upbeat|cinematic|hype|"OWN WORDS"] [--shots 12] [--template]
+crimson shot add <project_id> --name NAME --kind KIND [--duration-ms 3000] [--prompt TEXT] [--headline TEXT] [--template NAME] [--transition cut|fade|punch|flash]
 
 crimson render <project_id> [--shot ID] [--preview]
 crimson gemini image --prompt TEXT --out FILE [--model MODEL] [--aspect 16:9]
@@ -178,7 +191,7 @@ Render the shots before you export. A shot with no render has no clip to link, s
 - Respect each task's selected provider and model. OpenAI, Anthropic, Gemini and Zen support built-in Director edits and storyboards. The automatic Director follows the planner except on Gemini projects, which keep the external CLI unless Gemini is explicitly chosen for Director. A qualified command-line model override uses OpenCode and its existing authentication. See `docs/providers.md`.
 - A Zen key covers its own text, image, video, speech and timed transcription routes, including Gemini and Nano Banana models. Inspect accessible IDs using `crimson models --provider zen`. The project kind names `gemini_image` and `gemini_veo` also apply when another provider generates the media.
 - Import a local SRT with `crimson captions ID --import FILE.srt`. Only use `crimson captions ID --transcribe` when the user authorizes paid transcription of the exported audio through Zen.
-- **A web page does not film**: that needs Google Chrome. Without it `slam`, `stack` and `rows` become still cards.
+- **A web page does not film**: that needs Google Chrome. Without it moving titles become still cards.
 - **A shot has `status: "error"`**: read its `last_error`, fix the cause, and render that shot again.
 - **Titles**: still ones are set with macOS CoreText (`bridges/title_card/render_card.js`), moving ones are filmed in Chrome (`bridges/web/scene.html`). For extruded 3D typography, use `baku_3d` (`title_monolith`) or `blender_3d` (`title_card`).
 - **A Baku error**: it returns `code`, `message` and `fix_hint`. Apply the hint before you change anything else.

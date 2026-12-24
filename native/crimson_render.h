@@ -6,7 +6,9 @@
 @interface CrimsonFrames : NSObject
 @property(nonatomic, readonly) CGSize sourceSize;
 @property(nonatomic, readonly) NSString *error;
-- (CIImage *)picture:(NSDictionary *)clip layers:(NSArray *)layers size:(CGSize)size
+/// A clip with `fade_ms` comes in over the one before it, which runs on past its cut and then holds its last
+/// frame. The first comes in over the background. Layers are not faded.
+- (CIImage *)picture:(NSArray<NSDictionary *> *)clips at:(NSUInteger)index layers:(NSArray *)layers size:(CGSize)size
                local:(double)localMS global:(double)globalMS hdr:(BOOL)hdr
                alpha:(BOOL)alpha graphicsOnly:(BOOL)graphicsOnly;
 - (NSDictionary *)preview:(NSDictionary *)request clip:(NSDictionary *)clip;

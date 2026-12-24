@@ -40,6 +40,8 @@ crimson render teaser
 
 `plan` uses your storyboard model. Add `--template` to begin with a starter storyboard and no key.
 
+The brief decides how the video feels, and if it does not say, Crimson picks a style at random. Or say it yourself: `--style calm`, `upbeat`, `cinematic`, `hype`, or your own words, like `--style "quiet nature documentary"`. The app has the same choice beside **Create storyboard**.
+
 ## Your first edit
 
 1. On **macOS 15 or later**, unzip Crimson and move it to Applications. Install FFmpeg and ffprobe with `brew install ffmpeg` using [Homebrew](https://brew.sh/).

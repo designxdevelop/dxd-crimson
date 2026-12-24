@@ -24,7 +24,7 @@ For several versions, add each configuration to the batch. You can render up to 
 
 1. In Motion, choose **Text → Import SRT or VTT…** and apply your edits. For transcription, export a movie with speech first, then choose the explicit Zen audio upload in Export. [Provider limits and costs](providers.md) apply.
 2. Export an SRT for editable subtitles in Resolve. The file carries timing and text. Keep a rendered version if you need the exact typography or word animation.
-3. Import the timeline and SRT separately into Resolve. Check the start time and frame rate against the cut. Use a clean picture when adding a separate subtitle track, so visible Motion captions do not appear twice. A flattened master preserves effects that a timeline interchange file cannot represent.
+3. Import the timeline and SRT separately into Resolve. Check the start time and frame rate against the cut. Use a clean picture when adding a separate subtitle track, so visible Motion captions do not appear twice. A flattened master preserves effects that a timeline interchange file cannot represent. A clip that fades in is a cut in the FCPXML and the EDL: add a cross dissolve of the same length in Resolve, or use the master.
 
 ## Command line
 

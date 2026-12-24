@@ -5,12 +5,12 @@ const KIND_CODE = { website: 'WEBSITE', gemini_image: 'IMAGE', gemini_veo: 'VIDE
 const TEMPLATES = {
   baku_3d: ['product_turntable', 'title_monolith', 'device_showcase'],
   blender_3d: ['product_hero', 'title_card', 'image_card_3d'],
-  title_card: ['title_card', 'title_accent', ...['slam', 'stack', 'rows', 'quote'].flatMap((look) => [look, `${look}_accent`])],
+  title_card: ['title_card', 'title_accent', ...['soft', 'slam', 'stack', 'rows', 'quote'].flatMap((look) => [look, `${look}_accent`])],
 };
 const CHIPS = [
-  ['Tighten pacing for 9:16 Reels', 'Tighten the pacing for 9:16 Reels: open on the strongest visual, keep every shot under two seconds, and cut anything that repeats.'],
+  ['Slow it down', 'Slow this video down: let every shot stand for three seconds or more, and fade softly from one to the next.'],
   ['Write a Baku 3D hero shot', 'Write a Baku 3D hero shot for this project: pick the best Baku template, or write a custom Psychoscript, then set its prompt, headline and camera motion.'],
-  ['Generate punchier marketing copy', 'Rewrite every headline and subheadline to be punchier. Headlines of four words or fewer, one idea per shot.'],
+  ['Write shorter headlines', 'Rewrite every headline and subheadline so that it says one thing plainly. Headlines of four words or fewer, one idea per shot.'],
 ];
 
 const $ = (id) => document.getElementById(id);
@@ -496,7 +496,7 @@ function paintTimeline() {
     nodes.push(clip);
     if (i < tl.shots.length - 1) {
       const enters = viewShot(tl.shots[i + 1].id)?.transition;
-      const cut = enters !== 'punch' && enters !== 'flash';
+      const cut = !['fade', 'punch', 'flash'].includes(enters);
       const badge = h('span', { className: `xfade${cut ? ' cut' : ''}` }, cut ? 'cut' : enters);
       badge.style.left = pct(t.end_frame);
       nodes.push(badge);
@@ -1032,6 +1032,7 @@ function wire() {
 
   $('btn-plan').onclick = () => {
     $('plan-form').elements.brief.value = store.projectDraft.brief ?? store.project.brief ?? '';
+    $('plan-form').elements.style.value = store.project.style || '';
     $('dlg-plan').showModal();
   };
   $('btn-render-all').onclick = renderAll;

@@ -73,6 +73,57 @@ class WebsiteMotion(unittest.TestCase):
                 "__crimson.step(33.3333, null)" if hold else "__crimson.step(33.3333, 1440.00)",
             ])
 
+    def test_a_quiet_page_starts_from_rest(self):
+        page = mock.Mock()
+        page.js.side_effect = lambda expr: [200, 3000, 1000] if "__page.scroller()" in expr else None
+        step = web.film(page, 30, 151, False, glide=(0.2, 0))
+        page.js.reset_mock()
+        for i in range(151):
+            step(i)
+        at = [float(c.args[0].split(", ")[1][:-1]) for c in page.js.call_args_list]
+        moves = [b - a for a, b in zip(at, at[1:])]
+        self.assertEqual((at[0], at[75], at[150]), (200, 703.33, 1206.67))
+        self.assertTrue(moves[0] < 0.2 and moves[-1] < 0.2 and 10 < max(moves) < 10.1)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js needed for the soft title")
+    def test_a_soft_title_comes_up_line_by_line_and_rests(self):
+        # The scene itself on a DOM that knows two words to a line. Only fast music makes a scene jump, and never a title.
+        page = (Path(web.__file__).parent / "scene.html").read_text()
+        script = "const scene = " + json.dumps(page.split("<script>")[1].split("</script>")[0]) + """;
+          const node = () => ({ style: {}, children: [], offsetHeight: 10, offsetWidth: 10, decode: async () => {},
+                                append(d) { if (d.style) { d.offsetTop = 10 * (this.children.length >> 1); this.children.push(d); } },
+                                getContext: () => ({ measureText: () => ({ width: 1 }) }) });
+          async function film(params) {
+            const document = { createElement: node, documentElement: node(), body: node(), images: [] };
+            const window = { PARAMS: { width: 1920, height: 1080, seconds: 6, bg: "#000000", ink: "#ffffff", accent: "#ff0000", sub: "", ...params } };
+            new Function("window", "document", scene)(window, document);
+            await window.start(1);
+            const layer = document.body.children[0], all = [];
+            for (let i = 0; i < 180; i++) {
+              window.frame(i / 30, 1 / 30);
+              const title = layer.children[0], scale = d => +d.style.transform.match(/scale\\(([\\d.]+)\\)/)[1];
+              all.push(params.look === "soft" ? { jump: scale(layer), drift: scale(title), parts: [...title.children[0].children, title.children[1]].map(d => [d.style.opacity, parseFloat(d.style.transform.split("(")[1])]) } : scale(layer));
+            }
+            return all;
+          }
+          (async () => {
+            console.log(JSON.stringify([await film({ look: "soft", text: "One two three four", sub: "A second line", pulse: 0.5 }),
+                                        await film({ look: "rows", text: "Two words", pulse: 0 }), await film({ look: "rows", text: "Two words", pulse: 0.5 })]));
+          })();
+        """
+        soft, quiet, fast = json.loads(subprocess.check_output(["node"], input=script, text=True, timeout=30))
+        self.assertEqual({f["jump"] for f in soft} | set(quiet), {1})
+        self.assertAlmostEqual(max(fast), 1.035)
+        self.assertEqual([p[0] for p in soft[0]["parts"]], [0] * 5)
+        first, second, below = soft[12]["parts"][0], soft[24]["parts"][2], soft[24]["parts"][4]
+        self.assertTrue(first[0] > 0.6 and soft[12]["parts"][2][0] == 0 and second[0] > below[0] == 0)
+        # All of it stands before half of the clip is over, and nothing ever jumps.
+        self.assertEqual({tuple(map(tuple, f["parts"])) for f in soft[90:]}, {((1, 0),) * 4 + ((0.7, 0),)})
+        for a, b in zip(soft, soft[1:]):
+            self.assertTrue(0 < b["drift"] - a["drift"] < 0.0002)
+            for p, q in zip(a["parts"], b["parts"]):
+                self.assertTrue(0 <= q[0] - p[0] < 0.1 and q[1] <= p[1])
+
     def test_invalid_motion_is_not_executed(self):
         good = {"time": 0, "position": 25}
         invalid = [[], "bad", True, {"selector": ""}, {"selector": "#x" * 257}, {"selector": "x\0"},
@@ -196,6 +247,7 @@ class WebsiteMotion(unittest.TestCase):
             for args in [film + ["--web-motion"], film + ["--web-start-ms", "5"],
                          film + ["--web-motion", str(path), "--web-start-ms", "NaN"],
                          ["scene", str(path), *film[2:], "--web-motion", str(path)],
+                         film + ["--glide", "fast"], film + ["--glide", "0.5"],
                          [*film[:3], "0x200", "30", "20"], [*film[:4], "0", "20"]]:
                 with self.assertRaises(web.Problem):
                     web.main(args)
@@ -206,6 +258,9 @@ class WebsiteMotion(unittest.TestCase):
             self.assertTrue(chrome.return_value.open.call_args.kwargs["directed"])
             self.assertEqual(write.call_args.args[3:7], (3840, 2160, 60, 180))
             chrome.return_value.close.assert_called_once_with()
+            with mock.patch.object(web, "write"), mock.patch.object(web, "film") as take:
+                web.main(film + ["--glide", "0.16,0"])
+            self.assertEqual(take.call_args.args[-1], [0.16, 0])
 
 
 if __name__ == "__main__":

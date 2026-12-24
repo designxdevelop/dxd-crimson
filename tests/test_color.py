@@ -111,6 +111,23 @@ def verify(home):
                 assert all(b - a > 8 for a, b in zip(values, values[1:])), (color, target, values)
                 print(color, "to", target, "retains distinct highlights", values)
 
+    # A fade comes up from black in linear light, and between two equal pictures nothing may show, not even at
+    # the brightest PQ. Three frames each.
+    for color in TRANSFER:
+        clip = {"kind": "media", "name": "Bars", "duration_ms": 200, "video_path": str(assets / f"{color}.mp4"),
+                "transition": "fade", "transition_ms": 100}
+        state["shots"] = [{**clip, "id": "a"}, {**clip, "id": "b"}]
+        state["layers"] = []
+        project.write_text(json.dumps(state))
+        command(BINARY, "assemble", "bars", "--codec", "hevc", "--color-space", color, env=env)
+        data = pixels(Path(json.loads(project.read_text())["exports"]["master_mp4"]), "yuv444p10le", 12)
+        rows = [list(data[WIDTH * (HEIGHT * 3 * i + 64) + 32:WIDTH * (HEIGHT * 3 * i + 65):64]) for i in range(12)]
+        rising = [row[-1] for row in rows[:4]]
+        assert rising[0] > 64 and all(b - a > 8 for a, b in zip(rising, rising[1:])), (color, rising)
+        for row in rows[3:]:
+            near(row, LEVELS)
+        print(color, "fade verified", rising)
+
     for codec, color in [("prores4444", "pq"), ("prores422hq", "hlg")]:
         encoded = export(assets / f"{color}.mp4", codec, color)
         near(levels(encoded), LEVELS)
