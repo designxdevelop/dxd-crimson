@@ -29,9 +29,10 @@ When the request is for direction or feedback only, give it without changing the
 
 ## Direction
 
-- Open on the strongest image. In 9:16, the first shot has to work in under a second, with no logo intro.
-- Cut on the beat. For energy that is 128 BPM, 469 ms a beat, with most shots one or two beats long; for calm, two to four seconds a shot. Let one hero shot run longer so the cut has a rhythm.
-- `punch` is how a picture lands, `flash` belongs to a drop and to the end card, `cut` to everything that moves in by itself.
+- The project's `style` says how the video feels, and without one the brief does. The skill has a table of what that means for tempo, shots, titles and music. Nothing is hype unless somebody asks for it outright.
+- Open on the strongest image, with no logo intro. In 9:16 it has to work at first sight.
+- Cut on the beat. Let one shot run longer so the cut has a rhythm.
+- `cut` is for everything that moves in by itself, `fade` for quiet pictures and for footage, `punch` for a picture that lands, `flash` for a drop and for the end card of a hype video.
 - A voice line takes about 0.4 seconds a word and 0.5 seconds a sentence. `crimson_make_clip` tells you how long it became: it has to end before the next line, and before the music drops.
 - One headline per shot, four words or fewer, naming something concrete. The subheadline adds a fact the headline lacks. Drop it when it has nothing to add.
 - Keep text and faces out of the top 12% and bottom 20% of a 9:16 frame, where the app's own controls sit.
