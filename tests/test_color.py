@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import wave
 
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = os.environ.get("CRIMSON_BIN", ROOT / "bin" / "crimson")
@@ -80,7 +81,9 @@ def check_motion(path, expected):
 
 
 def verify(home):
-    env = dict(os.environ, CRIMSON_HOME=str(home), CRIMSON_ROOT=str(ROOT))
+    # Whoever runs this keeps their API keys to themselves.
+    no_keys = dict.fromkeys(["GEMINI_API_KEY", "OPENAI_API_KEY", "OPENCODE_API_KEY", "ANTHROPIC_API_KEY"], "no key")
+    env = dict(os.environ, CRIMSON_HOME=str(home), CRIMSON_ROOT=str(ROOT), **no_keys)
     command(BINARY, "init", "Bars", "--id", "bars", "--size", f"{WIDTH}x{HEIGHT}", "--fps", "30", env=env)
     project = home / "projects" / "bars" / "project.json"
     state = json.loads(project.read_text())
@@ -237,18 +240,18 @@ def verify(home):
     numbered = b"".join(bytes(255 * (i >> 11 - x // 32 & 1) for x in range(WIDTH)) * HEIGHT for i in range(90))
 
     def numbers(path):
-        data = command("ffmpeg", "-v", "error", "-i", path, SYNC, "passthrough", "-pix_fmt", "gray", "-f", "rawvideo", "-")
+        data = command("ffmpeg", "-v", "error", "-i", path, SYNC, "passthrough", "-s", f"{WIDTH}x{HEIGHT}", "-pix_fmt", "gray", "-f", "rawvideo", "-")
         rows = [data[at:at + WIDTH:32] for at in range(WIDTH * 64 + 16, len(data), WIDTH * HEIGHT)]
         return [sum((gray > 128) << 11 - i for i, gray in enumerate(row[:12])) for row in rows]
 
-    films = {"even.mp4": "PTS", "gap.mp4": "PTS+870*gte(N,40)", "gaps.mov": "PTS+300*floor(N/20)", "uneven.mp4": "N*21+mod(N*N*7,18)"}
+    films = {"even.mp4": "PTS", "rounded.mp4": "PTS", "gap.mp4": "PTS+870*gte(N,40)", "gaps.mov": "PTS+300*floor(N/20)", "uneven.mp4": "N*21+mod(N*N*7,18)"}
     if sys.platform != "darwin":  # which does not open these
         films["late.mkv"] = "PTS+360000"
     for name, clock in films.items():
         source = assets / name
         command("ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", "gray", "-s", f"{WIDTH}x{HEIGHT}", "-r", "30", "-i", "-",
                 "-vf", f"settb=1/300,setpts='{clock}',format=yuv420p", SYNC, "passthrough", "-enc_time_base", "1:300",
-                "-c:v", "libx264", "-qp", "0", source, data=numbered)
+                "-c:v", "libx264", "-qp", "0", *(["-video_track_timescale", "1000"] if name == "rounded.mp4" else []), source, data=numbered)
         listed = json.loads(command("ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
                                     "frame=best_effort_timestamp_time", "-of", "json", source))["frames"]
         times = [float(frame["best_effort_timestamp_time"]) for frame in listed]
@@ -258,6 +261,23 @@ def verify(home):
             due = [max(i for i, time in enumerate(times) if time <= trim / 1000 + at / 30 + .001) for at in range(len(shown))]
             assert shown == due and len(due) >= times[-1] * 30 - trim * .03, (name, trim, list(zip(due, shown)))
     print("Pictures of", ", ".join(films), "come at their time")
+
+    # Film can begin with the picture that a clip begins with now.
+    export(assets / "even.mp4", "h264", "sdr", timing={"trim_in_ms": 1500})
+    ask = {"name": "crimson_edit_clip", "arguments": {"project_id": "bars", "clip_id": "bars", "set": {"kind": "gemini_veo"}, "keep": "start"}}
+    said = command(BINARY, "mcp", env=env, data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": ask}).encode() + b"\n")
+    first = json.loads(project.read_text())["shots"][0]["image_path"]
+    assert first and numbers(first) == [45], (first, said)
+
+    # A sound that comes at a whisper is copied into the video and made as loud as the rest.
+    whisper = home / "whisper.wav"
+    command("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=440:duration=2", "-af", "volume=-30dB", whisper)
+    command(BINARY, "audio", "import", "bars", "--file", whisper, env=env)
+    sound = json.loads(project.read_text())["audio_clips"][-1]
+    with wave.open(sound["path"]) as file:
+        peak = max(array.array("h", file.readframes(file.getnframes())))
+    assert sound["track"] == "effect" and Path(sound["path"]).parent.samefile(assets) and 5000 < peak < 8000, (sound, peak)
+    print("A picture out of a clip and a quiet sound verified")
 
     if sys.platform == "linux":
         # Times that never come stop the export. It waited for them for good.

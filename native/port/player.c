@@ -164,7 +164,8 @@ static Reader *reader_for(Own own[2], const char *path, double at, bool back, co
     Own *o = own[0].r != busy && (own[0].used <= own[1].used || own[1].r == busy) ? &own[0] : &own[1];
     bool close_by = false;
     for (int i = 0; i < 2 && !close_by; i++) if (own[i].r != busy && (close_by = reader_near(own[i].r, path, at))) o = &own[i];
-    if (!close_by) {
+    // Reading on to a later place of the same file takes longer than what was read ahead for it.
+    if (!close_by || (!back && at > reader_first(o->r) + .1)) {
         lock(g_spare.l);
         if (g_spare.path && !strcmp(g_spare.path, path) && at < g_spare.at + .5 && at > g_spare.at - (back && g_spare.back ? 5 : .5)) {
             while (g_spare.state != DONE) wait_on(g_spare.l, -1);
@@ -241,7 +242,7 @@ static void make_pictures(void *unused) {
         int64_t want = frame_of(e, at);
         way = rate > 0 ? 1 : rate < 0 ? -1 : want > g_shown.frame ? 1 : want < g_shown.frame ? -1 : way;
         if (moves && !fresh) { // made ahead, and in time
-            want = frame_of(e, at + rate * e->fps * cost / 1000) + way;
+            want = frame_of(e, at + rate * e->fps * cost / 1000);
             if ((want - g_shown.frame) * way <= 0) want = g_shown.frame + way;
             if (want < 0 || want >= e->frames) { wait_on(g_lock, 10); continue; }
         } else if (rate == 0) {
@@ -254,11 +255,11 @@ static void make_pictures(void *unused) {
         unlock(g_lock);
         Shot s = draw(own, e, want, way, rate);
         lock(g_lock);
-        cost = cost * .8 + fmin(now_ms() - now, 200) * .2;
+        if (moves && !fresh) cost = cost * .8 + fmin(now_ms() - now, 200) * .2; // the first one waited for ffmpeg
         while (moves && !fresh && g_edit == e && g_serial == serial && g_rate == rate) {
             double left = ((double)(want + (way < 0)) - position()) / (rate * e->fps) * 1000; // backwards a frame begins at its end
-            if (left < 1) break;
-            wait_on(g_lock, (int)left);
+            if (left <= 0) break; // never early: whoever takes the picture reads the clock with it
+            wait_on(g_lock, (int)left + 1);
         }
         // A picture for a place the playhead has left is still better than an older one, unless it was made ahead.
         bool good = g_edit == e && (rate == 0 || (g_serial == serial && (g_rate == rate || frame_of(e, position()) == want)));
@@ -371,6 +372,8 @@ uint64_t crimson_av_play(int64_t percent) {
         put_head(position());
         g_fade_out = g_rate == 1;
         g_asked = now - REST / 2.;
+        free(g_ready.px); // of a later place
+        g_ready.px = NULL;
     } else if (rate != 0 && g_rate == 0) {
         g_fade_in = true;
         if (g_shown.serial != g_serial) g_hold = now + 500;
