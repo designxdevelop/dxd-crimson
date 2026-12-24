@@ -681,8 +681,8 @@ def main(argv):
         if i >= len(argv) or argv[i].startswith("--") or argv.count(name) > 1:
             raise Problem(f"Supply one value for {name}.")
         return argv.pop(i)
-    words, ground, ffmpeg, logo = option("--words"), option("--ground", "#000000"), option("--ffmpeg", "ffmpeg"), option("--logo")
-    plan, start, glide = option("--web-motion"), option("--web-start-ms"), option("--glide", "0.62,0.4")
+    words, ground, ffmpeg, logo, glide = option("--words"), option("--ground", "#000000"), option("--ffmpeg", "ffmpeg"), option("--logo"), option("--glide", "0.62,0.4")
+    plan, start = option("--web-motion"), option("--web-start-ms")
     # A page is read as it looks in the dark, if it can: that is how it will look best on a screen full of video.
     dark, hold = "--dark" in argv or argv[:1] == ["read"], "--hold" in argv
     a = [x for x in argv if not x.startswith("--")]
