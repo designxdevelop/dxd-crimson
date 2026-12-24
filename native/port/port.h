@@ -189,6 +189,10 @@ void poke(void);       // wakes the window, which then asks crimson_av_pull what
 void poke_media(void); // the same, and the timeline has more to show
 void answer(char *json); // for src/panels.blood to read; takes the text
 bool answered(void);
+/// One file, or a folder without `types`, from the desktop's own dialog; NULL without one. `types` are the ends of names,
+/// one space apart, and `kind` is what such files are. `why` says what went wrong when there is no dialog.
+char *choose_one(const char *title, const char *button, const char *kind, const char *types, const char **why);
+uint64_t crimson_av_preview(const uint8_t *json, size_t n, uint8_t *dst, size_t cap);
 void desk_open(void);
 enum { SOUND_RATE = 48000 };
 /// The sounds of an edit. Files are read in the background; until one is there it stays silent.

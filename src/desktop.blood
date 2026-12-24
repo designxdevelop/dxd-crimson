@@ -25,7 +25,11 @@ pub enum Panel { Clip, Style, Ideas }
 
 /// What floats over the editor.
 @derive(Eq, Copy)
-pub enum Sheet { None, Settings }
+pub enum Sheet {
+    None, Settings,
+    /// Motion or its like is open in a window of its own, outside the Mac. `Studio.tool` says which.
+    Tool,
+}
 
 @derive(Eq, Copy)
 pub enum Act {
@@ -190,6 +194,7 @@ pub struct Studio {
 
     pub panel: Panel = .Style,
     pub sheet: Sheet = .None,
+    pub tool: str = "",
     pub note: Option<Note> = .None,
     pub typing: Option<Typing> = .None,
     pub ask: str = "",
@@ -1329,6 +1334,7 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
     let background = msg is .Wake | .Tick | .Save | .AutoMake | .CheckDisk | .HideNote | .CheckUpdate { asked: false } | .Edge(_) | .Volume(_) | .Scrub(_) | .Wheel { .. } | .Blink
     let in_field = msg is .Pen { .. } | .Set { field: .Name | .Headline | .Sub | .Length | .Delivery | .Address | .VideoName | .BrandName | .Tagline | .Typeface | .Color | .Back | .Ink | .StyleWords | .MemberName | .MemberVoice, .. }
     if s.home && !(msg is .Started | .Wake | .Tick | .HideNote | .CheckUpdate { .. } | .Open(_) | .Tool(_) | .ManageKey(_) | .Restart | .Later | .Quit | .Document { .. } | .PlayFile(_) | .Reveal(_) | .FillWindow) { return }
+    if s.sheet is .Tool && !(background || msg is .Started | .Tool(_) | .CheckUpdate { .. } | .Restart | .Later | .Reveal(_) | .PlayFile(_) | .Quit) { return }
     if s.recording && msg is .Direct {
         say(mut s, "Stop recording before changing projects or using the Director.", false)
         return
@@ -1375,7 +1381,7 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
             let got = unpack_pull(Av.pull())
             if got.reply {
                 if (try finish_tool(mut s, mut pool, mut cmds)) is .Err(e) { say(mut s, e.message, true); s.quit_after_capture = false }
-                if s.quit_after_capture && !s.recording && s.save_at == 0 { cmds.send(.Quit) }
+                if s.quit_after_capture && !s.recording && !(s.sheet is .Tool) && s.save_at == 0 { cmds.send(.Quit) }
             }
             if got.media { s.painted = "" }
             if got.typed || got.left { from_box(mut s, got) }
@@ -1406,13 +1412,13 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
             s.pen.blink_at = s.now + BLINK
         },
         .Quit => {
-            if s.recording {
-                if !s.quit_after_capture {
-                    s.quit_after_capture = true
-                    cmds.send(.Tool("capture"))
-                }
+            // A recording is kept first. Motion may have something to lose and asks; who quits again means it.
+            if (s.recording || s.sheet is .Tool) && !s.quit_after_capture {
+                s.quit_after_capture = true
+                cmds.send(.Tool(if s.recording { "capture" } else { "close" }))
                 return
             }
+            if s.recording { return }
             drop_drag(mut s, false)
             save_now(mut s)
             if s.save_at != 0 { return }
@@ -1541,6 +1547,10 @@ priv fn tick(mut s: Studio, mut pool: Vec<std.sys.IoChild>) needs { Av, ui.deskt
             if j.kind == "models" && e.done {
                 let data = CatalogPanel { catalog: e.catalog.clone(), error: e.error.clone() }
                 let _ = Av.panel(std.bytes.of_str(std.json.encode(data)))
+            } else if j.kind == "copy" && e.done {
+                let data = CopiedPanel { message: if e.error.is_empty() { "Copied exports to a new folder." } else { "" }, error: e.error.clone() }
+                let _ = Av.panel(std.bytes.of_str(std.json.encode(data)))
+                if !e.log.is_empty() { let _ = try ui.desktop.Host.reveal_file(e.log) }
             } else { on_event(mut s, j, e) }
             if e.done && j.kind == "direct" && ran { check_disk(mut s) }
             if e.done && j.kind == "export" && e.error.is_empty() {
@@ -1855,6 +1865,8 @@ pub fn run_desktop_app(work_root: str, repo_root: str) -> u8 needs { ui.WindowHo
             },
         })
         r.sh.on_quit(.Quit)
+        // The window stays until the app may quit: there may be something to finish or to ask. AppKit takes it away at once.
+        if !(std.os.target() is .MacOs) { r.sh.on_close(.Quit) }
         if s.fd != 0 { r.sh.fd(s.fd.to_i32(), .Wake) }
         if !s.jobs.is_empty() { r.sh.every("jobs", std.time.millis(150), .Tick) }
         if !s.home { r.sh.every("disk", std.time.seconds(2), .CheckDisk) }

@@ -2069,7 +2069,13 @@
   });
   resize.observe($('stage'));
   resize.observe($('scroller'));
-  window.CrimsonMotion = { open, receive, cancel };
+  // Other keyboards have other names for the keys.
+  if (!navigator.platform.startsWith('Mac')) {
+    const named = t => t.replace('⇧⌘', 'Ctrl+Shift+').replace(/⌘/g, 'Ctrl+').replace(/⇧ ?/, 'Shift+').replace('Return', 'Enter');
+    document.querySelectorAll('[title*="⌘"]').forEach(el => { el.title = named(el.title); });
+    document.querySelectorAll('#shortcuts dd').forEach(el => { el.textContent = named(el.textContent); });
+  }
+  window.CrimsonMotion = { open, receive, cancel, changed: () => changes() !== s.initial };
   window.addEventListener('message', e => {
     if (e.source === window.parent && e.origin === location.origin && e.data) receive(e.data);
   });

@@ -65,7 +65,7 @@ uint64_t crimson_av_reply(uint8_t *out, size_t cap) {
 
 /// `types` are the ends of file names, one space apart, and `kind` what such files are; both empty for a folder. `name` is
 /// what a new project may be called, `path` the folder to begin in, empty for the one from last time.
-typedef struct { char *action, *path, *name, *title, *button, *kind, *types; bool many; int turn; } Wish;
+typedef struct { char *action, *path, *name, *title, *button, *kind, *types; bool many; int turn; bool page; } Wish; // `page`: of panel.c
 static atomic_int g_turn; // a dialog that is asked for again replaces the one that is open
 
 static bool saves(const Wish *w) { return !strcmp(w->action, "new") || !strcmp(w->action, "duplicate"); }
@@ -134,7 +134,7 @@ static char **choose(const Wish *w, const char **trouble) {
         kind = wide(w->kind);
         IFileDialog_SetFileTypes(d, 2, ((COMDLG_FILTERSPEC[]){ { kind, ends }, { L"All files", L"*.*" } }));
     }
-    if (SUCCEEDED(IFileDialog_Show(d, g_window))) {
+    if (SUCCEEDED(IFileDialog_Show(d, w->page ? GetForegroundWindow() : g_window))) { // a page's browser is in front
         IShellItemArray *all = NULL;
         IShellItem *one = NULL;
         DWORD count = 1;
@@ -418,6 +418,14 @@ uint64_t crimson_av_prepare(void) {
 
 #endif
 
+char *choose_one(const char *title, const char *button, const char *kind, const char *types, const char **why) {
+    char **list = choose(&(Wish){ .action = "open", .path = "", .name = "", .title = (char *)title, .button = (char *)button, .kind = (char *)kind,
+        .types = (char *)types, .turn = atomic_fetch_add(&g_turn, 1) + 1, .page = true }, why), *first = list ? *list : NULL;
+    for (char **p = list; p && *p; p++) if (p != list) free(*p);
+    free(list);
+    return first;
+}
+
 /// The window is open.
 void desk_open(void) {
 #ifdef _WIN32
@@ -460,7 +468,7 @@ uint64_t crimson_av_document(const uint8_t *json, size_t n) {
     if (!doc_read(&d, json, n)) return 0;
     Wish *w = zalloc(sizeof *w);
     *w = (Wish){ copy_str(str(get(d.root, "action"))), copy_str(str(get(d.root, "path"))), copy_str(str(get(d.root, "name"))), copy_str(str(get(d.root, "title"))),
-        copy_str(str(get(d.root, "button"))), copy_str(str(get(d.root, "kind"))), copy_str(str(get(d.root, "types"))), num(get(d.root, "many"), 0) != 0, 0 };
+        copy_str(str(get(d.root, "button"))), copy_str(str(get(d.root, "kind"))), copy_str(str(get(d.root, "types"))), num(get(d.root, "many"), 0) != 0, 0, false };
     doc_free(&d);
 #ifdef _WIN32
     HWND now = GetActiveWindow();

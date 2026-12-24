@@ -47,7 +47,29 @@ pub fn estimate_project(p: Project) -> Estimate {
     Estimate { unmade: todo.len(), cents, silent: p.audio_clips.count(|c| c.path.is_empty()), variable, making: making_costs(p) }
 }
 
+/// For a tool that is open already: "raise" brings its window forward, "close" closes it.
+@derive(std.Json)
+priv struct ToolCall { kind: str }
+
+/// What became of the copy that the export panel asked for.
+@derive(std.Json)
+pub struct CopiedPanel {
+    pub kind: str = "copied",
+    pub message: str = "",
+    pub error: str = "",
+}
+
+pub fn tool_name(kind: str) -> str {
+    match kind { "motion" => "Motion", "output" => "Export", "canvas" => "Canvas", _ => "AI providers" }
+}
+
 pub fn open_tool(mut s: Studio, kind: str) needs { Av, std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    if s.sheet is .Tool {
+        if Av.panel(std.bytes.of_str(std.json.encode(ToolCall { kind: if kind == "close" { "close" } else { "raise" } }))) == 0 {
+            fail crimson_err("behind", "This desktop lets no app bring a window forward. Look for “${tool_name(s.tool)} – Crimson”.")
+        }
+        return
+    }
     if s.locked() && !(kind == "capture" && s.recording) { fail crimson_err("busy", "Wait for the Director to finish first.") }
     if (kind == "motion" || kind == "output") && s.tl.total_frames == 0 {
         fail crimson_err("empty", "Add a clip before opening this tool.")
@@ -68,8 +90,14 @@ pub fn open_tool(mut s: Studio, kind: str) needs { Av, std.sys.Fs, std.sys.Clock
         kits: if kind == "providers" { load_kits(s.workspace) } else { [] },
         busy: s.busy(), unmade: estimate.unmade, cents: estimate.cents, silent: estimate.silent, variable: estimate.variable,
     }
-    if Av.panel(std.bytes.of_str(std.json.encode(payload))) == 0 { fail crimson_err("panel", "Could not open the editor.") }
+    let opened = Av.panel(std.bytes.of_str(std.json.encode(payload)))
+    if opened == 0 { fail crimson_err("panel", "Could not open the editor.") }
     if kind == "capture" { s.recording = true }
+    // In a window of its own, not a sheet over this one as on the Mac. This one waits all the same.
+    if opened == 2 {
+        s.sheet = .Tool
+        s.tool = kind.clone()
+    }
 }
 
 priv fn read_reply() -> str needs { Av } {
@@ -102,8 +130,13 @@ pub fn finish_tool(mut s: Studio, mut pool: Vec<std.sys.IoChild>, mut cmds: ui.C
     let action = mcp_arg_str(reply, "type", "")
     let error = mcp_arg_str(reply, "error", "")
     if action == "capture" { s.recording = false }
+    if s.sheet is .Tool && !["models", "copyExports", "files", "stay"].any(|a| a == action) { s.sheet = .None }
     if !error.is_empty() { fail crimson_err("editor", error) }
     if action == "cancel" { return }
+    if action == "stay" {
+        s.quit_after_capture = false
+        return
+    }
     if action == "document" {
         cmds.send(.Document { action: mcp_arg_str(reply, "action", ""), path: mcp_arg_str(reply, "path", "") })
         return
@@ -113,6 +146,10 @@ pub fn finish_tool(mut s: Studio, mut pool: Vec<std.sys.IoChild>, mut cmds: ui.C
         if !s.jobs.any(|j| j.kind == "models") {
             start(mut s, mut pool, JobSpec { kind: "models", target: mcp_arg_str(reply, "provider", ""), project: Project { id: "", name: "" } }, "Checking models", 0)
         }
+        return
+    }
+    if action == "copyExports" {
+        start(mut s, mut pool, JobSpec { kind: "copy", target: mcp_arg_str(reply, "path", ""), project: s.p.clone() }, "Copying", 0)
         return
     }
     if action == "capture" {

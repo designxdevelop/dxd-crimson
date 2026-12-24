@@ -397,7 +397,6 @@ uint64_t crimson_av_pull(void) {
 
 uint64_t crimson_av_voice(const uint8_t *a, size_t n, const uint8_t *k, size_t m, uint8_t *o, size_t c) { return 0; }
 uint64_t crimson_av_recent(uint8_t *o, size_t c) { return 0; } // src/documents.blood remembers them itself
-uint64_t crimson_av_panel(const uint8_t *a, size_t n) { return 0; }
 uint64_t crimson_av_key(const uint8_t *a, size_t n, uint8_t *o, size_t c) { return 0; }
 uint64_t crimson_av_inset(void) { return 0; } // the window's own buttons are above it, not in it
 uint64_t crimson_av_fill(void) { return 0; }

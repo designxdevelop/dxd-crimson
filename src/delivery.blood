@@ -123,6 +123,83 @@ pub fn check_layers(v: std.json.Value, assets: str, depth: u64) needs { std.sys.
     }
 }
 
+/// The names of the last export and of its subtitles and timelines, as far as they lie in the project's own folder for
+/// exports: another editor may have written the project. Pictures one by one go as their folder.
+priv fn delivered(dir: str, ex: Exports) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let wanted: Vec<str> = if ex.files.is_empty() { [ex.master_mp4.clone()] } else { ex.files.clone() }
+    wanted.append_cloned([ex.subtitles.clone(), ex.fcpxml_path.clone(), ex.edl_path.clone()])
+    let home = real_path(dir)
+    let names: Vec<str> = []
+    for w in wanted {
+        let file = std.path.file_name(w) ?? ""
+        let path = if file.starts_with("frame-") && file.ends_with(".png") { std.path.parent(w) ?? "" } else { w.clone() }
+        if !home.is_empty() && real_path(std.path.parent(path) ?? "") == home { names.push(std.path.file_name(path) ?? "") }
+    }
+    let good: Vec<str> = []
+    // A link is neither a file nor a folder here.
+    for e in std.sys.Fs.list(dir)? {
+        if !names.contains(e.name) { continue }
+        let ext = std.text.lower(std.path.extension(e.name) ?? "")
+        let sequence = e.kind == .Dir && {
+            let frames = std.sys.Fs.list("$dir/${e.name}")?
+            !frames.is_empty() && !frames.any(|f| f.kind != .File || !f.name.starts_with("frame-") || !f.name.ends_with(".png"))
+        }
+        if sequence || (e.kind == .File && ["mp4", "mov", "srt", "fcpxml", "edl"].any(|k| k == ext)) { good.push(e.name.clone()) }
+    }
+    good
+}
+
+/// Copies the last export into a new folder in `to` and returns that folder.
+pub fn copy_exports(root: str, p: Project, to: str) -> str needs { std.sys.Fs } fails { CrimsonError } {
+    let dir = project_subdir(root, p.id, "exports")?
+    try {
+        // Not through a link to somewhere else.
+        let names = if real_path(dir) == "${real_path(project_dir(root, p.id)?)}/exports" { delivered(dir, p.exports)? } else { [] }
+        if names.is_empty() || names.any(|n| real_path(to) == real_path("$dir/$n") || is_within_dir(to, "$dir/$n")) { fail crimson_err("copy_failed", "") }
+        let n: u64 = 1
+        let folder = "$to/Crimson Export"
+        while std.sys.Fs.exists(folder)? {
+            n += 1
+            folder = "$to/Crimson Export $n"
+        }
+        std.sys.Fs.create_dir(folder)?
+        errdefer { let _ = try std.sys.Fs.remove_tree(folder) }
+        for name in names {
+            if std.sys.Fs.stat("$dir/$name")?.kind == .Dir { copy_tree("$dir/$name", "$folder/$name")? }
+            else { let _ = std.sys.Fs.copy_file_with("$dir/$name", "$folder/$name", std.sys.CopyOptions {})? }
+        }
+        folder
+    } catch { _ => fail crimson_err("copy_failed", "Could not copy all files. Check the original export and folder permissions.") }
+}
+
+test "the last export is copied without anything that is not part of it" {
+    provide { std.sys.Host } {
+        let root = "${temp_dir()}/crimson-exports-${std.sys.Process.pid()}-${now_ms()}"
+        std.sys.Fs.create_dir(root)?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        ensure_project_dirs(root, "tour")?
+        let dir = project_subdir(root, "tour", "exports")?
+        for sub in ["seq", "mixed"] { std.sys.Fs.create_dir("$dir/$sub")? }
+        for f in ["main.mov", "tour.srt", "notes.txt", "seq/frame-1.png", "seq/frame-2.png", "mixed/frame-1.png", "mixed/secret.txt"] { std.sys.write_text("$dir/$f", f)? }
+        std.sys.write_text("$root/private.mp4", "private")?
+        let p = Project { id: "tour", name: "Tour", exports: Exports {
+            master_mp4: "$dir/main.mov", subtitles: "$dir/tour.srt", edl_path: "$dir/notes.txt",
+            files: ["$dir/main.mov", "$dir/seq/frame-1.png", "$dir/mixed/frame-1.png", "$dir/../../../private.mp4", "$dir/gone.mp4"],
+        } }
+        let to = "$root/out"
+        std.sys.Fs.create_dir(to)?
+        for name in ["Crimson Export", "Crimson Export 2"] {
+            assert copy_exports(root, p, to)? == "$to/$name"
+            let got = std.sys.Fs.list("$to/$name")?.map(|e| e.name.clone())
+            got.sort()
+            assert got == ["main.mov", "seq", "tour.srt"]
+            assert std.sys.Fs.read_text("$to/$name/seq/frame-2.png")? == "seq/frame-2.png"
+        }
+        assert (try copy_exports(root, p, "$dir/seq")) is .Err(_) && std.sys.Fs.list("$dir/seq")?.len() == 2
+        assert (try copy_exports(root, Project { id: "tour", name: "Empty" }, to)) is .Err(_)
+    }
+}
+
 test "Resolution follows orientation, output changes never alter the edit clock" {
     let wide = format_for_aspect("4k", 30)
     assert reshape(wide, "16:9") == wide
