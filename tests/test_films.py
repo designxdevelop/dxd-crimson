@@ -318,6 +318,13 @@ def test_what_somebody_changes_meanwhile_stays(b):
     assert [a["id"] for a in p["audio_clips"]] == ["audio-01", "audio-02"] and all(a["path"] for a in p["audio_clips"])
 
 
+def test_many_save_at_once(b):
+    b.run("init", "crowd")
+    with ThreadPoolExecutor(16) as pool:
+        list(pool.map(lambda _: b.run("canvas", "crowd", "--fps", "24"), range(32)))
+    assert b.load("crowd")["format"]["fps"] == 24 and not list(b.file("crowd").parent.glob("*.tmp"))
+
+
 def test_the_app_gets_every_picture_as_it_comes(b):
     b.run("init", "app")
     b.edit("app", film())
