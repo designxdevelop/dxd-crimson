@@ -150,6 +150,7 @@ async function flush(pid) {
   for (const id of Object.keys(store.shotDrafts)) {
     const draft = store.shotDrafts[id];
     const body = { ...savedShot(id), ...draft };
+    if (typeof body.cast === 'string') body.cast = body.cast.split(',').map((n) => n.trim()).filter(Boolean);
     delete store.shotDrafts[id];
     try { accept(pid, await api('PUT', shotPath(pid, id), body)); } catch (e) {
       store.shotDrafts[id] = { ...draft, ...store.shotDrafts[id] };
@@ -328,7 +329,8 @@ function paintInspector() {
   if (!shot) return;
   const form = $('shot-form');
   form.elements.template.replaceChildren(...(TEMPLATES[shot.kind] || []).map((t) => new Option(t.replaceAll('_', ' '), t)));
-  fill(form, (name) => shot[name]);
+  form.elements.cast.placeholder = (store.project.cast || []).map((m) => m.name).join(', ') || 'This video has no cast';
+  fill(form, (name) => (Array.isArray(shot[name]) ? shot[name].join(', ') : shot[name]));
   for (const el of form.querySelectorAll('[data-for]')) el.hidden = !el.dataset.for.split(' ').includes(shot.kind);
   if (shot.kind === 'gemini_veo') paintFirstFrame(shot);
   const [state, label] = shotState(shot);
@@ -589,7 +591,7 @@ const duplicateShot = (id) => job('Duplicate shot', async (pid) => {
   const { id: _id, status, last_error, ...copy } = savedShot(id);
   // The copy keeps source files but must not point at the original's own output.
   if (copy.kind !== 'media') copy.video_path = '';
-  if (copy.kind === 'gemini_image') copy.image_path = '';
+  if (copy.kind === 'gemini_image' || /first-frame-[^\\/]+$/.test(copy.image_path)) copy.image_path = '';
   if (/[\\/]renders[\\/][^\\/]+$/.test(copy.blend_path)) copy.blend_path = '';
   await createShot(pid, { ...copy, name: `${copy.name} copy` }, id);
 });
@@ -631,6 +633,8 @@ function newMedia(pid) {
 
 const renderAll = () => job('Render all shots', async (pid) => {
   await beforeGeneration(pid);
+  const { making } = await api('GET', projectPath(pid, '/estimate'));
+  if (making && !confirm(`${making} Make everything now?`)) return;
   const res = await api('POST', projectPath(pid, '/render-all'), { preview: $('preview-quality').checked });
   newMedia(pid);
   if (res.master_mp4 && store.project?.id === pid) store.tab = 'master';
@@ -942,10 +946,12 @@ function paintMediaProvider() {
   const note = $('shot-provider');
   note.hidden = !['gemini_veo', 'gemini_image'].includes(shot?.kind);
   if (note.hidden) return;
-  const route = mediaProvider(shot.kind, shot.image_path, store.project.provider || {});
+  // A clip with a cast begins with a picture of it.
+  const still = shot.image_path || shot.cast?.length;
+  const route = mediaProvider(shot.kind, still, store.project.provider || {});
   const info = store.providers.find(provider => provider.id === route.id);
   const missing = info && info.status !== 'ready';
-  const use = shot.kind === 'gemini_image' ? 'Image' : shot.image_path ? 'Image to video' : 'Text to video';
+  const use = shot.kind === 'gemini_image' ? 'Image' : still ? 'Image to video' : 'Text to video';
   note.classList.toggle('warn', Boolean(missing));
   note.textContent = use + ' · ' + route.label + '. ' + (missing
     ? 'Add this key in Mac Settings or configure it on the Studio server.'

@@ -341,6 +341,51 @@ def test_nobody_is_surprised_by_the_price(b):
     assert kinds(b.paid()).count("video") == 4
 
 
+def test_the_cast_from_outside(b):
+    def tool(called, ok=True, **args):
+        call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": called, "arguments": {"project_id": "cast", **args}}}
+        answer = json.loads(b.run("mcp", stdin=json.dumps(call) + "\n").splitlines()[0])["result"]
+        assert answer.get("isError", False) != ok, answer
+        return answer["content"][0]["text"]
+    b.run("init", "cast")
+    assert "Nobody" in b.run("cast", "cast")
+    b.run("cast", "cast", "Bo", "--look", "A small brown dog with one white ear.", "--picture", str(b.work / "picture.png"))
+    b.run("cast", "cast", "Rosa", "--look", "About 70.", "--voice", "dry")
+    b.run("cast", "cast", "Rosa: the keeper", "--look", "About 70.", ok=False)
+    b.run("cast", "cast", "bo", "--kind", "animal", ok=False)
+    bo, rosa = b.load("cast")["cast"]
+    assert bo["kind"] == "person" and "/assets/reference-" in bo["picture"] and rosa["voice"] == "dry"
+    said = b.run("cast", "cast") + b.run("show", "cast")
+    assert said.count("Bo  [person]  [own picture]  A small brown dog") == 2 and "Rosa  [person]  [no picture yet]" in said
+
+    b.run("shot", "add", "cast", "--name", "Walk", "--kind", "gemini_veo", "--prompt", "Rosa walks Bo.", "--cast", "rosa, Bo", "--dialogue", "Rosa: Come on, Bo.")
+    assert "There is Bo, Rosa" in b.run("shot", "add", "cast", "--kind", "gemini_veo", "--cast", "Tom", ok=False)
+    b.run("cast", "cast", "bo", "--rename", "Balu")
+    walk = b.load("cast")["shots"][-1]
+    assert walk["cast"] == ["Rosa", "Balu"] and walk["prompt"] == "Rosa walks Balu." and walk["dialogue"] == "Rosa: Come on, Bo."
+
+    # The same through the tools for agents.
+    assert [m["name"] for m in json.loads(tool("crimson_cast"))] == ["Balu", "Rosa"]
+    tool("crimson_cast", name="Boat", kind="thing", look="Red.")
+    tool("crimson_cast", name="Boat", make="yes", ok=False)
+    clip = json.loads(tool("crimson_add_shot", name="Row", kind="gemini_veo", cast=["rosa", "Boat"], dialogue="Rosa: Row!"))["project"]["shots"][-1]
+    assert clip["cast"] == ["Rosa", "Boat"] and clip["dialogue"] == "Rosa: Row!"
+    assert "not in the cast" in tool("crimson_edit_clip", clip_id=clip["id"], set={"cast": ["Tom"]}, ok=False)
+    clip = json.loads(tool("crimson_edit_clip", clip_id=clip["id"], set={"cast": ["Balu"], "dialogue": ""}))["project"]["shots"][-1]
+    assert clip["cast"] == ["Balu"] and not clip["dialogue"]
+    assert b.paid() == []
+    tool("crimson_cast", name="Boat", make=True)
+    boat = b.load("cast")["cast"][2]
+    assert kinds(b.paid()) == ["picture"] and "/cast-" in boat["picture"] and boat["key"]
+    # Making it again is another take, and its clips know.
+    b.run("cast", "cast", "Boat", "--make")
+    assert kinds(b.paid()) == ["picture"] and b.load("cast")["cast"][2]["key"].startswith(boat["key"] + "-")
+    b.run("cast", "cast", "Boat", "--remove")
+    b.run("cast", "cast", "Boat", "--remove", ok=False)
+    b.run("cast", "cast", "Balu", "--picture", "none")
+    assert [m["picture"] for m in b.load("cast")["cast"]] == ["", ""]
+
+
 def test_other_picture_models(b):
     b.run("init", "words")
     b.edit("words", film())
