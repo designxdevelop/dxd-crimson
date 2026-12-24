@@ -13,6 +13,7 @@ Add-Type -Namespace Native -Name User -MemberDefinition @'
 [DllImport("user32.dll")] public static extern void mouse_event(uint what, int x, int y, uint data, IntPtr extra);
 [StructLayout(LayoutKind.Sequential)] public struct Gui { public int size, flags; public IntPtr active, focus, capture, menu, move, caret; public int left, top, right, bottom; }
 [DllImport("user32.dll")] public static extern bool GetGUIThreadInfo(int thread, ref Gui gui);
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SendMessage(IntPtr window, uint what, IntPtr room, System.Text.StringBuilder text);
 '@
 $ui = [System.Windows.Automation.AutomationElement]
 
@@ -31,15 +32,15 @@ function Wait-For($what, [scriptblock]$so, $seconds = 20) {
   Save-Screen trouble
   throw "not so: $what. In front is '$(Get-Front)'."
 }
-# A dialog is ready for a name when the caret is in its field.
-function Wait-Dialog($title) {
-  Wait-For "Windows asks: $title" {
-    $gui = [Native.User+Gui]::new()
-    $gui.size = [Runtime.InteropServices.Marshal]::SizeOf($gui)
-    (Get-Front) -eq $title -and [Native.User]::GetGUIThreadInfo(0, [ref]$gui) -and $gui.caret -ne 0
-  }
-  Start-Sleep 1
+# What the field with the caret says, nothing at all without one.
+function Get-Field {
+  $gui = [Native.User+Gui]::new()
+  $gui.size = [Runtime.InteropServices.Marshal]::SizeOf($gui)
+  if (![Native.User]::GetGUIThreadInfo(0, [ref]$gui) -or $gui.caret -eq 0) { return }
+  $t = [Text.StringBuilder]::new(1024); [void][Native.User]::SendMessage($gui.caret, 13, 1024, $t); "$t"
 }
+# A dialog is ready for a name when the caret is in its field.
+function Wait-Dialog($title) { Wait-For "Windows asks: $title" { (Get-Front) -eq $title -and $null -ne (Get-Field) } }
 function Find($name) { $ui::FromHandle($main).FindFirst('Descendants', [System.Windows.Automation.PropertyCondition]::new($ui::NameProperty, $name)) }
 function Push($name) {
   Wait-For "there is '$name'" { $script:it = Find $name; $it }
@@ -50,6 +51,8 @@ function Push($name) {
 }
 function Send($keys) { [System.Windows.Forms.SendKeys]::SendWait($keys); Start-Sleep -Milliseconds 300 }
 function Write-Text($text) { Send ($text -replace '[+^%~(){}\[\]]', '{$0}') }
+# A dialog empties its field when it has read its folder, so perhaps in the middle of the name.
+function Write-Name($text) { Wait-For "it takes $text" { Send '^a'; Write-Text $text; Start-Sleep 1; (Get-Field) -eq $text } }
 function Start-Crimson {
   $script:app = Start-Process $Program (@('app') + $args) -PassThru -NoNewWindow -RedirectStandardError "$results\app.log"
   $null = $app.Handle # or nobody knows how it ended
@@ -80,7 +83,7 @@ Send '{ESC}'
 
 Send '^n'
 Wait-Dialog 'New Project'
-Write-Text 'Ernte im März'
+Write-Name 'Ernte im März'
 Save-Screen new
 Send '~'
 Wait-For 'it opens, and the window has its name' { (Get-Title) -eq 'Ernte im März - Crimson' }
@@ -93,10 +96,10 @@ foreach ($name in 'Äpfel', 'Birnen') {
 }
 Send '^i'
 Wait-Dialog 'Add footage, photos or sound'
-Write-Text $person
+Write-Name $person
 Send '~'
 Start-Sleep 2
-Write-Text '"Äpfel.png" "Birnen.png"'
+Write-Name '"Äpfel.png" "Birnen.png"'
 Save-Screen import
 Send '~'
 Wait-For 'both are clips now' { $p = Get-Content -Raw "$harvest\projects\*\project.json"; $p -match 'Äpfel' -and $p -match 'Birnen' }
@@ -106,7 +109,7 @@ Save-Screen project
 
 Send '^+s'
 Wait-Dialog 'Duplicate Project As'
-Write-Text 'Zweite Fassung'
+Write-Name 'Zweite Fassung'
 Save-Screen copy
 Send '~'
 Wait-For 'the copy opens' { (Get-Title) -eq 'Zweite Fassung - Crimson' }
@@ -124,7 +127,7 @@ Wait-For 'the start screen has both' { (Find 'Show Ernte im März in Explorer') 
 Save-Screen recent
 Send '^o'
 Wait-Dialog 'Open Project'
-Write-Text $harvest
+Write-Name $harvest
 Send '~' # goes into the folder
 Start-Sleep 2
 Save-Screen open
@@ -162,4 +165,5 @@ Wait-For 'a command opens it with a project' { (Get-Title) -eq 'Ernte im März -
 Push Menu
 Send '^q'
 Wait-End 'it quits'
-Remove-Item -Recurse -Force $person
+# FFmpeg still finishes the clip it is making.
+Wait-For 'nothing is left of it' { Remove-Item -Recurse -Force $person -ErrorAction SilentlyContinue; !(Test-Path $person) } 120
