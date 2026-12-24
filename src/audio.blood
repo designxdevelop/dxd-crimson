@@ -309,14 +309,58 @@ pub fn add_generated_audio(root: str, move p: Project, move clip: AudioClip) -> 
     (move saved, log)
 }
 
+/// By how many decibels a sound has to go up to be heard next to the others, by ffmpeg's loudness report.
+/// Some makers of sounds hand them out at a whisper.
+priv fn too_quiet(report: str) -> f64 {
+    // Shorter than 0.4 seconds it has no loudness, only a peak.
+    let (loud, peak): (f64, f64) = (-70.0, 0.0)
+    for line in report.split("\n") {
+        let words = line.split_whitespace()
+        if words.len() < 2 || (words[0] != "I:" && words[0] != "Peak:") { continue }
+        if (try std.num.parse_f64(words[1])) is .Ok(n) { if words[0] == "I:" { loud = n } else { peak = n } }
+    }
+    let up = std.f64.min(-18.0 - loud, -3.0 - peak)
+    // Silence stays silence.
+    if up < 6.0 || !(peak > -70.0) { 0.0 } else { std.f64.round(up * 10.0) / 10.0 }
+}
+
+/// The file a sound plays from: a copy in the project, because whoever made it may tidy up after themselves.
+priv fn own_sound(root: str, id: str, clip: AudioClip) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    ensure_project_dirs(root, id)?
+    let dir = project_subdir(root, id, "assets")?
+    let base = std.path.join(dir, "${clip.id}-a${now_ms()}")
+    if resolve_ffmpeg_bin() is .Some(ffmpeg) {
+        let heard = run_cmd(ffmpeg, ["-nostdin", "-hide_banner", "-i", clip.path.clone(), "-map", "0:a:0", "-af", "ebur128=peak=true:framelog=verbose", "-f", "null", "-"], "", 120)?
+        let up = too_quiet(heard.stderr)
+        if up > 0.0 {
+            let r = run_cmd(ffmpeg, ["-nostdin", "-v", "error", "-y", "-i", clip.path.clone(), "-map", "0:a:0", "-af", "volume=${up}dB", "-c:a", "pcm_s16le", "$base.wav"], "", 120)?
+            if exit_code_of(r.status) == 0 { return "$base.wav" }
+        }
+    }
+    if is_within_dir(clip.path, dir) { return clip.path.clone() }
+    let to = "$base.${std.path.extension(clip.path) ?? "wav"}"
+    try { let _ = std.sys.Fs.copy_file(clip.path, to)? } catch { std.sys.IoError { .. } => fail crimson_err("fs_error", "Could not copy ${clip.path} into the project.") }
+    to
+}
+
+/// The track a sound belongs on when nobody says it. Nobody scores a video with ten seconds of music.
+pub fn track_for(ms: u64) -> str { if ms < 10000 { "effect" } else { "music" } }
+
+/// How loud a sound file plays when nobody says it.
+pub fn usual_volume(track: str) -> u64 { if track == "music" { 70 } else { 100 } }
+
 /// Puts a sound file that already exists on a track and saves the project.
-pub fn add_audio_file(root: str, move p: Project, move clip: AudioClip) -> Project needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+pub fn add_audio_file(root: str, move p: Project, move clip: AudioClip, volume: Option<u64>) -> Project needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
     let .Some(info) = probe_media(clip.path) else {
         fail crimson_err("bad_audio", "cannot read ${clip.path}")
     }
     if !info.audio { fail crimson_err("bad_audio", "${clip.path} has no sound in it") }
+    if clip.track.is_empty() { clip.track = track_for(info.ms) }
+    if !"voice music effect".split(" ").contains(clip.track) { fail crimson_err("bad_track", "A sound is an effect, music or a voice.") }
+    clip.volume = std.num.min(150, volume ?? usual_volume(clip.track))
     clip.id = next_audio_id(p)
     if clip.name.is_empty() { clip.name = file_title(clip.path) }
+    clip.path = own_sound(root, p.id, clip)?
     clip.source_ms = info.ms
     clip.duration_ms = info.ms
     clip.status = "ready"
@@ -380,6 +424,15 @@ test "a track is cut so that its drops and its last hit land on the video's" {
     let same = cues_in("0:04 Drop: kick\n0:16 Break: pads\n0:24.016 Drop: kick").1
     assert pieces_of(low, g, same, 9000) == [Piece { at: 0.0, from: first + 8000.0 }]
     assert pieces_of(low, g, cues_in("0:04 Louder").1, 9000).is_empty() && grid_of([], 120.0).is_none()
+}
+
+test "a sound at a whisper is made as loud as the rest" {
+    let report = "[Parsed_ebur128_0 @ 0x7] Summary:\n\n  Integrated loudness:\n    I:         -45.9 LUFS\n    Threshold: -57.1 LUFS\n\n  True peak:\n    Peak:      -32.9 dBFS\n"
+    assert too_quiet(report) == 27.9
+    // One hard knock in a quiet sound sets the limit, and what is loud enough stays as it is.
+    assert too_quiet(report.replace("-32.9", "-12.0")) == 9.0 && too_quiet(report.replace("-32.9", "-2.0")) == 0.0
+    assert too_quiet("I: -16.0 LUFS\nPeak: -1.0 dBFS") == 0.0 && too_quiet("I: -70.0 LUFS\nPeak: -inf dBFS") == 0.0 && too_quiet("") == 0.0
+    assert too_quiet("I: -70.0 LUFS\nPeak: -20.0 dBFS") == 17.0
 }
 
 test "a clip is named after what it says" {

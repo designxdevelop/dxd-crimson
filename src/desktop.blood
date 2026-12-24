@@ -15,8 +15,8 @@ pub const VIDEO_Y: f32 = 30.0
 pub const VIDEO_H: f32 = 78.0
 pub const VOICE_Y: f32 = 114.0
 pub const MUSIC_Y: f32 = 160.0
+pub const EFFECT_Y: f32 = 206.0
 pub const SOUND_H: f32 = 40.0
-pub const TRACKS_H: f32 = 208.0
 pub const LABEL_H: f32 = 18.0
 
 /// What the panel on the right shows.
@@ -36,6 +36,8 @@ pub enum Act {
 @derive(Eq, Copy, Show)
 pub enum Field {
     Name, Prompt, Headline, Sub, Length, Engine, Look, Motion, Voice, Delivery,
+    /// The track an imported sound lies on.
+    Track,
     /// How a clip comes in on its cut.
     Entrance,
     /// The page a clip films, or shows on a screen.
@@ -268,6 +270,8 @@ pub struct Studio {
     pub disk_ns: i64 = 0,
     /// Renders that failed, so automatic ones are not tried over and over.
     pub failed: Vec<str> = [],
+    /// What agents and commands were last told is on screen.
+    pub told: OpenVideo = OpenVideo {},
 }
 
 priv const MS: u64 = 1_000_000
@@ -310,6 +314,7 @@ pub fn kind_symbol(kind: str) -> str {
     else if kind == "title_card" { "textformat" }
     else if kind == "voice" { "waveform" }
     else if kind == "music" { "music.note" }
+    else if kind == "effect" { "speaker.wave.2" }
     else { "film" }
 }
 
@@ -423,7 +428,35 @@ pub fn Studio.shot_span(s: Studio, ix: u64) -> (u64, u64) {
     (t.start_frame, t.frames)
 }
 
-pub fn lane_of(track: str) -> f32 { if track == "voice" { VOICE_Y } else { MUSIC_Y } }
+pub fn lane_of(track: str) -> f32 { if track == "voice" { VOICE_Y } else if track == "effect" { EFFECT_Y } else { MUSIC_Y } }
+
+/// How tall the tracks are. The one for effects is there once the video has some.
+pub fn Studio.tracks_h(s: Studio) -> f32 { (if s.p.audio_clips.any(|c| c.track == "effect") { EFFECT_Y } else { MUSIC_Y }) + SOUND_H + 8.0 }
+
+/// Every sound with its first frame and its length, from the bottom up: where two meet in a lane, the shorter one lies on top.
+pub fn Studio.sounds(s: Studio) -> Vec<(u64, u64, u64)> {
+    let out: Vec<(u64, u64, u64)> = []
+    for ix in 0..s.p.audio_clips.len() {
+        let (start, frames) = audio_span(s.p, s.tl, ix)
+        out.push((ix, start, frames))
+    }
+    out.sort_by(|a, b| if a.2 == b.2 { a.0.cmp(b.0) } else { b.2.cmp(a.2) })
+    out
+}
+
+/// The first stretch of a sound that no other one hides, where its name goes.
+pub fn Studio.bare(s: Studio, sounds: Vec<(u64, u64, u64)>, at: u64) -> (u64, u64) {
+    let (ix, start, frames) = sounds[at]
+    let over = sounds.slice(at + 1, sounds.len()).filter(|o| lane_of(s.p.audio_clips[o.0].track) == lane_of(s.p.audio_clips[ix].track))
+    let (from, to) = (start, start + frames)
+    let moved = true
+    while moved {
+        moved = false
+        for (_, a, n) in over { if a <= from && a + n > from { from = a + n; moved = true } }
+    }
+    for (_, a, _) in over { if a > from && a < to { to = a } }
+    (from, if to > from { to - from } else { 0 })
+}
 
 /// The clip under a point on the timeline, and the part of it.
 pub fn Studio.hit(s: Studio, x: f32, y: f32) -> Option<(str, Grip)> {
@@ -436,19 +469,14 @@ pub fn Studio.hit(s: Studio, x: f32, y: f32) -> Option<(str, Grip)> {
         }
         return .None
     }
-    // Later clips lie on top.
-    let ix = s.p.audio_clips.len()
-    while ix > 0 {
-        ix -= 1
+    let found: Option<(str, Grip)> = .None
+    for (ix, start, frames) in s.sounds() {
         let c = s.p.audio_clips[ix]
         let top = lane_of(c.track)
-        if y < top || y >= top + SOUND_H { continue }
-        let (start, frames) = audio_span(s.p, s.tl, ix)
-        let a = s.x_of(start)
-        let b = s.x_of(start + frames)
-        if x >= a && x < b { return .Some((c.id.clone(), if c.path.is_empty() { Grip.Body } else { grip_at(x, a, b) })) }
+        let (a, b) = (s.x_of(start), s.x_of(start + frames))
+        if y >= top && y < top + SOUND_H && x >= a && x < b { found = .Some((c.id.clone(), if c.path.is_empty() { Grip.Body } else { grip_at(x, a, b) })) }
     }
-    .None
+    found
 }
 
 priv fn grip_at(x: f32, a: f32, b: f32) -> Grip {
@@ -630,6 +658,9 @@ pub fn press(mut s: Studio, x: f32, y: f32) {
     s.gesture = .Some(g)
 }
 
+/// How many points a hand may slip during a click. Only more than that is a drag.
+pub const SLIP: f32 = 8.0
+
 pub fn drag(mut s: Studio, x: f32) {
     let .Some(g) = std.mem.take(mut s.gesture) else { return }
     g.x = x
@@ -639,7 +670,7 @@ pub fn drag(mut s: Studio, x: f32) {
         return
     }
     if !g.live {
-        if (x - g.x0).abs() < 3.0 {
+        if (x - g.x0).abs() < SLIP {
             s.gesture = .Some(g)
             return
         }
@@ -713,25 +744,22 @@ priv fn plus(frame: u64, delta: i64) -> u64 {
 pub fn drop_drag(mut s: Studio, keep: bool) {
     let .Some(g) = std.mem.take(mut s.gesture) else { return }
     if g.grip is .Head { return }
-    if !g.live {
-        // A click, not a drag: show the moment that was clicked, so that the picture and the panel agree.
-        if keep {
-            s.speed = 0
-            go(mut s, s.frame_at(g.x0))
-        }
-        return
-    }
     if keep && g.drop is .Some(to) && find_shot_index(g.base, g.id) is .Some(from) {
         move_shot(mut s.p, from, if to > from { to - 1 } else { to })
     }
     if !keep { s.p = g.base.clone() }
-    if s.p != g.base {
-        s.hist.mark(g.base, g.id, "")
-        touched(mut s)
-    } else {
+    if g.live && g.was_fit { s.zoom = 0.0 }
+    if s.p == g.base {
         s.tl = g.base_tl.clone()
+        // A click: show the moment that was clicked, so that the picture and the panel agree.
+        if keep {
+            s.speed = 0
+            go(mut s, s.frame_at(g.x0))
+        } else if g.live { go(mut s, s.head) }
+        return
     }
-    if g.was_fit { s.zoom = 0.0 }
+    s.hist.mark(g.base, g.id, "")
+    touched(mut s)
     // The clip that moved is what you want to look at next.
     if g.grip is .Body && s.shot() is .Some(ix) { go(mut s, s.tl.shots[ix].start_frame) } else { go(mut s, s.head) }
 }
@@ -900,7 +928,7 @@ pub fn set_field(mut s: Studio, field: Field, text: str) {
         return
     }
     // Typing in one field is one undo step; every pick from a list is its own.
-    let pick = field is .Engine | .Look | .Motion | .Entrance | .Voice | .Shape | .Fps | .Style | .InIt | .FullSize
+    let pick = field is .Engine | .Look | .Motion | .Entrance | .Voice | .Track | .Shape | .Fps | .Style | .InIt | .FullSize
     s.hist.mark(s.p, s.sel, if pick { "" } else { "$field ${s.sel}" })
     let value = text.clone()
     match field {
@@ -931,7 +959,7 @@ pub fn set_field(mut s: Studio, field: Field, text: str) {
 priv fn set_shot_field(mut p: Project, ix: u64, fps: u64, field: Field, text: str) -> str {
     match field {
         .Name => { p.shots[ix].name = text.clone() },
-        .Prompt => { p.shots[ix].prompt = text.clone() },
+        .Prompt => { p.shots[ix].prompt = text.clone(); p.shots[ix].after = "" },
         .Dialogue => { p.shots[ix].dialogue = text.clone() },
         .InIt => if p.shots[ix].cast.find_index(|n| same_name(n, text)) is .Some(at) { let _ = p.shots[ix].cast.try_remove(at) } else { p.shots[ix].cast.push(text.clone()) },
         .FullSize => { p.shots[ix].full_size = !text.is_empty() },
@@ -982,6 +1010,7 @@ priv fn set_sound_field(mut p: Project, ix: u64, field: Field, text: str) {
         },
         .Voice => { p.audio_clips[ix].voice = text.clone() },
         .Delivery => { p.audio_clips[ix].style = text.clone() },
+        .Track => { p.audio_clips[ix].track = text.clone() },
         _ => {},
     }
 }
@@ -1747,10 +1776,11 @@ priv fn add_files(mut s: Studio, paths: [str]) needs { std.sys.Env, std.sys.Fs, 
             }
             let _ = try s.p.shots.insert(s.insert_at(), move clip)
         } else if info.audio {
+            let track = track_for(info.ms)
             last = next_audio_id(s.p)
             s.p.audio_clips.push(AudioClip {
-                id: last.clone(), track: "music", name: file_title(path), path: path.clone(), start_ms: frames_to_ms(s.head, s.tl.fps),
-                source_ms: info.ms, duration_ms: info.ms, volume: 70, status: "ready",
+                id: last.clone(), track: track.clone(), name: file_title(path), path: path.clone(), start_ms: frames_to_ms(s.head, s.tl.fps),
+                source_ms: info.ms, duration_ms: info.ms, volume: usual_volume(track), status: "ready",
             })
         }
         touched(mut s)
@@ -1791,7 +1821,9 @@ pub fn strip_json(s: Studio) -> str {
     let w = s.track_w()
     let px_ms = s.px() * s.tl.fps.to_f32() / 1000.0
     let items: Vec<StripItem> = []
-    for (y, h) in [(VIDEO_Y, VIDEO_H), (VOICE_Y, SOUND_H), (MUSIC_Y, SOUND_H)] {
+    let tall = s.tracks_h()
+    for (y, h) in [(VIDEO_Y, VIDEO_H), (VOICE_Y, SOUND_H), (MUSIC_Y, SOUND_H), (EFFECT_Y, SOUND_H)] {
+        if y + h > tall { continue }
         items.push(StripItem { wave: false, path: "", x: -4.0, y, w: w + 8.0, h, top: 0.0, in_ms: 0, px_ms, aspect: 1.0, gain: 1.0, fill: LANE, ink: LANE })
     }
     for ix in 0..s.p.shots.len() {
@@ -1806,19 +1838,18 @@ pub fn strip_json(s: Studio) -> str {
             x, y: VIDEO_Y, w: cw, h: VIDEO_H, top: LABEL_H, in_ms: c.trim_in_ms, px_ms, aspect, gain: 1.0, fill: CLIP_FILL, ink: CLIP_FILL,
         })
     }
-    for ix in 0..s.p.audio_clips.len() {
+    for (ix, start, frames) in s.sounds() {
         let c = s.p.audio_clips[ix]
-        let (start, frames) = audio_span(s.p, s.tl, ix)
         let x = s.x_of(start)
         let cw = frames.to_f32() * s.px() - 1.0
         if x > w || x + cw < 0.0 { continue }
-        let voice = c.track == "voice"
+        let (fill, ink) = track_colors(c.track)
         items.push(StripItem {
             wave: true, path: c.path.clone(), x, y: lane_of(c.track), w: cw, h: SOUND_H, top: LABEL_H - 3.0, in_ms: c.trim_in_ms, px_ms,
-            aspect: 1.0, gain: c.volume.to_f32() / 100.0, fill: if voice { VOICE_FILL } else { MUSIC_FILL }, ink: if voice { VOICE_INK } else { MUSIC_INK },
+            aspect: 1.0, gain: c.volume.to_f32() / 100.0, fill, ink,
         })
     }
-    std.json.encode(Strip { w, h: TRACKS_H, scale: s.scale, bg: PANEL, items })
+    std.json.encode(Strip { w, h: tall, scale: s.scale, bg: PANEL, items })
 }
 
 /// Scrolls the panel until all of the open member of the cast is in it, or at least the top. Without one it goes
@@ -1848,7 +1879,7 @@ priv fn sync_text(mut s: Studio, at: Option<ui.Rect>) needs { Av } {
     let key = s.box_key()
     if s.writing is .Some(f) {
         // Inside a scrolled panel only while all of it shows: the text view would lie over its neighbours.
-        if at is .Some(r) && (!(s.sheet is .None) || f is .Pitch || (r.y >= TOP_H && r.y + r.h <= s.h - TL_H)) {
+        if at is .Some(r) && (!(s.sheet is .None) || f is .Pitch || (r.y >= TOP_H && r.y + r.h <= s.h - timeline_h(s))) {
             want = std.json.encode(TextBox {
                 key: key.clone(), text: s.written(f), hint: s.hint(f),
                 // A point smaller all around, so that the border stays in sight.
@@ -1954,6 +1985,14 @@ priv fn show_cast(mut s: Studio, mut sh: ui.Window) needs { ui.WindowHost, std.s
     }
 }
 
+/// Agents and commands can ask which video is on screen and which clip is selected in it.
+priv fn tell(mut s: Studio) needs { std.sys.Fs, std.sys.Process } {
+    let now = if s.home { OpenVideo {} } else { OpenVideo { root: s.root.clone(), project: s.p.id.clone(), name: s.p.name.clone(), clip: s.sel.clone() } }
+    if now == s.told { return }
+    if s.home { tell_closed(s.workspace) } else { tell_open(s.workspace, now) }
+    s.told = now
+}
+
 /// Runs the editor window until it is closed (`Crimson.app` or `crimson app`). It begins with `document`, if there is one.
 pub fn run_desktop_app(work_root: str, repo_root: str, document: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, Av, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let _ = Av.prepare()
@@ -1963,6 +2002,7 @@ pub fn run_desktop_app(work_root: str, repo_root: str, document: str) -> u8 need
     defer { if std.os.target() is .Windows { let _ = Av.open(0) } }
     let pool = Vec.new_linear<std.sys.IoChild>()
     defer { pool.drain_with({ move c => c.abort() }) }
+    defer { tell_closed(work_root) }
     let s = home_studio(work_root, repo_root)
     s.app = updating_app()
     s.bell = bell_time()
@@ -2073,6 +2113,7 @@ pub fn run_desktop_app(work_root: str, repo_root: str, document: str) -> u8 need
                     let sink = r.begin_on_any(slot)
                     s.now = r.now_ns()
                     on_studio(mut s, mut pool, move msg, mut sink)
+                    tell(mut s)
                     pump = r.end_on_any(slot, move sink)
                 }
                 .ShellChange { .. } => { pump = .Done }
@@ -2194,6 +2235,50 @@ test "dragging reorders, trims, snaps and undoes" {
     let steps = s.hist.undo.len()
     pull(mut s, 40, 0.0, 40, VIDEO_Y + 40.0)
     assert s.sel == "shot-02" && s.head == 40 && s.hist.undo.len() == steps
+
+    // Nor does a hand that slips a little, wherever it is.
+    let was = s.p.clone()
+    let places: Vec<(u64, f32, f32)> = [(60, -3.0, VIDEO_Y + 40.0), (30, 3.0, VIDEO_Y + 40.0), (45, 0.0, VIDEO_Y + 40.0), (45, 0.0, MUSIC_Y + 20.0)]
+    for (frame, nudge, y) in places {
+        for slip in [SLIP - 1.0, 1.0 - SLIP] {
+            let at = s.x_of(frame) + nudge
+            press(mut s, at, y)
+            drag(mut s, at + slip)
+            assert s.p == was
+            drop_drag(mut s, true)
+            assert s.p == was && s.head == s.frame_at(at) && s.hist.undo.len() == steps
+        }
+    }
+    // Once it is a drag, the edge stays with the pointer, also back near where it was.
+    let at = s.x_of(60) - 3.0
+    press(mut s, at, VIDEO_Y + 40.0)
+    drag(mut s, at + 200.0)
+    s.snapping = false
+    drag(mut s, at - 5.0)
+    drop_drag(mut s, true)
+    assert s.tl.shots[1].frames == 29 && s.hist.undo.len() == steps + 1
+}
+
+test "effects have a lane of their own, and what somebody says a sound is counts" {
+    let s = studio_fixture()
+    let low = s.tracks_h()
+    s.p.audio_clips.push(AudioClip { id: "audio-02", track: "effect", path: "/hit.wav", start_ms: 1000, duration_ms: 500, source_ms: 500 })
+    s.p.audio_clips.push(AudioClip { id: "audio-03", track: "voice", path: "/v.wav", start_ms: 1000, duration_ms: 1000, source_ms: 1000 })
+    assert s.tracks_h() == low + SOUND_H + 6.0 && s.hit(s.x_of(37), EFFECT_Y + 20.0) is .Some((id, .Body)) && id == "audio-02"
+    // Music makes way for the voice, an effect does not.
+    assert audio_envelope(s.p, 0, 3000).any(|g| g.gain > 0.0 && g.gain < 0.5) && !audio_envelope(s.p, 1, 3000).any(|g| g.gain > 0.0 && g.gain < 1.0)
+    select(mut s, "audio-02")
+    set_field(mut s, .Track, "music")
+    assert s.p.audio_clips[1].track == "music" && s.tracks_h() == low && s.hit(s.x_of(37), MUSIC_Y + 20.0) is .Some((there, _)) && there == "audio-02"
+    act(mut s, .Undo)
+    assert s.p.audio_clips[1].track == "effect"
+    // A longer one over it, added later, lies below, and its name stands where nothing covers it.
+    s.p.audio_clips.push(AudioClip { id: "audio-04", track: "effect", path: "/whoosh.wav", start_ms: 1000, duration_ms: 2000, source_ms: 2000 })
+    assert s.hit(s.x_of(37), EFFECT_Y + 20.0) is .Some((top, _)) && top == "audio-02" && s.hit(s.x_of(50), EFFECT_Y + 20.0) is .Some((below, _)) && below == "audio-04"
+    let sounds = s.sounds()
+    let long = sounds.find_index(|x| x.0 == 3) ?? 9
+    let short = sounds.find_index(|x| x.0 == 1) ?? 9
+    assert s.bare(sounds, long) == (45, 45) && s.bare(sounds, short) == (30, 15)
 }
 
 test "scrolling rolls the playhead, forward and back, and stops at the ends" {

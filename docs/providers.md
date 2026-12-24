@@ -1,6 +1,6 @@
 # Models, providers and Director
 
-Add keys in **Settings**, then open **Models** to pick a provider and model for each task. Choose **Save** to keep the choices in this project. On Mac, **Default models** on the home screen sets the starting choices for new projects. You can also check **Also use these models for new projects** while saving an existing project’s choices.
+Add keys in **Settings**, then open **Models** to pick a provider and model for each task. Choose **Save** to keep the choices in this project. On Mac, **Default models** on the home screen sets the starting choices for new projects. You can also check **Also use these models for new projects** while saving an existing project’s choices. Where a choice has no key, a new project takes a connected service that can do the same, so there is nothing to choose before the first video.
 
 The Mac app saves credentials separately in Keychain. An environment variable for that provider takes precedence over a saved key.
 
