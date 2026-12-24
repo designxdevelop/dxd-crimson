@@ -258,8 +258,8 @@ static void make_pictures(void *unused) {
         if (moves && !fresh) cost = cost * .8 + fmin(now_ms() - now, 200) * .2; // the first one waited for ffmpeg
         while (moves && !fresh && g_edit == e && g_serial == serial && g_rate == rate) {
             double left = ((double)(want + (way < 0)) - position()) / (rate * e->fps) * 1000; // backwards a frame begins at its end
-            if (left < 1) break;
-            wait_on(g_lock, (int)left);
+            if (left <= 0) break; // never early: whoever takes the picture reads the clock with it
+            wait_on(g_lock, (int)left + 1);
         }
         // A picture for a place the playhead has left is still better than an older one, unless it was made ahead.
         bool good = g_edit == e && (rate == 0 || (g_serial == serial && (g_rate == rate || frame_of(e, position()) == want)));
@@ -372,6 +372,8 @@ uint64_t crimson_av_play(int64_t percent) {
         put_head(position());
         g_fade_out = g_rate == 1;
         g_asked = now - REST / 2.;
+        free(g_ready.px); // of a later place
+        g_ready.px = NULL;
     } else if (rate != 0 && g_rate == 0) {
         g_fade_in = true;
         if (g_shown.serial != g_serial) g_hold = now + 500;
