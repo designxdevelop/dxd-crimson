@@ -1,0 +1,98 @@
+namespace dxd_crimson
+
+// Sound effects come from the Sound tool of the person's own ChatGPT plan. OpenAI has no interface with a key for
+// it, but Codex can reach it, and its app server calls a tool without a model in between: about ten seconds, and
+// nothing of the plan's messages is used.
+
+/// How long an effect is when nobody says it, and the longest that is still one.
+pub const EFFECT_MS: u64 = 2000
+pub const EFFECT_MOST_MS: u64 = 30000
+
+/// The length an effect is asked for with. One second is the shortest that sounds like something.
+pub fn effect_ms(c: AudioClip) -> u64 { if c.ask_ms == 0 { EFFECT_MS } else { std.num.min(EFFECT_MOST_MS, std.num.max(1000u64, c.ask_ms)) } }
+
+/// Takes the length somebody typed: "1.5", or nothing for the usual one.
+pub fn set_sound_seconds(mut c: AudioClip, text: str) fails { CrimsonError } {
+    if text.trim().is_empty() { return }
+    let secs = std.num.parse_f64(text.trim()) ?? 0.0
+    if !(secs >= 1.0 && secs <= 30.0) { fail crimson_err("bad_length", "An effect lasts 1 to 30 seconds.") }
+    c.ask_ms = std.f64.round(secs * 1000.0).to_u64()
+}
+
+/// Three requests to `codex app-server`, one line each way. The second answer names the thread the third one needs.
+/// It prints the answer that matters. codex may be a script for the node next to it, which the Dock's PATH lacks.
+priv const ASK_CODEX: str = r#"
+export PATH="${1:h}:$PATH"
+coproc "$1" app-server 2>/dev/null
+server=$!
+trap 'kill $server 2>/dev/null' EXIT INT TERM
+print -rp -- '{"id":1,"method":"initialize","params":{"clientInfo":{"name":"crimson","title":"Crimson","version":"1"},"capabilities":{"experimentalApi":true}}}'
+print -rp -- '{"method":"initialized"}'
+print -rp -- '{"id":2,"method":"thread/start","params":{"ephemeral":true,"sandbox":"read-only","approvalPolicy":"never"}}'
+while IFS= read -rp line; do
+  case $line in
+    '{"id":2,"result":{"thread":{"id":"'*) line=${line#*'"thread":{"id":"'}
+      print -rp -- '{"id":3,"method":"mcpServer/tool/call","params":{"threadId":"'${line%%\"*}'","server":"codex_apps","tool":"sound.generate_audio","arguments":'$2'}}' ;;
+    '{"id":1,"error"'*|'{"id":2,'*|'{"id":3,'*) print -r -- $line; exit 0 ;;
+  esac
+done
+exit 1
+"#
+
+priv fn effect_request(c: AudioClip) -> str {
+    let ms = effect_ms(c)
+    let words = "${c.prompt.trim()}${if c.prompt.trim().ends_with(".") { "" } else { "." }} A sound effect for a film, on its own, starting at once. No music, no speech."
+    "{\"seconds\":${ms / 1000}.${ms % 1000 / 100},\"caption\":{\"description\":${std.json.encode(words)}}}"
+}
+
+/// Where the sound can be fetched. The answer also links a file only OpenAI's own player reads.
+priv fn effect_link(answer: str) -> str fails { CrimsonError } {
+    let said = ""
+    let v = try { std.json.Value.parse(answer)? } catch { std.json.Bad { .. } => fail crimson_err("sound_failed", "Codex gave no answer. Open Codex, check that it is signed in to ChatGPT, and try again.") }
+    if v.get_view("error") is .Some(e) { said = json_text(e.to_owned(), "message") }
+    if v.get_view("result") is .Some(result) && result.get_view("content") is .Some(content) {
+        for i in 0..content.len() {
+            let .Ok(part) = try content.at(i) else { break }
+            if json_text(part, "name").ends_with(".wav") && part.get_view("_meta") is .Some(meta) {
+                let url = json_text(meta.to_owned(), "openai/downloadUrl")
+                if url.starts_with("https://") { return url }
+            }
+            if json_text(part, "type") == "text" { said = json_text(part, "text") }
+        }
+    }
+    let low = std.text.lower(said)
+    if low.contains("unknown tool") || low.contains("not found") || low.contains("unknown mcp server") { fail crimson_err("no_sound_tool", "This ChatGPT account has no Sound tool. Open Codex, sign in with the account that has it, and try again.") }
+    fail crimson_err("sound_failed", if said.is_empty() { "Codex sent no sound back. Try again." } else { "Codex could not make the sound: ${short_text(said, 300)}" })
+}
+
+priv fn short_text(text: str, most: u64) -> str {
+    let out = ""
+    for word in text.split_whitespace() { if out.len() + word.len() > most { out.push("…"); break }; if !out.is_empty() { out.push(" ") }; out.push(word) }
+    out
+}
+
+/// Makes the effect a clip describes, as a file.
+pub fn make_effect(c: AudioClip, out: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    if c.prompt.trim().is_empty() { fail crimson_err("empty_brief", "Describe the sound first: what makes it, how big it is, how it ends") }
+    let .Some(codex) = resolve_codex_bin() else { fail crimson_err("no_codex", "Sound effects are made with your ChatGPT plan, through Codex. Install Codex, sign in once, and try again. Your own sound files work without it.") }
+    let r = run_cmd("/bin/zsh", ["-fc", ASK_CODEX, "crimson", codex, effect_request(c)], "/", 240)?
+    let url = effect_link(r.stdout)?
+    let got = run_cmd("/usr/bin/curl", ["-sSf", "--proto", "=https", "--max-time", "60", "--max-filesize", "64000000", "-o", out.clone(), url], "", 70)?
+    if exit_code_of(got.status) != 0 { fail crimson_err("sound_failed", "The sound was made but could not be fetched. Try again.") }
+}
+
+test "an effect is asked for in words and seconds and comes back as one file" {
+    let c = AudioClip { id: "audio-01", track: "effect", prompt: "A heavy \"thud\"" }
+    assert effect_request(c) == r#"{"seconds":2.0,"caption":{"description":"A heavy \"thud\". A sound effect for a film, on its own, starting at once. No music, no speech."}}"#
+    for (ms, asked) in [(300u64, 1000u64), (4500, 4500), (900000, EFFECT_MOST_MS)] { c.ask_ms = ms; assert effect_ms(c) == asked }
+    let good = r#"{"id":3,"result":{"content":[{"type":"resource_link","name":"a.dat","_meta":{"openai/downloadUrl":"https://x.test/dat"}},{"type":"resource_link","name":"a.wav","_meta":{"openai/downloadUrl":"https://x.test/wav?s=1"}},{"type":"text","text":"Task ID"}],"isError":false}}"#
+    assert effect_link(good)? == "https://x.test/wav?s=1"
+    for (answer, code) in [
+        ("", "sound_failed"), (good.replace("https://x.test/wav", "file:///etc/passwd"), "sound_failed"),
+        (r#"{"id":3,"error":{"code":-32600,"message":"unknown MCP server 'codex_apps'"}}"#, "no_sound_tool"),
+        (r#"{"id":3,"result":{"content":[{"type":"text","text":"Limit reached until noon."}],"isError":true}}"#, "sound_failed"),
+    ] {
+        let .Err(e) = try effect_link(answer) else { fail crimson_err("test", "took $answer") }
+        assert e.code == code && (!answer.contains("Limit") || e.message.contains("until noon"))
+    }
+}
