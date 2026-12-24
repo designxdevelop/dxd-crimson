@@ -146,6 +146,38 @@ def mock_baku(work, args):
     sys.stdout.write("{}")
 
 
+def mock_codex(work, args):
+    """Codex's app server, as far as a sound effect needs it, and the place its sounds are fetched from."""
+    os.environ["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+    if args != ["app-server"]:
+        assert args[-1] == "https://sounds.test/effect?sig=1", args
+        return ffmpeg("-f", "lavfi", "-i", f"sine=440:d={(work / 'seconds').read_text()}", "-af", "volume=-30dB", args[args.index("-o") + 1])
+    thread = ""
+    for line in sys.stdin:
+        ask = json.loads(line)
+        if ask["method"] == "thread/start":
+            assert ask["params"] == {"ephemeral": True, "sandbox": "read-only", "approvalPolicy": "never"}
+            thread = "thread-7"
+            print(json.dumps({"method": "thread/started", "params": {"id": 2}}, separators=(",", ":")))
+            answer = {"thread": {"id": thread, "preview": ""}}
+        elif ask["method"] == "mcpServer/tool/call":
+            given = ask["params"]
+            if "signed out" in given["arguments"]["caption"]["description"]:
+                print(json.dumps({"error": {"code": -32603, "message": "unknown MCP server 'codex_apps'"}, "id": ask["id"]}, separators=(",", ":")), flush=True)
+                continue
+            assert (given["threadId"], given["server"], given["tool"]) == (thread, "codex_apps", "sound.generate_audio")
+            (work / "seconds").write_text(str(given["arguments"]["seconds"]))
+            with (work / "calls.jsonl").open("a") as log:
+                log.write(json.dumps({"kind": "effect", "prompt": given["arguments"]["caption"]["description"]}) + "\n")
+            full = "refuse" in given["arguments"]["caption"]["description"]
+            answer = {"content": [{"type": "text", "text": "Your limit resets at noon."}], "isError": True} if full else {"content": [
+                {"type": "resource_link", "name": f"a.{kind}", "_meta": {"openai/downloadUrl": url}} for kind, url in (("dat", "https://sounds.test/no"), ("wav", "https://sounds.test/effect?sig=1"))]}
+        else:
+            answer = {}
+        if "id" in ask:
+            print(json.dumps({"id": ask["id"], "result": answer}, separators=(",", ":")), flush=True)
+
+
 def build(work):
     """A copy of the program that talks to the double. Which test is calling shows in the folder it runs in."""
     blood = shutil.which("blood") or str(Path.home() / ".blood" / "bin" / "blood")
@@ -159,7 +191,10 @@ def build(work):
     baku = work / "baku-double"
     baku.write_text("#!/bin/sh\nexec " + shlex.join([sys.executable, str(Path(__file__).resolve()), "--baku"]) + ' "$@"\n')
     baku.chmod(0o700)
-    for name, old, new in (("providers", "/usr/bin/curl", double), ("doctor", "/usr/bin/security", "/usr/bin/false")):
+    codex = work / "codex-double"
+    codex.write_text("#!/bin/sh\nexec " + shlex.join([sys.executable, str(Path(__file__).resolve()), "--codex"]) + ' "$@"\n')
+    codex.chmod(0o700)
+    for name, old, new in (("providers", "/usr/bin/curl", double), ("effects", "/usr/bin/curl", codex), ("doctor", "/usr/bin/security", "/usr/bin/false")):
         path = work / f"src/{name}.blood"
         text = path.read_text()
         if text.count(f'"{old}"') != 1:
@@ -178,7 +213,7 @@ class Bench:
     def __init__(self, program, work):
         work.mkdir()
         self.program, self.work = program, work
-        self.env = {**clean_env(), **KEYS, "CRIMSON_HOME": str(work / "home"), "CRIMSON_ROOT": str(program), "BAKU_BIN": str(program / "baku-double")}
+        self.env = {**clean_env(), **KEYS, "CRIMSON_HOME": str(work / "home"), "CRIMSON_ROOT": str(program), "BAKU_BIN": str(program / "baku-double"), "CODEX_BIN": str(program / "codex-double")}
         for name in ("picture.png", "picture.jpg"):
             ffmpeg("-f", "lavfi", "-i", "testsrc=s=1376x768", "-frames:v", "1", work / name)
 
@@ -254,9 +289,9 @@ ANSWER = {
          "look": "A palm-sized bottle of thick sea-green glass, scratched dull by the sand, with a dark cork sealed in red wax and a rolled sheet of cream paper inside."},
     ],
     "shots": [
-        {"name": "Last light", "kind": "gemini_image", "beats": 5, "motion": "push_in", "enter": "fade", "fade_ms": 1200, "cast": ["Lighthouse"], "sound": "Opening: one held piano note over a low drone",
+        {"name": "Last light", "kind": "gemini_image", "beats": 5, "motion": "push_in", "enter": "fade", "fade_ms": 1200, "cast": ["Lighthouse"], "sound": "Opening: one held piano note over a low drone", "credit": "Directed by\nIda Berg",
          "prompt": "Very wide, from the water: Lighthouse small against a huge evening sky, one window lit. Blue hour, the last orange line on the horizon."},
-        {"name": "Name of the film", "kind": "title_card", "beats": 4, "look": "soft", "headline": "Ida's Answer", "enter": "fade", "fade_ms": 900},
+        {"name": "Name of the film", "kind": "title_card", "beats": 4, "look": "gold", "headline": "Ida's Answer", "enter": "fade", "fade_ms": 900},
         {"name": "The find", "kind": "gemini_veo", "beats": 5, "enter": "cut", "cast": ["Ida", "Bottle"],
          "prompt": "Medium shot from knee height on a stony beach: Ida bends down, pulls Bottle out of the seaweed and holds it against the light. Cold morning sun from the left. The camera stands still. Small waves on pebbles, a gull far away."},
         {"name": "The letter", "kind": "gemini_veo", "beats": 6, "enter": "cut", "cast": ["Ida", "Bottle"], "dialogue": "Ida: \"Is anybody there?\" That's all it says.", "say": "She had not spoken for days.",
@@ -285,6 +320,8 @@ def test_a_story_from_one_sentence(b):
     assert abs(sum(s["duration_ms"] for s in p["shots"]) - 30_000) < 100 and "7 shots, 0:30 long, cinematic" in said
     letter = p["shots"][3]
     assert letter["cast"] == ["Ida", "Bottle"] and letter["dialogue"] == "Ida: “Is anybody there?” That’s all it says." and p["shots"][1]["headline"] == "Ida’s Answer"
+    assert (p["shots"][1]["kind"], p["shots"][1]["template"]) == ("baku_3d", "gold")
+    assert [l["text"] for l in p["layers"]] == ["Directed by", "Ida Berg"]
     assert not [a for a in p["audio_clips"] if a["track"] == "voice"], "The narrator talks over the dialogue"
     # 5 + 5 + 5 + 7 seconds of film, 2 pictures, 4 first frames, 3 pictures of the cast and the music.
     assert said.rstrip().endswith("Making it costs about $1.91."), said
@@ -625,6 +662,28 @@ def test_a_scene_is_paid_for_once(b):
     assert not list(b.work.glob("*.session"))
 
 
+def test_a_sound_effect_in_words(b):
+    b.run("init", "fx")
+    b.run("audio", "effect", "fx", "--prompt", "A door as heavy as a house. It isn't \"small\"", "--seconds", "1.5", "--at", "700")
+    c = b.load("fx")["audio_clips"][-1]
+    assert (c["track"], c["start_ms"], c["duration_ms"], c["volume"], c["status"]) == ("effect", 700, 1500, 100, "ready"), c
+    said = b.paid()
+    assert kinds(said) == ["effect"] and said[0]["prompt"].startswith("A door as heavy as a house. It isn't \"small\". A sound effect"), said
+    heard = subprocess.run(["ffmpeg", "-i", c["path"], "-af", "volumedetect", "-f", "null", "-"], capture_output=True, text=True).stderr
+    assert float(heard.split("max_volume: ")[1].split(" dB")[0]) > -25, "It is still a whisper"
+    # A render makes what a clip describes, once, and goes on when one cannot be made.
+    b.edit("fx", lambda p: p["audio_clips"].extend([{"id": "wind", "track": "effect", "prompt": "Wind"}, {"id": "no", "track": "effect", "prompt": "refuse"}]))
+    out = b.run("render", "fx", "--preview", ok=False)
+    p = b.load("fx")
+    assert "Your limit resets at noon." in out and p["audio_clips"][-2]["duration_ms"] == 2000 and Path(p["exports"]["master_mp4"]).exists()
+    assert kinds(b.paid()) == ["effect"] * 2
+    assert "has no Sound tool" in b.run("audio", "effect", "fx", "--prompt", "signed out", ok=False)
+    asked = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "crimson_add_sound", "arguments": {"project_id": "fx", "prompt": "A bell", "seconds": 3, "start_ms": 50}}})
+    b.run("mcp", stdin=asked + "\n")
+    c = b.load("fx")["audio_clips"][-1]
+    assert (c["name"], c["duration_ms"], c["start_ms"], c["ask_ms"]) == ("A bell", 3000, 50, 3000), c
+
+
 def main():
     tests = {name[5:].replace("_", " "): test for name, test in globals().items() if name.startswith("test_")}
     with tempfile.TemporaryDirectory(prefix="crimson films ") as name, ThreadPoolExecutor(4) as pool:
@@ -638,10 +697,10 @@ def main():
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] in (["--mock"], ["--baku"]):
+    if sys.argv[1:2] in (["--mock"], ["--baku"], ["--codex"]):
         target = Path.cwd() if sys.argv[1] == "--mock" else Path(os.environ["CRIMSON_HOME"]).parent
         try:
-            (mock_curl if sys.argv[1] == "--mock" else mock_baku)(target, sys.argv[2:])
+            {"--mock": mock_curl, "--baku": mock_baku, "--codex": mock_codex}[sys.argv[1]](target, sys.argv[2:])
         except Exception:
             (target / "failure").write_text(traceback.format_exc())
             sys.exit(2)

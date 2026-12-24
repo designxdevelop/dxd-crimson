@@ -1,0 +1,144 @@
+namespace dxd_crimson
+
+// Two sides changed the same video at once: somebody in the window, and an agent on disk. Both changes stay. Where they
+// changed the very same thing, the window wins, because that is what the person is looking at.
+
+/// `base` is the video both began with.
+pub fn merged(base: Project, mine: Project, move theirs: Project) -> Project fails { CrimsonError } {
+    // A clip each side added may have got the same id. Theirs gets another one.
+    for i in 0..theirs.shots.len() {
+        let id = theirs.shots[i].id.clone()
+        if find_shot_index(base, id).is_some() { continue }
+        if find_shot_index(mine, id) is .Some(at) && mine.shots[at] != theirs.shots[i] {
+            theirs.shots[i].id = spare_id("shot", |n| find_shot_index(mine, n).is_some() || find_shot_index(theirs, n).is_some())
+        }
+    }
+    for i in 0..theirs.audio_clips.len() {
+        let id = theirs.audio_clips[i].id.clone()
+        if find_audio_index(base, id).is_some() { continue }
+        if find_audio_index(mine, id) is .Some(at) && mine.audio_clips[at] != theirs.audio_clips[i] {
+            theirs.audio_clips[i].id = spare_id("audio", |n| find_audio_index(mine, n).is_some() || find_audio_index(theirs, n).is_some())
+        }
+    }
+    try {
+        std.json.decode<Project>(one_of(std.json.Value.parse(std.json.encode(base))?, std.json.Value.parse(std.json.encode(mine))?, std.json.Value.parse(std.json.encode(theirs))?))?
+    } catch { std.json.Bad { .. } => fail crimson_err("merge_failed", "The two versions of this video could not be put together.") }
+}
+
+priv fn spare_id(what: str, taken: |str| -> bool) -> str {
+    for n in 1..100000u64 {
+        let id = "$what-${pad2(n)}"
+        if !taken(id) { return id }
+    }
+    "$what-new"
+}
+
+/// Answers in JSON, as values cannot be put together by hand.
+priv fn one_of(base: std.json.Value, mine: std.json.Value, theirs: std.json.Value) -> str {
+    if mine == base { return std.json.encode(theirs) }
+    if theirs == base { return std.json.encode(mine) }
+    if mine is .Object { keys, values } && theirs is .Object { .. } {
+        // Another kind of clip is another clip. Its fields only make sense together.
+        if !json_text(mine, "id").is_empty() {
+            if json_text(mine, "kind") != json_text(base, "kind") { return std.json.encode(mine) }
+            if json_text(theirs, "kind") != json_text(base, "kind") { return std.json.encode(theirs) }
+        }
+        let out: Vec<str> = []
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            let (was, now) = (member(base, key), member(theirs, key))
+            out.push("${std.json.encode(key)}:${if key == "shots" || key == "audio_clips" || key == "cast" { lists(items_of(was), items_of(values.get(i)), items_of(now)) } else { one_of(was, values.get(i), now) }}")
+        }
+        return "{${std.text.join(out, ",")}}"
+    }
+    std.json.encode(mine)
+}
+
+priv fn member(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(x) { return x.to_owned() }
+    .Null
+}
+
+priv fn items_of(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v is .List { items } { for i in 0..items.len() { out.push(items.get(i).clone()) } }
+    out
+}
+
+/// What a clip, or somebody in the cast, is known by.
+priv fn known_as(v: std.json.Value) -> str { if json_text(v, "id").is_empty() { json_text(v, "name") } else { json_text(v, "id") } }
+
+priv fn lists(base: Vec<std.json.Value>, mine: Vec<std.json.Value>, theirs: Vec<std.json.Value>) -> str {
+    let (was, here, there) = (base.map(|v| known_as(v)), mine.map(|v| known_as(v)), theirs.map(|v| known_as(v)))
+    // The order of the side that moved something, and of this one when both did.
+    let moved = here.filter(|id| was.contains(id)) != was.filter(|id| here.contains(id))
+    let order: Vec<str> = []
+    let other = if moved { there.clone() } else { here.clone() }
+    let first = if moved { here.clone() } else { there.clone() }
+    // What only the other side has stands behind the one it stood behind.
+    for id in first { order.push(id.clone()) }
+    let grown = true
+    while grown {
+        grown = false
+        for i in 0..other.len() {
+            if order.contains(other[i]) { continue }
+            let next: Vec<str> = []
+            if i == 0 { next.push(other[0].clone()) }
+            for id in order { next.push(id.clone()); if i > 0 && id == other[i - 1] { next.push(other[i].clone()) } }
+            order = next
+            grown = true
+            break
+        }
+    }
+    let out: Vec<str> = []
+    for id in order {
+        let b = base.find(|v| known_as(v) == id)
+        let m = mine.find(|v| known_as(v) == id)
+        let t = theirs.find(|v| known_as(v) == id)
+        if m is .Some(m) && t is .Some(t) {
+            out.push(one_of(b ?? .Null, m, t))
+            continue
+        }
+        // Deleted on one side: gone, unless the other side has worked on it since.
+        let .Some(left) = if m.is_some() { m } else { t } else { continue }
+        if b is .Some(b) && b == left { continue }
+        out.push(std.json.encode(left))
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+test "what an agent and the person at the window changed at the same time both stay" {
+    let base = Project { id: "t", name: "T", brief: "B", cast: [CastMember { name: "Rosa" }], shots: [
+        Shot { id: "shot-01", name: "One", kind: "title_card", headline: "Now" }, Shot { id: "shot-02", name: "Two", kind: "gemini_image", prompt: "A barn." },
+        Shot { id: "shot-03", name: "Three", kind: "gemini_veo", prompt: "Rain." }, Shot { id: "shot-04", name: "Four", kind: "website", prompt: "https://a.b" },
+    ], audio_clips: [AudioClip { id: "audio-01", prompt: "Jazz" }] }
+    assert merged(base, base, base.clone())? == base
+    let (mine, theirs) = (base.clone(), base.clone())
+    // Two fields of one clip, and one field on both sides.
+    mine.shots[0].headline = "Later"
+    theirs.shots[0].duration_ms = 4321
+    mine.brief = "Mine"
+    theirs.brief = "Theirs"
+    theirs.name = "Renamed"
+    // Another kind there, another name here: the clip is the one of another kind.
+    turn_clip(mut theirs, 1, "gemini_veo")?
+    theirs.shots[1].prompt = "The barn burns."
+    // Each side takes one away and adds one, which get the same id.
+    let _ = mine.shots.try_remove(3)
+    mine.shots.push(Shot { id: "shot-05", name: "Mine", kind: "title_card" })
+    let _ = theirs.audio_clips.try_remove(0)
+    theirs.shots.insert(1, Shot { id: "shot-05", name: "Theirs", kind: "title_card" })?
+    let p = merged(base, mine, theirs.clone())?
+    assert p.shots[0].headline == "Later" && p.shots[0].duration_ms == 4321 && p.brief == "Mine" && p.name == "Renamed"
+    assert p.shots.map(|s| s.name.clone()) == ["One", "Theirs", "Two", "Three", "Mine"] && p.audio_clips.is_empty()
+    assert p.shots[2].kind == "gemini_veo" && p.shots[2].prompt == "The barn burns."
+    assert p.shots[1].id != p.shots[4].id && p.shots[4].id == "shot-05"
+    // Moved here, changed there. And what one side deletes while the other works on it stays.
+    let (mine, theirs) = (base.clone(), base.clone())
+    move_shot(mut mine, 0, 2)
+    let _ = mine.audio_clips.try_remove(0)
+    theirs.audio_clips[0].prompt = "Slow jazz"
+    theirs.shots[3].name = "Site"
+    let p = merged(base, mine, move theirs)?
+    assert p.shots.map(|s| s.id.clone()) == mine.shots.map(|s| s.id.clone()) && p.shots[3].name == "Site" && p.audio_clips[0].prompt == "Slow jazz"
+}

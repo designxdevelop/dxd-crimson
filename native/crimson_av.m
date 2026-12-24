@@ -24,7 +24,7 @@ extern uint64_t blood_mac_set_external_texture(uint64_t host, uint64_t slot, uin
 enum { SLOT_VIEWER = 1, SLOT_TIMELINE = 2, KIND_PIXEL_BUFFER = 1 };
 
 // crimson_av_pull(): the playhead frame in the low 32 bits, these flags above it.
-static const uint64_t PULL_PLAYING = 1uLL << 32, PULL_ENDED = 1uLL << 33, PULL_MEDIA = 1uLL << 34, PULL_TYPED = 1uLL << 35, PULL_LEFT = 1uLL << 36, PULL_SETTINGS = 1uLL << 37, PULL_UPDATE = 1uLL << 38, PULL_REPLY = 1uLL << 39;
+static const uint64_t PULL_PLAYING = 1uLL << 32, PULL_ENDED = 1uLL << 33, PULL_MEDIA = 1uLL << 34, PULL_TYPED = 1uLL << 35, PULL_LEFT = 1uLL << 36, PULL_SETTINGS = 1uLL << 37, PULL_UPDATE = 1uLL << 38, PULL_REPLY = 1uLL << 39, PULL_SENT = 1uLL << 40;
 
 static uint64_t g_host;
 static int g_pipe[2] = { -1, -1 };
@@ -714,6 +714,7 @@ uint64_t crimson_av_paint(const uint8_t *json, size_t len) {
 
 @interface CrimsonText : NSTextView
 @property (copy) NSAttributedString *hint;
+@property BOOL sends;
 @end
 
 static NSScrollView *g_box;
@@ -755,9 +756,22 @@ static NSView *canvas_view(void) {
 - (void)insertTab:(id)sender {
     [self leave];
 }
+// With nothing written, as after a message was sent, Cmd+Z is for the video. The menu would take it for the box.
+- (BOOL)performKeyEquivalent:(NSEvent *)e {
+    if (!self.sends || self.string.length || self.window.firstResponder != self || !(e.modifierFlags & NSEventModifierFlagCommand)
+        || ![e.charactersIgnoringModifiers.lowercaseString isEqual:@"z"]) return [super performKeyEquivalent:e];
+    [self leave];
+    [NSApp postEvent:e atStart:YES];
+    return YES;
+}
 - (void)keyDown:(NSEvent *)e {
     bool cmd = e.modifierFlags & NSEventModifierFlagCommand;
-    if (cmd && e.keyCode == 36) [self leave]; // Cmd+Return
+    bool enter = e.keyCode == 36 || e.keyCode == 76;
+    // While a word is still being composed, as in Japanese, Return finishes that word.
+    if (enter && self.sends && !self.hasMarkedText && !(e.modifierFlags & (NSEventModifierFlagShift | NSEventModifierFlagOption))) {
+        g_picked |= PULL_SENT;
+        poke();
+    } else if (cmd && e.keyCode == 36) [self leave]; // Cmd+Return
     else if (cmd && [@[ @"i", @"e", @"d" ] containsObject:e.charactersIgnoringModifiers]) {
         // Import, export and duplicate are Blood's, which only listens to its own view.
         [self leave];
@@ -807,6 +821,7 @@ uint64_t crimson_text_show(const uint8_t *json, size_t len) {
         g_box.frame = [canvas.superview convertRect:r fromView:canvas];
         g_text.minSize = NSMakeSize(0, r.size.height);
         g_box.hidden = NO;
+        g_text.sends = [d[@"sends"] boolValue];
         bool fresh = ![key isEqualToString:g_box_key ?: @""];
         if (fresh) {
             g_box_key = key;
@@ -832,6 +847,7 @@ uint64_t crimson_text_show(const uint8_t *json, size_t len) {
             g_text.selectedRange = NSMakeRange(NSPointInRect(at, g_text.bounds) ? MIN(n, [g_text characterIndexForInsertionAtPoint:at]) : n, 0);
         } else if (!g_typed && ![g_text.string isEqualToString:d[@"text"]]) {
             g_text.string = d[@"text"]; // changed from outside: a preset, the Director
+            [g_text.undoManager removeAllActions];
         }
         return 1;
     }

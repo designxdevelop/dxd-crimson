@@ -48,6 +48,8 @@ pub enum Field {
     /// The style of the video, picked from the presets or in the user's own words.
     Style, StyleWords,
     Ask,
+    /// What should be different about the selected clip.
+    Talk,
     /// The brief again, where an empty video asks for it.
     Pitch,
     /// Who of the cast is in a clip (a name goes in or out), and what is said in it.
@@ -105,6 +107,10 @@ pub enum StudioMsg {
     Document { action: str, path: str },
     Plan,
     Direct,
+    /// Sends what is written about the selected clip.
+    Talk,
+    /// Opens Claude Code, which then knows the video and the clip.
+    Agent,
     Tool(str),
     SendToResolve,
     Reveal(str),
@@ -197,6 +203,10 @@ pub struct Studio {
     pub typing: Option<Typing> = .None,
     pub ask: str = "",
     pub answer: str = "",
+    /// What was said about clips, and the message being written, which belongs to one of them.
+    pub talk: Vec<Turn> = [],
+    pub saying: str = "",
+    pub saying_for: str = "",
     pub recording: bool = false,
     pub quit_after_capture: bool = false,
     /// The prompt being written, if any.
@@ -210,7 +220,7 @@ pub struct Studio {
     pub scale: f32 = 2.0,
     /// Where the window's own buttons end.
     pub inset: f32 = 80.0,
-    /// Pictures of the 3D looks, in the order of LOOKS.
+    /// Pictures of the 3D looks, in the order of looks_shown().
     pub looks: Vec<ui.ImageId> = [],
     /// Pictures of the cast, in its order.
     pub faces: Vec<CastPicture> = [],
@@ -248,6 +258,8 @@ pub struct Studio {
     pub update_at: u64 = 0,
     /// When project.json was last written or read by this window.
     pub disk_ns: i64 = 0,
+    /// What it said then.
+    pub saved: Option<Project> = .None,
     /// Renders that failed, so automatic ones are not tried over and over.
     pub failed: Vec<str> = [],
     /// What agents and commands were last told is on screen.
@@ -270,6 +282,13 @@ pub const MOTIONS: [(str, str, str); 5] = [
     ("zoom_in", "Push in", "arrow.up.left.and.arrow.down.right"), ("zoom_out", "Pull out", "arrow.down.right.and.arrow.up.left"),
     ("pan_left", "Left", "arrow.left"), ("pan_right", "Right", "arrow.right"), ("static", "Still", "viewfinder"),
 ]
+/// The looks that are picked by their picture.
+pub fn looks_shown() -> Vec<str> {
+    let out: Vec<str> = []
+    for l in LOOKS { out.push(l.0.clone()) }
+    for t in FILM_TITLES { out.push(t.0.clone()) }
+    out
+}
 /// What a title's words do: (look, name).
 pub const TITLE_MOVES: [(str, str); 6] = [("still", "Still"), ("soft", "Soft"), ("slam", "Slam"), ("stack", "Stack"), ("rows", "Rows"), ("quote", "Quote")]
 /// What a storyboard costs on the Gemini API: half a minute with a website's pages read along, or a film of five minutes.
@@ -280,11 +299,15 @@ pub fn kind_name(s: Shot) -> str {
     if s.kind == "gemini_image" { "Image" }
     else if s.kind == "website" { "Website" }
     else if s.kind == "gemini_veo" { "Video" }
+    else if is_film_title(s) { "Title" }
     else if s.kind == "baku_3d" || s.kind == "blender_3d" { "3D scene" }
     else if s.kind == "title_card" { "Title" }
     else if s.image_path.is_empty() { "Footage" }
     else { "Photo" }
 }
+
+/// A cinematic title is a title to people, whatever makes it.
+pub fn shown_kind(s: Shot) -> str { if is_film_title(s) { "title_card" } else { s.kind.clone() } }
 
 pub fn kind_symbol(kind: str) -> str {
     if kind == "gemini_image" { "photo" }
@@ -322,7 +345,8 @@ pub fn shot_cents(p: Project, s: Shot) -> u64 {
     still + (if secs < 3 { 3 } else if secs > 15 { 15 } else { secs }) * 7
 }
 
-pub fn audio_cents(c: AudioClip) -> u64 { if c.track == "voice" { 1 } else { 10 } }
+/// An effect is part of the ChatGPT plan.
+pub fn audio_cents(c: AudioClip) -> u64 { if c.track == "voice" { 1 } else if c.track == "effect" { 0 } else { 10 } }
 
 /// What making these clips and sounds costs. A picture that several of them wait for is paid for once.
 pub fn cents_for(p: Project, ids: [str]) -> u64 {
@@ -499,6 +523,9 @@ pub fn Studio.step(s: Studio, id: str) -> str {
     if !name.is_empty() && step.starts_with(name) { step[name.len()..step.len()].clone() } else { step }
 }
 
+/// Waiting for an answer about this clip, or about any with "".
+pub fn Studio.talking(s: Studio, id: str) -> bool { s.jobs.any(|j| j.kind == "talk" && j.project == s.p.id && (id.is_empty() || j.target == "$TALK_JOB$id")) }
+
 /// The Director is changing the project on disk, so nothing else may.
 pub fn Studio.locked(s: Studio) -> bool { s.jobs.any(|j| j.kind == "direct" && j.project == s.p.id) }
 
@@ -522,7 +549,7 @@ pub fn Studio.has_key(s: Studio) -> bool {
 /// Something that nobody has described yet, so there is nothing to make it from.
 priv fn wordless(kind: str, prompt: str) -> bool {
     if kind == "website" { return site_in(prompt).is_none() }
-    (kind == "gemini_image" || kind == "gemini_veo" || kind == "voice" || kind == "music") && prompt.trim().is_empty()
+    (kind == "gemini_image" || kind == "gemini_veo" || kind == "voice" || kind == "music" || kind == "effect") && prompt.trim().is_empty()
 }
 
 /// A clip that cannot be made before somebody says what it is. A world is also said by its scene.
@@ -829,6 +856,8 @@ priv fn edit(mut s: Studio, a: Act) {
             let was = s.p.clone()
             let id = s.sel.clone()
             if remove_clip(mut s.p, id) {
+                // The next clip may get its name in the file.
+                s.talk = s.talk.filter(|t| t.clip != id)
                 s.hist.mark(was, id, "")
                 select(mut s, "")
                 touched(mut s)
@@ -865,12 +894,11 @@ pub fn Studio.insert_at(s: Studio) -> u64 {
 pub fn add_clip(mut s: Studio, kind: str) {
     if s.locked() { return }
     s.hist.mark(s.p, s.sel, "")
-    if kind == "voice" || kind == "music" {
+    if kind == "voice" || kind == "music" || kind == "effect" {
         let id = next_audio_id(s.p)
-        let voice = kind == "voice"
         s.p.audio_clips.push(AudioClip {
-            id: id.clone(), track: kind.clone(), name: if voice { "Voiceover" } else { "Music" },
-            voice: project_voice(s.p.provider, ""), start_ms: if voice { frames_to_ms(s.head, s.tl.fps) } else { 0 }, volume: if voice { 100 } else { 70 },
+            id: id.clone(), track: kind.clone(), name: plain_name(kind),
+            voice: project_voice(s.p.provider, ""), start_ms: if kind == "music" { 0 } else { frames_to_ms(s.head, s.tl.fps) }, volume: usual_volume(kind),
         })
         touched(mut s)
         select(mut s, id)
@@ -899,6 +927,7 @@ pub fn add_clip(mut s: Studio, kind: str) {
 pub fn set_field(mut s: Studio, field: Field, text: str) {
     match field {
         .Ask => { s.ask = text.clone(); return },
+        .Talk => { s.saying = text.clone(); s.saying_for = s.sel.clone(); return },
         _ => {},
     }
     if s.locked() { return }
@@ -947,9 +976,12 @@ priv fn set_shot_field(mut p: Project, ix: u64, fps: u64, field: Field, text: st
         .Sub => { p.shots[ix].subheadline = text.clone() },
         .Engine => { p.shots[ix].kind = text.clone() },
         .Look => {
-            p.shots[ix].template = text.clone()
-            // Worlds are Baku's.
-            if text == "world" { p.shots[ix].kind = "baku_3d" }
+            let was = p.shots[ix].kind.clone()
+            set_look(mut p.shots[ix], text)
+            // Light needs time to cross the letters. A clip that was made keeps the length it was cut to.
+            if is_film_title(p.shots[ix]) && p.shots[ix].video_path.is_empty() { p.shots[ix].duration_ms = std.num.max(5000u64, p.shots[ix].duration_ms) }
+            // A flat title cannot be seen through the opening of a world.
+            if p.shots[ix].kind != was && !can_enter(clip_before(p, p.shots[ix]), p.shots[ix], p.shots[ix].transition) { p.shots[ix].transition = "cut" }
         },
         .Motion => { p.shots[ix].camera_motion = text.clone() },
         // The length of a planned fade stays when Fade is pressed again.
@@ -984,13 +1016,17 @@ priv fn set_sound_field(mut p: Project, ix: u64, field: Field, text: str) {
         .Prompt => {
             // A clip is named after its words until someone names it.
             let c = p.audio_clips[ix].clone()
-            let plain = if c.track == "voice" { "Voiceover" } else { "Music" }
+            let plain = plain_name(c.track)
             if c.name == short_title(c.prompt, plain) { p.audio_clips[ix].name = short_title(text, plain) }
             p.audio_clips[ix].prompt = text.clone()
         },
         .Voice => { p.audio_clips[ix].voice = text.clone() },
         .Delivery => { p.audio_clips[ix].style = text.clone() },
         .Track => { p.audio_clips[ix].track = text.clone() },
+        .Length => {
+            // Halfway through typing it is no length yet.
+            let _ = try set_sound_seconds(mut p.audio_clips[ix], text)
+        },
         _ => {},
     }
 }
@@ -1154,7 +1190,7 @@ priv fn want(mut s: Studio, id: str) {
     } else if find_audio_index(s.p, id) is .Some(ix) {
         let c = s.p.audio_clips[ix].clone()
         if wordless(c.track, c.prompt) { return ask_words(mut s, id, c.track) }
-        provider = if c.track == "voice" { s.p.provider.voices.clone() } else { "gemini" }
+        provider = if c.track == "voice" { s.p.provider.voices.clone() } else if c.track == "effect" { "" } else { "gemini" }
         s.p.audio_clips[ix].last_error = ""
     } else if id.starts_with(CAST_JOB) { provider = s.p.provider.images.clone() }
     if !provider.is_empty() && !s.connected(provider) {
@@ -1173,7 +1209,7 @@ priv fn ask_words(mut s: Studio, id: str, kind: str) {
         return say(mut s, "Type the address of the website first", false)
     }
     s.writing = .Some(.Prompt)
-    say(mut s, if kind == "voice" { "Write what the voice should say first" } else if kind == "music" { "Describe the music first" } else if kind == "gemini_veo" { "Describe the video first" } else if kind == "baku_3d" { "Describe the place first" } else { "Describe the picture first" }, false)
+    say(mut s, if kind == "voice" { "Write what the voice should say first" } else if kind == "music" { "Describe the music first" } else if kind == "effect" { "Describe the sound first" } else if kind == "gemini_veo" { "Describe the video first" } else if kind == "baku_3d" { "Describe the place first" } else { "Describe the picture first" }, false)
 }
 
 /// Before the whole video is put together: false, with its prompt open, when a clip still has to be described.
@@ -1256,12 +1292,14 @@ priv fn on_event(mut s: Studio, j: Job, e: JobEvent) needs { std.sys.Fs, std.sys
     if e.plan is .Some(plan) && j.project == s.p.id {
         s.hist.mark(s.p, s.sel, "")
         apply_plan(mut s.p, plan)
+        s.talk = []
         touched(mut s)
         go(mut s, 0)
         if s.p.shots.len() > 0 { select(mut s, s.p.shots[0].id.clone()) }
         s.zoom = 0.0
     }
     if !e.done || j.kind == "doctor" { return }
+    if j.kind == "talk" { return hear(mut s, j, e) }
     if j.kind == "update" {
         if !e.update.is_empty() {
             if e.update != s.update { s.later = false }
@@ -1319,6 +1357,68 @@ priv fn on_event(mut s: Studio, j: Job, e: JobEvent) needs { std.sys.Fs, std.sys
     }
 }
 
+/// Sends what is written about the selected clip.
+priv fn ask_change(mut s: Studio, mut pool: Vec<std.sys.IoChild>) needs { std.sys.Env, std.sys.Process } {
+    let id = s.sel.clone()
+    let said = s.written(.Talk).trim()
+    if said.is_empty() || s.locked() || s.talking(id) || (s.shot().is_none() && s.sound().is_none()) { return }
+    let by = match (try talk_route(s.p.provider)) { .Ok((by, _)) => by, .Err(e) => return say(mut s, e.message, true) }
+    if !s.connected(by) {
+        s.sheet = .Settings
+        return say(mut s, "Add a ${provider_label(by)} key to change clips by asking.", false)
+    }
+    let before = s.jobs.len()
+    let spec = JobSpec { kind: "talk", target: "$TALK_JOB$id", project: s.p.clone(), text: said.clone(), talk: s.talk.clone() }
+    start(mut s, mut pool, move spec, "The chat", 0)
+    if s.jobs.len() == before { return }
+    s.talk.push(Turn { clip: id, you: said })
+    s.saying = ""
+}
+
+/// The answer about a clip: its changes go on the video as it is now, in one step back.
+priv fn hear(mut s: Studio, j: Job, e: JobEvent) {
+    let id = j.target[TALK_JOB.len()..j.target.len()].clone()
+    let .Some(at) = s.talk.find_index(|t| t.clip == id && t.said.is_empty()) else { return }
+    if j.project != s.p.id { return }
+    let next: Result<Project, CrimsonError> = try {
+        if !e.error.is_empty() { fail crimson_err("talk", e.error) }
+        directed_project(s.p, e.edits)?
+    }
+    match move next {
+        .Err(why) => {
+            s.talk[at].bad = true
+            s.talk[at].said = first_line(why.message)
+            unsay(mut s, s.talk[at].clone())
+        },
+        .Ok(p) => {
+            s.talk[at].said = e.log.trim()
+            if p != s.p {
+                drop_drag(mut s, false)
+                let was = s.p.clone()
+                // One step back shows the clip that it brings back.
+                s.hist.mark(was, id, "")
+                s.p = p
+                s.typing = .None
+                // Somebody agreed to the price of the old one.
+                if s.queue.find_index(|q| q == id) is .Some(q) && cents_for(was, [id.clone()]) != cents_for(s.p, [id.clone()]) { let _ = s.queue.try_remove(q) }
+                touched(mut s)
+                s.talk[at].rev = s.rev
+            }
+        },
+    }
+    if s.sel != id {
+        let name = if find_shot_index(s.p, id) is .Some(ix) { s.p.shots[ix].name.clone() } else if find_audio_index(s.p, id) is .Some(ix) { s.p.audio_clips[ix].name.clone() } else { id.clone() }
+        say(mut s, "$name: ${s.talk[at].said}", s.talk[at].bad)
+    }
+}
+
+/// Words that came to nothing go back into the box, unless something new is in there.
+priv fn unsay(mut s: Studio, t: Turn) {
+    if !s.saying.trim().is_empty() { return }
+    s.saying = t.you.clone()
+    s.saying_for = t.clip.clone()
+}
+
 // ---- Disk ----------------------------------------------------------------------------------
 
 priv fn disk_time(root: str, id: str) -> i64 needs { std.sys.Fs } {
@@ -1332,16 +1432,33 @@ pub fn save_now(mut s: Studio) needs { std.sys.Fs, std.sys.Clock } {
         return
     }
     s.save_at = 0
+    take_theirs(mut s)
     match (try save_project(s.root, s.p.clone())) {
         .Ok(saved) => {
             s.p.updated_at_ms = saved.updated_at_ms
             s.disk_ns = disk_time(s.root, s.p.id)
+            s.saved = .Some(s.p.clone())
         },
         .Err(e) => {
             s.save_at = s.now + 3000 * MS
             say(mut s, "This could not be saved: ${e.message}", true)
         },
     }
+}
+
+/// Somebody else has saved this video since the window last did. What they changed goes into what is about to be saved.
+priv fn take_theirs(mut s: Studio) needs { std.sys.Fs } {
+    let t = disk_time(s.root, s.p.id)
+    if t == 0 || t == s.disk_ns { return }
+    let .Some(base) = s.saved.clone() else { return }
+    let both: Result<Project, CrimsonError> = try { merged(base, s.p, load_project(s.root, s.p.id)?)? }
+    let .Ok(p) = both else { return }
+    p.updated_at_ms = s.p.updated_at_ms
+    if p == s.p { return }
+    s.hist.mark(s.p, s.sel, "disk")
+    s.p = p
+    touched(mut s)
+    s.save_at = 0
 }
 
 /// Picks up changes someone else made: the Director, the command line, another agent.
@@ -1354,6 +1471,7 @@ priv fn check_disk(mut s: Studio) needs { std.sys.Fs } {
     let now = s.p.clone()
     now.updated_at_ms = fresh.updated_at_ms
     now.exports = fresh.exports.clone()
+    s.saved = .Some(fresh.clone())
     if fresh == now {
         s.p = now
         return
@@ -1379,6 +1497,8 @@ priv fn enter(mut s: Studio, move p: Project) needs { std.sys.Fs } {
     s.member = .None
     s.reveal = true
     s.answer = ""
+    s.talk = []
+    s.saying = ""
     s.failed = []
     s.on_edge = false
     s.note = .None
@@ -1390,6 +1510,7 @@ priv fn enter(mut s: Studio, move p: Project) needs { std.sys.Fs } {
     s.save_at = 0
     s.make_at = s.now + 300 * MS
     s.disk_ns = disk_time(s.root, s.p.id)
+    s.saved = .Some(s.p.clone())
     go(mut s, 0)
     s.sel = ""
     s.panel = .Style
@@ -1457,6 +1578,7 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
             }
             if got.media { s.painted = "" }
             if got.typed || got.left { from_box(mut s, got) }
+            if got.sent && s.writing == .Some(.Talk) { cmds.send(.Talk) }
             if got.settings && s.sheet != .Settings { cmds.send(.Open(.Settings)) }
             if got.update { cmds.send(.CheckUpdate { asked: true }) }
             if s.speed != 0 && s.sent_speed == s.speed && s.loaded_rev == s.rev {
@@ -1575,10 +1697,16 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
         .Plan => plan(mut s, mut pool),
         .Direct => {
             if s.ask.trim().is_empty() || s.locked() { return }
+            if s.talking("") { return say(mut s, "One moment, a clip is still being changed.", false) }
             save_now(mut s)
             s.answer = ""
             let spec = JobSpec { kind: "direct", project: s.p.clone(), text: s.ask.clone() }
             start(mut s, mut pool, move spec, "The Director", 0)
+        },
+        .Talk => ask_change(mut s, mut pool),
+        .Agent => {
+            save_now(mut s)
+            if (try open_agent(s)) is .Err(e) { say(mut s, e.message, true) }
         },
         .Tool(kind) => {
             if (try open_tool(mut s, kind)) is .Err(e) { say(mut s, e.message, true) }
@@ -1640,6 +1768,9 @@ priv fn stop(mut s: Studio, mut pool: Vec<std.sys.IoChild>, id: str) needs { std
     }
     end_blender(s.root, j)
     if j.kind == "direct" { check_disk(mut s) }
+    if j.kind == "talk" && s.talk.find_index(|t| "$TALK_JOB${t.clip}" == j.target && t.said.is_empty()) is .Some(at) {
+        if s.talk.try_remove(at) is .Some(t) { unsay(mut s, t) }
+    }
 }
 
 /// Baku keeps its scenes open in servers of their own, outside the job's process group. They would go on rendering.
@@ -1810,7 +1941,7 @@ priv fn sync_text(mut s: Studio, at: Option<ui.Rect>) needs { Av } {
                 key: key.clone(), text: s.written(f), hint: s.hint(f),
                 // A point smaller all around, so that the border stays in sight.
                 x: r.x + 1.0, y: r.y + 1.0, w: r.w - 2.0, h: r.h - 2.0, pad_x: PROMPT_PAD_X - 1.0, pad_y: PROMPT_PAD_Y - 1.0,
-                size: PROMPT_PT, line: PROMPT_LINE, ink: TEXT, faint: FAINT, bg: WELL, caret: CRIMSON,
+                size: PROMPT_PT, line: PROMPT_LINE, ink: TEXT, faint: FAINT, bg: WELL, caret: CRIMSON, sends: f is .Talk,
             })
         } else if s.boxed == key {
             s.writing = .None // scrolled away
@@ -1842,6 +1973,7 @@ pub fn Studio.written(s: Studio, field: Field) -> str {
     match field {
         .Brief | .Pitch => s.p.brief.clone(),
         .Ask => s.ask.clone(),
+        .Talk => if s.saying_for == s.sel { s.saying.clone() } else { "" },
         .Looks => if s.open_member() is .Some(ix) { s.p.cast[ix].look.clone() } else { "" },
         .Dialogue => if s.shot() is .Some(ix) { s.p.shots[ix].dialogue.clone() } else { "" },
         _ => if s.shot() is .Some(ix) { s.p.shots[ix].prompt.clone() } else if s.sound() is .Some(ix) { s.p.audio_clips[ix].prompt.clone() } else { "" },
@@ -1853,6 +1985,7 @@ pub fn Studio.hint(s: Studio, field: Field) -> str {
     match field {
         .Pitch => "A 30 second introduction to our bakery, for people who have never been here. Friendly, a little funny, end on the address.\nOr a one-minute short film about an old lighthouse keeper who finds a message in a bottle and answers it.",
         .Ask => "Tell the Director what to change, in your own words.",
+        .Talk => if s.sound() is .Some(ix) && s.p.audio_clips[ix].track == "effect" { "What should be different? What makes the sound, how big it is, how long, how loud." } else if s.sound().is_some() { "What should be different? The words, the voice, the mood, how loud." } else { "What should be different? The light, the words, the pace. Or make it film, a 3D world, a title." },
         .Looks => "What the picture is made from: age, build, face, hair and clothes, or shape, material and colors.",
         .Dialogue => "One line for each speaker, like\n${if s.p.cast.find_index(|m| m.kind == "person") is .Some(ix) { s.p.cast[ix].name } else { "Tom" }}: I thought nobody would ever write.",
         .Prompt => if s.shot() is .Some(ix) {
@@ -1863,6 +1996,8 @@ pub fn Studio.hint(s: Studio, field: Field) -> str {
             else { "Describe the picture: the subject, the light, the mood." }
         } else if s.sound() is .Some(ix) && s.p.audio_clips[ix].track == "voice" {
             "Write what the voice should say."
+        } else if s.sound() is .Some(ix) && s.p.audio_clips[ix].track == "effect" {
+            "Describe the sound: what makes it, how big and how near it is, how it ends."
         } else {
             "Describe the music: style, instruments, mood, tempo."
         },
@@ -1880,7 +2015,7 @@ priv fn attach(mut s: Studio, mut sh: ui.Window) needs { ui.WindowHost, Av, std.
     }
     s.fd = Av.open(s.host)
     let _ = sh.font(ui.FACE_USER, "Avenir Next", 3u8)
-    for (template, _) in LOOKS {
+    for template in looks_shown() {
         let id = ui.ImageId { raw: 0u32 }
         if (try std.sys.Fs.read(std.path.join(s.repo_root, "web/looks/$template.png"))) is .Ok(raw) {
             if (try image.decode(raw, image.Caps {})) is .Ok(img) { id = sh.upload_image(img.pixels, img.w.to_u64(), img.h.to_u64()) }
@@ -2431,12 +2566,74 @@ test "an empty project begins with its description, and only the open prompt can
 test "the timeline and every prompt can be found on screen" {
     let s = studio_fixture()
     select(mut s, "shot-03")
-    assert on_screen(s, [timeline_id(), prompt_id(.Prompt)])
+    assert on_screen(s, [timeline_id(), prompt_id(.Prompt), prompt_id(.Talk)])
+    // Also for a sound of one's own, which has no prompt.
+    select(mut s, "audio-01")
+    assert on_screen(s, [prompt_id(.Talk)]) && !on_screen(s, [prompt_id(.Prompt)])
     s.panel = .Style
     assert on_screen(s, [prompt_id(.Brief)])
     s.panel = .Ideas
     assert on_screen(s, [prompt_id(.Ask)])
     assert on_screen(new_studio("/nowhere", "/nowhere", Project { id: "e", name: "E" }), [timeline_id(), prompt_id(.Pitch)])
+}
+
+priv fn asked_about(id: str) -> Job { Job { kind: "talk", project: "t", target: "$TALK_JOB$id", label: "The chat" } }
+
+test "an answer changes the clip it is about, in one step back, whatever is selected by then" {
+    let s = studio_fixture()
+    s.jobs = [asked_about("shot-02"), asked_about("shot-03")]
+    s.talk = [Turn { clip: "shot-02", you: "Make it a film of rain" }, Turn { clip: "shot-03", you: "Darker" }]
+    assert s.talking("shot-02") && !s.talking("shot-01") && s.talking("") && !s.locked()
+    select(mut s, "shot-01")
+    // The other clip answers first, with an error: its words are back when it is selected, and nothing moved.
+    let was = s.p.clone()
+    hear(mut s, asked_about("shot-03"), JobEvent { done: true, error: "No network" })
+    assert s.p == was && s.talk[1].bad && s.talk[1].said == "No network" && s.talk[0].said.is_empty() && s.written(.Talk).is_empty()
+    // Something else was changed while the answer was on its way.
+    set_field(mut s, .Name, "Opening")
+    let edits: Vec<DirectorEdit> = [DirectorEdit { clip_id: "shot-02", field: "kind", value: "gemini_veo" }, DirectorEdit { clip_id: "shot-02", field: "prompt", value: "Rain on a window." }]
+    hear(mut s, asked_about("shot-02"), JobEvent { done: true, log: "Rain now.", edits })
+    assert s.p.shots[1].kind == "gemini_veo" && s.p.shots[1].prompt == "Rain on a window." && s.p.shots[0].name == "Opening" && s.sel == "shot-01"
+    assert s.talk[0].said == "Rain now." && s.talk[0].rev == s.rev && !s.talk[0].bad
+    act(mut s, .Undo)
+    assert s.p.shots[1].kind == "title_card" && s.p.shots[0].name == "Opening" && s.talk[0].rev != s.rev && s.sel == "shot-02"
+    select(mut s, "shot-03")
+    assert s.written(.Talk) == "Darker"
+    // Changes that no longer fit, or an answer for another video, leave it alone.
+    s.talk = [Turn { clip: "shot-02", you: "Shorter" }]
+    let before = s.p.clone()
+    hear(mut s, asked_about("shot-02"), JobEvent { done: true, log: "Done.", edits: [DirectorEdit { clip_id: "shot-02", field: "kind", value: "nonsense" }] })
+    assert s.p == before && s.talk[0].bad
+    hear(mut s, Job { kind: "talk", project: "other", target: "${TALK_JOB}shot-02", label: "" }, JobEvent { done: true, log: "Done." })
+    assert s.p == before
+    // Once the clip is gone, so is what was said about it.
+    select(mut s, "shot-02")
+    act(mut s, .Delete)
+    assert s.talk.is_empty()
+}
+
+test "what the window and somebody else changed at the same time are both saved" {
+    provide { std.sys.Host } {
+        let s = studio_fixture()
+        s.root = "/tmp/crimson-both-test-${std.sys.Process.pid()}-${now_ms()}"
+        defer { let _ = try std.sys.Fs.remove_tree(s.root) }
+        ensure_project_dirs(s.root, "t")?
+        touched(mut s)
+        save_now(mut s)
+        assert s.saved.is_some() && s.disk_ns != 0
+        // An agent saves another clip while a change in the window waits to be saved.
+        let theirs = load_project(s.root, "t")?
+        theirs.shots[2].prompt = "A mill."
+        let _ = save_project(s.root, theirs)?
+        s.disk_ns = 1
+        select(mut s, "shot-01")
+        set_field(mut s, .Name, "Mine")
+        save_now(mut s)
+        let disk = load_project(s.root, "t")?
+        assert disk.shots[0].name == "Mine" && disk.shots[2].prompt == "A mill." && s.p.shots[2].prompt == "A mill."
+        act(mut s, .Undo)
+        assert s.p.shots[2].prompt.is_empty() && s.p.shots[0].name == "Mine"
+    }
 }
 
 test "a style is picked or written, and both are the one the project keeps" {
@@ -2487,4 +2684,31 @@ test "every clip can fade in, and a planned fade keeps its length" {
     assert fade_ms(s.p.shots[2]) == 500 && s.p.shots[2].transition_ms == 900
     set_field(mut s, .Entrance, "cut")
     assert fade_ms(s.p.shots[2]) == 0 && s.p.shots[2].transition_ms == 0
+}
+
+test "a sound effect is described, gets a length and is made for nothing" {
+    let s = studio_fixture()
+    s.p.shots = [Shot { id: "shot-01", name: "A", kind: "media", video_path: "/a.mp4", duration_ms: 6000, source_ms: 9000 }]
+    s.p.audio_clips = []
+    touched(mut s)
+    s.head = 60
+    add_clip(mut s, "effect")
+    let id = s.sel.clone()
+    assert s.p.audio_clips[0].track == "effect" && s.p.audio_clips[0].start_ms == 2000 && s.todo().is_empty() && audio_span(s.p, s.tl, 0) == (60u64, 60u64)
+    set_field(mut s, .Prompt, "A heavy thud")
+    set_field(mut s, .Length, "4.5")
+    let c = s.p.audio_clips[0].clone()
+    assert c.name == "A heavy thud" && c.ask_ms == 4500 && s.todo() == [id.clone()] && cents_for(s.p, [id]) == 0
+    // Made: a new length needs another take, and cutting it does not.
+    c.path = "/a.wav"
+    c.duration_ms = 4500
+    c.render_key = audio_render_key(c)
+    s.p.audio_clips[0] = c.clone()
+    assert !audio_needs_render(c) && crimson_sound(c)
+    c.duration_ms = 1000
+    assert !audio_needs_render(c)
+    set_field(mut s, .Length, "")
+    assert s.p.audio_clips[0].ask_ms == 4500
+    set_field(mut s, .Length, "9")
+    assert audio_needs_render(s.p.audio_clips[0])
 }

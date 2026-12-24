@@ -740,6 +740,130 @@ export class Stage {
     return ob;
   }
 
+  /** Night: nothing is lit but what a lamp, or a thing that shines, reaches. In the place of sky(). */
+  dark(level = 0) {
+    const world = this.scene.world || D.worlds.new('Dark');
+    this.scene.world = world;
+    world.node_tree.nodes.get('Background').inputs.get('Color').default_value = [level, level, level, 1];
+    return world;
+  }
+
+  /** A softbox: at and to are points, size [w, h] in metres, power in watts. The camera does not see it. */
+  lamp(name, at, to, size, power, color = '#ffffff') {
+    const data = D.lights.new(name, 'AREA');
+    data.shape = 'RECTANGLE';
+    [data.size, data.size_y] = size;
+    data.energy = power;
+    data.color = hex(color).slice(0, 3);
+    const ob = this.link(name, data);
+    ob.location = at;
+    ob.rotation_euler = Vector(to.map((v, i) => v - at[i])).to_track_quat('-Z', 'Y').to_euler();
+    ob.visible_camera = false;
+    return ob;
+  }
+
+  /**
+   * The words of the clip as a block around the origin, facing -y and as large as wide x high metres allow. They break
+   * into lines where the block gets largest. face: a font file, unless the brand has a typeface. Returns the letters
+   * and the small line below them, or none: that one is plain light, which comes on when the title can be read.
+   */
+  title({ wide, high, depth = 0.2, bevel = 0.02, spacing = 1, leading = 1.12, face, caps = false }) {
+    const P = this.P;
+    const say = (t) => (caps ? String(t).toUpperCase() : String(t));
+    const font = (() => { for (const path of [P.font_path, face]) { if (path) { try { return D.fonts.load(path); } catch (e) { /* the next one */ } } } return null; })();
+    const line = (name, text, size, deep, space) => {
+      const data = D.curves.new(name, 'FONT');
+      data.body = text;
+      if (font) data.font = font;
+      data.align_x = 'CENTER';
+      data.size = size;
+      data.space_character = space;
+      data.extrude = deep / 2;
+      data.bevel_depth = bevel;
+      data.bevel_resolution = 3;
+      data.resolution_u = 24;
+      const ob = D.objects.new(name, data);
+      this.scene.collection.objects.link(ob);
+      ob.rotation_euler = [Math.PI / 2, 0, 0];
+      return ob;
+    };
+    const measure = (text, space) => { // [width, top, bottom] of size 1
+      const ob = line('Measure', text, 1, 0, space);
+      ob.data.bevel_depth = 0;
+      C.view_layer.update();
+      const box = ob.bound_box.map((c) => [c[0], c[1]]);
+      D.objects.remove(ob);
+      return [Math.max(...box.map((c) => c[0])) - Math.min(...box.map((c) => c[0])), Math.max(...box.map((c) => c[1])), Math.min(...box.map((c) => c[1]))];
+    };
+    const text = say(P.headline || ' ').trim();
+    const words = text.split(/\s+/);
+    const cap = measure('H', 1)[1];
+    const ways = text.includes('\n') ? [text.split('\n').map((l) => l.trim())] : [1, 2, 3, 4].filter((n) => n <= words.length).map((n) => {
+      const most = Math.max(text.length / n, ...words.map((w) => w.length));
+      const out = [''];
+      for (const w of words) { if (out.at(-1) && out.length < n && out.at(-1).length + 1 + w.length / 2 > most) out.push(w); else out[out.length - 1] += (out.at(-1) ? ' ' : '') + w; }
+      return out;
+    });
+    const under = say(P.subheadline || '').trim();
+    const foot = under ? 0.68 : 0;
+    const sizes = ways.map((lines) => {
+      const w = Math.max(...lines.map((l) => measure(l, spacing)[0]));
+      const h = cap * (1 + (lines.length - 1) * leading);
+      return Math.min(wide / w, (high - foot) / h);
+    });
+    const best = sizes.indexOf(Math.max(...sizes));
+    const size = sizes[best];
+    const lines = ways[best];
+    const step = size * cap * leading;
+    const block = size * cap * (1 + (lines.length - 1) * leading);
+    const top = (block + foot) / 2 - size * cap;
+    const letters = lines.map((l, i) => { const ob = line('Title', l, size, depth, spacing); ob.location = [0, 0, top - i * step]; return ob; });
+    let below = null;
+    if (under) {
+      below = line('Below', under, Math.min(0.19 / cap, wide / measure(under, 1.25)[0]), 0, 1.25);
+      below.data.bevel_depth = 0;
+      below.location = [0, -0.03, -(block + foot) / 2];
+      const lit = this.material('Below', { 'Base Color': [0, 0, 0, 1], 'Specular IOR Level': 0, 'Emission Color': hex(P.accent_color || '#ffffff') }, { air: 0 });
+      animate(lit.node_tree, 'nodes["Principled BSDF"].inputs["Emission Strength"].default_value', null, [[1, 0], [1 + P.frames * 0.4, 0], [1 + P.frames * 0.65, 1]]);
+      below.data.materials.append(lit);
+    }
+    C.view_layer.update();
+    const width = Math.max(...letters.map((o) => o.dimensions.x));
+    return { letters, below, width, height: block + foot, size: size * cap };
+  }
+
+  /** Cuts the letters of title() into a wall whose front is y = 0. They themselves come to lie `depth` metres deep in it. */
+  press(wall, words, depth) {
+    wall.modifiers.clear();
+    wall.data.polygons.foreach_set('use_smooth', new Array(6).fill(false));
+    const tools = words.letters.map((ob, i) => {
+      const cut = ob.copy();
+      cut.data = ob.data.copy();
+      cut.data.extrude = depth;
+      cut.data.bevel_depth = 0;
+      cut.data.resolution_u = 8;
+      this.scene.collection.objects.link(cut);
+      C.view_layer.update();
+      const tool = this.link(`Cut ${i}`, D.meshes.new_from_object(cut.evaluated_get(C.evaluated_depsgraph_get())));
+      tool.matrix_world = cut.matrix_world;
+      D.objects.remove(cut);
+      const weld = tool.modifiers.new('Weld', 'WELD');
+      weld.merge_threshold = 0.0001;
+      const mod = wall.modifiers.new(`Cut ${i}`, 'BOOLEAN');
+      mod.operation = 'DIFFERENCE';
+      mod.solver = 'MANIFOLD';
+      mod.object = tool;
+      ob.location = [ob.location.x, depth + ob.data.extrude - 0.01, ob.location.z]; // a hair above the floor
+      return tool;
+    });
+    // The result is kept, so that no frame has to cut again.
+    C.view_layer.update();
+    const mesh = D.meshes.new_from_object(wall.evaluated_get(C.evaluated_depsgraph_get()));
+    wall.modifiers.clear();
+    wall.data = mesh;
+    for (const tool of tools) D.objects.remove(tool);
+  }
+
   /** A body of liquid that hangs in the air and never keeps its shape. size: metres across. look: see finish(). */
   liquid({ at = [0, 30, 6], size = 5, look = 'chrome', drops = 10, speed = 1, seed = 1 } = {}) {
     const any = random(seed * 31 + 7);

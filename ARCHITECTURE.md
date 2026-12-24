@@ -10,6 +10,8 @@ One [Blood](https://blood-lang.org/) 0.0.19 program runs the Mac editor, command
 | `src/player.blood`, `native/crimson_av.m` | Playback, film strips and wave forms through AVFoundation, and the text view for prompts |
 | `src/edit.blood` | Trim, split, reorder, undo, and the fields an agent may change |
 | `src/which.blood` | Which video and which clip somebody means: by id, by name, by file, or the one open and selected in the editor, which it writes to `.open.json` in the workspace |
+| `src/talk.blood` | The chat about one clip: what the model is told, the pictures it sees, and the changes it may make. Also opens Claude Code with that clip |
+| `src/merge.blood` | Keeps both changes when the editor and an agent change a video at the same time |
 | `src/turn.blood` | Turning a clip into another kind, and what of its picture the new one keeps |
 | `src/model.blood`, `src/store.blood`, `src/timing.blood` | The project, its file, exact frames and timecode |
 | `src/storyboard.blood` | Optionally reads a site, asks the selected planner for a plan in beats and creates clips, voice lines and a music brief |
@@ -17,6 +19,7 @@ One [Blood](https://blood-lang.org/) 0.0.19 program runs the Mac editor, command
 | `src/style.blood` | What the planner is told about calm, upbeat, cinematic and hype videos, and the check that keeps a calm one calm |
 | `src/website.blood`, `bridges/web/` | Films pages and moving type in Chrome |
 | `src/audio.blood` | Voices, music and sound files: ducking, cue points, cutting a track so its drop lands on the cut, and making a file that is much too quiet louder |
+| `src/effects.blood` | Sound effects from the Sound tool of a ChatGPT plan. It starts `codex app-server` and calls the tool there, without a model in between |
 | `src/ffmpeg.blood` | Stills with camera moves, punch and flash, the export, contact sheets |
 | `src/providers.blood`, `src/catalog.blood`, `src/provider_settings.blood` | Provider selection, model discovery, direct writing and Director routes |
 | `src/gemini.blood`, `src/openai.blood`, `src/zen_video.blood`, `src/zen_voice.blood` | Generated media |
@@ -136,7 +139,7 @@ The style, or else the tempo of the music, also says how hard pictures push. Pag
 ### `kind`, what a clip is
 
 - `website`: real pages with optional [selector targets and scroll timing](docs/website-motion.md). `prompt` is the address. `camera_motion` is `static`, `fly`, or `wall` with several addresses; anything else scrolls
-- `title_card`: type. `template` is `title_card` (still), `soft`, `slam`, `stack`, `rows` or `quote`; `title_accent`, `slam_accent` and so on put the brand's color behind it. A logo in `image_path` makes it an end card
+- `title_card`: type. `template` is `title_card` (still), `soft`, `slam`, `stack`, `rows` or `quote`; `title_accent`, `slam_accent` and so on put the brand's color behind it. A logo in `image_path` makes it an end card. With `gold`, `molten` or `fog` it is a cinematic title: a scene in `bridges/baku/titles`, saved as `baku_3d`
 - `baku_3d`: Baku, with `bridges/baku/<template>.js` or a script of your own in `script_path`. The template `world` has no file: every world is a program of its own, see [Worlds](#worlds)
 - `blender_3d`: Blender, with `bridges/blender/render_scene.py` or your own `blend_path`
 - `gemini_image`: a generated still from the selected provider with a camera move (`zoom_in`, `zoom_out`, `pan_left`, `pan_right`, `static`)
@@ -176,11 +179,11 @@ A plan says how many seconds the video should have. `measured` in `src/storyboar
 
 ### `after`, the picture a clip is made after
 
-When somebody changes a clip but wants to keep its look, `after` holds a picture of what it was, and `prompt` says what is different. The picture is part of the key, and goes to the model with the words. Typing a new prompt by hand empties it.
+When somebody changes a clip but wants to keep its look, `after` holds a picture of what it was, and `prompt` still describes the whole clip. The picture is part of the key, and goes to the model with the words. Typing a new prompt by hand empties it.
 
 ### `track`, what a sound is
 
-`voice`, `music` or `effect`. Music gets out of the way of voices, an effect does not: it starts within 10 ms and stands at its own `volume`. A file without `prompt` was brought along: an editor, an agent or a shell copied it into `assets/`. One more than 6 dB below the rest is copied louder, to -18 LUFS with its peak at most at -3 dBFS.
+`voice`, `music` or `effect`. Music gets out of the way of voices, an effect does not: it starts within 10 ms and stands at its own `volume`. An effect with a `prompt` is made from it, `ask_ms` long. A file without `prompt` was brought along: an editor, an agent or a shell copied it into `assets/`. One more than 6 dB below the rest is copied louder, to -18 LUFS with its peak at most at -3 dBFS.
 
 ### `transition`, how a clip comes in
 
@@ -207,7 +210,7 @@ JSON API:
   {
     "ok": true,
     "name": "dxd-crimson",
-    "version": "0.4.2",
+    "version": "0.5.0",
     "workspace": "/abs/path",
     "tools": {
       "blood": { "available": true, "path": "...", "detail": "..." },
@@ -263,7 +266,7 @@ JSON API:
 
 ## MCP (`crimson mcp`)
 
-JSON-RPC 2.0 over stdio. `tools/list` reports 27 tools. What an agent has to know before the first of them stands in `HOW_TO` in `src/mcp.blood`: above all that voice, music and models are set up, so it decides and does not ask. In addition to timeline editing and rendering, `crimson_selected` says what is open and selected in the editor, `crimson_add_sound` puts a sound file on the timeline, `crimson_cast` changes who is in a film, `crimson_models` lists account models, `crimson_provider` saves task choices, `crimson_canvas` and `crimson_motion` edit layout, `crimson_export_srt` writes local captions, and `crimson_assemble_video` accepts a batch of deliveries.
+JSON-RPC 2.0 over stdio. `tools/list` reports 27 tools. What an agent has to know before the first of them stands in `HOW_TO` in `src/mcp.blood`: above all that voice, music and models are set up, so it decides and does not ask. In addition to timeline editing and rendering, `crimson_selected` says what is open and selected in the editor, `crimson_add_sound` makes a sound effect or puts a sound file on the timeline, `crimson_cast` changes who is in a film, `crimson_models` lists account models, `crimson_provider` saves task choices, `crimson_canvas` and `crimson_motion` edit layout, `crimson_export_srt` writes local captions, and `crimson_assemble_video` accepts a batch of deliveries.
 
 The [Director](docs/providers.md) supports built-in model routes and an external OpenCode agent configured in `.opencode/agents/director.md`. Local SRT export never submits a transcription request.
 
@@ -292,7 +295,7 @@ A world is a short program on `bridges/baku/stage.js`, a film set for enormous p
 
 - **Who writes it.** `write_scene` in `src/world.blood` has the storyboard model write the program, builds it, shows the model four pictures and lets it correct them, up to five requests in all. Errors go back to it, too. Agents and the Director do the same themselves through the `crimson_world` tool, and `crimson world` does it from a shell. The program is kept as `assets/world-<shot>-<time>.js` and written again only when the words of the shot change.
 - **What is seen through the opening.** The clip behind it is made first (`making_order`), generated film two seconds longer than its shot (`film_lead`). It goes to Blender as one lossless file. The opening shows it exactly as a flat screen would, untouched by the light and the lens of the world, so the crossing is the same picture on both sides of the cut. Its sound comes up while the camera flies in.
-- **How it is rendered.** Cycles with 40 samples, noise removed, motion blur, on the graphics chip where Blender finds one. A draft has 12 samples, 640 pixels and 8 frames a second. In a video beyond Full HD or 30 frames a second a world is made at that size, with every second or third frame, and the cut scales it up, unless the clip says `"full_size": true` (`render_size` in `src/baku.blood`).
+- **How it is rendered.** Cycles with 40 samples (16 for a title in light), noise removed, motion blur, on the graphics chip where Blender finds one. A draft has 12 samples, 640 pixels and 8 frames a second. In a video beyond Full HD or 30 frames a second a world is made at that size, with every second or third frame, and the cut scales it up, unless the clip says `"full_size": true` (`render_size` in `src/baku.blood`).
 - **What may go wrong.** Baku gives the graphics card to a few Blenders at a time, for all programs of this Mac together, and about one render in ten fails for no reason. So `src/baku.blood` renders four frames at a time, waits for a place as long as it takes, asks again after an error, and carries on in a new Blender when one dies. Baku itself would start an empty Blender in the place of a dead one and render that: every command but `session.reset` therefore says `--no-start`. The frames wait in `renders/<shot>-<hash>-frames` until all of them are there. The hash covers all that can be seen in them, so the next render makes only the missing ones.
 
 ### 2. Blender 5.1+ Python Bridge (`bridges/blender/render_scene.py`)

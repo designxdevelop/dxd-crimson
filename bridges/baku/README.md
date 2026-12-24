@@ -8,6 +8,9 @@ Psychoscript scenes for Baku (headless Blender 5.3). Verified on `ba 0.6.1 (6f66
 | `title_monolith.js` | Extruded 3D headline, brand rim light, reflective floor, push-in | Dimmed backdrop |
 | `device_showcase.js` | Aluminium display slab, hero tilt and dolly | The screen; without one, a brand interface |
 
+`titles/` holds the cinematic titles, which are built with `stage.js` like the worlds: `gold.js` (gold letters in black
+rock, a light passes), `molten.js` (hot metal runs into the letters) and `fog.js` (letters cut out of a wall, light behind).
+
 ## Script file
 
 The runner writes one file: a `PARAMS` line, then the template source unchanged.
@@ -63,4 +66,4 @@ one JSON object on **stderr**:
 `{"ok":false,"error":{"code":"SCRIPT_ERROR","message":"…","fix_hint":"…","retryable":false}}`.
 A failed `script.run` rolls the scene back.
 
-`tests/test_bridges.py` runs these commands against all three templates.
+`tests/test_bridges.py` runs these commands against all templates and titles.
