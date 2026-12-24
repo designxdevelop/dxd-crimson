@@ -81,6 +81,30 @@ priv fn mcp_arg_bool(args: std.json.Value, key: str, fallback: bool) -> bool {
     fallback
 }
 
+/// A project with its times, as every tool answers with it.
+priv fn envelope(root: str, p: Project) -> str {
+    std.json.encode(ProjectEnvelope { timeline: compute_timeline(p), project: shown(root, p.clone()) })
+}
+
+/// The same arguments with another value for one of them.
+priv fn with_arg(args: std.json.Value, name: str, value: str) -> std.json.Value {
+    let .Object { keys, values } = args.clone() else { return args.clone() }
+    for i in 0..keys.len() { if keys[i] == name { values[i] = std.json.Value.Str { value: value.clone() } } }
+    std.json.Value.Object { keys, values }
+}
+
+/// People and agents say which video and which clip they mean in words. The tools below want to hear where it is and
+/// its ids.
+priv fn meant(root: str, args: std.json.Value) -> (str, std.json.Value) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    let (at, id) = find_video(root, mcp_arg_str(args, "project_id", ""))?
+    let out = with_arg(args, "project_id", id)
+    for name in ["clip_id", "shot_id"] {
+        let said = mcp_arg_str(args, name, "")
+        if !said.is_empty() { out = with_arg(out, name, find_clip(at, root, load_project(at, id)?, said)?) }
+    }
+    (at, out)
+}
+
 /// Names as a list, or in one line: "Rosa, Tom".
 priv fn mcp_arg_names(args: std.json.Value, key: str) -> Vec<str> fails { CrimsonError } {
     let .Some(v) = args.get_view(key) else { return [] }
@@ -162,13 +186,15 @@ priv fn mcp_call_tool(
 ) -> str needs { Av, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let pictures: Vec<Reference> = []
     let res: Result<str, CrimsonError> = try {
+        let (root, args) = if tool_name != "crimson_create_project" && args.get_view("project_id").is_some() { meant(root, args)? } else { (root.clone(), args.clone()) }
         if tool_name == "crimson_doctor" {
             std.json.encode(run_doctor())
         } else if tool_name == "crimson_update" {
             update_now()?
         } else if tool_name == "crimson_list_projects" {
-            let list = list_projects(root)?
-            std.json.encode(list)
+            std.json.encode(all_videos(root)?)
+        } else if tool_name == "crimson_selected" {
+            std.json.encode(selected(root)?)
         } else if tool_name == "crimson_create_project" {
             let name = mcp_arg_str(args, "name", "Untitled Reel")
             let id = mcp_arg_str(args, "id", "")
@@ -177,14 +203,9 @@ priv fn mcp_call_tool(
             let fps = mcp_arg_u64(args, "fps", 30)
             let brand = mcp_arg_str(args, "brand_name", Brand {}.name)
             let color = mcp_arg_str(args, "primary_color", "#ff2e4c")
-            let p = create_project(root, id, name, brief, aspect, fps, brand, color, true)?
-            let tl = compute_timeline(p)
-            std.json.encode(ProjectEnvelope { project: move p, timeline: move tl })
+            envelope(root, create_project(root, id, name, brief, aspect, fps, brand, color, true)?)
         } else if tool_name == "crimson_get_project" {
-            let pid = mcp_arg_str(args, "project_id", "")
-            let p = load_project(root, pid)?
-            let tl = compute_timeline(p)
-            std.json.encode(ProjectEnvelope { project: move p, timeline: move tl })
+            envelope(root, load_project(root, mcp_arg_str(args, "project_id", ""))?)
         } else if tool_name == "crimson_add_shot" {
             let pid = mcp_arg_str(args, "project_id", "")
             let p = load_project(root, pid)?
@@ -208,9 +229,7 @@ priv fn mcp_call_tool(
                 status: "draft",
             }
             p.shots.push(move shot)
-            let saved = save_project(root, move p)?
-            let tl = compute_timeline(saved)
-            std.json.encode(ProjectEnvelope { project: move saved, timeline: move tl })
+            envelope(root, save_project(root, move p)?)
         } else if tool_name == "crimson_cast" {
             let p = load_project(root, mcp_arg_str(args, "project_id", ""))?
             let ask = try { std.json.decode<CastAsk>(args.encode())? } catch { std.json.Bad { .. } => fail crimson_err("bad_field", "Everything about the cast is text, except for make and remove.") }
@@ -241,9 +260,7 @@ priv fn mcp_call_tool(
                 if args.get_view("set") is .Some(set) { p.audio_clips[ix] = try { std.json.decode<AudioClip>(with_fields(std.json.encode(p.audio_clips[ix]), set, AUDIO_FIELDS)?)? } catch { std.json.Bad { .. } => fail crimson_err("bad_field", "a field in set has the wrong type"), e => fail e } }
                 if named { p.audio_clips[ix].name = short_title(p.audio_clips[ix].prompt, "Voiceover") }
             } else { fail crimson_err("clip_not_found", "there is no clip '$id'") }
-            let saved = save_project(root, move p)?
-            let tl = compute_timeline(saved)
-            std.json.encode(ProjectEnvelope { project: move saved, timeline: move tl })
+            envelope(root, save_project(root, move p)?)
         } else if tool_name == "crimson_world" || tool_name == "crimson_look" {
             let which = if tool_name == "crimson_world" { "frames" } else { "at_ms" }
             let at: Vec<u64> = if args.get_view(which) is .Some(v) { try { std.json.decode<Vec<u64>>(v.encode())? } catch { std.json.Bad { .. } => fail crimson_err("bad_field", "$which is a list of numbers.") } } else { [] }
@@ -281,10 +298,7 @@ priv fn mcp_call_tool(
             p.brief = brief
             apply_plan(mut p, plan)
             let saved = save_project(root, move p)?
-            let tl = compute_timeline(saved)
-            let costs = making_costs(saved)
-            let env = std.json.encode(ProjectEnvelope { project: move saved, timeline: move tl })
-            "$msg\n$env\n$costs".trim()
+            "$msg\n${envelope(root, saved)}\n${making_costs(saved)}".trim()
         } else if tool_name == "crimson_generate_image" {
             let pid = mcp_arg_str(args, "project_id", "")
             let p = load_project(root, pid)?
@@ -331,8 +345,7 @@ priv fn mcp_call_tool(
                 volume: mcp_arg_u64(args, "volume", if voice { 100 } else { 70 }),
             }
             let (saved, log) = add_generated_audio(root, move p, move clip)?
-            let tl = compute_timeline(saved)
-            "$log\n${std.json.encode(ProjectEnvelope { project: move saved, timeline: move tl })}"
+            "$log\n${envelope(root, saved)}"
         } else if tool_name == "crimson_render_baku" || tool_name == "crimson_render_blender" {
             let pid = mcp_arg_str(args, "project_id", "")
             let sid = mcp_arg_str(args, "shot_id", "")
@@ -348,7 +361,7 @@ priv fn mcp_call_tool(
             if !r.ok {
                 fail crimson_err("render_failed", r.log)
             }
-            std.json.encode(r)
+            std.json.encode(ShotRenderResult { project: shown(root, r.project.clone()), ..r })
         } else if tool_name == "crimson_models" {
             std.json.encode(provider_catalog(mcp_arg_str(args, "provider", "")))
         } else if tool_name == "crimson_export_srt" {
@@ -375,7 +388,7 @@ priv fn mcp_call_tool(
             } else {
                 apply_motion(mut p, motion_from_json(args.encode())?)?
             }
-            std.json.encode(save_project(root, move p)?)
+            std.json.encode(shown(root, save_project(root, move p)?))
         } else if tool_name == "crimson_assemble_video" {
             let pid = mcp_arg_str(args, "project_id", "")
             let aspect = mcp_arg_str(args, "aspect", "")
@@ -627,6 +640,30 @@ test "a world keeps its scene when an agent changes its words" {
         let p = load_project(root, "gate")?
         assert p.shots[0].prompt == "A gate at night." && p.shots[0].full_size && !still_due(p, p.shots[0])
     }
+}
+
+test "an agent names the video and the clip the way people do" {
+    provide { std.sys.Host, Av } {
+        let root = "/tmp/crimson-named-test-${std.sys.Process.pid()}"
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        // Saved from the app, in a file of its own.
+        let file = "$root/Harvest Film.crimson"
+        let p = save_project(file, Project { id: "harvest", name: "Harvest Film", shots: [Shot { id: "shot-01", name: "Wheat Field" }, Shot { id: "shot-02", name: "Barn" }] })?
+        tell_open(root, OpenVideo { root: file.clone(), project: p.id.clone(), name: p.name.clone(), clip: "shot-02" })
+        assert ask_tool(root, "crimson_list_projects", "{}").contains("Harvest Film.crimson")
+        let now = ask_tool(root, "crimson_selected", "{}")
+        assert now.contains("shot-02") && now.contains("Harvest Film.crimson")
+        assert ask_tool(root, "crimson_edit_clip", r#"{"project_id":"harvest film","clip_id":"the wheat field clip","set":{"headline":"One"}}"#).contains("Harvest Film.crimson")
+        assert ask_tool(root, "crimson_edit_clip", r#"{"project_id":"open","clip_id":"selected","set":{"headline":"Two"}}"#).contains("\"isError\":false")
+        let p = load_project(file, "harvest")?
+        assert p.id == "harvest" && p.shots[0].headline == "One" && p.shots[1].headline == "Two"
+        assert ask_tool(root, "crimson_nonsense", "{}").contains("unknown Crimson MCP tool")
+    }
+}
+
+priv fn ask_tool(root: str, tool: str, args: str) -> str needs { Av, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let told = ""
+    mcp_handle_message(root, ".", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":$args}}", mut told) ?? ""
 }
 
 test "mcp news goes beside the answer" {
