@@ -20,6 +20,7 @@ extern uint64_t blood_linux_image(uint64_t host, uint64_t image, const uint8_t *
 #define PLAYING (1uLL << 32)
 #define ENDED (1uLL << 33)
 #define MEDIA (1uLL << 34)
+#define REPLY (1uLL << 39)
 
 enum { MOVING = 1280, STILL = 1920, REST = 100 }; // the longest side of a picture, and the ms until the good one
 typedef struct { atomic_int refs; Doc doc; const J *clips, *layers; int w, h; double fps; int64_t frames; Mix *mix; } Edit;
@@ -314,6 +315,7 @@ uint64_t crimson_av_open(uint64_t host) {
         spawn_thread(make_pictures, NULL);
         spawn_thread(make_good, NULL);
         spawn_thread(read_ahead, NULL);
+        desk_open();
     }
     return begin_poking();
 }
@@ -389,14 +391,13 @@ uint64_t crimson_av_pull(void) {
     if (s.px) show_pixels(SLOT_VIEWER, s.px, s.w, s.h);
     free(s.px);
     if (atomic_exchange(&g_media, false)) flags |= MEDIA;
+    if (answered()) flags |= REPLY;
     return flags | frame;
 }
 
 uint64_t crimson_av_voice(const uint8_t *a, size_t n, const uint8_t *k, size_t m, uint8_t *o, size_t c) { return 0; }
-uint64_t crimson_av_document(const uint8_t *a, size_t n) { return 0; }
-uint64_t crimson_av_recent(uint8_t *o, size_t c) { if (c >= 2) { o[0] = '['; o[1] = ']'; } return 2; }
+uint64_t crimson_av_recent(uint8_t *o, size_t c) { return 0; } // src/documents.blood remembers them itself
 uint64_t crimson_av_panel(const uint8_t *a, size_t n) { return 0; }
-uint64_t crimson_av_reply(uint8_t *o, size_t c) { return 0; }
 uint64_t crimson_av_key(const uint8_t *a, size_t n, uint8_t *o, size_t c) { return 0; }
 uint64_t crimson_av_inset(void) { return 0; } // the window's own buttons are above it, not in it
 uint64_t crimson_av_fill(void) { return 0; }

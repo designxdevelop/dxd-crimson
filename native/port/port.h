@@ -182,11 +182,14 @@ char *photo_png(const char *path, const char *out, double most); // upright, no 
 /// the project's; `back` as for reader_frame.
 void screen_picture(Reader *r, const J *clip, const J *layers, int w, int h, double local, double global, int back, uint8_t *out);
 
-// ---- The editor's window (player.c, sound.c, strip.c) ---------------------------------------
+// ---- The editor's window (player.c, sound.c, strip.c, desk.c) ---------------------------------
 enum { SLOT_VIEWER = 1, SLOT_TIMELINE = 2 }; // see src/player.blood
 bool show_pixels(int slot, const uint8_t *rgba, int w, int h); // only on the window's thread
 void poke(void);       // wakes the window, which then asks crimson_av_pull what is new
 void poke_media(void); // the same, and the timeline has more to show
+void answer(char *json); // for src/panels.blood to read; takes the text
+bool answered(void);
+void desk_open(void);
 enum { SOUND_RATE = 48000 };
 /// The sounds of an edit. Files are read in the background; until one is there it stays silent.
 typedef struct Mix Mix;
