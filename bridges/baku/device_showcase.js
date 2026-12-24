@@ -35,8 +35,7 @@ scene.frame_start = 1;
 scene.frame_end = P.frames;
 scene.eevee.taa_render_samples = P.samples;
 scene.eevee.use_raytracing = true;
-// EEVEE only works with a graphics card. Without one that Baku can use, Cycles does it on the processor.
-if (!(await ba.session.info({})).gpu.enabled) {
+if (P.card === false) { // EEVEE only works with a graphics card, Cycles makes do with the processor
   scene.render.engine = 'CYCLES';
   scene.cycles.samples = P.samples;
   scene.cycles.use_denoising = true;
