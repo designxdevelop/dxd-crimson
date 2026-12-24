@@ -163,13 +163,20 @@ Use Crimson tools to update projects. Do not write `project.json` directly while
 
 1. Read `crimson_get_project`. Keep the canvas unchanged for alternate export sizes. Use `crimson_canvas` to resize the working composition only when requested.
 2. Use `crimson_motion`. Its `motions` keys are existing shot IDs. A supplied `layers` array replaces the whole stack, so merge it with the current layers first. Omit `layers` to preserve the stack. Keep image sources inside the project assets folder.
-3. Position and scale use percentages. Rotation uses clockwise degrees. Key times are local milliseconds. Text, captions, shapes, callouts, images, cursors, adjustments, groups and cameras can span cuts. See `docs/motion.md`.
-4. Use `crimson_assemble_video` with `deliveries` for alternate sizes. H.264 and PNG require SDR. PQ and HLG require HEVC or ProRes. Transparency and graphics-only output require ProRes 4444 or PNG. An HDR output does not recover clipped highlights from an SDR recording.
+3. Position and scale use percentages. Rotation uses clockwise degrees. Key times are local milliseconds. Text, captions, shapes, callouts, images, cursors, adjustments, groups, nulls and cameras can span cuts. See `docs/motion.md`.
+4. Titles: give a text layer an `animator` instead of fading the whole block. By `word` with `clip` and a `y` of 115 it rises out of its line; by `character` with a small `y` and `opacity` 0 it cascades. Keep one kind of movement through the film, 500 to 900 ms for each part and 25 to 90 ms between them. Move things that belong together with one `null` as their `parent`. Set `motionBlur` on what moves fast. A picture inside letters is a `matte`.
+5. Use `crimson_assemble_video` with `deliveries` for alternate sizes. H.264 and PNG require SDR. PQ and HLG require HEVC or ProRes. Transparency and graphics-only output require ProRes 4444 or PNG. An HDR output does not recover clipped highlights from an SDR recording.
 
 A 600 ms push into a shot can use this motion request.
 
 ```json
 {"project_id":"reel","motions":{"shot-02":{"fit":"fill","keyframes":[{"property":"scale","time":0,"value":100,"easing":"easeInOut"},{"property":"scale","time":600,"value":135}]}}}
+```
+
+A title that rises word by word is one layer.
+
+```json
+{"project_id":"reel","layers":[{"id":"title","type":"text","text":"Made for autumn","fontSize":9,"width":80,"height":22,"start_ms":300,"duration_ms":3000,"animator":{"by":"word","clip":true,"in":{"y":115,"duration":800,"stagger":70,"easing":"bezier","curve":[0.16,1,0.3,1]},"out":{"opacity":0,"duration":300,"stagger":20}}}]}
 ```
 
 An HDR master and a portrait SDR cut can share one export request.

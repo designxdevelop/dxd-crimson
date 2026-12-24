@@ -302,3 +302,80 @@ test('large motion edits retire old snapshots but retain one recoverable edit', 
   assert.equal(history.step(true, 'updated'), 'a very large import');
   assert.equal(history.step(false, 'a very large import'), 'updated');
 });
+
+test('a preview keeps hidden parents and mattes, and drops the rest', () => {
+  const stack = [
+    { id: 'null', type: 'null', x: 60, start_ms: 0, duration_ms: 100 },
+    { id: 'cut', type: 'text', hidden: true },
+    { id: 'pic', type: 'shape', parent: 'null', matte: { layer: 'cut' } },
+    { id: 'late', type: 'text', start_ms: 9000 },
+    { id: 'late-cut', type: 'shape' },
+    { id: 'late-user', type: 'shape', start_ms: 9000, matte: { layer: 'late-cut' } },
+  ];
+  const out = M.previewStack(stack, '', 500);
+  assert.deepEqual(out.map(l => [l.id, Boolean(l.hidden)]), [['null', true], ['cut', true], ['pic', false]]);
+  assert.equal(M.lineage({ id: 'a', parent: 'b' }, M.siblings([{ id: 'a', parent: 'b' }, { id: 'b', parent: 'a' }])).length, 0);
+});
+
+test('copies follow each other, and a layer changes parents without a jump', () => {
+  const [a, b] = M.copyLayers([{ id: 'p', type: 'null' }, { id: 'c', type: 'text', parent: 'p', matte: { layer: 'p' } }]);
+  assert.equal(b.parent, a.id); assert.equal(b.matte.layer, a.id); assert.notEqual(a.id, 'p');
+  const parent = { id: 'p', type: 'null', x: 70, y: 30, rotation: 40, scale: 150 };
+  const child = { id: 'c', type: 'shape', width: 20, height: 10, y: 40, overrides: { '9:16': { x: 20 } },
+    keyframes: [{ property: 'x', time: 0, value: 10 }, { property: 'x', time: 1000, value: 80 }] };
+  const stack = [parent, child];
+  const places = () => [['', 1600, 900], ['9:16', 900, 1600]].flatMap(([aspect, w, h]) => [0, 400, 1000].map(t => M.layout(stack, {}, aspect, t, t, w, h).get('c').matrix));
+  const before = places(), shapes = { '': 16 / 9, '9:16': 9 / 16 };
+  M.relink(child, 'p', stack, 400, shapes);
+  assert.equal(child.parent, 'p');
+  places().forEach((m, i) => m.forEach((n, j) => near(n, before[i][j], .02)));
+  M.relink(child, null, stack, 400, shapes);
+  assert.equal(child.parent, undefined);
+  places().forEach((m, i) => m.forEach((n, j) => near(n, before[i][j], .02)));
+});
+
+test('trimming and splitting leave the animation where it is in time', () => {
+  const layer = { id: 'v', type: 'video', start_ms: 1000, duration_ms: 4000, trim_in_ms: 500, wiggle: { property: 'x', amount: 5, perSecond: 2 },
+    animator: { in: { y: 50 }, out: { y: 50 } }, keyframes: [{ property: 'x', time: 0, value: 0 }, { property: 'x', time: 4000, value: 100 }] };
+  const seen = (l, t) => M.value(l, 'x', t - l.start_ms) + M.wiggle(l, 'x', t - l.start_ms);
+  const [early, late] = [seen(layer, 2000), seen(layer, 4000)];
+  const rest = M.splitLayer(layer, 1500, 2500);
+  assert.deepEqual([layer.start_ms, layer.duration_ms, rest.start_ms, rest.duration_ms, rest.trim_in_ms], [1000, 1500, 2500, 2500, 2000]);
+  near(seen(layer, 2000), early); near(seen(rest, 4000), late);
+  assert.deepEqual([Object.keys(layer.animator), Object.keys(rest.animator)], [['in'], ['out']]);
+});
+
+test('groups of keys move together and one that lands on another replaces it', () => {
+  const list = [0, 100, 200].map(time => ({ property: 'x', time, value: time }));
+  const { keyframes, names } = M.changeKeys(list, new Set(['x|0', 'x|100']), k => ({ time: k.time + 100 }));
+  assert.deepEqual(keyframes.map(k => [k.time, k.value]), [[100, 0], [200, 100]]);
+  assert.deepEqual([...names], ['x|100', 'x|200']);
+});
+
+test('easy ease flattens a key on both sides, and smooth handles turn together', () => {
+  const track = () => [[0, 0], [1000, 100], [3000, 50]].map(([time, value]) => ({ property: 'x', time, value, easing: 'linear' }));
+  let t = track();
+  M.easyEase(t, 1);
+  near(M.slope(t, 1, 'in'), 0); near(M.slope(t, 1, 'out'), 0);
+  near(M.curveOf(t[0])[1], 1 / 3, .001);
+  M.bend(t, 1, 'out', 1500, 120);
+  near(M.slope(t, 1, 'out'), .04, .001); near(M.slope(t, 1, 'in'), .04, .001);
+  M.bend(t, 1, 'out', 1500, 80, true);
+  near(M.slope(t, 1, 'in'), .04, .001); near(M.slope(t, 1, 'out'), -.04, .001);
+  t = track();
+  M.bend(t, 1, 'in', 700, 100);  // a corner stays a corner
+  near(M.slope(t, 1, 'out'), -.025, .001);
+  for (const easing of ['linear', 'easeIn', 'easeOut', 'easeInOut']) for (const x of [.1, .5, .8]) {
+    near(M.ease(x, { easing }), M.ease(x, { easing: 'bezier', curve: M.curveOf({ easing }) }), .001);
+  }
+});
+
+test('every text animation starts away and ends in place', () => {
+  for (const [name] of M.textMoves) for (const side of ['in', 'out']) {
+    const { phase } = M.textMove(name, side), animator = { [side]: phase }, end = 5000;
+    const there = M.animated(animator, 0, 8, side === 'in' ? 4000 : 500, end);
+    assert.deepEqual(there, { x: 0, y: 0, scale: 100, rotation: 0, opacity: 100, blur: 0 }, name + ' ' + side);
+    const away = M.animated(animator, 0, 1, side === 'in' ? -1 : end, end);
+    assert.ok(away.opacity < 1 || away.scale < 1 || Math.abs(away.y) > 100, name + ' ' + side);
+  }
+});

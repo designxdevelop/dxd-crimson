@@ -29,6 +29,12 @@ static double ease(NSDictionary *key, double t) {
     if ([mode isEqual:@"easeOut"]) return 1 - (1 - t) * (1 - t);
     if ([mode isEqual:@"easeInOut"]) return t * t * (3 - 2 * t);
     if ([mode isEqual:@"spring"]) return 1 - exp(-7 * t) * cos(12 * t);
+    if ([mode isEqual:@"bounce"]) {
+        // A ball that falls and comes back up three times, each time lower.
+        double from = t < 1 / 2.75 ? 0 : t < 2 / 2.75 ? 1.5 : t < 2.5 / 2.75 ? 2.25 : 2.625;
+        double height = t < 1 / 2.75 ? 0 : t < 2 / 2.75 ? .75 : t < 2.5 / 2.75 ? .9375 : .984375;
+        return 7.5625 * pow(t - from / 2.75, 2) + height;
+    }
     NSArray *curve = list(key[@"curve"]);
     if ([mode isEqual:@"bezier"] && curve.count == 4) {
         // The input is elapsed time (x), not the curve parameter. Subdivision also handles
@@ -42,6 +48,73 @@ static double ease(NSDictionary *key, double t) {
         return cubic(num(curve[1], .1), num(curve[3], 1), (lo + hi) / 2);
     }
     return t;
+}
+
+// Random numbers that come out the same in the editor (web/motion/model.js), in every export and on every Mac.
+static uint32_t hash(uint32_t seed, uint32_t n) {
+    uint32_t h = (seed ^ (n * 0x9e3779b1u)) * 0x85ebca6bu;
+    h = (h ^ (h >> 13)) * 0xc2b2ae35u;
+    return h ^ (h >> 16);
+}
+static double chance(uint32_t seed, int64_t n) { return hash(seed, (uint32_t)n) / 2147483647.5 - 1; }  // -1 to 1
+static uint32_t seedOf(id x) { return (uint32_t)(int64_t)limit(num(x, 0), -9e15, 9e15); }
+
+/// What a property is when nobody has set it, as in the editor.
+static double unset(NSDictionary *spec, NSString *p) {
+    static NSDictionary *plain, *sizes;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        plain = @{@"x":@50, @"y":@50, @"scale":@100, @"opacity":@100, @"anchorX":@50, @"anchorY":@50, @"speed":@100,
+            @"maskWidth":@100, @"maskHeight":@100, @"maskX":@50, @"maskY":@50, @"contrast":@100, @"saturation":@100,
+            @"trim":@100, @"padding":@8, @"reveal":@100, @"fontSize":@6, @"weight":@700, @"activeWord":@-1};
+        sizes = @{@"text":@[@60, @16], @"caption":@[@60, @16], @"callout":@[@60, @16], @"shape":@[@25, @20],
+            @"image":@[@25, @20], @"video":@[@25, @20], @"cursor":@[@5, @8], @"null":@[@4.5, @8]};
+    });
+    NSString *type = str(spec[@"type"]);
+    if ([p isEqual:@"width"] || [p isEqual:@"height"]) return num(sizes[type][[p isEqual:@"height"]], 100);
+    if ([p isEqual:@"radius"] && ([type isEqual:@"caption"] || [type isEqual:@"callout"])) return 10;
+    return num(plain[p], 0);
+}
+
+static void addWiggle(NSMutableDictionary *d, id wiggle, double ms) {
+    NSArray *all = list(wiggle) ?: dict(wiggle) ? @[wiggle] : @[];
+    for (NSUInteger n = 0; n < MIN(all.count, 16u); n++) {
+        NSDictionary *w = dict(all[n]);
+        NSString *p = str(w[@"property"]);
+        double speed = limit(num(w[@"perSecond"], 0), 0, 1000);
+        if (!p.length || speed <= 0 || !numeric(w[@"amount"])) continue;
+        uint32_t seed = seedOf(w[@"seed"]);
+        for (NSUInteger i = 0; i < p.length; i++) seed = hash(seed, [p characterAtIndex:i]);
+        double t = (ms - num(w[@"offset"], 0)) * speed / 1000, u = t - floor(t);
+        int64_t i = (int64_t)limit(floor(t), -9e15, 9e15);
+        // A smooth line through one random value per step.
+        double a = chance(seed, i - 1), b = chance(seed, i), c = chance(seed, i + 1), e = chance(seed, i + 2);
+        double at = b + u / 2 * (c - a + u * (2 * a - 5 * b + 4 * c - e + u * (3 * (b - c) + e - a)));
+        d[p] = @(num(d[p], unset(d, p)) + [w[@"amount"] doubleValue] * at);
+    }
+}
+
+/// After the last key a loop starts over, or runs back and forth. Before the first one it waits.
+static NSDictionary *loopedTimes(NSArray *keys, id loop, double ms) {
+    if (![loop isKindOfClass:NSString.class] && !dict(loop)) return nil;
+    NSMutableDictionary *ends = [NSMutableDictionary dictionary], *times = [NSMutableDictionary dictionary];
+    for (id raw in keys) {
+        NSDictionary *k = dict(raw);
+        NSString *p = str(k[@"property"]);
+        if (!p.length || !numeric(k[@"time"]) || !numeric(k[@"value"])) continue;
+        double t = [k[@"time"] doubleValue];
+        NSArray *old = ends[p];
+        ends[p] = @[@(old ? MIN(t, [old[0] doubleValue]) : t), @(old ? MAX(t, [old[1] doubleValue]) : t)];
+    }
+    for (NSString *p in ends) {
+        NSString *mode = str(dict(loop) ? loop[p] : loop);
+        double first = [ends[p][0] doubleValue], last = [ends[p][1] doubleValue], span = last - first;
+        BOOL cycle = [mode isEqual:@"cycle"];
+        if (ms <= last || span <= 0 || (!cycle && ![mode isEqual:@"pingpong"])) continue;
+        double phase = fmod(ms - first, cycle ? span : 2 * span);
+        times[p] = @(first + (phase > span ? 2 * span - phase : phase));
+    }
+    return times;
 }
 
 static NSDictionary *forAspect(NSDictionary *spec, CGSize canvas) {
@@ -72,7 +145,8 @@ static NSDictionary *forAspect(NSDictionary *spec, CGSize canvas) {
 static NSDictionary *atTime(NSDictionary *spec, double ms) {
     NSArray *keys = list(spec[@"keyframes"]);
     NSDictionary *beat = dict(spec[@"beat"]);
-    if (!keys.count && !beat) return spec;
+    if (!keys.count && !beat && !spec[@"wiggle"]) return spec;
+    NSDictionary *times = loopedTimes(keys, spec[@"loop"], ms);
     // Keyframes on different properties can be interleaved or unsorted. At an exact
     // key, use that value (including on a hold). Before and after the track, hold the end.
     NSMutableDictionary *before = [NSMutableDictionary dictionary], *after = [NSMutableDictionary dictionary];
@@ -81,7 +155,7 @@ static NSDictionary *atTime(NSDictionary *spec, double ms) {
         NSString *p = str(k[@"property"]);
         if (!p.length || !numeric(k[@"time"]) || !numeric(k[@"value"])) continue;
         double t = [k[@"time"] doubleValue];
-        if (t <= ms) {
+        if (t <= num(times[p], ms)) {
             if (!before[p] || t >= [before[p][@"time"] doubleValue]) before[p] = k;
         } else if (!after[p] || t <= [after[p][@"time"] doubleValue]) after[p] = k;
     }
@@ -89,9 +163,9 @@ static NSDictionary *atTime(NSDictionary *spec, double ms) {
     for (NSString *p in after) d[p] = after[p][@"value"];
     for (NSString *p in before) {
         NSDictionary *a = before[p], *b = after[p];
-        double value = [a[@"value"] doubleValue], t0 = [a[@"time"] doubleValue];
-        if (b && ms > t0) {
-            double t = (ms - t0) / ([b[@"time"] doubleValue] - t0);
+        double value = [a[@"value"] doubleValue], t0 = [a[@"time"] doubleValue], now = num(times[p], ms);
+        if (b && now > t0) {
+            double t = (now - t0) / ([b[@"time"] doubleValue] - t0);
             value += ([b[@"value"] doubleValue] - value) * ease(a, t);
         }
         d[p] = @(value);
@@ -104,7 +178,81 @@ static NSDictionary *atTime(NSDictionary *spec, double ms) {
         double phase = fmod(delta * bpm / 60000, 1);
         d[p] = @(num(d[p], base) + num(beat[@"amount"], 8) * exp(-7 * phase));
     }
+    addWiggle(d, spec[@"wiggle"], ms);
     return d;
+}
+
+// ---- Text animators -----------------------------------------------------------------------
+
+/// Where one letter, word or line stands. Distances and blur are in percent of the type size.
+typedef struct { double x, y, scale, rotation, opacity, blur; } Pose;
+static const Pose still = { 0, 0, 100, 0, 100, 0 };
+
+/// Whose turn it is: a rank for each of n parts. Returns the highest one.
+static int turns(int *rank, int n, NSString *order, uint32_t seed) {
+    BOOL center = [order isEqual:@"center"];
+    for (int i = 0; i < n; i++) rank[i] = [order isEqual:@"backward"] ? n - 1 - i : center ? abs(2 * i - (n - 1)) / 2 : i;
+    if ([order isEqual:@"random"]) {
+        typedef struct { uint32_t key; int i; } Draw;
+        Draw *drawn = calloc((size_t)n, sizeof(Draw));
+        if (!drawn) return n - 1;
+        for (int i = 0; i < n; i++) drawn[i] = (Draw){ hash(seed, (uint32_t)i), i };
+        qsort_b(drawn, (size_t)n, sizeof(Draw), ^(const void *a, const void *b) {
+            const Draw *p = a, *q = b;
+            return p->key != q->key ? (p->key < q->key ? -1 : 1) : p->i - q->i;
+        });
+        for (int place = 0; place < n; place++) rank[drawn[place].i] = place;
+        free(drawn);
+    }
+    return center ? (n - 1) / 2 : n - 1;
+}
+
+/// The pose of all n parts. Returns NO when each one is at rest, as in the text without an animator.
+static BOOL animate(NSDictionary *animator, int n, double ms, double duration, Pose *out) {
+    for (int i = 0; i < n; i++) out[i] = still;
+    int *rank = calloc((size_t)MAX(n, 1), sizeof(int));
+    if (!rank || n < 1) { free(rank); return NO; }
+    NSDictionary *phases[] = { dict(animator[@"in"]), duration > 0 ? dict(animator[@"out"]) : nil };
+    double length[2] = {}, gap[2] = {}, span[2] = {};
+    for (int k = 0; k < 2; k++) if (phases[k]) {
+        length[k] = limit(num(phases[k][@"duration"], 500), 0, 600000);
+        gap[k] = limit(num(phases[k][@"stagger"], 40), 0, 600000);
+        span[k] = length[k] + gap[k] * turns(rank, n, str(phases[k][@"order"]), 0);
+    }
+    // A layer too short for both ends plays them faster.
+    double pace = duration > 0 ? MAX(1, (span[0] + span[1]) / duration) : 1;
+    BOOL moving = NO;
+    for (int k = 0; k < 2; k++) if (phases[k]) {
+        NSDictionary *phase = phases[k];
+        uint32_t seed = seedOf(phase[@"seed"]);
+        turns(rank, n, str(phase[@"order"]), seed);
+        NSMutableDictionary *curve = [phase mutableCopy];
+        if (!curve[@"easing"]) curve[@"easing"] = k ? @"easeIn" : @"easeOut";
+        BOOL scatter = num(phase[@"scatter"], 0);
+        double x = num(phase[@"x"], 0), y = num(phase[@"y"], 0), rotation = num(phase[@"rotation"], 0);
+        double scale = num(phase[@"scale"], 100), fade = num(phase[@"opacity"], 100), blur = num(phase[@"blur"], 0);
+        for (int i = 0; i < n; i++) {
+            double elapsed = ms * pace - (k ? duration * pace - span[1] : 0) - rank[i] * gap[k];
+            double t = length[k] > 0 ? limit(elapsed / length[k], 0, 1) : elapsed >= 0;
+            double eased = t <= 0 || t >= 1 ? t : ease(curve, t), away = k ? eased : 1 - eased;
+            if (away == 0 && t == (k ? 0 : 1)) continue;
+            moving = YES;
+            out[i].x += x * away * (scatter ? chance(seed + 1, i) : 1);
+            out[i].y += y * away * (scatter ? chance(seed + 2, i) : 1);
+            out[i].rotation += rotation * away * (scatter ? chance(seed + 4, i) : 1);
+            out[i].scale += (scale - 100) * away;
+            // A bounce would flicker. Opacity goes evenly.
+            out[i].opacity += (fade - 100) * (k ? t : 1 - t);
+            out[i].blur += blur * away;
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        out[i].opacity = limit(out[i].opacity, 0, 100);
+        out[i].blur = MAX(0, out[i].blur);
+        out[i].scale = MAX(0, out[i].scale);
+    }
+    free(rank);
+    return moving;
 }
 
 // ---- Artwork ------------------------------------------------------------------------------
@@ -178,7 +326,7 @@ static NSFont *fontFor(NSDictionary *d, CGFloat size) {
     return [NSFont systemFontOfSize:size weight:trait];
 }
 
-static void drawText(CGContextRef ctx, CGSize size, NSDictionary *d, double canvasHeight) {
+static void drawPanel(CGContextRef ctx, CGSize size, NSDictionary *d) {
     BOOL panel = ![d[@"type"] isEqual:@"text"];
     double side = MIN(size.width, size.height);
     if (panel || str(d[@"background"]).length) {
@@ -188,8 +336,13 @@ static void drawText(CGContextRef ctx, CGSize size, NSDictionary *d, double canv
         roundRect(ctx, bounds(size), side * percent(d[@"radius"], 10));
         CGContextFillPath(ctx);
     }
+}
+
+/// Wrap, color and shrink the text to its box. Still and animated text both start here.
+static CTFrameRef newTextFrame(CGSize size, NSDictionary *d, double canvasHeight, double *fitted) CF_RETURNS_RETAINED {
+    double side = MIN(size.width, size.height);
     NSString *text = str(d[@"text"]);
-    if (!text.length || num(d[@"reveal"], 100) <= 0) return;
+    if (!text.length || num(d[@"reveal"], 100) <= 0) return NULL;
     double inset = side * limit(percent(d[@"padding"], 8), 0, .49);
     CGRect box = CGRectInset(bounds(size), inset, inset);
     double pointSize = limit(canvasHeight * percent(d[@"fontSize"], 6), 1, 8192);
@@ -252,11 +405,117 @@ static void drawText(CGContextRef ctx, CGSize size, NSDictionary *d, double canv
     CGRect layout = CGRectMake(box.origin.x, CGRectGetMidY(box) - height / 2, box.size.width, height);
     CGPathRef path = CGPathCreateWithRect(layout, NULL);
     CTFrameRef frame = CTFramesetterCreateFrame(setter, CFRangeMake(0, 0), path, NULL);
+    CGPathRelease(path);
+    CFRelease(setter);
+    if (fitted) *fitted = pointSize;
+    return frame;
+}
+
+static void drawText(CGContextRef ctx, CGSize size, NSDictionary *d, double canvasHeight) {
+    drawPanel(ctx, size, d);
+    CTFrameRef frame = newTextFrame(size, d, canvasHeight, NULL);
+    if (!frame) return;
     CGContextSetTextMatrix(ctx, CGAffineTransformIdentity);
     CTFrameDraw(frame, ctx);
     CFRelease(frame);
-    CGPathRelease(path);
-    CFRelease(setter);
+}
+
+/// Number the parts of a text. Spaces belong to none (-1), so that they take no turn.
+static int textParts(NSString *text, NSString *by, NSArray *lines, int *part) {
+    __block int n = 0;
+    for (NSUInteger i = 0; i < text.length; i++) part[i] = -1;
+    if ([by isEqual:@"line"]) {
+        for (id line in lines) {
+            CFRange r = CTLineGetStringRange((__bridge CTLineRef)line);
+            for (CFIndex i = r.location; i < r.location + r.length; i++) part[i] = n;
+            n++;
+        }
+        return n;
+    }
+    BOOL words = [by isEqual:@"word"];
+    __block BOOL inside = NO;
+    NSCharacterSet *space = NSCharacterSet.whitespaceAndNewlineCharacterSet;
+    [text enumerateSubstringsInRange:NSMakeRange(0, text.length) options:NSStringEnumerationByComposedCharacterSequences
+        usingBlock:^(NSString *s, NSRange range, NSRange enclosing __unused, BOOL *stop __unused) {
+            if (![s stringByTrimmingCharactersInSet:space].length) { inside = NO; return; }
+            if (!words || !inside) n++;
+            inside = YES;
+            for (NSUInteger i = range.location; i < NSMaxRange(range); i++) part[i] = n - 1;
+        }];
+    return n;
+}
+
+// Blur has six strengths, closer together near zero. Letters of one strength are blurred at once.
+enum { blurs = 6 };
+static int blurLevel(double blur, double most) { return blur > 0 && most > 0 ? (int)limit(round(sqrt(blur / most) * blurs), 0, blurs) : 0; }
+
+/// Draw each glyph where the still text has it, moved with its part. Kerning and wrapping never change.
+static void drawParts(CGContextRef ctx, CTFrameRef frame, const int *part, const Pose *poses, double em,
+                      double mostBlur, int level, BOOL clip) {
+    NSArray *lines = (__bridge NSArray *)CTFrameGetLines(frame);
+    CGRect box = CGPathGetBoundingBox(CTFrameGetPath(frame));
+    CGPoint *origins = calloc(MAX(lines.count, 1u), sizeof(CGPoint));
+    if (!origins) return;
+    CTFrameGetLineOrigins(frame, CFRangeMake(0, 0), origins);
+    CGContextSetTextMatrix(ctx, CGAffineTransformIdentity);
+    for (NSUInteger l = 0; l < lines.count; l++) {
+        CTLineRef line = (__bridge CTLineRef)lines[l];
+        CGPoint o = CGPointMake(box.origin.x + origins[l].x, box.origin.y + origins[l].y);
+        CGContextSaveGState(ctx);
+        if (clip) {
+            CGFloat up, down;
+            CTLineGetTypographicBounds(line, &up, &down, NULL);
+            CGContextClipToRect(ctx, CGRectMake(-1e5, o.y - down, 2e5, up + down));
+        }
+        // Parts turn and grow around their middle: half way along, and half way up a capital.
+        NSMutableDictionary<NSNumber *, NSArray *> *reach = [NSMutableDictionary dictionary];
+        for (int pass = 0; pass < 2; pass++) for (id raw in (__bridge NSArray *)CTLineGetGlyphRuns(line)) {
+            CTRunRef run = (__bridge CTRunRef)raw;
+            CFIndex count = CTRunGetGlyphCount(run);
+            NSDictionary *look = (__bridge NSDictionary *)CTRunGetAttributes(run);
+            CTFontRef font = (__bridge CTFontRef)look[(id)kCTFontAttributeName];
+            CGColorRef color = (__bridge CGColorRef)look[(id)kCTForegroundColorAttributeName];
+            if (count < 1 || !font || (color && CGColorGetAlpha(color) == 0)) continue;
+            size_t all = (size_t)count;
+            CGGlyph *glyphs = calloc(all, sizeof(CGGlyph));
+            CGPoint *at = calloc(all, sizeof(CGPoint));
+            CGSize *wide = calloc(all, sizeof(CGSize));
+            CFIndex *from = calloc(all, sizeof(CFIndex));
+            if (glyphs && at && wide && from) {
+                CTRunGetGlyphs(run, CFRangeMake(0, 0), glyphs);
+                CTRunGetPositions(run, CFRangeMake(0, 0), at);
+                CTRunGetAdvances(run, CFRangeMake(0, 0), wide);
+                CTRunGetStringIndices(run, CFRangeMake(0, 0), from);
+                if (pass && color) CGContextSetFillColorWithColor(ctx, color);
+                double middle = CTFontGetCapHeight(font) / 2;
+                for (CFIndex g = 0; g < count; g++) {
+                    int n = part[from[g]];
+                    if (n < 0) continue;
+                    if (!pass) {
+                        NSArray *old = reach[@(n)];
+                        double a = at[g].x, b = a + wide[g].width;
+                        reach[@(n)] = @[@(old ? MIN(a, [old[0] doubleValue]) : a), @(old ? MAX(b, [old[1] doubleValue]) : b)];
+                        continue;
+                    }
+                    Pose p = poses[n];
+                    if (blurLevel(p.blur, mostBlur) != level || p.opacity <= 0 || p.scale <= 0) continue;
+                    double x = o.x + ([reach[@(n)][0] doubleValue] + [reach[@(n)][1] doubleValue]) / 2, y = o.y + middle;
+                    CGContextSaveGState(ctx);
+                    CGContextSetAlpha(ctx, p.opacity / 100);
+                    // Whole positions are sharper for letters at rest, and make moving ones tremble.
+                    CGContextSetShouldSubpixelQuantizeFonts(ctx, p.x == 0 && p.y == 0 && p.scale == 100 && p.rotation == 0);
+                    CGContextTranslateCTM(ctx, x + p.x * em / 100, y - p.y * em / 100);
+                    CGContextRotateCTM(ctx, -p.rotation * M_PI / 180);
+                    CGContextScaleCTM(ctx, p.scale / 100, p.scale / 100);
+                    CTFontDrawGlyphs(font, &glyphs[g], &(CGPoint){ o.x + at[g].x - x, o.y + at[g].y - y }, 1, ctx);
+                    CGContextRestoreGState(ctx);
+                }
+            }
+            free(glyphs); free(at); free(wide); free(from);
+        }
+        CGContextRestoreGState(ctx);
+    }
+    free(origins);
 }
 
 // Polyline progress is measured in distance so unevenly spaced vertices draw at a steady speed.
@@ -354,12 +613,73 @@ static void drawShape(CGContextRef ctx, CGSize size, NSDictionary *d) {
     CGContextDrawPath(ctx, open ? kCGPathStroke : width > 0 ? kCGPathFillStroke : kCGPathFill);
 }
 
-static CIImage *artwork(NSDictionary *d, CGSize size, double canvasHeight, double ms) {
+/// Draw into a picture of this size, with a margin around it for letters that come from outside.
+static CIImage *bitmap(CGSize size, double margin, double quality, void (^draw)(CGContextRef)) {
     // A malformed or extremely large layer must not allocate an unbounded bitmap.
     // Supersample small vector artwork so rotated strokes and title push-ins stay sharp.
-    double requested = size.width * size.height <= 1048576 ? 2 : 1;
-    double factor = MIN(requested, MIN(8192 / MAX(size.width, size.height), sqrt(16777216 / (size.width * size.height))));
-    size_t w = MAX(1, ceil(size.width * factor)), h = MAX(1, ceil(size.height * factor));
+    double requested = quality * (size.width * size.height <= 1048576 ? 2 : 1);
+    CGSize all = CGSizeMake(size.width + 2 * margin, size.height + 2 * margin);
+    double factor = MIN(requested, MIN(8192 / MAX(all.width, all.height), sqrt(16777216 / (all.width * all.height))));
+    size_t w = MAX(1, ceil(size.width * factor)), h = MAX(1, ceil(size.height * factor)), edge = (size_t)ceil(margin * factor);
+    CGContextRef ctx = CGBitmapContextCreate(NULL, w + 2 * edge, h + 2 * edge, 8, 0, sRGB(), (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+    if (!ctx) return nil;
+    CGContextTranslateCTM(ctx, edge, edge);
+    CGContextScaleCTM(ctx, w / size.width, h / size.height);
+    draw(ctx);
+    CGImageRef drawn = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    if (!drawn) return nil;
+    CIImage *image = [CIImage imageWithCGImage:drawn];
+    CGImageRelease(drawn);
+    if (edge || w != size.width || h != size.height)
+        image = [image imageByApplyingTransform:CGAffineTransformMake(size.width / w, 0, 0, size.height / h,
+            -(double)edge * size.width / w, -(double)edge * size.height / h)];
+    return image;
+}
+
+/// The text while its animator moves it, or nil while it stands still. Drawn anew for each frame.
+static CIImage *animatedText(NSDictionary *d, NSDictionary *style, CGSize size, double canvasHeight, double ms) {
+    NSDictionary *animator = dict(d[@"animator"]);
+    if (!animator) return nil;
+    double em = 0;
+    CTFrameRef frame = newTextFrame(size, style, canvasHeight, &em);
+    if (!frame) return nil;
+    NSString *text = style[@"text"];
+    int *part = calloc(text.length, sizeof(int));
+    int n = part ? textParts(text, str(animator[@"by"]), (__bridge NSArray *)CTFrameGetLines(frame), part) : 0;
+    Pose *poses = calloc((size_t)MAX(n, 1), sizeof(Pose));
+    CIImage *image = nil;
+    if (part && poses && animate(animator, n, ms, num(d[@"duration_ms"], 0), poses)) {
+        double most = 0, reach = 0, grow = 1;
+        for (NSString *end in @[@"in", @"out"]) most = MAX(most, limit(num(dict(animator[end])[@"blur"], 0), 0, 1000));
+        for (int i = 0; i < n; i++) {
+            Pose p = poses[i];
+            if (p.opacity <= 0) continue;
+            reach = MAX(reach, MAX(fabs(p.x), fabs(p.y)));
+            grow = MAX(grow, p.scale / 100);
+        }
+        BOOL lines = ![animator[@"by"] isEqual:@"character"];
+        double margin = limit(em * (1 + reach / 100) + (grow - 1) * (lines ? size.width : em), 0, 2 * MAX(size.width, canvasHeight));
+        BOOL clip = num(animator[@"clip"], 0);
+        image = bitmap(size, margin, 1, ^(CGContextRef ctx) {
+            drawPanel(ctx, size, style);
+            drawParts(ctx, frame, part, poses, em, most, 0, clip);
+        });
+        for (int level = 1; level <= blurs && image; level++) {
+            BOOL used = NO;
+            for (int i = 0; i < n; i++) used |= blurLevel(poses[i].blur, most) == level && poses[i].opacity > 0;
+            if (!used) continue;
+            CIImage *soft = bitmap(size, margin, .5, ^(CGContextRef ctx) { drawParts(ctx, frame, part, poses, em, most, level, clip); });
+            double sigma = limit(most * level * level / (blurs * blurs) * em / 100, 0, 300);
+            image = [[soft imageByApplyingGaussianBlurWithSigma:sigma] imageByCompositingOverImage:image] ?: image;
+        }
+    }
+    free(poses); free(part);
+    CFRelease(frame);
+    return image;
+}
+
+static CIImage *artwork(NSDictionary *d, CGSize size, double canvasHeight, double ms) {
     NSMutableDictionary *style = [NSMutableDictionary dictionary];
     for (NSString *key in @[@"type", @"shape", @"color", @"stroke", @"strokeWidth", @"radius",
         @"points", @"closed", @"trim", @"background", @"text", @"font", @"fontSize", @"weight",
@@ -372,22 +692,18 @@ static CIImage *artwork(NSDictionary *d, CGSize size, double canvasHeight, doubl
         for (NSUInteger i = 0; i < times.count; i++) if (num(times[i], INFINITY) <= ms) active = i;
         style[@"activeWord"] = @(active);
     }
+    BOOL drawn = [d[@"type"] isEqual:@"shape"] || [d[@"type"] isEqual:@"cursor"];
+    CIImage *moving = drawn ? nil : animatedText(d, style, size, canvasHeight, ms);
+    if (moving) return moving;
     NSArray *key = @[@"art", @(size.width), @(size.height), @(canvasHeight), style];
-    CIImage *old = [artCache() objectForKey:key];
-    if (old) return old;
-    CGContextRef ctx = CGBitmapContextCreate(NULL, w, h, 8, 0, sRGB(), (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
-    if (!ctx) return nil;
-    CGContextScaleCTM(ctx, w / size.width, h / size.height);
-    if ([d[@"type"] isEqual:@"shape"] || [d[@"type"] isEqual:@"cursor"]) drawShape(ctx, size, style);
-    else drawText(ctx, size, style, canvasHeight);
-    CGImageRef bitmap = CGBitmapContextCreateImage(ctx);
-    CGContextRelease(ctx);
-    if (!bitmap) return nil;
-    CIImage *image = [CIImage imageWithCGImage:bitmap];
-    CGImageRelease(bitmap);
-    if (w != size.width || h != size.height)
-        image = [image imageByApplyingTransform:CGAffineTransformMakeScale(size.width / w, size.height / h)];
-    [artCache() setObject:image forKey:key cost:w * h * 4];
+    CIImage *image = [artCache() objectForKey:key];
+    if (image) return image;
+    image = bitmap(size, 0, 1, ^(CGContextRef ctx) {
+        if (drawn) drawShape(ctx, size, style);
+        else drawText(ctx, size, style, canvasHeight);
+    });
+    double w = size.width * size.height <= 1048576 ? 2 : 1;
+    if (image) [artCache() setObject:image forKey:key cost:(NSUInteger)MIN(size.width * size.height * w * w, 16777216) * 4];
     return image;
 }
 
@@ -437,7 +753,8 @@ static CIImage *cropped(CIImage *image, NSDictionary *d) {
         (1 - left - right) * r.size.width, (1 - top - bottom) * r.size.height)];
 }
 
-static CIImage *place(CIImage *image, CGRect source, CGSize canvas, NSDictionary *d, NSString *fit) {
+/// Where the JSON puts a picture on its canvas. All zero when it is too small to see.
+static CGAffineTransform placement(CGRect source, CGSize canvas, NSDictionary *d, NSString *fit) {
     double sx = 1, sy = 1;
     if (fit) {
         sx = canvas.width / source.size.width;
@@ -445,7 +762,7 @@ static CIImage *place(CIImage *image, CGRect source, CGSize canvas, NSDictionary
         if (![fit isEqual:@"stretch"]) sx = sy = [fit isEqual:@"fit"] ? MIN(sx, sy) : MAX(sx, sy);
     }
     double zoom = limit(percent(d[@"scale"], 100), 0, 100);
-    if (zoom < .0001) return empty(canvas);
+    if (zoom < .0001) return (CGAffineTransform){};
     // JSON coordinates run from top to bottom, Core Image from bottom to top.
     CGAffineTransform t = CGAffineTransformMakeTranslation(percent(d[@"x"], 50) * canvas.width,
         (1 - percent(d[@"y"], 50)) * canvas.height);
@@ -453,7 +770,55 @@ static CIImage *place(CIImage *image, CGRect source, CGSize canvas, NSDictionary
     t = CGAffineTransformScale(t, sx * zoom, sy * zoom);
     t = CGAffineTransformTranslate(t, -source.origin.x - percent(d[@"anchorX"], 50) * source.size.width,
         -source.origin.y - (1 - percent(d[@"anchorY"], 50)) * source.size.height);
+    return t;
+}
+
+static CIImage *moved(CIImage *image, CGAffineTransform t, CGSize canvas) {
+    if (t.a == 0 && t.b == 0 && t.c == 0 && t.d == 0) return empty(canvas);
     return [image imageByApplyingTransform:t highQualityDownsample:YES];
+}
+
+static CIImage *place(CIImage *image, CGRect source, CGSize canvas, NSDictionary *d, NSString *fit) {
+    return moved(image, placement(source, canvas, d, fit), canvas);
+}
+
+/// The length of a frame, and whether this is a preview, which looks at fewer moments.
+typedef struct { double ms; BOOL draft; } Shutter;
+
+/// Place a picture, and with motion blur on, average it over the time the shutter is open. That time
+/// lies around the frame, so blur never moves a picture. What stands still is drawn once.
+static CIImage *exposed(NSDictionary *spec, CGRect box, CGSize canvas, double ms, Shutter shutter, BOOL alive,
+                        CGAffineTransform (^where)(double), CIImage *(^picture)(double)) {
+    double open = num(spec[@"motionBlur"], 0) ? shutter.ms * limit(num(spec[@"shutter"], 180), 0, 720) / 360 : 0;
+    int n = 1;
+    if (open > 0) {
+        // Follow the corners through eight steps, not just both ends: a shake may end where it began.
+        double far = 0;
+        CGPoint old[4] = {};
+        for (int i = 0; i <= 8; i++) {
+            CGAffineTransform t = where(ms + open * (i / 8. - .5));
+            double step = 0;
+            for (int c = 0; c < 4; c++) {
+                CGPoint p = CGPointApplyAffineTransform(CGPointMake(c % 2 ? CGRectGetMaxX(box) : box.origin.x,
+                    c > 1 ? CGRectGetMaxY(box) : box.origin.y), t);
+                if (i) step = MAX(step, hypot(p.x - old[c].x, p.y - old[c].y));
+                old[c] = p;
+            }
+            far += step;
+        }
+        if (far > .5) n = (int)limit(ceil(far / 2), 2, shutter.draft ? 6 : 32);
+        if (alive) n = MAX(n, shutter.draft ? 4 : 12);
+    }
+    if (n == 1) return moved(picture(ms), where(ms), canvas);
+    CIImage *sum = nil;
+    for (int i = 0; i < n; i++) {
+        double at = ms + open * ((i + .5) / n - .5);
+        CIImage *one = moved(picture(at), where(at), canvas);
+        // Each moment counts as much as the ones before it together, divided by their number.
+        sum = !sum ? one : [sum imageByApplyingFilter:@"CIDissolveTransition" withInputParameters:@{
+            kCIInputTargetImageKey:one, kCIInputTimeKey:@(1. / (i + 1)) }];
+    }
+    return sum;
 }
 
 static CIImage *masked(CIImage *image, CIImage *outside, CGRect box, NSDictionary *d) {
@@ -550,35 +915,117 @@ static CIImage *over(CIImage *image, CIImage *under, NSDictionary *d) {
 
 // A camera transforms the composite below it. Both camera and shot share the same crop, mask
 // and placement math. Keep their original source extents separate from the filter graph's extent.
-static CIImage *frame(CIImage *source, CGSize canvas, NSDictionary *d, double ms) {
+static CIImage *frame(CIImage *source, CGSize canvas, NSDictionary *spec, NSDictionary *d, double ms, Shutter shutter,
+                      CGAffineTransform (^link)(double)) {
     CIImage *image = cropped(source, d);
     if (!image || CGRectIsEmpty(image.extent) || CGRectIsInfinite(image.extent)) return empty(canvas);
     CGRect box = image.extent;
     image = masked(image, [CIImage.clearImage imageByCroppingToRect:box], box, d);
-    image = place(image, box, canvas, d, str(d[@"fit"]));
+    CIImage *whole = image;
+    image = exposed(spec, box, canvas, ms, shutter, NO, ^(double at) {
+        CGAffineTransform t = placement(box, canvas, at == ms ? d : atTime(spec, at), str(d[@"fit"]));
+        return link ? CGAffineTransformConcat(t, link(at)) : t;
+    }, ^(double at __unused) { return whole; });
     image = effects(image, d, canvas.height, !str(d[@"mask"]).length && CGRectContainsRect(image.extent, bounds(canvas)), ms);
     return [opacity(image, percent(d[@"opacity"], 100)) imageByCroppingToRect:bounds(canvas)];
 }
 
-static CIImage *stack(CIImage *scene, CGSize canvas, CGSize root, NSArray *layers, double clock, int depth) {
+// ---- Parents and mattes -------------------------------------------------------------------
+
+/// The parents of a layer, nearest first. A circle counts as no parent.
+static NSArray *lineage(NSDictionary *layer, NSDictionary *byId) {
+    if (!str(layer[@"parent"]).length) return nil;
+    NSMutableSet *seen = [NSMutableSet setWithObject:str(layer[@"id"])];
+    NSMutableArray *found = [NSMutableArray array];
+    for (NSDictionary *p = byId[str(layer[@"parent"])]; p; p = byId[str(p[@"parent"])]) {
+        if ([seen containsObject:p[@"id"]]) return nil;
+        [seen addObject:p[@"id"]];
+        [found addObject:p];
+    }
+    return found;
+}
+
+/// What the parents of a layer do to it at a time. A parent at rest in the middle changes nothing. Its own
+/// anchor, size and opacity stay out of it, and it works while it is hidden or over.
+static CGAffineTransform linkOf(NSArray *parents, CGSize canvas, CGSize root, double clock) {
+    CGAffineTransform t = CGAffineTransformIdentity;
+    for (NSDictionary *layer in parents) {
+        NSDictionary *spec = forAspect(layer, root), *d = atTime(spec, clock - num(spec[@"start_ms"], 0));
+        NSMutableDictionary *pose = [NSMutableDictionary dictionary];
+        for (NSString *p in @[@"x", @"y", @"scale", @"rotation"]) if (d[p]) pose[p] = d[p];
+        t = CGAffineTransformConcat(t, placement(bounds(canvas), canvas, pose, nil));
+    }
+    return t;
+}
+
+static BOOL draws(NSDictionary *layer) {
+    return [@[@"text", @"caption", @"callout", @"shape", @"image", @"video", @"cursor", @"group"] containsObject:str(layer[@"type"])];
+}
+
+/// The layer that cuts out this one, or nil when it names none that can.
+static NSDictionary *matteOf(NSDictionary *layer, NSDictionary *byId) {
+    NSDictionary *matte = dict(layer[@"matte"]), *other = byId[str(matte[@"layer"])];
+    NSString *type = str(layer[@"type"]);
+    if (!draws(other) || other == layer || !(draws(layer) || [type isEqual:@"adjustment"] || [type isEqual:@"mask"])) return nil;
+    id mode = matte[@"mode"];
+    return !mode || mode == NSNull.null || [@[@"alpha", @"alphaInverted", @"luma", @"lumaInverted"] containsObject:mode] ? other : nil;
+}
+
+/// Keep a picture where the matte has something, and the outside elsewhere.
+static CIImage *matted(CIImage *image, CIImage *outside, CIImage *matte, NSString *mode, CGSize canvas) {
+    if ([mode hasPrefix:@"luma"]) {
+        // Brightness as the eye has it: half gray lets half through. The working space is linear.
+        matte = [[matte imageByCompositingOverImage:[CIImage.blackImage imageByCroppingToRect:bounds(canvas)]]
+            imageByApplyingFilter:@"CIColorClamp"];
+        matte = [[matte imageByApplyingFilter:@"CILinearToSRGBToneCurve"] imageByApplyingFilter:@"CIColorMatrix"
+            withInputParameters:@{ @"inputAVector":[CIVector vectorWithX:.2126 Y:.7152 Z:.0722 W:0] }];
+    }
+    BOOL invert = [mode hasSuffix:@"Inverted"];
+    return [[(invert ? outside : image) imageByApplyingFilter:@"CIBlendWithAlphaMask" withInputParameters:@{
+        kCIInputMaskImageKey:matte, kCIInputBackgroundImageKey:(invert ? image : outside)
+    }] imageByCroppingToRect:bounds(canvas)];
+}
+
+/// Draw layers over a scene, from back to front. With only, draw just that one, as a matte.
+static CIImage *stack(CIImage *scene, CGSize canvas, CGSize root, NSArray *layers, double clock, int depth, Shutter shutter,
+                      NSDictionary *only) {
     if (depth >= 12) return scene;
+    NSMutableDictionary *byId = nil;
+    NSMutableSet *cutouts = [NSMutableSet set];
+    BOOL linked = NO;
+    for (id raw in layers) linked |= dict(raw)[@"parent"] || dict(raw)[@"matte"];
+    if (linked) {
+        byId = [NSMutableDictionary dictionary];
+        for (id raw in layers) if (str(dict(raw)[@"id"]).length) byId[raw[@"id"]] = raw;
+        for (id raw in layers) {
+            NSDictionary *matte = matteOf(dict(raw), byId);
+            if (matte) [cutouts addObject:matte[@"id"]];
+        }
+    }
     for (id raw in layers) {
+        if (only ? raw != only : [cutouts containsObject:str(dict(raw)[@"id"])]) continue;
         @autoreleasepool {
             NSDictionary *spec = forAspect(dict(raw), root);
             double ms = clock - num(spec[@"start_ms"], 0), duration = num(spec[@"duration_ms"], 0);
-            if (!spec || num(spec[@"hidden"], 0) || ms < 0 || (duration > 0 && ms >= duration)) continue;
+            if (!spec || (num(spec[@"hidden"], 0) && !only) || ms < 0 || (duration > 0 && ms >= duration)) continue;
+            NSArray *parents = lineage(raw, byId);
+            CGAffineTransform (^link)(double) = !parents.count ? nil : ^(double at) { return linkOf(parents, canvas, root, clock + at - ms); };
+            NSDictionary *matteLayer = matteOf(raw, byId);
+            NSString *mode = str(dict(raw[@"matte"])[@"mode"]);
             NSDictionary *d = atTime(spec, ms);
             NSString *type = str(d[@"type"]);
             double alpha = limit(percent(d[@"opacity"], 100), 0, 1);
             if ([type isEqual:@"camera"]) {
-                scene = [frame(scene, canvas, d, ms) imageByCompositingOverImage:empty(canvas)];
+                scene = [frame(scene, canvas, spec, d, ms, shutter, link) imageByCompositingOverImage:empty(canvas)];
                 continue;
             }
             if (alpha == 0) continue;
+            CIImage *matte = matteLayer ? stack(empty(canvas), canvas, root, layers, clock, depth + 1, shutter, matteLayer) : nil;
             if ([type isEqual:@"adjustment"] || [type isEqual:@"mask"]) {
                 CIImage *result;
                 if ([type isEqual:@"mask"]) result = masked(scene, empty(canvas), bounds(canvas), d);
                 else result = masked(effects(scene, d, canvas.height, YES, ms), scene, bounds(canvas), d);
+                if (matte) result = matted(result, scene, matte, mode, canvas);
                 if (alpha < 1) result = [scene imageByApplyingFilter:@"CIDissolveTransition" withInputParameters:@{
                     kCIInputTargetImageKey:result, kCIInputTimeKey:@(alpha) }];
                 scene = [result imageByCroppingToRect:bounds(canvas)];
@@ -592,7 +1039,7 @@ static CIImage *stack(CIImage *scene, CGSize canvas, CGSize root, NSArray *layer
             if (size.width < .1 || size.height < .1) continue;
             CIImage *image;
             if (group) {
-                image = stack(empty(size), size, root, list(d[@"layers"]), ms, depth + 1);
+                image = stack(empty(size), size, root, list(d[@"layers"]), ms, depth + 1, shutter, nil);
             } else if ([type isEqual:@"image"] || [type isEqual:@"video"]) {
                 // Who calls this decodes the films and puts their pictures in (see CrimsonFrames).
                 id film = d[@"picture"];
@@ -615,8 +1062,16 @@ static CIImage *stack(CIImage *scene, CGSize canvas, CGSize root, NSArray *layer
                 }
             } else continue;
             image = masked(image, empty(size), bounds(size), d);
-            image = place(image, bounds(size), canvas, d, nil);
+            CIImage *now = image;
+            BOOL alive = text && dict(d[@"animator"]) && num(spec[@"motionBlur"], 0);
+            image = exposed(spec, bounds(size), canvas, ms, shutter, alive, ^(double at) {
+                CGAffineTransform t = placement(bounds(size), canvas, at == ms ? d : atTime(spec, at), nil);
+                return link ? CGAffineTransformConcat(t, link(at)) : t;
+            }, ^(double at) {
+                return alive && at != ms ? masked(artwork(d, size, canvas.height, at) ?: now, empty(size), bounds(size), d) : now;
+            });
             image = effects(image, d, canvas.height, NO, ms);
+            if (matte) image = matted(image, empty(canvas), matte, mode, canvas);
             scene = [over(opacity(image, alpha), scene, d) imageByCroppingToRect:bounds(canvas)];
         }
     }
@@ -625,14 +1080,20 @@ static CIImage *stack(CIImage *scene, CGSize canvas, CGSize root, NSArray *layer
 
 CIImage *CrimsonComposite(CIImage *source, CGSize size, NSDictionary *motion, NSArray *layers,
                           double localMS, double globalMS, BOOL transparent) {
+    return CrimsonCompositeFrame(source, size, motion, layers, localMS, globalMS, transparent, 1000. / 30, NO);
+}
+
+CIImage *CrimsonCompositeFrame(CIImage *source, CGSize size, NSDictionary *motion, NSArray *layers,
+                               double localMS, double globalMS, BOOL transparent, double frameMS, BOOL draft) {
     if (!isfinite(size.width) || !isfinite(size.height) || size.width <= 0 || size.height <= 0) return CIImage.emptyImage;
-    NSDictionary *d = atTime(forAspect(dict(motion), size), localMS);
+    NSDictionary *spec = forAspect(dict(motion), size), *d = atTime(spec, localMS);
+    Shutter shutter = { limit(frameMS, 0, 1000), draft };
     CIImage *back = transparent ? empty(size) : [CIImage.blackImage imageByCroppingToRect:bounds(size)];
     if (!transparent && str(d[@"background"]).length)
         back = [solid(size, d[@"background"], @"000000ff") imageByCompositingOverImage:back];
     CIImage *scene = back;
-    if (source && !num(d[@"hidden"], 0)) scene = [frame(source, size, d, localMS) imageByCompositingOverImage:back];
-    scene = stack(scene, size, size, list(layers), globalMS, 0);
+    if (source && !num(d[@"hidden"], 0)) scene = [frame(source, size, spec, d, localMS, shutter, nil) imageByCompositingOverImage:back];
+    scene = stack(scene, size, size, list(layers), globalMS, 0, shutter, nil);
     if (!transparent) scene = [scene imageByCompositingOverImage:back];
     return [scene imageByCroppingToRect:bounds(size)];
 }

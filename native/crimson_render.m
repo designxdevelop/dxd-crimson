@@ -320,7 +320,8 @@ static const double early = .001;
     if (![path isKindOfClass:NSString.class] || graphicsOnly) path = @"";
     [self open:path hdr:hdr];
     CIImage *source = [self frame:sourceTime(clip, m, localMS, past) reverse:[m[@"reverse"] isEqual:@YES]];
-    return CrimsonComposite(source, size, graphicsOnly ? @{} : m, layers, localMS + [clip[@"motion_offset_ms"] doubleValue], globalMS, alpha || graphicsOnly);
+    return CrimsonCompositeFrame(source, size, graphicsOnly ? @{} : m, layers, localMS + [clip[@"motion_offset_ms"] doubleValue], globalMS, alpha || graphicsOnly,
+                                 1000 / MAX(1, [clip[@"fps"] doubleValue]), _draft);
 }
 
 /// The layers with the picture of this moment in every film. Motion does not decode; it places what it is given.
@@ -364,6 +365,7 @@ static const double early = .001;
     BOOL turn = NO;
     for (NSUInteger i = 1; i <= index; i++) turn ^= [clips[i][@"fade_ms"] doubleValue] > 0;
     if (!_other) { _other = [CrimsonFrames new]; _other.outputHLG = _outputHLG; }
+    _other.draft = _draft;
     CrimsonFrames *reader = turn ? _other : self, *below = turn ? self : _other;
     NSDictionary *clip = clips[index], *before = index ? clips[index - 1] : nil;
     double fade = graphicsOnly ? 0 : [clip[@"fade_ms"] doubleValue];
@@ -378,7 +380,7 @@ static const double early = .001;
         double amount = MIN(1, (localMS + 500 / MAX(1, [clip[@"fps"] doubleValue])) / fade);
         scene = [under imageByApplyingFilter:@"CIDissolveTransition" withInputParameters:@{
             kCIInputTargetImageKey:scene, kCIInputTimeKey:@(amount)}];
-        scene = CrimsonComposite(scene, size, @{}, layers, localMS, globalMS, alpha);
+        scene = CrimsonCompositeFrame(scene, size, @{}, layers, localMS, globalMS, alpha, 1000 / MAX(1, [clip[@"fps"] doubleValue]), _draft);
     }
     if (turn || fading) _error = _error ?: _other.error;
     return scene;
