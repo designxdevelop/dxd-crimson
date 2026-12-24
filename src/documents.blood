@@ -7,12 +7,87 @@ pub struct RecentProject {
     pub info: ProjectSummary,
 }
 
+/// Something the desktop is asked for. crimson_documents.m knows by itself what its dialogs say; native/port/desk.c is told.
 @derive(std.Json)
-priv struct DocumentRequest { action: str, path: str, name: str }
+pub struct DocumentRequest {
+    pub action: str,
+    pub path: str = "",
+    pub name: str = "",
+    pub title: str = "",
+    pub button: str = "",
+    /// The ends of the file names to choose from, one space apart, and what such files are. Without them it is a folder.
+    pub types: str = "",
+    pub kind: str = "",
+    pub many: bool = false,
+    /// Comes back with the answer. The window goes on while the dialog is open.
+    pub about: str = "",
+}
 
-priv fn document_request(action: str, path: str, name: str) needs { Av } {
-    let req = DocumentRequest { action: action.clone(), path: path.clone(), name: name.clone() }
-    let _ = Av.document(std.bytes.of_str(std.json.encode(req)))
+pub fn ask_desktop(req: DocumentRequest) needs { Av } { let _ = Av.document(std.bytes.of_str(std.json.encode(req))) }
+
+/// Asks for a project to open, or for the name of a new one.
+priv fn pick_document(s: Studio, action: str) needs { Av, std.sys.Fs } {
+    let copy = action == "duplicate"
+    let (title, button) = if copy { ("Duplicate Project As", "Duplicate") } else if action == "new" { ("New Project", "Create") } else { ("Open Project", "Open") }
+    let name = if copy { s.p.name.clone() } else { "Untitled" }
+    if !(std.os.target() is .MacOs) { name = unused_name(s.workspace, name, copy) }
+    ask_desktop(DocumentRequest { action: action.clone(), path: s.workspace.clone(), name, title, button, about: s.document.clone() })
+}
+
+/// The file name a new project begins with, one that is not taken in the workspace. crimson_documents.m does the same.
+priv fn unused_name(workspace: str, suggested: str, copy: bool) -> str needs { std.sys.Fs } {
+    let name = suggested.trim().clone()
+    if is_document(name) { name = name[0..name.len() - 8].trim().clone() }
+    for c in "/ : \\ * ? \" < > | \n \r".split(" ") { name = name.replace(c, "-") }
+    if name.is_empty() || name.starts_with(".") { name = "Untitled" }
+    if copy && !std.text.lower(name).ends_with(" copy") { name = "$name Copy" }
+    let file = "$name.crimson"
+    for n in 2..1000 {
+        if !(std.sys.Fs.exists("$workspace/$file") ?? false) { break }
+        file = "$name $n.crimson"
+    }
+    file
+}
+
+/// A project is open now, or none. macOS keeps the list of recent ones itself, and the window's title.
+priv fn note_document(path: str, name: str) needs { Av, std.sys.Env, std.sys.Fs } {
+    if std.os.target() is .MacOs {
+        ask_desktop(DocumentRequest { action: "note", path: path.clone(), name: name.clone() })
+    } else if !path.is_empty() { remember("${config_dir()}/recent.json", path) }
+}
+
+priv fn remembered(file: str) -> Vec<str> needs { std.sys.Fs } { std.json.decode<Vec<str>>(std.sys.Fs.read_text(file) ?? "[]") ?? [] }
+
+/// Puts a project at the head of the list.
+priv fn remember(file: str, path: str) needs { std.sys.Fs } {
+    let paths: Vec<str> = [path.clone()]
+    for old in remembered(file) { if old != path && paths.len() < 30 { paths.push(old.clone()) } }
+    let _ = try std.sys.Fs.make_dir_all(std.path.parent(file) ?? "")
+    let _ = try std.sys.Fs.write_atomic(file, std.bytes.of_str(std.json.encode(paths)))
+}
+
+/// The .crimson projects in a folder, the newest first.
+priv fn documents_in(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<(i64, str)> = []
+    for entry in std.sys.Fs.list(folder) ?? [] {
+        let path = "$folder/${entry.name}"
+        if entry.name.starts_with(".") || !is_document(path) { continue }
+        if (try std.sys.Fs.stat(path)) is .Ok(meta) && meta.kind is .Dir { found.push((meta.modified.ns, path)) }
+    }
+    found.sort_by(|a, b| b.0.cmp(a.0))
+    found.map(|f| f.1.clone())
+}
+
+/// The project somebody names in a terminal: by its folder, or by its id or name in the workspace.
+pub fn find_document(workspace: str, name: str) -> str needs { std.sys.Fs } fails { CrimsonError } {
+    for at in [name.clone(), "$workspace/$name", "$workspace/$name.crimson", "$workspace/projects/$name"] {
+        let path = real_path(at)
+        if (try document_location(path)) is .Ok(pair) {
+            let (root, id) = pair
+            if std.sys.Fs.exists(project_json_path(root, id)?) ?? false { return path }
+        }
+    }
+    fail crimson_err("no_project", "There is no Crimson project called $name.")
 }
 
 pub fn is_document(path: str) -> bool {
@@ -36,7 +111,12 @@ priv fn document_location(path: str) -> (str, str) needs { std.sys.Fs } fails { 
     (root, id)
 }
 
-priv fn recent_paths() -> Vec<str> needs { Av } {
+priv fn recent_paths(workspace: str) -> Vec<str> needs { Av, std.sys.Env, std.sys.Fs } {
+    if !(std.os.target() is .MacOs) {
+        let paths = remembered("${config_dir()}/recent.json")
+        paths.append_cloned(documents_in(workspace))
+        return paths
+    }
     let room: u64 = 16384
     while room <= 8388608 {
         let raw: buf<u8> = std.buf.filled<u8>(room, 0u8)
@@ -84,8 +164,8 @@ priv fn gather_recent(workspace: str, recent: [str]) -> Vec<RecentProject> needs
     items
 }
 
-pub fn refresh_home(mut s: Studio) needs { std.sys.Fs, std.sys.Clock, Av } {
-    let paths = recent_paths()
+pub fn refresh_home(mut s: Studio) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, Av } {
+    let paths = recent_paths(s.workspace)
     s.recents = gather_recent(s.workspace, paths)
     s.wall_ms = now_ms()
 }
@@ -117,7 +197,7 @@ priv fn new_document(s: Studio, path: str, duplicate: bool) -> Project needs { s
     save_project(path, move p)?
 }
 
-pub fn document_action(mut s: Studio, action: str, path: str, mut cmds: ui.Cmds<StudioMsg>) needs { Av, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+pub fn document_action(mut s: Studio, action: str, path: str, mut cmds: ui.Cmds<StudioMsg>) needs { Av, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
     if action == "reveal" && !s.home { cmds.send(.Reveal(s.document.clone())); return }
     if action == "refresh" && s.home { refresh_home(mut s); return }
     if (action == "close" || action == "duplicate" || action == "save") && s.home { return }
@@ -141,7 +221,7 @@ pub fn document_action(mut s: Studio, action: str, path: str, mut cmds: ui.Cmds<
         let empty = Project { id: "", name: "Crimson", provider: model_defaults(s.workspace) }
         enter(mut s, move empty)
         s.make_at = 0
-        document_request("note", "", "")
+        note_document("", "")
         refresh_home(mut s)
         return
     }
@@ -149,7 +229,7 @@ pub fn document_action(mut s: Studio, action: str, path: str, mut cmds: ui.Cmds<
     if path.is_empty() {
         // Displaying an Open panel must also work on a read-only workspace.
         let _ = try std.sys.Fs.make_dir_all(s.workspace)
-        document_request(action, s.workspace, if action == "duplicate" { s.p.name.clone() } else { "Untitled" })
+        if action != "path" { pick_document(s, action) }
         return
     }
     let (root, project) = if action == "new" || action == "duplicate" {
@@ -163,7 +243,7 @@ pub fn document_action(mut s: Studio, action: str, path: str, mut cmds: ui.Cmds<
     s.root = root
     s.home = false
     enter(mut s, move project)
-    document_request("note", s.document, s.p.name)
+    note_document(s.document, s.p.name)
 }
 
 
@@ -198,6 +278,32 @@ test "Crimson starts at Home without creating an untitled project, and creates o
         assert rows.len() == 2 && rows[0].path == path && rows[1].path == legacy
         assert rows[1].info.aspect == "1:1"
         assert (try document_location("$root/unrelated.json")).is_err()
+    }
+}
+
+test "Linux and Windows remember projects, and a new one begins with a name that is free" {
+    provide { std.sys.Host } {
+        let dir = "${temp_dir()}/crimson-recent-test-${std.sys.Process.pid()}"
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        std.sys.Fs.make_dir_all("$dir/Untitled.crimson")?
+        assert unused_name(dir, "Untitled", false) == "Untitled 2.crimson" && unused_name(dir, "", true) == "Untitled Copy.crimson"
+        assert unused_name(dir, " 1/2: Spring? .crimson", true) == "1-2- Spring- Copy.crimson"
+        assert unused_name(dir, "Spring copy", true) == "Spring copy.crimson"
+        let file = "$dir/config/recent.json"
+        assert remembered(file).is_empty()
+        for path in ["/a.crimson", "/b.crimson", "/a.crimson"] { remember(file, path) }
+        assert remembered(file) == ["/a.crimson", "/b.crimson"]
+        for i in 0..40 { remember(file, "/$i.crimson") }
+        assert remembered(file).len() == 30 && remembered(file)[0] == "/39.crimson"
+        // A file of that name and a hidden folder are not projects.
+        std.sys.Fs.write_atomic("$dir/File.crimson", std.bytes.of_str(""))?
+        std.sys.Fs.create_dir("$dir/.Hidden.crimson")?
+        assert documents_in(dir) == ["$dir/Untitled.crimson"] && documents_in("$dir/none").is_empty()
+        let old = create_project(dir, "old", "Old one", "", "1:1", 24, "", "", false)?
+        assert find_document(dir, old.id)? == real_path("$dir/projects/old") && find_document("/none", "$dir/projects/old/project.json")?.ends_with("/old/project.json")
+        let _ = create_project("$dir/Real.crimson", "real", "Real", "", "1:1", 24, "", "", false)?
+        assert find_document(dir, "Real")? == real_path("$dir/Real.crimson") && find_document(dir, "Real.crimson")? == real_path("$dir/Real.crimson")
+        for wrong in ["none", "$dir", "$dir/File.crimson"] { assert (try find_document(dir, wrong)).is_err() }
     }
 }
 

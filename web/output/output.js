@@ -708,7 +708,7 @@
     }
     if (event.key === 'Enter' && event.target === $('presetName')) $('store').click();
   });
-  if (!navigator.platform.startsWith('Mac')) $('reveal').textContent = 'Show in folder';
+  if (!navigator.platform.startsWith('Mac')) $('reveal').textContent = navigator.platform.startsWith('Win') ? 'Show in Explorer' : 'Show in folder';
   window.addEventListener('resize', () => { if (canvas || output) update(); });
   window.CrimsonOutput = { open, onModels, onCopy: (message, error) => {
     $('copyExports').disabled = false;

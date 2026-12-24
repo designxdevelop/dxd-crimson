@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
+#include <poll.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -463,7 +464,7 @@ int proc_end(Proc *p) {
     return (int)code;
 }
 #else
-struct Proc { pid_t pid; int in, out, err; };
+struct Proc { pid_t pid; int in, out, err; Buf said; size_t told; }; // `said` was read from `err` while waiting for `out`
 
 static bool pipe_pair(int *ours, int *theirs, bool into) {
     int ends[2];
@@ -473,7 +474,6 @@ static bool pipe_pair(int *ours, int *theirs, bool into) {
     fcntl(ends[1], F_SETFD, FD_CLOEXEC);
 #else
     if (pipe2(ends, O_CLOEXEC) != 0) return false;
-    fcntl(ends[1], F_SETPIPE_SZ, 1 << 20);
 #endif
     *ours = ends[into];
     *theirs = ends[!into];
@@ -488,6 +488,10 @@ Proc *run(const char *const *argv, int pipes) {
     p->in = p->out = p->err = -1;
     bool ok = (!(pipes & P_IN) || pipe_pair(&p->in, &theirs[0], true)) && (!(pipes & P_OUT) || pipe_pair(&p->out, &theirs[1], false))
         && (!(pipes & P_ERR) || pipe_pair(&p->err, &theirs[2], false));
+#ifdef F_SETPIPE_SZ // more room for pictures; messages do without, as all pipes of a user share 64 MB
+    if (p->in >= 0) fcntl(p->in, F_SETPIPE_SZ, 1 << 20);
+    if (p->out >= 0) fcntl(p->out, F_SETPIPE_SZ, 1 << 20);
+#endif
     posix_spawn_file_actions_t files;
     posix_spawnattr_t how;
     sigset_t normal, open;
@@ -538,17 +542,50 @@ int proc_end(Proc *p) {
     int status = 0;
     pid_t done;
     do done = waitpid(p->pid, &status, 0); while (done < 0 && errno == EINTR);
+    free(p->said.p);
     free(p);
     return done > 0 && WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+}
+/// Waits until `out` has something. A program that cannot get rid of its messages does not go on either: the pipe for
+/// them only holds 8 KB when this user has many open.
+static void listen_to(Proc *p) {
+    struct pollfd both[2] = { { .fd = p->out, .events = POLLIN }, { .fd = p->err, .events = POLLIN } };
+    while (p->err >= 0) {
+        if (poll(both, 2, -1) < 0) {
+            if (errno == EINTR) continue;
+            return;
+        }
+        char part[4096];
+        size_t got = both[1].revents ? read_some(p->err, part, sizeof part) : 0;
+        if (got) put(&p->said, part, got);
+        else if (both[1].revents) both[1].fd = -1; // it said all
+        if (both[0].revents) return;
+    }
 }
 #endif
 
 size_t proc_read(Proc *p, void *dst, size_t n) {
-    size_t done = 0, got;
-    while (done < n && (got = read_some(p->out, (uint8_t *)dst + done, n - done))) done += got;
+    size_t done = 0, got = 1;
+    while (done < n && got) {
+#ifndef _WIN32
+        listen_to(p);
+#endif
+        done += got = read_some(p->out, (uint8_t *)dst + done, n - done);
+    }
     return done;
 }
-size_t proc_read_err(Proc *p, void *dst, size_t n) { return read_some(p->err, dst, n); }
+size_t proc_read_err(Proc *p, void *dst, size_t n) {
+#ifndef _WIN32
+    if (p->told < p->said.n) {
+        if (n > p->said.n - p->told) n = p->said.n - p->told;
+        memcpy(dst, p->said.p + p->told, n);
+        p->told += n;
+        if (p->told == p->said.n) p->told = p->said.n = 0;
+        return n;
+    }
+#endif
+    return read_some(p->err, dst, n);
+}
 
 char *run_text(const char *const *argv, size_t *len) {
     Proc *p = run(argv, P_OUT);

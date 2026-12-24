@@ -150,10 +150,6 @@ static void prepare(const char *path, double at, int back) {
     unlock(g_spare.l);
 }
 
-static const char *clip_path(const J *clip) {
-    const char *path = str(get(clip, "path"));
-    return *path ? path : str(get(clip, "still"));
-}
 static const J *motion_of(const J *clip) { const J *m = get(clip, "motion"); return m && m->type == J_DICT ? m : NULL; }
 /// Whether the footage runs backwards while the playhead goes `way`.
 static bool runs_back(const J *clip, int way) {
@@ -161,11 +157,12 @@ static bool runs_back(const J *clip, int way) {
     return (way < 0) != (v && (v->type == J_TRUE || (v->type == J_NUM && v->num != 0)));
 }
 typedef struct { Reader *r; double used; } Own;
-/// The reader that is closest to a picture. Two of them take turns, as two clips can come from the same file.
-static Reader *reader_for(Own own[2], const char *path, double at, bool back) {
-    Own *o = own[0].used <= own[1].used ? &own[0] : &own[1];
+/// The reader that is closest to a picture. Two of them take turns, as two clips can come from the same file. `busy` is
+/// already in use for this picture.
+static Reader *reader_for(Own own[2], const char *path, double at, bool back, const Reader *busy) {
+    Own *o = own[0].r != busy && (own[0].used <= own[1].used || own[1].r == busy) ? &own[0] : &own[1];
     bool close_by = false;
-    for (int i = 0; i < 2 && !close_by; i++) if ((close_by = reader_near(own[i].r, path, at))) o = &own[i];
+    for (int i = 0; i < 2 && !close_by; i++) if (own[i].r != busy && (close_by = reader_near(own[i].r, path, at))) o = &own[i];
     if (!close_by) {
         lock(g_spare.l);
         if (g_spare.path && !strcmp(g_spare.path, path) && at < g_spare.at + .5 && at > g_spare.at - (back && g_spare.back ? 5 : .5)) {
@@ -209,14 +206,17 @@ static Shot draw(Own own[2], const Edit *e, int64_t frame, int way, double rate)
     if (!clip) return (Shot){ 0 };
     const char *path = clip_path(clip);
     bool back = runs_back(clip, way);
-    double len = num(get(clip, "len"), 0), local = ((double)frame - begin) * ms;
-    Reader *r = reader_for(own, path, source_time(clip, motion, local), back);
+    double len = num(get(clip, "len"), 0), local = ((double)frame - begin) * ms, fade = num(get(clip, "fade_ms"), 0);
+    Reader *r = reader_for(own, path, source_time(clip, motion, local, false), back, NULL);
+    Take takes[2] = { { r, clip, back ? 12 : 0 }, { NULL, before, before && runs_back(before, way) ? 12 : 0 } };
+    if (before && local < fade) takes[1].r = reader_for(own, clip_path(before), source_time(before, motion_of(before), past_end(before, local), true), takes[1].back, r);
     Shot s = shot_new(e, MOVING);
-    screen_picture(r, clip, e->layers, s.w, s.h, local, (double)frame * ms, back ? 12 : 0, s.px);
-    double left = way < 0 ? local : len * ms - local, end = source_time(clip, motion, way < 0 ? 0 : (len - 1) * ms), first = reader_first(r);
+    screen_picture(takes, e->layers, s.w, s.h, local, (double)frame * ms, s.px);
+    // Backwards, the clip before shows as soon as this one begins to fade.
+    double left = way < 0 ? local - fade : len * ms - local, end = source_time(clip, motion, way < 0 ? 0 : (len - 1) * ms, false), first = reader_first(r);
     if (back && first > end + .001) prepare(path, first - .0005, WINDOW);
-    else if (next && left < 1500 * fmax(1, fabs(rate)))
-        prepare(clip_path(next), source_time(next, motion_of(next), way < 0 ? (num(get(next, "len"), 0) - 1) * ms : 0), runs_back(next, way) ? WINDOW : 0);
+    else if (next && left >= 0 && left < 1500 * fmax(1, fabs(rate)))
+        prepare(clip_path(next), way < 0 ? source_time(next, motion_of(next), past_end(next, fade - ms), true) : source_time(next, motion_of(next), 0, false), runs_back(next, way) ? WINDOW : 0);
     return s;
 }
 static void show(Shot s) { // with the lock held
@@ -278,7 +278,7 @@ static void make_pictures(void *unused) {
 /// Where the playhead rests, the picture is made again from the file as it is, and as large as a screen shows it.
 static void make_good(void *unused) {
     (void)unused;
-    Reader *r = reader_new(0);
+    Reader *r[2] = { reader_new(0), reader_new(0) };
     lock(g_lock);
     for (;;) {
         Edit *e = g_edit;
@@ -292,8 +292,10 @@ static void make_good(void *unused) {
         double ms = 1000 / e->fps;
         Shot s = { 0 };
         if (clip) {
+            double local = ((double)frame - begin) * ms;
+            int k = reader_near(r[1], clip_path(clip), source_time(clip, motion_of(clip), local, false));
             s = shot_new(e, STILL);
-            screen_picture(r, clip, e->layers, s.w, s.h, ((double)frame - begin) * ms, (double)frame * ms, 0, s.px);
+            screen_picture((Take[2]){ { r[k], clip, 0 }, { r[!k], before, 0 } }, e->layers, s.w, s.h, local, (double)frame * ms, s.px);
         }
         lock(g_lock);
         if (g_edit == e && g_asked == asked && g_rate == 0) {

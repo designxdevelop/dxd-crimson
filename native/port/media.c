@@ -690,14 +690,26 @@ static double speed(const J *v, double fallback) { return v && v->type == J_NUM 
 static bool reversed(const J *motion) { const J *v = get(motion, "reverse"); return v && (v->type == J_TRUE || (v->type == J_NUM && v->num == 1)); }
 bool retimed(const J *motion) { return speed(get(motion, "speed"), 1) != 1 || speed(get(motion, "endSpeed"), 1) != 1 || reversed(motion); }
 
+// Durations are stored in whole milliseconds, rounded down, and trims rounded up: this finds the frames again.
+static double whole_frames(const J *clip, double ms) {
+    double frame = 1000 / fmax(1, num(get(clip, "fps"), 0));
+    return fmax(1, ceil(ms / frame - 1e-8)) * frame;
+}
+double past_end(const J *clip, double ms) { return ms + whole_frames(clip, num(get(clip, "len_ms"), 0)); }
+const char *clip_path(const J *clip) {
+    const char *path = str(get(clip, "path"));
+    return *path ? path : str(get(clip, "still"));
+}
+
 // The area below the speed curve is the distance into the source. The last picture stays when the footage is too short.
-double source_time(const J *clip, const J *motion, double local_ms) {
+double source_time(const J *clip, const J *motion, double local_ms, bool past) {
     double in = num(get(clip, "in_ms"), 0), a = speed(get(motion, "speed"), 1), b = speed(get(motion, "endSpeed"), a);
     double offset = num(get(clip, "motion_offset_ms"), 0), span = num(get(clip, "motion_span_ms"), 0);
     if (!retimed(motion)) return (in + local_ms) / 1000;
-    // Durations are stored in whole milliseconds, rounded down, and trims rounded up: find the frames again first.
-    double frame = 1000 / fmax(1, num(get(clip, "fps"), 0)), ms = span > 0 ? span : num(get(clip, "len_ms"), 0);
-    double len = fmax(1, ceil(ms / frame - 1e-8)) * frame, t = limit(local_ms + round(offset / frame) * frame, 0, len);
-    if (reversed(motion)) t = fmax(0, len - t - frame);
-    return (fmax(0, in - offset) + t * (a + (b - a) * t / (2 * len))) / 1000;
+    double frame = 1000 / fmax(1, num(get(clip, "fps"), 0)), len = whole_frames(clip, span > 0 ? span : num(get(clip, "len_ms"), 0));
+    double t = local_ms + round(offset / frame) * frame;
+    if (!past) t = limit(t, 0, len);
+    if (reversed(motion)) t = len - t - frame;
+    double on = limit(t, 0, len), beyond = past ? (t - on) * (t > len ? b : a) : 0;
+    return fmax(0, fmax(0, in - offset) + on * (a + (b - a) * on / (2 * len)) + beyond) / 1000;
 }

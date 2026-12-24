@@ -155,7 +155,7 @@ char *title_card(const J *cfg, const char *out) {
         putf(&b, ",\"width\":%.9f,\"height\":%.9f,\"y\":%.9f}]", logo_w / w * 100, logo_h / h * 100, (h - y - logo_h / 2) / h * 100);
         Doc d;
         if (doc_read(&d, (const uint8_t *)b.p, b.n)) {
-            Pic p = composite(NULL, w, h, NULL, d.root, 0, 0, true, (Range){ 0 });
+            Pic p = composite(NULL, w, h, NULL, d.root, 0, 0, true, (Range){ 0 }, NULL);
             parallel(h, 16, lay_rows, &(Lay){ &p, &a, true });
             pic_free(&p);
             doc_free(&d);
@@ -188,7 +188,7 @@ char *photo_png(const char *path, const char *out, double most) {
     if (!still_read(path, 0, 0, &f)) return format("The picture %s cannot be read.", path);
     double iw = f.w * (f.aspect > 0 ? f.aspect : 1), k = most > 0 && fmax(iw, f.h) > most ? most / fmax(iw, f.h) : 1;
     int w = (int)fmax(1, round(iw * k)), h = (int)fmax(1, round(f.h * k));
-    Pic p = composite(&f, w, h, NULL, NULL, 0, 0, true, (Range){ 0 });
+    Pic p = composite(&f, w, h, NULL, NULL, 0, 0, true, (Range){ 0 }, NULL);
     Art a = { w, h, zalloc((size_t)w * (size_t)h * 4) };
     parallel(h, 16, lay_rows, &(Lay){ &p, &a, false });
     char *error = png_save(out, w, h, a.px) ? NULL : format("%s cannot be written", out);

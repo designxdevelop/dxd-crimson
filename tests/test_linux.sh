@@ -42,4 +42,18 @@ ffprobe -v error -show_entries stream=codec_name,width,height,nb_frames,color_tr
 grep -q '^h264,1920,1080' "$OUT/video.txt"
 cp "$VIDEO" "$OUT/reel.mp4"
 ffmpeg -v error -y -ss 1 -i "$VIDEO" -frames:v 1 "$OUT/frame.png"
+
+# A user with many pipes open only gets small ones, 8 KB. ffmpeg tells more than that about a few pictures of an HDR10 film,
+# and waits until somebody listens: exports hung.
+(
+  export CRIMSON_HOME="$(mktemp -d)"; cd "$CRIMSON_HOME"; mkdir -p projects/bars
+  ffmpeg -v error -f lavfi -i testsrc2=s=384x128:r=30:d=4 -c:v libx265 \
+    -vf format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc \
+    -x265-params "log-level=error:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(100000000,1):max-cll=10000,1000" hdr.mp4
+  echo '{"id":"bars","name":"Bars","format":{"aspect":"custom","width":384,"height":128,"fps":30},"shots":[{"id":"a","name":"A",' \
+    '"kind":"media","duration_ms":3000,"video_path":"'"$PWD"'/hdr.mp4"}]}' > projects/bars/project.json
+  ulimit -n 4096
+  for i in $(seq 1100); do mkfifo "p$i"; exec {held}<>"p$i"; done
+  timeout -k 1 60 crimson assemble bars --codec hevc --color-space pq
+)
 [[ -z "${EMPTY:-}" ]]
