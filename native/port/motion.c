@@ -1,5 +1,5 @@
 // Clips, layers and effects put together into one picture, the way native/crimson_motion.m does it with Core Image.
-// The filters follow measurements of the Mac's: docs/native-port.md has the rules.
+// The filters follow measurements of the Mac's.
 #include "port.h"
 #include <limits.h>
 #include <math.h>
