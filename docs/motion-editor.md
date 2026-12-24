@@ -20,6 +20,7 @@ For a website clip filmed by Crimson, use [Website motion](website-motion.md) to
 - Drag inside the outline to move. Corners scale around the anchor. Side handles change a graphic's width or height. The handle above the box rotates it. Drag the crosshair to move the anchor without moving the artwork.
 - Switch **Transform** from **%** to **px** to edit position, size and type in canvas pixels. A group's children use its local dimensions. The project stores percentages so the layout scales with export resolution.
 - Choose **Only 9:16** or another layout to adjust just that aspect ratio. The preview uses the project's short edge. Return to **Default layout** to change shared values. Layer existence, timing, source speed and website capture are shared across layouts.
+- With more than eight layers, the list shows the ones over the clip you are on. **All 94**, or however many there are, shows the rest.
 - Click a layer to select it. Shift-click selects all up to there, Command-click one more. A box dragged over empty lanes does the same. Selected layers move, trim, copy and delete together, on the canvas too. The inspector changes the first one.
 - Use the inspector arrows or ⌘[ and ⌘] to change the order. ⌘G groups the selected layers, or one layer with its neighbor below. New items added with a group selected go inside it if their start time falls in its range.
 - **[** and **]** move the start or the end of a layer to the playhead. With Option they trim it there. ⇧⌘D splits it. Trimming the start leaves the animation where it is in time.

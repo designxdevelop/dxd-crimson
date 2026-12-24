@@ -16,13 +16,15 @@ priv const GAP: f32 = 6.0
 pub struct Lane { pub name: str, pub y: f32, pub h: f32, pub row_h: f32, pub rows: u64 }
 
 @derive(Eq, Copy)
-pub enum Sort { Shot, Sound, Layer }
+pub enum Sort { Shot, Sound, Layer, Fold }
 
-/// One clip, sound or layer in its place: its lane, first frame and length, and the part of the lane it takes.
-pub struct Placed { pub id: str, pub sort: Sort, pub ix: u64, pub lane: str, pub start: u64, pub frames: u64, pub y: f32, pub h: f32 }
+/// One clip, sound or layer in its place: its lane, first frame and length, and the part of the lane it takes. A
+/// `Fold` stands for all layers in `ids`, which lie over each other there.
+pub struct Placed { pub ids: Vec<str> = [], pub id: str, pub sort: Sort, pub ix: u64, pub lane: str, pub start: u64, pub frames: u64, pub y: f32, pub h: f32 }
 
 /// `h` is what all lanes need, `shown` how much of it the window has room for.
-pub struct Layout { pub lanes: Vec<Lane>, pub items: Vec<Placed>, pub h: f32, pub shown: f32 }
+/// `folds` when there is more on top than two rows show.
+pub struct Layout { pub lanes: Vec<Lane>, pub items: Vec<Placed>, pub h: f32, pub shown: f32, pub folds: bool }
 
 /// What a drag on the timeline has hold of. `Top` is a clip on its way out of its lane, `Box` a frame that is drawn
 /// around clips, `Bar` the bar that shows which part of a zoomed timeline is in view.
@@ -133,16 +135,33 @@ priv fn rows_of(p: Project, tl: TimelineSummary) -> Vec<(str, str, u64)> {
     out
 }
 
+/// The layers that lie over each other somewhere, together: what shows as one bar while the lane is folded.
+priv fn heaps(p: Project, tl: TimelineSummary) -> Vec<Vec<str>> {
+    let all: Vec<(u64, u64, str)> = []
+    for i in 0..p.layers.len() { let (a, n) = layer_span(p, tl, i); all.push((a, a + n, json_text(p.layers[i], "id"))) }
+    all.sort_by(|a, b| a.0.cmp(b.0))
+    let out: Vec<Vec<str>> = []
+    let end: u64 = 0
+    for (a, b, id) in all {
+        if out.is_empty() || a >= end { out.push([id.clone()]) } else { let at = out.len() - 1; out[at].push(id.clone()) }
+        end = std.num.max(end, b)
+    }
+    out
+}
+
 pub fn Studio.layout(s: Studio) -> Layout {
     // Nothing changes its row while it is held.
-    let rows = if s.gesture is .Some(g) && g.live { rows_of(g.base, g.base_tl) } else { rows_of(s.p, s.tl) }
+    let held: Option<(Project, TimelineSummary)> = if s.gesture is .Some(g) && g.live { .Some((g.base.clone(), g.base_tl.clone())) } else { .None }
+    let rows = if held is .Some((p, tl)) { rows_of(p, tl) } else { rows_of(s.p, s.tl) }
+    let folds = rows.any(|r| r.1 == "over" && r.2 > 1)
+    let fold = folds && !s.unfolded
     let lanes: Vec<Lane> = []
     let y = LANES_Y
     for name in ["over", "video", "voice", "music", "effect"] {
         let n: u64 = 0
         for (_, lane, row) in rows { if lane == name && row + 1 > n { n = row + 1 } }
         if name == "effect" && n == 0 { continue }
-        n = std.num.max(n, 1)
+        n = if fold && name == "over" { 1 } else { std.num.max(n, 1) }
         let row_h = if name == "over" { if n < 3 { 26.0 } else if n < 5 { 20.0 } else { 15.0 } } else if name == "video" { VIDEO_H } else if n == 1 { SOUND_H } else { 28.0 }
         let h = row_h * n.to_f32() + 2.0 * (n - 1).to_f32()
         lanes.push(Lane { name: name.clone(), y, h, row_h, rows: n })
@@ -164,7 +183,22 @@ pub fn Studio.layout(s: Studio) -> Layout {
         let (start, frames) = s.shot_span(ix)
         items.push(Placed { id: s.p.shots[ix].id.clone(), sort: .Shot, ix, lane: "video", start, frames, y: lanes[1].y, h: lanes[1].h })
     }
+    if fold {
+        let all = if held is .Some((p, tl)) { heaps(p, tl) } else { heaps(s.p, s.tl) }
+        for ids in all {
+            let (start, end) = (u64.MAX, 0u64)
+            for id in ids {
+                if s.layer_of(id) is .Some(i) { let (a, n) = layer_span(s.p, s.tl, i); start = std.num.min(start, a); end = std.num.max(end, a + n) }
+            }
+            if end <= start { continue }
+            // It is known by what is selected in it.
+            let id = ids.find(|id| s.is_picked(id)) ?? ids[0].clone()
+            let sort = if ids.len() > 1 { Sort.Fold } else { Sort.Layer }
+            items.push(Placed { id, sort, ix: s.layer_of(ids[0]) ?? 0, lane: "over", start, frames: end - start, y: lanes[0].y, h: lanes[0].h, ids: ids.clone() })
+        }
+    }
     for (id, lane, row) in rows {
+        if fold && lane == "over" { continue }
         let .Some(at) = lanes.find_index(|l| l.name == lane) else { continue }
         let l = lanes[at]
         let from_top = if lane == "over" { l.rows - 1 - row } else { row }
@@ -179,7 +213,7 @@ pub fn Studio.layout(s: Studio) -> Layout {
             items.push(Placed { id: id.clone(), sort: .Sound, ix, lane: lane.clone(), start, frames, y: top, h: l.row_h })
         }
     }
-    Layout { lanes, items, h: need + more, shown }
+    Layout { lanes, items, h: need + more, shown, folds }
 }
 
 /// How much of that the window shows: what somebody pulled it to, or as much as leaves the picture its room.
@@ -191,12 +225,17 @@ priv fn Studio.view_h(s: Studio, need: f32) -> f32 {
 /// How tall the tracks are.
 pub fn Studio.tracks_h(s: Studio) -> f32 { s.layout().shown }
 
+/// Whether several layers that are folded into one bar are under a point.
+pub fn Studio.fold_at(s: Studio, x: f32, y: f32) -> bool {
+    y >= RULER_H && s.layout().items.any(|c| c.sort is .Fold && y >= c.y && y < c.y + c.h && x >= s.x_of(c.start) && x < s.x_of(c.start + c.frames))
+}
+
 /// The clip under a point on the timeline, and the part of it.
 pub fn Studio.hit(s: Studio, x: f32, y: f32) -> Option<(str, Grip)> {
     if y < RULER_H { return .None }
     for c in s.layout().items {
         let (a, b) = (s.x_of(c.start), s.x_of(c.start + c.frames))
-        if y < c.y || y >= c.y + c.h || x < a || x >= b { continue }
+        if y < c.y || y >= c.y + c.h || x < a || x >= b || c.sort is .Fold { continue }
         if c.sort is .Sound {
             let sound = s.p.audio_clips[c.ix]
             if sound.path.is_empty() { return .Some((c.id.clone(), .Body)) }
@@ -252,6 +291,7 @@ pub fn pick(mut s: Studio, ids: Vec<str>) {
 pub fn press(mut s: Studio, x: f32, y: f32, mods: ui.Mods) {
     let g = Gesture { grip: .Head, x0: x, y0: y, x, y, base: s.p.clone(), base_tl: s.tl.clone(), was_fit: s.zoom <= s.fit_px(), scroll: s.scroll }
     let more = mods.shift || (mods.cmd && !mods.opt)
+    if !more && s.fold_at(x, y) { s.unfolded = true; return }
     if s.max_scroll() > 0.0 && y >= s.tracks_h() - 9.0 {
         g.grip = .Bar
     } else if y >= RULER_H && s.hit(x, y) is .Some((id, grip)) {
@@ -327,7 +367,10 @@ pub fn drag(mut s: Studio, x: f32, y: f32) {
         let (y1, y2) = (std.f32.min(g.y0, y), std.f32.max(g.y0, y))
         let ids = g.kept.clone()
         for c in s.layout().items {
-            if s.x_of(c.start) < x2 && s.x_of(c.start + c.frames) > x1 && c.y < y2 && c.y + c.h > y1 && !ids.contains(c.id) { ids.push(c.id.clone()) }
+            if s.x_of(c.start) < x2 && s.x_of(c.start + c.frames) > x1 && c.y < y2 && c.y + c.h > y1 {
+                let these: Vec<str> = if c.sort is .Fold { c.ids.clone() } else { [c.id.clone()] }
+                for id in these { if !ids.contains(id) { ids.push(id.clone()) } }
+            }
         }
         if ids != s.picked() { pick(mut s, ids) }
         s.gesture = .Some(g)

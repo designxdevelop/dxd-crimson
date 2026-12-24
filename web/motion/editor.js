@@ -119,7 +119,7 @@
     // tracks in the graph as "owner|property". Plain lists, so undo brings them back.
     more: [], keys: [], tracks: [],
     open: new Map(), graph: false, speed: false, phase: 'in',
-    webFocus: new Map(), layouts: [], zoom: 1, offsetX: 0, offsetY: 0, timeZoom: 1, collapsed: new Set(), sections: new Set(), busy: false,
+    webFocus: new Map(), layouts: [], zoom: 1, offsetX: 0, offsetY: 0, timeZoom: 1, every: false, collapsed: new Set(), sections: new Set(), busy: false,
   };
   const s = state;
   let sources = new Map(), previewNumber = 0, inflight = null, previewQueued = false;
@@ -155,6 +155,17 @@
     const result = [];
     visit(entry => { result.push(entry); }, includeCollapsed);
     return result;
+  }
+  // The layers in the list: those of the clip at the playhead and the chosen ones, until somebody wants to see them all.
+  const FEW = 8;
+  let listClip = null;
+  function listed() {
+    const all = allLayers(false);
+    if (s.every || all.length <= FEW) return all;
+    if (!s.playing || !listClip) listClip = activeClip();
+    const ids = new Set(chosenIds()), root = e => e.parent ? root(e.parent) : e;
+    const chosen = new Set(all.filter(e => ids.has(e.item.id)).map(e => root(e).item.id));
+    return all.filter(e => (e = root(e)) && (chosen.has(e.item.id) || (e.at < listClip.end_ms && e.until > listClip.start_ms)));
   }
   const byId = id => id ? visit(e => e.item.id === id && e) : null;
   const shotEntry = clip => ({ item: s.motions[clip.id], at: clip.start_ms, until: clip.end_ms, shot: clip });
@@ -402,7 +413,7 @@
     const entry = byId(id), ids = chosenIds();
     if (entry && how && s.selected) {
       if (how === 'range') {
-        const order = allLayers(false).map(e => e.item.id);
+        const order = listed().map(e => e.item.id);
         const [a, b] = [order.indexOf(s.selected), order.indexOf(id)].sort((a, b) => a - b);
         s.more = order.slice(Math.max(0, a), b + 1).filter(other => other !== s.selected);
       } else if (ids.includes(id)) [s.selected = null, ...s.more] = ids.filter(other => other !== id);
@@ -2103,7 +2114,9 @@
   }
   const graphButton = button('Graph editor (⇧F3)', () => action('graph'), '', 'graph');
   const marks = div('ticks');
-  $('ruler').append(div('groupbar', h('strong', {}, 'Layers'), div('flex'), graphButton,
+  const everyButton = h('button', { type: 'button', className: 'every' });
+  everyButton.addEventListener('click', () => { s.every = !s.every; renderTimeline(); scrollSelected(); });
+  $('ruler').append(div('groupbar', h('strong', {}, 'Layers'), everyButton, div('flex'), graphButton,
     button('Add a layer', () => showMenu(document.querySelector('[data-menu=text]')), '', 'plus')), marks);
   function ticks() {
     const list = [];
@@ -2201,7 +2214,7 @@
     const open = (id, entries, depth) => {
       for (const prop of shownProps(s.open.get(id), entries)) push({ kind: 'prop', prop, id, entries, depth });
     };
-    for (const e of allLayers(false)) {
+    for (const e of listed()) {
       push({ kind: 'layer', entries: [e], depth: e.depth });
       open(e.item.id, [e], e.depth);
     }
@@ -2324,6 +2337,11 @@
     labelW = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--labels')) || 170;
     laneW = Math.max(100, scroll.clientWidth - labelW - 16) * s.timeZoom;
     $('tracks').style.width = Math.ceil(labelW + laneW + 16) + 'px';
+    const count = allLayers(false).length;
+    everyButton.hidden = count <= FEW;
+    everyButton.textContent = 'All ' + count;
+    everyButton.title = s.every ? 'Show only the layers of this clip' : 'Show the layers of every clip';
+    pressed(everyButton, s.every);
     ticks();
     renderRows();
     paintGraph();
@@ -2920,7 +2938,7 @@
       else if (code === 'KeyV') paste(alt);
       else if (code === 'KeyA') selectAll(shift);
       else if (code === 'ArrowUp' || code === 'ArrowDown') {
-        const list = allLayers(false), i = list.findIndex(l => l.item.id === s.selected);
+        const list = listed(), i = list.findIndex(l => l.item.id === s.selected);
         choose(list[M.clamp(i < 0 ? 0 : i + (code === 'ArrowUp' ? -1 : 1), 0, list.length - 1)]?.item.id, false);
         scrollSelected();
       } else return;
@@ -2954,7 +2972,7 @@
     if (s.keys.length && own.length) {
       s.keys = own.flatMap(([name, e]) => M.keys(M.resolve(e.item, s.aspect), name.slice(trackOf(name).length + 1)).map(k => trackOf(name) + '|' + M.keyName(k)));
       redraw();
-    } else chooseAll(allLayers(false).filter(e => !locked(e)).map(e => e.item));
+    } else chooseAll(listed().filter(e => !locked(e)).map(e => e.item));
   }
   // The Mac panel turns ⌘C, ⌘X, ⌘V and ⌘A into commands before the page sees the keys.
   const free = e => s.clips.length && !s.busy && !document.querySelector('dialog[open]') && !e.target.closest?.('input,textarea,select');

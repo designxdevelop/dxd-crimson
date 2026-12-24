@@ -9,7 +9,7 @@ Clips sit in one row and close up by themselves. Voices, music and effects have 
 - **Copies.** Hold Option and drag. ⌘C, ⌘X, ⌘V and ⌘D work, too.
 - **Slip.** Hold Command and Option and drag to move what a clip shows, while the clip stays where it is.
 - **Fades.** Point at a sound and drag the small handles in its upper corners.
-- **On top.** Drag a clip up out of its row and it lies over the video. Drag it down and it goes back in. An empty upper track takes films and pictures, too. **Open in Motion** sets their size and place.
+- **On top.** Drag a clip up out of its row and it lies over the video. Drag it down and it goes back in. An empty upper track takes films and pictures, too. **Open in Motion** sets their size and place. Where three or more lie over each other they show as one bar, like *17 layers*. Click it to see them all, and the arrow in front of the track to fold them again.
 - **Room.** Drag the upper edge of the timeline to make it taller. ⌘ and the scroll wheel zoom, **F** shows everything.
 - A right-click has the rest. Delete with Shift closes the gap in the sound as well.
 
