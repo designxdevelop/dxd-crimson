@@ -254,9 +254,9 @@ ANSWER = {
          "look": "A palm-sized bottle of thick sea-green glass, scratched dull by the sand, with a dark cork sealed in red wax and a rolled sheet of cream paper inside."},
     ],
     "shots": [
-        {"name": "Last light", "kind": "gemini_image", "beats": 5, "motion": "push_in", "enter": "fade", "fade_ms": 1200, "cast": ["Lighthouse"], "sound": "Opening: one held piano note over a low drone",
+        {"name": "Last light", "kind": "gemini_image", "beats": 5, "motion": "push_in", "enter": "fade", "fade_ms": 1200, "cast": ["Lighthouse"], "sound": "Opening: one held piano note over a low drone", "credit": "Directed by\nIda Berg",
          "prompt": "Very wide, from the water: Lighthouse small against a huge evening sky, one window lit. Blue hour, the last orange line on the horizon."},
-        {"name": "Name of the film", "kind": "title_card", "beats": 4, "look": "soft", "headline": "Ida's Answer", "enter": "fade", "fade_ms": 900},
+        {"name": "Name of the film", "kind": "title_card", "beats": 4, "look": "gold", "headline": "Ida's Answer", "enter": "fade", "fade_ms": 900},
         {"name": "The find", "kind": "gemini_veo", "beats": 5, "enter": "cut", "cast": ["Ida", "Bottle"],
          "prompt": "Medium shot from knee height on a stony beach: Ida bends down, pulls Bottle out of the seaweed and holds it against the light. Cold morning sun from the left. The camera stands still. Small waves on pebbles, a gull far away."},
         {"name": "The letter", "kind": "gemini_veo", "beats": 6, "enter": "cut", "cast": ["Ida", "Bottle"], "dialogue": "Ida: \"Is anybody there?\" That's all it says.", "say": "She had not spoken for days.",
@@ -285,6 +285,8 @@ def test_a_story_from_one_sentence(b):
     assert abs(sum(s["duration_ms"] for s in p["shots"]) - 30_000) < 100 and "7 shots, 0:30 long, cinematic" in said
     letter = p["shots"][3]
     assert letter["cast"] == ["Ida", "Bottle"] and letter["dialogue"] == "Ida: “Is anybody there?” That’s all it says." and p["shots"][1]["headline"] == "Ida’s Answer"
+    assert (p["shots"][1]["kind"], p["shots"][1]["template"]) == ("baku_3d", "gold")
+    assert [l["text"] for l in p["layers"]] == ["Directed by", "Ida Berg"]
     assert not [a for a in p["audio_clips"] if a["track"] == "voice"], "The narrator talks over the dialogue"
     # 5 + 5 + 5 + 7 seconds of film, 2 pictures, 4 first frames, 3 pictures of the cast and the music.
     assert said.rstrip().endswith("Making it costs about $1.91."), said

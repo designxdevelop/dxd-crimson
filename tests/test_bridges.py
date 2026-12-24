@@ -483,7 +483,10 @@ class BakuBridgeTest(TempDir):
         self.addCleanup(self.close)
 
     def ba(self, *args, code=0):
-        run = subprocess.run([BA, "--session", self.session, *args], capture_output=True, text=True, timeout=300)
+        for _ in range(3):  # Baku refuses about one render in thirty for no reason, and Crimson asks again too.
+            run = subprocess.run([BA, "--session", self.session, *args], capture_output=True, text=True, timeout=300)
+            if "render base differs" not in run.stdout + run.stderr:
+                break
         self.assertEqual(run.returncode, code, run.stdout[-2000:] + run.stderr[-2000:])
         return json.loads(run.stderr if code else run.stdout)
 
@@ -538,6 +541,23 @@ class BakuBridgeTest(TempDir):
                     png = str(self.tmp / "gate.png")
                     self.ba("render.frame", "--frame", "12", "--path", png, "--attach", "none")
                     self.assertPicture(png, (320, 180))
+
+    def test_every_film_title_can_be_made(self):
+        """Each one small, once wide with a second line and once tall with a long name."""
+        shutil.copyfile(BRIDGES / "baku" / "stage.js", self.tmp / "stage.js")
+        for look in sorted((BRIDGES / "baku" / "titles").glob("*.js")):
+            for size, words in (((320, 180), ("Deep", "A film by Ida")), ((180, 320), ("The Answer to Everything", ""))):
+                with self.subTest(look.stem, size=size):
+                    params = {**LOOK, "headline": words[0], "subheadline": words[1], "image_path": "", "width": size[0], "height": size[1],
+                              "fps": 24, "frames": 96, "samples": 4, "draft": True, "clip": None, "kit": str(BRIDGES / "baku")}
+                    name = f"{look.stem}-{size[0]}"
+                    script = self.write(f"{name}.js", f"const PARAMS = {json.dumps(params)};\n" + look.read_text())
+                    self.ba("session.reset", "--width", str(size[0]), "--height", str(size[1]), "--fps", "24", "--samples", "4")
+                    result = self.ba("script.run", "--path", script)["result"]
+                    self.assertEqual((result["frames"], result["camera"]), (96, "Camera"), result)
+                    png = str(self.tmp / f"{name}.png")
+                    self.ba("render.frame", "--frame", "60", "--path", png, "--attach", "none")
+                    self.assertPicture(png, size)
 
 
 class SourceTest(unittest.TestCase):

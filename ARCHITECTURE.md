@@ -136,7 +136,7 @@ The style, or else the tempo of the music, also says how hard pictures push. Pag
 ### `kind`, what a clip is
 
 - `website`: real pages with optional [selector targets and scroll timing](docs/website-motion.md). `prompt` is the address. `camera_motion` is `static`, `fly`, or `wall` with several addresses; anything else scrolls
-- `title_card`: type. `template` is `title_card` (still), `soft`, `slam`, `stack`, `rows` or `quote`; `title_accent`, `slam_accent` and so on put the brand's color behind it. A logo in `image_path` makes it an end card
+- `title_card`: type. `template` is `title_card` (still), `soft`, `slam`, `stack`, `rows` or `quote`; `title_accent`, `slam_accent` and so on put the brand's color behind it. A logo in `image_path` makes it an end card. With `gold`, `molten` or `fog` it is a cinematic title: a scene in `bridges/baku/titles`, saved as `baku_3d`
 - `baku_3d`: Baku, with `bridges/baku/<template>.js` or a script of your own in `script_path`. The template `world` has no file: every world is a program of its own, see [Worlds](#worlds)
 - `blender_3d`: Blender, with `bridges/blender/render_scene.py` or your own `blend_path`
 - `gemini_image`: a generated still from the selected provider with a camera move (`zoom_in`, `zoom_out`, `pan_left`, `pan_right`, `static`)

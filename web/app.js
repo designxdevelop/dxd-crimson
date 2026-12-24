@@ -3,7 +3,7 @@
 const DEFAULT_MODEL = ''; // Use the project's Director route unless a one-time CLI model is supplied.
 const KIND_CODE = { website: 'WEBSITE', gemini_image: 'IMAGE', gemini_veo: 'VIDEO', baku_3d: 'BAKU', blender_3d: 'BLENDER', title_card: 'TITLE', media: 'MEDIA' };
 const TEMPLATES = {
-  baku_3d: ['world', 'product_turntable', 'title_monolith', 'device_showcase'],
+  baku_3d: ['world', 'product_turntable', 'title_monolith', 'device_showcase', 'gold', 'molten', 'fog'],
   blender_3d: ['product_hero', 'title_card', 'image_card_3d'],
   title_card: ['title_card', 'title_accent', ...['soft', 'slam', 'stack', 'rows', 'quote'].flatMap((look) => [look, `${look}_accent`])],
 };
