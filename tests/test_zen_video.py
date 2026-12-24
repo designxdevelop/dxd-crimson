@@ -8,7 +8,7 @@ import base64
 import json
 import os
 from pathlib import Path
-import shlex
+from stand_in import clean_env, stand_in
 import shutil
 import subprocess
 import sys
@@ -154,30 +154,27 @@ test "offline paid video transport fixture" {
 
 def main():
     blood = shutil.which("blood") or str(Path.home() / ".blood" / "bin" / "blood")
-    with tempfile.TemporaryDirectory(prefix="crimson zen video ") as name:
+    with tempfile.TemporaryDirectory(prefix="crimson-zen-video-") as name:
         work = Path(name).resolve()
         for part in ("src", "native", "fonts"):
             shutil.copytree(ROOT / part, work / part)
         for part in ("package.blood", "package.lock"):
             shutil.copyfile(ROOT / part, work / part)
-        path = work / "curl-double"
-        args = [sys.executable, str(Path(__file__).resolve()), "--mock", str(work)]
-        path.write_text("#!/bin/sh\nexec " + shlex.join(args) + ' "$@"\n')
-        path.chmod(0o700)
+        path = stand_in(work, "curl", __file__, "--mock", work)
         providers = work / "src/providers.blood"
         src = providers.read_text()
         if src.count("std.sys.command(curl_bin())") != 1:
             raise RuntimeError("Provider command changed. No test will be run until the mock is updated.")
-        providers.write_text(src.replace("curl_bin()", json.dumps(str(path))))
+        providers.write_text(src.replace("curl_bin()", json.dumps(path.as_posix())))
         doctor = work / "src/doctor.blood"
         doctor.write_text(doctor.read_text().replace('"/usr/bin/security"', '"/usr/bin/false"'))
-        (work / "src/zen_video_fixture_tests.blood").write_text(TEST.replace("__DIR__", json.dumps(str(work))))
+        (work / "src/zen_video_fixture_tests.blood").write_text(TEST.replace("__DIR__", json.dumps(work.as_posix())))
         (work / "input.png").write_bytes(PNG)
         (work / "movie.bin").write_bytes(VIDEO)
-        env = {k: v for k, v in os.environ.items() if k in ("HOME", "PATH", "TMPDIR", "BLOOD_HOME", "BLOOD_TOOLCHAIN", "BLOOD_CC", "CRIMSON_CLANG", "DEVELOPER_DIR")}
+        env = clean_env()
         env.update(OPENCODE_API_KEY=KEY, CRIMSON_HOME=str(work))
         run = subprocess.run([blood, "test", "-k", "offline paid video transport fixture", "--timeout", "90"],
-                             cwd=work, env=env, capture_output=True, text=True, timeout=180)
+                             cwd=work, env=env, capture_output=True, text=True, timeout=600)
         if (work / "failure").exists():
             raise AssertionError((work / "failure").read_text())
         if run.returncode:

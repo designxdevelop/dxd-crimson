@@ -2,11 +2,14 @@
 """Sits in front of Crimson's window on Linux, on a display of its own, with a keyboard: a new size while nobody touches it, the
 picture, the clock and a split after a pause, and what is left when it ends. Needs Xvfb, xdotool and ffmpeg:
 
-    python3 tests/test_window.py [program] [folder for the pictures]
+    python3 tests/test_window.py [program] [folder for the pictures] [--wayland]
+
+For Wayland, Sway runs on that same private display. Only the test driver sees X11.
 """
 import json
 import os
 from pathlib import Path
+from stand_in import install_claude
 import random
 import re
 import signal
@@ -18,6 +21,7 @@ import time
 PROGRAM = Path(sys.argv[1] if len(sys.argv) > 1 else "bin/crimson").resolve()
 OUT = Path(sys.argv[2] if len(sys.argv) > 2 else "out").resolve()
 FPS, FRAMES, BITS = 30, 900, 10
+WAYLAND = "--wayland" in sys.argv[3:]
 
 
 def run(*args, data=None):
@@ -38,10 +42,18 @@ class Window:
     def __init__(self, home, project, wait=6, **more):
         env = {**os.environ, "HOME": str(home), "CRIMSON_HOME": str(home),
                "PATH": str(home) + os.pathsep + os.environ["PATH"], **more}
+        if WAYLAND:
+            env.pop("DISPLAY")
         self.log = open(OUT / "app.log", "w")
         self.app = subprocess.Popen([PROGRAM, "app", project], env=env, stdout=self.log, stderr=self.log)
-        self.id = run("xdotool", "search", "--sync", "--onlyvisible", "--pid", str(self.app.pid)).split()[-1].decode()
-        run("xdotool", "mousemove", "5", "5", "windowfocus", "--sync", self.id)
+        target = ["--maxdepth", "1", "--name", ""] if WAYLAND else ["--pid", str(self.app.pid)]
+        try:
+            self.id = run("xdotool", "search", "--sync", "--onlyvisible", *target).split()[-1].decode()
+            run("xdotool", "mousemove", "5", "5", "windowfocus", "--sync", self.id)
+        except Exception:
+            self.app.kill()
+            self.app.wait()
+            raise
         self.file = home / "projects" / project / "project.json"
         time.sleep(wait)  # it looks for its tools, and draws the filmstrip
 
@@ -124,6 +136,21 @@ def check_edits(win):
     print("Multiple clips duplicated and undone. Right click opened the clip menu and Escape closed it.")
 
 
+def check_agent(win, home):
+    """Select a clip, then open it with the local Claude Code stand-in."""
+    run("xdotool", "mousemove", "--window", win.id, "400", "750", "click", "1")
+    time.sleep(.4)
+    win.look("selected")
+    run("xdotool", "mousemove", "--window", win.id, "1352", "233", "click", "1")
+    opened = home / "agent.json"
+    until = time.monotonic() + 6
+    while not opened.exists() and time.monotonic() < until:
+        time.sleep(.1)
+    assert opened.exists() and json.loads(opened.read_text()) == "Film: A", "wrong clip or no Claude window"
+    win.keys("Home")
+    print("The Claude Code button passed the selected clip and project to a local stand-in.")
+
+
 def check_pauses(win):
     """What the viewer shows after a pause is where a split falls."""
     random.seed(7)
@@ -177,17 +204,34 @@ def check_leftovers(home):
 
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
-    os.environ["DISPLAY"] = ":93"
     os.environ.pop("WAYLAND_DISPLAY", None)
-    screen = subprocess.Popen(["Xvfb", ":93", "-screen", "0", "1600x1000x24", "-nolisten", "tcp"], stderr=subprocess.DEVNULL)
-    time.sleep(1)
-    win = None
+    screen = subprocess.Popen(["Xvfb", "-displayfd", "1", "-screen", "0", "1600x1000x24", "-nolisten", "tcp"],
+                              stdout=subprocess.PIPE)
+    win = sway = None
     with tempfile.TemporaryDirectory() as home:
         try:
             home = Path(home)
+            display = screen.stdout.readline().strip()
+            assert display.isdigit(), "Xvfb could not open a display"
+            os.environ["DISPLAY"] = ":" + display.decode()
+            if WAYLAND:
+                os.environ["XDG_RUNTIME_DIR"] = str(home)
+                config = home / "sway.conf"
+                config.write_text("output * mode 1440x900\ndefault_border none\nxwayland disable\n")
+                sway = subprocess.Popen(["sway", "-c", config], env=dict(os.environ, WLR_BACKENDS="x11",
+                                        WLR_RENDERER="pixman", WLR_X11_OUTPUTS="1", WLR_LIBINPUT_NO_DEVICES="1"))
+                for _ in range(100):
+                    sockets = [f for f in home.glob("wayland-*") if f.is_socket()]
+                    if sockets or sway.poll() is not None:
+                        break
+                    time.sleep(.1)
+                assert sockets, "Sway could not open its display"
+                os.environ["WAYLAND_DISPLAY"] = sockets[0].name
             # Keep the entire header in the pixel comparison. A live setup download
             # would move the progress bar between captures even at a stable size.
             (home / "curl").symlink_to("/bin/false")
+            install_claude(home)
+            os.environ["TERMINAL"] = str(home / "kitty")
             folder = home / "projects" / "film"
             folder.mkdir(parents=True)
             make_film(home / "film.mp4")
@@ -200,6 +244,7 @@ def main():
             assert win.picture(win.look("start")) == 0, "the viewer does not show the film"
             check_sizes(win)
             check_edits(win)
+            check_agent(win, home)
             check_pauses(win)
             check_signal(win)
             check_leftovers(home)
@@ -207,7 +252,11 @@ def main():
             if win:
                 win.app.kill()
                 win.app.wait()
+            if sway:
+                sway.terminate()
+                sway.wait(timeout=10)
             screen.terminate()
+            screen.wait(timeout=10)
 
 
 if __name__ == "__main__":

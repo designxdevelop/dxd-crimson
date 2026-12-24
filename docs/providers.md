@@ -1,8 +1,8 @@
 # Models, providers and Director
 
-Add keys in **Settings**, then open **Models** to pick a provider and model for each task. Choose **Save** to keep the choices in this project. On Mac, **Default models** on the home screen sets the starting choices for new projects. You can also check **Also use these models for new projects** while saving an existing project’s choices. Where a choice has no key, a new project takes a connected service that can do the same, so there is nothing to choose before the first video.
+Add keys in **Settings**, then open **Models** to pick a provider and model for each task. Choose **Save** to keep the choices in this project. In the desktop app, **Default models** on the home screen sets the starting choices for new projects. You can also check **Also use these models for new projects** while saving an existing project’s choices. Where a choice has no key, a new project takes a connected service that can do the same, so there is nothing to choose before the first video.
 
-The Mac app saves credentials separately in Keychain. An environment variable for that provider takes precedence over a saved key.
+The desktop app stores credentials in the macOS Keychain, Windows Credential Manager or the Linux desktop keyring. If the Linux keyring is unavailable, Crimson uses an owner-only file. An environment variable for that provider takes precedence over a saved key.
 
 | Planner | Environment variable | Default model | Automatic Director |
 | --- | --- | --- | --- |
@@ -11,11 +11,11 @@ The Mac app saves credentials separately in Keychain. An environment variable fo
 | Anthropic | `ANTHROPIC_API_KEY` | `claude-sonnet-5-6` | Built in |
 | OpenCode Zen | `OPENCODE_API_KEY` | `gpt-5.4-mini` | Built in |
 
-Gemini also accepts `GOOGLE_API_KEY`. Zen checks `OPENCODE_API_KEY`, `OPENCODE_ZEN_API_KEY` and `ZEN_API_KEY` in that order before Keychain. Use the plain ID for a built-in model, such as `gpt-5.4-mini`, `claude-sonnet-5-6` or `gemini-4-neon`. A Zen key lets Crimson call [OpenCode Console](https://opencode.ai/docs/console/models/) directly, including Google models, without separate vendor keys.
+Gemini also accepts `GOOGLE_API_KEY`. Zen checks `OPENCODE_API_KEY`, `OPENCODE_ZEN_API_KEY` and `ZEN_API_KEY` in that order before the saved key. Use the plain ID for a built-in model, such as `gpt-5.4-mini`, `claude-sonnet-5-6` or `gemini-4-neon`. A Zen key lets Crimson call [OpenCode Console](https://opencode.ai/docs/console/models/) directly, including Google models, without separate vendor keys.
 
 ## Check model access
 
-Opening the Mac model picker automatically checks **only linked Zen**. Other providers and Web Studio refresh on demand. Use **Refresh models** for all linked accounts. A catalog request sends the provider its credential and requests available model IDs. It sends no project data and starts no generation. Built-in choices and manual IDs remain available if a refresh fails.
+Opening the desktop model picker automatically checks **only linked Zen**. Other providers and Web Studio refresh on demand. Use **Refresh models** for all linked accounts. A catalog request sends the provider its credential and requests available model IDs. It sends no project data and starts no generation. Built-in choices and manual IDs remain available if a refresh fails.
 
 Use `crimson providers --json` to check for local credentials, `crimson models --provider zen` to test one account’s catalog access, or `crimson models` for every linked provider. Zen returns [models available to the key’s workspace](https://opencode.ai/docs/console/api/models/). The `models` array contains all compatible IDs. The `images`, `videos`, `voices` and `captions` arrays identify media choices.
 
@@ -87,7 +87,7 @@ An effect takes about ten seconds and lasts up to thirty. It counts toward the l
 
 **Offline subtitles** work with no key. In Motion, choose **Text → Import SRT or VTT…**. To send the visible captions to Resolve, choose **Export → Captions & timeline files → Export SRT**, then import that file into the Resolve timeline.
 
-**Paid transcription** uses the latest exported MP4 or MOV. On Mac, export the video with sound, open **Captions & timeline files** in Export and choose **Send audio to Zen & transcribe**. Check **Add editable captions to Motion** if you want to edit the cues in the project. Otherwise the result remains a separate SRT file.
+**Paid transcription** uses the latest exported MP4 or MOV. In the desktop app, export the video with sound, open **Captions & timeline files** in Export and choose **Send audio to Zen & transcribe**. Check **Add editable captions to Motion** if you want to edit the cues in the project. Otherwise the result remains a separate SRT file.
 
 The CLI supports the same workflow for a project named `launch`. Choose the command that matches your source.
 
@@ -101,7 +101,7 @@ The first command imports a UTF-8 SRT up to 2 MiB. The second starts paid transc
 
 Choose `whisper-large-v3-turbo` or `whisper-large-v3` with `crimson provider launch --caption-model MODEL`. Crimson uses the returned segment or word times and refuses an untimed transcript.
 
-FFmpeg extracts the first mixed audio track to a private, temporary 16 kHz mono AAC file. Crimson checks for silence and [Zen’s 25 MiB multipart request limit](https://opencode.ai/docs/console/api/inference/) before sending the audio. Video frames, chapters and source filenames stay on your Mac. Listen for any private background conversation before sending the mix, and re-export after editing so the timings match.
+FFmpeg extracts the first mixed audio track to a private, temporary 16 kHz mono AAC file. Crimson checks for silence and [Zen’s 25 MiB multipart request limit](https://opencode.ai/docs/console/api/inference/) before sending the audio. Video frames, chapters and source filenames stay on your computer. Listen for any private background conversation before sending the mix, and re-export after editing so the timings match.
 
 ## Plan and direct
 

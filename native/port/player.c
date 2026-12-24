@@ -26,7 +26,7 @@ extern uint64_t blood_linux_image(uint64_t host, uint64_t image, const uint8_t *
 #define REPLY (1uLL << 39)
 #define QUIT (1uLL << 42)
 
-enum { MOVING = 1280, STILL = 1920, REST = 100 }; // the longest side of a picture, and the ms until the good one
+enum { MOVING = 1280, STILL = 1920, REST = 100, REVERSE_BATCH = 18 }; // the longest side of a picture, and the ms until the good one
 typedef struct { atomic_int refs; Doc doc; const J *clips, *layers; int w, h; double fps; int64_t frames; Mix *mix; } Edit;
 
 typedef struct { uint8_t *px; int w, h; } Shot;
@@ -225,18 +225,21 @@ static Shot draw(Own own[2], const Edit *e, int64_t frame, int way, double rate)
     const J *before, *clip = clip_at(e, frame, &before, &begin), *motion = motion_of(clip), *next = way < 0 ? before : clip ? clip->next : NULL;
     if (!clip) return (Shot){ 0 };
     const char *path = clip_path(clip);
-    bool back = runs_back(clip, way);
+    // A backward seek at rest needs one picture, not the whole reverse-playback buffer.
+    bool back = rate != 0 && runs_back(clip, way);
     double len = num(get(clip, "len"), 0), local = ((double)frame - begin) * ms, fade = num(get(clip, "fade_ms"), 0);
     Reader *r = reader_for(own, path, source_time(clip, motion, local, false), back, NULL);
-    Take takes[2] = { { r, clip, back ? 12 : 0 }, { NULL, before, before && runs_back(before, way) ? 12 : 0 } };
+    Take takes[2] = { { r, clip, back ? 12 : 0 }, { NULL, before, rate != 0 && before && runs_back(before, way) ? 12 : 0 } };
     if (before && local < fade) takes[1].r = reader_for(own, clip_path(before), source_time(before, motion_of(before), past_end(before, local), true), takes[1].back, r);
     Shot s = shot_new(e, MOVING);
     screen_picture(takes, e->layers, s.w, s.h, local, (double)frame * ms, s.px);
+    if (rate == 0) return s;
     // Backwards, the clip before shows as soon as this one begins to fade.
     double left = way < 0 ? local - fade : len * ms - local, end = source_time(clip, motion, way < 0 ? 0 : (len - 1) * ms, false), first = reader_first(r);
-    if (back && first > end + .001) prepare(path, first - .0015, WINDOW); // see EARLY in media.c
+    // A pause can arrive while reader_for waits on this batch. Keep it short even on a 10-bit file.
+    if (back && first > end + .001) prepare(path, first - .0015, REVERSE_BATCH); // see EARLY in media.c
     else if (next && left >= 0 && left < 1500 * fmax(1, fabs(rate)))
-        prepare(clip_path(next), way < 0 ? source_time(next, motion_of(next), past_end(next, fade - ms), true) : source_time(next, motion_of(next), 0, false), runs_back(next, way) ? WINDOW : 0);
+        prepare(clip_path(next), way < 0 ? source_time(next, motion_of(next), past_end(next, fade - ms), true) : source_time(next, motion_of(next), 0, false), runs_back(next, way) ? REVERSE_BATCH : 0);
     return s;
 }
 static void show(Shot s) { // with the lock held
@@ -411,6 +414,10 @@ uint64_t crimson_av_pull(void) {
     lock(g_lock);
     uint64_t flags = (g_rate != 0 ? PLAYING : 0) | (g_ended ? ENDED : 0);
     uint64_t frame = g_edit ? (uint64_t)frame_of(g_edit, position()) : 0;
+    // Silent shuttle has no audio to follow. Keep its clock and a split on the visible frame
+    // while the next reverse batch decodes. The internal clock still sets the playback rate.
+    if ((g_rate < 0 || g_rate > 2) && g_shown.serial == g_serial && g_shown.frame >= 0)
+        frame = (uint64_t)g_shown.frame;
     Shot s = g_ready;
     g_ready.px = NULL;
     g_ended = false;

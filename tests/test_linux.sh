@@ -16,7 +16,7 @@ elif command -v apt-get; then
   if grep -qi ubuntu /etc/os-release; then
     sound=libasound2
     if grep -q '24.04' /etc/os-release; then sound=libasound2t64; fi
-    apt-get install -y -qq libgtk-3-0 libnss3 libgbm1 libxss1 "$sound" >/dev/null
+    apt-get install -y -qq libgtk-3-0 libnss3 libgbm1 libxss1 libsm6 libgl1 libxi6 "$sound" >/dev/null
   else apt-get install -y -qq chromium >/dev/null; fi
 elif command -v dnf; then
   dnf -y -q install --allowerasing libva unzip zstd xz curl python3 chromium libwayland-client libxkbcommon libxcb harfbuzz fontconfig freetype vulkan-loader mesa-vulkan-drivers dejavu-sans-fonts >/dev/null
@@ -45,6 +45,9 @@ fi
 printf '#!/bin/sh\nexec "%s" --no-sandbox "$@"\n' "$CHROME" > /usr/local/bin/crimson-test-chrome
 chmod +x /usr/local/bin/crimson-test-chrome
 export CRIMSON_CHROME=/usr/local/bin/crimson-test-chrome
+if grep -q 'VERSION_ID="24.04"' /etc/os-release; then
+  python3 "$HERE/ci/creative.py" "$(command -v crimson)" "$OUT"
+fi
 crimson init "Linux Reel" --id linux-reel --brief "Test" --aspect 16:9 --fps 30
 crimson render linux-reel
 VIDEO="$(find "$HOME" -path '*linux-reel/exports/*.mp4' | head -1)"

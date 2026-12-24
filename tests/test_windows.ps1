@@ -32,6 +32,7 @@ $env:LOCALAPPDATA = "$person\AppData\Local"
 $env:APPDATA = "$person\AppData\Roaming"
 $env:TEMP = $env:TMP = "$person\AppData\Local\Temp"
 New-Item -ItemType Directory $env:TEMP, $env:APPDATA -Force | Out-Null
+$python = (Get-Command python.exe).Source
 # Nothing else that the computer happens to have.
 $env:Path = "$env:SystemRoot\System32;$env:SystemRoot;$env:SystemRoot\System32\WindowsPowerShell\v1.0"
 $app = "$env:LOCALAPPDATA\Programs\Crimson"
@@ -56,6 +57,8 @@ $env:Path += ";$app\bin;$app\share\bridges\ffmpeg"
 Set-Location $person
 crimson --version
 crimson doctor
+& $python -X utf8 "$PSScriptRoot\..\ci\creative.py" "$app\bin\crimson.exe" $results
+if ($LASTEXITCODE) { throw 'Setup or 3D rendering failed' }
 crimson app --headless-render "$results\home.png"
 Assert 'the window is drawn without a screen' ((Get-Item "$results\home.png").Length -gt 20000)
 crimson init 'Windows Reel' --id windows-reel --brief Test --aspect 16:9 --fps 30

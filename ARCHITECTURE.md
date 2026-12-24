@@ -93,7 +93,7 @@ To publish a version:
 2. `./scripts/build-macos-app.sh` builds and signs `dist/Crimson.app`.
 3. `./scripts/notarize.sh` sends it to Apple with the account signed in to Xcode, waits, and staples the ticket. A few minutes.
 4. `ditto -c -k --norsrc --noextattr --noqtn --noacl --keepParent dist/Crimson.app Crimson-macOS-arm64.zip`, then attach that file to a GitHub release tagged `v<version>`. Its name must stay the same.
-5. Take the Linux and Windows archives from the build of that commit on GitHub, sign them with `CRIMSON_RELEASE_KEY=... blood run scripts/sign-release.blood -- <files>`, and attach each with its `.sig`.
+5. Follow [the platform signing steps](docs/platform-parity.md#before-publication) for Authenticode, update signatures, the Windows installer and the corresponding FFmpeg source archive. Use files from the same commit on every platform.
 
 The release key is 32 random bytes as Base64 (`openssl rand -base64 32`), made once and kept with the other keys of the company, not in this repository. The script prints its public half. That goes into the repository variable `CRIMSON_PUBLIC_KEY` on GitHub, from where the build puts it into the program. Without that variable the builds do not update themselves. `python3 tests/test_update.py` tries all of this on Linux and Windows with a key and a server of its own.
 

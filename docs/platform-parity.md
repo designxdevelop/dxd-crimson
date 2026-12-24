@@ -1,0 +1,78 @@
+# Crimson 1.0 test builds
+
+These builds are for testing. The [Crimson workflow](https://github.com/designxdevelop/dxd-crimson/actions/workflows/build.yml) keeps each build, the matching FFmpeg sources, window captures and sample exports together. Pick the same successful run for every file. Unzip the GitHub artifact once to get the installer or the tarball.
+
+| System | What to try |
+| --- | --- |
+| Mac | The [published Mac app](https://github.com/designxdevelop/dxd-crimson/releases/latest) is the last stable version. For this branch use [the Mac build steps](../README.md#build-it-yourself) on Apple silicon with macOS 15 or later. |
+| Windows x64 | Use `Crimson-Windows-Installer` for the per-user installer or extract `Crimson-Windows-x86_64` in a test folder. The installer sets up Start and the command line. The test executables are unsigned. |
+| Linux x86-64 | Extract `Crimson-Linux-x86_64.tar.gz` to a new folder and run `Crimson/bin/crimson app`. For an installed copy use the command below. |
+| Linux ARM64 | Use `Crimson-Linux-arm64.tar.gz` and the same commands. See the 3D exception below. |
+
+To install a Linux test archive for the current user, run this in the matching source checkout with the tarball in the current directory. The installer updates an existing user installation. Use the extracted program directly to leave that installation alone.
+
+```sh
+CRIMSON_ARCHIVE="$PWD/Crimson-Linux-x86_64.tar.gz" sh scripts/install.sh
+```
+
+Set `CRIMSON_HOME` to a fresh directory to try a project separately. Use **New Project**, import a clip and try the timeline while the setup bar runs. `crimson setup` resumes setup and `crimson doctor` shows what Crimson found. The [build notes](native-port.md) list CPU and graphics requirements. In particular, x64 needs x86-64-v3 with AVX2. Linux needs glibc 2.34 or newer, an appropriate Vulkan driver for the window and ARM dot product support on ARM64.
+
+## What has been exercised
+
+Each cell names the strongest check completed for that feature. **App** means a running window, **layout** an offscreen render, **media** an actual file or frame and **package** a test with the installed program. **Test** means the relevant editor or model logic ran. **Double** means an external service, agent or device was simulated. **Open** marks a check still outstanding. A successful local double says nothing about account access, billing or availability at the service.
+
+| Feature | Mac | Windows | Linux |
+| --- | --- | --- | --- |
+| New, open, recent, save, duplicate and portable projects | App | App | Test |
+| Import media, select clips, undo and redo | Test | App | App |
+| Left rail, clocks and preview bounds at 1440 × 900, 720 × 760 and 480 × 520 | Layout | App | App |
+| Clip context menu and keyboard shortcuts | Test | App | App, X11 and Wayland |
+| Multi-select, move, marquee, copy, paste and duplicate | Test | Test | Test and App |
+| Trim, slip, split, snapping, undo, fades and close gap | Test | Test | Test and App |
+| Fold layers, raise and lower a clip, trim and mute overlays | Media | Media | Media |
+| Playback, variable frame times, reverse, hold, speed and seek | Media | Media | Media |
+| Pause and split at the displayed frame, resize and SIGTERM save | Test | Test | App, X11 and Wayland |
+| Ideas, storyboard, cast, references, style and Director | Double | Test | Double |
+| Chat with the selected clip and reject changes to other clips | Double | Test | Double |
+| Claude Code button and selected clip context | Test | Test | App with double |
+| Images, AI video, voice, music and budget checks | Double | Test | Double |
+| One to four takes, keep old files, switch takes and retry | Double | Test | Double |
+| Sound effects through Codex | Double | Test | Double |
+| Motion rows, graph, easing, keyframes, grouping and transforms | Test | Test | Test |
+| Editor and compositor numeric agreement | 42,242 checks | Open | 42,242 checks |
+| Text by character, word and line, parents, four matte modes and shutter blur | Media | Media | Media |
+| Website motion, title cards, camera crop and reframing | Media | Media | Media |
+| Baku worlds, 3D film titles and Blender scenes | Media | Open | Media on x64 |
+| Title sequences, credits and world recovery after interruption | Double | Test | Double |
+| Screen and window recording, countdown, stop and discard | Double | Media | Media on X11 |
+| Microphone and computer sound from physical devices | Open | Open | Open |
+| Words, timed transcript, delete a quote, shorten pauses and caption | Open | Media | Media |
+| SRT, timed captions and transcription request checks | Test | Test | Test |
+| Voiceover, effects, music ducking and overlapping film sound | Media | Media | Media |
+| 4K, SDR, PQ, HLG, H.264, HEVC, ProRes and alpha export | Media | Media | Media |
+| Batch export, copy to folder, contact sheets and timeline files | Media | Test | Media |
+| Resolve import, sync and delivery | Double | Test | Double |
+| Web Studio, preview, range requests and media validation | Media | Media | Media |
+| Command line and MCP tools | Media | Test | Package |
+| Model selection, saved settings and provider errors | Double | Test | Double |
+| Setup, progress, checksum rejection and resumed downloads | Test | Test | Package |
+| Updating the running command and MCP server, rejecting invalid updates | Test | Package | Package |
+| Installer and removal | Open | Open | Package |
+
+The checks live in [the build workflow](../.github/workflows/build.yml), [the Mac suite](../ci/mac.py), [the player harness](../ci/player/run.sh) and [tests](../tests). `blood test` covers shared editor state and platform-specific branches. The Motion comparisons use the same [editor cases](../tests/test_motion_parity.js) on all three desktops. Frame tests decode the exported files. Service tests use local stand-ins and synthetic credentials. No live generation is required.
+
+## Where systems differ
+
+- **Linux coverage.** The x86-64 package is tested on Arch, Debian 12 and 13, Fedora, openSUSE Tumbleweed and Ubuntu 22.04 and 24.04. The desktop checks use X11 and Sway. The architecture and driver requirements above still apply. A terminal and MCP work without the Vulkan window.
+- **Intel laptop.** The x86-64 package sustained 29.95 fps for 1080p30 HEVC Main 10 PQ with VA-API on Iris Plus under Omarchy and Hyprland. All 122 consecutive frames appeared. The software fallback sustained 29.9 fps. The native 557 × 722 window showed the clocks and all 14 tools, including Words and Style. Measuring display calibration or physical audio needs separate testing.
+- **Linux ARM64.** The pinned Baku release has no native Linux ARM64 download. Install your distribution's Blender or point `BLENDER_BIN` at it. For a Baku world or film title, render on a supported machine and import the movie. Setup explains this limit. It still gets Chrome, Python and Words where needed.
+- **Recording.** The [recording guide](recording.md#linux-and-windows) covers cursor capture, window occlusion, audio and permissions. Wayland uses PipeWire and the desktop portal. Its picker controls what can be shared. Global click highlighting is unavailable there. For an editable pointer use Motion. On Linux computer sound includes Crimson, so mute playback when recording. Windows and Linux use the editor's stop and discard controls.
+- **Words.** Apple Speech remains the first choice on macOS 26 and later. If its language assets are unavailable, Crimson uses the local Whisper listener used by the other desktops. Whisper downloads the base model once. Timing and supported languages can vary. Optional provider transcription is separate.
+- **Editing.** Use Ctrl and Alt in place of Command and Option. Motion and export sheets use the browser on Windows and Linux. Fonts installed on only one computer can change the appearance of text. Install matching fonts to move a project between systems.
+- **External programs.** Claude Code and Codex require separate installations and accounts. The Claude button appears when Crimson finds the executable. On Linux it also needs a terminal. Resolve needs its local scripting interface. Without it, export the FCPXML or EDL and import it by hand. A finished movie includes overlays the timeline file cannot represent.
+
+## Before publication
+
+The Windows owner applies Authenticode to `Crimson.exe` and `bin/crimson.exe` after icon and version stamping, rebuilds the ZIP and the installer from those signed files, then signs `Crimson-Windows-x86_64-Setup.exe`. The release owner signs the final Windows ZIP and both Linux tarballs with [the update signer](../scripts/sign-release.blood) and distributes each matching `.sig`. The Mac app follows the existing Developer ID and notarization process.
+
+Keep signing material outside the repository. Include `Crimson-FFmpeg-sources.tar.gz` and the [FFmpeg license and build notes](../bridges/ffmpeg/README.md) with the release. Verify the final signed files, test an upgrade and get approval before publishing.

@@ -71,6 +71,12 @@ Remove-Item -Recurse -Force $person -ErrorAction SilentlyContinue
 $videos = (New-Item -ItemType Directory "$person\Videos\Crimson").FullName
 $env:LOCALAPPDATA = "$person\AppData\Local"
 $env:CRIMSON_HOME = $videos
+if ((Test-Path "$env:USERPROFILE\.local\bin\claude.exe") -or (Test-Path "$env:USERPROFILE\.claude\local\claude.exe")) {
+  throw 'Run this test on a clean runner without Claude Code'
+}
+python -X utf8 "$PSScriptRoot\stand_in.py" --install $person
+if ($LASTEXITCODE) { throw 'The local Claude stand-in could not be built' }
+$env:Path = "$person;$env:Path"
 $harvest = "$videos\Ernte im März.crimson"
 
 Start-Crimson
@@ -116,6 +122,11 @@ Wait-For 'right-click opens the clip menu' { Find 'Put on top of the video' }
 Save-Screen clip-menu
 Send '{ESC}'
 Wait-For 'Escape closes the clip menu' { !(Find 'Put on top of the video') }
+Push 'Claude Code'
+Wait-For 'Claude received the selected clip and its workspace' {
+  (Test-Path "$person\agent.json") -and (Get-Content -Raw "$person\agent.json" | ConvertFrom-Json) -eq 'Ernte im März: Äpfel'
+}
+Wait-For 'the test terminal closed' { (Get-Front) -eq 'Ernte im März - Crimson' }
 
 Send '^+s'
 Wait-Dialog 'Duplicate Project As'
