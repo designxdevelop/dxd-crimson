@@ -398,10 +398,10 @@ TEMPLATES = {"product_hero": product_hero, "title_card": title_card, "image_card
 # ---------- render ----------
 
 def find_ffmpeg():
-    path = shutil.which("ffmpeg") or next(
+    path = os.environ.get("FFMPEG_BIN") or shutil.which("ffmpeg") or next(
         (p for p in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg") if os.access(p, os.X_OK)), None)
     if not path:
-        raise RuntimeError("ffmpeg not found: MP4 output needs it (brew install ffmpeg)")
+        raise RuntimeError("ffmpeg not found: set FFMPEG_BIN to one")
     return path
 
 

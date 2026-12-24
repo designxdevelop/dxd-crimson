@@ -301,7 +301,7 @@ class Chrome:
     def __init__(self):
         binary = os.environ.get("CRIMSON_CHROME") or next((c for c in CHROMES if os.path.exists(c)), None)
         if not binary:
-            raise Problem("Google Chrome is not installed. Crimson films websites with it: https://www.google.com/chrome")
+            raise Problem("There is no browser to film with. Set CRIMSON_CHROME to one.")
         self.profile = tempfile.mkdtemp(prefix="crimson-web-")
         flags = [
             "--headless=new", "--remote-debugging-pipe", "--user-data-dir=" + self.profile, "--no-first-run",

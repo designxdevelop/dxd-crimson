@@ -24,5 +24,10 @@ if [[ "$(uname)" == Darwin && ! bridges/speech/listen -nt bridges/speech/listen.
   swiftc -O -parse-as-library -target arm64-apple-macos15.0 bridges/speech/listen.swift -o bridges/speech/listen
 fi
 
+if [[ "$(uname)" == Darwin && ! -x bridges/ffmpeg/ffprobe ]]; then
+  echo "==> Building FFmpeg -> bridges/ffmpeg (a few minutes, once)..."
+  ./scripts/build-ffmpeg.sh
+fi
+
 echo "==> Built: ${ROOT}/bin/crimson"
 ./bin/crimson --version
