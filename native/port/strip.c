@@ -227,7 +227,9 @@ static void draw_film(Sheet *s, Source *of, Box r, double aspect, double in_ms, 
     }
 }
 
-static void draw_wave(Sheet *s, Source *of, Box r, uint32_t rgb, double gain, double in_ms, double px_ms, double view) {
+static void draw_wave(Sheet *s, Source *of, Box r, const J *it, double in_ms, double px_ms, double view) {
+    uint32_t rgb = (uint32_t)num(get(it, "ink"), 0);
+    double gain = num(get(it, "gain"), 1), in = num(get(it, "fade_in"), 0), out = num(get(it, "fade_out"), 0);
     if (!of->heard) want((Job){ .kind = WAVE, .of = of });
     const uint8_t color[4] = { (uint8_t)(rgb >> 16), (uint8_t)(rgb >> 8), (uint8_t)rgb, 255 };
     double k = s->k, half = r.h / 2 - 2, mid = r.y + r.h / 2;
@@ -236,7 +238,10 @@ static void draw_wave(Sheet *s, Source *of, Box r, uint32_t rgb, double gain, do
         int64_t a = (int64_t)((in_ms + x / px_ms) / 10), z = (int64_t)((in_ms + (x + 2) / px_ms) / 10);
         int top = 0;
         for (int64_t i = a < 0 ? 0 : a; (i < z || i == a) && i < (int64_t)of->have; i++) if (of->top[i] > top) top = of->top[i];
-        double h = fmax(.5, half * fmin(1, sqrt(top / 255.) * gain)); // square root: quiet speech stays visible
+        double h = half * fmin(1, sqrt(top / 255.) * gain); // square root: quiet speech stays visible
+        if (in > 0) h *= fmin(1, x / in);
+        if (out > 0) h *= fmin(1, (r.w - x) / out);
+        h = fmax(.5, h);
         double x0 = (r.x + x) * k, x1 = x0 + 1.25 * k, y0 = (mid - h) * k, y1 = (mid + h) * k;
         for (int py = (int)fmax(0, floor(y0)); py < y1 && py < s->h; py++) for (int px = (int)fmax(0, floor(x0)); px < x1 && px < s->w; px++)
             ink(s->px + ((size_t)py * (size_t)s->w + (size_t)px) * 4, color, (float)((fmin(px + 1, x1) - fmax(px, x0)) * (fmin(py + 1, y1) - fmax(py, y0))));
@@ -270,7 +275,7 @@ static void draw_item(Sheet *s, uint8_t *behind, const J *it, double view) {
     Box media = { r.x, r.y + top, r.w, r.h - top };
     if (of && media.h > 0) {
         const J *wave = get(it, "wave");
-        if (wave && wave->type == J_TRUE) draw_wave(s, of, media, (uint32_t)num(get(it, "ink"), 0), num(get(it, "gain"), 1), in_ms, px_ms, view);
+        if (wave && wave->type == J_TRUE) draw_wave(s, of, media, it, in_ms, px_ms, view);
         else draw_film(s, of, media, num(get(it, "aspect"), 1), in_ms, px_ms, view);
     }
     for (int y = y0; y < y1; y++) {

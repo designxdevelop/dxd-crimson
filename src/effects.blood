@@ -19,25 +19,55 @@ pub fn set_sound_seconds(mut c: AudioClip, text: str) fails { CrimsonError } {
     c.ask_ms = std.f64.round(secs * 1000.0).to_u64()
 }
 
-/// Three requests to `codex app-server`, one line each way. The second answer names the thread the third one needs.
-/// It prints the answer that matters. codex may be a script for the node next to it, which the Dock's PATH lacks.
-priv const ASK_CODEX: str = r#"
-export PATH="${1:h}:$PATH"
-coproc "$1" app-server 2>/dev/null
-server=$!
-trap 'kill $server 2>/dev/null' EXIT INT TERM
-print -rp -- '{"id":1,"method":"initialize","params":{"clientInfo":{"name":"crimson","title":"Crimson","version":"1"},"capabilities":{"experimentalApi":true}}}'
-print -rp -- '{"method":"initialized"}'
-print -rp -- '{"id":2,"method":"thread/start","params":{"ephemeral":true,"sandbox":"read-only","approvalPolicy":"never"}}'
-while IFS= read -rp line; do
-  case $line in
-    '{"id":2,"result":{"thread":{"id":"'*) line=${line#*'"thread":{"id":"'}
-      print -rp -- '{"id":3,"method":"mcpServer/tool/call","params":{"threadId":"'${line%%\"*}'","server":"codex_apps","tool":"sound.generate_audio","arguments":'$2'}}' ;;
-    '{"error":'*|'{"id":1,"error"'*|'{"id":2,'*|'{"id":3,'*) print -r -- $line; exit 0 ;;
-  esac
-done
-exit 1
-"#
+/// The app server sends JSON lines, including notifications between replies. Keep the thread ephemeral.
+priv fn ask_sound(codex: str, request: str) -> str needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let cmd = std.sys.command(codex)
+    std.sys.arg(mut cmd, "app-server")
+    // A script installed by npm needs the node executable next to it, even when launched from the Dock.
+    if !(std.os.target() is .Windows) {
+        let env: Vec<str> = []
+        for (key, value) in std.sys.Env.vars() {
+            env.push(if key == "PATH" { "PATH=${std.path.parent(codex) ?? "/usr/local/bin"}:$value" } else { "$key=$value" })
+        }
+        cmd.env = .Some(env)
+    }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })?
+    defer { child.abort() }
+    let init = r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"crimson","title":"Crimson","version":"1"},"capabilities":{"experimentalApi":true}}}"#
+    let ready = r#"{"method":"initialized"}"#
+    let start = r#"{"id":2,"method":"thread/start","params":{"ephemeral":true,"sandbox":"read-only","approvalPolicy":"never"}}"#
+    child.write_all(std.bytes.of_str("$init\n$ready\n$start\n"))?
+    let until = std.sys.Clock.now() + 180_000_000_000
+    let line = std.bytes.Bytes.new()
+    let sent = false
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until { break }
+        let chunk = std.bytes.Bytes.new()
+        if child.read_stdout_within(mut chunk, until - now)? == 0 { break }
+        for ch in chunk.view_of() {
+            if ch != 10u8 {
+                if line.len() >= 4_000_000 { return "" }
+                line.push_byte(ch)
+                continue
+            }
+            let raw = std.text.from_utf8_lossy(line.view_of())
+            line.clear()
+            let .Ok(msg) = try std.json.Value.parse(raw) else { continue }
+            let id = mcp_arg_u64(msg, "id", 0)
+            if id == 3 || ((id == 1 || id == 2) && msg.get_view("error").is_some()) { return raw }
+            if id != 2 || sent { continue }
+            let .Some(result) = msg.get_view("result") else { return "" }
+            let .Some(thread) = result.get_view("thread") else { return "" }
+            let name = json_text(thread.to_owned(), "id")
+            if name.is_empty() { return "" }
+            let call = "{\"id\":3,\"method\":\"mcpServer/tool/call\",\"params\":{\"threadId\":${std.json.encode(name)},\"server\":\"codex_apps\",\"tool\":\"sound.generate_audio\",\"arguments\":$request}}\n"
+            child.write_all(std.bytes.of_str(call))?
+            sent = true
+        }
+    }
+    ""
+}
 
 priv fn effect_request(c: AudioClip) -> str {
     let ms = effect_ms(c)
@@ -72,11 +102,11 @@ priv fn short_text(text: str, most: u64) -> str {
 }
 
 /// Makes the effect a clip describes, as a file.
-pub fn make_effect(c: AudioClip, out: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+pub fn make_effect(c: AudioClip, out: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
     if c.prompt.trim().is_empty() { fail crimson_err("empty_brief", "Describe the sound first: what makes it, how big it is, how it ends") }
     let .Some(codex) = resolve_codex_bin() else { fail crimson_err("no_codex", "Sound effects are made with your ChatGPT plan, through Codex. Install Codex, sign in once, and try again. Your own sound files work without it.") }
-    let r = try { run_cmd("/bin/zsh", ["-fc", ASK_CODEX, "crimson", codex, effect_request(c)], "/", 180)? } catch { _ => fail crimson_err("sound_failed", "Codex did not answer. Open Codex, check that it is signed in to ChatGPT, and try again.") }
-    let url = effect_link(r.stdout)?
+    let answer = try { ask_sound(codex, effect_request(c))? } catch { std.sys.IoError { .. } => fail crimson_err("sound_failed", "Codex did not answer. Open Codex, check that it is signed in to ChatGPT, and try again.") }
+    let url = effect_link(answer)?
     let got = run_cmd(curl_bin(), ["-sSf", "--proto", "=https", "--max-time", "60", "--max-filesize", "64000000", "-o", out.clone(), url], "", 70)?
     if exit_code_of(got.status) != 0 { fail crimson_err("sound_failed", "The sound was made but could not be fetched. Try again.") }
 }

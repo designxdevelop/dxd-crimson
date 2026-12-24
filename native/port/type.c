@@ -7,6 +7,7 @@
 #include FT_MULTIPLE_MASTERS_H
 #include FT_OUTLINE_H
 #include FT_STROKER_H
+#include FT_TRUETYPE_TABLES_H
 #include <hb.h>
 #include <hb-ot.h>
 #include <math.h>
@@ -369,6 +370,7 @@ typedef struct {
     bool head;      // begins a grapheme
     bool can;       // a line may begin here
     int word;       // counted from 0; -1 for a blank
+    int part;       // a letter or word in animated text
     uint8_t level;  // even runs left to right
     Font *font;
     hb_script_t script;
@@ -379,10 +381,17 @@ typedef struct { int from, to, first, count; uint8_t level; } Run; // characters
 
 // ---- Drawing --------------------------------------------------------------------------------
 
-static void stamp(Art *a, const FT_Bitmap *b, double x, double y, double kx, double ky, float alpha) { // k: art pixels per bitmap pixel
-    int x0 = (int)fmax(0, floor(x)), x1 = (int)fmin(a->w, ceil(x + b->width * kx)), y0 = (int)fmax(0, floor(y)), y1 = (int)fmin(a->h, ceil(y + b->rows * ky));
+static void stamp(Art *a, const FT_Bitmap *b, double x, double y, double kx, double ky, float alpha, double turn, Point origin) { // k: art pixels per bitmap pixel
+    double c = cos(turn), s = sin(turn);
+    double mx = x + b->width * kx / 2 - origin.x, my = y + b->rows * ky / 2 - origin.y;
+    double cx = origin.x + c * mx - s * my, cy = origin.y + s * mx + c * my;
+    double rw = (fabs(c) * b->width * kx + fabs(s) * b->rows * ky) / 2;
+    double rh = (fabs(s) * b->width * kx + fabs(c) * b->rows * ky) / 2;
+    int x0 = (int)limit(floor(cx - rw), 0, a->w), x1 = (int)limit(ceil(cx + rw), 0, a->w);
+    int y0 = (int)limit(floor(cy - rh), 0, a->h), y1 = (int)limit(ceil(cy + rh), 0, a->h);
     for (int j = y0; j < y1; j++) for (int i = x0; i < x1; i++) { // the mean of what lies under the pixel, at least one pixel wide
-        double u = (i + .5 - x) / kx, v = (j + .5 - y) / ky, rx = fmax(.5 / kx, .5), ry = fmax(.5 / ky, .5), sum[4] = { 0 }, area = 0;
+        double dx = i + .5 - origin.x, dy = j + .5 - origin.y;
+        double u = (origin.x + c * dx + s * dy - x) / kx, v = (origin.y - s * dx + c * dy - y) / ky, rx = fmax(.5 / kx, .5), ry = fmax(.5 / ky, .5), sum[4] = { 0 }, area = 0;
         for (int q = (int)floor(v - ry); q < v + ry; q++) for (int p = (int)floor(u - rx); p < u + rx; p++) {
             double part = (fmin(p + 1, u + rx) - fmax(p, u - rx)) * (fmin(q + 1, v + ry) - fmax(q, v - ry));
             if (part <= 0) continue;
@@ -399,22 +408,28 @@ static void stamp(Art *a, const FT_Bitmap *b, double x, double y, double kx, dou
 }
 /// Places a glyph `size` pixels high the way CoreGraphics does: .6 pixels wider and higher than its outline, less when
 /// small, and on whole pixels, on fractions of one only when small.
-static void draw_outline(Art *a, FT_Face face, FT_UInt id, double x, double y, double size, const uint8_t rgba[4]) {
+static void draw_outline(Art *a, FT_Face face, FT_UInt id, double x, double y, double size, double turn, const uint8_t rgba[4]) {
     if (FT_Load_Glyph(face, id, FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP) || face->glyph->format != FT_GLYPH_FORMAT_OUTLINE) return;
     FT_Outline *o = &face->glyph->outline;
     double nx = limit(ceil(100 / (3 * size)), 1, 5), ny = limit(ceil(25 / (3 * size)), 1, 5), fat = fmin(.6, size * .0316);
     FT_Outline_Embolden(o, lround(fat * 64)); // to the right and up
+    if (turn) {
+        FT_Fixed c = lround(cos(turn) * 65536), s = lround(sin(turn) * 65536);
+        FT_Outline_Transform(o, &(FT_Matrix){ c, s, -s, c }); // FreeType's y axis runs up.
+        nx = ny = 64;
+    }
     FT_Outline_Translate(o, lround((floor(x * nx + 1e-6) / nx - fat / 2) * 64), lround(floor((a->h - y) * ny + 1e-6) / ny * 64));
     fill(a, o, rgba);
 }
-static void draw_glyph(Art *a, Font *f, FT_UInt id, double x, double y, double size, Point k, const uint8_t rgba[4]) {
+static void draw_glyph(Art *a, Font *f, FT_UInt id, double x, double y, double size, Point k, double turn, const uint8_t rgba[4]) {
+    if (!(size > .001) || !rgba[3] || fabs(x) > 1000000 || fabs(y) > 1000000) return;
     FT_Face face = f->face;
     if (face->num_fixed_sizes && FT_HAS_COLOR(face)) { // pictures of emoji
         int best = 0;
         for (int i = 1; i < face->num_fixed_sizes; i++) if (face->available_sizes[i].y_ppem > face->available_sizes[best].y_ppem) best = i;
         double zoom = size * 64 / (double)face->available_sizes[best].y_ppem;
         if (!FT_Select_Size(face, best) && !FT_Load_Glyph(face, id, FT_LOAD_COLOR) && face->glyph->bitmap.pixel_mode == FT_PIXEL_MODE_BGRA) {
-            stamp(a, &face->glyph->bitmap, x + face->glyph->bitmap_left * zoom * k.x, y - face->glyph->bitmap_top * zoom * k.y, zoom * k.x, zoom * k.y, (float)rgba[3] / 255);
+            stamp(a, &face->glyph->bitmap, x + face->glyph->bitmap_left * zoom * k.x, y - face->glyph->bitmap_top * zoom * k.y, zoom * k.x, zoom * k.y, (float)rgba[3] / 255, turn, (Point){ x, y });
             return;
         }
     }
@@ -426,9 +441,9 @@ static void draw_glyph(Art *a, Font *f, FT_UInt id, double x, double y, double s
     if (FT_HAS_COLOR(face) && !FT_Palette_Select(face, 0, &palette) && palette) while (FT_Get_Color_Glyph_Layer(face, id, &layer, &color, &layers)) {
         const FT_Color *c = palette + color;
         any = true;
-        draw_outline(a, face, layer, x, y, size * k.y, color == 0xffff ? rgba : (uint8_t[]){ c->red, c->green, c->blue, (uint8_t)(c->alpha * rgba[3] / 255) });
+        draw_outline(a, face, layer, x, y, size * k.y, turn, color == 0xffff ? rgba : (uint8_t[]){ c->red, c->green, c->blue, (uint8_t)(c->alpha * rgba[3] / 255) });
     }
-    if (!any) draw_outline(a, face, id, x, y, size * k.y, rgba);
+    if (!any) draw_outline(a, face, id, x, y, size * k.y, turn, rgba);
 }
 
 // ---- Setting --------------------------------------------------------------------------------
@@ -510,7 +525,7 @@ static void shape(Set *s, int start, int end, const uint32_t *codes, bool kern) 
     hb_buffer_destroy(buf);
 }
 
-typedef struct { int from, to; double width, y, down; } Line; // width without blanks at the end; y of the baseline
+typedef struct { int from, to; double width, y, down, up; } Line; // width without blanks at the end; y of the baseline
 /// Fills lines of `width`, everything in canvas pixels. Returns the height.
 static double wrap(const Set *s, double size, double tracking, double width, const Font *otherwise, Line *lines, int *count, double *widest) {
     double y = 0, after = 0;
@@ -543,12 +558,61 @@ static double wrap(const Set *s, double size, double tracking, double width, con
             gap = fmax(gap, (f->face->height - f->face->ascender + f->face->descender) * em);
         }
         y += after + round(up);
-        lines[(*count)++] = (Line){ from, to, w, y, ceil(down - 1e-6) };
+        lines[(*count)++] = (Line){ from, to, w, y, ceil(down - 1e-6), up };
         after = round(down) + round(gap);
         *widest = fmax(*widest, w);
         from = to;
     }
     return *count ? y + lines[*count - 1].down : 0;
+}
+
+// Shape and wrap once. Glyphs in a moving word or line share a pivot, even
+// across fonts or writing directions. A revealed part keeps its original width.
+typedef struct { double left, right; int line; } Span;
+typedef struct { const Glyph *g; const uint8_t *color; int part, line; double x, y, pivot; } Letter;
+
+static void moving_text(Art *a, const Text *t, const Line *lines, const Pose *poses, Letter *letters, int count, double size, double top) {
+    enum { blurs = 6 };
+    double most = fmax(num(get(get(t->animator, "in"), "blur"), 0), num(get(get(t->animator, "out"), "blur"), 0));
+    most = limit(most, 0, 1000);
+    bool clip = num(get(t->animator, "clip"), 0) != 0;
+    for (int level = 0; level <= blurs; level++) {
+        Art layer = { a->w, a->h, NULL };
+        for (int i = 0; i < count; i++) {
+            const Letter *l = letters + i;
+            const Glyph *g = l->g;
+            const Pose *p = poses + l->part;
+            if (p->opacity <= 0 || p->scale <= 0) continue;
+            int band = most > 0 ? (int)limit(round(sqrt(p->blur / most) * blurs), 0, blurs) : 0;
+            if (band != level) continue;
+            if (level && !layer.px) layer.px = zalloc((size_t)a->w * (size_t)a->h * 4);
+            Art dest = level ? layer : *a;
+            const Line *line = lines + l->line;
+            double baseline = top + line->y;
+            int start = 0;
+            if (clip) {
+                start = (int)limit(floor((baseline - line->up) * t->scale.y), 0, dest.h);
+                dest.h = (int)limit(ceil((baseline + line->down) * t->scale.y), start, dest.h) - start;
+                if (!dest.h) continue;
+                dest.px += (size_t)start * (size_t)dest.w * 4;
+            }
+            double em = size * g->font->em, cap = .7 * em;
+            FT_Face face = g->font->face;
+            TT_OS2 *os2 = FT_Get_Sfnt_Table(face, ft_sfnt_os2);
+            if (os2 && os2->version >= 2 && os2->sCapHeight > 0 && face->units_per_EM) cap = os2->sCapHeight * em / face->units_per_EM;
+            double cx = l->pivot, cy = baseline - cap / 2, turn = p->rotation * PI / 180;
+            double zoom = limit(p->scale / 100, 0, 100), dx = l->x - cx, dy = l->y - cy;
+            double x = cx + p->x * size / 100 + zoom * (cos(turn) * dx - sin(turn) * dy);
+            double y = cy + p->y * size / 100 + zoom * (sin(turn) * dx + cos(turn) * dy);
+            uint8_t ink[4] = { l->color[0], l->color[1], l->color[2], (uint8_t)round(l->color[3] * p->opacity / 100) };
+            draw_glyph(&dest, g->font, g->id, x * t->scale.x, y * t->scale.y - start, em * zoom, t->scale, turn, ink);
+        }
+        if (layer.px) {
+            double sigma = limit(most * level * level / (blurs * blurs) * size / 100, 0, 300);
+            blur_text(a, &layer, sigma * t->scale.y);
+            free(layer.px);
+        }
+    }
 }
 
 double draw_text(Art *a, const Text *t) {
@@ -604,7 +668,41 @@ double draw_text(Art *a, const Text *t) {
     int all = s.n ? s.t[s.n - 1].u16 + (s.t[s.n - 1].c > 0xffff ? 2 : 1) : 0, target = (int)round(t->reveal * all), visible = 0;
     for (int i = 1; i <= s.n; i++) if ((i == s.n || s.t[i].head) && (i == s.n ? all : s.t[i].u16) <= target) visible = i;
 
+    if (t->hug && a && count) {
+        double align = !strcmp(t->align, "left") ? 0 : !strcmp(t->align, "right") ? 1 : .5;
+        double x = t->box.x + (t->box.w - widest) * align;
+        double x0 = fmax(t->panel.x, x - size * .5), y0 = fmax(t->panel.y, top - size * .22);
+        double x1 = fmin(t->panel.x + t->panel.w, x + widest + size * .5);
+        double y1 = fmin(t->panel.y + t->panel.h, top + high + size * .22);
+        text_panel(a, t, (Box){ x0, y0, x1 - x0, y1 - y0 });
+    }
+    Pose *poses = NULL;
+    Letter *letters = NULL;
+    Span *spans = NULL;
+    int used = 0;
+    if (a && t->animator && t->animator->type == J_DICT) {
+        const char *by = str(get(t->animator, "by"));
+        int n = 0;
+        if (!strcmp(by, "line")) {
+            for (int l = 0; l < count; l++) for (int i = lines[l].from; i < lines[l].to; i++) s.t[i].part = l;
+            n = count;
+        } else if (!strcmp(by, "word")) {
+            for (int i = 0; i < s.n; i++) s.t[i].part = s.t[i].word;
+            n = word + 1;
+        } else {
+            for (int i = 0; i < s.n; i++) {
+                if (s.t[i].head && !blank(s.t[i].c)) n++;
+                s.t[i].part = n - 1;
+            }
+        }
+        poses = zalloc((size_t)n * sizeof *poses);
+        if (animate(t->animator, n, t->ms, t->duration, poses)) {
+            letters = zalloc((size_t)s.count * sizeof *letters);
+            spans = zalloc((size_t)n * sizeof *spans);
+        }
+    }
     for (int l = 0; l < count && a; l++) {
+        int first = used;
         const Line *line = lines + l;
         if (line->y + line->down > room + .01) break;
         // Runs of this line, in the order of the eye.
@@ -632,12 +730,29 @@ double draw_text(Art *a, const Text *t) {
             if (g->at < part[i].from || g->at >= part[i].to || g->at >= end) continue;
             double size_x = x + g->x * size;
             const uint8_t *color = t->word >= 0 && s.t[g->at].word == t->word ? t->highlight : t->ink;
-            if (g->at < visible && !blank(s.t[g->at].c))
-                draw_glyph(a, g->font, g->id, size_x * t->scale.x, (top + line->y - g->y * size) * t->scale.y, size * g->font->em, t->scale, color);
+            if (g->at < visible && !blank(s.t[g->at].c)) {
+                double y = top + line->y - g->y * size;
+                int index = s.t[g->at].part;
+                if (letters && index >= 0) {
+                    Span *span = spans + index;
+                    if (span->line != l + 1) *span = (Span){ INFINITY, -INFINITY, l + 1 };
+                    span->left = fmin(span->left, size_x);
+                    span->right = fmax(span->right, size_x + g->dx * size);
+                    letters[used++] = (Letter){ g, color, index, l, size_x, y, 0 };
+                } else draw_glyph(a, g->font, g->id, size_x * t->scale.x, y * t->scale.y, size * g->font->em, t->scale, 0, color);
+            }
             x += g->dx * size + (g->dx > 0 ? t->tracking * size : 0);
+        }
+        for (int i = first; i < used; i++) {
+            Span span = spans[letters[i].part];
+            letters[i].pivot = (span.left + span.right) / 2;
         }
         free(part);
     }
+    if (used) moving_text(a, t, lines, poses, letters, used, size, top);
+    free(letters);
+    free(spans);
+    free(poses);
     unlock(type_lock);
     free(lines);
     free(codes);

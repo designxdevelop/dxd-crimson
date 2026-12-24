@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Sits in front of Crimson's window on Linux, on a display of its own, with a keyboard: a new size while nobody touches it, the
-picture, the clock and a split after a pause, and what is left when it ends. Needs Xvfb, xdotool, ImageMagick and ffmpeg:
+picture, the clock and a split after a pause, and what is left when it ends. Needs Xvfb, xdotool and ffmpeg:
 
     python3 tests/test_window.py [program] [folder for the pictures]
 """
@@ -53,10 +53,13 @@ class Window:
 
     def look(self, name=None):
         """The window's pixels, three bytes each. With a name they are kept as a picture too."""
+        pixels = run("ffmpeg", "-v", "error", "-f", "x11grab", "-draw_mouse", "0", "-window_id", self.id,
+                     "-i", os.environ["DISPLAY"], "-frames:v", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "-")
+        assert len(pixels) == self.w * self.h * 3, (name, len(pixels))
         if name:
-            run("import", "-window", self.id, str(OUT / f"{name}.png"))
-            return run("convert", str(OUT / f"{name}.png"), "-depth", "8", "rgb:-")
-        return run("import", "-window", self.id, "-depth", "8", "rgb:-")
+            run("ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{self.w}x{self.h}",
+                "-i", "-", "-frames:v", "1", OUT / f"{name}.png", data=pixels)
+        return pixels
 
     def picture(self, px):
         """Which picture of the film is in the viewer, None when there is none."""

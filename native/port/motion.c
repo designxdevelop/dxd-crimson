@@ -25,6 +25,11 @@ static double ease(const J *key, double t) {
     if (!strcmp(mode, "easeOut")) return 1 - (1 - t) * (1 - t);
     if (!strcmp(mode, "easeInOut")) return t * t * (3 - 2 * t);
     if (!strcmp(mode, "spring")) return 1 - exp(-7 * t) * cos(12 * t);
+    if (!strcmp(mode, "bounce")) {
+        double from = t < 1 / 2.75 ? 0 : t < 2 / 2.75 ? 1.5 : t < 2.5 / 2.75 ? 2.25 : 2.625;
+        double height = t < 1 / 2.75 ? 0 : t < 2 / 2.75 ? .75 : t < 2.5 / 2.75 ? .9375 : .984375;
+        return 7.5625 * pow(t - from / 2.75, 2) + height;
+    }
     const J *curve = get(key, "curve");
     if (!strcmp(mode, "bezier") && curve && curve->type == J_LIST && curve->count == 4) {
         // The input is elapsed time (x), not the curve parameter.
@@ -60,22 +65,69 @@ static const J *raw(const Spec *s, const char *key) {
     const J *v = s->patch ? get(s->patch, key) : NULL;
     return v ? v : get(s->base, key);
 }
+// These draws have to be identical to web/motion/model.js, including overflow at 32 bits.
+static uint32_t draw_number(uint32_t seed, uint32_t n) {
+    uint32_t v = (seed ^ (n * 0x9e3779b1u)) * 0x85ebca6bu;
+    v = (v ^ (v >> 13)) * 0xc2b2ae35u;
+    return v ^ (v >> 16);
+}
+static uint32_t seed_of(const J *v) { return (uint32_t)(int64_t)limit(num(v, 0), -9e15, 9e15); }
+static double chance(uint32_t seed, int64_t i) { return draw_number(seed, (uint32_t)i) / 2147483647.5 - 1; }
+
+static double unset(const Spec *d, const char *key) {
+    static const struct { const char *name; double value; } defaults[] = {
+        { "x", 50 }, { "y", 50 }, { "scale", 100 }, { "opacity", 100 }, { "anchorX", 50 }, { "anchorY", 50 },
+        { "speed", 100 }, { "maskWidth", 100 }, { "maskHeight", 100 }, { "maskX", 50 }, { "maskY", 50 },
+        { "contrast", 100 }, { "saturation", 100 }, { "trim", 100 }, { "padding", 8 }, { "reveal", 100 },
+        { "fontSize", 6 }, { "weight", 700 }, { "activeWord", -1 }
+    };
+    for (size_t i = 0; i < sizeof defaults / sizeof *defaults; i++) if (!strcmp(key, defaults[i].name)) return defaults[i].value;
+    const char *type = str(raw(d, "type"));
+    bool panel = !strcmp(type, "caption") || !strcmp(type, "callout");
+    if (panel && !strcmp(key, "radius")) return 10;
+    bool width = !strcmp(key, "width");
+    if (!width && strcmp(key, "height")) return 0;
+    if (panel || !strcmp(type, "text")) return width ? 60 : 16;
+    if (!strcmp(type, "shape") || !strcmp(type, "image") || !strcmp(type, "video")) return width ? 25 : 20;
+    if (!strcmp(type, "cursor")) return width ? 5 : 8;
+    if (!strcmp(type, "null")) return width ? 4.5 : 8;
+    return 100;
+}
+
+static double key_time(const Spec *s, const J *keys, const char *key) {
+    const J *loop = raw(s, "loop");
+    const char *mode = str(loop && loop->type == J_DICT ? get(loop, key) : loop);
+    bool cycle = !strcmp(mode, "cycle");
+    if (!cycle && strcmp(mode, "pingpong")) return s->ms;
+    double first = INFINITY, last = -INFINITY;
+    for (const J *k = keys && keys->type == J_LIST ? keys->child : NULL; k; k = k->next) {
+        if (strcmp(str(get(k, "property")), key) || !numeric(get(k, "value")) || !numeric(get(k, "time"))) continue;
+        double t = num(get(k, "time"), 0);
+        first = fmin(first, t);
+        last = fmax(last, t);
+    }
+    if (s->ms <= last || first >= last) return s->ms;
+    double span = last - first, phase = fmod(s->ms - first, cycle ? span : 2 * span);
+    return first + (phase > span ? 2 * span - phase : phase);
+}
+
 static bool moving(const Spec *s, const char *key, double *out) {
     const J *keys = raw(s, "keyframes"), *a = NULL, *b = NULL;
     bool hit = false;
     // A setting for this shape of canvas also replaces the movement it had, unless that comes along.
     if (s->patch && !get(s->patch, "keyframes") && get(s->patch, key)) keys = NULL;
+    double now = key_time(s, keys, key);
     for (const J *k = keys && keys->type == J_LIST ? keys->child : NULL; k; k = k->next) {
         const J *time = get(k, "time");
         if (strcmp(str(get(k, "property")), key) || !numeric(time) || !numeric(get(k, "value"))) continue;
         double t = num(time, 0);
-        if (t <= s->ms) { if (!a || t >= num(get(a, "time"), 0)) a = k; }
+        if (t <= now) { if (!a || t >= num(get(a, "time"), 0)) a = k; }
         else if (!b || t <= num(get(b, "time"), 0)) b = k;
     }
     if (a) {
         double t0 = num(get(a, "time"), 0);
         *out = num(get(a, "value"), 0);
-        if (b && s->ms > t0) *out += (num(get(b, "value"), 0) - *out) * ease(a, (s->ms - t0) / (num(get(b, "time"), 0) - t0));
+        if (b && now > t0) *out += (num(get(b, "value"), 0) - *out) * ease(a, (now - t0) / (num(get(b, "time"), 0) - t0));
         hit = true;
     } else if (b) { *out = num(get(b, "value"), 0); hit = true; }
     const J *beat = raw(s, "beat");
@@ -86,6 +138,22 @@ static bool moving(const Spec *s, const char *key, double *out) {
         *out = (hit ? *out : num(raw(s, key), start)) + num(get(beat, "amount"), 8) * exp(-7 * fmod(delta * bpm / 60000, 1));
         hit = true;
     }
+    const J *wiggle = raw(s, "wiggle");
+    bool list = wiggle && wiggle->type == J_LIST;
+    int n = 0;
+    for (const J *v = list ? wiggle->child : wiggle; v && n < 16; v = list ? v->next : NULL, n++) {
+        if (strcmp(str(get(v, "property")), key) || !numeric(get(v, "amount"))) continue;
+        double speed = limit(num(get(v, "perSecond"), 0), 0, 1000);
+        if (speed <= 0) continue;
+        uint32_t seed = seed_of(get(v, "seed"));
+        for (const char *p = key; *p; p++) seed = draw_number(seed, (uint8_t)*p);
+        double t = (s->ms - num(get(v, "offset"), 0)) * speed / 1000, u = t - floor(t);
+        int64_t i = (int64_t)limit(floor(t), -9e15, 9e15);
+        double l = chance(seed, i - 1), m = chance(seed, i), r = chance(seed, i + 1), e = chance(seed, i + 2);
+        double at = m + u / 2 * (r - l + u * (2 * l - 5 * m + 4 * r - e + u * (3 * (m - r) + e - l)));
+        *out = (hit ? *out : num(raw(s, key), unset(s, key))) + num(get(v, "amount"), 0) * at;
+        hit = true;
+    }
     return hit;
 }
 static double val(const Spec *s, const char *key, double fallback) {
@@ -94,6 +162,64 @@ static double val(const Spec *s, const char *key, double fallback) {
 }
 static double pct(const Spec *s, const char *key, double fallback) { return percent(val(s, key, fallback)); }
 static const char *word(const Spec *s, const char *key) { return str(raw(s, key)); }
+
+typedef struct { uint32_t key; int i; } DrawOrder;
+static int draw_order(const void *a, const void *b) {
+    const DrawOrder *p = a, *q = b;
+    return p->key != q->key ? (p->key < q->key ? -1 : 1) : p->i - q->i;
+}
+
+bool animate(const J *animator, int n, double ms, double duration, Pose *out) {
+    if (n <= 0) return false;
+    for (int i = 0; i < n; i++) out[i] = (Pose){ 0, 0, 100, 0, 100, 0 };
+    const J *phases[] = { get(animator, "in"), duration > 0 ? get(animator, "out") : NULL };
+    double length[2] = { 0 }, gap[2] = { 0 }, span[2] = { 0 };
+    const char *order[2] = { 0 };
+    for (int k = 0; k < 2; k++) {
+        const J *p = phases[k];
+        if (!p || p->type != J_DICT) continue;
+        order[k] = str(get(p, "order"));
+        length[k] = limit(num(get(p, "duration"), 500), 0, 600000);
+        gap[k] = limit(num(get(p, "stagger"), 40), 0, 600000);
+        span[k] = length[k] + gap[k] * (!strcmp(order[k], "center") ? (n - 1) / 2 : n - 1);
+    }
+    double pace = duration > 0 ? fmax(1, (span[0] + span[1]) / duration) : 1;
+    bool any = false;
+    for (int k = 0; k < 2; k++) if (order[k]) {
+        const J *p = phases[k];
+        uint32_t seed = seed_of(get(p, "seed"));
+        bool scatter = num(get(p, "scatter"), 0) != 0;
+        DrawOrder *draws = NULL;
+        if (!strcmp(order[k], "random")) {
+            draws = zalloc((size_t)n * sizeof *draws);
+            for (int i = 0; i < n; i++) draws[i] = (DrawOrder){ draw_number(seed, (uint32_t)i), i };
+            qsort(draws, (size_t)n, sizeof *draws, draw_order);
+        }
+        for (int j = 0; j < n; j++) {
+            int i = draws ? draws[j].i : j;
+            int rank = !strcmp(order[k], "backward") ? n - 1 - j : !strcmp(order[k], "center") ? abs(2 * j - (n - 1)) / 2 : j;
+            double elapsed = ms * pace - (k ? duration * pace - span[1] : 0) - rank * gap[k];
+            double t = length[k] > 0 ? limit(elapsed / length[k], 0, 1) : elapsed >= 0;
+            if (t == (k ? 0 : 1)) continue;
+            any = true;
+            double eased = t <= 0 || t >= 1 ? t : get(p, "easing") ? ease(p, t) : k ? t * t : 1 - (1 - t) * (1 - t);
+            double away = k ? eased : 1 - eased;
+            out[i].x += num(get(p, "x"), 0) * away * (scatter ? chance(seed + 1, i) : 1);
+            out[i].y += num(get(p, "y"), 0) * away * (scatter ? chance(seed + 2, i) : 1);
+            out[i].rotation += num(get(p, "rotation"), 0) * away * (scatter ? chance(seed + 4, i) : 1);
+            out[i].scale += (num(get(p, "scale"), 100) - 100) * away;
+            out[i].opacity += (num(get(p, "opacity"), 100) - 100) * (k ? t : 1 - t);
+            out[i].blur += num(get(p, "blur"), 0) * away;
+        }
+        free(draws);
+    }
+    for (int i = 0; i < n; i++) {
+        out[i].opacity = limit(out[i].opacity, 0, 100);
+        out[i].scale = fmax(0, out[i].scale);
+        out[i].blur = fmax(0, out[i].blur);
+    }
+    return any;
+}
 
 // ---- Pictures in memory ---------------------------------------------------------------------
 
@@ -538,7 +664,7 @@ static void draw(Pic *dst, Source src, Affine m, const Mask *mask, Affine to_mas
 }
 
 /// Where a box (in its own units) goes on a canvas.
-static Affine place(Box box, double w, double h, const Spec *d, const char *fit) {
+static Affine place(Box box, double w, double h, const Spec *d, const char *fit, bool parent) {
     double sx = 1, sy = 1;
     if (fit) {
         sx = w / box.w;
@@ -547,7 +673,7 @@ static Affine place(Box box, double w, double h, const Spec *d, const char *fit)
     }
     double zoom = d ? limit(pct(d, "scale", 100), 0, 100) : 1, turn = d ? val(d, "rotation", 0) * (PI / 180) : 0;
     if (zoom < .0001) return (Affine){ 0 };
-    double c = cos(turn), s = sin(turn), ax = d ? pct(d, "anchorX", 50) : .5, ay = d ? pct(d, "anchorY", 50) : .5;
+    double c = cos(turn), s = sin(turn), ax = d && !parent ? pct(d, "anchorX", 50) : .5, ay = d && !parent ? pct(d, "anchorY", 50) : .5;
     Affine m = { c * sx * zoom, s * sx * zoom, -s * sy * zoom, c * sy * zoom, (d ? pct(d, "x", 50) : .5) * w, (d ? pct(d, "y", 50) : .5) * h };
     return then((Affine){ 1, 0, 0, 1, -box.x - ax * box.w, -box.y - ay * box.h }, m);
 }
@@ -792,21 +918,40 @@ static void draw_shape(Art *a, double w, double h, Point k, const Spec *d) {
     free(p);
 }
 
-static void draw_words(Art *a, double w, double h, Point k, const Spec *d, double canvas, double active) {
+void text_panel(Art *a, const Text *t, Box b) {
+    if (!t->background[3] || b.w <= 0 || b.h <= 0) return;
+    Point p[(ROUND + 1) * 4];
+    int n = round_rect(p, b.x, b.y, b.w, b.h, fmin(b.w, b.h) * t->radius, t->scale);
+    draw_polygon(a, p, n, t->background);
+}
+
+// Blur a set of glyphs together, including their alpha, then lay them over the sharper letters.
+void blur_text(Art *a, const Art *layer, double sigma) {
+    Pic soft = pic_new(0, 0, a->w, a->h, false);
+    size_t pixels = (size_t)a->w * (size_t)a->h;
+    for (size_t i = 0; i < pixels * 4; i++) soft.px[i] = layer->px[i];
+    blur(&soft, sigma, false);
+    for (size_t i = 0; i < pixels; i++) {
+        float *p = soft.px + i * 4;
+        uint8_t *out = a->px + i * 4;
+        float k = 1 - unit(p[3] / 255);
+        for (int j = 0; j < 4; j++) out[j] = (uint8_t)limit(p[j] + out[j] * k + .5, 0, 255);
+    }
+    pic_free(&soft);
+}
+
+static void draw_words(Art *a, double w, double h, Point k, const Spec *d, double canvas, double active, double margin) {
     bool panel = strcmp(word(d, "type"), "text") != 0;
     double side = fmin(w, h);
-    if (panel || *word(d, "background")) {
-        uint8_t bg[4];
-        color_of(word(d, "background"), panel ? 0x151518e6 : 0, bg);
-        Point p[(ROUND + 1) * 4];
-        int n = round_rect(p, 0, 0, w, h, side * pct(d, "radius", 10), k);
-        draw_polygon(a, p, n, bg);
-    }
     double reveal = limit(pct(d, "reveal", 100), 0, 1), inset = side * limit(pct(d, "padding", 8), 0, .49);
-    if (!*word(d, "text") || reveal <= 0) return;
     Text t = { .text = word(d, "text"), .font = word(d, "font"), .align = word(d, "align"), .size = limit(canvas * pct(d, "fontSize", 6), 1, 8192),
         .weight = limit(val(d, "weight", 700), 100, 900), .tracking = pct(d, "tracking", 0), .reveal = reveal,
-        .word = (int)floor(limit(active, -1, 1e6) + .5), .box = { inset, inset, w - inset * 2, h - inset * 2 }, .scale = k };
+        .word = (int)floor(limit(active, -1, 1e6) + .5), .box = { margin + inset, margin + inset, w - inset * 2, h - inset * 2 }, .scale = k,
+        .animator = raw(d, "animator"), .ms = d->ms, .duration = num(raw(d, "duration_ms"), 0),
+        .panel = { margin, margin, w, h }, .radius = pct(d, "radius", 10), .hug = val(d, "hug", 0) != 0 };
+    color_of(word(d, "background"), panel ? 0x151518e6 : 0, t.background);
+    if (!t.hug) text_panel(a, &t, t.panel);
+    if (!*t.text || reveal <= 0) return;
     color_of(word(d, "color"), 0xffffffff, t.ink);
     color_of(word(d, "highlight"), 0xff2e4cff, t.highlight);
     draw_text(a, &t);
@@ -870,14 +1015,31 @@ static void put_value(Buf *b, const J *v) {
     if (!v) return;
     if (v->type == J_STR) put_json(b, v->str);
     else if (v->type == J_LIST) for (const J *i = v->child; i; i = i->next) { put_value(b, i); puts_(b, ";"); }
-    else putf(b, "%.9g", num(v, 0));
+    else if (v->type == J_DICT) {
+        puts_(b, "{");
+        for (const J *i = v->child; i; i = i->next) { put_json(b, i->key); put_value(b, i); puts_(b, ";"); }
+        puts_(b, "}");
+    } else putf(b, "%.9g", num(v, 0));
 }
 
 static Kept *artwork(const Spec *d, double w, double h, double canvas, Affine *unscale) {
     // Small artwork is drawn at twice its size, so it stays sharp when it turns or grows.
-    double wanted = w * h <= 1048576 ? 2 : 1, factor = fmin(wanted, fmin(8192 / fmax(w, h), sqrt(16777216 / (w * h))));
-    int pw = (int)fmax(1, ceil(w * factor)), ph = (int)fmax(1, ceil(h * factor));
-    *unscale = (Affine){ w / pw, 0, 0, h / ph, 0, 0 };
+    const J *animator = raw(d, "animator");
+    double margin = 0;
+    if (animator && animator->type == J_DICT) {
+        double em = canvas * pct(d, "fontSize", 6);
+        for (int i = 0; i < 2; i++) {
+            const J *p = get(animator, i ? "out" : "in");
+            double move = fmax(fabs(num(get(p, "x"), 0)), fabs(num(get(p, "y"), 0)));
+            double grow = fmax(0, num(get(p, "scale"), 100) / 100 - 1);
+            margin = fmax(margin, em * (1 + move / 100) + grow * (!strcmp(str(get(animator, "by")), "character") ? em : w));
+        }
+        margin = ceil(limit(margin, 0, 2 * fmax(w, canvas)));
+    }
+    double aw = w + 2 * margin, ah = h + 2 * margin;
+    double wanted = aw * ah <= 1048576 && !animator ? 2 : 1, factor = fmin(wanted, fmin(8192 / fmax(aw, ah), sqrt(16777216 / (aw * ah))));
+    int pw = (int)fmax(1, ceil(aw * factor)), ph = (int)fmax(1, ceil(ah * factor));
+    *unscale = (Affine){ aw / pw, 0, 0, ah / ph, -margin, -margin };
     double active = val(d, "activeWord", -1), last = -1;
     const J *times = raw(d, "wordTimes");
     if (times && times->type == J_LIST && times->count && !numeric(raw(d, "activeWord"))) {
@@ -886,9 +1048,13 @@ static Kept *artwork(const Spec *d, double w, double h, double canvas, Affine *u
         active = last;
     }
     static const char *const style[] = { "type", "shape", "color", "stroke", "strokeWidth", "radius", "points", "closed", "trim", "background",
-        "text", "font", "fontSize", "weight", "align", "padding", "tracking", "highlight", "reveal" };
+        "text", "font", "fontSize", "weight", "align", "padding", "tracking", "highlight", "reveal", "hug" };
     Buf key = { 0 };
     putf(&key, "%.6f %.6f %.6f %.2f", w, h, canvas, active);
+    if (animator) {
+        putf(&key, " %.9f %.9f ", d->ms, num(raw(d, "duration_ms"), 0));
+        put_value(&key, animator);
+    }
     for (size_t i = 0; i < sizeof style / sizeof *style; i++) {
         double v;
         putf(&key, "|%zu ", i);
@@ -899,9 +1065,9 @@ static Kept *artwork(const Spec *d, double w, double h, double canvas, Affine *u
     if (k) { free(key.p); return k; }
     Art a = { pw, ph, zalloc((size_t)pw * (size_t)ph * 4) };
     const char *type = word(d, "type");
-    Point scale = { pw / w, ph / h };
+    Point scale = { pw / aw, ph / ah };
     if (!strcmp(type, "shape") || !strcmp(type, "cursor")) draw_shape(&a, w, h, scale, d);
-    else draw_words(&a, w, h, scale, d, canvas, active);
+    else draw_words(&a, w, h, scale, d, canvas, active, margin);
     return kept_add(key.p, (Frame){ .w = pw, .h = ph, .stride = { pw * 4 }, .plane = { a.px }, .rgb = true, .alpha = true, .premultiplied = true, .depth = 8, .primaries = 709 });
 }
 
@@ -927,7 +1093,19 @@ static int blend_mode(const Spec *d) {
     for (int i = 1; i < 6; i++) if (!strcmp(mode, names[i])) return i;
     return OVER;
 }
-typedef struct { Pic *scene; const Pic *top; float opacity; int mode; } Blend;
+// The matte is rendered in the same view as the scene. For luma, composite over
+// black and measure the visible brightness, not the linear light level.
+typedef struct { Pic pic; bool luma, inverted; } Matte;
+static float visible_light(float v) {
+    return v <= .0031308f ? 12.92f * unit(v) : 1.055f * powf(unit(v), 1 / 2.4f) - .055f;
+}
+static inline float through(const Matte *m, int x, int y) {
+    if (!m) return 1;
+    V4 p = *px(&m->pic, x, y);
+    float a = m->luma ? .2126f * visible_light(p[0]) + .7152f * visible_light(p[1]) + .0722f * visible_light(p[2]) : unit(p[3]);
+    return m->inverted ? 1 - a : a;
+}
+typedef struct { Pic *scene; const Pic *top; float opacity; int mode; const Matte *matte; } Blend;
 static void blend_rows(void *ctx, int from, int to) {
     Blend *b = ctx;
     int left = b->top->x > b->scene->x ? b->top->x : b->scene->x, end = b->top->x + b->top->w, right = b->scene->x + b->scene->w;
@@ -938,7 +1116,7 @@ static void blend_rows(void *ctx, int from, int to) {
         V4 *under = px(b->scene, 0, y);
         const V4 *over = px(b->top, 0, row);
         for (int x = left; x < right; x++) {
-            V4 s = over[x - b->top->x] * b->opacity, u = under[x - b->scene->x], o;
+            V4 s = over[x - b->top->x] * (b->opacity * through(b->matte, x - b->scene->x, y)), u = under[x - b->scene->x], o;
             float sa = s[3], ua = u[3];
             if (b->mode == OVER) o = s + u * (1 - sa);
             else if (b->mode == SCREEN) o = s + u - s * u;
@@ -958,7 +1136,7 @@ static void blend_rows(void *ctx, int from, int to) {
     }
 }
 
-typedef struct { Pic *scene; const Pic *with; const Mask *mask; Affine out; float alpha; } Veil;
+typedef struct { Pic *scene; const Pic *with; const Mask *mask; Affine out; float alpha; const Matte *matte; } Veil;
 static void mix_rows(void *ctx, int from, int to) { // from the scene to `with` (or nothing), inside of a mask
     Veil *m = ctx;
     for (int y = from; y < to; y++) {
@@ -970,52 +1148,11 @@ static void mix_rows(void *ctx, int from, int to) { // from the scene to `with` 
                 Point at = move(m->out, m->scene->x + x + .5, m->scene->y + y + .5);
                 c = mask_at(m->mask, at.x, at.y);
             }
-            if (w) s[x] += (w[x] - s[x]) * (c * m->alpha);
-            else s[x] *= 1 - (1 - c) * m->alpha;
+            float alpha = m->alpha * through(m->matte, x, y);
+            if (w) s[x] += (w[x] - s[x]) * (c * alpha);
+            else s[x] *= 1 - (1 - c) * alpha;
         }
     }
-}
-
-typedef struct { Source src; Affine m; double opacity; } Part; // m leads to the canvas
-
-/// Parts of one layer, drawn, changed and laid over the scene. `ext` is their frame, `to_mask` leads from the canvas.
-static void add(Pic *scene, const Canvas *c, const Part *parts, int n, Box ext, const Spec *d, const Mask *mask, Affine to_mask, double opacity, int mode, bool clip) {
-    Fx f = fx_for(d, c->h);
-    to_mask = then(c->out, to_mask);
-    if (!f.any && mode == OVER && n == 1) {
-        draw(scene, parts->src, then(parts->m, c->view), mask, to_mask, opacity * parts->opacity, false, c, c->range);
-        return;
-    }
-    // A picture that fills the canvas goes on beyond it for a blur; others end at their edge.
-    ext = whole(ext);
-    bool clamp = clip && ext.x <= 0 && ext.y <= 0 && ext.x + ext.w >= c->w && ext.y + ext.h >= c->h;
-    double pad = ceil(reach(&f, c->h) * c->zoom), x0 = scene->x - pad, y0 = scene->y - pad, x1 = scene->x + scene->w + pad, y1 = scene->y + scene->h + pad;
-    if (!clamp) {
-        Box e = around(c->view, ext);
-        x0 = fmax(x0, floor(e.x) - 1 - pad);
-        y0 = fmax(y0, floor(e.y) - 1 - pad);
-        x1 = fmin(x1, ceil(e.x + e.w) + 1 + pad);
-        y1 = fmin(y1, ceil(e.y + e.h) + 1 + pad);
-    }
-    if (x1 <= x0 || y1 <= y0) return;
-    Pic top = pic_new((int)x0, (int)y0, (int)(x1 - x0), (int)(y1 - y0), true);
-    for (int i = 0; i < n; i++) draw(&top, parts[i].src, then(parts[i].m, c->view), mask, to_mask, parts[i].opacity, clamp, pad ? NULL : c, c->range);
-    effects(&top, ext, &f, c, clamp, d->ms);
-    parallel(scene->h, 16, blend_rows, &(Blend){ scene, &top, (float)opacity, mode });
-    pic_free(&top);
-}
-
-/// A clip or, for a camera, the scene so far. Both share crop, mask, placement and effects.
-static void frame(Pic *scene, const Canvas *c, Source src, const Spec *d) {
-    src.box = cropped(src.box, d);
-    double opacity = fmax(0, pct(d, "opacity", 100));
-    if (src.box.w <= 0 || src.box.h <= 0 || opacity <= 0) return;
-    Box box = whole(src.box);
-    Affine m = place(box, c->w, c->h, d, word(d, "fit"));
-    if (m.a == 0 && m.b == 0) return;
-    Mask mask = mask_new(d, box);
-    add(scene, c, &(Part){ src, m, 1 }, 1, around(m, box), d, &mask, back(m), fmin(opacity, 1), OVER, !*word(d, "mask"));
-    pic_free(&mask.soft);
 }
 
 /// The clip and the first `count` layers, before they are put anywhere.
@@ -1032,14 +1169,38 @@ struct Scene {
     const Scene *below, *over; // instead of a clip: one comes in over another, and `amount` of it is there
     float amount;
 };
-static bool active(const Scene *s, const J *layer, Spec *d) {
+static bool in_time(const Scene *s, const J *layer, Spec *d) {
     if (layer->type != J_DICT) return false;
     *d = for_aspect(layer, s->root_w, s->root_h);
     d->ms = s->clock - num(raw(d, "start_ms"), 0);
     double duration = num(raw(d, "duration_ms"), 0);
-    return !num(raw(d, "hidden"), 0) && d->ms >= 0 && !(duration > 0 && d->ms >= duration);
+    return d->ms >= 0 && !(duration > 0 && d->ms >= duration);
+}
+static bool active(const Scene *s, const J *layer, Spec *d) {
+    return in_time(s, layer, d) && !num(raw(d, "hidden"), 0);
 }
 static const J *first_layer(const Scene *s) { return s->depth < 12 && s->layers && s->layers->type == J_LIST ? s->layers->child : NULL; }
+static const J *named_layer(const Scene *s, const char *id) {
+    if (!*id) return NULL;
+    const J *found = NULL;
+    for (const J *p = first_layer(s); p; p = p->next) if (!strcmp(id, str(get(p, "id")))) found = p;
+    return found;
+}
+
+// A parent contributes its movement even when hidden or outside its own time range.
+// The whole chain is ignored if any ancestor is in a cycle.
+static Affine linked(const Scene *s, const Spec *d, Affine m) {
+    Affine initial = m;
+    const J *p = d->base;
+    for (uint32_t i = 0; (p = named_layer(s, str(get(p, "parent")))); i++) {
+        if (p == d->base || i >= s->layers->count) return initial;
+        Spec parent = for_aspect(p, s->root_w, s->root_h);
+        parent.ms = d->ms + num(raw(d, "start_ms"), 0) - num(raw(&parent, "start_ms"), 0);
+        m = then(m, place((Box){ 0, 0, s->w, s->h }, s->w, s->h, &parent, NULL, true));
+    }
+    return m;
+}
+
 static double scene_reach(const Scene *s) { // how far around a picture its adjustments look
     double r = 0;
     int i = 0;
@@ -1072,7 +1233,156 @@ static void fade_rows(void *ctx, int from, int to) {
     }
 }
 
-static void add_layer(const Scene *s, Pic *scene, const Canvas *c, const Spec *d) {
+typedef struct { Source src; Affine m; double opacity; } Part; // m leads to the layer's own box
+
+static Affine position(const Scene *s, const Spec *d, Box box, const char *fit, double ms) {
+    Spec at = *d;
+    at.ms = ms;
+    Affine m = place(box, s->w, s->h, &at, fit, false);
+    return d == s->motion ? m : linked(s, &at, m);
+}
+
+// Follow each corner, including turns and shakes that end where they started.
+// As in the Mac compositor, at most 32 samples for export or 6 for the player.
+static int samples(const Scene *s, const Spec *d, Box box, const char *fit, double open, bool alive) {
+    if (open <= 0) return 1;
+    double far = 0;
+    Point old[4];
+    for (int i = 0; i <= 8; i++) {
+        Affine m = position(s, d, box, fit, d->ms + open * (i / 8. - .5));
+        double step = 0;
+        for (int k = 0; k < 4; k++) {
+            Point p = move(m, box.x + (k & 1) * box.w, box.y + (k >> 1) * box.h);
+            if (i) step = fmax(step, hypot(p.x - old[k].x, p.y - old[k].y));
+            old[k] = p;
+        }
+        far += step;
+    }
+    int n = far > .5 ? (int)limit(ceil(far / 2), 2, s->exposure.draft ? 6 : 32) : 1;
+    int letters = s->exposure.draft ? 4 : 12;
+    return alive && n < letters ? letters : n;
+}
+
+static Box together(Box a, Box b) {
+    double x = fmin(a.x, b.x), y = fmin(a.y, b.y);
+    return (Box){ x, y, fmax(a.x + a.w, b.x + b.w) - x, fmax(a.y + a.h, b.y + b.h) - y };
+}
+
+/// Parts of one layer, moved through an exposure, then filtered and blended once.
+static void add(const Scene *s, Pic *scene, const Canvas *c, Part *parts, int n, Box box, const Spec *d, const Mask *mask,
+                double opacity, int mode, const char *fit, const Matte *matte) {
+    Fx f = fx_for(d, c->h);
+    const J *animator = raw(d, "animator");
+    const char *type = word(d, "type");
+    bool alive = animator && animator->type == J_DICT && (!strcmp(type, "text") || !strcmp(type, "caption") || !strcmp(type, "callout"));
+    double open = num(raw(d, "motionBlur"), 0) ? limit(s->exposure.step, 0, 1000) * limit(num(raw(d, "shutter"), 180), 0, 720) / 360 : 0;
+    int count = samples(s, d, box, fit, open, alive);
+    Affine at[32];
+    double times[32];
+    Box bounds = box, ext = { 0 };
+    if (!fit) for (int i = 0; i < n; i++) bounds = together(bounds, around(parts[i].m, parts[i].src.box));
+    for (int i = 0; i < count; i++) {
+        times[i] = d->ms + open * ((i + .5) / count - .5);
+        at[i] = position(s, d, box, fit, times[i]);
+        Box e = around(at[i], bounds);
+        ext = i ? together(ext, e) : e;
+    }
+    if (count == 1) {
+        if (!at->a && !at->b) return;
+        if (!matte && !f.any && mode == OVER && n == 1) {
+            draw(scene, parts->src, then(parts->m, then(*at, c->view)), mask, then(c->out, back(*at)), opacity * parts->opacity, false, c, c->range);
+            return;
+        }
+    }
+    ext = whole(ext);
+    bool clamp = fit && !*word(d, "mask") && ext.x <= 0 && ext.y <= 0 && ext.x + ext.w >= c->w && ext.y + ext.h >= c->h;
+    double pad = ceil(reach(&f, c->h) * c->zoom), x0 = scene->x - pad, y0 = scene->y - pad, x1 = scene->x + scene->w + pad, y1 = scene->y + scene->h + pad;
+    if (!clamp) {
+        Box e = around(c->view, ext);
+        x0 = fmax(x0, floor(e.x) - 1 - pad);
+        y0 = fmax(y0, floor(e.y) - 1 - pad);
+        x1 = fmin(x1, ceil(e.x + e.w) + 1 + pad);
+        y1 = fmin(y1, ceil(e.y + e.h) + 1 + pad);
+    }
+    if (x1 <= x0 || y1 <= y0) return;
+    Pic top = pic_new((int)x0, (int)y0, (int)(x1 - x0), (int)(y1 - y0), true);
+    Pic sample = { 0 }, still = { 0 };
+    if (count > 1) {
+        sample = pic_new(top.x, top.y, top.w, top.h, false);
+        // Freeze the contents of a camera or group once. Nested shutters should
+        // never multiply the number of renders or re-read a video frame.
+        if (parts->src.scene) {
+            const Scene *inner = parts->src.scene;
+            double k = fmin(1, sqrt(16777216 / (inner->w * inner->h)));
+            still = pic_new(0, 0, (int)ceil(inner->w * k), (int)ceil(inner->h * k), true);
+            render(inner, &still, (Affine){ k, 0, 0, k, 0, 0 });
+            Box b = parts->src.box;
+            parts->src = (Source){ .pic = &still, .box = { k * b.x, k * b.y, k * b.w, k * b.h } };
+            parts->m = (Affine){ 1 / k, 0, 0, 1 / k, 0, 0 };
+        }
+    }
+    for (int j = 0; j < count; j++) {
+        Pic *one = j ? &sample : &top;
+        if (j) parallel(one->h, 64, clear_rows, one);
+        if (at[j].a || at[j].b) {
+            Affine to_mask = then(c->out, back(at[j])), view = then(at[j], c->view);
+            for (int i = 0; i < n; i++) {
+                Part part = parts[i];
+                Kept *art = NULL;
+                if (alive && times[j] != d->ms) {
+                    Spec now = *d;
+                    now.ms = times[j];
+                    art = artwork(&now, box.w, box.h, c->h, &part.m);
+                    part.src = (Source){ .frame = &art->f, .box = { 0, 0, art->f.w, art->f.h } };
+                }
+                draw(one, part.src, then(part.m, view), mask, to_mask, part.opacity, clamp && count == 1, pad ? NULL : c, c->range);
+                kept_done(art);
+            }
+        }
+        if (j) parallel(top.h, 64, fade_rows, &(Fade){ &top, one, 1.f / (float)(j + 1) });
+    }
+    pic_free(&sample);
+    pic_free(&still);
+    effects(&top, ext, &f, c, clamp, d->ms);
+    parallel(scene->h, 16, blend_rows, &(Blend){ scene, &top, (float)opacity, mode, matte });
+    pic_free(&top);
+}
+
+/// A clip or, for a camera, the scene so far. Both share crop, mask, placement and effects.
+static void frame(const Scene *s, Pic *scene, const Canvas *c, Source src, const Spec *d) {
+    src.box = cropped(src.box, d);
+    double opacity = limit(pct(d, "opacity", 100), 0, 1);
+    if (src.box.w <= 0 || src.box.h <= 0 || opacity <= 0) return;
+    Box box = whole(src.box);
+    Mask mask = mask_new(d, box);
+    Part part = { src, { 1, 0, 0, 1, 0, 0 }, 1 };
+    add(s, scene, c, &part, 1, box, d, &mask, opacity, OVER, word(d, "fit"), NULL);
+    pic_free(&mask.soft);
+}
+
+static bool draws(const char *type) {
+    return !strcmp(type, "text") || !strcmp(type, "caption") || !strcmp(type, "callout") || !strcmp(type, "shape") ||
+        !strcmp(type, "image") || !strcmp(type, "video") || !strcmp(type, "cursor") || !strcmp(type, "group");
+}
+static const J *matte_of(const Scene *s, const J *layer) {
+    const J *matte = get(layer, "matte");
+    if (!matte) return NULL;
+    const J *other = named_layer(s, str(get(matte, "layer")));
+    if (!other || other == layer || !draws(str(get(other, "type")))) return NULL;
+    const char *type = str(get(layer, "type"));
+    if (!draws(type) && strcmp(type, "adjustment") && strcmp(type, "mask")) return NULL;
+    const J *mode = get(matte, "mode");
+    const char *m = str(mode);
+    if (!mode || mode->type == J_NULL || !strcmp(m, "alpha") || !strcmp(m, "luma") || !strcmp(m, "alphaInverted") || !strcmp(m, "lumaInverted")) return other;
+    return NULL;
+}
+static bool cuts_out(const Scene *s, const J *layer) {
+    if (!*str(get(layer, "id"))) return false;
+    for (const J *p = first_layer(s); p; p = p->next) if (get(p, "matte") && matte_of(s, p) == layer) return true;
+    return false;
+}
+
+static void add_layer(const Scene *s, Pic *scene, const Canvas *c, const Spec *d, const Matte *matte) {
     const char *type = word(d, "type");
     double alpha = limit(pct(d, "opacity", 100), 0, 1);
     if (alpha == 0) return;
@@ -1086,7 +1396,7 @@ static void add_layer(const Scene *s, Pic *scene, const Canvas *c, const Spec *d
             memcpy(with.px, scene->px, (size_t)scene->w * (size_t)scene->h * 16);
             effects(&with, whole(all), &f, c, true, d->ms);
         }
-        parallel(scene->h, 16, mix_rows, &(Veil){ scene, with.px ? &with : NULL, &mask, c->out, (float)alpha });
+        parallel(scene->h, 16, mix_rows, &(Veil){ scene, with.px ? &with : NULL, &mask, c->out, (float)alpha, matte });
         pic_free(&with);
         pic_free(&mask.soft);
         return;
@@ -1098,15 +1408,12 @@ static void add_layer(const Scene *s, Pic *scene, const Canvas *c, const Spec *d
     double w = fmin(16384, pct(d, "width", group ? 100 : text ? 60 : cursor ? 5 : 25) * c->w);
     double h = fmin(16384, pct(d, "height", group ? 100 : text ? 16 : cursor ? 8 : 20) * c->h);
     if (!(w >= .1) || !(h >= .1)) return;
-    Box box = { 0, 0, w, h }, ext;
-    Affine m = place(box, c->w, c->h, d, NULL);
-    if (m.a == 0 && m.b == 0) return;
-    ext = around(m, box);
+    Box box = { 0, 0, w, h };
     Part parts[2];
     int n = 0;
     Kept *art = NULL, *ring = NULL;
     Scene inner = { .exposure = s->exposure, .layers = raw(d, "layers"), .count = INT_MAX, .depth = s->depth + 1, .clock = d->ms, .w = w, .h = h, .root_w = s->root_w, .root_h = s->root_h, .range = s->range };
-    if (group) parts[n++] = (Part){ { .scene = &inner, .box = box }, m, 1 };
+    if (group) parts[n++] = (Part){ { .scene = &inner, .box = box }, { 1, 0, 0, 1, 0, 0 }, 1 };
     else if (image || video) {
         const Frame *f;
         if (image) {
@@ -1119,10 +1426,10 @@ static void add_layer(const Scene *s, Pic *scene, const Canvas *c, const Spec *d
         Box part = cropped((Box){ 0, 0, f->w * (f->aspect > 0 ? f->aspect : 1), f->h }, d);
         const char *fit = word(d, "fit");
         if (part.w > 0) {
-            Affine into = place(whole(part), w, h, NULL, *fit ? fit : "fit");
+            Affine into = place(whole(part), w, h, NULL, *fit ? fit : "fit", false);
             Box seen = around(back(into), box); // what lies inside of the layer's box
             double x0 = fmax(part.x, seen.x), y0 = fmax(part.y, seen.y), x1 = fmin(part.x + part.w, seen.x + seen.w), y1 = fmin(part.y + part.h, seen.y + seen.h);
-            if (x1 > x0 && y1 > y0) parts[n++] = (Part){ { .frame = f, .box = { x0, y0, x1 - x0, y1 - y0 } }, then(into, m), 1 };
+            if (x1 > x0 && y1 > y0) parts[n++] = (Part){ { .frame = f, .box = { x0, y0, x1 - x0, y1 - y0 } }, into, 1 };
         }
     } else {
         Affine unscale;
@@ -1134,23 +1441,32 @@ static void add_layer(const Scene *s, Pic *scene, const Canvas *c, const Spec *d
             for (int i = 0; i < 4; i++) look[i].next = &look[i + 1];
             J all = { .type = J_DICT, .count = 5, .child = look };
             ring = artwork(&(Spec){ &all, NULL, 0 }, 2 * r, 2 * r, c->h, &unscale);
-            Affine there = then(then(unscale, (Affine){ 1, 0, 0, 1, -r, -r }), m);
+            Affine there = then(unscale, (Affine){ 1, 0, 0, 1, -r, -r });
             parts[n++] = (Part){ { .frame = &ring->f, .box = { 0, 0, ring->f.w, ring->f.h } }, there, 1 - pulse };
-            Box e = around(there, parts[0].src.box);
-            double x1 = fmax(ext.x + ext.w, e.x + e.w), y1 = fmax(ext.y + ext.h, e.y + e.h);
-            ext.x = fmin(ext.x, e.x);
-            ext.y = fmin(ext.y, e.y);
-            ext.w = x1 - ext.x;
-            ext.h = y1 - ext.y;
         }
         art = artwork(d, w, h, c->h, &unscale);
-        parts[n++] = (Part){ { .frame = &art->f, .box = { 0, 0, art->f.w, art->f.h } }, then(unscale, m), 1 };
+        parts[n++] = (Part){ { .frame = &art->f, .box = { 0, 0, art->f.w, art->f.h } }, unscale, 1 };
     }
     Mask mask = mask_new(d, box);
-    if (n) add(scene, c, parts, n, ext, d, &mask, back(m), alpha, blend_mode(d), false);
+    if (n) add(s, scene, c, parts, n, box, d, &mask, alpha, blend_mode(d), NULL, matte);
     pic_free(&mask.soft);
     kept_done(art);
     kept_done(ring);
+}
+
+// A matte may itself have a matte. Hidden layers can still cut a hole, but a
+// layer outside its time range is transparent. Use the same depth limit as groups.
+static void layer_with_matte(const Scene *s, Pic *dst, const Canvas *c, const Spec *d) {
+    const J *other = matte_of(s, d->base);
+    if (!other) { add_layer(s, dst, c, d, NULL); return; }
+    const char *mode = str(get(get(d->base, "matte"), "mode"));
+    Matte matte = { pic_new(dst->x, dst->y, dst->w, dst->h, true), !strncmp(mode, "luma", 4), strstr(mode, "Inverted") != NULL };
+    Scene inner = *s;
+    inner.depth++;
+    Spec mask;
+    if (inner.depth < 12 && in_time(&inner, other, &mask)) layer_with_matte(&inner, &matte.pic, c, &mask);
+    add_layer(s, dst, c, d, &matte);
+    pic_free(&matte.pic);
 }
 
 /// Draws a scene where `view` puts it. What is below a camera is drawn where the camera shows it, so a move into the
@@ -1159,12 +1475,15 @@ static void render(const Scene *s, Pic *dst, Affine view) {
     Canvas c = { s->w, s->h, view, back(view), sqrt(fabs(view.a * view.d - view.b * view.c)), s->range, s->root_w, s->root_h };
     Spec d, camera;
     int i = 0, at = -1;
-    for (const J *l = first_layer(s); l && i < s->count; l = l->next, i++)
-        if (active(s, l, &d) && !strcmp(word(&d, "type"), "camera")) { at = i; camera = d; }
+    bool mattes = false;
+    for (const J *l = first_layer(s); l; l = l->next, i++) {
+        if (get(l, "matte")) mattes = true;
+        if (i < s->count && active(s, l, &d) && !strcmp(word(&d, "type"), "camera")) { at = i; camera = d; }
+    }
     if (at >= 0) {
         Scene below = *s;
         below.count = at;
-        frame(dst, &c, (Source){ .scene = &below, .box = whole((Box){ 0, 0, s->w, s->h }) }, &camera);
+        frame(s, dst, &c, (Source){ .scene = &below, .box = whole((Box){ 0, 0, s->w, s->h }) }, &camera);
     } else if (s->below) {
         Pic over = pic_new(dst->x, dst->y, dst->w, dst->h, !s->opaque);
         render(s->below, dst, view);
@@ -1173,10 +1492,11 @@ static void render(const Scene *s, Pic *dst, Affine view) {
         pic_free(&over);
     } else {
         if (s->opaque) parallel(dst->h, 64, fill_rows, &(Fill){ dst, s->behind });
-        if (s->clip) frame(dst, &c, (Source){ .frame = s->clip, .box = { 0, 0, s->clip->w * (s->clip->aspect > 0 ? s->clip->aspect : 1), s->clip->h } }, s->motion);
+        if (s->clip) frame(s, dst, &c, (Source){ .frame = s->clip, .box = { 0, 0, s->clip->w * (s->clip->aspect > 0 ? s->clip->aspect : 1), s->clip->h } }, s->motion);
     }
     i = 0;
-    for (const J *l = first_layer(s); l && i < s->count; l = l->next, i++) if (i > at && active(s, l, &d)) add_layer(s, dst, &c, &d);
+    for (const J *l = first_layer(s); l && i < s->count; l = l->next, i++)
+        if (i > at && active(s, l, &d) && !(mattes && cuts_out(s, l))) layer_with_matte(s, dst, &c, &d);
 }
 
 static V4 behind(const Spec *d) {

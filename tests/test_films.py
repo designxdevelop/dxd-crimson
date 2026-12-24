@@ -619,7 +619,8 @@ def test_a_world_gets_finished_whatever_baku_says(b):
     assert picture_size(b.load("w")["shots"][0]["video_path"]) == "1920,1080,24/1,24" and not list(renders.glob("*-frames"))
 
     # Without a graphics card that works, the same Blender goes on with the processor: a new one would try the card again.
-    b.edit("w", lambda p: p["shots"][0].update(duration_ms=400))
+    # Extend past the existing footage so this is a repair, not a request for a new take.
+    b.edit("w", lambda p: p["shots"][0].update(duration_ms=1200))
     b.baku(*[["render.sequence", "NO_CARD"]] * 3)
     b.run("render", "w", "--shot", "gate")
     calls = [c["do"] for c in b.baku()]

@@ -63,8 +63,17 @@ new = old.replace(OLD.encode(), NEW.encode())
 
 
 def lay_out(at, program, version):
-    shutil.rmtree(at, ignore_errors=True)
-    assert not at.exists(), f"{at} is held by a program"
+    # Windows can still have the image mapped briefly after the last MCP process exits.
+    until = time.monotonic() + (5 if WINDOWS else 0)
+    while at.exists():
+        try:
+            shutil.rmtree(at)
+        except OSError as error:
+            if time.monotonic() >= until or getattr(error, "winerror", None) not in (5, 32, 145):
+                raise
+            if error.winerror == 5 and error.filename and not os.access(error.filename, os.W_OK):
+                os.chmod(error.filename, 0o600)
+            time.sleep(.1)
     (at / "bin").mkdir(parents=True)
     for part in "bridges", "web", "fonts", ".opencode": shutil.copytree(ROOT / part, at / "share" / part)
     shutil.copy(ROOT / "opencode.json", at / "share")
