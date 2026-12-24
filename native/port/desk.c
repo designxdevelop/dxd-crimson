@@ -13,6 +13,7 @@
 #include <shobjidl.h>
 #else
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <sys/prctl.h>
 #include <unistd.h>
