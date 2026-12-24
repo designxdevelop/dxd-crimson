@@ -24,7 +24,8 @@ function Save-Screen($name) {
 function Get-Front { $t = [Text.StringBuilder]::new(256); [void][Native.User]::GetWindowText([Native.User]::GetForegroundWindow(), $t, 256); "$t" }
 function Get-Title { $app.Refresh(); $app.MainWindowTitle }
 function Wait-For($what, [scriptblock]$so) {
-  foreach ($i in 1..100) { if (& $so) { "ok    $what" | Out-Host; return }; Start-Sleep -Milliseconds 200 }
+  $end = (Get-Date).AddSeconds(20)
+  while ((Get-Date) -lt $end) { if (& $so) { "ok    $what" | Out-Host; return }; Start-Sleep -Milliseconds 200 }
   Save-Screen trouble
   throw "not so: $what. In front is '$(Get-Front)'."
 }
@@ -50,10 +51,10 @@ function Wait-End($what) {
 }
 function Get-Key { '{"account":"openai_api_key"}' | & $Program native secret }
 
-$person = "$env:TEMP\Jörg Test"
+# Not USERPROFILE: without the desktop in there, Windows' dialogs complain.
+$person = "$env:PUBLIC\Jörg Test"
 Remove-Item -Recurse -Force $person -ErrorAction SilentlyContinue
 $videos = (New-Item -ItemType Directory "$person\Videos\Crimson").FullName
-$env:USERPROFILE = $person
 $env:LOCALAPPDATA = "$person\AppData\Local"
 $env:CRIMSON_HOME = $videos
 $harvest = "$videos\Ernte im März.crimson"
@@ -105,7 +106,7 @@ Save-Screen explorer
 $shell.Windows() | ForEach-Object { $_.Quit() }
 
 Push Menu
-Push 'Close Project'
+Push 'Close Project Ctrl+W'
 Wait-For 'the start screen has both' { (Find 'Show Ernte im März in Explorer') -and (Find 'Show Zweite Fassung in Explorer') }
 Save-Screen recent
 Send '^o'
