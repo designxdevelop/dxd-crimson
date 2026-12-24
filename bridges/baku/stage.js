@@ -766,11 +766,15 @@ export class Stage {
     return ob;
   }
 
-  /** A moon or a planet behind everything. size: degrees across (the real moon has 0.5); up and turn: where it stands, in degrees. */
-  moon({ size = 16, up = 14, turn = 8, color = '#e2dccf', seed = 1, bright = 0.9, full = 0.45 } = {}) {
+  /**
+   * A moon or a planet behind everything. size: degrees across (the real moon has 0.5); up and turn: where it stands, in
+   * degrees. broken: 0 to 1, how wide a chasm splits it from the top; light the colour of glow stands in it and runs
+   * through cracks across its face, further and further during the part of the shot that wakes gives.
+   */
+  moon({ size = 16, up = 14, turn = 8, color = '#e2dccf', seed = 1, bright = 0.9, full = 0.45, broken = 0, glow = '#ffc84a', wakes = [0, 0.8] } = {}) {
     const rad = Math.PI / 180;
     const dir = [Math.sin(turn * rad) * Math.cos(up * rad), Math.cos(turn * rad) * Math.cos(up * rad), Math.sin(up * rad)];
-    const away = 15000;
+    const away = Math.max(15000, 11000 / (1 - Math.tan((size / 2) * rad))); // a huge one must not reach into the clouds
     const mesh = D.meshes.new('Moon');
     const [rows, cols] = [96, 192];
     const verts = [];
@@ -795,15 +799,153 @@ export class Stage {
     const lit = g.math('POWER', g.math('MAXIMUM', g.vec('DOT_PRODUCT', normal, from.map((v) => v / len)), 0), 0.8);
     const base = hex(color);
     const tone = g.mix(g.range(plains, 0.4, 0.6, 0, 1, true), base.map((v, i) => (i < 3 ? v * 0.3 : 1)), base);
-    const glow = g.n('Emission', { Color: tone, Strength: g.math('MULTIPLY', lit, bright) }).outputs[0];
+    let face = g.vec('SCALE', tone, undefined, g.math('MULTIPLY', lit, bright));
+    let sky = [1, 1, 1, 1];
+    if (broken) [face, sky] = this.chasm(mat, g, face, { dir, seed, broken, glow: hex(glow), wakes });
     const add = mat.node_tree.nodes.new('ShaderNodeAddShader'); // the sky stands in front of it, as it does by day
-    g.link(glow, add.inputs[0]);
-    g.link(g.n('BsdfTransparent').outputs[0], add.inputs[1]);
+    g.link(g.n('Emission', { Color: face, Strength: 1 }).outputs[0], add.inputs[0]);
+    g.link(g.n('BsdfTransparent', { Color: sky }).outputs[0], add.inputs[1]);
     g.link(add.outputs[0], mat.node_tree.nodes.get('Material Output').inputs.get('Surface'));
     const ob = this.link('Moon', mesh, mat);
     ob.scale = [r, r, r];
     ob.location = dir.map((v) => v * away);
     ob.visible_shadow = false;
+    if (broken) this.rubble(dir, r, away, broken, seed);
+    return ob;
+  }
+
+  /** The break in a moon: a torn chasm from its top down, light deep in it, and cracks that run out of it. */
+  chasm(mat, g, face, { dir, seed, broken, glow, wakes }) {
+    const right = [dir[1], -dir[0], 0].map((v) => v / Math.hypot(dir[0], dir[1]));
+    const above = [right[1] * dir[2] - right[2] * dir[1], right[2] * dir[0] - right[0] * dir[2], right[0] * dir[1] - right[1] * dir[0]];
+    const p = g.n('TexCoord').outputs.get('Object');
+    const from = g.vec('ADD', p, [seed * 5.3, 0, seed * 2.1]);
+    const torn = (v, scale, much) => g.vec('ADD', v, g.vec('SCALE', g.vec('SUBTRACT', g.n('TexNoise', { Vector: from, Scale: scale, Detail: 6, Roughness: 0.62 }).outputs.get('Color'), [0.5, 0.5, 0.5]), undefined, much));
+    // How far through the shot the light has come: it starts in the chasm and runs outwards.
+    const wake = g.n('Value');
+    wake.name = 'Wake';
+    const last = this.scene.frame_end;
+    const [a, b] = wakes.map((w) => 1 + w * (last - 1));
+    if (b > a) animate(mat.node_tree, 'nodes["Wake"].outputs[0].default_value', null, [[a, 0], [b, 1]]);
+    else wake.outputs[0].default_value = 1;
+    const on = wake.outputs[0];
+    const across = g.vec('DOT_PRODUCT', torn(torn(p, 1.7, 0.62), 11, 0.075), right);
+    const height = g.vec('DOT_PRODUCT', p, above);
+    const off = g.math('ABSOLUTE', across);
+    const wide = g.math('MULTIPLY', g.range(height, -0.85, 1, 0.012, 0.26 * broken), g.range(g.n('TexNoise', { Vector: from, Scale: 3.2, Detail: 2 }).outputs[0], 0.3, 0.7, 0.55, 1.35));
+    const deep = g.math('SUBTRACT', 1, g.math('DIVIDE', off, wide)); // 0 at its edge, 1 in its middle, below 0 beside it
+    const hole = g.range(deep, 0, 0.05, 0, 1, true);
+    const rock = g.n('TexNoise', { Vector: from, Scale: 16, Detail: 8, Roughness: 0.7 }).outputs[0];
+    // Broken rock reaches into the chasm from both sides, and what lies deep in it shines past that.
+    const ledges = g.n('TexVoronoi', { Vector: torn(from, 9, 0.12), Scale: 7, Randomness: 1 }).outputs.get('Distance');
+    const depth = g.math('ADD', deep, g.math('ADD', g.math('MULTIPLY', g.math('SUBTRACT', ledges, 0.45), 0.55), g.math('MULTIPLY', g.math('SUBTRACT', rock, 0.5), 0.35)));
+    const heat = g.math('MULTIPLY', g.math('ADD', g.range(depth, 0.02, 0.5, 0, 0.12), g.range(depth, 0.42, 0.95, 0, 1, true)), g.range(on, 0, 0.3, 0, 1, true));
+    // Cracks lie between plates, large ones everywhere and small ones near the chasm. The light finds the near ones first.
+    const crack = (scale, width, near) => {
+      const edge = g.n('TexVoronoi', { Vector: torn(torn(p, 3, 0.3), 13, 0.05), Scale: scale, Randomness: 1 }, { feature: 'DISTANCE_TO_EDGE' }).outputs.get('Distance');
+      const w = g.math('ADD', 0.0015, g.math('MULTIPLY', width, g.range(off, 0, near, 1, 0)));
+      const there = g.range(off, near * 0.7, near, 1, 0, true);
+      return [w, g.math('MULTIPLY', w, 9)].map((far) => g.math('MULTIPLY', there, g.math('SUBTRACT', 1, g.range(edge, 0, far, 0, 1, true))));
+    };
+    const [[wideOnes, wideGlow], [smallOnes, smallGlow]] = [crack(1.55, 0.032, 1.6), crack(4.2, 0.04, 0.55)];
+    const cracks = g.math('MAXIMUM', wideOnes, smallOnes);
+    const halo = g.math('POWER', g.math('MAXIMUM', wideGlow, smallGlow), 2.5);
+    const reached = g.range(g.math('SUBTRACT', g.math('MULTIPLY', on, 1.7), g.math('ADD', off, g.math('MULTIPLY', rock, 0.35))), 0, 0.22, 0, 1, true);
+    const beside = g.math('MULTIPLY', g.math('EXPONENT', g.math('MULTIPLY', off, -7)), g.range(on, 0, 0.5, 0, 0.55, true)); // light that falls on the ground around
+    const ground = g.vec('ADD', g.vec('SCALE', face, undefined, g.math('SUBTRACT', 1, g.math('MULTIPLY', cracks, 0.75))), g.vec('MULTIPLY', face, g.vec('SCALE', glow.slice(0, 3), undefined, g.math('MULTIPLY', beside, 6))));
+    const warm = g.math('MULTIPLY', g.math('ADD', g.math('MULTIPLY', g.math('POWER', cracks, 2), 3), g.math('MULTIPLY', halo, 0.4)), reached);
+    const outside = g.vec('ADD', ground, g.vec('SCALE', glow.slice(0, 3), undefined, warm));
+    const walls = g.vec('SCALE', face, undefined, g.math('MULTIPLY', g.range(depth, 0, 0.6, 0.5, 0), g.range(ledges, 0.1, 0.6, 0.2, 1)));
+    const inside = g.vec('ADD', walls, g.vec('ADD', g.vec('SCALE', glow.slice(0, 3), undefined, g.math('MULTIPLY', heat, 4.5)), g.vec('SCALE', [1, 0.72, 0.36], undefined, g.math('MULTIPLY', g.math('POWER', heat, 4), 7))));
+    // Its own light outshines the sky in front of it, which would turn gold into pink.
+    const strong = g.mix(hole, g.n('CombineColor', { Red: warm, Green: warm, Blue: warm }).outputs[0], g.n('CombineColor', { Red: heat, Green: heat, Blue: heat }).outputs[0]);
+    return [g.mix(hole, outside, inside), g.vec('SUBTRACT', [1, 1, 1], g.vec('MINIMUM', g.vec('SCALE', strong, undefined, 1.6), [1, 1, 1]))];
+  }
+
+  /** What broke off a moon: rocks of every size in front of its chasm and beyond its rim, turning slowly. */
+  rubble(dir, r, away, broken, seed) {
+    const any = random(seed * 57 + 11);
+    const right = [dir[1], -dir[0], 0].map((v) => v / Math.hypot(dir[0], dir[1]));
+    const above = [right[1] * dir[2] - right[2] * dir[1], right[2] * dir[0] - right[0] * dir[2], right[0] * dir[1] - right[1] * dir[0]];
+    const mat = this.material('Moon rubble', { 'Base Color': hex('#a59b8c'), Roughness: 0.95 }, { air: 0.5 });
+    const ob = this.link('Moon rubble', D.meshes.new('Moon rubble'));
+    const tree = D.node_groups.new('Moon rubble', 'GeometryNodeTree');
+    tree.interface.new_socket({ name: 'Geometry', in_out: 'OUTPUT', socket_type: 'NodeSocketGeometry' });
+    const g = nodes(tree);
+    const all = tree.nodes.new('GeometryNodeJoinGeometry');
+    const time = g.n('GeometryNodeInputSceneTime').outputs.get('Seconds');
+    for (let i = 0; i < 46; i++) {
+      const v = 1.12 - any() * 1.5;
+      const out = v > -0.2 && any() < 0.35; // beyond the rim, but never down among the hills
+      const u = (out ? 0.95 + 0.4 * any() : 0.1 + 0.5 * any() * any()) * (any() < 0.5 ? -1 : 1) * (0.6 + broken * 0.7);
+      const big = r * (0.004 + 0.045 * any() ** 4) * (0.6 + broken * 0.8);
+      const at = [0, 1, 2].map((k) => (dir[k] * (away - r * 1.15) + right[k] * u * r + above[k] * v * r) * 0.5);
+      const ball = g.n('GeometryNodeMeshIcoSphere', { Radius: big * 0.5, Subdivisions: 4 }).outputs[0];
+      const where = g.n('GeometryNodeInputPosition').outputs[0];
+      const cut = g.n('TexVoronoi', { Vector: g.vec('ADD', g.vec('SCALE', where, undefined, 1.5 / big), [i * 3.1, i, 0]), Scale: 1 }).outputs.get('Distance');
+      const fine = g.n('TexNoise', { Vector: g.vec('SCALE', where, undefined, 7 / big), Scale: 1, Detail: 5 }).outputs[0];
+      const shaped = g.n('GeometryNodeSetPosition', { Geometry: ball, Offset: g.vec('SCALE', where, undefined, g.math('ADD', g.math('MULTIPLY', cut, 0.7), g.math('SUBTRACT', g.math('MULTIPLY', fine, 0.3), 0.55))) }).outputs[0];
+      const turn = g.n('CombineXYZ', { X: any() * 6, Y: g.math('MULTIPLY_ADD', time, (any() - 0.5) * 0.35, any() * 6), Z: any() * 6 }).outputs[0];
+      const rise = g.vec('ADD', at, g.vec('SCALE', [0, 1, 2].map((k) => (right[k] * Math.sign(u) * 0.6 + above[k] * 0.5) * r * 0.006), undefined, time));
+      g.link(g.n('GeometryNodeTransform', { Geometry: shaped, Translation: rise, Rotation: turn, Scale: [1, 0.55 + any() * 0.45, 0.6 + any() * 0.4] }).outputs[0], all.inputs[0]);
+    }
+    g.link(g.n('GeometryNodeSetMaterial', { Geometry: all.outputs[0], Material: mat }).outputs[0], tree.nodes.new('NodeGroupOutput').inputs[0]);
+    ob.modifiers.new('Rubble', 'NODES').node_group = tree;
+    ob.visible_shadow = false;
+    return ob;
+  }
+
+  /**
+   * A small light that flies through points [x, y, z] during a part of the shot, slowly at first and then faster, and
+   * draws a thread of light as long as its last quarter of a second.
+   */
+  spark(points, { size = 0.2, during = [0, 0.6], color = '#ffc267', tail = 0.25, rush = 3 } = {}) {
+    const track = curve(points);
+    const last = this.scene.frame_end;
+    const [a, b] = during.map((w) => 1 + w * (last - 1));
+    const shine = (name, strength) => {
+      const mat = D.materials.new(name);
+      const g = nodes(mat.node_tree);
+      g.link(g.n('Emission', { Color: hex(color), Strength: strength }).outputs[0], mat.node_tree.nodes.get('Material Output').inputs.get('Surface'));
+      return mat;
+    };
+    const mesh = D.meshes.new('Spark');
+    const [verts, faces] = [[[0, 0, 1], [0, 0, -1]], []];
+    for (let j = 1; j < 8; j++) for (let i = 0; i < 12; i++) { const [u, v] = [(j / 8) * Math.PI, (i / 12) * 2 * Math.PI]; verts.push([Math.sin(u) * Math.cos(v), Math.sin(u) * Math.sin(v), Math.cos(u)]); }
+    for (let i = 0; i < 12; i++) {
+      const k = (i + 1) % 12;
+      faces.push([0, 2 + i, 2 + k], [1, 74 + k, 74 + i]);
+      for (let j = 0; j < 6; j++) faces.push([2 + j * 12 + i, 14 + j * 12 + i, 14 + j * 12 + k, 2 + j * 12 + k]);
+    }
+    mesh.from_pydata(verts, [], faces);
+    mesh.update();
+    const ob = this.link('Spark', mesh, shine('Spark', 90));
+    const so = (f) => Math.max(0, Math.min(1, (f - a) / Math.max(1, b - a))) ** rush;
+    // Far away it stays a point of light, not less.
+    const wide = (p) => Math.max(size / 2, Math.hypot(...p) * 0.0028);
+    const keys = [[], [], [], []];
+    for (let f = 1; f <= last; f++) {
+      const p = track(so(f));
+      for (let k = 0; k < 3; k++) keys[k].push([f, p[k]]);
+      keys[3].push([f, f < a - 1 || f > b ? 0 : wide(p)]);
+    }
+    for (let k = 0; k < 3; k++) { animate(ob, 'location', k, keys[k], 'LINEAR'); animate(ob, 'scale', k, keys[3], 'LINEAR'); }
+    const data = D.curves.new('Spark tail', 'CURVE');
+    data.dimensions = '3D';
+    data.bevel_depth = 1;
+    data.bevel_resolution = 2;
+    data.bevel_factor_mapping_start = data.bevel_factor_mapping_end = 'RESOLUTION';
+    const line = data.splines.new('POLY');
+    const n = 90;
+    line.points.add(n - 1);
+    for (let i = 0; i < n; i++) { const p = track(i / (n - 1)); line.points[i].co = [...p, 1]; line.points[i].radius = wide(p) * 0.08; }
+    data.materials.append(shine('Spark tail', 9));
+    const thread = D.objects.new('Spark tail', data);
+    this.scene.collection.objects.link(thread);
+    const [heads, ends] = [[], []];
+    for (let f = 1; f <= last; f++) { heads.push([f, so(f)]); ends.push([f, so(f - tail * this.P.fps)]); }
+    animate(data, 'bevel_factor_end', null, heads, 'LINEAR');
+    animate(data, 'bevel_factor_start', null, ends, 'LINEAR');
     return ob;
   }
 
@@ -921,7 +1063,7 @@ export class Stage {
     data.sensor_fit = 'HORIZONTAL';
     data.lens = lens;
     data.clip_start = 0.05;
-    data.clip_end = 20000;
+    data.clip_end = 40000;
     const cam = this.link('Camera', data);
     this.scene.camera = cam;
     if (fstop) {

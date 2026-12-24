@@ -278,7 +278,7 @@ Templates:
 
 #### Worlds
 
-A world is a short program on `bridges/baku/stage.js`, a film set for enormous places: sky and sun, dunes, mountains, the sea, hewn stone, letters, liquid metal, screens, birds, and a camera that flies through them. `bridges/baku/worlds/GUIDE.md` explains it, and the six worlds beside it are finished ones. Baku runs the program in a closed JavaScript without files or network, so a program a model wrote can be run safely.
+A world is a short program on `bridges/baku/stage.js`, a film set for enormous places: sky and sun, dunes, mountains, the sea, hewn stone, letters, liquid metal, screens, birds, and a camera that flies through them. `bridges/baku/worlds/GUIDE.md` explains it, and the worlds beside it are finished ones. Baku runs the program in a closed JavaScript without files or network, so a program a model wrote can be run safely.
 
 - **Who writes it.** `write_scene` in `src/world.blood` has the storyboard model write the program, builds it, shows the model four pictures and lets it correct them, up to five requests in all. Errors go back to it, too. Agents and the Director do the same themselves through the `crimson_world` tool, and `crimson world` does it from a shell. The program is kept as `assets/world-<shot>-<time>.js` and written again only when the words of the shot change.
 - **What is seen through the opening.** The clip behind it is made first (`making_order`), generated film two seconds longer than its shot (`film_lead`). It goes to Blender as one lossless file. The opening shows it exactly as a flat screen would, untouched by the light and the lens of the world, so the crossing is the same picture on both sides of the cut. Its sound comes up while the camera flies in.
