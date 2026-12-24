@@ -98,6 +98,12 @@ def show(r, title=TITLE, picture=PICTURE):
     return p
 
 
+def end(p):
+    if WINDOWS:  # ffplay.exe may only be what starts the real one
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True)
+    p.kill()
+
+
 def check(r, folder):
     seen = look(r)
     print("     sources:", [(s["id"], s["name"], s["w"], s["h"]) for s in seen["sources"]], seen["note"])
@@ -185,10 +191,10 @@ def check_window(r, folder, window, player, whole):
     r.start(film, window["id"])
     r.hear("recorder", "recording")
     time.sleep(2)
-    player.terminate()
+    end(player)
     assert r.hear("capture")["path"] == str(film)
     if cover:
-        cover.kill()
+        end(cover)
     info = look_at(film)
     assert abs(info["width"] - SIZE[0]) <= 2 and abs(info["height"] - SIZE[1]) <= 2 and float(info["duration"]) > 1.5, info
     at = frame(film, 1, info["width"], info["height"])
@@ -224,7 +230,7 @@ def main():
         recorder.p.kill()
         for p in (player, manager, server):
             if p:
-                p.kill()
+                end(p)
         if not keep:
             shutil.rmtree(folder, ignore_errors=True)
     print("capture: ok")

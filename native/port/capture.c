@@ -185,8 +185,21 @@ static bool pressed(const char *id, double *x, double *y) {
     return true;
 }
 
-/// Windows' own way to hand out a window first. Without it, the part of the desktop where the window is.
-static bool alone(void) { return ffmpeg_has("-filters", "gfxcapture"); }
+/// Windows' own way to hand out a window first. Without it, the part of the desktop where the window is. ffmpeg knows it
+/// from 8.1 on, but not every computer has the graphics for it, so it is tried once.
+static bool g_alone;
+static void try_alone(void) {
+    if (!ffmpeg_has("-filters", "gfxcapture")) return;
+    char *from = format("gfxcapture=hmonitor=%llu,hwdownload,format=bgra", (unsigned long long)(uintptr_t)MonitorFromPoint((POINT){ 0 }, MONITOR_DEFAULTTOPRIMARY));
+    Proc *p = run((const char *[]){ tool("ffmpeg"), "-nostdin", "-v", "quiet", "-f", "lavfi", "-i", from, "-frames:v", "1", "-f", "null", "-", NULL }, 0);
+    g_alone = p && proc_end(p) == 0;
+    free(from);
+}
+static bool alone(void) {
+    static atomic_int tried;
+    once(&tried, try_alone);
+    return g_alone;
+}
 static int grabber(const Order *o, int way, const Rect *at, const char **argv, char **own) {
     uint64_t handle = handle_of(o->source, NULL);
     if (way == 0 && alone()) {
@@ -204,7 +217,8 @@ static int grabber(const Order *o, int way, const Rect *at, const char **argv, c
     return 14;
 }
 static bool may_pick(const char **note) {
-    if (!alone()) *note = "This ffmpeg cannot read a window by itself. Keep the window in front and where it is, or install ffmpeg 8.1 or newer.";
+    if (!alone()) *note = ffmpeg_has("-filters", "gfxcapture") ? "This computer cannot hand out a window by itself. Keep the window in front and where it is."
+        : "This ffmpeg cannot read a window by itself. Keep the window in front and where it is, or install ffmpeg 8.1 or newer.";
     return true;
 }
 

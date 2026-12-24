@@ -19,7 +19,7 @@ Click **Record**, set the options, and choose what to record. Crimson counts dow
 | Choose from | the dialog of your desktop | Crimson's list | Crimson's list |
 | Highlight clicks | no: Wayland tells no app about them | yes | yes |
 | Computer sound | includes what Crimson plays | includes what Crimson plays | without Crimson, from Windows 10 2004 on |
-| A window that others cover | recorded whole | recorded whole | recorded whole with ffmpeg 8.1 or newer |
+| A window that others cover | recorded whole | recorded whole | recorded whole with ffmpeg 8.1 or newer and a graphics driver, else Crimson says to keep it in front |
 
 - Under Wayland it needs PipeWire and the xdg-desktop-portal of your desktop, such as `xdg-desktop-portal-hyprland`, `-wlr`, `-gnome` or `-kde`. Which of them share single windows is up to them. If one is missing, the sheet says so.
 - The film has the chosen frame rate throughout. A still desktop repeats its picture.
