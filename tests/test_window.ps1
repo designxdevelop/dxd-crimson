@@ -25,8 +25,8 @@ function Save-Screen($name) {
 # What is in front: a dialog, when one is open.
 function Get-Front { $t = [Text.StringBuilder]::new(256); [void][Native.User]::GetWindowText([Native.User]::GetForegroundWindow(), $t, 256); "$t" }
 function Get-Title { $app.Refresh(); $app.MainWindowTitle }
-function Wait-For($what, [scriptblock]$so) {
-  $end = (Get-Date).AddSeconds(20)
+function Wait-For($what, [scriptblock]$so, $seconds = 20) {
+  $end = (Get-Date).AddSeconds($seconds)
   while ((Get-Date) -lt $end) { if (& $so) { "ok    $what" | Out-Host; return }; Start-Sleep -Milliseconds 200 }
   Save-Screen trouble
   throw "not so: $what. In front is '$(Get-Front)'."
@@ -100,6 +100,8 @@ Write-Text '"Äpfel.png" "Birnen.png"'
 Save-Screen import
 Send '~'
 Wait-For 'both are clips now' { $p = Get-Content -Raw "$harvest\projects\*\project.json"; $p -match 'Äpfel' -and $p -match 'Birnen' }
+Wait-For 'both are being made' { Find 'Making 2 clips' }
+Wait-For 'both are made' { !(Find 'Making 2 clips') -and !(Find 'Making 1 clip') } 180
 Save-Screen project
 
 Send '^+s'
