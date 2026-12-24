@@ -30,7 +30,7 @@ Every picture is a frame of the 90-second reel. It was made in Crimson, voices a
 ## Make your first video
 
 1. [Download Crimson](https://github.com/designxdevelop/dxd-crimson/releases/latest/download/Crimson-macOS-arm64.zip) and move it to Applications. It needs a Mac with Apple silicon and macOS 15 or later.
-2. Open it. It has everything it needs, or gets it by itself in the first minutes: about 420 MB, while you look around.
+2. Open it. It gets everything else by itself in the background: about 750 MB, Blender included, while you look around.
 3. Open **Settings** and add a key. A Google Gemini key covers pictures, film, voices and music. An OpenCode Zen key covers everything except music.
 4. Choose **New Project**, describe the video and get a storyboard with shots, titles, lines and music.
 5. Press **Make all**. It shows the total before it spends anything.

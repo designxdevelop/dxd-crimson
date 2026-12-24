@@ -25,7 +25,7 @@ crimson setup
 crimson update
 ```
 
-`setup` gets Python, Chrome and Baku if they are not on this Mac. The app does that by itself, and Blender comes with the first clip that is made in it. They go into `~/Library/Application Support/Crimson/tools` and leave your own installations alone.
+`setup` gets Python, Chrome, Baku and Blender if they are not on this Mac. The app does that by itself. They go into `~/Library/Application Support/Crimson/tools` and leave your own installations alone.
 
 `words` writes down what is said and [cuts the video by its text](editing.md#cut-the-words):
 
