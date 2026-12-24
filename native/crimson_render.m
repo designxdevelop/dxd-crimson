@@ -149,6 +149,8 @@ static const double early = .001;
     OSType _decodeFormat;
     CGAffineTransform _orientation;
     CrimsonFrames *_other;
+    // The films over the video that are on now, by their place among the layers.
+    NSMutableDictionary<NSString *, CrimsonFrames *> *_films;
 }
 
 - (void)reset {
@@ -321,9 +323,43 @@ static const double early = .001;
     return CrimsonComposite(source, size, graphicsOnly ? @{} : m, layers, localMS + [clip[@"motion_offset_ms"] doubleValue], globalMS, alpha || graphicsOnly);
 }
 
+/// The layers with the picture of this moment in every film. Motion does not decode; it places what it is given.
+- (NSArray *)filmed:(NSArray *)layers at:(double)ms hdr:(BOOL)hdr place:(NSString *)place on:(NSMutableSet *)on {
+    if (![layers isKindOfClass:NSArray.class] || place.length > 60) return layers;
+    NSMutableArray *out;
+    for (NSUInteger i = 0; i < layers.count; i++) {
+        NSDictionary *layer = object(layers[i]);
+        double local = ms - [object(layer)[@"start_ms"] doubleValue], length = [layer[@"duration_ms"] doubleValue];
+        BOOL group = [layer[@"type"] isEqual:@"group"], film = [layer[@"type"] isEqual:@"video"];
+        if ((!group && !film) || [layer[@"hidden"] boolValue] || local < 0 || (length > 0 && local >= length)) continue;
+        NSString *here = [place stringByAppendingFormat:@"/%lu", (unsigned long)i];
+        id value;
+        if (group) value = [self filmed:layer[@"layers"] at:local hdr:hdr place:here on:on];
+        else {
+            [on addObject:here];
+            CrimsonFrames *reader = _films[here];
+            if (!reader) { reader = [CrimsonFrames new]; reader.outputHLG = _outputHLG; _films[here] = reader; }
+            [reader open:string(layer[@"path"]) hdr:hdr];
+            value = [reader frame:([layer[@"trim_in_ms"] doubleValue] + local) / 1000 reverse:NO];
+            if (reader.error) _layerError = reader.error;
+        }
+        if (!value) continue;
+        if (!out) out = [layers mutableCopy];
+        NSMutableDictionary *with = [layer mutableCopy];
+        with[group ? @"layers" : @"picture"] = value;
+        out[i] = with;
+    }
+    return out ?: layers;
+}
+
 - (CIImage *)picture:(NSArray<NSDictionary *> *)clips at:(NSUInteger)index layers:(NSArray *)layers size:(CGSize)size
                local:(double)localMS global:(double)globalMS hdr:(BOOL)hdr
                alpha:(BOOL)alpha graphicsOnly:(BOOL)graphicsOnly {
+    _layerError = nil;
+    if (!_films) _films = [NSMutableDictionary new];
+    NSMutableSet *on = [NSMutableSet new];
+    layers = [self filmed:layers at:globalMS hdr:hdr place:@"" on:on];
+    for (NSString *place in _films.allKeys) if (![on containsObject:place]) [_films removeObjectForKey:place];
     // Two decoders take turns at every fade, so the clip before is still open where it ended.
     BOOL turn = NO;
     for (NSUInteger i = 1; i <= index; i++) turn ^= [clips[i][@"fade_ms"] doubleValue] > 0;
@@ -368,7 +404,7 @@ static const double early = .001;
     if (!jpeg) return @{@"error":@"The preview could not be encoded."};
     return @{@"sourceWidth":@(_sourceSize.width ?: w), @"sourceHeight":@(_sourceSize.height ?: h),
              @"dataURL":[@"data:image/jpeg;base64," stringByAppendingString:[jpeg base64EncodedStringWithOptions:0]],
-             @"note":_error ?: (_path.length ? @"" : @"Make this clip to see the picture.")};
+             @"note":_error ?: _layerError ?: (_path.length ? @"" : @"Make this clip to see the picture.")};
 }
 @end
 
@@ -497,9 +533,9 @@ static NSString *encodeVideo(NSDictionary *plan) {
         CIImage *picture = [reader picture:clips at:index layers:plan[@"layers"] size:size
             local:(projectFrame - start) * 1000 / fps global:projectFrame * 1000 / fps hdr:hdr
             alpha:[settings[@"alpha"] boolValue] graphicsOnly:[settings[@"graphics_only"] boolValue]];
-        if (reader.error || !picture) {
+        if (reader.error || reader.layerError || !picture) {
             [writer cancelWriting];
-            return reader.error ?: @"Failed to draw a frame.";
+            return reader.error ?: reader.layerError ?: @"Failed to draw a frame.";
         }
         if (png) {
             NSString *file = [NSString stringWithFormat:@"frame-%07lld.png", i+1];

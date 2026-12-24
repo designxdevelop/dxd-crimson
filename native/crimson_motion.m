@@ -593,8 +593,11 @@ static CIImage *stack(CIImage *scene, CGSize canvas, CGSize root, NSArray *layer
             CIImage *image;
             if (group) {
                 image = stack(empty(size), size, root, list(d[@"layers"]), ms, depth + 1);
-            } else if ([type isEqual:@"image"]) {
-                image = cropped(localImage(str(d[@"path"]), size), d);
+            } else if ([type isEqual:@"image"] || [type isEqual:@"video"]) {
+                // Who calls this decodes the films and puts their pictures in (see CrimsonFrames).
+                id film = d[@"picture"];
+                image = [type isEqual:@"image"] ? localImage(str(d[@"path"]), size) : [film isKindOfClass:CIImage.class] ? film : nil;
+                image = cropped(image, d);
                 if (!image || CGRectIsEmpty(image.extent)) continue;
                 NSString *fit = str(d[@"fit"]);
                 image = place(image, image.extent, size, nil, fit.length ? fit : @"fit");

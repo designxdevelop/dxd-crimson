@@ -6,6 +6,8 @@
 @interface CrimsonFrames : NSObject
 @property(nonatomic, readonly) CGSize sourceSize;
 @property(nonatomic, readonly) NSString *error;
+/// A film among the layers that cannot be read. The rest of the picture is drawn without it.
+@property(nonatomic, readonly) NSString *layerError;
 /// A clip with `fade_ms` comes in over the one before it, which runs on past its cut and then holds its last
 /// frame. The first comes in over the background. Layers are not faded.
 - (CIImage *)picture:(NSArray<NSDictionary *> *)clips at:(NSUInteger)index layers:(NSArray *)layers size:(CGSize)size
