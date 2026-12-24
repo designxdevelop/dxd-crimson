@@ -26,13 +26,19 @@ function Install-Crimson([bool]$remove) {
   $programs = Join-Path $env:LOCALAPPDATA 'Programs'
   $app = Join-Path $programs 'Crimson'
   $link = Join-Path ([Environment]::GetFolderPath('Programs', 'Create')) 'Crimson.lnk'
-  $busy = 'it is still open, or an agent is using it. Close it, then run this again.'
   # New files wait here, and the old app goes here, so that there is always a whole one.
   $new = Join-Path $programs ".crimson-$PID"
+  # Windows lets go of a folder in which a program runs, but lets nobody write to the program itself.
+  function Move-Away {
+    try {
+      Get-ChildItem $app -Recurse -Filter *.exe | ForEach-Object { [IO.File]::Open($_.FullName, 'Open', 'ReadWrite', 'None').Close() }
+      Move-Item $app "$new\old"
+    } catch { throw 'it is still open, or an agent is using it. Close it, then run this again.' }
+  }
   New-Item -ItemType Directory $new -Force | Out-Null
   try {
     if ($remove) {
-      if (Test-Path $app) { try { Move-Item $app "$new\old" } catch { throw $busy } }
+      if (Test-Path $app) { Move-Away }
       if (Test-Path $link) { Remove-Item $link }
       Set-CrimsonPath "$app\bin" $false
       'Crimson is gone. Your videos and settings are still there.'
@@ -57,7 +63,7 @@ function Install-Crimson([bool]$remove) {
     if ($LASTEXITCODE -eq 0xC000001D -or $LASTEXITCODE -eq -1073741795) { throw 'this processor is too old: it has no AVX2.' }
     if ($LASTEXITCODE -or !$version) { throw "it does not run on this Windows ($LASTEXITCODE). It needs Windows 10 or newer." }
 
-    if (Test-Path $app) { try { Move-Item $app "$new\old" } catch { throw $busy } }
+    if (Test-Path $app) { Move-Away }
     try { Move-Item "$new\Crimson" $app } catch {
       if (Test-Path "$new\old") { Move-Item "$new\old" $app }
       throw

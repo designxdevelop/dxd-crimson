@@ -7,7 +7,7 @@ $ProgressPreference = 'SilentlyContinue'
 $archivePath = (Resolve-Path $Archive).Path
 $results = (New-Item -ItemType Directory $Out -Force).FullName
 $install = (Resolve-Path "$PSScriptRoot\..\scripts\install.ps1").Path
-function Assert($what, $so) { if ($so) { "ok    $what" } else { throw "not so: $what" } }
+function Assert($what, $so) { if ($so) { "ok    $what" } else { "not so: $what"; $script:wrong = $true } }
 # Windows PowerShell 5.1, as people have it.
 function Start-Install { $said = powershell.exe -NoProfile -ExecutionPolicy Bypass -File $install @args 2>&1 | Out-String; $said | Out-Host; $script:code = $LASTEXITCODE; $script:said = $said }
 function Save-Screen($name) {
@@ -88,3 +88,4 @@ Stop-Process $window; $window.WaitForExit()
 Start-Install -Uninstall
 Assert 'it can be removed' ($code -eq 0 -and !(Test-Path $app) -and !(Test-Path $link) -and (Get-UserPath) -eq '%USERPROFILE%\own;C:\other\')
 Assert 'and leaves the videos' (Test-Path $video.FullName)
+if ($wrong) { exit 1 }

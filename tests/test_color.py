@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end synthetic video tests for Crimson on a Mac with Metal and FFmpeg + libx265.
+"""End-to-end synthetic video tests for Crimson with FFmpeg + libx265. Only a Mac has what makes photos like a phone's.
 
 Run after scripts/build.sh with python3 tests/test_color.py. Set CRIMSON_BIN to verify
 a packaged command-line binary. A temporary project keeps real footage out of this test.
@@ -235,11 +235,12 @@ def verify(home):
             data=bytes(gray for gray in grays for _ in range(WIDTH // 2)) * HEIGHT)
     # As a phone saves them: in Display P3, and a HEIC of this size in tiles, of which ffmpeg shows one.
     wide = "/System/Library/ColorSync/Profiles/Display P3.icc"
-    command("sips", "-m", wide, "-s", "format", "jpeg", "-s", "formatOptions", "best", photo, "--out", jpeg)
-    command("sips", "-m", wide, "-z", str(HEIGHT * 4), str(WIDTH * 4), "-s", "format", "heic", photo, "--out", heic)
-    command("ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"color=0xd95940:s={WIDTH}x{HEIGHT}", "-frames:v", "1", assets / "red.png")
-    command("sips", "-e", wide, "-s", "format", "jpeg", "-s", "formatOptions", "best", assets / "red.png", "--out", red)
-    sources = {path.name: {"image_path": str(path)} for path in (photo, jpeg, heic)}
+    if phone := shutil.which("sips"):
+        command("sips", "-m", wide, "-s", "format", "jpeg", "-s", "formatOptions", "best", photo, "--out", jpeg)
+        command("sips", "-m", wide, "-z", str(HEIGHT * 4), str(WIDTH * 4), "-s", "format", "heic", photo, "--out", heic)
+        command("ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"color=0xd95940:s={WIDTH}x{HEIGHT}", "-frames:v", "1", assets / "red.png")
+        command("sips", "-e", wide, "-s", "format", "jpeg", "-s", "formatOptions", "best", assets / "red.png", "--out", red)
+    sources = {path.name: {"image_path": str(path)} for path in ((photo, jpeg, heic) if phone else (photo,))}
     for name, primaries, transfer, matrix in [("Rec.709", "bt709", "bt709", "bt709"), ("sRGB", "bt709", "iec61966-2-1", "bt709"),
                                               ("P3", "smpte432", "bt709", "bt709"), ("601", "smpte170m", "smpte170m", "smpte170m")]:
         clip = assets / f"{name}.mp4"
@@ -249,7 +250,7 @@ def verify(home):
         sources[f"{name} footage"] = {"video_path": str(clip)}
     # One after the other in one video: each without and with motion, and shapes that hide the last one.
     clips = [{**shot, "name": name, "motion": motion} for name, shot in sources.items() for motion in ({}, {"scale": 100})]
-    clips += [{"image_path": str(red), "name": "red", "motion": motion} for motion in ({}, {"scale": 100})]
+    clips += [{"image_path": str(red), "name": "red", "motion": motion} for motion in ({}, {"scale": 100}) if phone]
     clips.append({**sources["Rec.709 footage"], "name": "shapes"})
     state["shots"] = [{"kind": "media", "id": f"s{i}", "duration_ms": 200, **clip} for i, clip in enumerate(clips)]
     state["layers"] = [{"type": "shape", "id": f"g{gray}", "x": (i + .5) * 100 / 6, "y": 50, "width": 100 / 6, "height": 100,
@@ -268,9 +269,10 @@ def verify(home):
                 near(values, expected if color == "sdr" else found[0], 8)
         # This red of Display P3 is 235, 77, 52 in sRGB. Without motion it came out as pale as its numbers say.
         # ffmpeg turns the RGB of a PNG into the YUV of Rec.601.
-        reds = [data[at:at + WIDTH * HEIGHT * 3:WIDTH * HEIGHT] for at in where[-3:-1]]
-        near(reds[0], {"h264": [438, 404, 794], "png": [481, 374, 797]}.get(codec, reds[1]), 8)
-        near(reds[1], reds[0], 8)
+        if phone:
+            reds = [data[at:at + WIDTH * HEIGHT * 3:WIDTH * HEIGHT] for at in where[-3:-1]]
+            near(reds[0], {"h264": [438, 404, 794], "png": [481, 374, 797]}.get(codec, reds[1]), 8)
+            near(reds[1], reds[0], 8)
         print("SDR of", len(clips), "kinds keeps its numbers in", color, codec)
 
     def finish(shot, *args):
@@ -296,7 +298,7 @@ def verify(home):
     # blank, and a photo that was cut off took three minutes to fail.
     logo = assets / "logo"
     for kind, picture, broken in [("title_card", photo, b"no picture"), ("title_card", photo, None), ("media", photo, b"no picture"),
-                                  ("media", photo, photo.read_bytes()[:200]), ("media", jpeg, b"no picture"), ("media", photo, None)]:
+                                  ("media", photo, photo.read_bytes()[:200]), ("media", jpeg if phone else photo, b"no picture"), ("media", photo, None)]:
         path = logo.with_suffix(picture.suffix)
         shutil.copyfile(picture, path)
         clip = finish({"kind": kind, "image_path": str(path)})[1]
