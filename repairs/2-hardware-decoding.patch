@@ -1,0 +1,381 @@
+diff --git a/.github/workflows/build.yml b/.github/workflows/build.yml
+index e5e4c36..f2ac2e1 100644
+--- a/.github/workflows/build.yml
++++ b/.github/workflows/build.yml
+@@ -41,6 +41,7 @@ jobs:
+       - run: blood check
+       - run: mkdir -p bin && blood build --release dxd_crimson.main -o bin/crimson && bin/crimson --version
+       - run: blood test
++      - run: tests/test_decoding.sh
+       - run: python3 tests/test_update.py
+       - run: scripts/package-linux.sh
+       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+diff --git a/native/port/media.c b/native/port/media.c
+index 3fe9e2e..b2e3c6f 100644
+--- a/native/port/media.c
++++ b/native/port/media.c
+@@ -82,6 +82,13 @@ static double brightest(const J *side, Media *m) {
+     return m->level[0] >= 203 && m->level[0] <= 10000 ? m->level[0] : screen >= 203 && screen <= 10000 ? screen : 0;
+ }
+ 
++/// Footage with more pixels than that keeps the processor busy, so the player asks the graphics card for it. With less, the
++/// card would save little, and it makes every start longer. Only what each ffmpeg from 4.4 on offers to every card is here:
++/// anything else it decodes without the card and does not say so. AV1 is missing because the processor is quick at it.
++static const struct { const char *codec; int depth, pixels; } heavy[] = {
++    { "hevc", 8, 1280 * 720 }, { "hevc", 10, 1280 * 720 }, { "h264", 8, 1920 * 1200 }, { "vp9", 8, 1920 * 1200 }, { "vp9", 10, 1920 * 1200 } };
++enum { HEAVY = sizeof heavy / sizeof *heavy };
++
+ static bool probe(const char *path, Media *out) {
+     *out = (Media){ .aspect = 1, .matrix = 709, .primaries = 709 };
+     const char *argv[] = { tool("ffprobe"), "-v", "error", "-of", "json", "-show_streams", "-show_format", path, NULL };
+@@ -141,6 +148,7 @@ static bool probe(const char *path, Media *out) {
+         }
+         choose_format(str(get(v, "pix_fmt")), out);
+         out->h264 = !strcmp(codec, "h264");
++        for (int i = 0; i < HEAVY; i++) if (!strcmp(codec, heavy[i].codec) && out->depth == heavy[i].depth && out->hs && out->vs && !out->alpha && (double)out->w * out->h > heavy[i].pixels) out->heavy = i + 1;
+         if (out->curve == CURVE_PQ && !(out->peak = brightest(side, out))) { // perhaps in the stream itself
+             const char *first[] = { tool("ffprobe"), "-v", "error", "-of", "json", "-select_streams", "V:0", "-read_intervals", "%+#1", "-show_frames", path, NULL };
+             Doc more;
+@@ -493,6 +501,19 @@ static const double AHEAD = 3;
+ /// A picture is shown that much before its time: Matroska and WebM keep whole milliseconds, and QuickTime often 600ths of
+ /// a second. A third of the pictures of such a film came a frame late, and the ones after them not at all.
+ static const double EARLY = .001;
++/// Ways to reach a graphics card, by ffmpeg's names. The player tries them from the first one on, and the processor comes
++/// after the last. ffmpeg's own `auto` looks for every kind of card at each start, and wakes a second one for nothing.
++static const char *cards[] = {
++#ifdef _WIN32
++    "d3d11va", "cuda", NULL
++#else
++    "vaapi", "cuda", NULL
++#endif
++};
++enum { NO_CARD = sizeof cards / sizeof *cards - 1 };
++/// The first one to try, for each Media.heavy. What has failed is not tried again as long as Crimson runs.
++static atomic_int first_card[HEAVY + 1] = { NO_CARD };
++static atomic_bool card_works; // one of them has given a picture
+ struct Reader {
+     int most;           // no side of a picture is longer than that; 0 leaves them as they are
+     char *path;
+@@ -501,6 +522,9 @@ struct Reader {
+     Frame frame;        // the picture handed out
+     uint8_t *still;     // of a photo
+     Proc *p;
++    int card;           // which of `cards` decodes
++    double from;        // where another ffmpeg has to go on
++    bool stuck;         // this one does not answer
+     Buf log;            // what ffmpeg says, up to `read` already used
+     size_t read;
+     Held held[WINDOW];  // pictures at or before the playhead, oldest first; one unless going backwards
+@@ -522,11 +546,21 @@ bool reader_size(const Reader *r, int *w, int *h) {
+     *h = (int)lround((r->still ? r->frame.h : r->m.h) / (r->m.aspect < 1 ? r->m.aspect : 1));
+     return true;
+ }
+-static void stop(Reader *r) {
+-    if (r->p) { proc_kill(r->p); proc_end(r->p); }
++static void bury(void *p) { proc_end(p); }
++/// Ends ffmpeg. True when it had ended by itself, and all was well.
++static bool hang_up(Reader *r) {
++    Proc *p = r->p;
+     r->p = NULL;
+     r->log.n = r->read = 0;
+     if (r->log.p) *r->log.p = 0;
++    if (!p) return false;
++    proc_kill(p);
++    if (!r->stuck) return proc_end(p) == 0;
++    spawn_thread(bury, p); // a program that hangs in a driver may take long to die
++    return false;
++}
++static void stop(Reader *r) {
++    hang_up(r);
+     r->count = 0;
+     r->ready = false;
+ }
+@@ -597,35 +631,64 @@ static void lower_colors(const Media *m, uint8_t *data) {
+         }
+     }
+ }
+-static void read_next(Reader *r) {
++/// The next picture and its time; false when none comes.
++static bool read_one(Reader *r) {
++    bool card = cards[r->card];
+     if (!r->next.data) r->next.data = zalloc(r->s.bytes);
+-    r->ready = r->p && proc_read(r->p, r->next.data, r->s.bytes) == r->s.bytes;
+-    if (!r->ready) return;
++    // A driver can hang. One that has worked gets more time: a disk that slept takes a while, too, and so does a place far
++    // behind a key frame.
++    r->stuck = card && !proc_wait(r->p, atomic_load(&card_works) ? 10000 : 5000);
++    if (r->stuck || proc_read(r->p, r->next.data, r->s.bytes) != r->s.bytes) return false;
+     r->next.t += 1 / r->m.fps;
+     if (!next_time(r, &r->next.t)) { // better none than wrong ones
+-        r->ready = false;
+-        if (!r->error) r->error = format("Cannot read %s. This ffmpeg does not say when its pictures are shown.", file_name(r->path));
+-        return;
++        if (!card && !r->error) r->error = format("Cannot read %s. This ffmpeg does not say when its pictures are shown.", file_name(r->path));
++        return false;
+     }
++    r->from = r->next.t + EARLY;
+     if (r->s.h264 && !r->s.rgb && r->s.depth == 8 && r->s.vs == 1) lower_colors(&r->s, r->next.data);
++    return true;
+ }
+-static void start_at(Reader *r, double t) {
+-    stop(r);
+-    double skip = t + r->m.start - r->m.file_start;
+-    char *from = format("%.6f", skip > 0 ? skip : 0), *size = r->s.w == r->m.w ? copy_str("") : format(",scale=%d:%d:flags=bilinear", r->s.w, r->s.h);
++static atomic_int *first_for(const Reader *r) { return &first_card[r->most ? r->m.heavy : 0]; }
++/// Starts ffmpeg at `from` and reads the first picture, with the next card when one has none, in the end without.
++static void launch(Reader *r) {
++    double from = r->from, skip = from + r->m.start - r->m.file_start;
++    char *at = format("%.6f", skip > 0 ? skip : 0), *size = r->s.w == r->m.w ? copy_str("") : format(",scale=%d:%d:flags=bilinear", r->s.w, r->s.h);
+     // Every picture is wanted once, whatever its time says, so they get new times in even steps after the old ones are
+     // printed, in millionths of a second. A step is a day long, because ffmpeg 6.1, 8.1 and 9.1 repeat a picture that is
+     // there for longer than one, and say its time only once.
+     char *filter = format("settb=AVTB,showinfo=checksum=0,settb=100000,setpts=N%s", size);
+-    const char *argv[] = { tool("ffmpeg"), "-nostdin", "-hide_banner", "-nostats", "-loglevel", "info", "-copyts", "-ss", from, "-i", r->path, "-map", "0:V:0", "-an", "-sn", "-dn",
+-        "-vf", filter, "-r", "1/100000", "-f", "rawvideo", "-pix_fmt", r->s.pix, "-", NULL };
+-    r->p = run(argv, P_OUT | P_ERR);
+-    free(from);
++    for (;; r->card++) {
++        // Without -xerror a card that fails only leaves pictures out. Threads for several pictures at once are of no use to a
++        // card, but each of them needs memory.
++        const char *card = cards[r->card], *argv[] = { tool("ffmpeg"), "-xerror", "-hwaccel", card, "-thread_type", "slice", "-nostdin", "-hide_banner", "-nostats", "-loglevel", "info",
++            "-copyts", "-ss", at, "-i", r->path, "-map", "0:V:0", "-an", "-sn", "-dn", "-vf", filter, "-r", "1/100000", "-f", "rawvideo", "-pix_fmt", r->s.pix, "-", NULL };
++        if (!card) argv[5] = argv[0]; // the command begins there
++        r->from = from;
++        r->p = run(card ? argv : argv + 5, P_OUT | P_ERR);
++        r->ready = r->p && read_one(r);
++        if (!r->p) { free(r->error); r->error = copy_str("ffmpeg is not installed, or cannot be started."); break; }
++        // When a card does not know the footage, ffmpeg goes on without it by itself, but slowly, for lack of those threads.
++        if (!card || (r->ready && !strstr(r->log.p, "Failed setup for format"))) break;
++        if (hang_up(r) && !r->ready) break; // past the end of the film
++    }
++    if (r->ready && cards[r->card]) atomic_store(&card_works, true);
++    if (r->ready && atomic_load(first_for(r)) < r->card) atomic_store(first_for(r), r->card); // no picture for anybody is not a card's fault
++    free(at);
+     free(size);
+     free(filter);
+-    if (!r->p) { free(r->error); r->error = copy_str("ffmpeg is not installed, or cannot be started."); return; }
++}
++static void read_next(Reader *r) {
++    r->ready = read_one(r);
++    if (r->ready || !cards[r->card] || hang_up(r)) return;
++    r->card++; // this one failed in the middle of the film
++    launch(r);
++}
++static void start_at(Reader *r, double t) {
++    stop(r);
++    r->from = t;
+     r->next.t = t - 1 / r->m.fps;
+-    read_next(r);
++    r->card = atomic_load(first_for(r));
++    launch(r);
+ }
+ 
+ static void open_path(Reader *r, const char *path) {
+@@ -664,7 +727,7 @@ const Frame *reader_frame(Reader *r, const char *path, double seconds, int back)
+     if (r->count && t <= held[r->count - 1].t) {
+         for (int i = r->count - 1; i >= 0; i--) if (held[i].t <= t + EARLY) { frame_layout(&r->s, held[i].data, &r->frame); return &r->frame; }
+     }
+-    if (!r->p || (r->count && t + EARLY < held[0].t) || (r->ready && t >= r->next.t && r->count && t > r->next.t + AHEAD)) {
++    if (!r->count || (r->count && t + EARLY < held[0].t) || (r->ready && t >= r->next.t && r->count && t > r->next.t + AHEAD)) {
+         // Screen recordings can pause for seconds between two pictures. Go back further until the one under the
+         // playhead is found, instead of showing the next one early or reading a long video from its beginning.
+         r->room = back ? (int)limit(floor(160. * 1024 * 1024 / (double)r->s.bytes), 1, back) : 1;
+diff --git a/native/port/port.h b/native/port/port.h
+index 130072a..da30193 100644
+--- a/native/port/port.h
++++ b/native/port/port.h
+@@ -50,6 +50,7 @@ char *narrow(const wchar_t *w);
+ typedef struct Proc Proc;
+ enum { P_IN = 1, P_OUT = 2, P_ERR = 4 };
+ Proc *run(const char *const *argv, int pipes); // NULL when it cannot be started
++bool proc_wait(Proc *p, int ms); // until there is something to read, or its end; false when nothing came for `ms`, unless that is below 0
+ size_t proc_read(Proc *p, void *dst, size_t n);  // fills dst unless the program is done
+ size_t proc_read_err(Proc *p, void *dst, size_t n, int ms); // what is there; 0 at the end, or when nothing came for `ms`, unless that is below 0
+ bool proc_write(Proc *p, const void *src, size_t n);
+@@ -144,6 +145,7 @@ typedef struct {
+     double file_start;                // of what ffmpeg counts its -ss from
+     bool video, audio, still, alpha, rgb, full;
+     bool h264;
++    int heavy;                        // which kind of footage that is hard to decode, from 1 on; 0 for all other
+     int depth, hs, vs, matrix, primaries;
+     Curve curve;
+     double peak, aspect;
+@@ -158,7 +160,9 @@ bool still_read(const char *path, double w, double h, Frame *out);
+ /// Pictures of a file, in or against the clock. Not for use by two threads at a time.
+ typedef struct Reader Reader;
+ enum { WINDOW = 256 };
+-Reader *reader_new(int most); // videos come smaller, so that no side is longer than `most`; 0 leaves them as they are
++/// Videos come smaller, so that no side is longer than `most`, and a graphics card may decode them. With 0 they come as they
++/// are, and always from the processor: what is exported does not depend on a driver.
++Reader *reader_new(int most);
+ void reader_free(Reader *r);
+ const char *reader_error(Reader *r); // NULL when all is well
+ bool reader_size(const Reader *r, int *w, int *h); // of the file that is open, as shown; false without one
+diff --git a/native/port/sys.c b/native/port/sys.c
+index e54b4ac..d1b8275 100644
+--- a/native/port/sys.c
++++ b/native/port/sys.c
+@@ -463,6 +463,12 @@ int proc_end(Proc *p) {
+     free(p);
+     return (int)code;
+ }
++static bool comes(HANDLE h, int ms) { // Windows cannot wait for a pipe
++    DWORD there = 0;
++    for (double end = now_ms() + ms; ms >= 0 && PeekNamedPipe(h, NULL, 0, NULL, &there, NULL) && !there; Sleep(1)) if (now_ms() > end) return false;
++    return true;
++}
++bool proc_wait(Proc *p, int ms) { return comes(p->out, ms); }
+ #else
+ struct Proc { pid_t pid; int in, out, err; Buf said; size_t told; }; // `said` was read from `err` while waiting for `out`
+ 
+@@ -546,21 +552,21 @@ int proc_end(Proc *p) {
+     free(p);
+     return done > 0 && WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+ }
+-/// Waits until `out` has something. A program that cannot get rid of its messages does not go on either: the pipe for
+-/// them only holds 8 KB when this user has many open.
+-static void listen_to(Proc *p) {
++/// A program that cannot get rid of its messages does not go on either: the pipe for them only holds 8 KB when this user
++/// has many open.
++bool proc_wait(Proc *p, int ms) {
+     struct pollfd both[2] = { { .fd = p->out, .events = POLLIN }, { .fd = p->err, .events = POLLIN } };
+     while (p->err >= 0) {
+-        if (poll(both, 2, -1) < 0) {
+-            if (errno == EINTR) continue;
+-            return;
+-        }
++        int is = poll(both, 2, ms);
++        if (is < 0 && errno == EINTR) continue;
++        if (is <= 0) return is < 0;
+         char part[4096];
+         size_t got = both[1].revents ? read_some(p->err, part, sizeof part) : 0;
+         if (got) put(&p->said, part, got);
+         else if (both[1].revents) both[1].fd = -1; // it said all
+-        if (both[0].revents) return;
++        if (both[0].revents) break;
+     }
++    return true;
+ }
+ #endif
+ 
+@@ -568,7 +574,7 @@ size_t proc_read(Proc *p, void *dst, size_t n) {
+     size_t done = 0, got = 1;
+     while (done < n && got) {
+ #ifndef _WIN32
+-        listen_to(p);
++        proc_wait(p, -1);
+ #endif
+         done += got = read_some(p->out, (uint8_t *)dst + done, n - done);
+     }
+@@ -576,8 +582,7 @@ size_t proc_read(Proc *p, void *dst, size_t n) {
+ }
+ size_t proc_read_err(Proc *p, void *dst, size_t n, int ms) {
+ #ifdef _WIN32
+-    DWORD there = 0;
+-    for (double end = now_ms() + ms; ms >= 0 && PeekNamedPipe(p->err, NULL, 0, NULL, &there, NULL) && !there; Sleep(1)) if (now_ms() > end) return 0;
++    if (!comes(p->err, ms)) return 0;
+ #else
+     if (p->told < p->said.n) {
+         if (n > p->said.n - p->told) n = p->said.n - p->told;
+diff --git a/tests/test_decoding.c b/tests/test_decoding.c
+new file mode 100644
+index 0000000..b940394
+--- /dev/null
++++ b/tests/test_decoding.c
+@@ -0,0 +1,78 @@
++// What the player gets from a film when the graphics card is missing, does not know the film, fails in the middle, or never
++// answers: every picture once and in order, from the next card or the processor, and no second try. This program is its own
++// ffmpeg. Under that name it hands out pictures which say their number, and fails as its card is called.
++#include "../native/port/media.c"
++#include <unistd.h>
++
++enum { RATE = 30, FILM = 300, CUT = 280 }; // CUT is all that is really there of a film that says it has 300
++
++static const char *after(char **argv, const char *name) { // the value of an option
++    for (; *argv; argv++) if (!strcmp(*argv, name)) return argv[1];
++    return "";
++}
++static int fake_ffmpeg(char **argv) {
++    const char *card = after(argv, "-hwaccel"), *scale = strstr(after(argv, "-vf"), "scale=");
++    int from = (int)ceil(strtod(after(argv, "-ss"), NULL) * RATE - 1e-3), there = strstr(after(argv, "-i"), "cut") ? CUT : FILM, w = 1920, h = 1080;
++    FILE *log = fopen(getenv("STARTS"), "a");
++    fprintf(log, "%s@%d ", *card ? card : "cpu", from);
++    fclose(log);
++    if (!strcmp(card, "missing")) return fputs("Device creation failed: -5.\n", stderr), 251;
++    if (!strcmp(card, "hangs")) for (;;) pause();
++    if (!strcmp(card, "strange")) fputs("[hevc @ 0x1] Failed setup for format vaapi: hwaccel initialisation returned error.\n", stderr);
++    if (scale) sscanf(scale, "scale=%d:%d", &w, &h);
++    size_t size = (size_t)w * h * 3 / 2;
++    uint32_t *px = calloc(1, size);
++    for (int n = from; n < there; n++) {
++        if (strcmp(card, "mute")) fprintf(stderr, "[Parsed_showinfo_1 @ 0x1] n:%4d pts:%7d pts_time:%-7g fmt:nv12\n", n - from, (int)(n * 1000000LL / RATE), (double)n / RATE);
++        if (!strcmp(card, "breaks") && n == from + 7) return 69; // after it was announced
++        *px = (uint32_t)n;
++        if (fwrite(px, size, 1, stdout) != 1) return 1;
++    }
++    return 0;
++}
++
++static int bad;
++/// Plays 20 pictures of a film from `begin` on, or backwards from there, then jumps about in it and past its end. `due` are
++/// the first starts of ffmpeg: by whom, and from which picture on.
++static void play(const char *what, const char *film, int most, int begin, const char *first, const char *second, const char *due) {
++    static const int jumps[] = { 200, 201, 100, 250, 20, 21, 22, 150, 299, 310 };
++    remove(getenv("STARTS"));
++    cards[0] = first;
++    cards[1] = second;
++    for (int i = 1; i <= HEAVY; i++) atomic_store(&first_card[i], 0);
++    atomic_store(&card_works, false);
++    Reader *r = reader_new(most);
++    int last = (strstr(film, "cut") ? CUT : FILM) - 1, wrong = 0;
++    for (int i = 0; i < 30; i++) {
++        int n = i >= 20 ? jumps[i - 20] : begin ? begin - i : i, is = n < last ? n : last;
++        const Frame *f = reader_frame(r, film, (double)n / RATE, begin && i < 20 ? 20 : 0);
++        int got = f ? (int)*(const uint32_t *)f->plane[0] : -1;
++        if (got != is) wrong++, printf("    picture %d instead of %d %s\n", got, is, r->error ? r->error : "");
++    }
++    reader_free(r);
++    char starts[1000] = "";
++    FILE *log = fopen(getenv("STARTS"), "r");
++    if (log) { if (!fgets(starts, sizeof starts, log)) *starts = 0; fclose(log); }
++    bool ok = !wrong && !strncmp(starts, due, strlen(due));
++    printf("%s %s: %s\n", ok ? "ok " : "BAD", what, starts);
++    bad += !ok;
++}
++
++int main(int argc, char **argv) {
++    const char *me = strrchr(argv[0], '/');
++    if (me && !strcmp(me, "/ffmpeg")) return fake_ffmpeg(argv);
++    if (me && !strcmp(me, "/ffprobe")) return printf("{\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"%s\",\"width\":1920,\"height\":1080,\"pix_fmt\":\"yuv420p\",\"avg_frame_rate\":\"30/1\","
++        "\"duration\":\"10\"}],\"format\":{\"format_name\":\"mov,mp4\",\"start_time\":\"0\",\"duration\":\"10\"}}", strstr(argv[argc - 1], "light") ? "h264" : "hevc") < 0;
++    play("a card that works", "film", 1280, 0, "fine", "other", "fine@0 fine@198 fine@98 fine@248 fine@18 fine@148 fine@297 ");
++    play("the first card is missing", "film", 1280, 0, "missing", "fine", "missing@0 fine@0 fine@198 ");
++    play("both are missing", "film", 1280, 0, "missing", "missing", "missing@0 missing@0 cpu@0 cpu@198 ");
++    play("a card that does not know the film", "film", 1280, 0, "strange", "missing", "strange@0 missing@0 cpu@0 cpu@198 ");
++    play("a card that says no times", "film", 1280, 0, "mute", "fine", "mute@0 fine@0 fine@198 ");
++    play("a card that fails in the middle", "film", 1280, 0, "breaks", "missing", "breaks@0 missing@7 cpu@7 cpu@198 ");
++    play("both fail while the film runs backwards", "film", 1280, 100, "breaks", "breaks", "breaks@81 breaks@88 cpu@95 cpu@198 ");
++    play("a card that never answers", "film", 1280, 0, "hangs", "fine", "hangs@0 fine@0 fine@198 ");
++    play("a film that ends early is not the card's fault", "cut", 1280, 0, "fine", "other", "fine@0 fine@198 fine@98 fine@248 fine@18 fine@148 fine@297 fine@290 fine@261 ");
++    play("light footage is not for a card", "light", 1280, 0, "fine", "other", "cpu@0 cpu@198 ");
++    play("neither are exports and pictures at rest", "film", 0, 0, "fine", "other", "cpu@0 cpu@198 ");
++    return bad != 0;
++}
+diff --git a/tests/test_decoding.sh b/tests/test_decoding.sh
+new file mode 100755
+index 0000000..c27a8ac
+--- /dev/null
++++ b/tests/test_decoding.sh
+@@ -0,0 +1,12 @@
++#!/bin/bash
++# Needs clang, but neither ffmpeg nor a graphics card. Takes about ten seconds.
++set -euo pipefail
++cd "$(dirname "$0")/.."
++work="$(mktemp -d "${TMPDIR:-/tmp}/crimson-decoding.XXXXXX")"
++trap 'rm -rf "$work"' EXIT
++clang -std=c23 -O1 -Wall tests/test_decoding.c native/port/sys.c native/port/json.c -o "$work/ffmpeg" -lm -lpthread
++ln -s ffmpeg "$work/ffprobe"
++ln -s ffmpeg "$work/test"
++cd "$work"
++touch film cut light
++FFMPEG_BIN="$work/ffmpeg" STARTS="$work/starts" ./test
