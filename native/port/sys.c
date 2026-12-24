@@ -456,6 +456,7 @@ bool proc_write(Proc *p, const void *src, size_t n) {
 void proc_close_in(Proc *p) { if (p->in) CloseHandle(p->in); p->in = NULL; }
 // Chocolatey's ffmpeg.exe, for one, only starts the real one, which would go on alone.
 void proc_kill(Proc *p) { TerminateJobObject(p->job, 1); }
+bool proc_over(Proc *p) { return WaitForSingleObject(p->process, 0) != WAIT_TIMEOUT; }
 int proc_end(Proc *p) {
     proc_close_in(p);
     if (p->out) CloseHandle(p->out);
@@ -540,6 +541,10 @@ bool proc_write(Proc *p, const void *src, size_t n) {
 }
 void proc_close_in(Proc *p) { if (p->in >= 0) close(p->in); p->in = -1; }
 void proc_kill(Proc *p) { kill(p->pid, SIGKILL); }
+bool proc_over(Proc *p) {
+    siginfo_t it = { 0 };
+    return waitid(P_PID, (id_t)p->pid, &it, WEXITED | WNOHANG | WNOWAIT) != 0 || it.si_pid != 0;
+}
 int proc_end(Proc *p) {
     proc_close_in(p);
     if (p->out >= 0) close(p->out);

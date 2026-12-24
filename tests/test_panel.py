@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Checks who the panel server of native/port/panel.c talks to, and what it lets a page say.
+"""Checks who the panel server of native/port/panel.c talks to, what it lets a page say, and that no window is left behind.
 
-    python3 tests/test_panel.py        (Linux and Windows; needs a C compiler, no browser)
+    python3 tests/test_panel.py        (Linux and Windows; needs a C compiler)
+
+With a browser (CRIMSON_CHROME, or one in its usual place) it also presses Escape in the real pages.
 """
 import http.client
 import json
@@ -17,7 +19,24 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "bridges" / "web"))
+from record import Chrome, Problem  # noqa: E402
 WINDOWS = os.name == "nt"
+# Ends at once, as a browser does that hands over to one which is open already. Or it stays, and a file grows meanwhile.
+BROWSER = b"""
+#include <stdio.h>
+#include <stdlib.h>
+#ifdef _WIN32
+#include <windows.h>
+#define usleep(n) Sleep((n) / 1000)
+#else
+#include <unistd.h>
+#endif
+int main(void) {
+    for (const char *stays = getenv("BROWSER_STAYS"); stays; usleep(50000)) { FILE *f = fopen(stays, "a"); if (f) { fputc('.', f); fclose(f); } }
+    return 0;
+}
+"""
 
 
 class Panel:
@@ -92,6 +111,51 @@ class Panel:
         return c, r, heard
 
 
+def real_browser():
+    names = [shutil.which(n) for n in ("google-chrome", "chromium", "microsoft-edge")]
+    places = [os.path.join(os.environ.get(root, ""), at) for root, at in (("ProgramFiles", "Google/Chrome/Application/chrome.exe"), ("ProgramFiles(x86)", "Microsoft/Edge/Application/msedge.exe"))]
+    return next(filter(None, [os.environ.get("CRIMSON_CHROME"), *names, *filter(os.path.isfile, places)]), None)
+
+
+def escape(chrome, panel, payload, page, hold=None, stop=False):
+    """Escape closes the editor, when it is there and while it waits for `hold`. A page that shows nothing yet does not get
+    the key: then it stops the browser."""
+    until = time.time() + 20
+
+    def wait(what, there):
+        while True:
+            try:
+                if there():
+                    return
+            except Problem:  # it is on its way to another page
+                pass
+            assert time.time() < until, (what, payload["kind"], hold, stop)
+            time.sleep(0.05)
+
+    page = page.with_name(payload["kind"] + ".html")
+    page.unlink(missing_ok=True)
+    assert panel.tell(payload) == 2
+    wait("no page on the disk", lambda: page.exists() and page.read_text("utf-8").endswith("</script>"))
+    chrome.events = []
+    if hold is not None:
+        chrome.do("Fetch.enable", patterns=[{"urlPattern": "http://127.0.0.1:%d%s%s" % (panel.port, panel.home, hold)}])
+    chrome.do("Page.navigate", url=page.as_uri())
+    if hold is None:
+        wait("does not open", lambda: chrome.js("document.hasFocus() && document.activeElement?.tagName === 'IFRAME'"))
+    while hold is not None and not any(m["method"] == "Fetch.requestPaused" for m in chrome.events):
+        chrome.events.append(chrome.message(until))
+    assert panel.silent(0.2)
+    if stop:
+        chrome.do("Page.stopLoading")
+    for what in () if stop else ("rawKeyDown", "keyUp"):
+        chrome.do("Input.dispatchKeyEvent", type=what, key="Escape", code="Escape", windowsVirtualKeyCode=27)
+    if hold is not None:
+        chrome.do("Fetch.disable")  # what it waits for may come now
+    assert panel.reply(8) == {"type": "cancel"}, (payload["kind"], hold, stop)
+    if hold != "panel/panel.js":  # there only ending the browser helps
+        wait("an empty window stays", lambda: "This editor is closed" in chrome.js("document.body.innerText"))
+
+
 def main():
     folder = Path(tempfile.mkdtemp(prefix="crimson panel "))
     program = str(folder / ("panel.exe" if WINDOWS else "panel"))
@@ -103,12 +167,13 @@ def main():
     assets.mkdir()
     (assets / "logo.png").write_bytes(b"logo")
     (folder / "outside.png").write_bytes(b"outside")
-    # The browser of this test ends at once, as one does that hands over to a window which is open already.
     browser = str(folder / ("browser.exe" if WINDOWS else "browser"))
-    subprocess.run([cc, "-x", "c", "-", "-o", browser], input=b"int main(void) { return 0; }", check=True)
+    subprocess.run([cc, "-x", "c", "-", "-o", browser], input=BROWSER, check=True)
     env = dict(os.environ, CRIMSON_CHROME=browser, CRIMSON_CACHE_DIR=str(folder / "cache"),
                PICK_FILE=str(folder / "outside.png"), PICK_FOLDER=str(folder))
     panel = Panel(program, env)
+    grows = folder / "grows"
+    stays = Panel(program, dict(env, BROWSER_STAYS=str(grows)))
     shot = {"id": "a", "kind": "media", "image_path": "/still.png", "video_path": "/film.mp4", "trim_in_ms": 250, "duration_ms": 4000}
     payload = {"kind": "motion", "project": {"id": "tour", "format": {"fps": 25}, "shots": [{"id": "z"}, shot]}, "repo_root": str(ROOT), "assets": str(assets)}
 
@@ -206,16 +271,44 @@ def main():
         assert panel.tell({"kind": "catalog", "catalog": [1], "error": ""}) == 1 and heard.get(timeout=5)["data"]["catalog"] == [1]
         assert panel.tell({"kind": "close"}) == 1 and panel.reply() == {"type": "cancel"} and heard.get(timeout=5) == {"type": "close"}
 
+        # A window that is closed before its page came, and a page that never comes: the browser must not stay with an empty window.
+        assert panel.tell(dict(payload, kind="output")) == 2 and panel.silent(3) and panel.reply(12) == {"type": "cancel"}
+        assert stays.tell(dict(payload, kind="output")) == 2
+        while not grows.exists():
+            time.sleep(0.05)
+        assert stays.silent(3) and stays.tell({"kind": "close"}) == 1 and stays.reply() == {"type": "cancel"}
+        time.sleep(0.5)
+        size = grows.stat().st_size
+        time.sleep(0.5)
+        assert grows.stat().st_size == size, "the browser still runs"
+
         # The address is not on the browser's command line, and nobody else can read where it is.
         page = next((folder / "cache").rglob("motion.html"))
         assert panel.home in page.read_text("utf-8")
         assert WINDOWS or page.parent.stat().st_mode & 0o77 == 0
+
+        real = real_browser()
+        if real:
+            Chrome.chosen = real
+            chrome = Chrome()
+            try:
+                chrome.do("Page.enable")
+                chrome.do("Emulation.setFocusEmulationEnabled", enabled=True)
+                for kind in ("motion", "output", "canvas", "providers"):
+                    escape(chrome, panel, dict(payload, kind=kind), page)
+                for hold in ("", "panel/panel.js", "hello", "hear*", "output/index.html", "output/output.js"):
+                    escape(chrome, panel, dict(payload, kind="output"), page, hold, stop=True)
+                for hold in ("hello", "hear*", "output/index.html", "output/output.js"):
+                    escape(chrome, panel, dict(payload, kind="output"), page, hold)
+            finally:
+                chrome.close()
         panel.p.stdin.close()
         assert panel.p.wait(10) == 0
     finally:
         panel.p.kill()
+        stays.p.kill()
         shutil.rmtree(folder, ignore_errors=True)
-    print("panel: ok")
+    print("panel: ok" + ("" if real else ", but without a browser nothing pressed Escape"))
 
 
 if __name__ == "__main__":

@@ -36,6 +36,7 @@ typedef struct {
     Doc doc;               // what src/panels.blood gave: the project, its timing and where its files are
     char *text;            // the same, for the page
     const char *kind, *id; // both in `doc`
+    double asked;          // when a browser fetched the page, 0 until one does
     int page;              // that shows it, 0 until one does; loading it again makes a new one
     int ears;              // connections on which that page listens
     double lost;           // since when there are none
@@ -483,6 +484,9 @@ static void serve(Socket s) {
     if (!begins(path, g.token) || path[32] != '/') { refuse(s, "404 Not Found"); return; }
     path += 33;
     if (!post) {
+        lock(g.l);
+        if (!*path && g.panel && !g.panel->asked) g.panel->asked = now_ms();
+        unlock(g.l);
         if (!strncmp(path, "hear?", 5)) tell_all(s, atoi(path + 5));
         else send_page(s, *path ? path : "panel/index.html");
         return;
@@ -588,18 +592,25 @@ static char *browser_dir(void) {
 }
 
 /// A browser window without anything of a browser. The address stays out of the command line, where others can read it:
-/// a page on the disk leads there. As it always has the same name, the browser knows the window again.
+/// a page on the disk leads there. As it always has the same name, the browser knows the window again. Escape on the way
+/// only stops the browser, so the page goes on, to say that the editor is not wanted.
 static Proc *open_window(int k) {
     char *dir = browser_dir(), *file = format("%s/%s.html", dir, kinds[k].kind);
     FILE *f = file_open(file, "wb");
     Proc *p = NULL;
     if (f) {
         fprintf(f, "<!doctype html><meta charset=utf-8><meta name=theme-color content=\"#161617\"><style>html{background:#161617}</style><title>%s</title>"
-            "<script>location.replace('http://127.0.0.1:%d/%s/')</script>", kinds[k].name, g.port, g.token);
+            "<script>const there='http://127.0.0.1:%d/%s/';navigation.onnavigateerror=()=>setTimeout(()=>location.replace(there+'#cancel'));location.replace(there)</script>",
+            kinds[k].name, g.port, g.token);
         fclose(f);
         char *url = file_url(file), *app = format("--app=%s", url), *own = format("--user-data-dir=%s/browser", dir), *size = format("--window-size=%d,%d", kinds[k].w, kinds[k].h + 32); // and the title bar
         char *x = env("DISPLAY"), *wayland = env("WAYLAND_DISPLAY"); // without the first it looks for the second only when told to
-        p = run((const char *[]){ browser(), app, own, size, "--class=crimson", "--no-first-run", "--no-default-browser-check", "--disable-sync", "--disable-extensions",
+        p = run((const char *[]){
+#ifndef _WIN32
+            // On Wayland the window's class is made of the page's place, whatever --class says. This goes before it.
+            "env", "CHROME_WEB_APP_DESKTOP_ID_PREFIX=crimson-",
+#endif
+            browser(), app, own, size, "--class=crimson", "--no-first-run", "--no-default-browser-check", "--disable-sync", "--disable-extensions",
             "--disable-background-networking", "--disable-component-update", "--password-store=basic", "--hide-crash-restore-bubble", wayland && !x ? "--ozone-platform=wayland" : NULL, NULL }, 0);
         free(x);
         free(wayland);
@@ -629,38 +640,54 @@ static Proc *open_tab(void) {
     return p;
 }
 
+/// Opens the window, and does not wait for a page that never comes.
 static void show(void *arg) {
     Panel *p = arg;
-    Proc *b = browser() ? open_window(kind_of(p->kind)) : open_tab();
-    int code = b ? proc_end(b) : 1; // the browser ends with its last window, or at once when it was already open
-    lock(g.l);
-    bool seen = p->page;
-    unlock(g.l);
+    bool tab = !browser(), open = true, asked = false, seen = false;
+    Proc *b = tab ? open_tab() : open_window(kind_of(p->kind));
+    int code = b ? 0 : 1;
+    for (double last = now_ms() + 60000; open && !seen && !code && now_ms() < last;) {
+        lock(g.l);
+        wait_on(g.l, 250);
+        open = g.panel == p;
+        seen = p->page;
+        asked = p->asked;
+        if (asked) last = fmin(last, p->asked + 5000); // it has all it needs, unless Escape stopped it
+        unlock(g.l);
+        if (!b || !proc_over(b)) continue;
+        // It ends with its last window, or at once when one was already open, which then shows the page.
+        code = proc_end(b);
+        b = NULL;
+        if (!tab) last = fmin(last, now_ms() + 10000);
 #ifdef _WIN32
-    if (!browser() && b) code = 0;
+        else code = 0; // explorer always says that it failed
 #endif
-    if (code != 0 && !seen) {
-        char *why = browser() ? format("%s did not start. Open it once by itself to see why.", browser())
-            : copy_str("This editor opens in a browser. Install Chromium, Google Chrome, Microsoft Edge, Brave or Firefox.");
-        finish(p, trouble(why));
+    }
+    if (open && !seen) {
+        char *why = NULL; // somebody has closed or stopped it
+        if (code && tab) why = copy_str("This editor opens in a browser. Install Chromium, Google Chrome, Microsoft Edge, Brave or Firefox.");
+        else if (code) why = format("%s did not start. Open it once by itself to see why.", browser());
+        else if (!asked && (b || tab)) why = copy_str("The browser did not open this editor. Open it once by itself, then try again.");
+        finish(p, why ? trouble(why) : copy_str("{\"type\":\"cancel\"}"));
         free(why);
     }
+    // Without its page the window would stay empty, as nothing can close it.
+    // ponytail: it takes the window of a second Crimson along that opened one in this browser meanwhile. A profile for each would keep them apart.
+    if (b && !tab && !seen) proc_kill(b);
+    if (b) proc_end(b);
     drop(p);
 }
 
-/// Notices when the window is closed, or never came.
+/// Notices when the window is closed.
 static void watch(void *arg) {
     Panel *p = arg;
-    double start = now_ms();
-    for (;;) {
+    for (bool open = true, gone = false; open && !gone;) {
         lock(g.l);
         wait_on(g.l, 250);
-        double now = now_ms();
-        bool open = g.panel == p, gone = p->page && (p->bye || !p->ears) && now - p->lost > (p->bye ? 1000 : 2500), never = !p->page && now - start > 60000;
+        open = g.panel == p;
+        gone = p->page && (p->bye || !p->ears) && now_ms() - p->lost > (p->bye ? 1000 : 2500);
         unlock(g.l);
         if (gone) finish(p, copy_str("{\"type\":\"cancel\"}"));
-        else if (never) finish(p, trouble("The browser did not open this editor. Open it once by itself, then try again."));
-        if (!open || gone || never) break;
     }
     drop(p);
 }

@@ -55,6 +55,7 @@ size_t proc_read_err(Proc *p, void *dst, size_t n); // what is there, 0 at the e
 bool proc_write(Proc *p, const void *src, size_t n);
 void proc_close_in(Proc *p);
 void proc_kill(Proc *p);
+bool proc_over(Proc *p); // whether it has ended by now
 int proc_end(Proc *p); // waits, frees, returns the exit code
 /// Runs a program and returns what it prints; NULL when it fails.
 char *run_text(const char *const *argv, size_t *len);
