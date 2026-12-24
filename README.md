@@ -22,14 +22,15 @@ Every picture is a frame of the 90-second reel. It was made in Crimson, voices a
 - **Any look.** Clay, anime, a 1930s cartoon, a woodblock print. Keep the moment and change the word.
 - **Voices, music and sound effects.** Type a line and pick a voice. Describe a track, or a thunderclap. The music dips when someone speaks.
 - **[Movie titles](docs/titles.md)** in gold, molten metal or light, and whole title sequences with credits. Rendered on your Mac for free.
-- **[Motion graphics](docs/motion-editor.md)** with keyframes, masks, captions, camera moves and your own fonts.
+- **[Motion graphics](docs/motion-editor.md)** like in After Effects: keyframes, a graph editor, text animations, mattes, motion blur and your own fonts.
+- **[Interviews and podcasts](docs/editing.md#cut-the-words)**, cut like a text. Delete a sentence and it is gone from the video. Ums and captions take one click.
 - **[Screen recordings](docs/recording.md)** and [live web pages](docs/website-motion.md), filmed in up to 4K.
 - **Every size at once.** Wide, square and tall, [in 4K and HDR](docs/exports.md), or as a timeline for DaVinci Resolve.
 
 ## Make your first video
 
 1. [Download Crimson](https://github.com/designxdevelop/dxd-crimson/releases/latest/download/Crimson-macOS-arm64.zip) and move it to Applications. It needs a Mac with Apple silicon and macOS 15 or later.
-2. Install FFmpeg with [Homebrew](https://brew.sh/): `brew install ffmpeg`. For 3D worlds, add [Baku](https://trybaku.com), a headless Blender.
+2. Open it. It has everything it needs, or gets it by itself in the first minutes: about 420 MB, while you look around.
 3. Open **Settings** and add a key. A Google Gemini key covers pictures, film, voices and music. An OpenCode Zen key covers everything except music.
 4. Choose **New Project**, describe the video and get a storyboard with shots, titles, lines and music.
 5. Press **Make all**. It shows the total before it spends anything.
@@ -38,9 +39,9 @@ No key? Record, edit, animate, caption and export without one.
 
 ![Crimson with the demo reel open. A woman by a misty lake fills the preview above the film, voices, music and sound effects on the timeline.](docs/images/editor.png)
 
-Everything you make lands on one timeline. Trim it, split it, move it onto the beat.
+Everything you make lands on [one timeline](docs/editing.md). Trim it, split it, move it onto the beat, lay one film over another.
 
-**Don't like a clip? Tell it.** Select it and type what should be different: "make it night", "slower", "turn this into film". Crimson changes the clip, says what making it again costs, and Undo brings the old one back. Or press **Claude Code** next to the box, and it opens knowing which clip you mean.
+**Don't like a clip? Tell it.** Select it and type what should be different: "make it night", "slower", "turn this into film". Crimson changes the clip, says what making it again costs, and keeps every take, so you can go back to the first one. Or press **Claude Code** next to the box, and it opens knowing which clip you mean.
 
 ## Ask your agent for a video
 
@@ -85,7 +86,7 @@ An agent or model that writes a 3D world for you can cost extra. Zen, OpenAI and
 
 ## Build it yourself
 
-Crimson is written in [Blood](https://blood-lang.org/). Install Blood 0.0.19 and Xcode's command line tools, then:
+Crimson is written in [Blood](https://blood-lang.org/). Install Blood 0.0.19 and Xcode's command line tools. The first build also makes FFmpeg from source, which takes a few minutes:
 
 ```sh
 ./scripts/build.sh                      # checks, tests, lints and builds bin/crimson
@@ -101,4 +102,4 @@ python3 tests/test_films.py             # short films, with a stand-in for the p
 
 ## License
 
-[MIT](LICENSE). Built by [Design X Develop](https://designxdevelop.com). Crimson is independent of Google, OpenAI, Anthropic, Blackmagic Design, the Blender Foundation, Baku and OpenCode.
+[MIT](LICENSE). The app comes with FFmpeg and x264, two separate programs under the [GPL](bridges/ffmpeg/README.md). Built by [Design X Develop](https://designxdevelop.com). Crimson is independent of Google, OpenAI, Anthropic, Blackmagic Design, the Blender Foundation, Baku and OpenCode.

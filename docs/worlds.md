@@ -9,4 +9,4 @@ Your agent, or the Director under **Ideas**, writes each world as a short progra
 
 In a 4K video, or one with 60 frames a second, worlds are made in Full HD with up to 30 frames a second and scaled up. If one has to be sharper, choose the full size on its clip. In 4K at 60 frames that takes eight times as long.
 
-Worlds need [Baku](https://trybaku.com), a headless Blender. In the app, add a **3D** clip and describe the place.
+Worlds are rendered by [Baku](https://trybaku.com), a headless Blender that Crimson brings along. In the app, add a **3D** clip and describe the place.

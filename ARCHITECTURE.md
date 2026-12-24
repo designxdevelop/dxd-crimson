@@ -9,6 +9,12 @@ One [Blood](https://blood-lang.org/) 0.0.19 program runs the Mac editor, command
 | `src/jobs.blood` | Slow work. `crimson job` is a second copy of the program that gets a project on stdin, makes files and reports on stdout. Only the editor saves the project |
 | `src/player.blood`, `native/crimson_av.m` | Playback, film strips and wave forms through AVFoundation, and the text view for prompts |
 | `src/edit.blood` | Trim, split, reorder, undo, and the fields an agent may change |
+| `src/timeline.blood` | Where everything lies on the timeline, and what a hand does to it there |
+| `src/takes.blood` | Every version of a clip that was made. A take is the clip as it was then |
+| `src/words.blood`, `src/words_panel.blood`, `bridges/speech/` | What is said in a video, and cutting by it. A small Swift program asks Apple's speech recognition, on this Mac |
+| `src/layers.blood` | What lies over the video, as the timeline sees it |
+| `src/tools.blood` | Python, Chrome, Baku and Blender for a Mac without them: exact versions, checked by their SHA-256, in a folder of their own. Whatever is installed already goes first |
+| `scripts/build-ffmpeg.sh`, `bridges/ffmpeg/` | FFmpeg and x264 from source, for the app |
 | `src/which.blood` | Which video and which clip somebody means: by id, by name, by file, or the one open and selected in the editor, which it writes to `.open.json` in the workspace |
 | `src/talk.blood` | The chat about one clip: what the model is told, the pictures it sees, and the changes it may make. Also opens Claude Code with that clip |
 | `src/merge.blood` | Keeps both changes when the editor and an agent change a video at the same time |

@@ -39,6 +39,7 @@ OpenCode adds the server name in front of each tool, so `crimson_doctor` is list
 | `crimson_add_shot` | **project_id**, **name**, **kind**, duration_ms, prompt, headline, subheadline, template, camera_motion, transition, image_path, video_path, blend_path, cast, dialogue | One shot added at the end |
 | `crimson_cast` | **project_id**, name, kind, look, voice, picture, rename, make, remove | The cast of a film read, or one member added, changed, pictured or removed |
 | `crimson_edit_clip` | **project_id**, **clip_id**, set, keep, position, delete | One shot or sound changed, moved or deleted |
+| `crimson_words` | **project_id**, cut, remove_ums, shorten_pauses, captions, language | What is said in the video, with times. `cut` takes quotes and cuts the video there. Free, on this Mac |
 | `crimson_world` | **project_id**, **clip_id**, scene, frames | A world built, kept on its clip and shown in pictures. Without `scene` and `frames`: how to write one |
 | `crimson_make_clip` | **project_id**, **clip_id**, preview, budget_usd | That clip filmed, rendered or generated |
 | `crimson_look` | **project_id**, clip_id, at_ms | Pictures of a finished clip, or one of every clip |
@@ -137,6 +138,10 @@ People name videos and clips the way they think of them. `project_id` takes the 
 - A `prompt` always describes the whole clip, never only the change.
 - Another `kind` in `set` turns the clip into that, in the same place and with the same length: a photo into film, a title into a world. Its media goes, so send the new `prompt` or `headline` along.
 - `keep` says what stays of the picture the clip is now. `look`: the new one is made after it, and only what the prompt says differently changes, like the light. `start`: the film begins with exactly this picture. `nothing`: made from the words alone.
+
+Every film, picture and world that was made stays on its clip as a take. The person switches between them in the app, for free, so making another one loses nothing.
+
+For footage of people talking, read `crimson_words` first and cut by quotes: false starts, repetitions, whatever the short version does not need. Then `remove_ums` and `shorten_pauses`, and `captions` last.
 
 Look at the clip first with `crimson_look`, say what making it again costs, make it, look again, and go on until they like it.
 
@@ -281,7 +286,7 @@ Render the shots before you export. A shot with no render has no clip to link, s
 - Respect each task's selected provider and model. OpenAI, Anthropic, Gemini and Zen support built-in Director edits and storyboards. The automatic Director follows the planner except on Gemini projects, which keep the external CLI unless Gemini is explicitly chosen for Director. A qualified command-line model override uses OpenCode and its existing authentication. See `docs/providers.md`.
 - A Zen key covers its own text, image, video, speech and timed transcription routes, including Gemini and Nano Banana models. Inspect accessible IDs using `crimson models --provider zen`. The project kind names `gemini_image` and `gemini_veo` also apply when another provider generates the media.
 - Import a local SRT with `crimson captions ID --import FILE.srt`. Only use `crimson captions ID --transcribe` when the user authorizes paid transcription of the exported audio through Zen.
-- **A web page does not film**: that needs Google Chrome. Without it moving titles become still cards.
+- **Something is missing**: `crimson setup` gets Python, Chrome and Baku. The installed app does it by itself. Without a connection moving titles become still cards.
 - **A shot has `status: "error"`**: read its `last_error`, fix the cause, and render that shot again.
 - **Titles**: still ones are set with macOS CoreText (`bridges/title_card/render_card.js`), moving ones are filmed in Chrome (`bridges/web/scene.html`). For the name of a film, use a [cinematic title](#cinematic-titles). For a brand in 3D, use `baku_3d` (`title_monolith`) or `blender_3d` (`title_card`).
 - **A Baku error**: it returns `code`, `message` and `fix_hint`. Apply the hint before you change anything else.

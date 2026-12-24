@@ -1,6 +1,6 @@
 # Movie titles
 
-The name of a film should not be plain type. Three titles are built and lit in 3D, on your Mac and for free. They need [Baku](https://trybaku.com).
+The name of a film should not be plain type. Three titles are built and lit in 3D, on your Mac and for free, with [Baku](https://trybaku.com), which Crimson brings along.
 
 | | | |
 | --- | --- | --- |
