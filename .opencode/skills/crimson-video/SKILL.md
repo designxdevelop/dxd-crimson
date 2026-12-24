@@ -1,6 +1,6 @@
 ---
 name: crimson-video
-description: Create, edit, render and deliver marketing videos with Crimson. Use for storyboards, filmed web pages, moving titles, 3D shots, AI pictures and video, voiceovers, music, keyframes, timed graphics, 4K HDR delivery, and DaVinci Resolve handoff through the crimson_* MCP tools or the crimson CLI.
+description: Create, edit, render and deliver marketing videos and short films with Crimson. Use for storyboards, stories with a cast and dialogue, filmed web pages, moving titles, 3D shots, AI pictures and video, voiceovers, music, keyframes, timed graphics, 4K HDR delivery, and DaVinci Resolve handoff through the crimson_* MCP tools or the crimson CLI.
 ---
 
 # Crimson video
@@ -11,8 +11,8 @@ Crimson keeps each video as a project: a `project.json` plus `assets/`, `renders
 
 1. `crimson_doctor`: check engines and key availability for the selected providers.
 2. `crimson_create_project`, or `crimson_list_projects` then `crimson_get_project`.
-3. `crimson_generate_storyboard`: one sentence with a web address in it is enough for a whole plan with shots, voice and music, in the `style` you name. Or `crimson_add_shot` once per shot.
-4. `crimson_make_clip` for each clip. `crimson render <project_id>` makes everything that is missing or out of date, sound included, and exports.
+3. `crimson_generate_storyboard`: one sentence with a web address in it is enough for a whole plan with shots, voice and music, in the `style` you name. A [short film](#short-films) needs no address. Or `crimson_add_shot` once per shot.
+4. `crimson_make_clip` for each clip. `crimson render <project_id>` makes everything that is missing or out of date, sound included, and exports. It says the price first and stops above $2 without `--budget`.
 5. Use `crimson_canvas` and `crimson_motion` for sizing, framing, animation and graphics. For delivery, call `crimson_assemble_video` with the requested formats.
 6. `crimson_resolve_export`: FCPXML and EDL, with an optional live sync.
 
@@ -27,9 +27,10 @@ OpenCode adds the server name in front of each tool, so `crimson_doctor` is list
 | `crimson_list_projects` | none | Every project in the workspace |
 | `crimson_create_project` | **name**, id, brief, aspect (`16:9`, `9:16`, `1:1`, `4:5`, `3:2`, `21:9`, `4k`), fps, brand_name, primary_color | A new project. Without `brand_name` the brand is a placeholder, "Crimson by DXD", which belongs in no video |
 | `crimson_get_project` | **project_id** | The project, with exact frames and timecodes |
-| `crimson_add_shot` | **project_id**, **name**, **kind**, duration_ms, prompt, headline, subheadline, template, camera_motion, transition, image_path, video_path, blend_path | One shot added at the end |
+| `crimson_add_shot` | **project_id**, **name**, **kind**, duration_ms, prompt, headline, subheadline, template, camera_motion, transition, image_path, video_path, blend_path, cast, dialogue | One shot added at the end |
+| `crimson_cast` | **project_id**, name, kind, look, voice, picture, rename, make, remove | The cast of a film read, or one member added, changed, pictured or removed |
 | `crimson_edit_clip` | **project_id**, **clip_id**, set, position, delete | One shot or sound changed, moved or deleted |
-| `crimson_make_clip` | **project_id**, **clip_id**, preview | That clip filmed, rendered or generated |
+| `crimson_make_clip` | **project_id**, **clip_id**, preview, budget_usd | That clip filmed, rendered or generated |
 | `crimson_generate_storyboard` | **project_id**, brief, style, shot_count | Shots, voice lines and a music brief. They replace the current ones |
 | `crimson_generate_image` | **project_id**, **prompt**, filename, model, aspect | A generated still in `assets/` |
 | `crimson_generate_video` | **project_id**, **prompt**, filename, image_path, model, aspect, duration_ms | 3 to 15 seconds of AI video. `image_path` becomes its first frame |
@@ -57,6 +58,26 @@ OpenCode adds the server name in front of each tool, so `crimson_doctor` is list
 | `hype` | 128 BPM | 1 or 2 beats | `slam`, `stack`, `rows` | `punch`, `flash` on a drop | Build-up, drop, break, second drop |
 
 A calm video has no `punch`, `flash`, `slam`, `stack`, `rows`, `quote`, `fly` or `wall`, and no shot under two and a half seconds.
+
+## Short films
+
+"A three-minute short film about an old lighthouse keeper who finds a message in a bottle and answers it" is a whole brief. `crimson_generate_storyboard` turns it into a script of up to five minutes, a cast and dialogue. It needs no website, no logo and no brand.
+
+**Ask first.** A film costs about 7 cents a second with Google, so three minutes come to about $13. The answer of `crimson_generate_storyboard` ends with the price of this one. Tell the person, and pass what they agree to as `budget_usd`. Without it nothing is made when the video still needs more than $2. `crimson render` has `--budget` for the same. Never choose the amount yourself.
+
+**The cast** is everybody and everything that comes back: a person, a place or a thing with a `name`, a `look` in 25 to 50 words and, for whoever speaks, a `voice`. An animal that acts is a person. Crimson makes one picture of each when a shot first needs it, and makes every shot they are in with those pictures. `crimson_cast` changes them:
+
+- another `look` or `picture` marks exactly the shots they are in as out of date, a new name (`rename`) marks none
+- `picture` is an image on this Mac, such as the person's own dog, product or drawing. `none` drops it again
+- `make` makes the picture now, or another take of it
+
+**Every shot is one camera setup.** The `prompt` says how near we are, who does what, the light, and what is heard. Name the cast in it and in `cast`, but do not describe them again.
+
+- `gemini_veo`, 3 to 10 seconds, wherever somebody acts or speaks. `dialogue` has one line for each speaker, like `Tom: I thought nobody would ever write.` Allow 0.4 seconds a word and one second more. Its first frame is made with the cast, unless `image_path` has one
+- `gemini_image`, 3 to 6 seconds with a slow move, for places and details in which nobody moves
+- one `title_card` for the name of the film, near the start
+
+Music goes on the music track and gets quieter by itself when somebody speaks. Ask for none in a prompt. Only Gemini's picture models, directly or through Zen, are shown the cast's pictures. The others read the looks as words, and faces drift.
 
 ## Changing a clip that exists
 
@@ -118,9 +139,11 @@ crimson init "Launch Reel" [--id ID] [--brief TEXT] [--provider ID] [--aspect 16
 crimson list [--json]
 crimson show <project_id> [--json]
 crimson plan <project_id> [--brief TEXT] [--style calm|upbeat|cinematic|hype|"OWN WORDS"] [--shots 12] [--template]
-crimson shot add <project_id> --name NAME --kind KIND [--duration-ms 3000] [--prompt TEXT] [--headline TEXT] [--template NAME] [--transition cut|fade|punch|flash]
+crimson shot add <project_id> --name NAME --kind KIND [--duration-ms 3000] [--prompt TEXT] [--headline TEXT] [--template NAME] [--transition cut|fade|punch|flash] [--cast "Rosa, Tom"] [--dialogue "Tom: I thought so."]
+crimson cast <project_id> [--json]
+crimson cast <project_id> NAME [--kind person|place|thing] [--look TEXT] [--voice TEXT] [--picture FILE|none] [--rename NAME] [--make] [--remove]
 
-crimson render <project_id> [--shot ID] [--preview]
+crimson render <project_id> [--shot ID] [--preview] [--budget DOLLARS]
 crimson gemini image --prompt TEXT --out FILE [--model MODEL] [--aspect 16:9]
 crimson gemini video --prompt TEXT --out FILE [--image FILE] [--seconds 5] [--model MODEL] [--aspect 16:9]
 crimson audio voice <project_id> --text TEXT [--voice Kore] [--style "warm, unhurried"] [--at MS] [--volume 100]

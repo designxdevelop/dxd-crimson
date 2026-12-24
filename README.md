@@ -42,6 +42,23 @@ crimson render teaser
 
 The brief decides how the video feels, and if it does not say, Crimson picks a style at random. Or say it yourself: `--style calm`, `upbeat`, `cinematic`, `hype`, or your own words, like `--style "quiet nature documentary"`. The app has the same choice beside **Create storyboard**.
 
+## Make a short film
+
+A video needs no website. Ask for a film, a story or a scene of up to five minutes, in the app or from your agent:
+
+> A three-minute short film about an old lighthouse keeper who finds a message in a bottle and answers it.
+
+Crimson writes the story, the lines and a cast. It makes one picture of every person, place and thing that comes back, and films each shot with those pictures, so they look the same throughout. Your dog, your product or a drawing can play a part, too, from a picture of your own. Change a look or a line, and only the clips it touches have to be made again.
+
+Pictures and film come from a paid model. With Google, a film costs about 7 cents a second, so three minutes come to about $13. The app shows the price on the button. `crimson render` and your agent say it first, and above $2 they make nothing until you name a budget:
+
+```sh
+crimson init "The keeper" --id keeper
+crimson plan keeper --brief "A one-minute short film about an old lighthouse keeper who finds a message in a bottle and answers it."
+crimson cast keeper                # who is in it, and what they look like
+crimson render keeper --budget 5
+```
+
 ## Your first edit
 
 1. On **macOS 15 or later**, unzip Crimson and move it to Applications. Install FFmpeg and ffprobe with `brew install ffmpeg` using [Homebrew](https://brew.sh/).
@@ -118,6 +135,7 @@ Install [Blood](https://blood-lang.org/) 0.0.19 and Xcode's command line tools.
 ./scripts/build-macos-app.sh            # bundles dist/Crimson.app
 python3 tests/test_color.py             # HDR, alpha, playback and framing
 python3 tests/test_studio.py            # CLI and loopback web editor
+python3 tests/test_films.py             # Short films, with a stand-in for the paid models
 ./tests/test_panels.sh                  # Mac editor sheets
 ```
 

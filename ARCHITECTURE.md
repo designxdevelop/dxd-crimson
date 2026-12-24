@@ -11,6 +11,7 @@ One [Blood](https://blood-lang.org/) 0.0.19 program runs the Mac editor, command
 | `src/edit.blood` | Trim, split, reorder, undo, and the fields an agent may change |
 | `src/model.blood`, `src/store.blood`, `src/timing.blood` | The project, its file, exact frames and timecode |
 | `src/storyboard.blood` | Optionally reads a site, asks the selected planner for a plan in beats and creates clips, voice lines and a music brief |
+| `src/cast.blood` | The cast of a film: its pictures, first frames, what a film model is told, and which clips a change touches |
 | `src/style.blood` | What the planner is told about calm, upbeat, cinematic and hype videos, and the check that keeps a calm one calm |
 | `src/website.blood`, `bridges/web/` | Films pages and moving type in Chrome |
 | `src/audio.blood` | Voices and music: ducking, cue points, and cutting a track so its drop lands on the cut |
@@ -114,6 +115,7 @@ The store resolves project-managed paths when opening a package, including neste
       "template": "slam"
     }
   ],
+  "cast": [],
   "audio_clips": [
     { "id": "audio-01", "track": "voice", "prompt": "Watch this.", "voice": "Puck", "style": "deadpan", "start_ms": 0 },
     { "id": "audio-02", "track": "music", "prompt": "128 BPM. Festival EDM, instrumental.\n0:01.875 Drop: kick on every beat", "volume": 70 }
@@ -138,6 +140,37 @@ The style, or else the tempo of the music, also says how hard pictures push. Pag
 - `gemini_image`: a generated still from the selected provider with a camera move (`zoom_in`, `zoom_out`, `pan_left`, `pan_right`, `static`)
 - `gemini_veo`: generated video from the selected video provider, from `prompt` and an optional first frame in `image_path`
 - `media`: a picture or video you imported
+
+### `cast`, who comes back
+
+A film keeps the people, places and things that have to look the same in every shot. A clip names them, and has what they say:
+
+```json
+{
+  "cast": [
+    { "name": "Ida", "kind": "person", "look": "About 70, small and wiry, a white braid, …", "voice": "low and dry", "picture": "assets/cast-….png", "key": "…" }
+  ],
+  "shots": [
+    {
+      "id": "shot-04",
+      "kind": "gemini_veo",
+      "prompt": "Close, on the steps. Ida pulls a rolled letter from the bottle and reads.",
+      "cast": ["Ida"],
+      "dialogue": "Ida: Is anybody there?"
+    }
+  ]
+}
+```
+
+- `picture` shows a member alone, on a plain ground, or a place without people. It is made the first time a clip needs it, and `key` says which `kind` and `look` it was made from. A picture without a `key` is the user's own and is never made again.
+- A `gemini_image` is made with the pictures of everybody in it attached. A `gemini_veo` gets a first frame made the same way, and the film starts from it. The frame is in `image_path` with its own `image_key`. One without a key was picked by hand and is used as it is.
+- Only Gemini's picture models, directly or through Zen, are shown pictures. For the others the looks go in as words, and no pictures of the cast are made.
+- `shot_render_key` includes the looks and pictures of the members in the clip, so a changed look makes exactly their clips out of date. It leaves out what the making itself adds, and names, so neither a first picture nor another name does. A clip without a cast has the key it had before there was one.
+- `dialogue` has a line for each speaker, `Name: words`. The film model gets it with the speakers' voices, and is asked for no music, subtitles or lettering. The music gets out of its way in the player and the export, as it does for a voice line.
+
+The price of a clip counts the first frame and the cast's pictures that are still missing, each picture once. `making_costs` is the sum for the video. `crimson render` and `crimson_make_clip` make nothing when it is above $2 and no budget was given.
+
+A plan says how many seconds the video should have. `measured` in `src/storyboard.blood` stretches or shrinks its shots by whole beats until it has them, up to 300, and never below the time its lines take. An answer that was cut off is an error, and the project stays as it was.
 
 ### `transition`, how a clip comes in
 
@@ -218,7 +251,7 @@ JSON API:
 
 ## MCP (`crimson mcp`)
 
-JSON-RPC 2.0 over stdio. `tools/list` reports 22 tools. In addition to timeline editing and rendering, `crimson_models` lists account models, `crimson_provider` saves task choices, `crimson_canvas` and `crimson_motion` edit layout, `crimson_export_srt` writes local captions, and `crimson_assemble_video` accepts a batch of deliveries.
+JSON-RPC 2.0 over stdio. `tools/list` reports 23 tools. In addition to timeline editing and rendering, `crimson_cast` changes who is in a film, `crimson_models` lists account models, `crimson_provider` saves task choices, `crimson_canvas` and `crimson_motion` edit layout, `crimson_export_srt` writes local captions, and `crimson_assemble_video` accepts a batch of deliveries.
 
 The [Director](docs/providers.md) supports built-in model routes and an external OpenCode agent configured in `.opencode/agents/director.md`. Local SRT export never submits a transcription request.
 
