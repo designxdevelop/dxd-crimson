@@ -256,6 +256,35 @@ def test_a_picture_of_your_own(b):
     assert b.load("dog")["shots"][1]["image_path"] == str(own)
 
 
+def test_nobody_is_surprised_by_the_price(b):
+    b.run("init", "dear")
+    b.edit("dear", film())
+    # 5 + 3 seconds of film, 2 first frames, 3 pictures of the cast.
+    said = b.run("render", "dear", "--budget", "0.50", ok=False)
+    assert "costs about 71¢" in said and "--budget 1" in said, said
+
+    def longer(p):
+        for n in range(3):
+            p["shots"].append({"id": f"shot-1{n}", "name": "More", "kind": "gemini_veo", "prompt": "Rosa walks.", "cast": ["Rosa"], "duration_ms": 10_000})
+    b.edit("dear", longer)
+    said = b.run("render", "dear", ok=False)
+    assert "$2.90" in said and "Nothing was made" in said and "--budget 3" in said, said
+
+    def make(clip, **more):
+        call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "crimson_make_clip", "arguments": {"project_id": "dear", "clip_id": clip, **more}}}
+        answer = json.loads(b.run("mcp", stdin=json.dumps(call) + "\n").splitlines()[0])["result"]
+        return answer.get("isError", False), answer["content"][0]["text"]
+    refused, said = make("shot-03")
+    assert refused and "30¢" in said and "$2.90" in said and "ask" in said, said
+    assert make("shot-03", budget_usd=0.2)[0], "Above the budget"
+    assert not make("shot-01")[0], "What is free needs no budget"
+    assert b.paid() == []
+    assert not make("shot-03", budget_usd=1)[0]
+    assert kinds(b.paid()) == ["picture", "picture", "picture", "video"]
+    b.run("render", "dear", "--budget", "3")
+    assert kinds(b.paid()).count("video") == 4
+
+
 def test_other_picture_models(b):
     b.run("init", "words")
     b.edit("words", film())

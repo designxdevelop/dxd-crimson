@@ -278,19 +278,60 @@ pub fn clock_text(frame: u64, fps: u64) -> str {
     "${pad2(s / 60)}:${pad2(s % 60)}:${pad2(frame % f)}"
 }
 
-/// What making a clip costs on the Gemini API, in cents. 0 is free.
+pub const PICTURE_CENTS: u64 = 3
+
+/// What making a clip costs on the Gemini API, in cents, without pictures its cast still needs. 0 is free.
 pub fn shot_cents(p: Project, s: Shot) -> u64 {
-    if s.kind == "gemini_image" {
-        // Only a new picture costs money, a new move over the same one does not.
-        let same = !s.image_path.is_empty() && s.image_key == shot_image_key(p, s)
-        return if same && shot_needs_render(p, s) { 0 } else { 3 }
-    }
-    if s.kind != "gemini_veo" { return 0 }
+    // Only a new picture costs money, a new move over the same one does not.
+    let still = if new_still(p, s) { PICTURE_CENTS } else { 0 }
+    if s.kind != "gemini_veo" { return still }
     let secs = (s.duration_ms + 999) / 1000
-    (if secs < 3 { 3 } else if secs > 15 { 15 } else { secs }) * 7
+    still + (if secs < 3 { 3 } else if secs > 15 { 15 } else { secs }) * 7
 }
 
 pub fn audio_cents(c: AudioClip) -> u64 { if c.track == "voice" { 1 } else { 10 } }
+
+/// What making these clips and sounds costs. A picture that several of them wait for is paid for once.
+pub fn cents_for(p: Project, ids: [str]) -> u64 {
+    let cents: u64 = 0
+    let faces = Set.new<str>()
+    for id in ids {
+        if find_shot_index(p, id) is .Some(ix) {
+            cents += shot_cents(p, p.shots[ix])
+            for who in missing_cast(p, p.shots[ix]) { if faces.insert(who.clone()) { cents += PICTURE_CENTS } }
+        } else if find_audio_index(p, id) is .Some(ix) { cents += audio_cents(p.audio_clips[ix]) }
+    }
+    cents
+}
+
+/// Every clip and sound that is missing or out of date.
+pub fn to_make(p: Project, preview: bool) -> Vec<str> {
+    let ids = shots_to_render(p, preview)
+    for c in p.audio_clips { if audio_needs_render(c) { ids.push(c.id.clone()) } }
+    ids
+}
+
+/// "Making it costs about $4.38", or nothing for a video that is free to make.
+pub fn making_costs(p: Project) -> str {
+    let cents = cents_for(p, to_make(p, false))
+    if cents == 0 { "" } else { "Making it costs about ${cents_text(cents)}${other_rates(p)}." }
+}
+
+/// The prices are Google's. Others charge what they charge.
+pub fn other_rates(p: Project) -> str {
+    let google = p.provider.images == "gemini" && p.provider.voices == "gemini" && video_route(p.provider, false).0 == "gemini" && video_route(p.provider, true).0 == "gemini"
+    if google { "" } else { " at Google’s prices, the services you picked may charge others" }
+}
+
+/// What a script or an agent may spend without having asked, in cents.
+pub const FREE_HAND: u64 = 200
+
+/// Dollars as they are typed, "15" or "7.50", in cents.
+pub fn budget_cents(text: str) -> u64 fails { CrimsonError } {
+    let dollars = std.num.parse_f64(text.trim().replace("$", "")) ?? -1.0
+    if !(dollars >= 0.0 && dollars <= 10_000.0) { fail crimson_err("bad_budget", "A budget is a number of dollars, like 15 or 7.50.") }
+    std.f64.round(dollars * 100.0).to_u64()
+}
 
 // ---- Where things are ----------------------------------------------------------------------
 
@@ -422,19 +463,9 @@ priv fn wordless(kind: str, prompt: str) -> bool {
 /// Everything that is not made, or no longer matches: (clips, what making it costs in cents).
 pub fn Studio.unmade(s: Studio) -> (Vec<str>, u64) {
     let ids: Vec<str> = []
-    let cents: u64 = 0
-    for sh in s.p.shots {
-        if shot_needs_render(s.p, sh) && !wordless(sh.kind, sh.prompt) {
-            ids.push(sh.id.clone())
-            cents += shot_cents(s.p, sh)
-        }
-    }
-    for c in s.p.audio_clips {
-        if audio_needs_render(c) && !wordless(c.track, c.prompt) {
-            ids.push(c.id.clone())
-            cents += audio_cents(c)
-        }
-    }
+    for sh in s.p.shots { if shot_needs_render(s.p, sh) && !wordless(sh.kind, sh.prompt) { ids.push(sh.id.clone()) } }
+    for c in s.p.audio_clips { if audio_needs_render(c) && !wordless(c.track, c.prompt) { ids.push(c.id.clone()) } }
+    let cents = cents_for(s.p, ids)
     (ids, cents)
 }
 
@@ -1126,7 +1157,7 @@ priv fn on_event(mut s: Studio, j: Job, e: JobEvent) needs { std.sys.Fs, std.sys
     } else if j.kind == "resolve" {
         say(mut s, first_line(e.log), false)
     } else if j.kind == "plan" {
-        say(mut s, "Here is a storyboard. Change anything, then make the clips.", false)
+        say(mut s, "Here is a storyboard. Change anything, then make the clips. ${making_costs(s.p)}".trim(), false)
     } else if j.kind == "direct" {
         s.answer = e.log.trim()
     }
