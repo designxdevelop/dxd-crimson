@@ -603,10 +603,11 @@ static void start_at(Reader *r, double t) {
     stop(r);
     double skip = t + r->m.start - r->m.file_start;
     char *from = format("%.6f", skip > 0 ? skip : 0), *size = r->s.w == r->m.w ? copy_str("") : format(",scale=%d:%d:flags=bilinear", r->s.w, r->s.h);
-    // Every picture is wanted once, whatever its time says, so they get new times in even steps after the old ones are printed.
-    char *filter = format("showinfo=checksum=0,settb=1/25,setpts=N%s", size);
+    // Every picture is wanted once, whatever its time says, so they get new times in even steps after the old ones are
+    // printed. A step is a day long: ffmpeg 8.1 and newer repeat a picture that is there for longer than one.
+    char *filter = format("showinfo=checksum=0,settb=100000,setpts=N%s", size);
     const char *argv[] = { tool("ffmpeg"), "-nostdin", "-hide_banner", "-nostats", "-loglevel", "info", "-copyts", "-ss", from, "-i", r->path, "-map", "0:V:0", "-an", "-sn", "-dn",
-        "-vf", filter, "-r", "25", "-f", "rawvideo", "-pix_fmt", r->s.pix, "-", NULL };
+        "-vf", filter, "-r", "1/100000", "-f", "rawvideo", "-pix_fmt", r->s.pix, "-", NULL };
     r->p = run(argv, P_OUT | P_ERR);
     free(from);
     free(size);

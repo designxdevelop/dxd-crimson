@@ -202,15 +202,16 @@ def verify(home):
     print("Reverse, split, hold and double-speed source timing verified")
 
     # Static screen recordings can go seconds between samples. A trim between two
-    # samples must show the picture already on screen, not a future movement.
-    sparse = assets / "sparse.mp4"
-    command("ffmpeg", "-v", "error", "-i", temporal, "-vf", "setpts='if(gte(N,3),PTS+2.9/TB,PTS)'",
-            "-fps_mode", "vfr", "-c:v", "libx265", "-x265-params",
-            "log-level=error:lossless=1:colorprim=bt709:transfer=bt709:colormatrix=bt709",
-            "-tag:v", "hvc1", sparse)
-    rendered = export(sparse, "hevc", "sdr", timing={"trim_in_ms": 1500})
-    check_motion(rendered, [LEVELS[2]] * 6)
-    print("Variable-rate recording trim verified")
+    # samples must show the picture already on screen, not a future movement. And a
+    # film with five pictures a second shows each of them for six of ours.
+    lossless = ["-c:v", "libx265", "-x265-params", "log-level=error:lossless=1:colorprim=bt709:transfer=bt709:colormatrix=bt709",
+                "-tag:v", "hvc1"]
+    sparse, slow = assets / "sparse.mp4", assets / "slow.mp4"
+    command("ffmpeg", "-v", "error", "-i", temporal, "-vf", "setpts='if(gte(N,3),PTS+2.9/TB,PTS)'", "-fps_mode", "vfr", *lossless, sparse)
+    command("ffmpeg", "-v", "error", "-i", temporal, "-vf", "setpts=6*PTS", "-r", "5", *lossless, slow)
+    check_motion(export(sparse, "hevc", "sdr", timing={"trim_in_ms": 1500}), [LEVELS[2]] * 6)
+    check_motion(export(slow, "hevc", "sdr", timing={"duration_ms": 1200}), [level for level in LEVELS for _ in range(6)])
+    print("Variable-rate recording trim and slow film verified")
 
     # Fit uses the original display size and orientation, including non-square pixels.
     wide = assets / "sdr.mp4"
