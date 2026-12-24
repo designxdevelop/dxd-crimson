@@ -165,5 +165,5 @@ Wait-For 'a command opens it with a project' { (Get-Title) -eq 'Ernte im März -
 Push Menu
 Send '^q'
 Wait-End 'it quits'
-# FFmpeg still finishes the clip it is making.
+# The viewer's FFmpeg ends a moment after Crimson.
 Wait-For 'nothing is left of it' { Remove-Item -Recurse -Force $person -ErrorAction SilentlyContinue; !(Test-Path $person) } 120

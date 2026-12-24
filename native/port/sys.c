@@ -574,8 +574,11 @@ size_t proc_read(Proc *p, void *dst, size_t n) {
     }
     return done;
 }
-size_t proc_read_err(Proc *p, void *dst, size_t n) {
-#ifndef _WIN32
+size_t proc_read_err(Proc *p, void *dst, size_t n, int ms) {
+#ifdef _WIN32
+    DWORD there = 0;
+    for (double end = now_ms() + ms; ms >= 0 && PeekNamedPipe(p->err, NULL, 0, NULL, &there, NULL) && !there; Sleep(1)) if (now_ms() > end) return 0;
+#else
     if (p->told < p->said.n) {
         if (n > p->said.n - p->told) n = p->said.n - p->told;
         memcpy(dst, p->said.p + p->told, n);
@@ -583,6 +586,10 @@ size_t proc_read_err(Proc *p, void *dst, size_t n) {
         if (p->told == p->said.n) p->told = p->said.n = 0;
         return n;
     }
+    struct pollfd it = { .fd = p->err, .events = POLLIN };
+    int is;
+    do is = p->err < 0 ? 0 : poll(&it, 1, ms); while (is < 0 && errno == EINTR);
+    if (is <= 0) return 0;
 #endif
     return read_some(p->err, dst, n);
 }

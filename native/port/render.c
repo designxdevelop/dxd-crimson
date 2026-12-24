@@ -221,7 +221,7 @@ static char *encode_plan(const J *plan) {
         proc_close_in(out);
         char said[4096];
         size_t got, all = 0;
-        while (all < sizeof said - 1 && (got = proc_read_err(out, said + all, sizeof said - 1 - all))) all += got;
+        while (all < sizeof said - 1 && (got = proc_read_err(out, said + all, sizeof said - 1 - all, -1))) all += got;
         said[all] = 0;
         int code = proc_end(out);
         if (!error && (code != 0 || full)) error = all ? format("The video could not be written: %s", last_line(said)) : copy_str("Video encode failed.");
