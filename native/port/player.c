@@ -27,8 +27,6 @@ uint64_t crimson_av_recent(uint8_t *o, size_t c) { if (c >= 2) { o[0] = '['; o[1
 uint64_t crimson_av_panel(const uint8_t *a, size_t n) { return 0; }
 uint64_t crimson_av_reply(uint8_t *o, size_t c) { return 0; }
 uint64_t crimson_av_key(const uint8_t *a, size_t n, uint8_t *o, size_t c) { return 0; }
-uint64_t crimson_av_encode(const uint8_t *a, size_t n, uint8_t *o, size_t c) { return 0; }
-uint64_t crimson_av_preview(const uint8_t *a, size_t n, uint8_t *o, size_t c) { return 0; }
 uint64_t crimson_av_inset(void) { return 0; }
 uint64_t crimson_av_fill(void) { return 0; }
 uint64_t crimson_av_load(const uint8_t *a, size_t n) { return 1; }
