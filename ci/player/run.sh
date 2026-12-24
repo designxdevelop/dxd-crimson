@@ -1,6 +1,6 @@
 #!/bin/bash
 # run.sh SOURCE NAME RULE: builds the player of a native/port folder with a small editor around it, and plays the edits.
-set -e; cd "$(dirname "$0")"; R=$(realpath "$1"); T=$(mktemp -d)
+set -e; R=$(realpath "$1"); cd "$(dirname "$0")"; T=$(mktemp -d)
 F="-std=c23 -O3 -march=x86-64-v3 -Wno-unused-parameter -I$R $(pkg-config --cflags freetype2 harfbuzz fontconfig)"
 for f in render strip media motion type color json sys; do clang $F -c "$R/$f.c" -o $T/$f.o; done
 clang $F -Dscreen_picture=drawn -c "$R/player.c" -o $T/player.o
