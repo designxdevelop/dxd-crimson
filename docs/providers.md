@@ -139,7 +139,7 @@ The built-in Director can answer creative questions and edit existing clips. It 
 
 The built-in Director receives the request and a text summary of the project, brand, canvas, shots and audio timing. It cannot run commands, select arbitrary paths, delete clips, generate media or export. Storyboard planning sends the brief, format and applicable brand or website details. A website in a brief is read before planning. Avoid putting credentials, private links or confidential material in prompts or project copy.
 
-The OpenCode Director sees what it makes. It builds the scene of a [world](../README.md#fly-through-worlds), gets pictures of it and corrects it, and it looks at finished clips before it decides on another take. Choose a model that takes images. One request may run for forty minutes.
+The OpenCode Director sees what it makes. It builds the scene of a [world](worlds.md), gets pictures of it and corrects it, and it looks at finished clips before it decides on another take. Choose a model that takes images. One request may run for forty minutes.
 
 For an agent with MCP tools, install and authenticate OpenCode separately. Specify a provider-qualified OpenCode model to select its CLI explicitly from any project.
 
