@@ -15,6 +15,18 @@
 
 Every picture is a frame of the 90-second reel. It was made in Crimson, voices and music included, for about $6.50.
 
+## New in 0.6
+
+![Motion, open on a perfume ad. A glass drop fills the canvas beside the words Eau de Render, with keyframes for opacity and tracking on the timeline below.](docs/images/motion.png)
+
+- **Motion works like After Effects.** Property rows with keyframes, a graph editor, text animations, parents, mattes and motion blur.
+- **A timeline with room.** Move several clips at once, lay films over films, drag fades, and fold a pile of layers into one bar.
+- **Cut by the words.** Crimson writes down what is said. Delete a sentence and it is gone from the video.
+- **Two to four takes at once.** Set it for the whole video and pick the best. The price shows first.
+- **One download.** Crimson brings FFmpeg along and gets Chrome, Blender and the rest by itself.
+
+All of it is in the [release notes](https://github.com/designxdevelop/dxd-crimson/releases).
+
 ## What you can make
 
 - **Film scenes** with people who look the same in every shot, and speak. String them together into [short films](docs/films.md) of up to five minutes.
@@ -37,7 +49,7 @@ Every picture is a frame of the 90-second reel. It was made in Crimson, voices a
 
 No key? Record, edit, animate, caption and export without one.
 
-![Crimson with the demo reel open. A woman by a misty lake fills the preview above the film, voices, music and sound effects on the timeline.](docs/images/editor.png)
+![Crimson with the demo reel open. A woman by a misty lake fills the preview, a note on the right asks for night and stars, and layers, film, voices, music and effects run along the timeline.](docs/images/editor.png)
 
 Everything you make lands on [one timeline](docs/editing.md). Trim it, split it, move it onto the beat, lay one film over another.
 
