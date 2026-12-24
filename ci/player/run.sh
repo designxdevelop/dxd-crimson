@@ -18,3 +18,5 @@ for e in one cuts; do
   echo "== $e"
   ./play "$e.json" rest scrub end jump 0:100:4 0:200:2 200:-100:3 first:rest:100:3 first:seek:100:2 pause:12
 done
+echo "== 1080p PQ"
+./play hdr.json 0:100:4 first:rest:100:3 first:seek:100:2 pause:4

@@ -39,12 +39,14 @@ echo "=== 3. Render a title card, Baku 3D (preview) and Blender 3D (preview) ===
 echo "=== 4. Assemble master MP4 + contact sheet + Resolve FCPXML/EDL ==="
 "${BIN}" assemble e2e-reel
 "${BIN}" resolve export e2e-reel
-# When DaVinci Resolve is closed, resolve sync still writes FCPXML/EDL and reports non-zero exit cleanly
-if "${BIN}" resolve sync e2e-reel --mode sync; then
-  echo "Resolve connected and synced live!"
-else
-  echo "Resolve closed — verified graceful non-zero status while FCPXML/EDL succeeded."
-fi
+# The bridge can export files successfully while Resolve is closed.
+sync_result="$("${BIN}" resolve sync e2e-reel --mode sync)"
+printf '%s\n' "$sync_result"
+case "$sync_result" in
+  *"Connected to Resolve: true"*) echo "Resolve synced the timeline." ;;
+  *"Connected to Resolve: false"*) echo "Resolve was offline. Checking the files for manual import." ;;
+  *) echo "Missing Resolve connection status" >&2; exit 1 ;;
+esac
 
 test -s "${CRIMSON_HOME}/projects/e2e-reel/exports/e2e-reel-master.mp4"
 test -s "${CRIMSON_HOME}/projects/e2e-reel/exports/e2e-reel-contact-sheet.png"

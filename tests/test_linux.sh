@@ -11,9 +11,13 @@ trap 'chmod -R a+rX "$OUT"' EXIT
 if command -v pacman; then pacman -Syu --noconfirm --needed libva zstd unzip curl python chromium wayland libxkbcommon libxcb harfbuzz fontconfig freetype2 vulkan-icd-loader vulkan-swrast ttf-dejavu >/dev/null
 elif command -v apt-get; then
   apt-get update -qq; export DEBIAN_FRONTEND=noninteractive
-  apt-get install -y -qq libva2 libva-drm2 libxcb-shm0 libxcb-xfixes0 libxcb-shape0 zstd unzip xz-utils curl python3 libwayland-client0 libxkbcommon0 libxcb1 libxcb-randr0 libharfbuzz0b libfontconfig1 libfreetype6 libvulkan1 mesa-vulkan-drivers fonts-dejavu-core >/dev/null
+  apt-get install -y -qq libdrm2 zstd unzip xz-utils curl python3 libwayland-client0 libxkbcommon0 libxcb1 libxcb-randr0 libharfbuzz0b libfontconfig1 libfreetype6 libvulkan1 mesa-vulkan-drivers fonts-dejavu-core >/dev/null
   # Ubuntu's own chromium is a snap, which needs a running system.
-  if ! grep -qi ubuntu /etc/os-release; then apt-get install -y -qq chromium >/dev/null; fi
+  if grep -qi ubuntu /etc/os-release; then
+    sound=libasound2
+    if grep -q '24.04' /etc/os-release; then sound=libasound2t64; fi
+    apt-get install -y -qq libgtk-3-0 libnss3 libgbm1 libxss1 "$sound" >/dev/null
+  else apt-get install -y -qq chromium >/dev/null; fi
 elif command -v dnf; then
   dnf -y -q install --allowerasing libva unzip zstd xz curl python3 chromium libwayland-client libxkbcommon libxcb harfbuzz fontconfig freetype vulkan-loader mesa-vulkan-drivers dejavu-sans-fonts >/dev/null
 elif command -v zypper; then
@@ -31,11 +35,16 @@ crimson app --headless-render "$OUT/home.png"
 # One plain color means that nothing was drawn. wgpu refuses the software driver of older systems on some processors.
 (( $(stat -c %s "$OUT/home.png") > 20000 )) || { echo "The window stayed empty"; EMPTY=1; }
 
-if CHROME="$(command -v chromium || command -v chromium-browser)"; then # it refuses to run as root with its sandbox
-  printf '#!/bin/sh\nexec %s --no-sandbox "$@"\n' "$CHROME" > /usr/local/bin/crimson-test-chrome
-  chmod +x /usr/local/bin/crimson-test-chrome
-  export CRIMSON_CHROME=/usr/local/bin/crimson-test-chrome
+if ! CHROME="$(command -v chromium || command -v chromium-browser)"; then
+  # Stock Ubuntu without a Snap service. Exercise the actual first-run downloads.
+  crimson setup 2> "$OUT/setup.log" || { tail -c 800 "$OUT/setup.log"; exit 1; }
+  CHROME="$(find "$HOME/.local/share/crimson/tools" -type f -name chrome -print -quit)"
 fi
+"$CHROME" --version
+# Only the root-owned test container needs this. The app never disables the browser sandbox.
+printf '#!/bin/sh\nexec "%s" --no-sandbox "$@"\n' "$CHROME" > /usr/local/bin/crimson-test-chrome
+chmod +x /usr/local/bin/crimson-test-chrome
+export CRIMSON_CHROME=/usr/local/bin/crimson-test-chrome
 crimson init "Linux Reel" --id linux-reel --brief "Test" --aspect 16:9 --fps 30
 crimson render linux-reel
 VIDEO="$(find "$HOME" -path '*linux-reel/exports/*.mp4' | head -1)"

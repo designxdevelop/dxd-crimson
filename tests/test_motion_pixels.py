@@ -25,10 +25,10 @@ def main():
         run(BINARY, "init", "moves", "Moves")
         file = home / "work/projects/moves/project.json"
         video = file.parent / "assets/black.mp4"
-        run("ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"color=black:s={W}x{H}:r=20:d=3", "-c:v", "libx264", video)
+        run("ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"color=black:s={W}x{H}:r=20:d=3.2", "-c:v", "libx264", video)
         project = json.loads(file.read_text())
         project["format"].update(width=W, height=H, fps=20, aspect="16:9")
-        project["shots"] = [{"id": "clip", "kind": "media", "name": "Black", "duration_ms": 3000,
+        project["shots"] = [{"id": "clip", "kind": "media", "name": "Black", "duration_ms": 3200,
                              "video_path": video.as_posix(), "status": "ready"}]
         layers = project["layers"] = []
 
@@ -47,12 +47,16 @@ def main():
             layer(by, 1200 + i * 600, 600, type="text", text="HI\nHI" if by == "line" else "HI HI", fontSize=20,
                   animator={"by": by, "in": {"opacity": 0, "scale": 70, "rotation": -15, "y": 50, "blur": 12,
                                              "duration": 150, "stagger": 100}})
+        layer("cue", 3000, type="caption", text="HI", fontSize=20, hug=1, background="#ffffff")
         file.write_text(json.dumps(project))
         run(BINARY, "assemble", "moves")
         movie = json.loads(file.read_text())["exports"]["master_mp4"]
         data = run("ffmpeg", "-v", "error", "-i", movie, "-f", "rawvideo", "-pix_fmt", "gray", "-")
         frames = [data[i:i + W * H] for i in range(0, len(data), W * H)]
-        assert len(frames) == 60, len(frames)
+        assert len(frames) == 64, len(frames)
+        # Caption boxes that hug the words once stalled the exporter at the first cue.
+        row = frames[62][90 * W:91 * W]
+        assert row[160] > 230 and row[30] < 20 and row[290] < 20, row[::20]
 
         def pair(index):
             row = frames[index][90 * W:91 * W]
