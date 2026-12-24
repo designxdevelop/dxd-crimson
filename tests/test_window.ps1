@@ -29,6 +29,11 @@ function Wait-For($what, [scriptblock]$so) {
   Save-Screen trouble
   throw "not so: $what. In front is '$(Get-Front)'."
 }
+# A dialog is ready for a name when its field has the keyboard.
+function Wait-Dialog($title) {
+  Wait-For "Windows asks: $title" { (Get-Front) -eq $title -and $ui::FocusedElement.Current.ControlType -eq [System.Windows.Automation.ControlType]::Edit }
+  Start-Sleep 1
+}
 function Find($name) { $ui::FromHandle($main).FindFirst('Descendants', [System.Windows.Automation.PropertyCondition]::new($ui::NameProperty, $name)) }
 function Push($name) {
   Wait-For "there is '$name'" { $script:it = Find $name; $it }
@@ -68,7 +73,7 @@ Save-Screen about
 Send '{ESC}'
 
 Send '^n'
-Wait-For 'Windows asks for the name of a new project' { (Get-Front) -eq 'New Project' }
+Wait-Dialog 'New Project'
 Write-Text 'Ernte im März'
 Save-Screen new
 Send '~'
@@ -81,10 +86,10 @@ foreach ($name in 'Äpfel', 'Birnen') {
   $img.Save("$person\$name.png")
 }
 Send '^i'
-Wait-For 'Windows asks for files' { (Get-Front) -eq 'Add footage, photos or sound' }
+Wait-Dialog 'Add footage, photos or sound'
 Write-Text $person
 Send '~'
-Start-Sleep 1
+Start-Sleep 2
 Write-Text '"Äpfel.png" "Birnen.png"'
 Save-Screen import
 Send '~'
@@ -92,7 +97,7 @@ Wait-For 'both are clips now' { $p = Get-Content -Raw "$harvest\projects\*\proje
 Save-Screen project
 
 Send '^+s'
-Wait-For 'Windows asks for the name of a copy' { (Get-Front) -eq 'Duplicate Project As' }
+Wait-Dialog 'Duplicate Project As'
 Write-Text 'Zweite Fassung'
 Save-Screen copy
 Send '~'
@@ -110,7 +115,7 @@ Push 'Close Project Ctrl+W'
 Wait-For 'the start screen has both' { (Find 'Show Ernte im März in Explorer') -and (Find 'Show Zweite Fassung in Explorer') }
 Save-Screen recent
 Send '^o'
-Wait-For 'Windows asks for a project' { (Get-Front) -eq 'Open Project' }
+Wait-Dialog 'Open Project'
 Write-Text $harvest
 Save-Screen open
 Send '~'
@@ -133,11 +138,32 @@ Push 'Manage'
 Push 'Forget saved key'
 Wait-For 'it is forgotten' { !(Get-Key) }
 Send '{ESC}'
-Send '^q'
-Wait-End 'it quits'
+
+Push Menu
+Push 'About Crimson'
+Push 'Source code'
+Wait-For 'its link opens in the browser' { $script:browser = Get-CimInstance Win32_Process | Where-Object { $_.Name -ne 'rundll32.exe' -and $_.CommandLine -like '*github.com/designxdevelop/dxd-crimson*' }; $browser }
+Stop-Process -Id $browser.ProcessId -Force -ErrorAction SilentlyContinue
+[void]$app.CloseMainWindow()
+Wait-End 'its close button closes it'
 
 Start-Crimson "`"$harvest`""
 Wait-For 'a command opens it with a project' { (Get-Title) -eq 'Ernte im März - Crimson' }
-[void]$app.CloseMainWindow()
-Wait-End 'its close button closes it'
-Remove-Item -Recurse -Force $person
+Push Menu
+Send '^q'
+Wait-End 'it quits'
+
+# TEMPORARY: which way opens a file whose path has spaces, umlauts and forward slashes?
+$there = "$person\Zwei Wörter"
+New-Item -ItemType Directory $there | Out-Null
+foreach ($n in 'rund vor', 'rund zurück', 'explorer') { Set-Content "$there\$n.txt" $n }
+$run = "$env:SystemRoot\System32\rundll32.exe"
+& $run 'url.dll,FileProtocolHandler' ("$there\rund vor.txt" -replace '\\', '/')
+Start-Sleep 4
+& $run 'url.dll,FileProtocolHandler' "$there\rund zurück.txt"
+Start-Sleep 4
+& "$env:SystemRoot\explorer.exe" "$there\explorer.txt"
+Start-Sleep 5
+Save-Screen opened
+Get-Process | Where-Object MainWindowTitle | Format-Table Name, MainWindowTitle | Out-String | Out-Host
+Get-CimInstance Win32_Process | Where-Object CommandLine -like '*Zwei W*' | Format-List Name, CommandLine | Out-String | Out-Host
