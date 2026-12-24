@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""Sits in front of Crimson's window on Linux, on a display of its own, with a keyboard: a new size while nobody touches it, and
+the picture, the clock and a split after a pause. Needs Xvfb, xdotool, ImageMagick and ffmpeg:
+
+    python3 tests/test_window.py [program] [folder for the pictures]
+"""
+import json
+import os
+from pathlib import Path
+import random
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+PROGRAM = Path(sys.argv[1] if len(sys.argv) > 1 else "bin/crimson").resolve()
+OUT = Path(sys.argv[2] if len(sys.argv) > 2 else "out").resolve()
+FPS, FRAMES, BITS = 30, 900, 10
+
+
+def run(*args, data=None):
+    return subprocess.run(args, input=data, stdout=subprocess.PIPE, check=True, timeout=120).stdout
+
+
+def make_film(path):
+    """Every picture says which one it is: its number in black and white under a strip of magenta."""
+    data = bytearray()
+    for n in range(FRAMES):
+        number = b"".join((b"\xff" if n >> (BITS - 1 - i) & 1 else b"\0") * 96 for i in range(BITS))
+        data += b"\xff\0\xff" * 320 * 30 + number * 90 + b"\xff\0\xff" * 320 * 60
+    run("ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "320x180", "-r", str(FPS), "-i", "-",
+        "-vf", "scale=out_color_matrix=bt709", "-c:v", "libx264", "-crf", "12", "-pix_fmt", "yuv420p", path, data=data)
+
+
+class Window:
+    def __init__(self, home, project):
+        env = {**os.environ, "HOME": str(home), "CRIMSON_HOME": str(home)}
+        self.log = open(OUT / "app.log", "w")
+        self.app = subprocess.Popen([PROGRAM, "app", project], env=env, stdout=self.log, stderr=self.log)
+        self.id = run("xdotool", "search", "--sync", "--onlyvisible", "--pid", str(self.app.pid)).split()[-1].decode()
+        run("xdotool", "mousemove", "5", "5", "windowfocus", "--sync", self.id)
+        self.file = home / "projects" / project / "project.json"
+        time.sleep(6)  # it looks for its tools, and draws the filmstrip
+
+    def keys(self, *names):
+        run("xdotool", "key", "--delay", "1", *names)
+
+    def size(self, w, h):
+        run("xdotool", "windowsize", self.id, str(w), str(h))
+        self.w, self.h = w, h
+
+    def look(self, name=None):
+        """The window's pixels, three bytes each. With a name they are kept as a picture too."""
+        if name:
+            run("import", "-window", self.id, str(OUT / f"{name}.png"))
+            return run("convert", str(OUT / f"{name}.png"), "-depth", "8", "rgb:-")
+        return run("import", "-window", self.id, "-depth", "8", "rgb:-")
+
+    def picture(self, px):
+        """Which picture of the film is in the viewer, None when there is none."""
+        row = self.w * 3
+        for y in range(0, self.h, 4):
+            strip = re.search(rb"(?:[\xc0-\xff][\0-\x50][\xc0-\xff]){300,}", px[y * row:(y + 1) * row])
+            if strip:
+                x, w = strip.start() // 3, len(strip[0]) // 3
+                line = (y + int(w * 9 / 16 * .35)) * row
+                return sum((px[line + int(x + w * (i + .5) / BITS) * 3] > 127) << (BITS - 1 - i) for i in range(BITS))
+        return None
+
+    def cuts(self):
+        """Where the clips of the project begin, in frames."""
+        at, all_ = 0, []
+        for shot in json.loads(self.file.read_text())["shots"]:
+            all_.append(round(at * FPS / 1000))
+            at += shot["duration_ms"]
+        return all_
+
+
+def check_sizes(win):
+    """The window has to look right by itself, and not only when something else happens."""
+    for w, h in [(1100, 760), (1500, 940), (1240, 700), (1440, 900)]:
+        win.size(w, h)
+        time.sleep(.7)
+        alone = win.look(f"size-{w}x{h}")
+        win.keys("n", "n")  # nothing changes, but it draws
+        time.sleep(.7)
+        top = w * 3 * (h - 260)  # the filmstrips below may still have been on their way
+        assert alone[:top] == win.look(f"size-{w}x{h}-later")[:top], f"{w}x{h}: it only looks right after something else has happened"
+    print("A new size: the window is laid out for it at once")
+
+
+def check_pauses(win):
+    """What the viewer shows after a pause is where the clock stands, and where a split falls."""
+    random.seed(7)
+    for i in range(14):
+        win.keys("space")
+        time.sleep(random.uniform(.5, 1.3))
+        win.keys("space", "s")
+        time.sleep(1.2)  # the good picture comes, and the project is saved
+        cut, shown = win.cuts()[-1], win.picture(win.look())
+        if cut != shown:
+            win.look("pause")
+        assert len(win.cuts()) == i + 2 and cut == shown, f"pause {i}: the viewer shows frame {shown}, the cuts are at {win.cuts()}"
+    print("After a pause: the picture is the one where the split falls,", win.cuts())
+
+
+def main():
+    OUT.mkdir(parents=True, exist_ok=True)
+    os.environ["DISPLAY"] = ":93"
+    os.environ.pop("WAYLAND_DISPLAY", None)
+    screen = subprocess.Popen(["Xvfb", ":93", "-screen", "0", "1600x1000x24", "-nolisten", "tcp"], stderr=subprocess.DEVNULL)
+    time.sleep(1)
+    win = None
+    with tempfile.TemporaryDirectory() as home:
+        try:
+            home = Path(home)
+            folder = home / "projects" / "film"
+            folder.mkdir(parents=True)
+            make_film(home / "film.mp4")
+            (folder / "project.json").write_text(json.dumps({
+                "id": "film", "name": "Film", "format": {"aspect": "16:9", "width": 1920, "height": 1080, "fps": FPS},
+                "shots": [{"id": "a", "name": "A", "kind": "media", "duration_ms": FRAMES * 1000 // FPS, "video_path": str(home / "film.mp4")}]}))
+            win = Window(home, "film")
+            win.size(1440, 900)
+            time.sleep(1)
+            assert win.picture(win.look("start")) == 0, "the viewer does not show the film"
+            check_sizes(win)
+            check_pauses(win)
+        finally:
+            if win:
+                win.app.kill()
+                win.app.wait()
+            screen.terminate()
+
+
+if __name__ == "__main__":
+    main()
