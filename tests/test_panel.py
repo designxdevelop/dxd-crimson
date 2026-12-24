@@ -24,6 +24,7 @@ from record import Chrome, Problem  # noqa: E402
 WINDOWS = os.name == "nt"
 # Ends at once, as a browser does that hands over to one which is open already. Or it stays, and a file grows meanwhile.
 BROWSER = b"""
+#define _CRT_SECURE_NO_WARNINGS
 #include <stdio.h>
 #include <stdlib.h>
 #ifdef _WIN32
