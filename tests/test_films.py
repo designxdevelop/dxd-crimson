@@ -49,7 +49,7 @@ def mock_curl(work, args):
         answer = {"data": [{"b64_json": base64.b64encode((work / "picture.png").read_bytes()).decode()}]}
     else:
         assert url == GOOGLE + "/interactions", url
-        call["kind"] = body["response_format"]["type"]
+        call["kind"] = body["response_format"]["type"] if "response_format" in body else "music"
         if call["kind"] == "video":
             seconds = body["response_format"]["duration"].rstrip("s")
             call.update(seconds=int(seconds), aspect=body["response_format"]["aspect_ratio"])
@@ -61,6 +61,10 @@ def mock_curl(work, args):
                 ffmpeg("-f", "lavfi", "-i", f"testsrc=s=320x180:r=24:d={seconds}", "-f", "lavfi", "-i", f"sine=440:d={seconds}",
                        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", film)
             block = {"type": "video", "data": base64.b64encode(film.read_bytes()).decode()}
+        elif call["kind"] == "music":
+            call["prompt"] = body["input"]
+            ffmpeg("-f", "lavfi", "-i", "sine=220:d=40", work / "music.mp3")
+            block = {"type": "audio", "data": base64.b64encode((work / "music.mp3").read_bytes()).decode()}
         else:
             call["prompt"] = body["input"] if isinstance(body["input"], str) else json.dumps(body["input"])
             block = {"type": "text", "text": (work / "answer.json").read_text()}
@@ -205,6 +209,13 @@ def test_a_story_from_one_sentence(b):
     assert not [a for a in p["audio_clips"] if a["track"] == "voice"], "The narrator talks over the dialogue"
     # 5 + 5 + 5 + 7 seconds of film, 2 pictures, 4 first frames, 3 pictures of the cast and the music.
     assert said.rstrip().endswith("Making it costs about $1.91."), said
+
+    # All of it for one word, and nothing twice.
+    b.run("render", "story", "--preview", "--budget", "2")
+    made = kinds(b.paid())
+    assert [made.count(k) for k in ("picture", "video", "music")] == [9, 4, 1], made
+    b.run("render", "story", "--preview")
+    assert b.paid() == []
 
     # Cut off, one way or the other: an error, and the project as it was.
     before = b.file("story").read_bytes()

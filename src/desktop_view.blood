@@ -90,6 +90,7 @@ priv fn variable_provider(p: Project, id: str) -> str {
         if shot.kind == "gemini_veo" { let (id, _) = video_route(p.provider, has_still(p, shot) || !shot.image_path.is_empty()); source = id }
     }
     if find_audio_index(p, id) is .Some(ix) && p.audio_clips[ix].track == "voice" { source = p.provider.voices.clone() }
+    if id.starts_with(CAST_JOB) { source = p.provider.images.clone() }
     if source == "zen" { "Zen" } else if source == "openai" { "OpenAI" } else { "" }
 }
 
@@ -180,6 +181,10 @@ pub fn prompt_id(f: Field) -> ui.Id {
 
 pub fn address_id() -> ui.Id {
     ui.Id.root().child("frame").child("window").child("body").child("side").child("fields").child("address")
+}
+
+pub fn member_name_id() -> ui.Id {
+    ui.Id.root().child("frame").child("window").child("body").child("side").child("fields").child("member_name")
 }
 
 /// The open sheet.
@@ -387,7 +392,7 @@ priv fn top_bar(s: Studio, mut v: ui.View<StudioMsg>) {
 priv fn work_pill(s: Studio, mut v: ui.View<StudioMsg>) {
     let long = s.big_job()
     let making = s.queue.len()
-    for j in s.jobs { if j.kind == "shot" || j.kind == "audio" { making += 1 } }
+    for j in s.jobs { if j.kind == "shot" || j.kind == "audio" || j.kind == "cast" { making += 1 } }
     if long.is_none() && making == 0 { return }
     let st = v.style(ui.Style { bg: .Some(rgb(RAISED)), radius: 5.0, pad: ui.Insets { left: 11.0, top: 0.0, right: 5.0, bottom: 0.0, specified: true } })
     v.row("work", ui.Box { w: .Hug, h: pt(32.0), gap: 8.0, align: .Center, style: st }) { mut v =>
@@ -489,6 +494,7 @@ priv fn slate(s: Studio, mut v: ui.View<StudioMsg>, sh: Shot, w: f32, h: f32) {
         para(mut v, "title", title, size, ui.FACE_USER, TEXT, true)
         if !sh.subheadline.is_empty() { second_line(mut v, sh.subheadline, 14.0, has_droplet(sh)) }
         if !sh.prompt.is_empty() && h > 220.0 { para(mut v, "prompt", clipped(sh.prompt, 180), 13.0, ui.FACE_REGULAR, MUTED, true) }
+        if sh.kind == "gemini_veo" && !sh.dialogue.trim().is_empty() { para(mut v, "said", clipped(sh.dialogue, 180), 14.0, ui.FACE_MEDIUM, TEXT, true) }
         v.spacer("gap", pt(1.0), pt(4.0))
         match s.making(sh.id) {
             .Running(part) => {
@@ -651,7 +657,8 @@ priv fn shot_panel(s: Studio, mut v: ui.View<StudioMsg>, sh: Shot) {
             air(mut v, "a1")
         }
         if sh.kind == "gemini_veo" {
-            let (id, model) = video_route(s.p.provider, !sh.image_path.is_empty())
+            let own = picked_frame(sh)
+            let (id, model) = video_route(s.p.provider, has_still(s.p, sh) || !own.is_empty())
             if id == "zen" {
                 let desc = match (try zen_video_seconds(model, sh.duration_ms)) {
                     .Ok(sec) => "Zen · $model · ${sec}s billed per take",
@@ -659,10 +666,27 @@ priv fn shot_panel(s: Studio, mut v: ui.View<StudioMsg>, sh: Shot) {
                 }
                 para(mut v, "zen", desc, 12.0, ui.FACE_MEDIUM, MUTED, false)
             }
-            picture_row(mut v, sh.image_path, "first frame")
-            if !sh.image_path.is_empty() { label(mut v, "from", "Sent with your prompt when you make this clip") }
+            picture_row(mut v, own, "first frame")
+            if !own.is_empty() { label(mut v, "from", "Sent with your prompt when you make this clip") }
             prompt_box(s, mut v, .Prompt, 118.0)
             air(mut v, "a1")
+        }
+        if (sh.kind == "gemini_image" || sh.kind == "gemini_veo") && !s.p.cast.is_empty() {
+            label(mut v, "in_label", "Who is in it")
+            v.grid("in", ui.Box { gap: 6.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+                for m in s.p.cast { chip(mut v, m.name, clipped_name(m.name, 18), sh.cast.any(|n| same_name(n, m.name)), StudioMsg.Set { field: .InIt, text: m.name.clone() }) }
+            }
+            air(mut v, "a11")
+        }
+        if sh.kind == "gemini_veo" {
+            label(mut v, "said_label", "Dialogue")
+            prompt_box(s, mut v, .Dialogue, 78.0)
+            let need = dialogue_ms(sh.dialogue)
+            if need > sh.duration_ms { para(mut v, "long", "Saying this takes about ${seconds_text(need)} seconds. The clip has ${seconds_text(sh.duration_ms)}.", 12.0, ui.FACE_REGULAR, WARN, false) }
+            for (who, _) in spoken(s.p, sh) {
+                if find_member(s.p, who).is_some() && !sh.cast.any(|n| same_name(n, who)) { para(mut v, "off $who", "$who is heard but not seen.", 12.0, ui.FACE_REGULAR, MUTED, false) }
+            }
+            air(mut v, "a12")
         }
         if sh.kind == "website" {
             let move_ = page_move(sh)
@@ -771,12 +795,12 @@ priv fn shot_panel(s: Studio, mut v: ui.View<StudioMsg>, sh: Shot) {
 /// A picture from the Mac, by name, with a way out of it.
 priv fn picture_row(mut v: ui.View<StudioMsg>, path: str, what: str) {
     v.row("picture", ui.Box { gap: 4.0, align: .Center }) { mut v =>
-        btn(mut v, "pick", "photo", if path.is_empty() { "Choose a $what" } else { clipped_name(std.path.file_name(path) ?? what) }, Face { wide: true, h: 34.0 }, StudioMsg.PickPicture)
+        btn(mut v, "pick", "photo", if path.is_empty() { "Choose a $what" } else { clipped_name(std.path.file_name(path) ?? what, 26) }, Face { wide: true, h: 34.0 }, StudioMsg.PickPicture)
         if !path.is_empty() { icon_btn(mut v, "drop", "Remove the $what", "xmark", 34.0, 11.0, false, StudioMsg.Set { field: .Picture, text: "" }) }
     }
 }
 
-priv fn clipped_name(name: str) -> str { if name.len() <= 26 { name.clone() } else { "${name[0..std.text.floor_char_boundary(name, 25)]}…" } }
+priv fn clipped_name(name: str, most: u64) -> str { if name.len() <= most { name.clone() } else { "${name[0..std.text.floor_char_boundary(name, most - 1)]}…" } }
 
 priv fn look_tile(s: Studio, mut v: ui.View<StudioMsg>, i: u64, on: bool) {
     let st = v.style(ui.Style { bg: .Some(rgb(WELL)), border_w: 2.0, border: .Some(rgb(if on { TEXT } else { WELL })), hover_border: .Some(rgb(if on { TEXT } else { HOVER })), radius: 5.0, clip_children: true })
@@ -807,7 +831,9 @@ priv fn volume_row(mut v: ui.View<StudioMsg>, volume: u64) {
 
 /// The state of a clip and the one button that matters.
 priv fn clip_foot(s: Studio, mut v: ui.View<StudioMsg>, id: str, needs_making: bool, made: bool, instant: bool, noun: str, cents: u64, error: str, draft: bool) {
-    let st = v.style(ui.Style { pad: ui.Insets { left: 18.0, top: 12.0, right: 18.0, bottom: 16.0, specified: true } })
+    // For the cast it stands between fields that keep the distance already.
+    let pad = if id.starts_with(CAST_JOB) { ui.Insets.all(0.0) } else { ui.Insets { left: 18.0, top: 12.0, right: 18.0, bottom: 16.0, specified: true } }
+    let st = v.style(ui.Style { pad })
     v.col("foot", ui.Box { gap: 9.0, style: st }) { mut v =>
         match s.making(id) {
             .Running(part) => {
@@ -906,6 +932,8 @@ priv fn style_panel(s: Studio, mut v: ui.View<StudioMsg>) {
             prompt_box(s, mut v, .Brief, 82.0)
             air(mut v, "a2")
         }
+        cast_list(s, mut v)
+        air(mut v, "a5")
         label(mut v, "l3", "Shape")
         btn(mut v, "canvas", "aspectratio", "Canvas   ${s.p.format.width} × ${s.p.format.height}", Face { h: 32.0 }, StudioMsg.Tool("canvas"))
         shape_tiles(mut v, "shape", s.p.format.aspect, .Shape)
@@ -928,6 +956,75 @@ priv fn style_panel(s: Studio, mut v: ui.View<StudioMsg>) {
         }
         line_field(s, mut v, "font", "Typeface, like Avenir Next", .Typeface, brand.font, .Fill)
     }
+}
+
+/// The people, places and things of a film. The open one can be changed.
+priv fn cast_list(s: Studio, mut v: ui.View<StudioMsg>) {
+    label(mut v, "cast_label", "Cast")
+    if s.p.cast.is_empty() { para(mut v, "cast_why", "The people, places and things of a film. They look the same in every clip.", 12.0, ui.FACE_REGULAR, FAINT, false) }
+    for i in 0..s.p.cast.len() {
+        let on = s.open_member() == .Some(i)
+        member_row(s, mut v, i, on)
+        if on { member_fields(s, mut v, i); air(mut v, "member_end") }
+    }
+    if !s.p.cast.is_empty() && !takes_pictures(s.p.provider) { para(mut v, "cast_blind", "Your picture model reads what they look like. It cannot be shown their pictures.", 12.0, ui.FACE_REGULAR, MUTED, false) }
+    v.row("cast_add", ui.Box { gap: 6.0 }) { mut v =>
+        for (kind, name) in [("person", "Person"), ("place", "Place"), ("thing", "Thing")] {
+            let new = name.clone()
+            let n: u64 = 2
+            while find_member(s.p, new).is_some() { new = "$name $n"; n += 1 }
+            btn(mut v, kind, "plus", name, Face { tone: .Quiet, h: 30.0 }, StudioMsg.Cast(CastAsk { name: new, kind: .Some(kind.clone()) }))
+        }
+    }
+}
+
+priv fn member_row(s: Studio, mut v: ui.View<StudioMsg>, i: u64, on: bool) {
+    let m = s.p.cast[i]
+    let st = v.style(ui.Style { bg: .Some(rgb(if on { HOVER } else { RAISED })), hover_bg: .Some(rgb(HOVER)), radius: 4.0, clip_children: true, pad: ui.Insets { left: 0.0, top: 0.0, right: 10.0, bottom: 0.0, specified: true } })
+    v.row_ix(i, ui.Box { h: pt(42.0), gap: 10.0, align: .Center, style: st }) { mut v =>
+        v.on_click(StudioMsg.Member(i))
+        v.describe(if on { ui.SELECTED } else { 0u8 }, "")
+        face(s, mut v, i, false, 56.0, 42.0)
+        v.col("who", ui.Box { gap: 1.0 }) { mut v =>
+            txt(mut v, "name", clipped_name(m.name, 26), 13.0, ui.FACE_MEDIUM, TEXT)
+            txt(mut v, "kind", if m.kind == "place" { "Place" } else if m.kind == "thing" { "Thing" } else { "Person" }, 11.5, ui.FACE_REGULAR, FAINT)
+        }
+        symbol(mut v, "open", if on { "chevron.up" } else { "chevron.down" }, 10.0, MUTED)
+    }
+}
+
+/// The picture of a member in a box of this size: all of it when it is large, its middle when it is small.
+priv fn face(s: Studio, mut v: ui.View<StudioMsg>, i: u64, large: bool, w: f32, h: f32) {
+    let st = v.style(ui.Style { bg: .Some(rgb(WELL)), radius: if large { 4.0 } else { 0.0 }, clip_children: true })
+    v.col("face", ui.Box { w: pt(w), h: pt(h), align: .Center, justify: .Center, style: st }) { mut v =>
+        v.decorative()
+        let m = s.p.cast[i]
+        if i < s.faces.len() && s.faces[i].path == m.picture && s.faces[i].shape > 0.0 {
+            let k = if large { std.f32.min(w / s.faces[i].shape, h) } else { std.f32.max(w / s.faces[i].shape, h) }
+            v.image("picture", ui.Size { w: k * s.faces[i].shape, h: k }, if large { s.faces[i].large } else { s.faces[i].small })
+        } else { symbol(mut v, "none", if m.kind == "place" { "mountain.2" } else if m.kind == "thing" { "shippingbox" } else { "person" }, 15.0, FAINT) }
+    }
+}
+
+priv fn member_fields(s: Studio, mut v: ui.View<StudioMsg>, i: u64) {
+    let m = s.p.cast[i]
+    let shown = i < s.faces.len() && s.faces[i].path == m.picture && s.faces[i].shape > 0.0
+    if shown { face(s, mut v, i, true, 288.0, std.f32.min(288.0 / s.faces[i].shape, 216.0)) }
+    label(mut v, "member_name_label", "Name")
+    line_field(s, mut v, "member_name", "Their name", .MemberName, m.name, .Fill)
+    label(mut v, "looks_label", "Looks")
+    prompt_box(s, mut v, .Looks, 124.0)
+    if m.kind != "place" {
+        label(mut v, "voice_label", "Voice")
+        line_field(s, mut v, "member_voice", "Like low and dry", .MemberVoice, m.voice, .Fill)
+    }
+    let own = own_picture(m)
+    v.row("own", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+        btn(mut v, "pick", "photo", if own { "Choose another picture" } else { "Use your own picture" }, Face { wide: true, h: 34.0 }, StudioMsg.PickFace)
+        if own { icon_btn(mut v, "drop", "Remove the picture", "xmark", 34.0, 11.0, false, StudioMsg.Cast(CastAsk { picture: .Some("none") })) }
+    }
+    if !own && takes_pictures(s.p.provider) { clip_foot(s, mut v, "$CAST_JOB${m.name}", needs_picture(m), !m.picture.is_empty(), false, "picture", PICTURE_CENTS, "", false) }
+    btn(mut v, "out", "trash", "Remove from the cast", Face { tone: .Quiet }, StudioMsg.Cast(CastAsk { remove: true }))
 }
 
 priv fn color_code(s: Studio, mut v: ui.View<StudioMsg>, name: str, field: Field, value: str) {
@@ -1254,7 +1351,7 @@ priv fn toast(s: Studio, mut v: ui.View<StudioMsg>, n: Note) {
         let st = v.style(ui.Style { overlay: !video, bg: .Some(rgb(0x323235u32)), radius: 6.0, pad: ui.Insets.xy(12.0, 7.0), shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.4 })
         v.row("card", ui.Box { w: .Hug, max_w: 620.0, gap: 9.0, align: .Center, style: st }) { mut v =>
             symbol(mut v, "icon", if n.bad { "exclamationmark.triangle.fill" } else { "checkmark" }, 12.0, if n.bad { WARN } else { TEXT })
-            txt(mut v, "text", clipped(n.text, 140), 13.0, ui.FACE_MEDIUM, TEXT)
+            txt(mut v, "text", clipped(n.text, 180), 13.0, ui.FACE_MEDIUM, TEXT)
             if !n.path.is_empty() {
                 if !n.path.ends_with(".srt") {
                     btn(mut v, "play", "play.fill", "Play", Face { tone: .Main, h: 28.0 }, StudioMsg.PlayFile(n.path.clone()))
