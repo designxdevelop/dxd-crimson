@@ -21,11 +21,11 @@ Any other MCP client can start the same command. Then say what you want:
 
 > Make a 30-second reel for example.com. High energy, EDM, a smug voiceover. Give me a vertical version too.
 
-The agent plans the shots, films the pages, sets the titles, renders 3D scenes, adds voice and music, and exports an MP4. Keep directing in the same chat: "hold the logo still", "less smug". What you get is a normal project, so you can open it in Crimson and change any clip by hand. If it is already open, the editor picks up what the agent changes.
+The agent plans the shots, builds 3D worlds and flies through them, films the pages, sets the titles, adds voice and music, and exports an MP4. Keep directing in the same chat: "hold the logo still", "less smug". What you get is a normal project, so you can open it in Crimson and change any clip by hand. If it is already open, the editor picks up what the agent changes.
 
 The reel on [designxdevelop.com](https://designxdevelop.com/tools/crimson/) was made this way. [Its project](examples/dxd-buzz-reel-cut-2) is in this repository.
 
-- **No AI key** is needed for filmed pages, titles, 3D scenes, your own footage, motion and exports.
+- **No AI key** is needed for filmed pages, titles, 3D scenes and the worlds your agent writes, your own footage, motion and exports.
 - **With a key** in Settings, the agent can also use AI voices, music, pictures and video. Your [provider](docs/providers.md) may charge for them.
 - **The [Crimson skill](.opencode/skills/crimson-video/SKILL.md)** teaches an agent every tool, shot type and motion option.
 - **In the app**, ask the Director under **Ideas** for the same kind of changes.
@@ -41,6 +41,17 @@ crimson render teaser
 `plan` uses your storyboard model. Add `--template` to begin with a starter storyboard and no key.
 
 The brief decides how the video feels, and if it does not say, Crimson picks a style at random. Or say it yourself: `--style calm`, `upbeat`, `cinematic`, `hype`, or your own words, like `--style "quiet nature documentary"`. The app has the same choice beside **Create storyboard**.
+
+## Fly through worlds
+
+The best shots are places nobody has been to. Crimson builds them in Blender and renders them like photographs: a stone gate in the open sea, letters as tall as houses in the dunes, a moon that fills the sky, your website on a screen the size of a building. Between them it films what lives, with AI video, and joins the two into one take:
+
+- **Through.** A world ends at an opening, and the next clip is already running behind it. The camera flies in, and there is no cut to see.
+- **Flow.** A film begins with the last picture of the clip before it, and goes on from there.
+
+Your agent, or the Director under **Ideas**, writes each world as a short program, looks at pictures of it and corrects it until it is right. Without one, your storyboard model does the same for about 20 cents a world. Rendering is free and happens on your Mac: about ten seconds for each frame at 1920 × 1080 on an M2 Max, so a world of five seconds takes about 20 minutes. Drafts take one.
+
+Worlds need [Baku](https://trybaku.com), a headless Blender. In the app, add a **3D** clip and describe the place.
 
 ## Make a short film
 
@@ -71,6 +82,7 @@ Editing, recording, graphics, local captions and exporting work without an AI ke
 
 ## What you can make
 
+- **[3D worlds](#fly-through-worlds)** the size of a landscape, rendered like photographs, that open into film.
 - **[Screen demos](docs/recording.md)** with cursor and click highlights. Trim, split, reorder and snap clips. Mix narration and music with automatic ducking.
 - **[Motion graphics](docs/motion-editor.md)** with text, images, shapes, masks, camera moves, pointers and custom easing. Adjust a portrait layout independently of your widescreen cut. Import simple Lottie artwork or turn SRT and WebVTT cues into editable titles.
 - **[Website videos](docs/website-motion.md)** from a URL. Film a page, follow a selector, choreograph scrolls and animate type in Chrome. For 3D scenes, use [Baku](https://trybaku.com) or [Blender](https://www.blender.org/).
