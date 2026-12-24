@@ -79,7 +79,6 @@ function Install-Crimson([bool]$remove) {
 
     "Installed $version"
     'Open Crimson from the Start menu, or with: crimson'
-    if (!(Get-Command ffmpeg -ErrorAction SilentlyContinue)) { 'It works with ffmpeg, which is not here yet. Get it with: winget install Gyan.FFmpeg' }
   } finally { Remove-Item -Recurse -Force $new -ErrorAction SilentlyContinue }
 }
 

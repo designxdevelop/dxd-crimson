@@ -74,6 +74,9 @@ char *file_url(const char *path);
 typedef enum { J_NULL, J_FALSE, J_TRUE, J_NUM, J_STR, J_LIST, J_DICT } JType;
 typedef struct J { JType type; uint32_t count; const char *key; double num; const char *str; struct J *child, *next; } J;
 typedef struct { J *root; void *blocks; } Doc;
+#ifdef _WIN32
+bool terminal(const char *dir, const J *args);
+#endif
 bool doc_read(Doc *d, const uint8_t *json, size_t len);
 void doc_free(Doc *d);
 const J *get(const J *d, const char *key);        // NULL unless d is a dict with that key

@@ -1,6 +1,9 @@
 // The recorder of native/port/capture.c on its own, for tests/test_capture.py: every line of input is something that
 // src/recorder.blood says to it, or a press of the mouse for it to see; every line of output a reply.
 #include "../native/port/capture.c"
+#ifndef _WIN32
+void hear_signals(void) {} // No editor in this recorder harness.
+#endif
 
 static Lock *g_out;
 void poke(void) {

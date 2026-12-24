@@ -387,6 +387,22 @@ static void quote(Buf *b, const char *a) {
     }
     put(b, "\"", 1);
 }
+// Start the selected executable directly. Project and clip names are arguments, never command text.
+bool terminal(const char *dir, const J *args) {
+    if (!*dir || !args || args->type != J_LIST || !*str(args->child)) return false;
+    Buf line = { 0 };
+    for (const J *a = args->child; a; a = a->next) quote(&line, str(a));
+    wchar_t *exe = wide(str(args->child)), *cwd = wide(dir), *command = wide(line.p);
+    STARTUPINFOW start = { .cb = sizeof start };
+    PROCESS_INFORMATION child = { 0 };
+    bool ok = exe && cwd && command && CreateProcessW(exe, command, NULL, NULL, FALSE, CREATE_NEW_CONSOLE, NULL, cwd, &start, &child);
+    if (ok) { CloseHandle(child.hThread); CloseHandle(child.hProcess); }
+    free(exe);
+    free(cwd);
+    free(command);
+    free(line.p);
+    return ok;
+}
 static bool pipe_pair(HANDLE *ours, HANDLE *theirs, bool into) {
     SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, FALSE };
     HANDLE r, w;

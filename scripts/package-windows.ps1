@@ -48,6 +48,9 @@ try {
   $missing = $needs | Where-Object { $_ -notlike 'api-ms-win-*' -and [IO.Path]::GetFileNameWithoutExtension($_) -notin $windows -and !(Test-Path "$app\bin\$_") }
   if ($missing -or !$needs) { throw "The package lacks: $missing" }
 
+  foreach ($file in 'ffmpeg\ffmpeg.exe', 'ffmpeg\ffprobe.exe', 'ffmpeg\COPYING.txt', 'speech\whisper-cli.exe', 'speech\whisper-LICENSE.txt') {
+    if (!(Test-Path -LiteralPath "bridges\$file")) { throw "Build $file before packaging." }
+  }
   Copy-Item -Recurse opencode.json, bridges, web, fonts, .opencode "$app\share"
   Copy-Item LICENSE "$app\share\LICENSE.txt"
   Copy-Item THIRD-PARTY-NOTICES.txt "$app\share"
