@@ -124,6 +124,31 @@ def consoles():
     return seen
 
 
+def powershell(script):
+    return subprocess.run(["powershell", "-NoProfile", "-Command", "$ErrorActionPreference = 'Stop'; " + script], check=True, text=True, stdout=subprocess.PIPE, timeout=90).stdout
+
+
+def windows():
+    """The processes of Crimson that show a window on Windows."""
+    return {int(pid) for pid in powershell("Get-Process | Where-Object { $_.Name -eq 'Crimson' -and $_.MainWindowHandle -ne 0 } | ForEach-Object Id").split()}
+
+
+def press(pid, name):
+    """Presses a button in the window of a process on Windows, as soon as it is there."""
+    powershell(f"""Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes; $ui = [Windows.Automation.AutomationElement]
+$window = $ui::FromHandle((Get-Process -Id {pid}).MainWindowHandle)
+$is = New-Object Windows.Automation.PropertyCondition $ui::NameProperty, '{name}'
+foreach ($i in 1..100) {{ $button = $window.FindFirst('Descendants', $is); if ($button) {{ break }}; Start-Sleep -Milliseconds 200 }}
+$button.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()""")
+
+
+def wait_window():
+    for _ in range(20):
+        if found := windows(): return found
+        time.sleep(.5)
+    raise AssertionError("no window")
+
+
 class Mcp:
     def __init__(self, **how):
         self.p = subprocess.Popen([str(app / "bin" / EXE), "mcp"], env=env, cwd=home, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8", **how)
@@ -211,6 +236,19 @@ try:
         assert f"Crimson is now {NEW}" in crimson("update")
     assert version() == (NEW, NEW)
     print("an open editor was left alone, and the update went in when it closed")
+
+    if WINDOWS:
+        # Restart now: it goes, and comes back as the new version.
+        lay_out(app, old, OLD)
+        editor = subprocess.Popen([str(app / "Crimson.exe"), "app"], env=env, cwd=home)
+        assert wait_window() == {editor.pid}
+        press(editor.pid, "Restart now")
+        assert editor.wait(20) == 0 and version() == (NEW, NEW)
+        back = wait_window()
+        assert len(back) == 1 and editor.pid not in back, back
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(*back)], check=True)
+        time.sleep(1)
+        print("it restarted into the update")
 
     # What people build themselves stays.
     mine = ROOT / "bin" / EXE
