@@ -298,6 +298,7 @@ void CrimsonOpenPanel(NSDictionary *payload, void (^completion)(NSDictionary *))
     panel.payload = payload;
     panel.queue = dispatch_queue_create("com.designxdevelop.crimson.motion-preview", DISPATCH_QUEUE_SERIAL);
     panel.frames = [CrimsonFrames new];
+    panel.frames.draft = YES;
     NSURL *root = [NSURL fileURLWithPath:payload[@"repo_root"] isDirectory:YES];
     NSURL *dir = [[root URLByAppendingPathComponent:@"web" isDirectory:YES] URLByAppendingPathComponent:panel.channel isDirectory:YES];
     panel.page = [dir URLByAppendingPathComponent:@"index.html"];

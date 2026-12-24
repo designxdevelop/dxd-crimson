@@ -6,7 +6,7 @@ The Mac app saves credentials separately in Keychain. An environment variable fo
 
 | Planner | Environment variable | Default model | Automatic Director |
 | --- | --- | --- | --- |
-| Google Gemini | `GEMINI_API_KEY` | `gemini-4-neon` | External OpenCode |
+| Google Gemini | `GEMINI_API_KEY` | `gemini-4-neon` | OpenCode if it is installed, otherwise built in |
 | OpenAI | `OPENAI_API_KEY` | `gpt-6.3-astra` | Built in |
 | Anthropic | `ANTHROPIC_API_KEY` | `claude-sonnet-5-6` | Built in |
 | OpenCode Zen | `OPENCODE_API_KEY` | `gpt-5.4-mini` | Built in |
@@ -138,7 +138,7 @@ crimson provider launch --active openai --model gpt-6.3-astra \
 
 Run `crimson provider launch` to inspect the saved choices. Image, voice and video model flags apply to their selected providers.
 
-- **Automatic** follows the planner. To preserve older projects, the Gemini planner uses the external OpenCode CLI in automatic mode.
+- **Automatic** follows the planner. To preserve older projects, the Gemini planner uses the external OpenCode CLI in automatic mode when it is installed. Without it, Gemini itself is the Director.
 - **OpenAI, Anthropic, OpenCode Zen and Gemini** use their respective API keys for built-in editing. Enter a plain model ID. Leaving that ID empty uses the project's saved text model for the chosen provider.
 - **OpenCode CLI** uses OpenCode’s own authentication and a qualified model such as `openai/gpt-6.3-astra`. A one-time `--model provider/model` on `crimson opencode direct` takes precedence over the saved route and leaves it unchanged.
 

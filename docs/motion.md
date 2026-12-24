@@ -54,8 +54,10 @@ To zoom in on the top left of a web clip, place this `motion` object on its shot
 - Measure `x`, `y`, `width` and `height` in percent of the canvas. Coordinates start at the upper left. A group supplies its children with their own canvas.
 - Set `x` and `y` to place the layer's anchor on the canvas. The anchor's location within the layer is `anchorX`, `anchorY`. All four values default to 50. Scale and opacity default to 100 percent. Rotation is clockwise in degrees.
 - Use `start_ms` and `duration_ms` for each layer. The first millisecond is included and the end is excluded. Zero or omitted duration runs until the parent ends. `hidden: true` hides the layer and its children.
-- Keyframe times are milliseconds from the start of the layer or shot. Each numeric property animates independently. Before the first key and after the last key, the nearest key holds. The key at the start of each segment sets its easing. Choose `linear` (default), `hold`, `easeIn`, `easeOut`, `easeInOut`, `spring` or `bezier`. Bézier handles use `curve: [x1, y1, x2, y2]`.
+- Keyframe times are milliseconds from the start of the layer or shot. Each numeric property animates independently. Before the first key and after the last key, the nearest key holds. The key at the start of each segment sets its easing. Choose `linear` (default), `hold`, `easeIn`, `easeOut`, `easeInOut`, `spring`, `bounce` or `bezier`. Bézier handles use `curve: [x1, y1, x2, y2]`.
 - Add `"beat": {"property": "scale", "amount": 8, "bpm": 120, "offset": 100}` for a pulse every 500 ms beginning 100 ms in. Each pulse adds 8 points to the current scale and decays exponentially. Set the tempo and offset to match the music.
+- Add `"loop": "cycle"` to start the keyframes again after the last one, or `"pingpong"` to run them back and forth. An object such as `{"rotation": "cycle"}` loops single properties.
+- Add `"wiggle": {"property": "rotation", "amount": 4, "perSecond": 2, "seed": 1}` for smooth random movement on top of the value, or a list of up to 16. The same `seed` always gives the same movement. `offset` shifts it in milliseconds.
 
 `overrides` maps aspect ratios to a partial replacement for a shot's motion or a layer. An overridden property takes precedence over its base keyframes. When an override supplies a `keyframes` array, it replaces the whole base array. Groups select overrides by the final output aspect.
 
@@ -75,11 +77,13 @@ Set `reverse` to true to play the selected motion backwards. These controls appl
 
 | Type | Properties and behavior |
 | --- | --- |
-| `text`, `caption`, `callout` | `text`, `font`, `weight` (100–900), `fontSize` (% canvas height), `align` (left, center, right), `tracking` (% em), `color`, `background`, `padding`, `radius`. Text wraps and shrinks to fit the box. Animate `reveal` from 0 to 100 for a typewriter effect. |
+| `text`, `caption`, `callout` | `text`, `font`, `weight` (100–900), `fontSize` (% canvas height), `align` (left, center, right), `tracking` (% em), `color`, `background`, `padding`, `radius`, `hug`. With `hug` the background is only as large as the words. Text wraps and shrinks to fit the box. Animate `reveal` from 0 to 100 for a typewriter effect. |
 | `shape` | `shape` can be `rect`, `ellipse`, `line`, `arrow`, `star` or `path`. `color` sets the fill. `stroke` and `strokeWidth` set the outline. `radius` rounds a rectangle's corners. |
 | `image` | `path` is a local image file in the project's assets. A logo keeps its aspect inside the layer's box by default. SVG artwork is rasterized for the target size. |
+| `video` | `path` is a local video file in the project's assets or renders. `trim_in_ms` is where it starts inside the file, `source_ms` how long the file is, `volume` its sound in percent (default 100). It fits, crops, masks, moves and animates like an image, and fills its box by default. |
 | `cursor` | Put `anchorX` and `anchorY` at zero to position the tip. Animate `pulse` from 0 to 100 for a ring in the `highlight` color. |
 | `group` | Place a nested `layers` array inside the group. Child times are relative to the group start. The group clips its contents to its own bounds. |
+| `null` | Never drawn. It moves the layers that name it as their `parent`. |
 | `camera` | Reframe everything below the camera as one image. Put labels above the camera to keep them stationary. |
 | `adjustment` | Apply effects to the stack below. Opacity controls the mix with the original picture. |
 | `mask` | Apply a mask to the combined picture beneath this layer. |
@@ -89,6 +93,49 @@ Use hex colors such as `#ff2e4c` and `#151518e6`. The optional last pair sets al
 **Word timing.** Set `highlight` to a color and provide `wordTimes` as an array of start times in milliseconds relative to the layer. Each whitespace-separated word takes the highlight in turn. Alternatively, animate `activeWord` with hold keys. The first word has index 0 and −1 clears the highlight.
 
 **Path drawing.** Give a path `points` such as `[[0, 20], [35, 90], [100, 5]]`, in percent of the layer box. A path is open by default. Set `closed` to true for filled polygons. Animate `trim` from 0 to 100 with a positive stroke width to draw a line, arrow, hollow ellipse or hollow path. Filled shapes reveal from left to right.
+
+## Text animation
+
+`animator` brings a text, caption or callout in or out by its parts. Lines, spacing and kerning stay as they are without it.
+
+```json
+{"type": "text", "text": "Made for autumn", "duration_ms": 4000,
+ "animator": {
+   "by": "word", "clip": true,
+   "in": {"y": 115, "duration": 800, "stagger": 70, "easing": "bezier", "curve": [0.16, 1, 0.3, 1]},
+   "out": {"opacity": 0, "duration": 300, "stagger": 20}
+ }}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `by` | `character` (default), `word` or `line` |
+| `clip` | Cut each part off at the edge of its line, so that it rises out of nothing |
+| `in`, `out` | Where the parts come from and where they go. `out` needs a `duration_ms` on the layer. |
+
+`in` and `out` have the same fields. Leave out what should not change.
+
+| Field | Meaning |
+| --- | --- |
+| `x`, `y`, `blur` | Distance and blur in percent of the type size |
+| `scale`, `rotation`, `opacity` | Percent, degrees and percent. Opacity fades evenly, whatever the easing. |
+| `duration`, `stagger` | Milliseconds one part takes (500), and until the next part starts (40) |
+| `easing`, `curve` | As for a keyframe. In defaults to `easeOut`, out to `easeIn`. |
+| `order` | `forward`, `backward`, `center` or `random` |
+| `scatter` | `true` sends each part another way, up to `x`, `y` and `rotation` |
+| `seed` | Another number gives another random order and direction |
+
+If a layer is too short for both ends, they play faster.
+
+## Parents, mattes and motion blur
+
+**Parent.** Set `parent` to the `id` of another layer in the same list. The layer then moves, turns and scales with it. The parent's opacity, anchor and size do not matter, and it works while hidden or outside its own time. A parent that rests at (50, 50) changes nothing, so its children keep the coordinates of the canvas. A layer cannot be its own ancestor: such a circle counts as no parent.
+
+**Matte.** Set `"matte": {"layer": "title", "mode": "alpha"}` to show a layer only where another layer of the same list is. `alphaInverted` shows it everywhere else. `luma` and `lumaInverted` use the brightness of the other layer. The other layer is no longer drawn itself. To put a picture inside letters, give the picture a text layer as its matte.
+
+Parent and matte are the same in every layout.
+
+**Motion blur.** Set `"motionBlur": true` on a layer, a camera or a shot's motion. `shutter` is the angle in degrees, 180 by default and up to 720. Only movement made in Motion is blurred, not the movement inside a video.
 
 ## Masks and effects
 

@@ -71,6 +71,9 @@ if [[ "${IDENTITY}" == "-" ]]; then
   codesign --force --deep --sign - --entitlements "${ROOT}/macos/Crimson.entitlements" "${APP}"
 else
   # Sign main executable and bundle with hardened runtime + secure timestamp
+  for tool in speech/listen ffmpeg/ffmpeg ffmpeg/ffprobe; do
+    codesign --force --options runtime --timestamp --sign "${IDENTITY}" "${APP}/Contents/Resources/bridges/${tool}"
+  done
   codesign --force --options runtime --timestamp \
     --entitlements "${ROOT}/macos/Crimson.entitlements" \
     --sign "${IDENTITY}" "${APP}/Contents/MacOS/Crimson"

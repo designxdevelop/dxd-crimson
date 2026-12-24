@@ -23,6 +23,7 @@
     CrimsonViewer *v = [CrimsonViewer new];
     v->_edit = edit;
     v->_reader = [CrimsonFrames new];
+    v->_reader.draft = YES;
     v->_wake = [wake copy];
     v->_queue = dispatch_queue_create("com.designxdevelop.crimson.viewer", DISPATCH_QUEUE_SERIAL);
     v->_submitted = -1;

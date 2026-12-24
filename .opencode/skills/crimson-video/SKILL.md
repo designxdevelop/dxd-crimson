@@ -39,6 +39,7 @@ OpenCode adds the server name in front of each tool, so `crimson_doctor` is list
 | `crimson_add_shot` | **project_id**, **name**, **kind**, duration_ms, prompt, headline, subheadline, template, camera_motion, transition, image_path, video_path, blend_path, cast, dialogue | One shot added at the end |
 | `crimson_cast` | **project_id**, name, kind, look, voice, picture, rename, make, remove | The cast of a film read, or one member added, changed, pictured or removed |
 | `crimson_edit_clip` | **project_id**, **clip_id**, set, keep, position, delete | One shot or sound changed, moved or deleted |
+| `crimson_words` | **project_id**, cut, remove_ums, shorten_pauses, captions, language | What is said in the video, with times. `cut` takes quotes and cuts the video there. Free, on this Mac |
 | `crimson_world` | **project_id**, **clip_id**, scene, frames | A world built, kept on its clip and shown in pictures. Without `scene` and `frames`: how to write one |
 | `crimson_make_clip` | **project_id**, **clip_id**, preview, budget_usd | That clip filmed, rendered or generated |
 | `crimson_look` | **project_id**, clip_id, at_ms | Pictures of a finished clip, or one of every clip |
@@ -138,6 +139,10 @@ People name videos and clips the way they think of them. `project_id` takes the 
 - Another `kind` in `set` turns the clip into that, in the same place and with the same length: a photo into film, a title into a world. Its media goes, so send the new `prompt` or `headline` along.
 - `keep` says what stays of the picture the clip is now. `look`: the new one is made after it, and only what the prompt says differently changes, like the light. `start`: the film begins with exactly this picture. `nothing`: made from the words alone.
 
+Every film, picture and world that was made stays on its clip as a take. The person switches between them in the app, for free, so making another one loses nothing.
+
+For footage of people talking, read `crimson_words` first and cut by quotes: false starts, repetitions, whatever the short version does not need. Then `remove_ums` and `shorten_pauses`, and `captions` last.
+
 Look at the clip first with `crimson_look`, say what making it again costs, make it, look again, and go on until they like it.
 
 Use Crimson tools to update projects. Do not write `project.json` directly while the editor or a render can save it.
@@ -163,13 +168,20 @@ Use Crimson tools to update projects. Do not write `project.json` directly while
 
 1. Read `crimson_get_project`. Keep the canvas unchanged for alternate export sizes. Use `crimson_canvas` to resize the working composition only when requested.
 2. Use `crimson_motion`. Its `motions` keys are existing shot IDs. A supplied `layers` array replaces the whole stack, so merge it with the current layers first. Omit `layers` to preserve the stack. Keep image sources inside the project assets folder.
-3. Position and scale use percentages. Rotation uses clockwise degrees. Key times are local milliseconds. Text, captions, shapes, callouts, images, cursors, adjustments, groups and cameras can span cuts. See `docs/motion.md`.
-4. Use `crimson_assemble_video` with `deliveries` for alternate sizes. H.264 and PNG require SDR. PQ and HLG require HEVC or ProRes. Transparency and graphics-only output require ProRes 4444 or PNG. An HDR output does not recover clipped highlights from an SDR recording.
+3. Position and scale use percentages. Rotation uses clockwise degrees. Key times are local milliseconds. Text, captions, shapes, callouts, images, cursors, adjustments, groups, nulls and cameras can span cuts. See `docs/motion.md`.
+4. Titles: give a text layer an `animator` instead of fading the whole block. By `word` with `clip` and a `y` of 115 it rises out of its line; by `character` with a small `y` and `opacity` 0 it cascades. Keep one kind of movement through the film, 500 to 900 ms for each part and 25 to 90 ms between them. Move things that belong together with one `null` as their `parent`. Set `motionBlur` on what moves fast. A picture inside letters is a `matte`.
+5. Use `crimson_assemble_video` with `deliveries` for alternate sizes. H.264 and PNG require SDR. PQ and HLG require HEVC or ProRes. Transparency and graphics-only output require ProRes 4444 or PNG. An HDR output does not recover clipped highlights from an SDR recording.
 
 A 600 ms push into a shot can use this motion request.
 
 ```json
 {"project_id":"reel","motions":{"shot-02":{"fit":"fill","keyframes":[{"property":"scale","time":0,"value":100,"easing":"easeInOut"},{"property":"scale","time":600,"value":135}]}}}
+```
+
+A title that rises word by word is one layer.
+
+```json
+{"project_id":"reel","layers":[{"id":"title","type":"text","text":"Made for autumn","fontSize":9,"width":80,"height":22,"start_ms":300,"duration_ms":3000,"animator":{"by":"word","clip":true,"in":{"y":115,"duration":800,"stagger":70,"easing":"bezier","curve":[0.16,1,0.3,1]},"out":{"opacity":0,"duration":300,"stagger":20}}}]}
 ```
 
 An HDR master and a portrait SDR cut can share one export request.
@@ -271,10 +283,10 @@ Render the shots before you export. A shot with no render has no clip to link, s
 ## When something fails
 
 - For a missing provider, have the user save the appropriate API key in Settings or set `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENCODE_API_KEY` or `GEMINI_API_KEY` in the process starting Crimson. Never inspect credentials or paste keys into project data, chat or tool arguments. For an incorrect workspace, check `CRIMSON_HOME` and launch OpenCode with `--standalone`.
-- Respect each task's selected provider and model. OpenAI, Anthropic, Gemini and Zen support built-in Director edits and storyboards. The automatic Director follows the planner except on Gemini projects, which keep the external CLI unless Gemini is explicitly chosen for Director. A qualified command-line model override uses OpenCode and its existing authentication. See `docs/providers.md`.
+- Respect each task's selected provider and model. OpenAI, Anthropic, Gemini and Zen support built-in Director edits and storyboards. The automatic Director follows the planner except on Gemini projects, which keep the external CLI where it is installed unless Gemini is explicitly chosen for Director. A qualified command-line model override uses OpenCode and its existing authentication. See `docs/providers.md`.
 - A Zen key covers its own text, image, video, speech and timed transcription routes, including Gemini and Nano Banana models. Inspect accessible IDs using `crimson models --provider zen`. The project kind names `gemini_image` and `gemini_veo` also apply when another provider generates the media.
 - Import a local SRT with `crimson captions ID --import FILE.srt`. Only use `crimson captions ID --transcribe` when the user authorizes paid transcription of the exported audio through Zen.
-- **A web page does not film**: that needs Google Chrome. Without it moving titles become still cards.
+- **Something is missing**: `crimson setup` gets Python, Chrome, Baku and Blender. The installed app does it by itself. Without a connection moving titles become still cards.
 - **A shot has `status: "error"`**: read its `last_error`, fix the cause, and render that shot again.
 - **Titles**: still ones are set with macOS CoreText (`bridges/title_card/render_card.js`), moving ones are filmed in Chrome (`bridges/web/scene.html`). For the name of a film, use a [cinematic title](#cinematic-titles). For a brand in 3D, use `baku_3d` (`title_monolith`) or `blender_3d` (`title_card`).
 - **A Baku error**: it returns `code`, `message` and `fix_hint`. Apply the hint before you change anything else.

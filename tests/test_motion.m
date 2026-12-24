@@ -152,6 +152,13 @@ static void testText(void) {
         if (i == 2) assert(redL + redR + greenL + greenR == 0);
     }
     free(pixels);
+    // The box behind the words: all of the layer, or only what they need.
+    NSMutableDictionary *caption = [@{@"type":@"caption", @"text":@"Hi", @"fontSize":@17, @"width":@98, @"height":@60,
+        @"color":@"#fff", @"background":@"#00f"} mutableCopy];
+    near(pixel(layers(@[caption], 0), 30, 50).b, 1);
+    caption[@"hug"] = @YES;
+    near(pixel(layers(@[caption], 0), 30, 50).a, 0);
+    near(pixel(layers(@[caption], 0), 86, 50).b, 1);
 }
 
 static void testImages(NSString *directory) {
@@ -314,6 +321,124 @@ static void testSizing(void) {
     canvas = original;
 }
 
+static double covered(CIImage *image, CGRect box, double *left, double *top) {
+    // The alpha in a part of the canvas, and where its middle lies.
+    static Pixel pixels[200 * 100];
+    [context render:image toBitmap:pixels rowBytes:200 * sizeof(Pixel) bounds:(CGRect){CGPointZero, canvas} format:kCIFormatRGBAf colorSpace:linear];
+    double sum = 0, x = 0, y = 0;
+    for (int j = (int)CGRectGetMinY(box); j < CGRectGetMaxY(box); j++) for (int i = (int)CGRectGetMinX(box); i < CGRectGetMaxX(box); i++) {
+        double a = pixels[j * 200 + i].a;
+        sum += a; x += a * i; y += a * j;
+    }
+    if (left) *left = x / sum;
+    if (top) *top = y / sum;
+    return sum;
+}
+static const CGRect everywhere = { { 0, 0 }, { 200, 100 } };
+
+static void testParents(void) {
+    NSMutableDictionary *null = [@{@"id":@"n", @"type":@"null"} mutableCopy];
+    NSDictionary *dot = @{@"id":@"d", @"parent":@"n", @"type":@"shape", @"width":@5, @"height":@10, @"x":@70, @"y":@50};
+    near(pixel(layers(@[dot, null], 0), 140, 50).a, 1); // A parent at rest changes nothing.
+    [null addEntriesFromDictionary:@{@"x":@30, @"rotation":@90, @"scale":@50, @"opacity":@0, @"hidden":@YES, @"duration_ms":@1}];
+    near(pixel(layers(@[null, dot], 5), 60, 70).a, 1);  // 40 to the right of the middle: half as far, and down.
+    near(pixel(layers(@[null, dot], 5), 60, 74).a, 0);
+    near(pixel(layers(@[null, dot], 5), 140, 50).a, 0);
+    NSDictionary *loose = @{@"id":@"n", @"type":@"null", @"parent":@"d", @"x":@10};
+    near(pixel(layers(@[loose, dot], 0), 140, 50).a, 1); // A circle counts as no parent.
+    NSArray *lens = @[@{@"type":@"shape", @"width":@10, @"height":@20}, @{@"id":@"n", @"type":@"null", @"x":@75}, @{@"type":@"camera", @"parent":@"n"}];
+    near(pixel(layers(lens, 0), 150, 50).a, 1);
+    near(pixel(layers(lens, 0), 100, 50).a, 0);
+}
+
+static void testMattes(void) {
+    NSDictionary *key = @{@"id":@"k", @"type":@"shape", @"width":@50, @"height":@100, @"x":@25, @"color":@"#808080", @"hidden":@YES};
+    CIImage *(^cut)(id, id) = ^(id mode, id layer) {
+        return layers(@[key, @{@"type":@"shape", @"width":@100, @"height":@100, @"color":@"#f00", @"matte":@{@"layer":layer, @"mode":mode}}], 0);
+    };
+    near(pixel(cut(@"alpha", @"k"), 50, 50).a, 1);
+    near(pixel(cut(@"alpha", @"k"), 50, 50).r, 1);
+    near(pixel(cut(@"alpha", @"k"), 150, 50).a, 0);
+    near(pixel(cut(@"alphaInverted", @"k"), 50, 50).a, 0);
+    near(pixel(cut(@"alphaInverted", @"k"), 150, 50).a, 1);
+    near(pixel(cut(@"luma", @"k"), 50, 50).a, .5);       // Half gray is half open, also in linear light.
+    near(pixel(cut(@"luma", @"k"), 150, 50).a, 0);
+    near(pixel(cut(@"lumaInverted", @"k"), 50, 50).a, .5);
+    near(pixel(cut(@"lumaInverted", @"k"), 150, 50).a, 1);
+    near(pixel(cut(@"alpha", @"gone"), 150, 50).a, 1);
+    near(pixel(cut(@"upside down", @"k"), 150, 50).a, 1);
+    near(pixel(layers(@[@{@"id":@"a", @"type":@"shape", @"matte":@{@"layer":@"b"}}, @{@"id":@"b", @"type":@"shape", @"matte":@{@"layer":@"a"}}], 0), 100, 50).a, 0);
+    NSDictionary *look = @{@"type":@"adjustment", @"exposure":@-1, @"matte":@{@"layer":@"k"}};
+    CIImage *under = CrimsonComposite(source(canvas, 1, 1, 1, 1), canvas, @{}, @[key, look], 0, 0, YES);
+    near(pixel(under, 50, 50).r, .5);
+    near(pixel(under, 150, 50).r, 1);
+}
+
+static void testBlur(void) {
+    // 100 pixels a second, seen for half of a 200 ms frame: 10 pixels, 5 to each side of where it is.
+    NSMutableDictionary *dot = [@{@"type":@"shape", @"width":@10, @"height":@20, @"keyframes":@[
+        @{@"property":@"x", @"time":@0, @"value":@0}, @{@"property":@"x", @"time":@2000, @"value":@100}]} mutableCopy];
+    CIImage *(^at)(double, BOOL) = ^(double ms, BOOL draft) { return CrimsonCompositeFrame(nil, canvas, @{}, @[dot], 0, ms, YES, 200, draft); };
+    double sharp = covered(at(1000, NO), everywhere, NULL, NULL), x, y;
+    near(pixel(at(1000, NO), 88, 50).a, 0);
+    dot[@"motionBlur"] = @YES;
+    for (int draft = 0; draft < 2; draft++) {
+        double soft = covered(at(1000, draft), everywhere, &x, &y);
+        assert(fabs(soft / sharp - 1) < .02 && fabs(x - 99.5) < .5); // The same light in the same place.
+        double edge = pixel(at(1000, draft), 90, 50).a;
+        assert(edge > .3 && edge < .7);
+        near(pixel(at(1000, draft), 100, 50).a, 1);
+    }
+    near(pixel(at(5000, NO), 191, 50).a, 1); // At rest the edge is hard again.
+    near(pixel(at(5000, NO), 188, 50).a, 0);
+    dot[@"shutter"] = @0;
+    near(pixel(at(1000, NO), 88, 50).a, 0);
+    // A child takes the blur of its parent's move, and a clip that of its own, without losing light above white.
+    NSDictionary *null = @{@"id":@"n", @"type":@"null", @"keyframes":dot[@"keyframes"]};
+    CIImage *child = CrimsonCompositeFrame(nil, canvas, @{}, @[null, @{@"type":@"shape", @"width":@10, @"height":@20, @"parent":@"n", @"motionBlur":@YES}], 0, 1000, YES, 200, NO);
+    double edge = pixel(child, 90, 50).a;
+    assert(edge > .3 && edge < .7);
+    CIImage *shot = CrimsonCompositeFrame(source(canvas, 4, 4, 4, 1), canvas, @{@"motionBlur":@YES, @"keyframes":dot[@"keyframes"]}, nil, 1000, 0, NO, 200, NO);
+    near(pixel(shot, 100, 50).r, 4);
+}
+
+static void testAnimators(void) {
+    NSMutableDictionary *text = [@{@"type":@"text", @"text":@"AVATAR To wrap", @"font":@"Helvetica Neue", @"fontSize":@30,
+        @"width":@75, @"height":@90, @"padding":@0, @"color":@"#ffffff", @"duration_ms":@4000} mutableCopy];
+    CIImage *(^at)(NSDictionary *, double) = ^(NSDictionary *animator, double ms) { text[@"animator"] = animator; return layers(@[text], ms); };
+    double x, y, still = covered(at(nil, 2000), everywhere, &x, &y);
+    // Every part drawn on its own at full strength is the still text: same kerning, same lines.
+    for (NSString *by in @[@"character", @"word", @"line"]) {
+        NSDictionary *hardly = @{@"by":by, @"in":@{@"duration":@4000, @"stagger":@0, @"y":@.001, @"easing":@"linear"}};
+        double u, v, sum = covered(at(hardly, 1000), everywhere, &u, &v);
+        assert(fabs(sum / still - 1) < .01 && fabs(u - x) < .25 && fabs(v - y) < .1); // Small still letters sit on quarter pixels.
+        assert(covered(at(hardly, 4000), everywhere, NULL, NULL) == 0); // Over.
+        assert(fabs(covered(at(@{@"by":by, @"in":@{}}, 3000), everywhere, NULL, NULL) - still) < .01);
+    }
+    // One letter after the other. Half way, the first half of the text is there.
+    NSDictionary *type = @{@"by":@"character", @"in":@{@"duration":@0, @"stagger":@100, @"opacity":@0}};
+    CIImage *half = at(type, 550);
+    assert(covered(half, CGRectMake(0, 0, 200, 50), NULL, NULL) > 100 && covered(half, CGRectMake(0, 52, 200, 48), NULL, NULL) < 1);
+    // From outside its own box, and cut off at the line with clip.
+    NSMutableDictionary *rise = [@{@"y":@60, @"duration":@1000, @"stagger":@0, @"easing":@"linear"} mutableCopy];
+    double low;
+    covered(at(@{@"by":@"word", @"in":rise}, 1), everywhere, NULL, &low);
+    assert(fabs(low - y - 18) < .5);
+    rise[@"y"] = @130;
+    assert(covered(at(@{@"by":@"word", @"clip":@YES, @"in":rise}, 1), everywhere, NULL, NULL) < still * .02);
+    // Blur keeps the light, spreads it, and fades with the letters.
+    CIImage *soft = at(@{@"by":@"character", @"in":@{@"blur":@30, @"duration":@1000, @"stagger":@0}}, 1);
+    assert(fabs(covered(soft, everywhere, NULL, NULL) / still - 1) < .1); // Drawn at half the size, where letters are a little bolder.
+    assert(pixel(soft, 100, 25).a < .8);
+    // The end of a layer, and one that says nothing about its end.
+    NSDictionary *out = @{@"out":@{@"opacity":@0, @"duration":@500, @"stagger":@0}};
+    near(covered(at(out, 3000), everywhere, NULL, NULL) / still, 1);
+    assert(covered(at(out, 3750), everywhere, NULL, NULL) < still * .55);
+    text[@"duration_ms"] = @0;
+    near(covered(at(out, 3750), everywhere, NULL, NULL) / still, 1);
+    for (id bad in @[@"text", @{@"in":@"text"}, @{@"by":@4, @"in":@{@"duration":@"long", @"stagger":@-5, @"order":@9, @"scale":@-900}}]) pixel(at(bad, 50), 1, 1);
+}
+
 static void testConcurrentFrames(void) {
     // UI scrub requests and playback can ask for the same artwork at once.
     dispatch_apply(24, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
@@ -356,6 +481,10 @@ int main(int argc, const char *argv[]) {
         testFade([NSString stringWithUTF8String:argv[1]]);
         testEffects();
         testSizing();
+        testParents();
+        testMattes();
+        testBlur();
+        testAnimators();
         testConcurrentFrames();
         testBadData();
         CGColorSpaceRelease(linear);

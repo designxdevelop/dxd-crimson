@@ -8,3 +8,7 @@
 /// The caller chooses the CIContext and output color space, including extended-range HDR.
 CIImage *CrimsonComposite(CIImage *source, CGSize size, NSDictionary *motion, NSArray *layers,
                           double localMS, double globalMS, BOOL transparent);
+
+/// The same, for motion blur at another rate than 30 frames a second. A draft blurs with fewer samples.
+CIImage *CrimsonCompositeFrame(CIImage *source, CGSize size, NSDictionary *motion, NSArray *layers,
+                               double localMS, double globalMS, BOOL transparent, double frameMS, BOOL draft);

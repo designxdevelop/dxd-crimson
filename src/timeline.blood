@@ -1,0 +1,569 @@
+namespace dxd_crimson
+
+// The timeline: where everything lies on it, and what the pointer does there. desktop_view.blood draws it.
+
+// In points, from the top of the ruler.
+pub const HEAD_W: f32 = 46.0
+pub const LEAD: f32 = 12.0
+pub const RULER_H: f32 = 24.0
+pub const LANES_Y: f32 = 30.0
+pub const VIDEO_H: f32 = 78.0
+pub const SOUND_H: f32 = 40.0
+pub const LABEL_H: f32 = 18.0
+priv const GAP: f32 = 6.0
+
+/// A track. What lies over the video has the first one, from the bottom up as it is painted.
+pub struct Lane { pub name: str, pub y: f32, pub h: f32, pub row_h: f32, pub rows: u64 }
+
+@derive(Eq, Copy)
+pub enum Sort { Shot, Sound, Layer, Fold }
+
+/// One clip, sound or layer in its place: its lane, first frame and length, and the part of the lane it takes. A
+/// `Fold` stands for all layers in `ids`, which lie over each other there.
+pub struct Placed { pub ids: Vec<str> = [], pub id: str, pub sort: Sort, pub ix: u64, pub lane: str, pub start: u64, pub frames: u64, pub y: f32, pub h: f32 }
+
+/// `h` is what all lanes need, `shown` how much of it the window has room for.
+/// `folds` when there is more on top than two rows show.
+pub struct Layout { pub lanes: Vec<Lane>, pub items: Vec<Placed>, pub h: f32, pub shown: f32, pub folds: bool }
+
+/// What a drag on the timeline has hold of. `Top` is a clip on its way out of its lane, `Box` a frame that is drawn
+/// around clips, `Bar` the bar that shows which part of a zoomed timeline is in view.
+@derive(Eq, Copy)
+pub enum Grip { Head, Body, Front, Back, FadeIn, FadeOut, Slip, Box, Bar }
+
+pub struct Gesture {
+    pub grip: Grip,
+    pub id: str = "",
+    /// Everything that moves along.
+    pub ids: Vec<str> = [],
+    pub x0: f32,
+    pub y0: f32 = 0.0,
+    pub x: f32,
+    pub y: f32 = 0.0,
+    /// The project when the drag began. Every move starts over from it.
+    pub base: Project,
+    pub base_tl: TimelineSummary,
+    /// The project before a drag that makes copies made them.
+    pub before: Option<Project> = .None,
+    /// False until the pointer has moved far enough to mean it.
+    pub live: bool = false,
+    pub was_fit: bool = false,
+    pub copy: bool = false,
+    pub scroll: f32 = 0.0,
+    /// What was selected already, for a frame drawn with Shift or Command.
+    pub kept: Vec<str> = [],
+    /// Where a video clip would land.
+    pub drop: Option<u64> = .None,
+    /// The frame at which a clip would lie over the video, or a layer goes into it.
+    pub other_lane: bool = false,
+    /// The frame the edge has caught on.
+    pub snap: Option<u64> = .None,
+}
+
+// ---- Where things are ----------------------------------------------------------------------
+
+pub fn Studio.track_w(s: Studio) -> f32 { std.f32.max(s.w - HEAD_W, 100.0) }
+
+/// Points per frame.
+pub fn Studio.px(s: Studio) -> f32 {
+    let fit = s.fit_px()
+    if s.zoom <= fit { fit } else { s.zoom }
+}
+
+pub fn Studio.fit_px(s: Studio) -> f32 {
+    let least = s.tl.fps * 5
+    let n = timeline_frames(s.p, s.tl)
+    let span = if n < least { least } else { n }
+    std.f32.min(MAX_ZOOM, (s.track_w() - LEAD - 28.0) / span.to_f32())
+}
+
+pub const MAX_ZOOM: f32 = 24.0
+
+pub fn Studio.x_of(s: Studio, frame: u64) -> f32 { LEAD + frame.to_f32() * s.px() - s.scroll }
+
+pub fn Studio.frame_at(s: Studio, x: f32) -> u64 {
+    let f = (x - LEAD + s.scroll) / s.px()
+    if f <= 0.0 { 0 } else { std.f32.round(f).to_u64() }
+}
+
+/// How wide the whole timeline is at this zoom.
+pub fn Studio.whole_w(s: Studio) -> f32 { LEAD + timeline_frames(s.p, s.tl).to_f32() * s.px() + 80.0 }
+
+pub fn Studio.max_scroll(s: Studio) -> f32 { if s.zoom <= s.fit_px() { 0.0 } else { std.f32.max(0.0, s.whole_w() - s.track_w()) } }
+
+/// Where a video clip is drawn: (first frame, frames). While its front edge is dragged the clip
+/// shrinks under the pointer, and the rest only closes up when it is let go.
+pub fn Studio.shot_span(s: Studio, ix: u64) -> (u64, u64) {
+    let t = s.tl.shots[ix]
+    if s.gesture is .Some(g) && g.live && g.grip is .Front && find_shot_index(g.base, g.id) is .Some(held) {
+        let b = g.base_tl.shots[ix]
+        if ix != held { return (b.start_frame, b.frames) }
+        return (if b.end_frame > t.frames { b.end_frame - t.frames } else { 0 }, t.frames)
+    }
+    (t.start_frame, t.frames)
+}
+
+pub fn sound_lane(track: str) -> str { if track == "voice" || track == "effect" || track == "over" { track.clone() } else { "music" } }
+
+/// The rows things lie in, so that nothing hides anything else: (id, lane, row).
+priv fn rows_of(p: Project, tl: TimelineSummary) -> Vec<(str, str, u64)> {
+    let out: Vec<(str, str, u64)> = []
+    // A layer lies above every earlier one it meets, as it does in the picture.
+    let over: Vec<(u64, u64, u64)> = []
+    for i in 0..p.layers.len() {
+        let (a, n) = layer_span(p, tl, i)
+        let row: u64 = 0
+        for (b, m, r) in over { if a < b + m && b < a + n && r + 1 > row { row = r + 1 } }
+        over.push((a, n, row))
+        out.push((json_text(p.layers[i], "id"), "over", row))
+    }
+    for lane in ["voice", "music", "effect"] {
+        let here: Vec<(u64, u64, u64)> = []
+        for i in 0..p.audio_clips.len() {
+            if sound_lane(p.audio_clips[i].track) != lane { continue }
+            let (a, n) = audio_span(p, tl, i)
+            here.push((a, n, i))
+        }
+        here.sort_by(|a, b| if a.0 == b.0 { b.1.cmp(a.1) } else { a.0.cmp(b.0) })
+        let ends: Vec<u64> = []
+        for (a, n, i) in here {
+            let row = ends.find_index(|end| end <= a) ?? ends.len()
+            if row == ends.len() { ends.push(a + n) } else { ends[row] = a + n }
+            out.push((p.audio_clips[i].id.clone(), lane.clone(), row))
+        }
+    }
+    out
+}
+
+/// The layers that lie over each other somewhere, together: what shows as one bar while the lane is folded.
+priv fn heaps(p: Project, tl: TimelineSummary) -> Vec<Vec<str>> {
+    let all: Vec<(u64, u64, str)> = []
+    for i in 0..p.layers.len() { let (a, n) = layer_span(p, tl, i); all.push((a, a + n, json_text(p.layers[i], "id"))) }
+    all.sort_by(|a, b| a.0.cmp(b.0))
+    let out: Vec<Vec<str>> = []
+    let end: u64 = 0
+    for (a, b, id) in all {
+        if out.is_empty() || a >= end { out.push([id.clone()]) } else { let at = out.len() - 1; out[at].push(id.clone()) }
+        end = std.num.max(end, b)
+    }
+    out
+}
+
+pub fn Studio.layout(s: Studio) -> Layout {
+    // Nothing changes its row while it is held.
+    let held: Option<(Project, TimelineSummary)> = if s.gesture is .Some(g) && g.live { .Some((g.base.clone(), g.base_tl.clone())) } else { .None }
+    let rows = if held is .Some((p, tl)) { rows_of(p, tl) } else { rows_of(s.p, s.tl) }
+    let folds = rows.any(|r| r.1 == "over" && r.2 > 1)
+    let fold = folds && !s.unfolded
+    let lanes: Vec<Lane> = []
+    let y = LANES_Y
+    for name in ["over", "video", "voice", "music", "effect"] {
+        let n: u64 = 0
+        for (_, lane, row) in rows { if lane == name && row + 1 > n { n = row + 1 } }
+        if name == "effect" && n == 0 { continue }
+        n = if fold && name == "over" { 1 } else { std.num.max(n, 1) }
+        let row_h = if name == "over" { if n < 3 { 26.0 } else if n < 5 { 20.0 } else { 15.0 } } else if name == "video" { VIDEO_H } else if n == 1 { SOUND_H } else { 28.0 }
+        let h = row_h * n.to_f32() + 2.0 * (n - 1).to_f32()
+        lanes.push(Lane { name: name.clone(), y, h, row_h, rows: n })
+        y += h + GAP
+    }
+    let need = y + 4.0
+    // A taller timeline shows larger pictures.
+    let more = std.f32.clamp(s.tall - need, 0.0, 110.0)
+    let shown = s.view_h(need)
+    let down = std.f32.min(s.down, std.f32.max(0.0, need + more - shown))
+    for i in 0..lanes.len() {
+        if i > 1 { lanes[i].y += more }
+        lanes[i].y -= down
+    }
+    lanes[1].h += more
+    lanes[1].row_h += more
+    let items: Vec<Placed> = []
+    for ix in 0..s.p.shots.len() {
+        let (start, frames) = s.shot_span(ix)
+        items.push(Placed { id: s.p.shots[ix].id.clone(), sort: .Shot, ix, lane: "video", start, frames, y: lanes[1].y, h: lanes[1].h })
+    }
+    if fold {
+        let all = if held is .Some((p, tl)) { heaps(p, tl) } else { heaps(s.p, s.tl) }
+        for ids in all {
+            let (start, end) = (u64.MAX, 0u64)
+            for id in ids {
+                if s.layer_of(id) is .Some(i) { let (a, n) = layer_span(s.p, s.tl, i); start = std.num.min(start, a); end = std.num.max(end, a + n) }
+            }
+            if end <= start { continue }
+            // It is known by what is selected in it.
+            let id = ids.find(|id| s.is_picked(id)) ?? ids[0].clone()
+            let sort = if ids.len() > 1 { Sort.Fold } else { Sort.Layer }
+            items.push(Placed { id, sort, ix: s.layer_of(ids[0]) ?? 0, lane: "over", start, frames: end - start, y: lanes[0].y, h: lanes[0].h, ids: ids.clone() })
+        }
+    }
+    for (id, lane, row) in rows {
+        if fold && lane == "over" { continue }
+        let .Some(at) = lanes.find_index(|l| l.name == lane) else { continue }
+        let l = lanes[at]
+        let from_top = if lane == "over" { l.rows - 1 - row } else { row }
+        let top = l.y + from_top.to_f32() * (l.row_h + 2.0)
+        if lane == "over" {
+            let .Some(ix) = find_layer_index(s.p, id) else { continue }
+            let (start, frames) = layer_span(s.p, s.tl, ix)
+            items.push(Placed { id: id.clone(), sort: .Layer, ix, lane: lane.clone(), start, frames, y: top, h: l.row_h })
+        } else {
+            let .Some(ix) = find_audio_index(s.p, id) else { continue }
+            let (start, frames) = audio_span(s.p, s.tl, ix)
+            items.push(Placed { id: id.clone(), sort: .Sound, ix, lane: lane.clone(), start, frames, y: top, h: l.row_h })
+        }
+    }
+    Layout { lanes, items, h: need + more, shown, folds }
+}
+
+/// How much of that the window shows: what somebody pulled it to, or as much as leaves the picture its room.
+priv fn Studio.view_h(s: Studio, need: f32) -> f32 {
+    let most = s.h * (if s.tall > 0.0 { 0.62 } else { 0.42 })
+    std.f32.min(most, if s.tall > 0.0 { std.f32.clamp(s.tall, 120.0, need + 110.0) } else { need })
+}
+
+/// How tall the tracks are.
+pub fn Studio.tracks_h(s: Studio) -> f32 { s.layout().shown }
+
+/// Whether several layers that are folded into one bar are under a point.
+pub fn Studio.fold_at(s: Studio, x: f32, y: f32) -> bool {
+    y >= RULER_H && s.layout().items.any(|c| c.sort is .Fold && y >= c.y && y < c.y + c.h && x >= s.x_of(c.start) && x < s.x_of(c.start + c.frames))
+}
+
+/// The clip under a point on the timeline, and the part of it.
+pub fn Studio.hit(s: Studio, x: f32, y: f32) -> Option<(str, Grip)> {
+    if y < RULER_H { return .None }
+    for c in s.layout().items {
+        let (a, b) = (s.x_of(c.start), s.x_of(c.start + c.frames))
+        if y < c.y || y >= c.y + c.h || x < a || x >= b || c.sort is .Fold { continue }
+        if c.sort is .Sound {
+            let sound = s.p.audio_clips[c.ix]
+            if sound.path.is_empty() { return .Some((c.id.clone(), .Body)) }
+            if s.sel == c.id && s.also.is_empty() && y < c.y + 13.0 && b - a > 64.0 {
+                let (left, right) = s.fade_marks(c)
+                if (x - left).abs() <= 7.0 { return .Some((c.id.clone(), .FadeIn)) }
+                if (x - right).abs() <= 7.0 { return .Some((c.id.clone(), .FadeOut)) }
+            }
+        }
+        return .Some((c.id.clone(), grip_at(x, a, b)))
+    }
+    .None
+}
+
+priv fn grip_at(x: f32, a: f32, b: f32) -> Grip {
+    let edge = std.f32.min(8.0, (b - a) / 4.0)
+    if x < a + edge { .Front } else if x >= b - edge { .Back } else { .Body }
+}
+
+/// Where the two handles of a sound's fades are.
+pub fn Studio.fade_marks(s: Studio, c: Placed) -> (f32, f32) {
+    let (a, b) = (s.x_of(c.start), s.x_of(c.start + c.frames))
+    let px_ms = s.px() * s.tl.fps.to_f32() / 1000.0
+    let (fin, fout) = fades_of(s.p.audio_clips[c.ix], frames_to_ms(c.frames, s.tl.fps))
+    (a + std.f32.max(12.0, fin.to_f32() * px_ms), b - std.f32.max(12.0, fout.to_f32() * px_ms))
+}
+
+/// Everything that is selected, the main one first.
+pub fn Studio.picked(s: Studio) -> Vec<str> {
+    if s.sel.is_empty() { return [] }
+    let out: Vec<str> = [s.sel.clone()]
+    out.append_cloned(s.also)
+    out
+}
+
+pub fn Studio.is_picked(s: Studio, id: str) -> bool { !id.is_empty() && (s.sel == id || s.also.contains(id)) }
+
+pub fn Studio.layer(s: Studio) -> Option<u64> { find_layer_index(s.p, s.sel) }
+pub fn Studio.layer_of(s: Studio, id: str) -> Option<u64> { find_layer_index(s.p, id) }
+
+/// Selects several clips. The first one is the one the keys and the panel are about.
+pub fn pick(mut s: Studio, ids: Vec<str>) {
+    if ids.is_empty() { return select(mut s, "") }
+    let first = if ids.contains(s.sel) { s.sel.clone() } else { ids[0].clone() }
+    select(mut s, first)
+    s.also = ids.filter(|id| id != first)
+}
+
+// ---- The pointer ---------------------------------------------------------------------------
+
+/// Shift adds everything up to the clip, Command one clip more or less. With Option a drag leaves the clip where it
+/// is and moves a copy; with Command and Option it moves what the clip shows, not the clip.
+pub fn press(mut s: Studio, x: f32, y: f32, mods: ui.Mods) {
+    let g = Gesture { grip: .Head, x0: x, y0: y, x, y, base: s.p.clone(), base_tl: s.tl.clone(), was_fit: s.zoom <= s.fit_px(), scroll: s.scroll }
+    let more = mods.shift || (mods.cmd && !mods.opt)
+    if !more && s.fold_at(x, y) { s.unfolded = true; return }
+    if s.max_scroll() > 0.0 && y >= s.tracks_h() - 9.0 {
+        g.grip = .Bar
+    } else if y >= RULER_H && s.hit(x, y) is .Some((id, grip)) {
+        if more {
+            let ids = s.picked()
+            if mods.shift && !s.sel.is_empty() { for one in between(s, s.sel, id) { if !ids.contains(one) { ids.push(one.clone()) } } }
+            else if ids.contains(id) { ids = ids.filter(|i| i != id) }
+            else { ids.push(id.clone()) }
+            return pick(mut s, ids)
+        }
+        // A drag takes everything along that is selected. A click is about the one clip (drop_drag).
+        if !s.is_picked(id) { select(mut s, id) } else if s.sel != id {
+            let ids = s.picked()
+            s.sel = id.clone()
+            pick(mut s, ids)
+        }
+        if s.locked() { return }
+        g.grip = if mods.opt && mods.cmd { .Slip } else { grip }
+        g.copy = mods.opt && !mods.cmd && grip is .Body
+        g.id = id
+    } else if y >= RULER_H {
+        g.grip = .Box
+        if more { g.kept = s.picked() }
+    } else {
+        s.speed = 0
+        go(mut s, s.frame_at(x))
+    }
+    s.gesture = .Some(g)
+}
+
+/// The clips from one to another in a lane, or just the second one when they lie in different ones.
+priv fn between(s: Studio, from: str, to: str) -> Vec<str> {
+    let items = s.layout().items
+    let (.Some(a), .Some(b)) = (items.find_index(|c| c.id == from), items.find_index(|c| c.id == to)) else { return [to.clone()] }
+    if items[a].lane != items[b].lane { return [to.clone()] }
+    let (lo, hi) = (std.num.min(items[a].start, items[b].start), std.num.max(items[a].start, items[b].start))
+    items.filter(|c| c.lane == items[a].lane && c.start >= lo && c.start <= hi).map(|c| c.id.clone())
+}
+
+/// How many points a hand may slip during a click. Only more than that is a drag.
+pub const SLIP: f32 = 8.0
+
+pub fn drag(mut s: Studio, x: f32, y: f32) {
+    let .Some(g) = std.mem.take(mut s.gesture) else { return }
+    g.x = x
+    g.y = y
+    if g.grip is .Head {
+        go(mut s, s.frame_at(x))
+        s.gesture = .Some(g)
+        return
+    }
+    if g.grip is .Bar {
+        s.scroll = std.f32.clamp(g.scroll + (x - g.x0) * s.whole_w() / s.track_w(), 0.0, s.max_scroll())
+        s.gesture = .Some(g)
+        return
+    }
+    if !g.live {
+        // Going up or down only means something to a frame, and to a clip that leaves its lane.
+        let far = std.f32.max((x - g.x0).abs(), if g.grip is .Box | .Body { (y - g.y0).abs() } else { 0.0 })
+        if far < SLIP {
+            s.gesture = .Some(g)
+            return
+        }
+        g.live = true
+        s.speed = 0
+        // The scale must hold still under the pointer.
+        s.zoom = s.px()
+        g.ids = if s.is_picked(g.id) { s.picked() } else { [g.id.clone()] }
+        if g.copy { copy_out(mut s, mut g) }
+    }
+    if g.grip is .Box {
+        let (x1, x2) = (std.f32.min(g.x0, x), std.f32.max(g.x0, x))
+        let (y1, y2) = (std.f32.min(g.y0, y), std.f32.max(g.y0, y))
+        let ids = g.kept.clone()
+        for c in s.layout().items {
+            if s.x_of(c.start) < x2 && s.x_of(c.start + c.frames) > x1 && c.y < y2 && c.y + c.h > y1 {
+                let these: Vec<str> = if c.sort is .Fold { c.ids.clone() } else { [c.id.clone()] }
+                for id in these { if !ids.contains(id) { ids.push(id.clone()) } }
+            }
+        }
+        if ids != s.picked() { pick(mut s, ids) }
+        s.gesture = .Some(g)
+        return
+    }
+    let px = s.px()
+    let delta = std.f32.round((x - g.x0) / px).to_i64()
+    let reach = if s.snapping { std.f32.round(9.0 / px).to_u64() } else { 0 }
+    s.p = g.base.clone()
+    g.snap = .None
+    g.other_lane = false
+    let lanes = s.layout().lanes
+    if g.grip is .Slip {
+        slip_clip(mut s.p, g.base_tl, g.id, -delta)
+        s.seek = .Some(clip_span(g.base, g.base_tl, g.id).map({ move a => a.0 }) ?? s.head)
+    } else if find_shot_index(g.base, g.id) is .Some(ix) {
+        let t = g.base_tl.shots[ix].clone()
+        match g.grip {
+            .Front => {
+                trim_shot_start(mut s.p, g.base_tl, ix, delta)
+                let now = compute_timeline(s.p).shots[ix].frames
+                // The frame that will open the clip, as far as the loaded edit has it.
+                s.seek = .Some(t.start_frame + (if t.frames > now { t.frames - now } else { 0 }))
+            },
+            .Back => {
+                let end = plus(t.end_frame, delta)
+                if nearest_snap(snap_points(g.base, g.base_tl, [g.id.clone()], s.head, false), end, reach) is .Some(f) {
+                    end = f
+                    g.snap = .Some(f)
+                }
+                set_shot_frames(mut s.p, ix, if end > t.start_frame { end - t.start_frame } else { 0 }, g.base_tl.fps)
+                let now = compute_timeline(s.p).shots[ix].frames
+                s.seek = .Some(t.start_frame + (if now > t.frames { t.frames } else { now }) - 1)
+            },
+            _ => {
+                g.other_lane = y < lanes[1].y - 8.0
+                g.drop = if g.other_lane { .None } else { .Some(drop_index(g.base_tl, s.frame_at(x))) }
+            },
+        }
+    } else if clip_span(g.base, g.base_tl, g.id) is .Some((start, len)) {
+        let points = snap_points(g.base, g.base_tl, g.ids, s.head, true)
+        let layer = find_layer_index(g.base, g.id)
+        let sound = find_audio_index(g.base, g.id) ?? 0
+        match g.grip {
+            .Front | .Back => {
+                let front = g.grip is .Front
+                let to = plus(if front { start } else { start + len }, delta)
+                if nearest_snap(points, to, reach) is .Some(f) { to = f; g.snap = .Some(f) }
+                if layer is .Some(ix) { if front { trim_layer_start(mut s.p, g.base_tl, ix, to) } else { trim_layer_end(mut s.p, g.base_tl, ix, to) } }
+                else if front { trim_audio_start(mut s.p, g.base_tl, sound, to) } else { trim_audio_end(mut s.p, g.base_tl, sound, to) }
+            },
+            .FadeIn | .FadeOut => {
+                let at = clamp_ms((if g.grip is .FadeIn { x - s.x_of(start) } else { s.x_of(start + len) - x }) / px * 1000.0 / g.base_tl.fps.to_f32(), g.base.audio_clips[sound].duration_ms / 2)
+                if g.grip is .FadeIn { s.p.audio_clips[sound].fade_in_ms = .Some(at) } else { s.p.audio_clips[sound].fade_out_ms = .Some(at) }
+            },
+            _ => {
+                if layer is .Some(ix) && g.ids.len() == 1 && y > lanes[1].y + 8.0 && y < lanes[1].y + lanes[1].h && layer_shot(g.base, g.base_tl, ix).is_some() {
+                    g.other_lane = true
+                    g.drop = .Some(drop_index(g.base_tl, s.frame_at(x)))
+                } else {
+                    g.drop = .None
+                    let to = plus(start, delta)
+                    if nearest_snap(points, to, reach) is .Some(f) {
+                        to = f
+                        g.snap = .Some(f)
+                    } else if nearest_snap(points, to + len, reach) is .Some(f) && f >= len {
+                        to = f - len
+                        g.snap = .Some(f)
+                    }
+                    move_together(mut s.p, g.base_tl, g.ids, to.to_i64() - start.to_i64())
+                }
+            },
+        }
+    }
+    s.tl = compute_timeline(s.p)
+    s.gesture = .Some(g)
+}
+
+priv fn clamp_ms(ms: f32, most: u64) -> u64 { if ms <= 0.0 { 0 } else { std.num.min(std.f32.round(ms / 10.0).to_u64() * 10, most) } }
+
+/// The clips stay, and copies of them go with the pointer.
+priv fn copy_out(mut s: Studio, mut g: Gesture) {
+    let got = copy_clips(g.base, g.base_tl, g.ids)
+    // The copies come out in this order.
+    let was: Vec<str> = got.shots.map(|x| x.id.clone())
+    for c in got.sounds { was.push(c.id.clone()) }
+    for l in got.layers { was.push(json_text(l, "id")) }
+    let after: u64 = 0
+    for i in 0..g.base.shots.len() { if g.ids.contains(g.base.shots[i].id) { after = i + 1 } }
+    g.before = .Some(g.base.clone())
+    let fresh = paste_clips(mut g.base, g.base_tl.fps, got, after, got.from)
+    g.base_tl = compute_timeline(g.base)
+    if was.find_index(|id| id == g.id) is .Some(at) && at < fresh.len() { g.id = fresh[at].clone() }
+    g.ids = fresh.clone()
+    s.p = g.base.clone()
+    s.tl = g.base_tl.clone()
+    s.sel = g.id.clone()
+    pick(mut s, fresh)
+}
+
+priv fn plus(frame: u64, delta: i64) -> u64 {
+    let v = frame.to_i64() + delta
+    if v < 0 { 0 } else { v.to_u64() }
+}
+
+/// How far the timeline slides with each step while something is held at its left or right edge.
+pub fn Studio.pulling(s: Studio) -> f32 {
+    let .Some(g) = s.gesture else { return 0.0 }
+    if g.grip is .Bar || !(g.live || g.grip is .Head) || s.max_scroll() <= 0.0 { return 0.0 }
+    let w = s.track_w()
+    let by = if g.x < 26.0 { (g.x - 26.0) * 0.5 } else if g.x > w - 26.0 { (g.x - w + 26.0) * 0.5 } else { 0.0 }
+    if (by < 0.0 && s.scroll <= 0.0) || (by > 0.0 && s.scroll >= s.max_scroll()) { 0.0 } else { std.f32.clamp(by, -24.0, 24.0) }
+}
+
+pub fn nudge(mut s: Studio) {
+    let by = s.pulling()
+    if by == 0.0 { return }
+    let was = s.scroll
+    s.scroll = std.f32.clamp(was + by, 0.0, s.max_scroll())
+    let .Some(g) = std.mem.take(mut s.gesture) else { return }
+    let (x, y) = (g.x, g.y)
+    // What is held stays under the pointer.
+    g.x0 -= s.scroll - was
+    s.gesture = .Some(g)
+    drag(mut s, x, y)
+}
+
+/// What is being dragged out of its lane, if it is let go now: (its id, the frame it would start at, a clip and not a layer).
+pub fn Studio.leaving(s: Studio) -> Option<(str, u64, bool)> {
+    let .Some(g) = s.gesture else { return .None }
+    if !g.live || !g.other_lane { return .None }
+    let .Some((start, _)) = clip_span(g.base, g.base_tl, g.id) else { return .None }
+    .Some((g.id.clone(), plus(start, std.f32.round((g.x - g.x0) / s.px()).to_i64()), find_shot_index(g.base, g.id).is_some()))
+}
+
+pub fn drop_drag(mut s: Studio, keep: bool) {
+    let .Some(g) = std.mem.take(mut s.gesture) else { return }
+    if g.grip is .Head | .Bar { return }
+    if g.live && g.was_fit { s.zoom = 0.0 }
+    if g.grip is .Box {
+        // A click on an empty place puts the playhead there.
+        if !g.live && keep {
+            if g.kept.is_empty() { select(mut s, "") }
+            s.speed = 0
+            go(mut s, s.frame_at(g.x0))
+        }
+        return
+    }
+    if keep && g.live && !g.other_lane && g.drop is .Some(to) { move_shots(mut s.p, g.ids, to) }
+    if !keep { s.p = g.base.clone() }
+    let before = if g.before is .Some(b) { b.clone() } else { g.base.clone() }
+    if !keep && g.before.is_some() {
+        s.p = before.clone()
+        s.tl = compute_timeline(s.p)
+        return select(mut s, "")
+    }
+    if s.p == before {
+        s.tl = g.base_tl.clone()
+        // A click: show the moment that was clicked, so that the picture and the panel agree.
+        if keep {
+            if !g.live { select(mut s, g.id) }
+            s.speed = 0
+            go(mut s, s.frame_at(g.x0))
+        } else if g.live { go(mut s, s.head) }
+        return
+    }
+    s.hist.mark(before, g.id, "")
+    touched(mut s)
+    // The clip that moved is what you want to look at next.
+    if g.grip is .Body && s.shot() is .Some(ix) { go(mut s, s.tl.shots[ix].start_frame) } else { go(mut s, s.head) }
+}
+
+/// Changes the zoom and keeps the frame under `x` where it is.
+pub fn zoom_to(mut s: Studio, zoom: f32, x: f32) {
+    let at = (x - LEAD + s.scroll) / s.px()
+    s.zoom = if zoom <= s.fit_px() { 0.0 } else { std.f32.min(MAX_ZOOM, zoom) }
+    s.scroll = std.f32.max(0.0, std.f32.min(s.max_scroll(), at * s.px() + LEAD - x))
+}
+
+/// What the pointer says while an edge or a fade is pulled: "2.4 s  +0.3".
+pub fn Studio.readout(s: Studio) -> str {
+    let .Some(g) = s.gesture else { return "" }
+    if !g.live { return "" }
+    let (.Some((was, had)), .Some((now, have))) = (clip_span(g.base, g.base_tl, g.id), clip_span(s.p, s.tl, g.id)) else { return "" }
+    let fps = s.tl.fps
+    match g.grip {
+        .Front | .Back => "${seconds_text(frames_to_ms(have, fps))} s  ${if have >= had { "+" } else { "−" }}${seconds_text(frames_to_ms(if have > had { have - had } else { had - have }, fps))}",
+        .FadeIn | .FadeOut => {
+            let (fin, fout) = fades_of(s.p.audio_clips[s.sound() ?? 0], frames_to_ms(have, fps))
+            "Fade ${seconds_text(if g.grip is .FadeIn { fin } else { fout })} s"
+        },
+        .Slip => "Slip ${if g.x < g.x0 { "+" } else { "−" }}${seconds_text(frames_to_ms(std.f32.round((g.x - g.x0).abs() / s.px()).to_u64(), fps))} s",
+        .Body => if g.other_lane { if g.drop.is_some() { "Into the video" } else { "On top of the video" } } else if find_shot_index(g.base, g.id).is_some() { if g.ids.len() > 1 { "${g.ids.len()} clips" } else { "" } } else if was == now && g.drop.is_none() { "" } else { clock_text(now, fps) },
+        _ => "",
+    }
+}

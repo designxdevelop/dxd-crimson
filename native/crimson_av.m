@@ -24,7 +24,7 @@ extern uint64_t blood_mac_set_external_texture(uint64_t host, uint64_t slot, uin
 enum { SLOT_VIEWER = 1, SLOT_TIMELINE = 2, KIND_PIXEL_BUFFER = 1 };
 
 // crimson_av_pull(): the playhead frame in the low 32 bits, these flags above it.
-static const uint64_t PULL_PLAYING = 1uLL << 32, PULL_ENDED = 1uLL << 33, PULL_MEDIA = 1uLL << 34, PULL_TYPED = 1uLL << 35, PULL_LEFT = 1uLL << 36, PULL_SETTINGS = 1uLL << 37, PULL_UPDATE = 1uLL << 38, PULL_REPLY = 1uLL << 39, PULL_SENT = 1uLL << 40;
+static const uint64_t PULL_PLAYING = 1uLL << 32, PULL_ENDED = 1uLL << 33, PULL_MEDIA = 1uLL << 34, PULL_TYPED = 1uLL << 35, PULL_LEFT = 1uLL << 36, PULL_SETTINGS = 1uLL << 37, PULL_UPDATE = 1uLL << 38, PULL_REPLY = 1uLL << 39, PULL_SENT = 1uLL << 40, PULL_MENU = 1uLL << 41;
 
 static uint64_t g_host;
 static int g_pipe[2] = { -1, -1 };
@@ -122,10 +122,26 @@ static void press(NSString *key, unsigned short code, NSEventModifierFlags more)
         item.title = item.action == @selector(undo:) ? @"Undo" : @"Redo"; // a prompt leaves "Undo Typing" behind
         return YES;
     }
-    id at = self.accessibilityFocusedUIElement;
-    return [at respondsToSelector:@selector(accessibilityRole)] && [[at accessibilityRole] isEqual:NSAccessibilityTextFieldRole];
+    return YES; // the timeline takes them too
 }
 @end
+
+// Blood gets no right clicks from its Mac shell. AppKit still brings them to its view.
+static uint64_t g_spot;
+static void right_down(NSView *self, SEL cmd, NSEvent *e) {
+    NSPoint p = [self convertPoint:e.locationInWindow fromView:nil];
+    NSSize size = self.bounds.size;
+    if (!NSPointInRect(p, self.bounds)) return;
+    if (!self.isFlipped) p.y = size.height - p.y;
+    g_spot = (uint64_t)(p.x / size.width * 65535) << 16 | (uint64_t)(p.y / size.height * 65535);
+    g_picked |= PULL_MENU;
+    poke();
+}
+
+// Where the last right click was: across and down, each in 1/65535 of the window.
+uint64_t crimson_av_spot(void) {
+    return g_spot;
+}
 
 static void fill_app_menu(void) {
     static CrimsonMenu *target;
@@ -136,6 +152,7 @@ static void fill_app_menu(void) {
         Method m = class_getInstanceMethod(CrimsonEdit.class, NSSelectorFromString(name));
         class_addMethod(NSClassFromString(@"UiMetalView"), method_getName(m), method_getImplementation(m), method_getTypeEncoding(m));
     }
+    class_addMethod(NSClassFromString(@"UiMetalView"), @selector(rightMouseDown:), (IMP)right_down, "v@:@");
     [menu insertItemWithTitle:@"About Crimson" action:@selector(about:) keyEquivalent:@"" atIndex:0].target = target;
     [menu insertItemWithTitle:@"Check for Updates…" action:@selector(update:) keyEquivalent:@"" atIndex:1].target = target;
     [menu insertItem:NSMenuItem.separatorItem atIndex:2];
@@ -636,12 +653,16 @@ static void draw_wave(CGContextRef c, NSDictionary *it, CGRect r, NSString *path
     if (!p.length) return;
     const uint8_t *b = p.bytes;
     double in_ms = [it[@"in_ms"] doubleValue], gain = [it[@"gain"] doubleValue], half = r.size.height / 2 - 2;
+    double in = [it[@"fade_in"] doubleValue], out = [it[@"fade_out"] doubleValue];
     fill_rgb(c, [it[@"ink"] unsignedIntValue], 1.0);
     for (CGFloat x = MAX(0, -floor(r.origin.x / 2) * 2); x < r.size.width && r.origin.x + x < view_w; x += 2) {
         int64_t a = (int64_t)((in_ms + x / px_ms) / 10), z = MAX(a + 1, (int64_t)((in_ms + (x + 2) / px_ms) / 10));
         int top = 0;
         for (int64_t i = MAX(0, a); i < z && i < (int64_t)p.length; i++) top = MAX(top, b[i]);
-        CGFloat h = MAX(0.5, half * MIN(1.0, sqrt(top / 255.0) * gain)); // square root: quiet speech stays visible
+        CGFloat h = half * MIN(1.0, sqrt(top / 255.0) * gain); // square root: quiet speech stays visible
+        if (in > 0) h *= MIN(1.0, x / in);
+        if (out > 0) h *= MIN(1.0, (r.size.width - x) / out);
+        h = MAX(0.5, h);
         CGContextFillRect(c, CGRectMake(r.origin.x + x, CGRectGetMidY(r) - h, 1.25, h * 2));
     }
 }

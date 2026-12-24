@@ -48,6 +48,7 @@ CORE COMMANDS:
   doctor [--json]                      Inspect Blood, OpenCode, Baku, Blender, Resolve, FFmpeg, Gemini
   studio [--port 4310] [--open]        Launch the local Blood-served Web Studio UI
   mcp                                  Start native stdio MCP server (JSON-RPC 2.0) for OpenCode
+  setup                                Get what is missing now: Python, Chrome, Baku and Blender. The app does this by itself
   update                               Get the newest version: the app, this command and the MCP server change together
   providers                            Show credential status for each AI provider
   models [--provider zen]              Refresh linked model lists, without generating content
@@ -62,9 +63,10 @@ PROJECT & TIMELINE:
   copy <project_id> [--aspect 16:9|9:16|1:1]   A second video that starts out as this one, in another shape if you like
   list [--json]                        List all workspace projects
   show <project_id> [--json]           Show project details & exact pkg/timeline SMPTE schedule
-  plan <project_id> [--brief TEXT] [--style STYLE] [--shots N] [--template]   A web address in the brief is read first,
+  plan <project_id> [--brief TEXT] [--style STYLE] [--shots N] [--takes N] [--template]   A web address in the brief is read first,
                                        and a short film needs none: "A three-minute film about an old lighthouse keeper"
                                        STYLE is calm, upbeat, cinematic, hype or your own words. Without one the brief decides, and if it does not say, the lot
+                                       --takes 1 to 4 is how many versions of every AI film and picture get made to pick from. The video keeps it
   shot add <project_id> --name NAME --kind KIND [--duration-ms 3000] [--prompt TEXT] [--headline TEXT] [--template NAME] [--transition cut|fade|punch|flash|through|flow]
            [--cast "Rosa, Tom"] [--dialogue "Tom: I thought so."]
 
@@ -76,7 +78,7 @@ CAST (people, places and things that look the same in every shot of a film):
   cast <project_id> NAME --remove
 
 RENDERING & ENGINES:
-  render <project_id> [--shot ID] [--preview] [--budget DOLLARS]
+  render <project_id> [--shot ID] [--preview] [--takes N] [--budget DOLLARS]
                                        Without --shot: makes every clip and sound that is missing or out of date, then exports.
                                        Says the price first, and makes nothing if it is above the budget ($2 without one).
                                        With --shot: always renders it, so an unchanged image shot gets a new take
@@ -88,6 +90,8 @@ RENDERING & ENGINES:
   blender render <project_id> <shot_id> [--preview]
   blender open <blend_file>
   captions <project_id> [--transcribe | --import FILE.srt] [--layers]   Save SRT, optionally add a Motion group
+  words <project_id> [--cut "these words | and these"] [--no-ums] [--no-pauses] [--captions] [--language de-DE]
+                                       Write down what is said, on this Mac and for free, and cut the video by cutting the text
   canvas <project_id> [--size 4k|WxH] [--fps 30]
   motion <project_id> --file FILE      Apply {motions: {shot_id: {...}}, layers: [...]} from JSON
   assemble <project_id> [--aspect RATIO] [--size 720p|1080p|1440p|4k|WxH] [--rate 23.976|29.97|59.94|FPS]
@@ -209,13 +213,15 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Host, ui.WindowHost, ui.deskt
         let t = rep.tools
         for (name, what, ok) in [
             ("FFmpeg", "every clip and export", t.ffmpeg.available),
-            ("Google Chrome", "websites and moving titles", t.chrome.available),
+            ("Chrome", "websites and moving titles", t.chrome.available),
             ("Baku", "quick 3D scenes", t.baku.available),
             ("Blender", "cinematic 3D scenes", t.blender.available),
             ("DaVinci Resolve", "finishing and grading", t.resolve.available),
             ("OpenCode", "external Director", t.opencode.available),
         ] {
-            out_ln("${if ok { "ready  " } else { "missing" }}  $name: $what")
+            // What Crimson gets by itself is never missing for long.
+            let own = "FFmpeg Chrome Baku Blender".split(" ").contains(name)
+            out_ln("${if ok { "ready  " } else if own { "comes  " } else { "missing" }}  $name: $what")
         }
         for provider in rep.providers { out_ln("  ${provider.name} · ${provider.status}") }
         tell_news()
@@ -275,6 +281,9 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Host, ui.WindowHost, ui.deskt
         if cmd == "update" {
             std.sys.Stdio.eprintln("Looking for a new version")
             update_now()?
+        } else if cmd == "setup" {
+            set_up(|step| { let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str("\r$step ")) })?
+            "Crimson has everything it needs."
         } else if cmd == "init" {
             if args.len() < 2 {
                 fail crimson_err("usage", "usage: crimson init <name> [--id ID] [--brief TEXT] [--aspect 16:9|9:16|1:1|4:5|3:2|21:9] [--size 4k|WxH] [--fps 30]")
@@ -341,10 +350,11 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Host, ui.WindowHost, ui.deskt
                 bytes_to_str_lossy(move buf)
             }
         } else if cmd == "plan" {
-            if args.len() < 2 { fail crimson_err("usage", "usage: crimson plan <project_id> [--brief TEXT] [--style STYLE] [--shots N] [--template]") }
+            if args.len() < 2 { fail crimson_err("usage", "usage: crimson plan <project_id> [--brief TEXT] [--style STYLE] [--shots N] [--takes N] [--template]") }
             let p = load_project(root, args[1])?
             let brief = flag_val(args, "--brief", p.brief)
             p.style = style_named(flag_val(args, "--style", p.style))
+            p.takes_each = std.num.clamp(flag_u64(args, "--takes", p.takes_each), 1u64, MOST_TAKES)
             let (plan, msg) = if has_flag(args, "--template") {
                 (Plan { shots: default_starter_shots(p, brief) }, "This is the starter storyboard.")
             } else {
@@ -403,19 +413,21 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Host, ui.WindowHost, ui.deskt
                 said
             }
         } else if cmd == "render" {
-            if args.len() < 2 { fail crimson_err("usage", "usage: crimson render <project_id> [--shot SHOT_ID] [--preview] [--budget DOLLARS]") }
+            if args.len() < 2 { fail crimson_err("usage", "usage: crimson render <project_id> [--shot SHOT_ID] [--preview] [--takes N] [--budget DOLLARS]") }
             let pid = args[1]
             let preview = has_flag(args, "--preview")
             let sid = flag_val(args, "--shot", "")
             let p = load_project(root, pid)?
+            p.takes_each = std.num.clamp(flag_u64(args, "--takes", p.takes_each), 1u64, MOST_TAKES)
             let ids: Vec<str> = if sid.is_empty() { to_make(p, preview) } else { [sid.clone()] }
             let cents = cents_for(p, ids)
             let budget = budget_cents(flag_val(args, "--budget", "${FREE_HAND / 100}"))?
-            let price = "Making ${if ids.len() == 1 { "1 clip" } else { "${ids.len()} clips" }} costs about ${cents_text(cents)}${other_rates(p)}"
+            let times = takes_said(p, ids)
+            let price = "Making ${if ids.len() == 1 { "1 clip" } else { "${ids.len()} clips" }}${if times.is_empty() { "" } else { ", $times of every film and picture," }} costs about ${cents_text(cents)}${other_rates(p)}"
             if cents > budget { fail crimson_err("over_budget", "$price. Nothing was made. To go ahead: crimson render ${if is_document(root) { "\"$root\"" } else { pid.clone() }} --budget ${(cents + 99) / 100}") }
             if cents > 0 { std.sys.Stdio.eprintln("$price") }
             if !sid.is_empty() {
-                let r = render_single_shot(root, repo_root, move p, sid, preview)?
+                let r = render_takes(root, repo_root, move p, sid, preview)?
                 if !r.ok { fail crimson_err("render_failed", r.log) }
                 "Rendered ${sid} -> ${r.output_path}\n${r.log}"
             } else {
@@ -533,6 +545,14 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Host, ui.WindowHost, ui.deskt
             } else {
                 fail crimson_err("usage", "usage: crimson blender render <project_id> <shot_id> | crimson blender open <file.blend>")
             }
+        } else if cmd == "words" {
+            if args.len() < 2 { fail crimson_err("usage", "usage: crimson words PROJECT [--cut \"these words | and these\"] [--no-ums] [--no-pauses] [--captions] [--language de-DE]") }
+            let p = load_project(root, args[1])?
+            let was = p.clone()
+            let cut: Vec<str> = if has_flag(args, "--cut") { flag_val(args, "--cut", "").split("|").map(|q| q.clone()) } else { [] }
+            let text = edit_words(root, repo_root, mut p, WordsAsk { cut, ums: has_flag(args, "--no-ums"), pauses: has_flag(args, "--no-pauses"), captions: has_flag(args, "--captions"), language: flag_val(args, "--language", "") })?
+            if p != was { let _ = save_project(root, move p)? }
+            text
         } else if cmd == "captions" {
             if args.len() < 2 { fail crimson_err("usage", "usage: crimson captions PROJECT [--transcribe | --import FILE.srt] [--layers]") }
             let p = load_project(root, args[1])?

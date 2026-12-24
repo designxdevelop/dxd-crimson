@@ -73,10 +73,12 @@ const TO_709: str = "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p"
 const SAY_709: str = ",setparams=color_trc=bt709"
 const SILENCE: str = "anullsrc=channel_layout=stereo:sample_rate=48000"
 
+pub const NO_FFMPEG: str = "FFmpeg is missing from this copy of Crimson. Download the app again, or run scripts/build-ffmpeg.sh when you build it yourself."
+
 /// Local intermediates use H.264. The final mux already has an encoded picture.
 priv fn run_ffmpeg(args: Vec<str>, out_path: str, timeout_s: u64, mux: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
     let .Some(ffmpeg) = resolve_ffmpeg_bin() else {
-        fail crimson_err("missing_ffmpeg", "ffmpeg is not installed. Get it with: brew install ffmpeg")
+        fail crimson_err("missing_ffmpeg", NO_FFMPEG)
     }
     let cmd = std.sys.command(ffmpeg)
     for a in ["-hide_banner", "-nostdin", "-v", "error", "-y"] { std.sys.arg(mut cmd, a) }
@@ -434,25 +436,29 @@ priv fn ramp(t: u64, from: u64, to: u64) -> f64 {
     if t >= to { 1.0 } else if t <= from { 0.0 } else { (t - from).to_f64() / (to - from).to_f64() }
 }
 
+/// How long a sound of this length takes to come and to go. Music goes slowly unless somebody says otherwise.
+pub fn fades_of(c: AudioClip, ms: u64) -> (u64, u64) {
+    let music = c.track == "music"
+    (std.num.min(ms / 2, c.fade_in_ms ?? (if music { 30 } else { 10 })), std.num.min(ms / 2, c.fade_out_ms ?? (if music { 1200 } else { 10 })))
+}
+
 /// Volume, fades and ducking for one sound. The viewer and the export both play this
 /// curve, which is why they sound the same. Empty when the clip makes no sound.
 pub fn audio_envelope(p: Project, ix: u64, total_ms: u64) -> Vec<GainPoint> {
     let c = p.audio_clips[ix]
     let start = c.start_ms
     let end = if start + c.duration_ms > total_ms { total_ms } else { start + c.duration_ms }
-    if c.path.is_empty() || c.volume == 0 || end <= start { return [] }
+    if c.path.is_empty() || c.volume == 0 || end <= start || p.muted.contains(sound_lane(c.track)) { return [] }
     let music = c.track == "music"
-    let half = (end - start) / 2
-    let fade_in = if !music { 10 } else { 30 }
-    let fade_out = if !music { 10 } else { 1200 }
-    if fade_in > half { fade_in = half }
-    if fade_out > half { fade_out = half }
+    let (fade_in, fade_out) = fades_of(c, end - start)
+    // Lines run from point to point, so the last one needs a place to start falling.
+    if fade_out == 0 { fade_out = 1 }
 
     let at: Vec<u64> = [start, start + fade_in, end - fade_out, end]
     let voices: Vec<(u64, u64)> = []
     if music {
         for v in p.audio_clips {
-            if v.track == "voice" && !v.path.is_empty() && v.volume > 0 && v.duration_ms > 0 {
+            if v.track == "voice" && !p.muted.contains("voice") && !v.path.is_empty() && v.volume > 0 && v.duration_ms > 0 {
                 voices.push((v.start_ms, v.start_ms + v.duration_ms))
             }
         }
@@ -460,7 +466,7 @@ pub fn audio_envelope(p: Project, ix: u64, total_ms: u64) -> Vec<GainPoint> {
         let tl = compute_timeline(p)
         for i in 0..p.shots.len() {
             let s = p.shots[i]
-            if !s.video_path.is_empty() && s.volume > 0 && !retimed(s.motion) && !spoken(p, s).is_empty() { voices.push((tl.shots[i].start_ms, tl.shots[i].end_ms)) }
+            if !s.video_path.is_empty() && s.volume > 0 && !p.muted.contains("video") && !retimed(s.motion) && !spoken(p, s).is_empty() { voices.push((tl.shots[i].start_ms, tl.shots[i].end_ms)) }
         }
     }
     for (a, b) in voices {
@@ -565,7 +571,7 @@ priv fn mix_args(p: Project, cuts: Vec<Cut>, total_ms: u64, movie: str) -> Vec<s
 /// Six frames spread over the whole video, as one PNG.
 pub fn ffmpeg_contact_sheet(video_path: str, frames: u64, out_png: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
     let .Some(ffmpeg) = resolve_ffmpeg_bin() else {
-        fail crimson_err("missing_ffmpeg", "ffmpeg is not installed")
+        fail crimson_err("missing_ffmpeg", NO_FFMPEG)
     }
     let step = if frames < 6 { 1 } else { frames / 6 }
     let out = run_cmd(ffmpeg, [
@@ -625,6 +631,7 @@ pub fn export_media(
     let pictures: Vec<PictureClip> = []
     let cuts: Vec<Cut> = []
     resolve_media_lengths(mut cut)
+    if !d.graphics_only && d.codec != "png" { cut = with_layer_sounds(cut) }
     let target = cut.clone()
     target.format = output.clone()
     // For 59.94 delivery, generate new local frames at 60. Fractional timing belongs to the mux.
@@ -667,13 +674,13 @@ pub fn export_media(
         if !d.graphics_only && !info.video { fail crimson_err("missing_media", "Cannot read ${s.name}.") }
         let picture = path.clone()
         if info.hev1 {
-            let .Some(ffmpeg) = resolve_ffmpeg_bin() else { fail crimson_err("missing_ffmpeg", "Install FFmpeg to read this clip.") }
+            let .Some(ffmpeg) = resolve_ffmpeg_bin() else { fail crimson_err("missing_ffmpeg", NO_FFMPEG) }
             picture = "$temp.mov"
             made.push(picture.clone())
             let r = run_cmd(ffmpeg, ["-v", "error", "-nostdin", "-i", path.clone(), "-map", "0:v:0", "-c:v", "copy", "-tag:v", "hvc1", picture.clone()], "", 600)?
             if exit_code_of(r.status) != 0 { fail crimson_err("remux_failed", "Cannot open HEVC clip ${s.name}: ${r.stderr}") }
         }
-        let gain = if retimed(s.motion) { 0u64 } else { s.volume }
+        let gain = if retimed(s.motion) || p.muted.contains("video") { 0u64 } else { s.volume }
         cuts.push(Cut { path, info, trim_ms: s.trim_in_ms, frames, volume: gain })
         pictures.push(PictureClip { path: picture, frames, in_ms: s.trim_in_ms, motion_offset_ms: s.motion_offset_ms, motion_span_ms: s.motion_span_ms, len_ms: frames_to_ms(frames, tl.fps), fps: tl.fps, fade_ms: fade_ms(s), motion: s.motion.clone() })
     }
@@ -681,6 +688,8 @@ pub fn export_media(
         let c = cut.audio_clips[ix]
         if !c.path.is_empty() && !(std.sys.Fs.exists(c.path) ?? false) {
             log.push_str("${c.name}: ${c.path} is missing, left out\n")
+            cut.audio_clips[ix].path = ""
+        } else if c.track == "over" && !(probe_media(c.path) ?? MediaInfo {}).audio {
             cut.audio_clips[ix].path = ""
         }
     }
@@ -749,6 +758,11 @@ test "music fades out with the video and ducks under a voice" {
     // A voice is never ducked, and a muted clip makes no sound at all.
     assert audio_envelope(p, 1, 10000)[1].gain == 1.0
     assert audio_envelope(p, 2, 10000).is_empty()
+    let cut = p.clone()
+    cut.audio_clips[1].fade_in_ms = .Some(0)
+    cut.audio_clips[1].fade_out_ms = .Some(0)
+    let plain = audio_envelope(cut, 1, 10000)
+    assert plain[0].gain == 1.0 && plain[plain.len() - 2].gain == 1.0 && plain[plain.len() - 1].ms - plain[plain.len() - 2].ms == 1
 
     // Film in which somebody speaks does the same, once it is made and can be heard.
     p.shots = [

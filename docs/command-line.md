@@ -21,7 +21,17 @@ crimson doctor
 crimson assemble motion-study --size 4k --codec hevc --color-space pq
 crimson assemble motion-study --batch
 crimson studio --open
+crimson setup
 crimson update
+```
+
+`setup` gets Python, Chrome, Baku and Blender if they are not on this Mac. The app does that by itself. They go into `~/Library/Application Support/Crimson/tools` and leave your own installations alone.
+
+`words` writes down what is said and [cuts the video by its text](editing.md#cut-the-words):
+
+```sh
+crimson words interview
+crimson words interview --cut "sorry, let me start again" --no-ums --no-pauses --captions
 ```
 
 The link goes into the first of `/opt/homebrew/bin`, `/usr/local/bin` and `~/.local/bin` that the app can write to. A `crimson` of your own, such as a source build, stays as it is and does not follow the app. If Terminal cannot find the command, make the link yourself:

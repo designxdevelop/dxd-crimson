@@ -1,0 +1,371 @@
+namespace dxd_crimson
+
+// What lies over the video: a second film, pictures, words and graphics. Motion draws and animates these layers
+// (docs/motion.md). In here is what the timeline does with them, in whole frames, and what they sound like.
+
+pub fn find_layer_index(p: Project, id: str) -> Option<u64> {
+    if id.is_empty() { return .None }
+    p.layers.find_index(|l| json_text(l, "id") == id)
+}
+
+pub fn layer_kind(l: std.json.Value) -> str { json_text(l, "type") }
+
+pub fn layer_name(l: std.json.Value) -> str {
+    for key in ["name", "text"] {
+        let words = json_text(l, key).trim().replace("\n", " ")
+        if !words.is_empty() { return words }
+    }
+    let kind = layer_kind(l)
+    if kind == "video" { "Video" } else if kind == "image" { "Picture" } else if kind == "group" { "Group" } else if kind == "adjustment" { "Look" }
+    else if kind == "camera" { "Camera" } else if kind == "cursor" { "Pointer" } else if kind == "mask" { "Mask" } else if kind == "null" { "Null" } else if kind == "shape" { "Shape" } else { "Text" }
+}
+
+pub fn layer_symbol(l: std.json.Value) -> str {
+    let kind = layer_kind(l)
+    if kind == "video" { "film" } else if kind == "image" { "photo" } else if kind == "group" { "folder" } else if kind == "adjustment" || kind == "mask" { "camera.filters" }
+    else if kind == "camera" { "video" } else if kind == "cursor" { "cursorarrow" } else if kind == "null" { "scope" } else if kind == "shape" { "square.on.circle" } else if kind == "caption" { "captions.bubble" } else { "textformat" }
+}
+
+/// Changes one field of a layer, or adds it.
+pub fn set_json(mut v: std.json.Value, key: str, move to: std.json.Value) {
+    let there = false
+    if v is .Object { keys, .. } { for i in 0..keys.len() { if keys[i] == key { there = true } } }
+    if !there {
+        // An object cannot grow, so it is written again.
+        let text = if v is .Object { .. } { v.encode() } else { "{}" }
+        v = std.json.Value.parse("${text[0..text.len() - 1]}${if text == "{}" { "" } else { "," }}${std.json.encode(key)}:${to.encode()}}") ?? .Null
+        return
+    }
+    let whole = std.mem.replace(mut v, .Null)
+    match move whole {
+        .Object { keys, values } => {
+            for i in 0..keys.len() { if keys[i] == key { values[i] = to.clone() } }
+            v = .Object { keys, values }
+        },
+        other => { v = other },
+    }
+}
+
+priv fn json_list(items: Vec<std.json.Value>) -> std.json.Value {
+    let parts = items.map(|i| i.encode())
+    std.json.Value.parse("[${std.text.join(parts, ",")}]") ?? .Null
+}
+
+pub fn set_json_ms(mut v: std.json.Value, key: str, ms: u64) { set_json(mut v, key, std.json.Value.from_u64(ms)) }
+priv fn ms_of(v: std.json.Value, key: str) -> u64 { mcp_arg_u64(v, key, 0) }
+priv fn list_of(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v.get_view(key) is .Some(found) { for i in 0..found.len() { if found.at_view(i) is .Some(x) { out.push(x.to_owned()) } } }
+    out
+}
+
+pub fn next_layer_id(p: Project) -> str {
+    let n = p.layers.len() + 1
+    while find_layer_index(p, "layer-${pad2(n)}").is_some() { n += 1 }
+    "layer-${pad2(n)}"
+}
+
+/// Layers from before they had to be found again have no id, or one twice.
+pub fn name_layers(mut p: Project) {
+    for i in 0..p.layers.len() {
+        let id = json_text(p.layers[i], "id")
+        if !id.is_empty() && find_layer_index(p, id) == .Some(i) { continue }
+        let fresh = next_layer_id(p)
+        set_json(mut p.layers[i], "id", .Str { value: fresh })
+    }
+}
+
+/// Where a layer sits: (first frame, frames). One without a length runs until the video ends.
+pub fn layer_span(p: Project, tl: TimelineSummary, ix: u64) -> (u64, u64) {
+    let l = p.layers[ix]
+    let start = ms_to_nearest_frame(ms_of(l, "start_ms"), tl.fps)
+    let ms = ms_of(l, "duration_ms")
+    let end = if ms > 0 { ms_to_nearest_frame(ms_of(l, "start_ms") + ms, tl.fps) } else { tl.total_frames }
+    (start, if end > start + MIN_CLIP_FRAMES { end - start } else { MIN_CLIP_FRAMES })
+}
+
+pub fn move_layer(mut p: Project, ix: u64, to: u64, fps: u64) { set_json_ms(mut p.layers[ix], "start_ms", frames_to_ms(to, fps)) }
+
+/// Footage behind the front edge and in all, in frames. None for everything that has no length of its own.
+priv fn layer_media(l: std.json.Value, fps: u64) -> Option<(u64, u64)> {
+    if layer_kind(l) != "video" || ms_of(l, "source_ms") == 0 { return .None }
+    .Some((trim_ms_to_frame(ms_of(l, "trim_in_ms"), fps), ms_to_nearest_frame(ms_of(l, "source_ms"), fps)))
+}
+
+/// Moves the times inside a layer, which count from its start: animation and the words of a caption. What comes after
+/// `from` happens `by` earlier, but not before `from`.
+priv fn shift_inside(mut l: std.json.Value, from: i64, by: i64) {
+    let keys = list_of(l, "keyframes")
+    if !keys.is_empty() {
+        for i in 0..keys.len() {
+            let t = earlier(mcp_arg_i64(keys[i], "time"), from, by)
+            set_json(mut keys[i], "time", std.json.Value.from_i64(t))
+        }
+        set_json(mut l, "keyframes", json_list(keys))
+    }
+    let words = list_of(l, "wordTimes")
+    if !words.is_empty() {
+        for i in 0..words.len() { words[i] = std.json.Value.from_i64(earlier(words[i].as_i64() ?? 0, from, by)) }
+        set_json(mut l, "wordTimes", json_list(words))
+    }
+}
+
+priv const EVER: i64 = -1_000_000_000_000
+priv fn earlier(t: i64, from: i64, by: i64) -> i64 { if t <= from { t } else if t - by < from { from } else { t - by } }
+
+priv fn mcp_arg_i64(v: std.json.Value, key: str) -> i64 {
+    if v.get_view(key) is .Some(n) { if n.as_f64() is .Some(f) { return std.f64.round(f).to_i64() } }
+    0
+}
+
+pub fn trim_layer_start(mut p: Project, tl: TimelineSummary, ix: u64, to: u64) {
+    let (start, len) = layer_span(p, tl, ix)
+    let hi = start + len - MIN_CLIP_FRAMES
+    let at = if to > hi { hi } else { to }
+    if layer_media(p.layers[ix], tl.fps) is .Some((trim, _)) {
+        if at + trim < start { at = start - trim }
+        set_json_ms(mut p.layers[ix], "trim_in_ms", frame_to_trim_ms(trim + at - start, tl.fps))
+    }
+    if at > start {
+        // What was cut off is gone, what is left keeps its moment.
+        let by = frames_to_ms(at, tl.fps) - ms_of(p.layers[ix], "start_ms")
+        shift_inside(mut p.layers[ix], EVER, by.to_i64())
+        p.layers[ix] = shift_children(p.layers[ix].clone(), by, 0)
+    } else {
+        let by = ms_of(p.layers[ix], "start_ms") - frames_to_ms(at, tl.fps)
+        shift_inside(mut p.layers[ix], EVER, -by.to_i64())
+        p.layers[ix] = shift_children(p.layers[ix].clone(), 0, by)
+    }
+    set_json_ms(mut p.layers[ix], "start_ms", frames_to_ms(at, tl.fps))
+    set_json_ms(mut p.layers[ix], "duration_ms", frames_to_ms(start + len - at, tl.fps))
+}
+
+/// What a group holds, `cut` earlier or `add` later. What ends before the group begins is dropped.
+priv fn shift_children(move l: std.json.Value, cut: u64, add: u64) -> std.json.Value {
+    let inside = list_of(l, "layers")
+    if inside.is_empty() { return l }
+    let kept: Vec<std.json.Value> = []
+    for c in inside {
+        let child = c.clone()
+        let (start, ms) = (ms_of(c, "start_ms"), ms_of(c, "duration_ms"))
+        if add == 0 && start < cut {
+            if ms > 0 && start + ms <= cut { continue }
+            let lost = cut - start
+            shift_inside(mut child, EVER, lost.to_i64())
+            if ms > 0 { set_json_ms(mut child, "duration_ms", ms - lost) }
+            set_json_ms(mut child, "start_ms", 0)
+        } else { set_json_ms(mut child, "start_ms", start + add - cut) }
+        kept.push(child)
+    }
+    set_json(mut l, "layers", json_list(kept))
+    l
+}
+
+pub fn trim_layer_end(mut p: Project, tl: TimelineSummary, ix: u64, to: u64) {
+    let (start, _) = layer_span(p, tl, ix)
+    let len = if to > start + MIN_CLIP_FRAMES { to - start } else { MIN_CLIP_FRAMES }
+    if layer_media(p.layers[ix], tl.fps) is .Some((trim, have)) && have > trim + MIN_CLIP_FRAMES && len > have - trim { len = have - trim }
+    set_json_ms(mut p.layers[ix], "duration_ms", frames_to_ms(len, tl.fps))
+}
+
+/// Cuts a layer in two. Both halves go on with the same animation.
+pub fn split_layer(mut p: Project, tl: TimelineSummary, ix: u64, at: u64) -> Option<str> {
+    let (start, len) = layer_span(p, tl, ix)
+    if at < start + MIN_CLIP_FRAMES || at + MIN_CLIP_FRAMES > start + len { return .None }
+    let id = next_layer_id(p)
+    let tail = p.layers[ix].clone()
+    set_json(mut tail, "id", .Str { value: id.clone() })
+    trim_layer_end(mut p, tl, ix, at)
+    let _ = try p.layers.insert(ix + 1, move tail)
+    trim_layer_start(mut p, tl, ix + 1, at)
+    .Some(id)
+}
+
+/// Where a layer can go with one click: (key, name, x, y, width). Its box has the shape of the video.
+pub const PLACES: [(str, str, u64, u64, u64); 7] = [
+    ("full", "Full", 50, 50, 100), ("left", "Left half", 25, 50, 50), ("right", "Right half", 75, 50, 50),
+    ("top_left", "Top left", 19, 19, 30), ("top_right", "Top right", 81, 19, 30), ("bottom_left", "Bottom left", 19, 81, 30), ("bottom_right", "Bottom right", 81, 81, 30),
+]
+
+pub fn place_layer(mut l: std.json.Value, key: str) {
+    for (name, _, x, y, w) in PLACES {
+        if name != key { continue }
+        for (field, to) in [("x", x), ("y", y), ("width", w), ("height", if key == "left" || key == "right" { 100 } else { w }), ("anchorX", 50), ("anchorY", 50), ("scale", 100)] { set_json_ms(mut l, field, to) }
+    }
+}
+
+/// The place it is in, or "".
+pub fn layer_place(l: std.json.Value) -> str {
+    if mcp_arg_i64(l, "scale") != 100 && l.get_view("scale").is_some() { return "" }
+    for (name, _, x, y, w) in PLACES {
+        let h = if name == "left" || name == "right" { 100 } else { w }
+        if mcp_arg_u64(l, "x", 50) == x && mcp_arg_u64(l, "y", 50) == y && mcp_arg_u64(l, "width", 100) == w && mcp_arg_u64(l, "height", 100) == h { return name.clone() }
+    }
+    ""
+}
+
+/// A clip as something that lies over the video, with everything it was made from, so that it can go back.
+pub fn shot_layer(p: Project, tl: TimelineSummary, ix: u64, path: str) -> std.json.Value {
+    let s = p.shots[ix].clone()
+    let film = !s.video_path.is_empty()
+    // Its framing and animation are the same fields. Another speed is not known up there.
+    let l: std.json.Value = if s.motion is .Object { .. } { s.motion.clone() } else { a_layer("{}") }
+    for (key, value) in [("id", next_layer_id(p)), ("type", if film { "video" } else { "image" }), ("name", s.name.clone()), ("path", path.clone())] {
+        set_json(mut l, key, .Str { value: value.clone() })
+    }
+    if json_text(l, "fit").is_empty() { set_json(mut l, "fit", .Str { value: "fill" }) }
+    set_json_ms(mut l, "start_ms", tl.shots[ix].start_ms)
+    set_json_ms(mut l, "duration_ms", frames_to_ms(tl.shots[ix].frames, tl.fps))
+    set_json_ms(mut l, "width", 100)
+    set_json_ms(mut l, "height", 100)
+    if film {
+        set_json_ms(mut l, "trim_in_ms", s.trim_in_ms)
+        set_json_ms(mut l, "source_ms", s.source_ms)
+        set_json_ms(mut l, "volume", s.volume)
+    }
+    set_json(mut l, "shot", std.json.Value.parse(std.json.encode(s)) ?? .Null)
+    l
+}
+
+/// The clip a video or picture over the film is on the video track.
+pub fn layer_shot(p: Project, tl: TimelineSummary, ix: u64) -> Option<Shot> {
+    let l = p.layers[ix]
+    let film = layer_kind(l) == "video"
+    if !film && layer_kind(l) != "image" { return .None }
+    let path = json_text(l, "path")
+    let s = Shot { id: "", name: layer_name(l), kind: "media", video_path: if film { path.clone() } else { "" }, image_path: if film { "" } else { path }, status: "ready" }
+    if l.get_view("shot") is .Some(was) { s = std.json.decode<Shot>(std.json.encode(was.to_owned())) ?? s }
+    s.id = next_shot_id(p)
+    let (_, frames) = layer_span(p, tl, ix)
+    s.duration_ms = frames_to_ms(frames, tl.fps)
+    if film {
+        s.trim_in_ms = ms_of(l, "trim_in_ms")
+        s.source_ms = ms_of(l, "source_ms")
+        s.volume = mcp_arg_u64(l, "volume", 100)
+    }
+    .Some(s)
+}
+
+/// Films over the video sound like clips on a track of their own. The player and the export mix them from here.
+pub fn layer_sounds(p: Project) -> Vec<AudioClip> {
+    let out: Vec<AudioClip> = []
+    let total = compute_timeline(p).total_ms
+    for l in p.layers { collect_sounds(l, 0, total, 100, 0, mut out) }
+    out
+}
+
+priv fn collect_sounds(l: std.json.Value, offset: u64, limit: u64, percent: u64, depth: u64, mut out: Vec<AudioClip>) {
+    if depth > 24 || mcp_arg_bool(l, "hidden", false) { return }
+    let start = offset + ms_of(l, "start_ms")
+    let ms = ms_of(l, "duration_ms")
+    let end = if ms == 0 { limit } else { std.num.min(limit, start + ms) }
+    if start >= end { return }
+    let volume = mcp_arg_u64(l, "volume", 100) * percent / 100
+    if layer_kind(l) == "group" {
+        for c in list_of(l, "layers") { collect_sounds(c, start, end, volume, depth + 1, mut out) }
+    } else if layer_kind(l) == "video" {
+        let trim = ms_of(l, "trim_in_ms")
+        let have = ms_of(l, "source_ms")
+        let len = end - start
+        if have > 0 { len = std.num.min(len, if have > trim { have - trim } else { 0 }) }
+        out.push(AudioClip { id: "over-${out.len()}", track: "over", name: layer_name(l), path: json_text(l, "path"), start_ms: start, trim_in_ms: trim, duration_ms: len, source_ms: have, volume })
+    }
+}
+
+/// The project as it sounds: with the films that lie over it.
+pub fn with_layer_sounds(p: Project) -> Project {
+    let q = p.clone()
+    for c in layer_sounds(p) { q.audio_clips.push(c.clone()) }
+    q
+}
+
+/// Takes `from`..`to` (milliseconds of the parent) out of a layer. A film that goes on after the cut comes back as two.
+pub fn cut_layer(l: std.json.Value, from: u64, to: u64, limit: u64) -> Vec<std.json.Value> {
+    let start = ms_of(l, "start_ms")
+    let ms = ms_of(l, "duration_ms")
+    let end = if ms == 0 { std.num.max(limit, start) } else { start + ms }
+    if end <= from { return [l.clone()] }
+    let out = l.clone()
+    if start >= to {
+        set_json_ms(mut out, "start_ms", start - (to - from))
+        return [out]
+    }
+    let (a, b) = (std.num.max(start, from), std.num.min(end, to))
+    if a == start && b == end { return [] }
+    let (gone_from, gone_to) = (a - start, b - start)
+    let gone = gone_to - gone_from
+    if layer_kind(l) == "video" && a > start && b < end {
+        // The picture jumps where the video does.
+        set_json_ms(mut out, "duration_ms", a - start)
+        let tail = l.clone()
+        set_json(mut tail, "id", .Str { value: "${json_text(l, "id")}-b" })
+        set_json_ms(mut tail, "start_ms", from)
+        set_json_ms(mut tail, "duration_ms", end - b)
+        set_json_ms(mut tail, "trim_in_ms", ms_of(l, "trim_in_ms") + gone_to)
+        shift_inside(mut tail, EVER, gone_to.to_i64())
+        return [out, tail]
+    }
+    if start >= from {
+        set_json_ms(mut out, "start_ms", from)
+        if layer_kind(l) == "video" { set_json_ms(mut out, "trim_in_ms", ms_of(l, "trim_in_ms") + gone) }
+    }
+    if ms > 0 { set_json_ms(mut out, "duration_ms", ms - gone) }
+    shift_inside(mut out, gone_from.to_i64(), gone.to_i64())
+    let inside = list_of(l, "layers")
+    if !inside.is_empty() {
+        let kept: Vec<std.json.Value> = []
+        for c in inside { kept.append_cloned(cut_layer(c, gone_from, gone_to, end - start)) }
+        set_json(mut out, "layers", json_list(kept))
+    }
+    [out]
+}
+
+priv fn a_layer(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+
+test "layers move, trim and split without moving what is in them" {
+    let p = Project { id: "t", name: "t", shots: [Shot { id: "shot-01", name: "A", duration_ms: 10000 }], layers: [
+        a_layer(r#"{"type":"video","path":"/o.mp4","start_ms":2000,"duration_ms":4000,"trim_in_ms":1000,"source_ms":8000,"volume":50,"keyframes":[{"property":"x","time":1500,"value":3}]}"#),
+        a_layer(r#"{"type":"text","text":"Hello","id":"a"}"#), a_layer(r#"{"type":"text","id":"a"}"#),
+    ] }
+    let tl = compute_timeline(p)
+    name_layers(mut p)
+    let ids = p.layers.map(|l| json_text(l, "id"))
+    assert ids[1] == "a" && ids[0] != ids[2] && !ids[2].is_empty() && layer_name(p.layers[1]) == "Hello"
+    assert layer_span(p, tl, 0) == (60, 120) && layer_span(p, tl, 1) == (0, 300)
+    let whole = p.clone()
+    trim_layer_start(mut p, tl, 0, 90)
+    assert layer_span(p, tl, 0) == (90, 90) && ms_of(p.layers[0], "trim_in_ms") == 2000 && mcp_arg_i64(list_of(p.layers[0], "keyframes")[0], "time") == 500
+    // No further than the film goes, on both ends.
+    trim_layer_start(mut p, tl, 0, 0)
+    assert layer_span(p, tl, 0) == (30, 150) && ms_of(p.layers[0], "trim_in_ms") == 0
+    trim_layer_end(mut p, tl, 0, 9999)
+    assert layer_span(p, tl, 0) == (30, 240)
+    p = whole
+    let made = split_layer(mut p, tl, 0, 120) ?? ""
+    assert find_layer_index(p, made) == .Some(1u64) && layer_span(p, tl, 0) == (60, 60) && layer_span(p, tl, 1) == (120, 60) && ms_of(p.layers[1], "trim_in_ms") == 3000
+    let heard = layer_sounds(p)
+    assert heard.len() == 2 && heard[1].start_ms == 4000 && heard[1].trim_in_ms == 3000 && heard[1].duration_ms == 2000 && heard[0].volume == 50
+}
+
+test "a stretch of time comes out of layers too" {
+    let group = a_layer(r#"{"type":"group","start_ms":1000,"layers":[{"type":"caption","text":"One","start_ms":0,"duration_ms":1000},{"type":"caption","text":"Two","start_ms":1000,"duration_ms":1000,"wordTimes":[0,800]},{"type":"caption","text":"Three","start_ms":3000,"duration_ms":500}]}"#)
+    let left = cut_layer(group, 1000, 2500, 9000)
+    let inside = list_of(left[0], "layers")
+    assert left.len() == 1 && ms_of(left[0], "start_ms") == 1000 && inside.len() == 2
+    assert ms_of(inside[0], "start_ms") == 0 && ms_of(inside[0], "duration_ms") == 500 && ms_of(inside[1], "start_ms") == 1500
+    let film = a_layer(r#"{"id":"f","type":"video","start_ms":0,"duration_ms":4000,"trim_in_ms":100}"#)
+    let two = cut_layer(film, 1000, 2000, 9000)
+    assert two.len() == 2 && ms_of(two[0], "duration_ms") == 1000 && ms_of(two[1], "start_ms") == 1000 && ms_of(two[1], "trim_in_ms") == 2100 && ms_of(two[1], "duration_ms") == 2000
+    assert cut_layer(film, 0, 4000, 9000).is_empty() && ms_of(cut_layer(film, 5000, 6000, 9000)[0], "duration_ms") == 4000
+}
+
+test "a clip that goes on top can come back as what it was" {
+    let p = Project { id: "t", name: "t", shots: [Shot { id: "shot-01", name: "Sea", kind: "gemini_veo", prompt: "A sea", video_path: "/s.mp4", duration_ms: 2000, source_ms: 5000, trim_in_ms: 500, volume: 40 }] }
+    let tl = compute_timeline(p)
+    p.layers.push(shot_layer(p, tl, 0, "/s.mp4"))
+    set_json_ms(mut p.layers[0], "trim_in_ms", 700)
+    let back = layer_shot(p, tl, 0) ?? Shot { id: "", name: "" }
+    assert back.prompt == "A sea" && back.kind == "gemini_veo" && back.trim_in_ms == 700 && back.volume == 40 && back.id == "shot-02"
+    p.layers.push(a_layer(r#"{"type":"text"}"#))
+    assert layer_shot(p, tl, 1).is_none()
+}
