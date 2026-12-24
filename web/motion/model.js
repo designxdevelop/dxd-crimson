@@ -376,6 +376,28 @@ const MotionModel = (() => {
     out.scale = Math.max(0, out.scale);
     return out;
   }
+  // Text animations with one click: name, unit, how the parts come in, cut at the line.
+  const swift = { easing: 'bezier', curve: [.16, 1, .3, 1] };
+  const textMoves = [
+    ['Rise', 'word', { y: 115, duration: 800, stagger: 70, ...swift }, true],
+    ['Lines', 'line', { y: 115, duration: 900, stagger: 120, ...swift }, true],
+    ['Cascade', 'character', { y: 70, opacity: 0, duration: 600, stagger: 25, ...swift }],
+    ['Typewriter', 'character', { opacity: 0, duration: 0, stagger: 45, easing: 'hold' }],
+    ['Blur in', 'word', { blur: 28, scale: 112, opacity: 0, duration: 800, stagger: 90, easing: 'easeOut' }],
+    ['Pop', 'word', { scale: 0, duration: 450, stagger: 80, easing: 'bezier', curve: [.34, 1.56, .64, 1] }],
+    ['Bounce', 'character', { y: -160, opacity: 0, duration: 800, stagger: 35, easing: 'bounce' }],
+    ['Scatter', 'character', { x: 350, y: 300, rotation: 180, scale: 40, opacity: 0, scatter: true, seed: 4, order: 'random', duration: 1000, stagger: 14, ...swift }],
+  ];
+  // On the way out a curve runs the other way round.
+  function textMove(name, side) {
+    const [, by, phase, clip = false] = textMoves.find(m => m[0] === name);
+    const out = clone(phase);
+    if (side === 'out') {
+      if (out.curve) out.curve = [1 - out.curve[2], 1 - out.curve[3], 1 - out.curve[0], 1 - out.curve[1]].map(round);
+      else out.easing = { easeOut: 'easeIn', bounce: 'easeIn' }[out.easing] || out.easing;
+    }
+    return { by, clip, phase: out };
+  }
   const graphemes = typeof Intl === 'object' && Intl.Segmenter && new Intl.Segmenter();
   // Lines depend on the font. Only the compositor knows them; here each return counts as one.
   function textParts(text, by) {
@@ -423,6 +445,35 @@ const MotionModel = (() => {
     }
   }
 
+  // How steep a curve arrives at a key or leaves it, in units per millisecond.
+  function slope(track, i, side) {
+    const a = track[side === 'in' ? i - 1 : i], b = track[side === 'in' ? i : i + 1], c = a && b && curveOf(a);
+    const run = c && (side === 'in' ? 1 - c[2] : c[0]) * (b.time - a.time);
+    return run > 0 ? (side === 'in' ? 1 - c[3] : c[1]) * (b.value - a.value) / run : null;
+  }
+  // Pull a handle of key i to a time and value. A key that was smooth stays
+  // smooth: the handle across from it turns along, unless they are parted.
+  function bend(track, i, side, time, val, part = false) {
+    const seg = n => {
+      const a = track[n], b = track[n + 1], curve = a && b && curveOf(a);
+      return curve && { a, curve, run: b.time - a.time, rise: b.value - a.value };
+    };
+    const own = seg(side === 'in' ? i - 1 : i), other = seg(side === 'in' ? i : i - 1);
+    if (!own) return;
+    const [was, across] = ['in', 'out'].map(s => slope(track, i, s));
+    const smooth = !part && other && was != null && across != null && Math.abs(was - across) <= .02 * Math.max(Math.abs(was), Math.abs(across));
+    const at = side === 'in' ? 2 : 0, back = 2 - at;
+    own.curve[at] = clamp((time - own.a.time) / own.run, 0, 1);
+    if (own.rise) own.curve[at + 1] = clamp((val - own.a.value) / own.rise, -4, 4);
+    setCurve(own.a, own.curve);
+    const steep = smooth && slope(track, i, side);
+    if (!smooth || steep == null || !other.rise) return;
+    const reach = back ? 1 - other.curve[2] : other.curve[0];
+    const rise = steep * reach * other.run / other.rise;
+    other.curve[back + 1] = clamp(back ? 1 - rise : rise, -4, 4);
+    setCurve(other.a, other.curve);
+  }
+
   // ---- Groups of keys, named property|time
   const keyName = k => k.property + '|' + k.time;
   // Change the chosen keys. One that lands on another key takes its place.
@@ -452,8 +503,8 @@ const MotionModel = (() => {
   // Cut a layer in two. Each half keeps the end of the text animation that is its own.
   function splitLayer(item, at, length) {
     const rest = copyLayer(item);
-    rest.duration_ms = length;
     trimStart(rest, at);
+    rest.duration_ms = length;
     item.duration_ms = at;
     for (const [half, end] of [[item, 'out'], [rest, 'in']]) {
       for (const obj of [half, ...Object.values(half.overrides || {})]) if (obj.animator) delete obj.animator[end];
@@ -692,7 +743,7 @@ const MotionModel = (() => {
     ease, keys, resolve, preview, destination, value, put, edit, toggleKey, clearKeys, replaceKeys, wordTiming, applyPreset, newLayer,
     aspectKey, identity, compose, point, inverse, contains, boxFor, layout, History,
     copyLayers, looped, wiggle, siblings, lineage, matteOf, matteModes, draws, previewStack, linkFor, relink,
-    animated, animatorSpan, textParts, eases, curveOf, setCurve, setEase, easyEase, keyName, changeKeys, trimStart, splitLayer };
+    animated, animatorSpan, textParts, eases, curveOf, setCurve, setEase, easyEase, slope, bend, textMoves, textMove, keyName, changeKeys, trimStart, splitLayer };
 })();
 
 if (typeof module !== 'undefined') module.exports = MotionModel;
