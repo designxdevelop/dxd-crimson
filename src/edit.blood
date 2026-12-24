@@ -52,6 +52,193 @@ pub fn move_shot(mut p: Project, from: u64, to: u64) {
     }
 }
 
+/// Moves several clips together to a cut, in the order they have.
+pub fn move_shots(mut p: Project, ids: Vec<str>, to: u64) {
+    let (before, held, after): (Vec<Shot>, Vec<Shot>, Vec<Shot>) = ([], [], [])
+    for i in 0..p.shots.len() {
+        let s = p.shots[i].clone()
+        if ids.contains(s.id) { held.push(move s) } else if i < to { before.push(move s) } else { after.push(move s) }
+    }
+    p.shots = before
+    p.shots.append_cloned(held)
+    p.shots.append_cloned(after)
+}
+
+/// Shows an earlier or later part of the same footage in the same place: `by` frames later in it.
+pub fn slip_clip(mut p: Project, tl: TimelineSummary, id: str, by: i64) {
+    if find_shot_index(p, id) is .Some(ix) {
+        let s = p.shots[ix].clone()
+        if shot_room(s, tl.fps).is_none() { return }
+        p.shots[ix].trim_in_ms = frame_to_trim_ms(slipped(s.trim_in_ms, s.source_ms, tl.shots[ix].frames, by, tl.fps), tl.fps)
+    } else if find_audio_index(p, id) is .Some(ix) {
+        let c = p.audio_clips[ix].clone()
+        if c.path.is_empty() { return }
+        p.audio_clips[ix].trim_in_ms = frame_to_trim_ms(slipped(c.trim_in_ms, c.source_ms, audio_span(p, tl, ix).1, by, tl.fps), tl.fps)
+    } else if find_layer_index(p, id) is .Some(ix) {
+        let l = p.layers[ix].clone()
+        if layer_kind(l) != "video" { return }
+        set_json_ms(mut p.layers[ix], "trim_in_ms", frame_to_trim_ms(slipped(mcp_arg_u64(l, "trim_in_ms", 0), mcp_arg_u64(l, "source_ms", 0), layer_span(p, tl, ix).1, by, tl.fps), tl.fps))
+    }
+}
+
+priv fn slipped(trim_ms: u64, source_ms: u64, frames: u64, by: i64, fps: u64) -> u64 {
+    let have = ms_to_nearest_frame(source_ms, fps)
+    let most = if have > frames { have - frames } else { 0 }
+    let to = trim_ms_to_frame(trim_ms, fps).to_i64() + by
+    if to < 0 { 0 } else { std.num.min(to.to_u64(), most) }
+}
+
+/// Every sound and layer moves by the same number of frames, and none before the beginning.
+pub fn move_together(mut p: Project, tl: TimelineSummary, ids: Vec<str>, by: i64) {
+    let least: i64 = 1_000_000_000
+    for id in ids { if later_span(p, tl, id) is .Some((start, _)) { least = std.num.min(least, start.to_i64()) } }
+    let d = std.num.max(by, -least)
+    for id in ids {
+        let .Some((start, _)) = later_span(p, tl, id) else { continue }
+        set_start(mut p, id, (start.to_i64() + d).to_u64(), tl.fps)
+    }
+}
+
+/// Where something lies that has a time of its own. Clips on the video track follow each other instead.
+priv fn later_span(p: Project, tl: TimelineSummary, id: str) -> Option<(u64, u64)> {
+    if find_audio_index(p, id) is .Some(ix) { return .Some(audio_span(p, tl, ix)) }
+    if find_layer_index(p, id) is .Some(ix) { return .Some(layer_span(p, tl, ix)) }
+    .None
+}
+
+priv fn set_start(mut p: Project, id: str, to: u64, fps: u64) {
+    if find_audio_index(p, id) is .Some(ix) { move_audio(mut p, ix, to, fps) } else if find_layer_index(p, id) is .Some(ix) { move_layer(mut p, ix, to, fps) }
+}
+
+/// Where anything on the timeline lies: (first frame, frames).
+pub fn clip_span(p: Project, tl: TimelineSummary, id: str) -> Option<(u64, u64)> {
+    if find_shot_index(p, id) is .Some(ix) { .Some((tl.shots[ix].start_frame, tl.shots[ix].frames)) } else { later_span(p, tl, id) }
+}
+
+/// After `frames` were taken out of the video track at `from`, whatever starts later comes along. Music stays: it runs
+/// through, and its beat belongs to the beginning.
+pub fn close_gap(mut p: Project, tl: TimelineSummary, from: u64, frames: u64) {
+    for i in 0..p.audio_clips.len() {
+        let (start, _) = audio_span(p, tl, i)
+        if p.audio_clips[i].track != "music" && start > from { move_audio(mut p, i, if start >= from + frames { start - frames } else { from }, tl.fps) }
+    }
+    for i in 0..p.layers.len() {
+        let (start, _) = layer_span(p, tl, i)
+        if start > from { move_layer(mut p, i, if start >= from + frames { start - frames } else { from }, tl.fps) }
+    }
+}
+
+/// Takes a stretch of time out of everything but the music: clips, voices, effects, captions and films on top.
+/// Returns how many frames went.
+pub fn cut_time(mut p: Project, from: u64, to: u64) -> u64 {
+    let tl = compute_timeline(p)
+    // A cut next to another one is that one.
+    let (a, b) = (from, std.num.min(to, tl.total_frames))
+    for t in tl.shots {
+        for edge in [t.start_frame, t.end_frame] {
+            if a != edge && edge + MIN_CLIP_FRAMES > a && a + MIN_CLIP_FRAMES > edge { a = edge }
+            if b != edge && edge + MIN_CLIP_FRAMES > b && b + MIN_CLIP_FRAMES > edge { b = edge }
+        }
+    }
+    if b <= a { return 0 }
+    for at in [a, b] {
+        let now = compute_timeline(p)
+        if shot_at_frame(now, at) is .Some(ix) && now.shots[ix].start_frame < at {
+            let id = p.shots[ix].id.clone()
+            let _ = split_clip(mut p, now, id, at)
+        }
+    }
+    let now = compute_timeline(p)
+    let left: Vec<Shot> = []
+    for i in 0..p.shots.len() { if now.shots[i].start_frame < a || now.shots[i].end_frame > b { left.push(p.shots[i].clone()) } }
+    p.shots = left
+
+    let ids: Vec<str> = []
+    for c in p.audio_clips { if c.track != "music" { ids.push(c.id.clone()) } }
+    for id in ids {
+        let .Some(ix) = find_audio_index(p, id) else { continue }
+        let (start, len) = audio_span(p, tl, ix)
+        let end = start + len
+        if end <= a { continue }
+        if start >= b { move_audio(mut p, ix, start - (b - a), tl.fps); continue }
+        // Too little left of it to hear is nothing.
+        let head = a >= start + MIN_CLIP_FRAMES
+        let tail = end >= b + MIN_CLIP_FRAMES
+        if p.audio_clips[ix].path.is_empty() || (!head && !tail) {
+            if start >= a && end <= b { let _ = p.audio_clips.try_remove(ix) }
+            else if start >= a { move_audio(mut p, ix, a, tl.fps) }
+            continue
+        }
+        if head && tail {
+            let fresh = split_clip(mut p, tl, id, b) ?? ""
+            if find_audio_index(p, fresh) is .Some(at) { move_audio(mut p, at, a, tl.fps) }
+            trim_audio_end(mut p, tl, ix, a)
+            p.audio_clips[ix].fade_out_ms = .Some(0)
+        } else if head {
+            trim_audio_end(mut p, tl, ix, a)
+        } else {
+            trim_audio_start(mut p, tl, ix, b)
+            move_audio(mut p, ix, a, tl.fps)
+        }
+    }
+    let layers: Vec<std.json.Value> = []
+    for l in p.layers { layers.append_cloned(cut_layer(l, frames_to_ms(a, tl.fps), frames_to_ms(b, tl.fps), tl.total_ms)) }
+    p.layers = layers
+    b - a
+}
+
+/// What was copied, with the place it had, so that it keeps its distances wherever it is pasted.
+pub struct Copied { pub shots: Vec<Shot> = [], pub sounds: Vec<AudioClip> = [], pub layers: Vec<std.json.Value> = [], pub from: u64 = 0 }
+
+pub fn Copied.is_empty(c: Copied) -> bool { c.shots.is_empty() && c.sounds.is_empty() && c.layers.is_empty() }
+
+pub fn copy_clips(p: Project, tl: TimelineSummary, ids: Vec<str>) -> Copied {
+    let out = Copied {}
+    let first: Option<u64> = .None
+    for id in ids {
+        if clip_span(p, tl, id) is .Some((start, _)) { first = .Some(if first is .Some(f) { std.num.min(f, start) } else { start }) }
+    }
+    out.from = first ?? 0
+    // In the order of the video, however they were picked.
+    for s in p.shots { if ids.contains(s.id) { out.shots.push(s.clone()) } }
+    for c in p.audio_clips { if ids.contains(c.id) { out.sounds.push(c.clone()) } }
+    for l in p.layers { if ids.contains(json_text(l, "id")) { out.layers.push(l.clone()) } }
+    out
+}
+
+/// Puts copies in, at a cut and at a frame. Returns their ids.
+pub fn paste_clips(mut p: Project, fps: u64, c: Copied, index: u64, at: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..c.shots.len() {
+        let s = c.shots[i].clone()
+        s.id = next_shot_id(p)
+        out.push(s.id.clone())
+        let _ = try p.shots.insert(std.num.min(index + i, p.shots.len()), move s)
+    }
+    for sound in c.sounds {
+        let s = sound.clone()
+        s.id = next_audio_id(p)
+        s.start_ms = frames_to_ms(pasted_at(s.start_ms, c.from, at, fps), fps)
+        out.push(s.id.clone())
+        p.audio_clips.push(move s)
+    }
+    for layer in c.layers {
+        let l = layer.clone()
+        let id = next_layer_id(p)
+        out.push(id.clone())
+        set_json_ms(mut l, "start_ms", frames_to_ms(pasted_at(mcp_arg_u64(l, "start_ms", 0), c.from, at, fps), fps))
+        set_json(mut l, "id", .Str { value: id })
+        p.layers.push(move l)
+    }
+    out
+}
+
+/// As far from the frame it is pasted at as it was from the first thing that was copied.
+priv fn pasted_at(ms: u64, from: u64, at: u64, fps: u64) -> u64 {
+    let f = ms_to_nearest_frame(ms, fps)
+    at + f - std.num.min(from, f)
+}
+
 /// Where a voice or music clip sits: (first frame, frames). One that has not been generated yet
 /// gets the length it will probably have, so there is something to see and move.
 pub fn audio_span(p: Project, tl: TimelineSummary, ix: u64) -> (u64, u64) {
@@ -142,6 +329,7 @@ pub fn split_clip(mut p: Project, tl: TimelineSummary, id: str, at: u64) -> Opti
         }
         return .Some(new_id)
     }
+    if find_layer_index(p, id) is .Some(ix) { return split_layer(mut p, tl, ix, at) }
     let .Some(ix) = find_audio_index(p, id) else { return .None }
     let (start, len) = audio_span(p, tl, ix)
     if p.audio_clips[ix].path.is_empty() || at < start + MIN_CLIP_FRAMES || at + MIN_CLIP_FRAMES > start + len { return .None }
@@ -173,6 +361,15 @@ pub fn duplicate_clip(mut p: Project, tl: TimelineSummary, id: str) -> Option<st
         let _ = try p.shots.insert(ix + 1, move twin)
         return .Some(new_id)
     }
+    if find_layer_index(p, id) is .Some(ix) {
+        let (start, len) = layer_span(p, tl, ix)
+        let twin = p.layers[ix].clone()
+        let new_id = next_layer_id(p)
+        set_json(mut twin, "id", .Str { value: new_id.clone() })
+        set_json_ms(mut twin, "start_ms", frames_to_ms(start + len, tl.fps))
+        let _ = try p.layers.insert(ix + 1, move twin)
+        return .Some(new_id)
+    }
     let .Some(ix) = find_audio_index(p, id) else { return .None }
     let (start, len) = audio_span(p, tl, ix)
     let twin = p.audio_clips[ix].clone()
@@ -186,6 +383,7 @@ pub fn duplicate_clip(mut p: Project, tl: TimelineSummary, id: str) -> Option<st
 pub fn remove_clip(mut p: Project, id: str) -> bool {
     if find_shot_index(p, id) is .Some(ix) { return p.shots.try_remove(ix).is_some() }
     if find_audio_index(p, id) is .Some(ix) { return p.audio_clips.try_remove(ix).is_some() }
+    if find_layer_index(p, id) is .Some(ix) { return p.layers.try_remove(ix).is_some() }
     false
 }
 
@@ -227,15 +425,21 @@ pub fn drop_index(tl: TimelineSummary, frame: u64) -> u64 {
 
 /// Frames worth lining up with: the start, every cut, the end, the edges of other sounds, the playhead.
 /// `cuts: false` leaves the cuts out, for trims that move them.
-pub fn snap_points(p: Project, tl: TimelineSummary, skip: str, playhead: u64, cuts: bool) -> Vec<u64> {
+pub fn snap_points(p: Project, tl: TimelineSummary, skip: Vec<str>, playhead: u64, cuts: bool) -> Vec<u64> {
     let out: Vec<u64> = [playhead]
     if cuts {
         out.push(0)
         for t in tl.shots { out.push(t.end_frame) }
     }
     for ix in 0..p.audio_clips.len() {
-        if p.audio_clips[ix].id == skip { continue }
+        if skip.contains(p.audio_clips[ix].id) { continue }
         let (start, len) = audio_span(p, tl, ix)
+        out.push(start)
+        out.push(start + len)
+    }
+    for ix in 0..p.layers.len() {
+        if skip.contains(json_text(p.layers[ix], "id")) { continue }
+        let (start, len) = layer_span(p, tl, ix)
         out.push(start)
         out.push(start + len)
     }
@@ -468,8 +672,51 @@ test "reorder, duplicate, remove and drop" {
     assert remove_clip(mut p, "shot-02") && !remove_clip(mut p, "shot-02")
     let tl = compute_timeline(edit_fixture())
     assert drop_index(tl, 0) == 0 && drop_index(tl, 31) == 1 && drop_index(tl, 80) == 2 && drop_index(tl, 999) == 3
-    assert nearest_snap(snap_points(edit_fixture(), tl, "", 7, true), 58, 5) == .Some(60)
+    assert nearest_snap(snap_points(edit_fixture(), tl, [], 7, true), 58, 5) == .Some(60)
     assert nearest_snap([10, 20], 15, 4) == .None
+}
+
+test "several clips move, copy and paste together" {
+    let p = edit_fixture()
+    p.layers = [std.json.Value.parse(r#"{"id":"layer-01","type":"text","start_ms":1000,"duration_ms":1000}"#) ?? .Null]
+    let tl = compute_timeline(p)
+    move_shots(mut p, ["shot-01", "shot-03"], 2)
+    assert p.shots.map(|s| s.id.clone()) == ["shot-02", "shot-01", "shot-03"]
+    // The music starts half a second in, so both stop there.
+    move_together(mut p, tl, ["audio-01", "layer-01"], -30)
+    assert p.audio_clips[0].start_ms == 0 && layer_span(p, tl, 0) == (15, 30)
+    let got = copy_clips(p, tl, ["layer-01", "audio-01", "shot-03", "shot-02"])
+    assert got.from == 0 && got.shots.map(|s| s.id.clone()) == ["shot-02", "shot-03"]
+    let ids = paste_clips(mut p, 30, got, 1, 60)
+    assert ids.len() == 4 && p.shots.map(|s| s.name.clone()) == ["B", "B", "C", "A", "C"] && p.audio_clips[1].start_ms == 2000 && layer_span(p, tl, 1) == (75, 30)
+    // Slipping moves what is seen, not where.
+    slip_clip(mut p, tl, "audio-01", 999)
+    assert p.audio_clips[0].trim_in_ms == 3000 && p.audio_clips[0].duration_ms == 3000
+}
+
+test "time taken out of the video goes from everything but the music" {
+    let p = edit_fixture()
+    p.audio_clips.push(AudioClip { id: "audio-02", track: "voice", path: "/v.wav", start_ms: 0, duration_ms: 4000, source_ms: 4000 })
+    p.audio_clips.push(AudioClip { id: "audio-03", track: "effect", path: "/e.wav", start_ms: 3000, duration_ms: 500, source_ms: 500 })
+    p.layers = [std.json.Value.parse(r#"{"id":"layer-01","type":"text","start_ms":1000,"duration_ms":3000}"#) ?? .Null]
+    // From the middle of the first clip into the second.
+    assert cut_time(mut p, 30, 75) == 45
+    let tl = compute_timeline(p)
+    assert tl.total_frames == 90 && tl.shots.map(|t| t.frames) == [30u64, 15, 45]
+    let spans: Vec<(str, u64, u64)> = []
+    for i in 0..p.audio_clips.len() { let (a, n) = audio_span(p, tl, i); spans.push((p.audio_clips[i].track.clone(), a, n)) }
+    assert spans == [("music", 15, 90), ("voice", 0, 30), ("voice", 30, 45), ("effect", 45, 15)]
+    assert trim_ms_to_frame(p.audio_clips[2].trim_in_ms, 30) == 75 && layer_span(p, tl, 0) == (30, 45)
+    // A cut within a frame of another one is that one.
+    assert cut_time(mut p, 29, 45) == 15 && p.shots.len() == 2
+    assert cut_time(mut p, 40, 40) == 0
+
+    let q = edit_fixture()
+    q.audio_clips.push(AudioClip { id: "audio-02", track: "voice", path: "/v.wav", start_ms: 2500, duration_ms: 1000, source_ms: 1000 })
+    let was = compute_timeline(q)
+    assert remove_clip(mut q, "shot-01")
+    close_gap(mut q, was, 0, 60)
+    assert q.audio_clips[1].start_ms == 500 && q.audio_clips[0].start_ms == 500
 }
 
 test "undo keeps finished footage and folds typing into one step" {

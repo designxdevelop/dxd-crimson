@@ -636,12 +636,16 @@ static void draw_wave(CGContextRef c, NSDictionary *it, CGRect r, NSString *path
     if (!p.length) return;
     const uint8_t *b = p.bytes;
     double in_ms = [it[@"in_ms"] doubleValue], gain = [it[@"gain"] doubleValue], half = r.size.height / 2 - 2;
+    double in = [it[@"fade_in"] doubleValue], out = [it[@"fade_out"] doubleValue];
     fill_rgb(c, [it[@"ink"] unsignedIntValue], 1.0);
     for (CGFloat x = MAX(0, -floor(r.origin.x / 2) * 2); x < r.size.width && r.origin.x + x < view_w; x += 2) {
         int64_t a = (int64_t)((in_ms + x / px_ms) / 10), z = MAX(a + 1, (int64_t)((in_ms + (x + 2) / px_ms) / 10));
         int top = 0;
         for (int64_t i = MAX(0, a); i < z && i < (int64_t)p.length; i++) top = MAX(top, b[i]);
-        CGFloat h = MAX(0.5, half * MIN(1.0, sqrt(top / 255.0) * gain)); // square root: quiet speech stays visible
+        CGFloat h = half * MIN(1.0, sqrt(top / 255.0) * gain); // square root: quiet speech stays visible
+        if (in > 0) h *= MIN(1.0, x / in);
+        if (out > 0) h *= MIN(1.0, (r.size.width - x) / out);
+        h = MAX(0.5, h);
         CGContextFillRect(c, CGRectMake(r.origin.x + x, CGRectGetMidY(r) - h, 1.25, h * 2));
     }
 }
