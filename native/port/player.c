@@ -12,7 +12,9 @@ extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods,
 extern uint64_t blood_ui_clear_external_texture(uint64_t host, uint64_t slot);
 extern uint64_t blood_ui_upload_external_pixels(uint64_t host, uint64_t slot, const uint8_t *pixels, uint64_t n, uint64_t w, uint64_t h, uint64_t row_bytes, uint64_t order);
 #else
+#include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <unistd.h>
 extern uint64_t blood_linux_image(uint64_t host, uint64_t image, const uint8_t *rgba, uint64_t n, uint64_t w, uint64_t h);
 #endif
@@ -22,6 +24,7 @@ extern uint64_t blood_linux_image(uint64_t host, uint64_t image, const uint8_t *
 #define ENDED (1uLL << 33)
 #define MEDIA (1uLL << 34)
 #define REPLY (1uLL << 39)
+#define QUIT (1uLL << 40)
 
 enum { MOVING = 1280, STILL = 1920, REST = 100 }; // the longest side of a picture, and the ms until the good one
 typedef struct { atomic_int refs; Doc doc; const J *clips, *layers; int w, h; double fps; int64_t frames; Mix *mix; } Edit;
@@ -39,7 +42,7 @@ static unsigned g_serial;        // counts loads and seeks
 static bool g_blank, g_ended, g_fade_in, g_fade_out; // blank: a new edit, and nobody has said yet where to look
 static struct { unsigned serial; int64_t frame; } g_shown = { .frame = -1 };
 static Shot g_ready;             // for the window to take
-static atomic_bool g_media;
+static atomic_bool g_media, g_quit;
 
 static void drop(Edit *e) {
     if (!e || atomic_fetch_sub(&e->refs, 1) != 1) return;
@@ -65,6 +68,21 @@ static int g_pipe[2] = { -1, -1 };
 void poke(void) { if (g_pipe[1] >= 0) (void)!write(g_pipe[1], "", 1); } // a full pipe already wakes the reader
 static uint64_t begin_poking(void) { return g_pipe[0] >= 0 || pipe2(g_pipe, O_NONBLOCK | O_CLOEXEC) == 0 ? (uint64_t)g_pipe[0] : 0; }
 static void take_pokes(void) { char some[256]; while (read(g_pipe[0], some, sizeof some) > 0) {} }
+
+// The end of a session, `kill` or Ctrl-C: the window closes as if by its button, so it saves first. Each signal is caught
+// only once: a second one ends an editor that hangs, or that stays open because it cannot save.
+static void close_soon(int sig) {
+    int e = errno;
+    if (g_pipe[1] < 0) raise(sig); // no window yet, and nothing to save
+    atomic_store(&g_quit, true);
+    poke();
+    errno = e;
+}
+void hear_signals(void) {
+    struct sigaction was, now = { .sa_handler = close_soon, .sa_flags = SA_RESETHAND | SA_RESTART };
+    for (const int *s = (int[]){ SIGTERM, SIGINT, SIGHUP, 0 }; *s; s++)
+        if (sigaction(*s, NULL, &was) == 0 && was.sa_handler != SIG_IGN) sigaction(*s, &now, NULL); // nohup has turned one off
+}
 bool show_pixels(int slot, const uint8_t *rgba, int w, int h) {
     return blood_linux_image(g_host, 0x80000000u | (unsigned)slot, rgba, (uint64_t)w * (uint64_t)h * 4, (uint64_t)w, (uint64_t)h) != 0;
 }
@@ -401,6 +419,7 @@ uint64_t crimson_av_pull(void) {
     free(s.px);
     if (atomic_exchange(&g_media, false)) flags |= MEDIA;
     if (answered()) flags |= REPLY;
+    if (atomic_exchange(&g_quit, false)) flags |= QUIT;
     return flags | frame;
 }
 

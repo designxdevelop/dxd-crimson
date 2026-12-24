@@ -196,6 +196,7 @@ void poke(void);       // wakes the window, which then asks crimson_av_pull what
 void poke_media(void); // the same, and the timeline has more to show
 void answer(char *json); // for src/panels.blood to read; takes the text
 bool answered(void);
+void hear_signals(void); // Linux: from now on a signal closes the window, as its button does
 void desk_open(void);
 enum { SOUND_RATE = 48000 };
 /// The sounds of an edit. Files are read in the background; until one is there it stays silent.

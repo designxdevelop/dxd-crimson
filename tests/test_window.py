@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Sits in front of Crimson's window on Linux, on a display of its own, with a keyboard: a new size while nobody touches it, and
-the picture, the clock and a split after a pause. Needs Xvfb, xdotool, ImageMagick and ffmpeg:
+"""Sits in front of Crimson's window on Linux, on a display of its own, with a keyboard: a new size while nobody touches it, the
+picture, the clock and a split after a pause, and what is left when it ends. Needs Xvfb, xdotool, ImageMagick and ffmpeg:
 
     python3 tests/test_window.py [program] [folder for the pictures]
 """
@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import random
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -34,14 +35,14 @@ def make_film(path):
 
 
 class Window:
-    def __init__(self, home, project):
-        env = {**os.environ, "HOME": str(home), "CRIMSON_HOME": str(home)}
+    def __init__(self, home, project, wait=6, **more):
+        env = {**os.environ, "HOME": str(home), "CRIMSON_HOME": str(home), **more}
         self.log = open(OUT / "app.log", "w")
         self.app = subprocess.Popen([PROGRAM, "app", project], env=env, stdout=self.log, stderr=self.log)
         self.id = run("xdotool", "search", "--sync", "--onlyvisible", "--pid", str(self.app.pid)).split()[-1].decode()
         run("xdotool", "mousemove", "5", "5", "windowfocus", "--sync", self.id)
         self.file = home / "projects" / project / "project.json"
-        time.sleep(6)  # it looks for its tools, and draws the filmstrip
+        time.sleep(wait)  # it looks for its tools, and draws the filmstrip
 
     def keys(self, *names):
         run("xdotool", "key", "--delay", "1", *names)
@@ -106,6 +107,41 @@ def check_pauses(win):
     print("After a pause: the picture is the one where the split falls,", win.cuts())
 
 
+def check_signal(win):
+    """The end of a session closes the window as its button does. What was changed a moment before is saved."""
+    before = win.cuts()
+    win.keys(*["Right"] * 20)
+    time.sleep(.5)
+    win.keys("s")
+    time.sleep(.05)
+    win.app.terminate()
+    assert win.app.wait(10) == 0 and len(win.cuts()) == len(before) + 1, f"it ended with {win.app.returncode}, the cuts are at {win.cuts()}"
+    print("SIGTERM right after a split: the split is saved")
+
+
+def check_leftovers(home):
+    """Whatever a job of the editor has started ends with the editor, also when that is killed. Here the job looks for tools,
+    and one of them takes its time."""
+    tool = home / "ba"
+    tool.write_text("#!/bin/sh\nsleep 8.25 &\nwait\n")
+    tool.chmod(0o755)
+
+    def running():
+        return subprocess.run(["pgrep", "-fx", "sleep 8.25"], stdout=subprocess.PIPE).stdout.split()
+
+    for how in (signal.SIGTERM, signal.SIGKILL):
+        win = Window(home, "film", 0, BAKU_BIN=str(tool))
+        until = time.time() + 8
+        while not running() and time.time() < until:
+            time.sleep(.05)
+        assert running(), "the job never came to that tool"
+        win.app.send_signal(how)
+        win.app.wait(10)
+        time.sleep(.5)
+        assert not running(), f"{how.name}: a tool goes on without the editor"
+    print("Nothing goes on without the editor")
+
+
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
     os.environ["DISPLAY"] = ":93"
@@ -128,6 +164,8 @@ def main():
             assert win.picture(win.look("start")) == 0, "the viewer does not show the film"
             check_sizes(win)
             check_pauses(win)
+            check_signal(win)
+            check_leftovers(home)
         finally:
             if win:
                 win.app.kill()

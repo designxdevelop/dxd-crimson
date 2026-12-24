@@ -13,6 +13,8 @@
 #include <shobjidl.h>
 #else
 #include <dlfcn.h>
+#include <signal.h>
+#include <sys/prctl.h>
 #include <unistd.h>
 #include <wayland-client.h>
 #include <xcb/xcb.h>
@@ -182,6 +184,7 @@ static void say_so(const Wish *w) {
 }
 
 uint64_t crimson_av_prepare(void) { return 0; }
+uint64_t crimson_av_belong(void) { return 0; } // the runtime's job object sees to it
 
 #else
 
@@ -430,6 +433,7 @@ static void lose_global(void *found, struct wl_registry *r, uint32_t name) { (vo
 
 /// Before the window opens. crimson_av_open puts things back, for the programs that the editor starts.
 uint64_t crimson_av_prepare(void) {
+    hear_signals();
     char *x = env("DISPLAY"), *wayland = env("WAYLAND_DISPLAY");
     struct wl_display *d = x && wayland ? wl_display_connect(NULL) : NULL;
     if (d) {
@@ -448,6 +452,30 @@ uint64_t crimson_av_prepare(void) {
     free(x);
     free(wayland);
     return 0;
+}
+
+// A program with a time limit leads a process group of its own, so that the limit ends all it has started. Whoever ends only the
+// job's group leaves it running: a Blender for hours. The system lists what the job's own thread has started.
+static char g_started[48];
+static void end_all(int sig) {
+    (void)sig;
+    char list[2048];
+    int f = open(g_started, O_RDONLY | O_CLOEXEC);
+    ssize_t n = f >= 0 ? read(f, list, sizeof list) : 0;
+    pid_t pid = 0;
+    for (ssize_t i = 0; i < n; i++) {
+        if (list[i] >= '0' && list[i] <= '9') pid = pid * 10 + list[i] - '0';
+        else if (pid > 0) kill(-pid, SIGKILL), pid = 0;
+    }
+    kill(0, SIGKILL);
+}
+/// A job that is stopped ends with everything it has started, and so does one whose editor has ended, however it did. (The system
+/// goes by the thread that started the job. That is the window's, which is there as long as the editor.)
+uint64_t crimson_av_belong(void) {
+    if (getpgrp() != getpid()) return 0; // somebody runs it by hand, among other programs
+    snprintf(g_started, sizeof g_started, "/proc/self/task/%d/children", (int)getpid());
+    signal(SIGTERM, end_all);
+    return prctl(PR_SET_PDEATHSIG, SIGTERM) == 0;
 }
 
 #endif
