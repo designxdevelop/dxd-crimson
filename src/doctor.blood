@@ -37,54 +37,20 @@ pub fn run_cmd(program: str, args: [str], cwd: str, timeout_s: u64) -> std.sys.O
     }
 }
 
-pub fn find_binary(candidates: Vec<str>) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
-    for c in candidates {
-        if c.starts_with("/") {
-            let ok = try { std.sys.Fs.exists(c)? } catch { std.sys.IoError { .. } => false }
-            if ok {
-                return .Some(c.clone())
-            }
-        } else {
-            let out: Option<std.sys.Output> = try {
-                .Some(run_cmd("/usr/bin/which", [c.clone()], "", 5)?)
-            } catch {
-                CrimsonError { .. } => .None,
-            }
-            if out is .Some(o) {
-                if exit_code_of(o.status) == 0 {
-                    let found = first_line(o.stdout)
-                    if !found.is_empty() {
-                        return .Some(found)
-                    }
-                }
-            }
-        }
-    }
-    .None
-}
-
 pub fn resolve_ba_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let candidates: Vec<str> = []
     if std.sys.Env.var("BAKU_BIN") is .Some(v) {
         if !v.is_empty() { candidates.push(v) }
     }
-    if std.sys.Env.var("HOME") is .Some(home) {
-        candidates.push(std.path.join(home, ".local/bin/ba"))
-    }
+    candidates.push("${home_dir()}/.local/bin/ba")
     candidates.push("/opt/homebrew/bin/ba")
     candidates.push("ba")
     find_binary(candidates)
 }
 
 pub fn resolve_blood_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let candidates: Vec<str> = []
-    if std.sys.Env.var("HOME") is .Some(home) {
-        candidates.push(std.path.join(home, ".blood/bin/blood"))
-        candidates.push(std.path.join(home, ".local/bin/blood"))
-    }
-    candidates.push("/opt/homebrew/bin/blood")
-    candidates.push("blood")
-    find_binary(candidates)
+    let home = home_dir()
+    find_binary(["$home/.blood/bin/blood", "$home/.local/bin/blood", "/opt/homebrew/bin/blood", "blood"])
 }
 
 pub fn resolve_blender_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
@@ -94,7 +60,9 @@ pub fn resolve_blender_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs, std
     }
     candidates.push("/opt/homebrew/bin/blender")
     candidates.push("/Applications/Blender.app/Contents/MacOS/Blender")
+    if std.os.target() is .Windows { candidates.append_cloned(installed("Blender Foundation", "blender.exe")) }
     candidates.push("blender")
+    candidates.push("/var/lib/flatpak/exports/bin/org.blender.Blender")
     find_binary(candidates)
 }
 
@@ -103,18 +71,18 @@ pub fn resolve_opencode_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs, st
     if std.sys.Env.var("OPENCODE_BIN") is .Some(v) {
         if !v.is_empty() { candidates.push(v) }
     }
-    candidates.push("/opt/homebrew/bin/opencode")
-    if std.sys.Env.var("HOME") is .Some(home) {
-        candidates.push(std.path.join(home, ".local/bin/opencode"))
-        candidates.push(std.path.join(home, ".opencode/bin/opencode"))
-    }
-    candidates.push("opencode")
+    let home = home_dir()
+    candidates.append_cloned(["/opt/homebrew/bin/opencode", "$home/.local/bin/opencode", "$home/.opencode/bin/opencode", "opencode"])
+    // What npm puts on the PATH there is a script.
+    if std.os.target() is .Windows { candidates.push("$home/AppData/Roaming/npm/node_modules/opencode-ai/node_modules/opencode-windows-x64/bin/opencode.exe") }
     if find_binary(candidates) is .Some(found) {
         return .Some(found)
     }
-    // Fallback when launched from macOS Dock/Finder (minimal PATH, nvm shims live in login shell)
+    if std.os.target() is .Windows { return .None }
+    // Started from the Dock or a menu, the PATH is short: nvm and others add theirs in the shell.
+    let shell = if std.os.target() is .MacOs { "/bin/zsh" } else { std.sys.Env.var("SHELL") ?? "/bin/sh" }
     let out: Option<std.sys.Output> = try {
-        .Some(run_cmd("/bin/zsh", ["-lc", "command -v opencode"], "", 5)?)
+        .Some(run_cmd(shell, ["-lc", "command -v opencode"], "", 5)?)
     } catch {
         CrimsonError { .. } => .None,
     }
@@ -137,7 +105,20 @@ pub fn resolve_ffmpeg_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.
     candidates.push("/opt/homebrew/bin/ffmpeg")
     candidates.push("/usr/local/bin/ffmpeg")
     candidates.push("ffmpeg")
+    // Not on the PATH of what already ran when winget installed it.
+    if std.os.target() is .Windows { candidates.push("${home_dir()}/AppData/Local/Microsoft/WinGet/Links/ffmpeg.exe") }
     find_binary(candidates)
+}
+
+/// ffprobe comes with ffmpeg.
+pub fn ffprobe_beside(ffmpeg: str) -> str {
+    std.path.join(std.path.parent(ffmpeg) ?? "", if std.os.target() is .Windows { "ffprobe.exe" } else { "ffprobe" })
+}
+
+/// ffmpeg, or how to get it.
+pub fn need_ffmpeg() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    let .Some(ffmpeg) = resolve_ffmpeg_bin() else { fail crimson_err("missing_ffmpeg", "ffmpeg is not installed. Get it with: ${get_with("ffmpeg")}") }
+    ffmpeg
 }
 
 pub fn resolve_python_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
@@ -223,12 +204,14 @@ pub fn provider_key(id: str) -> Option<str> needs { std.sys.Env, std.sys.Process
             if !key.is_empty() { return if is_provider_key(key) { .Some(key) } else { .None } }
         }
     }
-    // The CLI and the app share the same per-provider macOS Keychain entries.
-    let out = try {
-        run_cmd("/usr/bin/security", ["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", account, "-w"], "", 20)?
-    } catch { CrimsonError { .. } => return .None }
-    if exit_code_of(out.status) != 0 { return .None }
-    let key = out.stdout.trim()
+    // The CLI and the app share the same key per provider.
+    let key = if std.os.target() is .MacOs {
+        let out = try {
+            run_cmd("/usr/bin/security", ["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", account, "-w"], "", 20)?
+        } catch { CrimsonError { .. } => return .None }
+        if exit_code_of(out.status) != 0 { return .None }
+        out.stdout.trim()
+    } else { saved_secret(account) }
     if is_provider_key(key) { .Some(key) } else { .None }
 }
 
@@ -257,7 +240,7 @@ pub fn provider_statuses() -> Vec<ProviderStatus> needs { std.sys.Env, std.sys.P
     }
     statuses.push(ProviderStatus {
         id: "local_3d",
-        name: "Websites, titles and 3D on this Mac",
+        name: "Websites, titles and 3D on ${this_computer()}",
         status: "ready",
         notes: "Free, no key needed",
     })

@@ -166,9 +166,9 @@ def main():
         path.chmod(0o700)
         providers = work / "src/providers.blood"
         src = providers.read_text()
-        if src.count('std.sys.command("/usr/bin/curl")') != 1:
+        if src.count("std.sys.command(curl_bin())") != 1:
             raise RuntimeError("Provider command changed. No test will be run until the mock is updated.")
-        providers.write_text(src.replace('"/usr/bin/curl"', json.dumps(str(path))))
+        providers.write_text(src.replace("curl_bin()", json.dumps(str(path))))
         doctor = work / "src/doctor.blood"
         doctor.write_text(doctor.read_text().replace('"/usr/bin/security"', '"/usr/bin/false"'))
         (work / "src/zen_video_fixture_tests.blood").write_text(TEST.replace("__DIR__", json.dumps(str(work))))

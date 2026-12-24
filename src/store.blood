@@ -1,13 +1,13 @@
 namespace dxd_crimson
 
-/// Where the videos live: `$CRIMSON_HOME`, or `~/Movies/Crimson` for the installed app and its command line
-/// (and for anything started from `/`, as some MCP clients do), or `./.crimson`.
+/// Where the videos live: `$CRIMSON_HOME`, or `~/Movies/Crimson` (`~/Videos/Crimson` off the Mac) for the installed
+/// app and its command line (and for anything started from `/`, as some MCP clients do), or `./.crimson`.
 pub fn resolve_workspace_root() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let chosen = std.sys.Env.var("CRIMSON_HOME") ?? ""
-    if !chosen.is_empty() { return chosen }
-    let cwd = try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => "/" }
-    let home = std.sys.Env.var("HOME") ?? ""
-    if (app_bundle().is_some() || cwd == "/") && !home.is_empty() { return std.path.join(home, "Movies/Crimson") }
+    if !chosen.is_empty() { return slashes(chosen) }
+    let cwd = slashes(try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => "/" })
+    let nowhere = std.path.is_root_in(std.path.host_flavor(), cwd) || std.text.lower(cwd).ends_with("/windows/system32")
+    if (app_bundle().is_some() || nowhere) && !home_dir().is_empty() { return std.path.join(videos_dir(), "Crimson") }
     std.path.join(cwd, ".crimson")
 }
 
@@ -17,18 +17,18 @@ pub fn resolve_repo_root() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Proce
     let env_root = std.sys.Env.var("CRIMSON_ROOT")
     if env_root is .Some(r) {
         if !r.is_empty() {
-            return r
+            return slashes(r)
         }
     }
     // Before the current folder, which may be a checkout of another version.
     if app_bundle() is .Some(app) { return std.path.join(app, "Contents/Resources") }
-    let cwd = try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => "." }
+    let cwd = slashes(try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => "." })
     let cwd_bridges = std.path.join(cwd, "bridges")
     let has_cwd = try { std.sys.Fs.exists(cwd_bridges)? } catch { std.sys.IoError { .. } => false }
     if has_cwd {
         return cwd
     }
-    let self_exe = std.sys.Process.self_path() ?? ""
+    let self_exe = slashes(std.sys.Process.self_path() ?? "")
     if !self_exe.is_empty() {
         let p1 = std.path.parent(self_exe) ?? ""
         if !p1.is_empty() {
@@ -406,22 +406,26 @@ pub fn copy_project(root: str, id: str, aspect: str) -> Project needs { std.sys.
     copy_media(move from, project_dir(root, id)?, root, new_id, name, aspect)?
 }
 
+/// Clones where the disk can (APFS, Btrfs, XFS). Links are copied as links, not followed.
+priv fn copy_tree(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(to)?
+    for entry in std.sys.Fs.list(from)? {
+        let (a, b) = ("$from/${entry.name}", "$to/${entry.name}")
+        if entry.kind == .Dir { copy_tree(a, b)? }
+        else if entry.kind == .Symlink { std.sys.Fs.symlink(std.sys.Fs.read_link(a)?, b)? }
+        else if entry.kind == .File { let _ = std.sys.Fs.copy_file_with(a, b, std.sys.CopyOptions {})? }
+    }
+}
+
 priv fn copy_media(move p: Project, source: str, root: str, new_id: str, name: str, aspect: str) -> Project needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
     ensure_project_dirs(root, new_id)?
     let dest = project_dir(root, new_id)?
-    // Clone on APFS when possible. Do not follow symbolic links or copy
-    // delivery history. A legacy project can be missing an unused bucket.
-    let args: Vec<str> = ["-cRP"]
-    for path in ["$source/assets", "$source/renders"] {
-        if (try std.sys.Fs.stat(path)) is .Ok(info) {
-            if info.kind != .Dir { fail crimson_err("copy_failed", "Expected a media directory at $path.") }
-            args.push(path.clone())
+    // Do not copy delivery history. A legacy project can be missing an unused bucket.
+    for name in ["assets", "renders"] {
+        if (try std.sys.Fs.stat("$source/$name")) is .Ok(info) {
+            if info.kind != .Dir { fail crimson_err("copy_failed", "Expected a media directory at $source/$name.") }
+            try { copy_tree("$source/$name", "$dest/$name")? } catch { e => fail crimson_err("copy_failed", "The video could not be copied: $e") }
         }
-    }
-    if args.len() > 1 {
-        args.push("$dest/")
-        let out = run_cmd("/bin/cp", args, "", 300)?
-        if exit_code_of(out.status) != 0 { fail crimson_err("copy_failed", "The video could not be copied: ${out.stderr.trim()}") }
     }
     p.exports = Exports {}
     relocate_project(mut p, source, dest)?
