@@ -1,0 +1,240 @@
+namespace dxd_crimson
+
+// The panel that shows what is said, like a text in a book. A click goes there, a drag selects, Delete cuts the
+// video. It listens by itself when it is opened, and again when something new is talking.
+
+/// Everything the panel remembers.
+pub struct WordsPane {
+    /// The files that were listened to, or are right now.
+    pub files: Vec<str> = [],
+    pub heard: Vec<Heard> = [],
+    pub said: Vec<Said> = [],
+    pub error: str = "",
+    /// The first and the last word that are selected, in the order they were clicked.
+    pub picked: Option<(u64, u64)> = .None,
+    pub holding: bool = false,
+    pub down: f32 = 0.0,
+    /// Where every word stands, and the words a time stands in front of.
+    pub spots: Vec<ui.Rect> = [],
+    pub starts: Vec<u64> = [],
+    pub laid: bool = false,
+    /// How wide words are.
+    pub widths: Map<str, f32>,
+    /// The revision of the project it belongs to, and the word that is being said.
+    pub rev: u64 = 0,
+    pub now: Option<u64> = .None,
+}
+
+@derive(Eq, Copy)
+pub enum WordAct {
+    Down { x: f32, y: f32, shift: bool }, Over { x: f32, y: f32 }, Up, Roll(f32),
+    /// Every "um", or every long pause.
+    Clean(SaidKind), Captions, Listen,
+}
+
+pub const WORDS_FONT: f32 = 14.5
+pub const WORDS_LINE: f32 = 25.0
+/// Room for the times on the left.
+pub const WORDS_LEFT: f32 = 58.0
+priv const WORDS_RIGHT: f32 = 306.0
+pub const WORDS_HEAD: f32 = 52.0
+pub const WORDS_FOOT: f32 = 104.0
+
+pub fn new_words() -> WordsPane { WordsPane { widths: Map.new<str, f32>() } }
+
+pub fn Studio.listening(s: Studio) -> bool { s.jobs.any(|j| j.kind == "words" && j.project == s.p.id) }
+
+/// How much of the text shows.
+pub fn Studio.words_room(s: Studio) -> f32 { std.f32.max(WORDS_LINE, s.h - TOP_H - timeline_h(s) - 2.0 - WORDS_HEAD - WORDS_FOOT) }
+
+pub fn Studio.words_tall(s: Studio) -> f32 { if s.words.spots.is_empty() { 0.0 } else { s.words.spots[s.words.spots.len() - 1].y + WORDS_LINE + 14.0 } }
+
+/// The selected words, first and last.
+pub fn Studio.words_picked(s: Studio) -> Option<(u64, u64)> {
+    let .Some((a, b)) = s.words.picked else { return .None }
+    if !(s.panel is .Words) || std.num.max(a, b) >= s.words.said.len() { return .None }
+    .Some((std.num.min(a, b), std.num.max(a, b)))
+}
+
+/// The word under the pointer, or the nearest one in its line. None below the text.
+pub fn Studio.word_at(s: Studio, x: f32, y: f32) -> Option<u64> {
+    let best: Option<u64> = .None
+    let far: f32 = 0.0
+    let at = y + s.words.down
+    for i in 0..s.words.spots.len() {
+        let r = s.words.spots[i]
+        if at < r.y || at >= r.y + WORDS_LINE { continue }
+        let away = if x < r.x { r.x - x } else if x > r.x + r.w { x - r.x - r.w } else { 0.0 }
+        if best.is_none() || away < far { best = .Some(i); far = away }
+    }
+    best
+}
+
+/// What is needed to have the text of the project as it is now. True when somebody has to listen first.
+pub fn keep_words(mut s: Studio) -> bool needs { std.sys.Fs } {
+    if s.home || !(s.panel is .Words) { return false }
+    let listen = false
+    if s.words.rev != s.rev {
+        s.words.rev = s.rev
+        let files = talking_files(s.p)
+        if files != s.words.files && !s.listening() {
+            s.words.files = files
+            s.words.error = ""
+            let (heard, all) = read_heard(s.root, s.p, "")
+            s.words.heard = heard
+            listen = !all
+        }
+        let said = transcript(s.p, s.words.heard)
+        if said != s.words.said {
+            if said.len() != s.words.said.len() { s.words.picked = .None }
+            s.words.said = said
+            s.words.laid = false
+        }
+    }
+    // The word that is being said stays in sight.
+    let now = s.words.said.find_index(|w| s.head >= w.from && s.head < w.to)
+    if now != s.words.now {
+        s.words.now = now
+        if now is .Some(ix) && !s.words.holding && ix < s.words.spots.len() {
+            let (y, room) = (s.words.spots[ix].y, s.words_room())
+            if y < s.words.down || y + WORDS_LINE * 2.0 > s.words.down + room { roll_words(mut s, y - room / 3.0 - s.words.down) }
+        }
+    }
+    listen
+}
+
+priv fn roll_words(mut s: Studio, by: f32) { s.words.down = std.f32.clamp(s.words.down + by, 0.0, std.f32.max(0.0, s.words_tall() - s.words_room())) }
+
+/// Puts every word in its line. A pause, another clip and a long stretch of sentences begin a paragraph.
+pub fn lay_words(mut s: Studio) {
+    s.words.laid = true
+    s.words.spots = []
+    s.words.starts = []
+    let (x, y) = (WORDS_LEFT, 4.0f32)
+    let letters: u64 = 0
+    for i in 0..s.words.said.len() {
+        let w = s.words.said[i].clone()
+        let before = if i > 0 { Option<Said>.Some(s.words.said[i - 1].clone()) } else { Option<Said>.None }
+        let fresh = match before {
+            .None => true,
+            .Some(b) => b.kind is .Pause || (b.clip != w.clip && !(w.kind is .Pause)) || (letters > 220 && (b.text.ends_with(".") || b.text.ends_with("?") || b.text.ends_with("!"))),
+        }
+        let wide = s.words.widths.get_cloned(w.text) ?? (w.text.len().to_f32() * 7.2)
+        if w.kind is .Pause { wide += 14.0 }
+        if fresh {
+            if i > 0 { y += WORDS_LINE + 10.0 }
+            x = WORDS_LEFT
+            letters = 0
+            s.words.starts.push(i)
+        } else if x + wide > WORDS_RIGHT {
+            y += WORDS_LINE
+            x = WORDS_LEFT
+        }
+        s.words.spots.push(ui.Rect { x, y, w: wide, h: WORDS_LINE })
+        x += wide + 3.4
+        letters += w.text.len() + 1
+    }
+    roll_words(mut s, 0.0)
+}
+
+/// Asks how wide the words are that nobody has asked about, and lays them out.
+pub fn measure_words(mut s: Studio, mut sh: ui.Window) needs { ui.WindowHost } {
+    if s.words.laid { return }
+    for w in s.words.said { if s.words.widths.get_cloned(w.text).is_none() { let _ = s.words.widths.insert(w.text.clone(), sh.measure_text(w.text, WORDS_FONT, 0u8, "") + 1.0) } }
+    lay_words(mut s)
+}
+
+pub fn word_act(mut s: Studio, a: WordAct) needs { std.sys.Clock } {
+    match a {
+        .Down { x, y, shift } => {
+            let at = s.word_at(x, y)
+            let first = if shift && s.words.picked is .Some((a, _)) { Option<u64>.Some(a) } else { at }
+            select(mut s, "")
+            s.words.picked = .None
+            let .Some(at) = at else { return }
+            s.words.picked = .Some((first ?? at, at))
+            s.words.holding = true
+            go(mut s, s.words.said[at].from)
+        },
+        .Over { x, y } => if s.words.holding && s.words.picked is .Some((a, _)) && s.word_at(x, y) is .Some(at) { s.words.picked = .Some((a, at)) },
+        .Up => { s.words.holding = false },
+        .Roll(by) => roll_words(mut s, by),
+        .Listen => { s.words.files = []; s.words.rev = 0 },
+        .Clean(kind) => {
+            if s.locked() { return }
+            let was = s.p.clone()
+            let said = s.words.said.clone()
+            let n = cut_all_said(mut s.p, said, kind)
+            if n == 0 { return }
+            s.hist.mark(was, "", "")
+            touched(mut s)
+            go(mut s, s.head)
+            let gone = seconds_text(frames_to_ms(compute_timeline(was).total_frames - s.tl.total_frames, s.tl.fps))
+            say(mut s, if kind is .Filler { "Took out $n, the video is $gone seconds shorter" } else { "Shortened $n ${if n == 1 { "pause" } else { "pauses" }}, the video is $gone seconds shorter" }, false)
+        },
+        .Captions => {
+            if s.locked() { return }
+            let next = s.p.clone()
+            match (try add_word_captions(mut next, s.words.said)) {
+                .Ok(_) => {
+                    s.hist.mark(s.p, s.sel, "")
+                    s.p = next
+                    touched(mut s)
+                    say(mut s, "The captions are on top of the video. Change how they look in Motion.", false)
+                },
+                .Err(e) => say(mut s, e.message, true),
+            }
+        },
+    }
+}
+
+/// Cuts the selected words out of the video. False when there are none.
+pub fn cut_words(mut s: Studio) -> bool {
+    let .Some((a, b)) = s.words_picked() else { return false }
+    let was = s.p.clone()
+    let said = s.words.said.clone()
+    if cut_said(mut s.p, said, a, b) == 0 { return true }
+    s.hist.mark(was, "", "")
+    s.words.picked = .None
+    touched(mut s)
+    go(mut s, said[a].from)
+    true
+}
+
+test "clicking words selects them, and Delete cuts them out of the video" {
+    let p = Project { id: "t", name: "t", shots: [Shot { id: "shot-01", name: "A", kind: "media", prompt: "", video_path: "/a.mov", duration_ms: 6000, source_ms: 6000 }] }
+    let s = new_studio("/nowhere", "/nowhere", p)
+    let words: Vec<Spoken> = []
+    for i in 0u64..30u64 { words.push(Spoken { from: i * 200, to: i * 200 + 200, text: if i == 3 { "um" } else { "word$i" } }) }
+    s.words.files = ["/a.mov"]
+    s.words.heard = [Heard { path: "/a.mov", words }]
+    s.panel = .Words
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        assert !keep_words(mut s) && s.words.said.len() == 30 && !s.words.laid
+        lay_words(mut s)
+        // More than one line, all of them inside of the panel.
+        assert s.words.spots[29].y > 60.0 && !s.words.spots.any(|r| r.x + r.w > 307.0) && s.words.starts == [0]
+        let (from, to) = (s.words.spots[1], s.words.spots[2])
+        word_act(mut s, .Down { x: from.x + 2.0, y: from.y + 5.0, shift: false })
+        word_act(mut s, .Over { x: to.x + 2.0, y: to.y + 5.0 })
+        word_act(mut s, .Up)
+        assert s.words_picked() == .Some((1, 2)) && s.head == 6 && s.panel is .Words
+        act(mut s, .Delete)
+        assert !keep_words(mut s) && s.tl.total_frames == 180 - 12 && s.words.said[1].text == "um" && s.words_picked().is_none()
+        word_act(mut s, .Clean(.Filler))
+        let _ = keep_words(mut s)
+        assert s.words.said[1].text == "word4" && s.tl.total_frames == 180 - 18
+        word_act(mut s, .Captions)
+        word_act(mut s, .Captions)
+        assert s.p.layers.len() == 1
+        act(mut s, .Undo)
+        act(mut s, .Undo)
+        act(mut s, .Undo)
+        act(mut s, .Undo)
+        let _ = keep_words(mut s)
+        assert s.words.said.len() == 30 && s.p.layers.is_empty() && s.panel is .Words
+        // Below the text there is no word.
+        word_act(mut s, .Down { x: 100.0, y: 700.0, shift: false })
+        assert s.words_picked().is_none()
+    }
+}

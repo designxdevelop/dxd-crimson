@@ -9,7 +9,7 @@ pub const WIN_H: f32 = 900.0
 
 /// What the panel on the right shows.
 @derive(Eq, Copy)
-pub enum Panel { Clip, Style, Ideas }
+pub enum Panel { Clip, Style, Ideas, Words }
 
 /// What floats over the editor.
 @derive(Eq, Copy)
@@ -85,6 +85,8 @@ pub enum StudioMsg {
     /// Up and down through its tracks.
     Roll(f32),
     Mute(str),
+    /// Something in the text of the video.
+    Word(WordAct),
     Drop,
     DragCancel,
     Wheel { x: f32, dx: f32, dy: f32, zoom: bool },
@@ -204,6 +206,7 @@ pub struct Studio {
     pub menu: Option<(f32, f32)> = .None,
 
     pub panel: Panel = .Style,
+    pub words: WordsPane,
     pub sheet: Sheet = .None,
     pub note: Option<Note> = .None,
     pub typing: Option<Typing> = .None,
@@ -279,7 +282,7 @@ priv const DAY: u64 = 86_400_000 * MS
 
 pub fn new_studio(root: str, repo_root: str, move p: Project) -> Studio {
     let tl = compute_timeline(p)
-    Studio { root: root.clone(), workspace: root.clone(), repo_root: repo_root.clone(), p, tl }
+    Studio { root: root.clone(), workspace: root.clone(), repo_root: repo_root.clone(), p, tl, words: new_words() }
 }
 
 // ---- What things are called ----------------------------------------------------------------
@@ -598,6 +601,11 @@ pub fn act(mut s: Studio, a: Act) {
         .Leave => {},
         .Copy => if !s.sel.is_empty() { s.copied = copy_clips(s.p, s.tl, s.picked()) },
         .All => {
+            if s.panel is .Words && !s.words.said.is_empty() {
+                select(mut s, "")
+                s.words.picked = .Some((0, s.words.said.len() - 1))
+                return
+            }
             let ids: Vec<str> = s.p.shots.map(|c| c.id.clone())
             for c in s.p.audio_clips { ids.push(c.id.clone()) }
             for l in s.p.layers { ids.push(json_text(l, "id")) }
@@ -696,6 +704,7 @@ priv fn edit(mut s: Studio, a: Act) {
             edit(mut s, .Delete)
         },
         .Delete | .DeleteGap => {
+            if s.sel.is_empty() && cut_words(mut s) { return }
             let was = s.p.clone()
             let ids = s.picked()
             for id in ids {
@@ -1196,6 +1205,13 @@ priv fn on_event(mut s: Studio, j: Job, e: JobEvent) needs { std.sys.Fs, std.sys
     }
     if !e.done || j.kind == "doctor" { return }
     if j.kind == "talk" { return hear(mut s, j, e) }
+    if j.kind == "words" {
+        if j.project != s.p.id { return }
+        s.words.heard = read_heard(s.root, s.p, "").0
+        s.words.error = if e.error.is_empty() { "" } else { first_line(e.error) }
+        s.words.rev = 0
+        return
+    }
     if j.kind == "update" {
         if !e.update.is_empty() {
             if e.update != s.update { s.later = false }
@@ -1401,6 +1417,7 @@ priv fn enter(mut s: Studio, move p: Project) needs { std.sys.Fs } {
     s.menu = .None
     s.also = []
     s.copied = Copied {}
+    s.words = new_words()
     s.down = 0.0
     s.note = .None
     s.speed = 0
@@ -1426,7 +1443,7 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
     // Typing keeps the keyboard in its field. Anything else hands it back to the timeline, so that
     // Space plays instead of pressing the last button again. A prompt has a keyboard of its own: the
     // timeline waits below it, and a click that leaves the prompt decides alone where the keyboard goes.
-    let background = msg is .Wake | .Tick | .Save | .AutoMake | .CheckDisk | .HideNote | .CheckUpdate { asked: false } | .Over(_) | .Nudge | .CloseMenu | .Tall(_) | .Roll(_) | .Volume(_) | .Scrub(_) | .Wheel { .. }
+    let background = msg is .Wake | .Tick | .Save | .AutoMake | .CheckDisk | .HideNote | .CheckUpdate { asked: false } | .Over(_) | .Nudge | .CloseMenu | .Tall(_) | .Roll(_) | .Volume(_) | .Scrub(_) | .Wheel { .. } | .Word(.Roll(_))
     let in_field = msg is .Set { field: .Name | .FadeIn | .FadeOut | .Headline | .Sub | .Length | .Delivery | .Address | .VideoName | .BrandName | .Tagline | .Typeface | .Color | .Back | .Ink | .StyleWords | .MemberName | .MemberVoice, .. }
     if s.home && !(msg is .Started | .Wake | .Tick | .HideNote | .CheckUpdate { .. } | .Open(_) | .Tool(_) | .ManageKey(_) | .Restart | .Later | .Quit | .Document { .. } | .PlayFile(_) | .Reveal(_) | .FillWindow) { return }
     if s.recording && msg is .Direct {
@@ -1556,6 +1573,7 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
             s.p.muted = if s.p.muted.contains(lane) { s.p.muted.filter(|m| m != lane) } else { let m = s.p.muted.clone(); m.push(lane.clone()); m }
             touched(mut s)
         },
+        .Word(a) => word_act(mut s, a),
         .DragCancel => drop_drag(mut s, false),
         .Wheel { x, dx, dy, zoom } => {
             if zoom {
@@ -1678,6 +1696,7 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
         .OpenBlender(path) => if (try blender_open_gui(path)) is .Err(e) { say(mut s, e.message, true) },
         .ManageKey(id) => manage_key(mut s, mut pool, id),
     }
+    if keep_words(mut s) { start(mut s, mut pool, JobSpec { kind: "words", project: s.p.clone() }, "Words", 0) }
     run_queue(mut s, mut pool)
     if !s.home && !background && !in_field && s.sheet is .None { cmds.focus(if !s.asking { timeline_id() } else if s.panel is .Style { member_name_id() } else { address_id() }) }
     if !background { s.asking = false }
@@ -2160,7 +2179,7 @@ pub fn run_desktop_app(work_root: str, repo_root: str) -> u8 needs { ui.WindowHo
                         s.inset = Av.inset().to_f32()
                         let _ = lw.sh.set_cursor(s.cursor)
                         sync_player(mut s)
-                        if !s.home { paint_strip(mut s); show_cast(mut s, mut lw.sh) }
+                        if !s.home { paint_strip(mut s); show_cast(mut s, mut lw.sh); measure_words(mut s, mut lw.sh) }
                         draw_studio(s, mut lw.session.scene.draft)
                     }
                     pump = r.after_draw()

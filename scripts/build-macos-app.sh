@@ -72,6 +72,8 @@ if [[ "${IDENTITY}" == "-" ]]; then
 else
   # Sign main executable and bundle with hardened runtime + secure timestamp
   codesign --force --options runtime --timestamp \
+    --sign "${IDENTITY}" "${APP}/Contents/Resources/bridges/speech/listen"
+  codesign --force --options runtime --timestamp \
     --entitlements "${ROOT}/macos/Crimson.entitlements" \
     --sign "${IDENTITY}" "${APP}/Contents/MacOS/Crimson"
   codesign --force --options runtime --timestamp \
