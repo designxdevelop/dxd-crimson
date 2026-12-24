@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Makes dist/Crimson-Linux-<arch>.tar.gz from bin/crimson, with everything Crimson brings along.
+# scripts/install.sh puts it in its place.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+ARCH="$(uname -m)"
+WGPU="${WGPU_LIB:-/usr/local/lib/libwgpu_native.so}"
+STAGE="$(mktemp -d)"
+trap 'rm -rf "$STAGE"' EXIT
+APP="$STAGE/Crimson"
+mkdir -p "$APP/bin" "$APP/lib" "$APP/share" dist
+
+cp bin/crimson "$APP/bin/crimson"
+patchelf --set-rpath '$ORIGIN/../lib' "$APP/bin/crimson"
+cp "$WGPU" "$APP/lib/"
+strip --strip-unneeded "$APP/lib/libwgpu_native.so"
+
+cp LICENSE "$APP/share/LICENSE.txt"
+cp -R opencode.json bridges web fonts .opencode "$APP/share/"
+cp macos/AppIcon.svg "$APP/share/crimson.svg"
+cp scripts/crimson.desktop "$APP/share/"
+find "$APP" -name __pycache__ -type d -prune -exec rm -rf {} +
+chmod -R u=rwX,go=rX "$APP"
+"$APP/bin/crimson" --version | awk '{print $2}' > "$APP/share/VERSION"
+
+OUT="dist/Crimson-Linux-${ARCH/aarch64/arm64}.tar.gz"
+tar -C "$STAGE" --owner=0 --group=0 --numeric-owner --sort=name -czf "$OUT" Crimson
+ls -l "$OUT"

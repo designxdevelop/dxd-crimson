@@ -7,8 +7,7 @@ if (!$vcpkg) { throw 'Install vcpkg and set VCPKG_ROOT to its folder.' }
 & "$vcpkg\vcpkg.exe" install --classic "freetype[core]:$kind" "harfbuzz[core,freetype]:$kind"
 if ($LASTEXITCODE) { throw 'vcpkg did not build the libraries.' }
 $to = "$PSScriptRoot\..\native\port\windows"
-New-Item -ItemType Directory -Force "$to\include", "$to\lib" | Out-Null
-foreach ($name in 'freetype2', 'harfbuzz') { Copy-Item -Recurse -Force "$vcpkg\installed\$kind\include\$name" "$to\include" }
-Copy-Item "$vcpkg\installed\$kind\include\ft2build.h" "$to\include" -ErrorAction SilentlyContinue
-foreach ($name in 'freetype', 'harfbuzz') { Copy-Item -Force "$vcpkg\installed\$kind\lib\$name.lib" "$to\lib" }
-Get-ChildItem -Recurse "$to\lib"
+Remove-Item -Recurse -Force $to -ErrorAction SilentlyContinue
+New-Item -ItemType Directory $to | Out-Null
+foreach ($part in 'include', 'lib') { Copy-Item -Recurse "$vcpkg\installed\$kind\$part" $to }
+Get-ChildItem "$to\lib", "$to\include"

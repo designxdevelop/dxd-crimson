@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #ifdef _WIN32
+#include <windows.h>
 extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
 #else
 #include <fcntl.h>
@@ -33,7 +34,16 @@ uint64_t crimson_av_load(const uint8_t *a, size_t n) { return 1; }
 uint64_t crimson_av_seek(uint64_t f) { return 1; }
 uint64_t crimson_av_play(int64_t p) { return 1; }
 uint64_t crimson_av_pull(void) { return 0; }
-uint64_t crimson_av_is_app(void) { return 0; }
+uint64_t crimson_av_is_app(void) {
+#ifdef _WIN32
+    // Crimson.exe is the app, crimson.exe the same program for a console.
+    const uint8_t *me = (const uint8_t *)GetModuleHandleW(NULL);
+    const IMAGE_NT_HEADERS *head = (const void *)(me + ((const IMAGE_DOS_HEADER *)me)->e_lfanew);
+    return head->OptionalHeader.Subsystem == IMAGE_SUBSYSTEM_WINDOWS_GUI;
+#else
+    return 1;
+#endif
+}
 uint64_t crimson_av_tell(void) { return 0; }
 uint64_t crimson_av_follow(void) { return 0; }
 uint64_t crimson_av_paint(const uint8_t *a, size_t n) { return 1; }
