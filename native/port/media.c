@@ -82,7 +82,7 @@ static double brightest(const J *side, Media *m) {
     return m->level[0] >= 203 && m->level[0] <= 10000 ? m->level[0] : screen >= 203 && screen <= 10000 ? screen : 0;
 }
 
-bool media_probe(const char *path, Media *out) {
+static bool probe(const char *path, Media *out) {
     *out = (Media){ .aspect = 1, .matrix = 709, .primaries = 709 };
     const char *argv[] = { tool("ffprobe"), "-v", "error", "-of", "json", "-show_streams", "-show_format", path, NULL };
     size_t len;
@@ -157,7 +157,43 @@ bool media_probe(const char *path, Media *out) {
     doc_free(&doc);
     return out->video || out->audio;
 }
+static Lock *known_lock;
+static void known_ready(void) { known_lock = lock_new(); }
+/// Asking takes a while, so the answers are kept as long as the files stay as they are.
+bool media_probe(const char *path, Media *out) {
+    static struct { char *path; FileInfo info; Media m; } known[128];
+    static atomic_int state;
+    static int next;
+    enum { MANY = sizeof known / sizeof *known };
+    once(&state, known_ready);
+    FileInfo info = { 0 };
+    if (!file_info(path, &info)) return probe(path, out);
+    lock(known_lock);
+    for (int i = 0; i < MANY && known[i].path; i++) if (!strcmp(known[i].path, path) && known[i].info.size == info.size && known[i].info.mtime_ms == info.mtime_ms) {
+        *out = known[i].m;
+        unlock(known_lock);
+        return true;
+    }
+    unlock(known_lock);
+    if (!probe(path, out)) return false;
+    lock(known_lock);
+    free(known[next].path);
+    known[next].path = copy_str(path);
+    known[next].info = info;
+    known[next].m = *out;
+    next = (next + 1) % MANY;
+    unlock(known_lock);
+    return true;
+}
 
+Media media_sized(const Media *m, int w, int h) {
+    Media s = *m;
+    s.aspect = m->aspect * m->w / m->h * h / w;
+    s.w = w;
+    s.h = h;
+    choose_format(m->pix, &s);
+    return s;
+}
 void frame_layout(const Media *m, const uint8_t *data, Frame *f) {
     *f = (Frame){ .w = m->w, .h = m->h, .rgb = m->rgb, .alpha = m->alpha, .full = m->full, .depth = m->depth, .hs = m->hs, .vs = m->vs,
         .matrix = m->matrix, .primaries = m->primaries, .curve = m->curve, .peak = m->peak, .aspect = m->aspect };
@@ -451,23 +487,31 @@ bool still_read(const char *path, double w, double h, Frame *out) {
 // ---- Videos ---------------------------------------------------------------------------------
 
 typedef struct { uint8_t *data; double t; } Held;
+/// Reading on is quicker than starting anew at a place up to that many seconds ahead: the picture there builds on
+/// earlier ones, up to ten seconds back.
+static const double AHEAD = 3;
 struct Reader {
+    int most;           // no side of a picture is longer than that; 0 leaves them as they are
     char *path;
     FileInfo info;
-    Media m;
+    Media m, s;         // the file, and what ffmpeg hands out of it
     Frame frame;        // the picture handed out
     uint8_t *still;     // of a photo
     Proc *p;
     Buf log;            // what ffmpeg says, up to `read` already used
     size_t read;
-    Held held[10];      // pictures at or before the playhead, oldest first; one unless going backwards
+    Held held[WINDOW];  // pictures at or before the playhead, oldest first; one unless going backwards
     int count, room;
     Held next;
     bool ready;         // `next` is one
     char *error;
 };
 
-Reader *reader_new(void) { return zalloc(sizeof(Reader)); }
+Reader *reader_new(int most) {
+    Reader *r = zalloc(sizeof *r);
+    r->most = most;
+    return r;
+}
 const char *reader_error(Reader *r) { return r->error; }
 bool reader_size(const Reader *r, int *w, int *h) {
     if (!r->path || r->error) return false;
@@ -485,7 +529,7 @@ static void stop(Reader *r) {
 }
 static void forget(Reader *r) {
     stop(r);
-    for (int i = 0; i < 10; i++) free(r->held[i].data);
+    for (int i = 0; i < WINDOW; i++) free(r->held[i].data);
     memset(r->held, 0, sizeof r->held);
     free(r->next.data);
     r->next = (Held){ 0 };
@@ -549,21 +593,24 @@ static void lower_colors(const Media *m, uint8_t *data) {
     }
 }
 static void read_next(Reader *r) {
-    if (!r->next.data) r->next.data = zalloc(r->m.bytes);
-    r->ready = r->p && proc_read(r->p, r->next.data, r->m.bytes) == r->m.bytes;
+    if (!r->next.data) r->next.data = zalloc(r->s.bytes);
+    r->ready = r->p && proc_read(r->p, r->next.data, r->s.bytes) == r->s.bytes;
     if (!r->ready) return;
     r->next.t = next_time(r, r->next.t + 1 / r->m.fps);
-    if (r->m.h264 && !r->m.rgb && r->m.depth == 8 && r->m.vs == 1) lower_colors(&r->m, r->next.data);
+    if (r->s.h264 && !r->s.rgb && r->s.depth == 8 && r->s.vs == 1) lower_colors(&r->s, r->next.data);
 }
 static void start_at(Reader *r, double t) {
     stop(r);
     double skip = t + r->m.start - r->m.file_start;
-    char *from = format("%.6f", skip > 0 ? skip : 0);
+    char *from = format("%.6f", skip > 0 ? skip : 0), *size = r->s.w == r->m.w ? copy_str("") : format(",scale=%d:%d:flags=bilinear", r->s.w, r->s.h);
     // Every picture is wanted once, whatever its time says, so they get new times in even steps after the old ones are printed.
+    char *filter = format("showinfo=checksum=0,settb=1/25,setpts=N%s", size);
     const char *argv[] = { tool("ffmpeg"), "-nostdin", "-hide_banner", "-nostats", "-loglevel", "info", "-copyts", "-ss", from, "-i", r->path, "-map", "0:V:0", "-an", "-sn", "-dn",
-        "-vf", "showinfo=checksum=0,settb=1/25,setpts=N", "-r", "25", "-f", "rawvideo", "-pix_fmt", r->m.pix, "-", NULL };
+        "-vf", filter, "-r", "25", "-f", "rawvideo", "-pix_fmt", r->s.pix, "-", NULL };
     r->p = run(argv, P_OUT | P_ERR);
     free(from);
+    free(size);
+    free(filter);
     if (!r->p) { free(r->error); r->error = copy_str("ffmpeg is not installed, or cannot be started."); return; }
     r->next.t = t - 1 / r->m.fps;
     read_next(r);
@@ -584,23 +631,33 @@ static void open_path(Reader *r, const char *path) {
         return;
     }
     if (!(r->m.duration > 0)) r->error = copy_str("The video has no readable duration.");
+    double k = r->most ? (double)r->most / (r->m.w > r->m.h ? r->m.w : r->m.h) : 1;
+    r->s = k > .8 ? r->m : media_sized(&r->m, (int)fmax(2, round(r->m.w * k / 2) * 2), (int)fmax(2, round(r->m.h * k / 2) * 2));
 }
 
-const Frame *reader_frame(Reader *r, const char *path, double seconds, bool backwards) {
+bool reader_near(const Reader *r, const char *path, double seconds) {
+    if (!r->path || r->error || strcmp(r->path, path)) return false;
+    if (r->still) return true;
+    double t = fmax(0, fmin(seconds, r->m.duration - .00001)) + .000001;
+    return r->count && t >= r->held[0].t && (!r->ready || t < r->next.t + AHEAD);
+}
+double reader_first(const Reader *r) { return r->still || r->error || !r->count ? 0 : r->held[0].t; }
+const Frame *reader_frame(Reader *r, const char *path, double seconds, int back) {
     if (!*path) { forget(r); return NULL; }
     open_path(r, path);
     if (r->error) return NULL;
     if (r->still) return &r->frame;
     double t = fmax(0, fmin(seconds, r->m.duration - .00001));
     Held *held = r->held;
-    if (backwards && r->room > 1 && r->count && t >= held[0].t && t <= held[r->count - 1].t) {
-        for (int i = r->count - 1; i >= 0; i--) if (held[i].t <= t + .000001) { frame_layout(&r->m, held[i].data, &r->frame); return &r->frame; }
+    if (r->count && t <= held[r->count - 1].t) {
+        for (int i = r->count - 1; i >= 0; i--) if (held[i].t <= t + .000001) { frame_layout(&r->s, held[i].data, &r->frame); return &r->frame; }
     }
-    if (!r->p || (r->count && t + .000001 < held[r->count - 1].t) || (r->ready && t >= r->next.t && r->count && t > held[r->count - 1].t + 1.5)) {
+    if (!r->p || (r->count && t + .000001 < held[0].t) || (r->ready && t >= r->next.t && r->count && t > r->next.t + AHEAD)) {
         // Screen recordings can pause for seconds between two pictures. Go back further until the one under the
         // playhead is found, instead of showing the next one early or reading a long video from its beginning.
-        r->room = backwards ? (int)limit(floor(160. * 1024 * 1024 / (double)r->m.bytes), 1, 9) : 1;
-        double before = backwards ? fmax(1, r->room - 1) / fmax(r->m.fps, 24) : fmax(.08, 1.5 / r->m.fps);
+        r->room = back ? (int)limit(floor(160. * 1024 * 1024 / (double)r->s.bytes), 1, back) : 1;
+        for (int i = r->room; i < WINDOW; i++) { free(held[i].data); held[i].data = NULL; }
+        double before = back ? fmax(1, r->room - 1) / fmax(r->m.fps, 24) : fmax(.08, 1.5 / r->m.fps);
         for (;;) {
             double begin = fmax(0, t - before);
             start_at(r, begin);
@@ -623,7 +680,7 @@ const Frame *reader_frame(Reader *r, const char *path, double seconds, bool back
         if (!r->error) r->error = format("No video frames in %s.", file_name(path));
         return NULL;
     }
-    frame_layout(&r->m, held[r->count - 1].data, &r->frame);
+    frame_layout(&r->s, held[r->count - 1].data, &r->frame);
     return &r->frame;
 }
 

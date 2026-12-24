@@ -958,9 +958,9 @@ static void blend_rows(void *ctx, int from, int to) {
     }
 }
 
-typedef struct { Pic *scene; const Pic *with; const Mask *mask; Affine out; float alpha; } Mix;
+typedef struct { Pic *scene; const Pic *with; const Mask *mask; Affine out; float alpha; } Veil;
 static void mix_rows(void *ctx, int from, int to) { // from the scene to `with` (or nothing), inside of a mask
-    Mix *m = ctx;
+    Veil *m = ctx;
     for (int y = from; y < to; y++) {
         V4 *s = px(m->scene, 0, y);
         const V4 *w = m->with ? px(m->with, 0, y) : NULL;
@@ -1073,7 +1073,7 @@ static void add_layer(const Scene *s, Pic *scene, const Canvas *c, const Spec *d
             memcpy(with.px, scene->px, (size_t)scene->w * (size_t)scene->h * 16);
             effects(&with, whole(all), &f, c, true, d->ms);
         }
-        parallel(scene->h, 16, mix_rows, &(Mix){ scene, with.px ? &with : NULL, &mask, c->out, (float)alpha });
+        parallel(scene->h, 16, mix_rows, &(Veil){ scene, with.px ? &with : NULL, &mask, c->out, (float)alpha });
         pic_free(&with);
         pic_free(&mask.soft);
         return;

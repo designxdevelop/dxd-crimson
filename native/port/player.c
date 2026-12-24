@@ -1,39 +1,405 @@
-// The native side of src/player.blood on Linux and Windows.
+// The player behind the viewer on Linux and Windows. The sound card is its clock. One thread puts pictures of a moderate
+// size together, each one ahead of its time; another makes a good one wherever the playhead rests. The window takes them
+// when crimson_av_pull is called. See src/player.blood.
 #define _GNU_SOURCE
-#include <stddef.h>
-#include <stdint.h>
+#include "port.h"
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
 #ifdef _WIN32
 #include <windows.h>
 extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
+extern uint64_t blood_ui_upload_external_pixels(uint64_t host, uint64_t slot, const uint8_t *pixels, uint64_t n, uint64_t w, uint64_t h, uint64_t row_bytes, uint64_t order);
 #else
 #include <fcntl.h>
 #include <unistd.h>
+extern uint64_t blood_linux_image(uint64_t host, uint64_t image, const uint8_t *rgba, uint64_t n, uint64_t w, uint64_t h);
 #endif
 
-uint64_t crimson_av_open(uint64_t host) {
-#ifdef _WIN32
-    // Windows cannot watch a pipe. The window takes this event as if descriptor 3 had something to read.
-    blood_ui_post_event(host, 0x4001, 0, 3, 0);
-    return 3;
-#else
-    static int ends[2] = { -1, -1 };
-    (void)host;
-    if (ends[0] < 0 && pipe2(ends, O_NONBLOCK | O_CLOEXEC) != 0) return 0;
-    return (uint64_t)ends[0];
-#endif
+// crimson_av_pull(): the playhead's frame in the low 32 bits, these above it.
+#define PLAYING (1uLL << 32)
+#define ENDED (1uLL << 33)
+#define MEDIA (1uLL << 34)
+
+enum { MOVING = 1280, STILL = 1920, REST = 100 }; // the longest side of a picture, and the ms until the good one
+typedef struct { atomic_int refs; Doc doc; const J *clips, *layers; int w, h; double fps; int64_t frames; Mix *mix; } Edit;
+
+typedef struct { uint8_t *px; int w, h; } Shot;
+
+static uint64_t g_host;
+static Lock *g_lock;             // for all that follows
+static Edit *g_edit;
+static double g_rate;            // 1 is real time, 0 rests
+static double g_base, g_next, g_mark, g_span; // the last buffer: its frames from and to, when it was asked for, how long it is
+static double g_hold;            // the clock waits for a picture until then
+static double g_asked, g_fine;   // when the playhead was put to rest somewhere, and the last time that a good picture was made for it
+static unsigned g_serial;        // counts loads and seeks
+static bool g_blank, g_ended, g_fade_in, g_fade_out; // blank: a new edit, and nobody has said yet where to look
+static struct { unsigned serial; int64_t frame; } g_shown = { .frame = -1 };
+static Shot g_ready;             // for the window to take
+static atomic_bool g_media;
+
+static void drop(Edit *e) {
+    if (!e || atomic_fetch_sub(&e->refs, 1) != 1) return;
+    mix_drop(e->mix);
+    doc_free(&e->doc);
+    free(e);
 }
+static Edit *hold(Edit *e) { atomic_fetch_add(&e->refs, 1); return e; }
+
+// ---- The window -----------------------------------------------------------------------------
+
+#ifdef _WIN32
+// Windows cannot watch a pipe. The window takes this event as if descriptor 3 had something to read.
+static atomic_bool g_posted;
+void poke(void) { if (!atomic_exchange(&g_posted, true)) blood_ui_post_event(g_host, 0x4001, 0, 3, 0); }
+static uint64_t begin_poking(void) { return 3; }
+static void take_pokes(void) { atomic_store(&g_posted, false); }
+bool show_pixels(int slot, const uint8_t *rgba, int w, int h) {
+    return blood_ui_upload_external_pixels(g_host, (uint64_t)slot, rgba, (uint64_t)w * (uint64_t)h * 4, (uint64_t)w, (uint64_t)h, (uint64_t)w * 4, 0) == 1;
+}
+#else
+static int g_pipe[2] = { -1, -1 };
+void poke(void) { if (g_pipe[1] >= 0) (void)!write(g_pipe[1], "", 1); } // a full pipe already wakes the reader
+static uint64_t begin_poking(void) { return g_pipe[0] >= 0 || pipe2(g_pipe, O_NONBLOCK | O_CLOEXEC) == 0 ? (uint64_t)g_pipe[0] : 0; }
+static void take_pokes(void) { char some[256]; while (read(g_pipe[0], some, sizeof some) > 0) {} }
+bool show_pixels(int slot, const uint8_t *rgba, int w, int h) {
+    return blood_linux_image(g_host, 0x80000000u | (unsigned)slot, rgba, (uint64_t)w * (uint64_t)h * 4, (uint64_t)w, (uint64_t)h) != 0;
+}
+#endif
+void poke_media(void) {
+    atomic_store(&g_media, true);
+    poke();
+}
+
+// ---- The clock ------------------------------------------------------------------------------
+
+/// The playhead in frames. The card asks for a buffer at a time; in between it moves on by itself. With the lock held.
+static double position(void) {
+    return g_span > 0 ? g_base + (g_next - g_base) * limit((now_ms() - g_mark) / g_span, 0, 1) : g_next;
+}
+static void put_head(double at) {
+    g_base = g_next = at;
+    g_span = 0;
+}
+static int64_t frame_of(const Edit *e, double at) { return (int64_t)limit(floor(at + 1e-6), 0, (double)(e->frames - 1)); }
+
+void play_into(float *out, int n) {
+    lock(g_lock);
+    double now = now_ms(), rate = g_rate, from = g_next;
+    bool runs = g_edit && rate != 0 && now >= g_hold, out_ = !runs && g_edit && g_fade_out, in = runs && g_fade_in;
+    Edit *e = runs || out_ ? hold(g_edit) : NULL;
+    g_fade_out = false;
+    if (runs) {
+        double to = from + rate * e->fps * n / SOUND_RATE;
+        g_fade_in = false;
+        g_base = from;
+        g_next = limit(to, 0, (double)e->frames);
+        g_mark = now;
+        g_span = n * 1000. / SOUND_RATE;
+        if (to >= (double)e->frames) {
+            g_ended = true;
+            g_rate = 0;
+            put_head((double)e->frames);
+            g_asked = now - REST;
+            wake_all(g_lock);
+        }
+    }
+    unlock(g_lock);
+    if (!e) return;
+    // Backwards and at several times the speed there is nothing to understand.
+    if (out_) {
+        if (n > 240) n = 240;
+        rate = 1;
+    }
+    if (rate > 0 && rate <= 2) mix_into(e->mix, from / e->fps, rate, out, n);
+    if (in || out_) for (int i = 0; i < n && i < 240; i++) for (int k = 0; k < 2; k++) out[i * 2 + k] *= (float)(in ? i : n - i) / 240; // no clicks
+    if (runs && (floor(from) != floor(from + rate * e->fps * n / SOUND_RATE) || g_ended)) poke();
+    drop(e);
+}
+
+// ---- The pictures ---------------------------------------------------------------------------
+
+// What comes next is read while the pictures before it are still being shown: the beginning of the next clip, or when the
+// footage runs backwards, the stretch before the one at hand.
+static struct { Lock *l; Reader *r; char *path; double at; int back; enum { IDLE, WANTED, WORKING, DONE } state; } g_spare;
+static void read_ahead(void *unused) {
+    (void)unused;
+    lock(g_spare.l);
+    for (;;) {
+        if (g_spare.state != WANTED) { wait_on(g_spare.l, -1); continue; }
+        g_spare.state = WORKING;
+        unlock(g_spare.l);
+        reader_frame(g_spare.r, g_spare.path, g_spare.at, g_spare.back);
+        lock(g_spare.l);
+        g_spare.state = DONE;
+        wake_all(g_spare.l);
+    }
+}
+static void prepare(const char *path, double at, int back) {
+    lock(g_spare.l);
+    if (*path && g_spare.state != WORKING && !(g_spare.path && !strcmp(g_spare.path, path) && g_spare.at == at && g_spare.back == back)) {
+        free(g_spare.path);
+        g_spare.path = copy_str(path);
+        g_spare.at = at;
+        g_spare.back = back;
+        g_spare.state = WANTED;
+        wake_all(g_spare.l);
+    }
+    unlock(g_spare.l);
+}
+
+static const char *clip_path(const J *clip) {
+    const char *path = str(get(clip, "path"));
+    return *path ? path : str(get(clip, "still"));
+}
+static const J *motion_of(const J *clip) { const J *m = get(clip, "motion"); return m && m->type == J_DICT ? m : NULL; }
+/// Whether the footage runs backwards while the playhead goes `way`.
+static bool runs_back(const J *clip, int way) {
+    const J *v = get(motion_of(clip), "reverse");
+    return (way < 0) != (v && (v->type == J_TRUE || (v->type == J_NUM && v->num != 0)));
+}
+typedef struct { Reader *r; double used; } Own;
+/// The reader that is closest to a picture. Two of them take turns, as two clips can come from the same file.
+static Reader *reader_for(Own own[2], const char *path, double at, bool back) {
+    Own *o = own[0].used <= own[1].used ? &own[0] : &own[1];
+    bool close_by = false;
+    for (int i = 0; i < 2 && !close_by; i++) if ((close_by = reader_near(own[i].r, path, at))) o = &own[i];
+    if (!close_by) {
+        lock(g_spare.l);
+        if (g_spare.path && !strcmp(g_spare.path, path) && at < g_spare.at + .5 && at > g_spare.at - (back && g_spare.back ? 5 : .5)) {
+            while (g_spare.state != DONE) wait_on(g_spare.l, -1);
+            if (reader_near(g_spare.r, path, at)) {
+                Reader *mine = o->r;
+                o->r = g_spare.r;
+                g_spare.r = mine;
+                g_spare.state = IDLE;
+                free(g_spare.path);
+                g_spare.path = NULL;
+            }
+        }
+        unlock(g_spare.l);
+    }
+    o->used = now_ms();
+    return o->r;
+}
+
+/// The clip at a frame, the one before it and where it begins; NULL when there is none.
+static const J *clip_at(const Edit *e, int64_t frame, const J **before, double *begin) {
+    *begin = 0;
+    *before = NULL;
+    for (const J *c = e->clips ? e->clips->child : NULL; c; *before = c, c = c->next) {
+        double len = num(get(c, "len"), 0);
+        if ((double)frame < *begin + len) return c;
+        *begin += len;
+    }
+    return NULL;
+}
+static Shot shot_new(const Edit *e, double most) {
+    double k = fmin(1, most / fmax(e->w, e->h));
+    Shot s = { NULL, (int)fmax(1, round(e->w * k)), (int)fmax(1, round(e->h * k)) };
+    s.px = zalloc((size_t)s.w * (size_t)s.h * 4);
+    return s;
+}
+/// The picture of the edit at a frame, while the playhead goes `way`; without pixels when no clip is there.
+static Shot draw(Own own[2], const Edit *e, int64_t frame, int way, double rate) {
+    double begin, ms = 1000 / e->fps;
+    const J *before, *clip = clip_at(e, frame, &before, &begin), *motion = motion_of(clip), *next = way < 0 ? before : clip ? clip->next : NULL;
+    if (!clip) return (Shot){ 0 };
+    const char *path = clip_path(clip);
+    bool back = runs_back(clip, way);
+    double len = num(get(clip, "len"), 0), local = ((double)frame - begin) * ms;
+    Reader *r = reader_for(own, path, source_time(clip, motion, local), back);
+    Shot s = shot_new(e, MOVING);
+    screen_picture(r, clip, e->layers, s.w, s.h, local, (double)frame * ms, back ? 12 : 0, s.px);
+    double left = way < 0 ? local : len * ms - local, end = source_time(clip, motion, way < 0 ? 0 : (len - 1) * ms), first = reader_first(r);
+    if (back && first > end + .001) prepare(path, first - .0005, WINDOW);
+    else if (next && left < 1500 * fmax(1, fabs(rate)))
+        prepare(clip_path(next), source_time(next, motion_of(next), way < 0 ? (num(get(next, "len"), 0) - 1) * ms : 0), runs_back(next, way) ? WINDOW : 0);
+    return s;
+}
+static void show(Shot s) { // with the lock held
+    free(g_ready.px);
+    g_ready = s;
+    poke();
+}
+
+static void make_pictures(void *unused) {
+    (void)unused;
+    Own own[2] = { { reader_new(MOVING), 0 }, { reader_new(MOVING), 0 } };
+    double cost = 15; // ms for one picture
+    int way = 1;
+    lock(g_lock);
+    for (;;) {
+        Edit *e = g_edit;
+        if (!e || g_blank) { wait_on(g_lock, -1); continue; }
+        double now = now_ms(), rate = g_rate, at = position();
+        unsigned serial = g_serial;
+        bool fresh = g_shown.serial != serial, moves = rate != 0 && now >= g_hold;
+        int64_t want = frame_of(e, at);
+        way = rate > 0 ? 1 : rate < 0 ? -1 : want > g_shown.frame ? 1 : want < g_shown.frame ? -1 : way;
+        if (moves && !fresh) { // made ahead, and in time
+            want = frame_of(e, at + rate * e->fps * cost / 1000) + way;
+            if ((want - g_shown.frame) * way <= 0) want = g_shown.frame + way;
+            if (want < 0 || want >= e->frames) { wait_on(g_lock, 10); continue; }
+        } else if (rate == 0) {
+            if (!fresh && g_shown.frame == want) { wait_on(g_lock, -1); continue; }
+        } else if (!fresh) { // waits for its picture, which is there
+            g_hold = 0;
+            continue;
+        }
+        hold(e);
+        unlock(g_lock);
+        Shot s = draw(own, e, want, way, rate);
+        lock(g_lock);
+        cost = cost * .8 + fmin(now_ms() - now, 200) * .2;
+        while (moves && !fresh && g_edit == e && g_serial == serial && g_rate == rate) {
+            double left = ((double)(want + (way < 0)) - position()) / (rate * e->fps) * 1000; // backwards a frame begins at its end
+            if (left < 1) break;
+            wait_on(g_lock, (int)left);
+        }
+        // A picture for a place the playhead has left is still better than an older one, unless it was made ahead.
+        bool good = g_edit == e && (rate == 0 || (g_serial == serial && (g_rate == rate || frame_of(e, position()) == want)));
+        if (good || (!s.px && g_edit == e)) {
+            g_shown.serial = serial;
+            g_shown.frame = want;
+        }
+        if (good && s.px && !(g_rate == 0 && g_fine == g_asked)) {
+            show(s);
+            s.px = NULL;
+        }
+        if (g_serial == serial) g_hold = 0;
+        free(s.px);
+        drop(e);
+    }
+}
+
+/// Where the playhead rests, the picture is made again from the file as it is, and as large as a screen shows it.
+static void make_good(void *unused) {
+    (void)unused;
+    Reader *r = reader_new(0);
+    lock(g_lock);
+    for (;;) {
+        Edit *e = g_edit;
+        double asked = g_asked, left = asked + REST - now_ms(), begin;
+        if (!e || g_blank || g_rate != 0 || g_fine == asked) { wait_on(g_lock, -1); continue; }
+        if (left > 0) { wait_on(g_lock, (int)left + 1); continue; }
+        int64_t frame = frame_of(e, position());
+        hold(e);
+        unlock(g_lock);
+        const J *before, *clip = clip_at(e, frame, &before, &begin);
+        double ms = 1000 / e->fps;
+        Shot s = { 0 };
+        if (clip) {
+            s = shot_new(e, STILL);
+            screen_picture(r, clip, e->layers, s.w, s.h, ((double)frame - begin) * ms, (double)frame * ms, 0, s.px);
+        }
+        lock(g_lock);
+        if (g_edit == e && g_asked == asked && g_rate == 0) {
+            g_fine = asked;
+            if (s.px) show(s);
+        } else free(s.px);
+        drop(e);
+    }
+}
+
+// ---- What the editor asks for ---------------------------------------------------------------
+
+uint64_t crimson_av_open(uint64_t host) {
+    g_host = host;
+    if (!g_lock) {
+        g_lock = lock_new();
+        g_spare.l = lock_new();
+        g_spare.r = reader_new(MOVING);
+        spawn_thread(make_pictures, NULL);
+        spawn_thread(make_good, NULL);
+        spawn_thread(read_ahead, NULL);
+    }
+    return begin_poking();
+}
+
+uint64_t crimson_av_load(const uint8_t *json, size_t n) {
+    Doc d;
+    if (!g_lock || !doc_read(&d, json, n)) return 0;
+    Edit *e = zalloc(sizeof *e);
+    *e = (Edit){ .refs = 1, .doc = d, .clips = get(d.root, "video"), .layers = get(d.root, "layers"), .w = (int)num(get(d.root, "w"), 0), .h = (int)num(get(d.root, "h"), 0),
+        .fps = fmax(1, num(get(d.root, "fps"), 0)), .frames = (int64_t)num(get(d.root, "frames"), 0) };
+    e->mix = mix_new(d.root);
+    if (e->frames < 1 || e->w < 2 || e->h < 2) { drop(e); e = NULL; }
+    lock(g_lock);
+    Edit *old = g_edit;
+    g_edit = e;
+    g_serial++;
+    g_blank = true;
+    g_ended = false;
+    g_rate = g_hold = 0;
+    put_head(0);
+    free(g_ready.px);
+    g_ready.px = NULL;
+    unlock(g_lock);
+    drop(old);
+    return 1;
+}
+
+uint64_t crimson_av_seek(uint64_t frame) {
+    if (!g_lock) return 0;
+    lock(g_lock);
+    if (g_edit) put_head((double)frame_of(g_edit, (double)frame) + .001); // a hair past the edge
+    g_serial++;
+    g_blank = g_ended = false;
+    g_asked = now_ms();
+    if (g_rate != 0) { g_hold = g_asked + 500; g_fade_in = true; }
+    wake_all(g_lock);
+    unlock(g_lock);
+    return 1;
+}
+
+// `percent` is the speed times 100; 0 pauses, less plays backwards.
+uint64_t crimson_av_play(int64_t percent) {
+    if (!g_lock) return 0;
+    lock(g_lock);
+    double rate = g_edit ? (double)percent / 100 : 0, now = now_ms();
+    if (rate == 0 && g_rate != 0) {
+        put_head(position());
+        g_fade_out = g_rate == 1;
+        g_asked = now - REST / 2.;
+    } else if (rate != 0 && g_rate == 0) {
+        g_fade_in = true;
+        if (g_shown.serial != g_serial) g_hold = now + 500;
+    }
+    g_rate = rate;
+    g_blank = false;
+    bool ok = g_edit;
+    wake_all(g_lock);
+    unlock(g_lock);
+    speakers(rate != 0);
+    return ok;
+}
+
+uint64_t crimson_av_pull(void) {
+    if (!g_lock) return 0;
+    take_pokes();
+    lock(g_lock);
+    uint64_t flags = (g_rate != 0 ? PLAYING : 0) | (g_ended ? ENDED : 0);
+    uint64_t frame = g_edit ? (uint64_t)frame_of(g_edit, position()) : 0;
+    Shot s = g_ready;
+    g_ready.px = NULL;
+    g_ended = false;
+    unlock(g_lock);
+    if (s.px) show_pixels(SLOT_VIEWER, s.px, s.w, s.h);
+    free(s.px);
+    if (atomic_exchange(&g_media, false)) flags |= MEDIA;
+    return flags | frame;
+}
+
 uint64_t crimson_av_voice(const uint8_t *a, size_t n, const uint8_t *k, size_t m, uint8_t *o, size_t c) { return 0; }
 uint64_t crimson_av_document(const uint8_t *a, size_t n) { return 0; }
 uint64_t crimson_av_recent(uint8_t *o, size_t c) { if (c >= 2) { o[0] = '['; o[1] = ']'; } return 2; }
 uint64_t crimson_av_panel(const uint8_t *a, size_t n) { return 0; }
 uint64_t crimson_av_reply(uint8_t *o, size_t c) { return 0; }
 uint64_t crimson_av_key(const uint8_t *a, size_t n, uint8_t *o, size_t c) { return 0; }
-uint64_t crimson_av_inset(void) { return 0; }
+uint64_t crimson_av_inset(void) { return 0; } // the window's own buttons are above it, not in it
 uint64_t crimson_av_fill(void) { return 0; }
-uint64_t crimson_av_load(const uint8_t *a, size_t n) { return 1; }
-uint64_t crimson_av_seek(uint64_t f) { return 1; }
-uint64_t crimson_av_play(int64_t p) { return 1; }
-uint64_t crimson_av_pull(void) { return 0; }
 uint64_t crimson_av_is_app(void) {
 #ifdef _WIN32
     // Crimson.exe is the app, crimson.exe the same program for a console.
@@ -46,6 +412,5 @@ uint64_t crimson_av_is_app(void) {
 }
 uint64_t crimson_av_tell(void) { return 0; }
 uint64_t crimson_av_follow(void) { return 0; }
-uint64_t crimson_av_paint(const uint8_t *a, size_t n) { return 1; }
 uint64_t crimson_text_show(const uint8_t *a, size_t n) { return 1; }
 uint64_t crimson_text_read(uint8_t *o, size_t c) { return 0; }

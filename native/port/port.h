@@ -155,19 +155,44 @@ bool media_probe(const char *path, Media *out);
 bool still_read(const char *path, double w, double h, Frame *out);
 /// Pictures of a file, in or against the clock. Not for use by two threads at a time.
 typedef struct Reader Reader;
-Reader *reader_new(void);
+enum { WINDOW = 256 };
+Reader *reader_new(int most); // videos come smaller, so that no side is longer than `most`; 0 leaves them as they are
 void reader_free(Reader *r);
 const char *reader_error(Reader *r); // NULL when all is well
 bool reader_size(const Reader *r, int *w, int *h); // of the file that is open, as shown; false without one
-/// The picture under `seconds`; the last one past the end. NULL with an empty path or on an error.
-const Frame *reader_frame(Reader *r, const char *path, double seconds, bool backwards);
+/// The picture under `seconds`; the last one past the end. NULL with an empty path or on an error. To go backwards, `back`
+/// says how many pictures to read and keep at a time, up to WINDOW: many are quicker in the end, few are there sooner.
+const Frame *reader_frame(Reader *r, const char *path, double seconds, int back);
+/// Whether that picture is at hand, or nearly so, without starting anew.
+bool reader_near(const Reader *r, const char *path, double seconds);
+double reader_first(const Reader *r); // where the first picture at hand begins
 void frame_layout(const Media *m, const uint8_t *data, Frame *f);
+Media media_sized(const Media *m, int w, int h); // the same, as ffmpeg hands it out when it is scaled
 /// Where a clip's own clock stands, with speed changes.
 double source_time(const J *clip, const J *motion, double local_ms);
 bool retimed(const J *motion);
 
 // ---- Finished pictures (render.c, card.c) ----
 bool png_save(const char *path, int w, int h, const uint8_t *rgba); // straight alpha
+void screen_pixels(const Pic *p, uint8_t *rgba, bool clear); // `clear` keeps the alpha, straight; else it is solid
 /// Both return what went wrong. `cfg` is what bridges/title_card/render_card.js reads.
 char *title_card(const J *cfg, const char *out);
 char *photo_png(const char *path, const char *out, double most); // upright, no side longer than `most`; 0 keeps its size
+/// What the viewer shows of a clip: w x h pixels of RGBA, for a screen. Times in milliseconds, on the clip's clock and
+/// the project's; `back` as for reader_frame.
+void screen_picture(Reader *r, const J *clip, const J *layers, int w, int h, double local, double global, int back, uint8_t *out);
+
+// ---- The editor's window (player.c, sound.c, strip.c) ---------------------------------------
+enum { SLOT_VIEWER = 1, SLOT_TIMELINE = 2 }; // see src/player.blood
+bool show_pixels(int slot, const uint8_t *rgba, int w, int h); // only on the window's thread
+void poke(void);       // wakes the window, which then asks crimson_av_pull what is new
+void poke_media(void); // the same, and the timeline has more to show
+enum { SOUND_RATE = 48000 };
+/// The sounds of an edit. Files are read in the background; until one is there it stays silent.
+typedef struct Mix Mix;
+Mix *mix_new(const J *edit);
+void mix_drop(Mix *m);
+void mix_into(Mix *m, double seconds, double speed, float *stereo, int n); // adds; forwards only
+/// Keeps the sound card asking play_into (player.c) for more. Without a card a clock does it.
+void speakers(bool on);
+void play_into(float *stereo, int n); // holds silence before

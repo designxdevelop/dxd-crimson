@@ -14,14 +14,14 @@
 
 static const J *dict(const J *v) { return v && v->type == J_DICT ? v : NULL; }
 static bool yes(const J *v) { return v && (v->type == J_TRUE || (v->type == J_NUM && v->num != 0)); }
+static int reversed(const J *motion) { return yes(get(motion, "reverse")) ? WINDOW : 0; }
 
 typedef struct { Range range; bool transparent, graphics_only; } Look;
 /// The picture of a clip at `local` milliseconds, with the layers of the project at `global`. Without the clip when it
 /// cannot be read; the reader knows why.
-static Pic picture(Reader *r, const J *clip, const char *path, const J *motion, const J *layers, int w, int h, double local, double global, Look look) {
+static Pic picture(Reader *r, const J *clip, const char *path, const J *motion, const J *layers, int w, int h, double local, double global, Look look, int back) {
     if (!*path) path = str(get(clip, "still"));
-    const J *back = get(motion, "reverse");
-    const Frame *f = reader_frame(r, look.graphics_only ? "" : path, source_time(clip, motion, local), yes(back));
+    const Frame *f = reader_frame(r, look.graphics_only ? "" : path, source_time(clip, motion, local), back);
     return composite(f, w, h, look.graphics_only ? NULL : motion, layers, local + num(get(clip, "motion_offset_ms"), 0), global,
         look.transparent || look.graphics_only, look.range);
 }
@@ -171,7 +171,7 @@ static char *encode_plan(const J *plan) {
 #undef ADD
 
     char *error = NULL;
-    Reader *reader = reader_new();
+    Reader *reader = reader_new(0);
     Proc *out = run(argv, P_IN | P_ERR);
     if (!out) error = copy_str("ffmpeg is not installed, or cannot be started.");
     const J *clip = clips->child;
@@ -180,7 +180,7 @@ static char *encode_plan(const J *plan) {
     for (int64_t i = 0; i < count && !error; i++) {
         double at = (double)i * rate_den * fps / rate_num;
         while (clip->next && at >= start + num(get(clip, "frames"), 0)) { start += num(get(clip, "frames"), 0); clip = clip->next; }
-        Pic p = picture(reader, clip, str(get(clip, "path")), dict(get(clip, "motion")), layers, w, h, (at - start) * 1000 / fps, at * 1000 / fps, look);
+        Pic p = picture(reader, clip, str(get(clip, "path")), dict(get(clip, "motion")), layers, w, h, (at - start) * 1000 / fps, at * 1000 / fps, look, reversed(dict(get(clip, "motion"))));
         if (reader_error(reader)) { error = copy_str(reader_error(reader)); pic_free(&p); break; }
         k.p = &p;
         if (!k.out) k.out = zalloc(pack_size(&k));
@@ -226,17 +226,27 @@ uint64_t crimson_av_encode(const uint8_t *plan, size_t n, uint8_t *dst, size_t c
 
 // ---- Single pictures ------------------------------------------------------------------------
 
-typedef struct { const Pic *p; uint8_t *out; } Eight;
+typedef struct { const Pic *p; uint8_t *out; bool clear; } Eight;
 static void eight_rows(void *ctx, int from, int to) {
     Eight *e = ctx;
     int w = e->p->w;
     float *m = zalloc((size_t)w * 3 * sizeof *m), *c[3] = { m, m + w, m + 2 * w };
     for (int y = from; y < to; y++) {
-        from_light(e->p->px + (size_t)y * (size_t)w * 4, w, OUT_SRGB, false, c);
-        uint8_t *o = e->out + (size_t)y * (size_t)w * 3;
-        for (int x = 0; x < w; x++) for (int i = 0; i < 3; i++) o[x * 3 + i] = (uint8_t)(limit(c[i][x], 0, 1) * 255 + .5);
+        const float *px = e->p->px + (size_t)y * (size_t)w * 4;
+        from_light(px, w, OUT_SRGB, e->clear, c);
+        uint8_t *o = e->out + (size_t)y * (size_t)w * 4;
+        for (int x = 0; x < w; x++, o += 4) {
+            for (int i = 0; i < 3; i++) o[i] = (uint8_t)(limit(c[i][x], 0, 1) * 255 + .5);
+            o[3] = e->clear ? (uint8_t)(limit(px[x * 4 + 3], 0, 1) * 255 + .5) : 255;
+        }
     }
     free(m);
+}
+void screen_pixels(const Pic *p, uint8_t *out, bool clear) { parallel(p->h, 16, eight_rows, &(Eight){ p, out, clear }); }
+void screen_picture(Reader *r, const J *clip, const J *layers, int w, int h, double local, double global, int back, uint8_t *out) {
+    Pic p = picture(r, clip, str(get(clip, "path")), dict(get(clip, "motion")), layers, w, h, local, global, (Look){ 0 }, back);
+    screen_pixels(&p, out, false);
+    pic_free(&p);
 }
 static void grow(void *ctx, void *data, int n) { put(ctx, data, (size_t)n); }
 bool png_save(const char *path, int w, int h, const uint8_t *rgba) {
@@ -273,11 +283,11 @@ static void preview(Reader *r, const J *request, const J *clip, Buf *b) {
     double local = num(get(request, "localMS"), 0), frame = 1000 / fmax(1, num(get(clip, "fps"), 0)), nearest = round(local / frame) * frame;
     if (fabs(local - nearest) < 1) local = nearest;
     int pw = (int)round(w), ph = (int)round(h);
-    Pic p = picture(r, clip, path, motion, get(request, "layers"), pw, ph, local, num(get(request, "timeMS"), 0), (Look){ 0 });
-    Eight e = { &p, zalloc((size_t)pw * (size_t)ph * 3) };
+    Pic p = picture(r, clip, path, motion, get(request, "layers"), pw, ph, local, num(get(request, "timeMS"), 0), (Look){ 0 }, reversed(motion) ? 12 : 0);
+    uint8_t *px = zalloc((size_t)pw * (size_t)ph * 4);
     Buf jpeg = { 0 };
-    parallel(ph, 16, eight_rows, &e);
-    stbi_write_jpg_to_func(grow, &jpeg, pw, ph, 3, e.out, 86);
+    screen_pixels(&p, px, false);
+    stbi_write_jpg_to_func(grow, &jpeg, pw, ph, 4, px, 86);
     int sw = pw, sh = ph;
     bool any = reader_size(r, &sw, &sh);
     putf(b, "{\"sourceWidth\":%d,\"sourceHeight\":%d,\"note\":", sw, sh);
@@ -286,7 +296,7 @@ static void preview(Reader *r, const J *request, const J *clip, Buf *b) {
     base64(b, (uint8_t *)jpeg.p, jpeg.n);
     puts_(b, "\"}");
     free(jpeg.p);
-    free(e.out);
+    free(px);
     pic_free(&p);
 }
 
@@ -301,7 +311,7 @@ uint64_t crimson_av_preview(const uint8_t *json, size_t n, uint8_t *dst, size_t 
     if (doc_read(&d, json, n)) {
         once(&state, preview_ready);
         lock(preview_lock);
-        if (!reader) reader = reader_new();
+        if (!reader) reader = reader_new(0);
         preview(reader, get(d.root, "request"), get(d.root, "clip"), &b);
         unlock(preview_lock);
         doc_free(&d);
