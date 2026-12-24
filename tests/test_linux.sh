@@ -4,19 +4,21 @@
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ARCHIVE="$(realpath "$1")"; OUT="${2:-out}"; mkdir -p "$OUT"; OUT="$(realpath "$OUT")"
+# Root made these, and somebody else picks them up.
+trap 'chmod -R a+rX "$OUT"' EXIT
 
 # What install.sh tells people to get, plus a driver that draws without a graphics card.
-if command -v pacman; then pacman -Syu --noconfirm --needed ffmpeg curl python chromium wayland libxkbcommon libxcb harfbuzz fontconfig freetype2 vulkan-icd-loader vulkan-swrast >/dev/null
+if command -v pacman; then pacman -Syu --noconfirm --needed ffmpeg curl python chromium wayland libxkbcommon libxcb harfbuzz fontconfig freetype2 vulkan-icd-loader vulkan-swrast ttf-dejavu >/dev/null
 elif command -v apt-get; then
   apt-get update -qq; export DEBIAN_FRONTEND=noninteractive
-  apt-get install -y -qq ffmpeg curl python3 libwayland-client0 libxkbcommon0 libxcb1 libxcb-randr0 libharfbuzz0b libfontconfig1 libfreetype6 libvulkan1 mesa-vulkan-drivers >/dev/null
+  apt-get install -y -qq ffmpeg curl python3 libwayland-client0 libxkbcommon0 libxcb1 libxcb-randr0 libharfbuzz0b libfontconfig1 libfreetype6 libvulkan1 mesa-vulkan-drivers fonts-dejavu-core >/dev/null
   # Ubuntu's own chromium is a snap, which needs a running system.
   if ! grep -qi ubuntu /etc/os-release; then apt-get install -y -qq chromium >/dev/null; fi
 elif command -v dnf; then
   dnf -y -q install "https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm" >/dev/null
-  dnf -y -q install --allowerasing ffmpeg curl python3 chromium libwayland-client libxkbcommon libxcb harfbuzz fontconfig freetype vulkan-loader mesa-vulkan-drivers >/dev/null
+  dnf -y -q install --allowerasing ffmpeg curl python3 chromium libwayland-client libxkbcommon libxcb harfbuzz fontconfig freetype vulkan-loader mesa-vulkan-drivers dejavu-sans-fonts >/dev/null
 elif command -v zypper; then
-  zypper -q -n install curl python3 chromium libwayland-client0 libxkbcommon0 libxcb1 libxcb-randr0 libharfbuzz0 fontconfig libfreetype6 libvulkan1 libvulkan_lvp ffmpeg gawk findutils >/dev/null
+  zypper -q -n install curl python3 chromium libwayland-client0 libxkbcommon0 libxcb1 libxcb-randr0 libharfbuzz0 fontconfig libfreetype6 libvulkan1 libvulkan_lvp dejavu-fonts ffmpeg gawk findutils >/dev/null
 fi
 
 export HOME="${HOME:-/root}" PATH="$HOME/.local/bin:$PATH"

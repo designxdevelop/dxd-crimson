@@ -58,10 +58,10 @@ install() {
   if ! version="$("$new/Crimson/bin/crimson" --version 2>"$new/why")"; then
     if ldd "$new/Crimson/bin/crimson" 2>/dev/null | grep -q 'not found'; then
       echo "Some libraries are missing on this computer. Get them, then run this again:"
-      packages "wayland libxkbcommon libxcb harfbuzz fontconfig freetype2 vulkan-icd-loader" \
-        "libwayland-client0 libxkbcommon0 libxcb1 libxcb-randr0 libharfbuzz0b libfontconfig1 libfreetype6 libvulkan1 mesa-vulkan-drivers" \
-        "libwayland-client libxkbcommon libxcb harfbuzz fontconfig freetype vulkan-loader mesa-vulkan-drivers" \
-        "libwayland-client0 libxkbcommon0 libxcb1 libxcb-randr0 libharfbuzz0 fontconfig libfreetype6 libvulkan1"
+      packages "wayland libxkbcommon libxcb harfbuzz fontconfig freetype2 vulkan-icd-loader ttf-dejavu" \
+        "libwayland-client0 libxkbcommon0 libxcb1 libxcb-randr0 libharfbuzz0b libfontconfig1 libfreetype6 libvulkan1 mesa-vulkan-drivers fonts-dejavu-core" \
+        "libwayland-client libxkbcommon libxcb harfbuzz fontconfig freetype vulkan-loader mesa-vulkan-drivers dejavu-sans-fonts" \
+        "libwayland-client0 libxkbcommon0 libxcb1 libxcb-randr0 libharfbuzz0 fontconfig libfreetype6 libvulkan1 dejavu-fonts"
       exit 1
     fi
     cat "$new/why" >&2

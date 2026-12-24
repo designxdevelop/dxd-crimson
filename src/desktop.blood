@@ -81,6 +81,9 @@ pub enum StudioMsg {
     Set { field: Field, text: str },
     /// Opens the text view over a prompt.
     Write(Field),
+    /// Typing and clicking in a prompt where Crimson draws it itself (textbox.blood).
+    Pen { field: Field, ev: ui.InputEvent },
+    Blink,
     Volume(f32),
     Make(str),
     MakeAll,
@@ -175,6 +178,10 @@ pub struct Studio {
     pub quit_after_capture: bool = false,
     /// The prompt being written, if any.
     pub writing: Option<Field> = .None,
+    /// Where it stands in there, outside the Mac.
+    pub pen: Pen = blank_pen(),
+    /// Where input methods were told the caret is.
+    pub ime: Option<ui.Rect> = .None,
     /// The keyboard goes to the address field next.
     pub asking: bool = false,
     pub on_edge: bool = false,
@@ -1160,12 +1167,12 @@ priv fn enter(mut s: Studio, move p: Project) needs { std.sys.Fs } {
 
 // ---- Messages ------------------------------------------------------------------------------
 
-pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: StudioMsg, mut cmds: ui.Cmds<StudioMsg>) needs { ui.desktop.Host, ui.desktop.CredentialHost, Av, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: StudioMsg, mut cmds: ui.Cmds<StudioMsg>) needs { ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, Av, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     // Typing keeps the keyboard in its field. Anything else hands it back to the timeline, so that
     // Space plays instead of pressing the last button again. A prompt has a keyboard of its own: the
     // timeline waits below it, and a click that leaves the prompt decides alone where the keyboard goes.
-    let background = msg is .Wake | .Tick | .Save | .AutoMake | .CheckDisk | .HideNote | .CheckUpdate { asked: false } | .Edge(_) | .Volume(_) | .Scrub(_) | .Wheel { .. }
-    let in_field = msg is .Set { field: .Name | .Headline | .Sub | .Length | .Delivery | .Address | .VideoName | .BrandName | .Tagline | .Typeface | .Color | .Back | .Ink, .. }
+    let background = msg is .Wake | .Tick | .Save | .AutoMake | .CheckDisk | .HideNote | .CheckUpdate { asked: false } | .Edge(_) | .Volume(_) | .Scrub(_) | .Wheel { .. } | .Blink
+    let in_field = msg is .Pen { .. } | .Set { field: .Name | .Headline | .Sub | .Length | .Delivery | .Address | .VideoName | .BrandName | .Tagline | .Typeface | .Color | .Back | .Ink, .. }
     if s.home && !(msg is .Started | .Wake | .Tick | .HideNote | .CheckUpdate { .. } | .Open(_) | .Tool(_) | .ManageKey(_) | .Restart | .Later | .Quit | .Document { .. } | .PlayFile(_) | .Reveal(_) | .FillWindow) { return }
     if s.recording && msg is .Direct {
         say(mut s, "Stop recording before changing projects or using the Director.", false)
@@ -1237,6 +1244,11 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
         .HideNote => { s.note = .None },
         .Edge(on) => { s.on_edge = on },
         .Write(f) => { s.writing = .Some(f) },
+        .Pen { field, ev } => on_pen(mut s, field, ev),
+        .Blink => {
+            s.pen.shows = !s.pen.shows
+            s.pen.blink_at = s.now + BLINK
+        },
         .Quit => {
             if s.recording {
                 if !s.quit_after_capture {
@@ -1275,6 +1287,7 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
         },
         .Do(a) => {
             let gone = s.sel.clone()
+            if a is .Leave { s.writing = .None }
             act(mut s, a)
             if a is .Delete && s.sel != gone { stop(mut s, mut pool, gone) }
         },
@@ -1334,7 +1347,10 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
         .ManageKey(id) => manage_key(mut s, mut pool, id),
     }
     run_queue(mut s, mut pool)
-    if !s.home && !background && !in_field && s.sheet is .None { cmds.focus(if s.asking { address_id() } else { timeline_id() }) }
+    if !s.home && !background && !in_field && s.sheet is .None {
+        let writing: Option<Field> = if std.os.target() is .MacOs { .None } else { s.writing }
+        cmds.focus(if s.asking { address_id() } else if writing is .Some(f) { prompt_id(f) } else { timeline_id() })
+    }
     if !background { s.asking = false }
 }
 
@@ -1543,7 +1559,7 @@ priv fn sync_text(mut s: Studio, at: Option<ui.Rect>) needs { Av } {
 }
 
 /// Names the prompt that is being written, "" for none.
-priv fn Studio.box_key(s: Studio) -> str { if s.writing is .Some(f) { "$f ${s.sel} ${s.p.id}" } else { "" } }
+fn Studio.box_key(s: Studio) -> str { if s.writing is .Some(f) { "$f ${s.sel} ${s.p.id}" } else { "" } }
 
 /// The text view holds new text, or lost the keyboard. A quick click opens the next prompt before the
 /// last one has said so, and what that one says is old by then.
@@ -1594,7 +1610,7 @@ priv fn attach(mut s: Studio, mut sh: ui.Window) needs { ui.WindowHost, Av, std.
         if ui.ExternalSlot.new(raw) is .Some(slot) { let _ = sh.upload_external(slot, [0u8, 0u8, 0u8, 255u8], 1u64, 1u64, .Bgra8) }
     }
     s.fd = Av.open(s.host)
-    let _ = sh.font(ui.FACE_USER, "Avenir Next", 3u8)
+    add_faces(mut sh, s.repo_root)
     for (template, _) in LOOKS {
         let id = ui.ImageId { raw: 0u32 }
         if (try std.sys.Fs.read(std.path.join(s.repo_root, "web/looks/$template.png"))) is .Ok(raw) {
@@ -1636,6 +1652,7 @@ pub fn run_desktop_app(work_root: str, repo_root: str) -> u8 needs { ui.WindowHo
         if s.make_at != 0 { r.sh.at("make", s.make_at, .AutoMake) }
         if s.note.is_some() { r.sh.at("note", s.note_until, .HideNote) }
         if s.update_at != 0 { r.sh.at("update", s.update_at, .CheckUpdate { asked: false }) }
+        if s.writing.is_some() && s.pen.blink_at != 0 { r.sh.at("blink", s.pen.blink_at, .Blink) }
         if !started && s.host != 0 {
             started = true
             r.sh.at("start", s.now, .Started)
@@ -1671,6 +1688,7 @@ pub fn run_desktop_app(work_root: str, repo_root: str) -> u8 needs { ui.WindowHo
                             let held = !lw.session.scene.eph.focus.is_none()
                             if s.held && !held && !s.home && s.sheet is .None { r.sh.at("adrift", s.now, .Adrift) }
                             s.held = held
+                            if !(std.os.target() is .MacOs) { sync_pen(mut s, mut lw.sh, lw.session.scene) }
                         }
                     }
                     r.reconcile_wakes()
@@ -1691,7 +1709,7 @@ pub fn run_desktop_app(work_root: str, repo_root: str) -> u8 needs { ui.WindowHo
                             lw.session.scene.ensure_capacity(2048u64)
                         }
                         s.inset = Av.inset().to_f32()
-                        let _ = lw.sh.set_cursor(if s.on_edge { .ResizeEW } else { .Default })
+                        if std.os.target() is .MacOs { let _ = lw.sh.set_cursor(if s.on_edge { .ResizeEW } else { .Default }) }
                         sync_player(mut s)
                         if !s.home { paint_strip(mut s) }
                         draw_studio(s, mut lw.session.scene.draft)
