@@ -460,10 +460,27 @@ char *choose_one(const char *title, const char *button, const char *kind, const 
     return first;
 }
 
+#ifdef _WIN32
+static BOOL CALLBACK is_editor(HWND w, LPARAM out) {
+    wchar_t name[32] = { 0 };
+    GetClassNameW(w, name, 32);
+    if (wcscmp(name, L"BloodUiWindowClass")) return TRUE;
+    *(HWND *)out = w;
+    return FALSE;
+}
+#endif
+
 /// The window is open.
 void desk_open(void) {
 #ifdef _WIN32
-    g_window = GetActiveWindow();
+    EnumThreadWindows(GetCurrentThreadId(), is_editor, (LPARAM)&g_window);
+    // The toolkit gives it no icon.
+    wchar_t me[MAX_PATH];
+    HICON big = NULL, small = NULL;
+    GetModuleFileNameW(NULL, me, MAX_PATH);
+    ExtractIconExW(me, 0, &big, &small, 1);
+    if (big) SendMessageW(g_window, WM_SETICON, ICON_BIG, (LPARAM)big);
+    if (small) SendMessageW(g_window, WM_SETICON, ICON_SMALL, (LPARAM)small);
 #else
     if (g_wayland) setenv("WAYLAND_DISPLAY", g_wayland, 1);
 #endif
