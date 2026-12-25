@@ -1,12 +1,12 @@
 # Models, providers and Director
 
-Add keys in **Settings**, then open **Models** to pick a provider and model for each task. Choose **Save** to keep the choices in this project. In the desktop app, **Default models** on the home screen sets the starting choices for new projects. You can also check **Also use these models for new projects** while saving an existing project’s choices. Where a choice has no key, a new project takes a connected service that can do the same, so there is nothing to choose before the first video.
+Add keys in **Settings**, then open **Models** to pick a provider and model for each task. Choose **Save** to keep the choices in this project. In the desktop app, **Default models** on the home screen sets the starting choices for new projects. You can also check **Also use these models for new projects** while saving an existing project’s choices. New projects start with direct Gemini for writing, direction, images, video, voice and music. Adding another key leaves these choices in place until you select a different provider.
 
 The desktop app stores credentials in the macOS Keychain, Windows Credential Manager or the Linux desktop keyring. If the Linux keyring is unavailable, Crimson uses an owner-only file. An environment variable for that provider takes precedence over a saved key.
 
 | Planner | Environment variable | Default model | Automatic Director |
 | --- | --- | --- | --- |
-| Google Gemini | `GEMINI_API_KEY` | `gemini-4-neon` | OpenCode if it is installed, otherwise built in |
+| Google Gemini | `GEMINI_API_KEY` | `gemini-4-neon` | Built in |
 | OpenAI | `OPENAI_API_KEY` | `gpt-6.3-astra` | Built in |
 | Anthropic | `ANTHROPIC_API_KEY` | `claude-sonnet-5-6` | Built in |
 | OpenCode Zen | `OPENCODE_API_KEY` | `gpt-5.4-mini` | Built in |
@@ -138,7 +138,7 @@ crimson provider launch --active openai --model gpt-6.3-astra \
 
 Run `crimson provider launch` to inspect the saved choices. Image, voice and video model flags apply to their selected providers.
 
-- **Automatic** follows the planner. To preserve older projects, the Gemini planner uses the external OpenCode CLI in automatic mode when it is installed. Without it, Gemini itself is the Director.
+- **Automatic** follows the storyboard provider and model. New projects use Gemini 4 Neon unless you saved different defaults.
 - **OpenAI, Anthropic, OpenCode Zen and Gemini** use their respective API keys for built-in editing. Enter a plain model ID. Leaving that ID empty uses the project's saved text model for the chosen provider.
 - **OpenCode CLI** uses OpenCode’s own authentication and a qualified model such as `openai/gpt-6.3-astra`. A one-time `--model provider/model` on `crimson opencode direct` takes precedence over the saved route and leaves it unchanged.
 

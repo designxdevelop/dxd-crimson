@@ -374,7 +374,6 @@
   function helpFor(task, id, selected) {
     const [key] = task;
     if (id === 'auto') {
-      if (key === 'director' && getRoute('active') === 'gemini') return 'Uses the OpenCode CLI for this storyboard provider.';
       return key === 'director' ? 'Uses the storyboard provider and model.' : 'Uses the text-to-video model.';
     }
     if (id === 'opencode') return 'Uses your local OpenCode login and a provider/model ID.';
@@ -385,6 +384,7 @@
     if (key === 'captions') return 'Transcribe exported audio for a timed SRT subtitle file.';
     if (key === 'image_video') return 'Animate a still as the first frame of a shot.';
     if (key === 'videos') return 'Generate a clip from a written prompt. Duration limits vary by model.';
+    if (key === 'voices' && id === 'zen' && selected?.startsWith('gemini-')) return 'Zen reads only the script. Choose Google Gemini to apply delivery notes.';
     if (key === 'voices') return 'Select a speaker and delivery on the voice clip.';
     return key === 'active' ? 'Turn a brief or website into a shot list.' : 'Review pacing, rewrite copy and edit clips.';
   }
@@ -451,8 +451,7 @@
       };
       if (route === 'auto') {
         const parent = key === 'director' ? 'active' : 'videos';
-        const inherited = key === 'director' && getRoute(parent) === 'gemini' ? provider.opencode_model || 'OpenCode CLI' :
-          provider[keyFor(parent, getRoute(parent))];
+        const inherited = provider[keyFor(parent, getRoute(parent))];
         select.add(new Option(displayName(inherited || 'Automatic'), ''));
         select.disabled = true;
         provider[field] = '';
@@ -476,7 +475,7 @@
           if (!custom.hidden) custom.focus();
           const value = select.value || custom.value.trim();
           provider[field] = validModel(route, value) ? value : '';
-          const inherited = key === 'videos' ? 'image_video' : key === 'active' && route !== 'gemini' ? 'director' : '';
+          const inherited = key === 'videos' ? 'image_video' : key === 'active' ? 'director' : '';
           if (inherited && getRoute(inherited) === 'auto') {
             $(inherited + 'Model').options[0].textContent = displayName(provider[field]) || 'Automatic';
           }
