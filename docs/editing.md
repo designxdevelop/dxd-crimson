@@ -23,6 +23,26 @@ Use Ctrl for Command (⌘) and Alt for Option on Windows and Linux. Right-click 
 | S, Q, W | Split, trim the start, trim the end |
 | N, F, + − | Snapping, fit, zoom |
 
+## Several timelines
+
+A project can hold more than one timeline: the full film and a teaser, or two storyboards to compare. Click the name of the timeline beside the project's name to add, copy, rename, open or delete one. Each has its own storyboard, clips and sound. All of them share the project's media, so a copy takes no extra room. Crimson opens the one you worked on last.
+
+For agents and the command line, a timeline has an id of its own, like `launch~2`, that works wherever a project's id does.
+
+## Media
+
+Open **Media** to import footage, photos and sound without adding them to the timeline. The plus puts a file on the timeline, the layers put it on top.
+
+Crimson copies what you import into the project, in the background. You can use a clip right away: until its copy is complete, Crimson uses the original. The originals are never moved or deleted. Footage in a project from an earlier version stays where it is until you choose **Copy into project**.
+
+If a file has gone somewhere else, **Find** shows Crimson where. It then looks for other missing files in the same folder.
+
+## Saving
+
+Crimson saves by itself, about half a second after every change. Saving writes one small file and leaves your footage alone, however much there is of it.
+
+About every ten minutes Crimson keeps an older save, up to 20 for each timeline. They are listed below the timelines. **Go back to it** brings one back, and Undo takes that back. If a project file is ever damaged, Crimson opens the newest older save and keeps the damaged file, too. Older saves hold your edits, not your footage, so keep a backup of your files.
+
 ## Cut the words
 
 Open **Words** and Crimson writes down what is said in your footage and voiceovers. Transcription runs on your computer for free. On macOS 26 or later, Crimson asks Apple Speech first. Windows, Linux and Macs without an available Apple language model use local Whisper. It downloads the speech model once. Your footage stays on your computer.

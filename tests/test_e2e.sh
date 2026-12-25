@@ -38,6 +38,9 @@ echo "=== 3. Render a title card, Baku 3D (preview) and Blender 3D (preview) ===
 
 echo "=== 4. Assemble master MP4 + contact sheet + Resolve FCPXML/EDL ==="
 "${BIN}" assemble e2e-reel
+"${BIN}" timelines e2e-reel copy "Teaser"
+"${BIN}" media e2e-reel "${CRIMSON_HOME}/projects/e2e-reel/exports/e2e-reel-master.mp4"
+"${BIN}" timelines "e2e-reel~2" delete
 "${BIN}" resolve export e2e-reel
 # The bridge can export files successfully while Resolve is closed.
 sync_result="$("${BIN}" resolve sync e2e-reel --mode sync)"

@@ -167,6 +167,45 @@ def check_pauses(win):
     print("After a pause: the picture is the one where the split falls,", win.cuts())
 
 
+def check_media(win, home):
+    """A film from elsewhere is copied into the project, and a new timeline is a file of its own."""
+    def click(x, y):
+        run("xdotool", "mousemove", "--window", win.id, str(x), str(y), "click", "1")
+        time.sleep(.5)
+
+    def wait(done, what):
+        until = time.monotonic() + 10
+        while not done() and time.monotonic() < until:
+            time.sleep(.1)
+        assert done(), what
+
+    def paths():
+        return {shot["video_path"] for shot in json.loads(win.file.read_text())["shots"]}
+
+    folder, before = win.file.parent, win.cuts()
+    click(42, 747)
+    win.look("media")
+    click(1278, 239)
+    wait(lambda: paths() != {str(home / "film.mp4")}, "the film was not copied into the project")
+    copied = folder / "assets" / "film.mp4"
+    assert copied.read_bytes() == (home / "film.mp4").read_bytes(), "the copy is not the film"
+    assert all((folder / p).resolve() == copied.resolve() for p in paths()), paths()
+    assert not list(folder.rglob("*.crimson-part")) and win.cuts() == before
+    win.look("media-copied")
+    saved = win.file.read_bytes()
+    click(273, 26)
+    win.look("timelines")
+    click(550, 421)
+    wait(lambda: (folder / "timeline-2.json").exists(), "no second timeline")
+    win.look("timeline-2")
+    click(290, 26)
+    win.look("timelines-2")
+    click(700, 411)
+    wait(lambda: win.picture(win.look()) is not None, "the first timeline did not come back")
+    assert win.file.read_bytes() == saved, "a new timeline changed the first one"
+    print("The film was copied into the project, and a second timeline left the first one alone.")
+
+
 def check_signal(win):
     """The end of a session closes the window as its button does. What was changed a moment before is saved."""
     before = win.cuts()
@@ -246,6 +285,7 @@ def main():
             check_edits(win)
             check_agent(win, home)
             check_pauses(win)
+            check_media(win, home)
             check_signal(win)
             check_leftovers(home)
         finally:
