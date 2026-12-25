@@ -97,12 +97,21 @@ pub fn read_heard(root: str, p: Project, language: str) -> (Vec<Heard>, bool) ne
     (out, all)
 }
 
-/// Whisper often gives a pause to the word on either side. Trim the two
-/// timestamps to the silence measured while decoding the same audio.
+/// Shares a stretch of time among some words.
+priv fn share_time(mut words: Vec<Spoken>, first: u64, last: u64, from: u64, to: u64) {
+    let n = last - first + 1
+    if to < from + n { return }
+    for i in 0..n {
+        words[first + i].from = from + (to - from) * i / n
+        words[first + i].to = from + (to - from) * (i + 1) / n
+    }
+}
+
+/// Whisper often gives a pause to the words on either side, or puts words into it. Move them out of the
+/// silence measured while decoding the same audio.
 priv fn word_pauses(mut words: Vec<Spoken>, report: str) {
-    if words.len() < 2 { return }
     let start: Option<u64> = .None
-    let at: u64 = 1
+    let done: u64 = 0
     for line in report.lines() {
         let field = line.trim().split("=")
         if field.len() != 2 { continue }
@@ -114,12 +123,34 @@ priv fn word_pauses(mut words: Vec<Spoken>, report: str) {
         let .Some(from) = start else { continue }
         start = .None
         if time <= from || time - from < PAUSE_MS { continue }
-        // Find the word boundary nearest the middle of this pause.
-        while at + 1 < words.len() && words[at].from + words[at + 1].from < from + time { at += 1 }
-        if words[at - 1].from >= from || words[at].to <= time { continue }
-        words[at - 1].to = std.num.min(words[at - 1].to, from)
-        words[at].from = std.num.max(words[at].from, time)
+        // The word boundary nearest the middle of this pause. One after a comma or a full stop may be half a pause further away.
+        let (at, best) = (0u64, 0u64)
+        for i in done + 1..words.len() {
+            let (twice, middle) = (words[i].from * 2, from + time)
+            let off = if twice > middle { twice - middle } else { middle - twice }
+            if ![".", ",", "!", "?", ";", ":", "…", "。", "、", "！", "？"].any(|mark| words[i - 1].text.ends_with(mark)) { off += time - from }
+            if at == 0 || off < best { at = i; best = off }
+        }
+        if at == 0 { continue }
+        let (first, last) = (at - 1, at)
+        while first > done && words[first].from >= from { first -= 1 }
+        while last + 1 < words.len() && words[last].to <= time { last += 1 }
+        if words[first].from >= from || words[last].to <= time { continue }
+        if first == at - 1 { words[first].to = std.num.min(words[first].to, from) } else { share_time(mut words, first, at - 1, words[first].from, from) }
+        if last == at { words[at].from = std.num.max(words[at].from, time) } else { share_time(mut words, at, last, time, words[last].to) }
+        done = at
     }
+}
+
+/// Whisper gives some words no time at all. They take theirs from the next one that has some.
+priv fn word_lengths(mut words: Vec<Spoken>) {
+    let first: u64 = 0
+    for i in 0..words.len() {
+        if words[i].to <= words[i].from { continue }
+        if first < i { share_time(mut words, first, i, words[first].from, words[i].to) }
+        first = i + 1
+    }
+    if first > 0 && first < words.len() { share_time(mut words, first - 1, words.len() - 1, words[first - 1].from, words[first - 1].to) }
 }
 
 /// Whisper's command line writes one timed segment per word with -ml 1 -sow. Keep the same format as Apple Speech.
@@ -134,10 +165,11 @@ priv fn whisper_words(raw: str, report: str) -> str fails { CrimsonError } {
         let from = mcp_arg_u64(offsets.to_owned(), "from", 0)
         let to = mcp_arg_u64(offsets.to_owned(), "to", 0)
         let text = json_text(row, "text").trim()
-        if text.is_empty() || to <= from { continue }
+        if text.is_empty() { continue }
         words.push(Spoken { from, to, text: text.clone() })
     }
     word_pauses(mut words, report)
+    word_lengths(mut words)
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("listener", "whisper")
@@ -197,6 +229,14 @@ test "the local listener keeps word times and skips blank segments" {
     let words: Vec<Spoken> = [Spoken { from: 0, to: 370, text: "And" }, Spoken { from: 370, to: 2700, text: "later." }]
     word_pauses(mut words, "lavfi.silence_start=0.3\nlavfi.silence_end=2.1\n")
     assert words[0].to == 300 && words[1].from == 2100
+    // A word inside the pause belongs to the phrase that it ends.
+    let late: Vec<Spoken> = [Spoken { from: 400, to: 900, text: "the" }, Spoken { from: 1500, to: 3300, text: "kitchen." }, Spoken { from: 3300, to: 3700, text: "Today" }]
+    word_pauses(mut late, "lavfi.silence_start=1.2\nlavfi.silence_end=3.2\n")
+    assert late[0].to == 800 && late[1] == Spoken { from: 800, to: 1200, text: "kitchen." } && late[2].from == 3300
+    // Words without any time stay, and come after the pause.
+    let squeezed = whisper_words(r#"{"transcription":[{"text":" kitchen.","offsets":{"from":600,"to":1120}},{"text":" Today","offsets":{"from":3760,"to":3760}},{"text":" we","offsets":{"from":3760,"to":3760}},{"text":" bake","offsets":{"from":3880,"to":4500}},{"text":" it.","offsets":{"from":4500,"to":4500}}]}"#, "lavfi.silence_start=1.2\nlavfi.silence_end=3.9\n")?
+    assert read_words(squeezed) == .Some([Spoken { from: 600, to: 1120, text: "kitchen." }, Spoken { from: 3900, to: 4100, text: "Today" },
+        Spoken { from: 4100, to: 4300, text: "we" }, Spoken { from: 4300, to: 4400, text: "bake" }, Spoken { from: 4400, to: 4500, text: "it." }])
 }
 
 /// Writes down every file that has not been yet. Use a language like de-DE or leave it to the listener.
