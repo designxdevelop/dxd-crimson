@@ -11,9 +11,9 @@ One [Blood](https://blood-lang.org/) 0.0.21 program runs the editor, command lin
 | `src/edit.blood` | Trim, split, reorder, undo, and the fields an agent may change |
 | `src/timeline.blood` | Where everything lies on the timeline, and what a hand does to it there |
 | `src/takes.blood` | Every version of a clip that was made. A take is the clip as it was then |
-| `src/words.blood`, `src/words_panel.blood`, `bridges/speech/` | What is said in a video, and cutting by it. A small Swift program asks Apple's speech recognition, on this Mac |
+| `src/words.blood`, `src/words_panel.blood`, `bridges/speech/` | Local transcription and text-based edits. Apple Speech on macOS 26 or later, with a local Whisper listener for other systems and missing speech assets |
 | `src/layers.blood` | What lies over the video, as the timeline sees it |
-| `src/tools.blood` | Python, Chrome, Baku and Blender for a Mac without them: exact versions, checked by their SHA-256, in a folder of their own. Whatever is installed already goes first |
+| `src/tools.blood` | Checks for existing tools and installs missing ones from pinned downloads. Verifies the SHA-256 of each download before use |
 | `scripts/build-ffmpeg.sh`, `bridges/ffmpeg/` | FFmpeg and x264 from source, for the app |
 | `src/which.blood` | Which video and which clip somebody means: by id, by name, by file, or the one open and selected in the editor, which it writes to `.open.json` in the workspace |
 | `src/talk.blood` | The chat about one clip: what the model is told, the pictures it sees, and the changes it may make. Also opens Claude Code with that clip |
@@ -216,7 +216,7 @@ A `fade` works for every clip, footage too. The player and the export draw it ov
 
 ## The browser version (`crimson studio`, `127.0.0.1:4310`)
 
-It binds to this Mac only, checks `Host` and `Origin`, takes only JSON for changes, serves media sandboxed, and runs one render at a time.
+It listens on the loopback interface, checks `Host` and `Origin`, takes only JSON for changes, serves media sandboxed, and runs one render at a time.
 
 Static UI files:
 - `GET /` -> `web/index.html`
@@ -317,7 +317,7 @@ A world is a short program on `bridges/baku/stage.js`, a film set for enormous p
 - **Who writes it.** `write_scene` in `src/world.blood` has the storyboard model write the program, builds it, shows the model four pictures and lets it correct them, up to five requests in all. Errors go back to it, too. Agents and the Director do the same themselves through the `crimson_world` tool, and `crimson world` does it from a shell. The program is kept as `assets/world-<shot>-<time>.js` and written again only when the words of the shot change.
 - **What is seen through the opening.** The clip behind it is made first (`making_order`), generated film two seconds longer than its shot (`film_lead`). It goes to Blender as one lossless file. The opening shows it exactly as a flat screen would, untouched by the light and the lens of the world, so the crossing is the same picture on both sides of the cut. Its sound comes up while the camera flies in.
 - **How it is rendered.** Cycles with 40 samples (16 for a title in light), noise removed, motion blur, on the graphics chip where Blender finds one. A draft has 12 samples, 640 pixels and 8 frames a second. In a video beyond Full HD or 30 frames a second a world is made at that size, with every second or third frame, and the cut scales it up, unless the clip says `"full_size": true` (`render_size` in `src/baku.blood`).
-- **What may go wrong.** Baku gives the graphics card to a few Blenders at a time, for all programs of this Mac together, and about one render in ten fails for no reason. So `src/baku.blood` renders four frames at a time, waits for a place as long as it takes, asks again after an error, and carries on in a new Blender when one dies. Baku itself would start an empty Blender in the place of a dead one and render that: every command but `session.reset` therefore says `--no-start`. The frames wait in `renders/<shot>-<hash>-frames` until all of them are there. The hash covers all that can be seen in them, so the next render makes only the missing ones.
+- **What may go wrong.** Baku shares a limited number of Blender workers across programs on the same computer. A worker can stop in the middle of a render. So `src/baku.blood` renders four frames at a time, waits for a place as long as it takes, asks again after an error, and carries on in a new Blender when one dies. Baku itself would start an empty Blender in the place of a dead one and render that: every command but `session.reset` therefore says `--no-start`. The frames wait in `renders/<shot>-<hash>-frames` until all of them are there. The hash covers all that can be seen in them, so the next render makes only the missing ones.
 
 ### 2. Blender 5.1+ Python Bridge (`bridges/blender/render_scene.py`)
 Invoked as:
@@ -338,7 +338,7 @@ blender -b /path/to/existing.blend --python bridges/blender/render_scene.py -- \
 Prints one final machine-readable JSON line prefixed with `CRIMSON_JSON:` containing `{ "ok": true, "out": "...", "blend": "...", "frames": N, "width": W, "height": H, "engine": "..." }`.
 
 ### 3. DaVinci Resolve Python Bridge (`bridges/resolve/resolve_bridge.py`)
-Invoked via `/Applications/DaVinci Resolve/DaVinci Resolve.app/Contents/Applications/ResolvePython`:
+Crimson looks for ResolvePython in Resolve's installation folder on each desktop. Set `RESOLVE_PYTHON` to point to another installation.
 ```sh
 ResolvePython bridges/resolve/resolve_bridge.py \
   --mode status|sync|render \
