@@ -45,7 +45,7 @@ Each cell names the strongest check completed for that feature. **App** means a 
 | Website motion, title cards, camera crop and reframing | Media | Media | Media |
 | Baku worlds, 3D film titles and Blender scenes | Media | Open | Media on x64 |
 | Title sequences, credits and world recovery after interruption | Double | Test | Double |
-| Screen and window recording, countdown, stop and discard | Double | Media | Media on X11 |
+| Screen and window recording, countdown, stop and discard | Double | Media | Media on X11, a display on Wayland |
 | Microphone and computer sound from physical devices | Open | Open | Open |
 | Words, timed transcript, delete a quote, shorten pauses and caption | Open | Media | Media |
 | SRT, timed captions and transcription request checks | Test | Test | Test |
