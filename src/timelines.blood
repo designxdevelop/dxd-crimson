@@ -1,0 +1,437 @@
+namespace dxd_crimson
+
+// A video can have several timelines: another storyboard, a shorter cut, the same one in another shape. Each is a project
+// of its own, with its id made of the video's ("reel~2"), and lies as timeline-2.json next to project.json, so that all of
+// them share the video's media. Next to them are the list of the video's media and the older saves.
+
+@derive(std.Json, std.Eq)
+pub struct TimelineRef {
+    pub id: str,
+    pub name: str,
+    pub updated_at_ms: u64 = 0,
+}
+
+/// Something the video can use. What is imported is copied into the project, and used from where it lies until it is.
+@derive(std.Json, std.Eq)
+pub struct MediaItem {
+    pub path: str,
+    pub name: str = "",
+    /// "video", "picture" or "sound".
+    pub kind: str = "video",
+    /// 0 for a picture.
+    pub ms: u64 = 0,
+}
+
+/// A file that lies somewhere else now.
+@derive(std.Json, std.Eq)
+pub struct MovedFile { pub from: str, pub to: str }
+
+@derive(std.Json)
+priv struct MediaList { pub items: Vec<MediaItem> = [] }
+
+priv const MEDIA: str = "media.json"
+/// The folder of the older saves.
+priv const SAVES: str = "versions"
+priv const SAVES_KEPT: u64 = 20
+priv const SAVE_GAP_MS: u64 = 600_000
+
+// ---- Timelines -----------------------------------------------------------------------------
+
+/// Which timeline of its video an id is, counted from 1.
+pub fn timeline_no(id: str) -> u64 {
+    let parts = id.split("~")
+    if parts.len() < 2 { return 1 }
+    let n = std.num.parse_u64(parts[parts.len() - 1]) ?? 0
+    if n > 1 && id.ends_with("~$n") && id.len() > "~$n".len() { n } else { 1 }
+}
+
+/// The id of the video a timeline belongs to, which is also the id of its first timeline.
+pub fn main_id(id: str) -> str {
+    let n = timeline_no(id)
+    if n == 1 { id.clone() } else { id[0..id.len() - "~$n".len()].clone() }
+}
+
+priv fn save_name(id: str) -> str { if timeline_no(id) == 1 { "project" } else { "timeline-${timeline_no(id)}" } }
+
+pub fn timeline_name(p: Project) -> str { if p.timeline.trim().is_empty() { "Timeline ${timeline_no(p.id)}" } else { p.timeline.trim().clone() } }
+
+/// All timelines of a video, in the order they were made.
+pub fn timelines(root: str, id: str) -> Vec<TimelineRef> needs { std.sys.Fs } {
+    let video = main_id(id)
+    let ids: Vec<(u64, str)> = [(1, video.clone())]
+    for entry in std.sys.Fs.list(project_dir(root, video) ?? "") ?? [] {
+        if !entry.name.starts_with("timeline-") || !entry.name.ends_with(".json") { continue }
+        let n = std.num.parse_u64(entry.name[9..entry.name.len() - 5]) ?? 0
+        if n > 1 { ids.push((n, "$video~$n")) }
+    }
+    ids.sort_by(|a, b| a.0.cmp(b.0))
+    let out: Vec<TimelineRef> = []
+    for t in ids {
+        if (try load_project(root, t.1)) is .Ok(p) { out.push(TimelineRef { id: t.1.clone(), name: timeline_name(p), updated_at_ms: p.updated_at_ms }) }
+    }
+    out
+}
+
+/// The timeline somebody worked on last.
+pub fn last_timeline(root: str, id: str) -> str needs { std.sys.Fs } {
+    let (best, at) = (id.clone(), 0u64)
+    for t in timelines(root, id) { if t.updated_at_ms > at { best = t.id.clone(); at = t.updated_at_ms } }
+    best
+}
+
+/// One more timeline in the video of `from`: the same as that one, or an empty one with its look, shape and cast.
+pub fn add_timeline(root: str, from: Project, copy: bool, name: str) -> Project needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    let home = project_dir(root, from.id)?
+    // Older saves of one that was deleted keep their number.
+    let n: u64 = 2
+    for dir in [home.clone(), "$home/$SAVES"] {
+        for entry in std.sys.Fs.list(dir) ?? [] {
+            if !entry.name.starts_with("timeline-") { continue }
+            let rest = entry.name.replace("timeline-", "").replace(".json", "")
+            n = std.num.max(n, (std.num.parse_u64(rest.split("-")[0]) ?? 0) + 1)
+        }
+    }
+    let p = from.clone()
+    if !copy {
+        p.brief = ""
+        p.shots = []
+        p.layers = []
+        p.audio_clips = []
+        p.muted = []
+    }
+    p.id = "${main_id(from.id)}~$n"
+    p.timeline = if !name.trim().is_empty() { name.trim().clone() } else if copy { "${timeline_name(from)} copy" } else { "Timeline $n" }
+    p.exports = Exports {}
+    p.updated_at_ms = 0
+    save_project(root, move p)?
+}
+
+/// Its media stays, as other timelines may show it, and so does what was in it, among the older saves.
+pub fn delete_timeline(root: str, id: str) needs { std.sys.Fs } fails { CrimsonError } {
+    if main_id(id) == id { fail crimson_err("first_timeline", "The first timeline holds the project together and stays. Clear its clips instead.") }
+    let p = load_project(root, id)?
+    let home = project_dir(root, id)?
+    try {
+        std.sys.Fs.make_dir_all("$home/$SAVES")?
+        std.sys.Fs.rename(project_json_path(root, id)?, "$home/$SAVES/${save_name(id)}-${p.updated_at_ms}.json")?
+    } catch {
+        std.sys.IoError { .. } => fail crimson_err("fs_error", "“${timeline_name(p)}” could not be deleted."),
+        e => fail e,
+    }
+}
+
+/// The name of the video stands in each of its timelines.
+pub fn name_others(root: str, p: Project) needs { std.sys.Fs, std.sys.Clock } {
+    for t in timelines(root, p.id) {
+        if t.id == p.id { continue }
+        let _: Result<Project, CrimsonError> = try {
+            let other = load_project(root, t.id)?
+            other.name = p.name.clone()
+            save_project(root, move other)?
+        }
+    }
+}
+
+// ---- Older saves ---------------------------------------------------------------------------
+
+priv fn is_damage(e: CrimsonError) -> bool { e.code == "corrupt" || e.code == "invalid_json" }
+
+/// The file cannot be read, so an older save has to stand in for it.
+pub fn is_damaged(root: str, id: str) -> bool needs { std.sys.Fs } {
+    let .Ok(path) = (try project_json_path(root, id)) else { return false }
+    (try read_save(path, id)) is .Err(e) && is_damage(e)
+}
+
+/// When the older saves are from, the newest first.
+pub fn old_saves(root: str, id: str) -> Vec<u64> needs { std.sys.Fs } {
+    let out: Vec<u64> = []
+    let start = "${save_name(id)}-"
+    for entry in std.sys.Fs.list("${project_dir(root, id) ?? ""}/$SAVES") ?? [] {
+        if !entry.name.starts_with(start) || !entry.name.ends_with(".json") { continue }
+        let at: Option<u64> = try std.num.parse_u64(entry.name[start.len()..entry.name.len() - 5])
+        if at is .Some(ms) { out.push(ms) }
+    }
+    out.sort_by(|a, b| b.cmp(a))
+    out
+}
+
+pub fn load_save(root: str, id: str, at: u64) -> Project needs { std.sys.Fs } fails { CrimsonError } {
+    check_document_dirs(root, id)?
+    opened(root, id, read_save("${project_dir(root, id)?}/$SAVES/${save_name(id)}-$at.json", id)?)?
+}
+
+/// Before a save goes over the one that is there: that one is kept now and then, and always when it is damaged.
+priv fn keep_save(root: str, id: str, now: u64, gap: u64) needs { std.sys.Fs } {
+    let (Result.Ok(path), Result.Ok(home)) = (try project_json_path(root, id), try project_dir(root, id)) else { return }
+    match (try read_save(path, id)) {
+        .Ok(was) => {
+            let all = old_saves(root, id)
+            if !all.is_empty() && was.updated_at_ms < all[0] + gap { return }
+            let _ = try std.sys.Fs.make_dir_all("$home/$SAVES")
+            let _ = try std.sys.Fs.copy_file(path, "$home/$SAVES/${save_name(id)}-${was.updated_at_ms}.json")
+            for i in SAVES_KEPT - 1..all.len() { remove_if_exists("$home/$SAVES/${save_name(id)}-${all[i]}.json") }
+        },
+        .Err(e) => if is_damage(e) {
+            let _ = try std.sys.Fs.make_dir_all("$home/$SAVES")
+            let _ = try std.sys.Fs.rename(path, "$home/$SAVES/damaged-${save_name(id)}-$now.json")
+        },
+    }
+}
+
+// ---- Media ---------------------------------------------------------------------------------
+
+/// What the video can use: everything somebody imported, and the footage and sounds in its timelines.
+pub fn load_media(root: str, id: str) -> Vec<MediaItem> needs { std.sys.Fs } {
+    let .Ok(home) = (try project_dir(root, id)) else { return [] }
+    let list = std.json.decode<MediaList>(std.sys.Fs.read_text("$home/$MEDIA") ?? "{}") ?? MediaList {}
+    let out: Vec<MediaItem> = []
+    for m in list.items {
+        let .Ok(path) = (try relocate_file(m.path, MediaRoots { target: home.clone() })) else { continue }
+        push_media(mut out, MediaItem { path, ..m.clone() })
+    }
+    for t in timelines(root, id) {
+        if (try load_project(root, t.id)) is .Ok(p) { for m in used_media(p) { push_media(mut out, m) } }
+    }
+    out
+}
+
+priv fn push_media(mut list: Vec<MediaItem>, m: MediaItem) { if !m.path.is_empty() && !list.any(|o| o.path == m.path) { list.push(m.clone()) } }
+
+/// The footage and sounds of one timeline that nobody has to make.
+pub fn used_media(p: Project) -> Vec<MediaItem> {
+    let out: Vec<MediaItem> = []
+    for s in p.shots {
+        if s.kind != "media" { continue }
+        let film = !s.video_path.is_empty()
+        push_media(mut out, MediaItem { path: if film { s.video_path.clone() } else { s.image_path.clone() }, name: s.name.clone(), kind: if film { "video" } else { "picture" }, ms: if film { s.source_ms } else { 0 } })
+    }
+    for c in p.audio_clips { if c.prompt.is_empty() { push_media(mut out, MediaItem { path: c.path.clone(), name: c.name.clone(), kind: "sound", ms: c.source_ms }) } }
+    out
+}
+
+pub fn save_media(root: str, id: str, items: [MediaItem]) needs { std.sys.Fs } fails { CrimsonError } {
+    ensure_project_dirs(root, id)?
+    let home = project_dir(root, id)?
+    let dirs = MediaRoots { prefix: if is_document(root) { "$home/" } else { "" } }
+    let list = MediaList {}
+    for m in items { list.items.push(MediaItem { path: if is_document(root) { relocate_file(m.path, dirs)? } else { m.path.clone() }, ..m.clone() }) }
+    try { std.sys.write_text("$home/$MEDIA", std.json.format_pretty(std.json.encode(list))?)? } catch { _ => fail crimson_err("fs_error", "The list of media could not be saved.") }
+}
+
+/// What a file is, for the list.
+pub fn read_media(path: str) -> MediaItem needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    let name = std.path.file_name(path) ?? path
+    let .Some(info) = probe_media(path) else {
+        fail crimson_err("bad_media", if resolve_ffmpeg_bin().is_some() { "Crimson cannot read $name" } else { "Crimson needs FFmpeg to read $name. Get it in Settings." })
+    }
+    if !info.video && !info.audio { fail crimson_err("bad_media", "There is no picture and no sound in $name") }
+    MediaItem { path: path.clone(), name: file_title(path), kind: if !info.video { "sound" } else if info.ms == 0 { "picture" } else { "video" }, ms: info.ms }
+}
+
+pub fn add_media(root: str, id: str, new: [MediaItem]) -> Vec<MediaItem> needs { std.sys.Fs } fails { CrimsonError } {
+    let all = load_media(root, id)
+    for m in new { push_media(mut all, m) }
+    save_media(root, id, all)?
+    all
+}
+
+/// The project with files where they lie now. What was made with them is still up to date.
+pub fn with_moved(move p: Project, moves: [MovedFile]) -> Project {
+    if moves.is_empty() { return p }
+    let new = p.clone()
+    let dirs = MediaRoots {}
+    for m in moves { dirs.moves.push(m.clone()) }
+    if (try relocate_files(mut new, dirs)) is .Ok(_) { new } else { p }
+}
+
+/// Files have moved: the list of media and every timeline but the open one hear of it.
+pub fn tell_moved(root: str, open: str, moves: [MovedFile]) needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    let media = load_media(root, open).map(|m| MediaItem { path: if moves.find_index(|x| x.from == m.path) is .Some(ix) { moves[ix].to.clone() } else { m.path.clone() }, ..m.clone() })
+    save_media(root, open, media)?
+    for t in timelines(root, open) {
+        if t.id == open { continue }
+        let was = load_project(root, t.id)?
+        let now = with_moved(was.clone(), moves)
+        if now != was { let _ = save_project(root, move now)? }
+    }
+}
+
+/// The files the video uses that lie elsewhere.
+pub fn outside(root: str, id: str, items: [MediaItem]) -> Vec<str> needs { std.sys.Fs } {
+    let home = project_dir(root, id) ?? ""
+    let out: Vec<str> = []
+    for m in items { if !m.path.starts_with("$home/") && (std.sys.Fs.exists(m.path) ?? false) { out.push(m.path.clone()) } }
+    out
+}
+
+/// Copies files into the folder of the video, one after the other. The originals stay, and a copy counts once all of it is there.
+pub fn collect_media(root: str, id: str, away: [str], say: |str, Vec<MovedFile>| -> ()) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    ensure_project_dirs(root, id)?
+    forget_parts(root, id)
+    let assets = project_subdir(root, id, "assets")?
+    for i in 0..away.len() {
+        let from = away[i].clone()
+        let name = std.path.file_name(from) ?? "media"
+        say("Copying $name (${i + 1} of ${away.len()})", [])
+        let to = "$assets/$name"
+        let n: u64 = 2
+        while std.sys.Fs.exists(to) ?? false { to = "$assets/$n-$name"; n += 1 }
+        let part = "$to$PART"
+        errdefer remove_if_exists(part)
+        try {
+            let _ = std.sys.Fs.copy_file_with(from, part, std.sys.CopyOptions {})?
+            if std.sys.Fs.stat(part)?.len != std.sys.Fs.stat(from)?.len { fail crimson_err("copy_failed", "The copy of $name is not complete.") }
+            std.sys.Fs.rename(part, to)?
+        } catch {
+            std.sys.IoError { .. } => fail crimson_err("copy_failed", "$name could not be copied. Is the disk full? The project still uses the original."),
+            e => fail e,
+        }
+        say("Copying $name (${i + 1} of ${away.len()})", [MovedFile { from, to }])
+    }
+    away.len()
+}
+
+/// Puts files on the list and copies them into the project, for agents and commands. Answers with the whole list.
+pub fn bring_in(root: str, id: str, new: [MediaItem]) -> Vec<MediaItem> needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    let _ = add_media(root, id, new)?
+    let moves: Vec<MovedFile> = []
+    let _ = collect_media(root, id, outside(root, id, new)) { step, done => moves.append_cloned(done) }?
+    tell_moved(root, id, moves)?
+    let was = load_project(root, id)?
+    let now = with_moved(was.clone(), moves)
+    if now != was { let _ = save_project(root, move now)? }
+    load_media(root, id)
+}
+
+/// The end of a copy that is not finished.
+priv const PART: str = ".crimson-part"
+
+/// Copies that were stopped half way.
+pub fn forget_parts(root: str, id: str) needs { std.sys.Fs } {
+    let .Ok(assets) = (try project_subdir(root, id, "assets")) else { return }
+    for entry in std.sys.Fs.list(assets) ?? [] { if entry.name.ends_with(PART) { remove_if_exists("$assets/${entry.name}") } }
+}
+
+/// Where missing files are, once somebody has found the first of them: others of the same name in the same folder count, too.
+pub fn found_with(old: str, new: str, missing: [str]) -> Vec<MovedFile> needs { std.sys.Fs } {
+    let out: Vec<MovedFile> = [MovedFile { from: old.clone(), to: new.clone() }]
+    let folder = std.path.parent(new) ?? ""
+    for m in missing {
+        let there = "$folder/${std.path.file_name(m) ?? ""}"
+        if m != old && !out.any(|x| x.from == m) && (std.sys.Fs.exists(there) ?? false) { out.push(MovedFile { from: m.clone(), to: there }) }
+    }
+    out
+}
+
+/// What agents and commands ask for: "add", "copy", "rename" or "delete". Answers with the timeline it is about.
+pub fn change_timelines(root: str, workspace: str, id: str, action: str, name: str) -> Project needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let p = load_project(root, id)?
+    if action == "add" || action == "copy" { return add_timeline(root, p, action == "copy", name)? }
+    if action == "rename" {
+        if name.trim().is_empty() { fail crimson_err("no_name", "Say what the timeline should be called.") }
+        p.timeline = name.trim().clone()
+        return save_project(root, move p)?
+    }
+    if action != "delete" { fail crimson_err("bad_action", "Timelines can be added, copied, renamed or deleted.") }
+    if open_video(workspace) is .Some(v) && v.root == root && v.project == id { fail crimson_err("open", "“${timeline_name(p)}” is open in the app. Open another timeline there first.") }
+    delete_timeline(root, id)?
+    load_project(root, main_id(id))?
+}
+
+test "timelines share a folder and an id tells them apart" {
+    for (id, video, n) in [("reel", "reel", 1u64), ("reel~2", "reel", 2), ("reel~12", "reel", 12), ("reel~1", "reel~1", 1), ("reel~x", "reel~x", 1), ("~2", "~2", 1), ("a~b~3", "a~b", 3), ("reel~02", "reel~02", 1)] {
+        assert main_id(id) == video && timeline_no(id) == n
+    }
+    provide { std.sys.Host } {
+        let dir = "${temp_dir()}/crimson-timelines-${std.sys.Process.pid()}-${now_ms()}"
+        std.sys.Fs.create_dir(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        for root in ["$dir/Tour.crimson", "$dir/workspace"] {
+            std.sys.Fs.create_dir(root)?
+            let home = project_dir(root, "tour")?
+            ensure_project_dirs(root, "tour")?
+            std.sys.write_text("$home/assets/a.mov", "film")?
+            let p = save_project(root, Project { id: "tour", name: "Tour", brief: "A tour", shots: [Shot { id: "s1", name: "A", kind: "media", video_path: "$home/assets/a.mov", source_ms: 900 }, Shot { id: "s2", name: "Far", kind: "media", video_path: "/far/b.mov" }] })?
+            let empty = add_timeline(root, p, false, "")?
+            let copy = add_timeline(root, p, true, " Short ")?
+            assert empty.id == "tour~2" && empty.shots.is_empty() && empty.brief.is_empty() && copy.id == "tour~3" && copy.shots == p.shots
+            assert timelines(root, "tour~3").map(|t| t.name.clone()) == ["Timeline 1", "Timeline 2", "Short"]
+            // They are one video, and the copy did not copy its film.
+            assert list_projects(root)?.len() == 1 && list_projects(root)?[0].timelines.len() == 3 && std.sys.Fs.list("$home/assets")?.len() == 1
+            assert load_project(root, "tour~3")? == copy && load_project(root, "tour")?.shots == p.shots
+            let renamed = Project { name: "Trip", ..p.clone() }
+            name_others(root, renamed)
+            assert load_project(root, "tour~2")?.name == "Trip"
+            // What a duplicate holds is its own.
+            let second = "$dir/Second-${std.path.file_name(root)?}.crimson"
+            std.sys.Fs.create_dir(second)?
+            let _ = add_media(root, "tour", [MediaItem { path: "$home/assets/a.mov" }, MediaItem { path: "/far/c.wav", kind: "sound" }])?
+            let _ = duplicate_document(root, "tour~3", second, "Second")?
+            assert timelines(second, "tour").len() == 3 && load_project(second, "tour~3")?.shots[0].video_path == "${project_dir(second, "tour")?}/assets/a.mov"
+            assert load_media(second, "tour").map(|m| m.path.clone()) == ["${project_dir(second, "tour")?}/assets/a.mov", "/far/b.mov", "/far/c.wav"]
+            // Deleting one takes nothing from the others, and its number is not given away.
+            delete_project(root, "tour~3")?
+            assert timelines(root, "tour").len() == 2 && std.sys.Fs.exists("$home/assets/a.mov")? && load_project(root, "tour")?.shots.len() == 2
+            assert add_timeline(root, p, false, "")?.id == "tour~4" && (try delete_timeline(root, "tour")).is_err()
+        }
+        // The first version of Crimson that did not know timelines opens the first one.
+        assert document_location("$dir/Tour.crimson")?.1 == "tour"
+    }
+}
+
+test "a damaged project opens as it was saved before, and nothing is thrown away" {
+    provide { std.sys.Host } {
+        let root = "${temp_dir()}/crimson-saves-${std.sys.Process.pid()}-${now_ms()}/Tour.crimson"
+        std.sys.Fs.make_dir_all(root)?
+        defer { let _ = try std.sys.Fs.remove_tree(std.path.parent(root) ?? "") }
+        let p = save_project(root, Project { id: "tour", name: "First" })?
+        assert old_saves(root, "tour").is_empty() && !is_damaged(root, "tour")
+        let _ = save_project(root, Project { name: "Second", ..p.clone() })?
+        let _ = save_project(root, Project { name: "Third", ..p.clone() })?
+        // Not one for every change.
+        assert old_saves(root, "tour") == [p.updated_at_ms] && load_save(root, "tour", p.updated_at_ms)?.name == "First"
+        let path = project_json_path(root, "tour")?
+        for broken in ["", r#"{"id":"tour","na"#] {
+            std.sys.write_text(path, broken)?
+            assert is_damaged(root, "tour") && load_project(root, "tour")?.name == "First"
+        }
+        let _ = save_project(root, load_project(root, "tour")?)?
+        assert !is_damaged(root, "tour") && std.sys.Fs.list("${project_dir(root, "tour")?}/$SAVES")?.any(|e| e.name.starts_with("damaged-project-"))
+        // The oldest make room.
+        let dir = "${project_dir(root, "tour")?}/$SAVES"
+        for i in 1..=30u64 { std.sys.Fs.write_atomic("$dir/project-$i.json", std.bytes.of_str(std.sys.Fs.read_text(path)?))? }
+        remove_if_exists("$dir/project-${p.updated_at_ms}.json")
+        let _ = save_project(root, load_project(root, "tour")?)?
+        assert old_saves(root, "tour").len() == SAVES_KEPT && !old_saves(root, "tour").contains(11)
+    }
+}
+
+test "media is copied into the project whole, and missing files are found again" {
+    provide { std.sys.Host } {
+        let dir = "${temp_dir()}/crimson-media-${std.sys.Process.pid()}-${now_ms()}"
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        std.sys.Fs.make_dir_all("$dir/card")?
+        std.sys.Fs.make_dir_all("$dir/other")?
+        for f in ["card/a.mov", "card/b.wav", "other/a.mov"] { std.sys.write_text("$dir/$f", f)? }
+        let root = "$dir/Tour.crimson"
+        std.sys.Fs.create_dir(root)?
+        let p = Project { id: "tour", name: "Tour", shots: [Shot { id: "s1", name: "A", kind: "media", video_path: "$dir/card/a.mov", source_ms: 900 }], audio_clips: [AudioClip { id: "a1", path: "$dir/card/b.wav" }] }
+        p.shots[0].render_key = shot_render_key(p, p.shots[0])
+        p = save_project(root, move p)?
+        let second = add_timeline(root, p, true, "")?
+        let _ = add_media(root, "tour", [MediaItem { path: "$dir/other/a.mov", name: "Other" }, MediaItem { path: "$dir/gone.mov" }])?
+        assert load_media(root, "tour").len() == 4
+        let moves: Vec<MovedFile> = []
+        assert collect_media(root, "tour", outside(root, "tour", load_media(root, "tour"))) { step, done => moves.append_cloned(done) }? == 3
+        let assets = project_subdir(root, "tour", "assets")?
+        assert moves.len() == 3 && std.sys.Fs.read_text("$assets/a.mov")? == "card/a.mov" && std.sys.Fs.read_text("$assets/2-a.mov")? == "other/a.mov" && std.sys.Fs.read_text("$dir/card/a.mov")? == "card/a.mov"
+        tell_moved(root, "tour", moves)?
+        p = save_project(root, with_moved(move p, moves))?
+        assert p.shots[0].video_path == "$assets/a.mov" && !shot_needs_render(p, p.shots[0]) && load_project(root, second.id)?.audio_clips[0].path == "$assets/b.wav"
+        assert std.sys.Fs.read_text(project_json_path(root, second.id)?)?.contains("\"assets/b.wav\"") && std.sys.Fs.read_text("${project_dir(root, "tour")?}/$MEDIA")?.contains("\"assets/a.mov\"")
+        assert outside(root, "tour", load_media(root, "tour")).is_empty()
+        std.sys.write_text("$dir/card/new.wav", "new")?
+        assert bring_in(root, second.id, [MediaItem { path: "$dir/card/new.wav", kind: "sound" }])?.any(|m| m.path == "$assets/new.wav") && std.sys.Fs.read_text("$assets/new.wav")? == "new"
+        assert found_with("/x/a.mov", "$dir/card/a.mov", ["/x/a.mov", "/x/b.wav", "/x/c.wav"]) == [MovedFile { from: "/x/a.mov", to: "$dir/card/a.mov" }, MovedFile { from: "/x/b.wav", to: "$dir/card/b.wav" }]
+    }
+}
