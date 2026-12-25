@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import traceback
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -32,6 +33,18 @@ def ffmpeg(*args):
 
 def mime(data):
     return "image/jpeg" if base64.b64decode(data)[:3] == b"\xff\xd8\xff" else "image/png"
+
+
+def note(log, call):
+    """A file for every call: when several programs add to one at the same time, Windows loses lines."""
+    log.mkdir(exist_ok=True)
+    (log / f"{time.time_ns()}-{os.getpid()}.json").write_text(json.dumps(call))
+
+
+def noted(log):
+    calls = [json.loads(path.read_text()) for path in sorted(log.glob("*.json"))]
+    shutil.rmtree(log, ignore_errors=True)
+    return calls
 
 
 def mock_curl(work, args):
@@ -94,8 +107,7 @@ def mock_curl(work, args):
     if (work / "refuse").exists() and (work / "refuse").read_text() in call["kind"] + " " + call["prompt"]:
         status, answer = 400, {"error": {"message": "Refused by the double."}}
         call["refused"] = True
-    with (work / "calls.jsonl").open("a") as log:
-        log.write(json.dumps(call) + "\n")
+    note(work / "calls", call)
     sys.stdout.write(json.dumps(answer) + "\n" + str(status))
 
 
@@ -106,8 +118,7 @@ def mock_baku(work, args):
     name, start, args = args[1], "--no-start" not in args, [a for a in args[2:] if a != "--no-start"]
     command, given = args[0], {k[2:]: v for k, v in zip(args[1::2], args[2::2])}
     scene, trouble = work / f"{name}.session", work / "trouble.json"
-    with (work / "baku.jsonl").open("a") as log:
-        log.write(json.dumps({"do": command, "session": name, **given}) + "\n")
+    note(work / "baku", {"do": command, "session": name, **given})
 
     def wrong(code, message="Something is wrong."):
         sys.stderr.write(json.dumps({"ok": False, "error": {"code": code, "message": message, "fix_hint": ""}}))
@@ -178,8 +189,7 @@ def mock_codex(work, args):
                 continue
             assert (given["threadId"], given["server"], given["tool"]) == (thread, "codex_apps", "sound.generate_audio")
             (work / "seconds").write_text(str(given["arguments"]["seconds"]))
-            with (work / "calls.jsonl").open("a") as log:
-                log.write(json.dumps({"kind": "effect", "prompt": given["arguments"]["caption"]["description"]}) + "\n")
+            note(work / "calls", {"kind": "effect", "prompt": given["arguments"]["caption"]["description"]})
             full = "refuse" in given["arguments"]["caption"]["description"]
             answer = {"content": [{"type": "text", "text": "Your limit resets at noon."}], "isError": True} if full else {"content": [
                 {"type": "resource_link", "name": f"a.{kind}", "_meta": {"openai/downloadUrl": url}} for kind, url in (("dat", "https://sounds.test/no"), ("wav", "https://sounds.test/effect?sig=1"))]}
@@ -245,16 +255,11 @@ class Bench:
 
     def paid(self):
         """What was asked for since the last look."""
-        log = self.work / "calls.jsonl"
-        calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
-        log.unlink(missing_ok=True)
-        return calls
+        return noted(self.work / "calls")
 
     def baku(self, *trouble):
         """What Baku was asked since the last look, and what it stumbles over next."""
-        log = self.work / "baku.jsonl"
-        calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
-        log.unlink(missing_ok=True)
+        calls = noted(self.work / "baku")
         (self.work / "trouble.json").write_text(json.dumps(trouble))
         return calls
 
