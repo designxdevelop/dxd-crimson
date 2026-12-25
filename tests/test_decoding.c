@@ -13,9 +13,12 @@ static const char *after(char **argv, const char *name) { // the value of an opt
 static int fake_ffmpeg(char **argv) {
     const char *card = after(argv, "-hwaccel"), *scale = strstr(after(argv, "-vf"), "scale=");
     int from = (int)ceil(strtod(after(argv, "-ss"), NULL) * RATE - 1e-3), there = strstr(after(argv, "-i"), "cut") ? CUT : FILM, w = 1920, h = 1080;
+    bool stays = *after(argv, "-hwaccel_output_format"), fetched = strstr(after(argv, "-vf"), ",hwdownload,format=nv12");
     FILE *log = fopen(getenv("STARTS"), "a");
-    fprintf(log, "%s@%d ", *card ? card : "cpu", from);
+    fprintf(log, "%s%s@%d ", *card ? card : "cpu", stays ? "+" : "", from);
     fclose(log);
+    if (stays != fetched) return fputs("Impossible to convert between the formats.\n", stderr), 218;
+    if (!strcmp(card, "slow")) sleep(1);
     if (!strcmp(card, "missing")) return fputs("Device creation failed: -5.\n", stderr), 251;
     if (!strcmp(card, "hangs")) for (;;) pause();
     if (!strcmp(card, "strange")) fputs("[hevc @ 0x1] Failed setup for format vaapi: hwaccel initialisation returned error.\n", stderr);
@@ -58,11 +61,31 @@ static void play(const char *what, const char *film, int most, int begin, const 
     bad += !ok;
 }
 
+/// A reader that is told to give up does so at once, blames neither the film nor the card, and works again afterwards.
+static void give_up(void) {
+    remove(getenv("STARTS"));
+    cards[0] = "slow";
+    cards[1] = "other";
+    for (int i = 1; i <= HEAVY; i++) atomic_store(&first_card[i], 0);
+    atomic_bool quit = true;
+    Reader *r = reader_new(1280);
+    reader_quits(r, &quit);
+    double t = now_ms();
+    bool ok = !reader_frame(r, "film", 1, 0) && now_ms() - t < 800 && !reader_error(r);
+    atomic_store(&quit, false);
+    const Frame *f = reader_frame(r, "film", 1, 0);
+    ok = ok && f && *(const uint32_t *)f->plane[0] == RATE && !strcmp(cards[r->card], "slow");
+    reader_free(r);
+    printf("%s a reader that gives up\n", ok ? "ok " : "BAD");
+    bad += !ok;
+}
+
 int main(int argc, char **argv) {
     const char *me = strrchr(argv[0], '/');
     if (me && !strcmp(me, "/ffmpeg")) return fake_ffmpeg(argv);
     if (me && !strcmp(me, "/ffprobe")) return printf("{\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"%s\",\"width\":1920,\"height\":1080,\"pix_fmt\":\"yuv420p\",\"avg_frame_rate\":\"30/1\","
-        "\"duration\":\"10\"}],\"format\":{\"format_name\":\"mov,mp4\",\"start_time\":\"0\",\"duration\":\"10\"}}", strstr(argv[argc - 1], "light") ? "h264" : "hevc") < 0;
+        "%s\"duration\":\"10\"}],\"format\":{\"format_name\":\"mov,mp4\",\"start_time\":\"0\",\"duration\":\"10\"}}", strstr(argv[argc - 1], "light") ? "h264" : "hevc",
+        strstr(argv[argc - 1], "turned") ? "\"side_data_list\":[{\"rotation\":-90}]," : "") < 0;
     play("a card that works", "film", 1280, 0, "fine", "other", "fine@0 fine@198 fine@98 fine@248 fine@18 fine@148 fine@297 ");
     play("the first card is missing", "film", 1280, 0, "missing", "fine", "missing@0 fine@0 fine@198 ");
     play("both are missing", "film", 1280, 0, "missing", "missing", "missing@0 missing@0 cpu@0 cpu@198 ");
@@ -72,7 +95,13 @@ int main(int argc, char **argv) {
     play("both fail while the film runs backwards", "film", 1280, 100, "breaks", "breaks", "breaks@81 breaks@88 cpu@95 cpu@198 ");
     play("a card that never answers", "film", 1280, 0, "hangs", "fine", "hangs@0 fine@0 fine@198 ");
     play("a film that ends early is not the card's fault", "cut", 1280, 0, "fine", "other", "fine@0 fine@198 fine@98 fine@248 fine@18 fine@148 fine@297 fine@290 fine@261 ");
+    play("VA-API keeps the pictures it only passes", "film", 1280, 0, "vaapi", "other", "vaapi+@0 vaapi+@198 vaapi+@98 ");
+    play("but not those that ffmpeg turns", "turned", 1280, 0, "vaapi", "other", "vaapi@0 vaapi@198 vaapi@98 ");
+    play("pictures at rest may come from VA-API", "film", WHOLE, 0, "vaapi", "other", "vaapi+@0 vaapi+@198 ");
+    play("but from no other card", "film", WHOLE, 0, "fine", "other", "cpu@0 cpu@198 ");
+    play("nor when ffmpeg turns them", "turned", WHOLE, 0, "vaapi", "other", "cpu@0 cpu@198 ");
+    give_up();
     play("light footage is not for a card", "light", 1280, 0, "fine", "other", "cpu@0 cpu@198 ");
-    play("neither are exports and pictures at rest", "film", 0, 0, "fine", "other", "cpu@0 cpu@198 ");
+    play("neither are exports", "film", 0, 0, "fine", "other", "cpu@0 cpu@198 ");
     return bad != 0;
 }

@@ -8,5 +8,5 @@ clang -std=c23 -O1 -Wall tests/test_decoding.c native/port/sys.c native/port/jso
 ln -s ffmpeg "$work/ffprobe"
 ln -s ffmpeg "$work/test"
 cd "$work"
-touch film cut light
+touch film cut light turned
 FFMPEG_BIN="$work/ffmpeg" STARTS="$work/starts" ./test
