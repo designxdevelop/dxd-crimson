@@ -102,7 +102,7 @@ static void due(int64_t frame, int *clip, int *pic) {
     *clip = *n == 'e' ? 4 : *n - 'a' + 1; double f = *n == 'c' ? 24 : 30; int most = *n == 'c' ? 239 : 299;
     *pic = (int)limit(floor(at * f + 1e-3), 0, most);
 }
-static int bad; static double slowest; static int waits;
+static int bad; static double slowest, right, fine_; static int waits; // when the right picture came, and the good one
 static void rest(int64_t f, const char *how) {
     int clip, pic; due(f, &clip, &pic); Shown *s; int head; bool ok; double t0 = now_ms();
     do { // the right one comes, and stays
@@ -110,9 +110,9 @@ static void rest(int64_t f, const char *how) {
         ok = s && s->clip == clip && s->frame == pic && head == f;
         if (!ok) pump(10);
     } while (!ok && now_ms() - t0 < 4000);
-    double took = now_ms() - t0; if (took > slowest) slowest = took; waits++;
+    double took = now_ms() - t0; right = s ? s->t : 0; if (took > slowest) slowest = took; waits++;
     if (ok) { bool fine = false; for (double t1 = now_ms(); !(fine = seen[count - 1].w >= 1900 || num(get(edit, "w"), 0) < 1900) && now_ms() - t1 < 4000;) pump(10);
-        s = &seen[count - 1]; ok = fine && s->clip == clip && s->frame == pic; if (!fine) printf("no good picture: "); }
+        s = &seen[count - 1]; fine_ = s->t; ok = fine && s->clip == clip && s->frame == pic; if (!fine) printf("no good picture: "); }
     if (!ok) { bad++; printf("BAD %s at %lld: due %d/%d, seen %d/%d, playhead %d\n", how, (long long)f, clip, pic, s ? s->clip : -1, s ? s->frame : -1, head); }
 }
 static int by(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return (x > y) - (x < y); }
@@ -121,17 +121,19 @@ static void run_at(int64_t from, int percent, double seconds) {
     crimson_av_seek((uint64_t)from); pump(600);
     int first = count; double t0 = now_ms(); crimson_av_play(percent); pump(seconds * 1000);
     int64_t stop = (int64_t)(crimson_av_pull() & 0xffffffff); crimson_av_play(0); int lastone = count; double took = now_ms() - t0;
-    static double late[100000]; int n = 0, wrong = 0, far = 0; double gap = 0, longest = 0; int where = 0;
+    static double late[100000]; int n = 0, wrong = 0, far = 0; double gap = 0, longest = 0, later = 0; int where = 0;
     for (int i = first; i < lastone; i++) {
         Shown *s = &seen[i]; if (s->slot != SLOT_VIEWER || s->head < 0) continue;
         int clip, pic; due(s->head, &clip, &pic);
         double off = s->clip == clip ? pic - s->frame : 99; late[n++] = fabs(off);
         if (s->clip != clip) wrong++; else if (fabs(off) > (abs(percent) > 100 ? 4 : 2)) far++;
-        gap = i > first ? s->t - seen[i - 1].t : s->t - t0; if (gap > longest) { longest = gap; where = s->head; }
+        gap = i > first ? s->t - seen[i - 1].t : s->t - t0; if (s->t - t0 > 1000) later = fmax(later, gap); if (gap > longest) { longest = gap; where = s->head; }
     }
     qsort(late, (size_t)n, sizeof *late, by);
-    printf("%5d%% from %4lld to %4lld: %3d pictures in %.1f s (%.1f a second), off by %.0f in the middle, %.0f at worst, wrong clip %d, far off %d, longest gap %.0f ms at %d\n", percent, (long long)from, (long long)stop, n, took / 1000, n / took * 1000,
-        n ? late[n / 2] : -1, n ? late[n - 1] : -1, wrong, far, longest, where);
+    printf("%5d%% from %4lld to %4lld: %3d pictures in %.1f s (%.1f a second), off by %.0f in the middle, %.0f at worst, wrong clip %d, far off %d, longest gap %.0f ms at %d, %.0f ms after the first second\n", percent, (long long)from, (long long)stop, n, took / 1000, n / took * 1000,
+        n ? late[n / 2] : -1, n ? late[n - 1] : -1, wrong, far, longest, where, later);
+    // Backwards every batch of pictures starts at a key frame. A processor with two cores still shows that many.
+    if (percent < 0 && n < took / 1000 * 5) { bad++; printf("BAD too few pictures backwards\n"); }
     pump(500); rest((int64_t)(crimson_av_pull() & 0xffffffff), "pause");
 }
 
@@ -222,14 +224,14 @@ int main(int argc, char **argv) {
         else if (sscanf(argv[a], "pause:%d", &times) == 1) pauses(times);
         else if (!strcmp(argv[a], "seek")) {
             // Move in both directions, including the near misses that used to decode a few seconds through a pipe.
-            const int places[] = { 53, 111, 46, 117, 193, 92 };
-            for (int i = 0; i < 6; i++) {
+            // The first one is far behind the key frame of a-pq.mp4.
+            const int places[] = { 215, 53, 111, 46, 117, 193, 92 };
+            for (int i = 0; i < 7; i++) {
                 int64_t f = places[i] % frames;
-                int before = count;
                 double t1 = now_ms();
                 crimson_av_seek((uint64_t)f);
                 rest(f, "seek");
-                if (count > before) printf("seek %lld: first picture in %.1f ms\n", (long long)f, seen[before].t - t1);
+                printf("seek %lld: right picture in %.1f ms, good one in %.1f ms\n", (long long)f, right - t1, fine_ - t1);
             }
         } else if (!strcmp(argv[a], "rest")) {
             double begin = 0; int k = 0; double cost = 0, most = 0;

@@ -178,11 +178,13 @@ bool media_probe(const char *path, Media *out);
 /// A photo or drawing, upright; free plane 0. A drawing is made to cover w x h.
 bool still_read(const char *path, double w, double h, Frame *out);
 /// Pictures of a file, in or against the clock. Not for use by two threads at a time.
-enum { WINDOW = 256 };
+enum { WINDOW = 256, WHOLE = 1 << 20 };
 /// Videos come smaller, so that no side is longer than `most`, and a graphics card may decode them. With 0 they come as they
-/// are, and always from the processor: what is exported does not depend on a driver.
+/// are, and always from the processor: what is exported does not depend on a driver. With WHOLE VA-API may decode them, too.
 Reader *reader_new(int most);
 void reader_free(Reader *r);
+/// As soon as `quit` is set, the reader gives up what it is at: reader_frame returns NULL, which is no error.
+void reader_quits(Reader *r, const atomic_bool *quit);
 /// A film in a layer stays open between pictures, separately from the main clip and every other layer.
 const Frame *reader_layer(Reader *r, const J *layer, const char *path, double seconds);
 void reader_finish_layers(Reader *r);

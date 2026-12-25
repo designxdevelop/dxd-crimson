@@ -26,7 +26,7 @@ extern uint64_t blood_linux_image(uint64_t host, uint64_t image, const uint8_t *
 #define REPLY (1uLL << 39)
 #define QUIT (1uLL << 42)
 
-enum { MOVING = 1280, STILL = 1920, REST = 100, REVERSE_BATCH = 18 }; // the longest side of a picture, and the ms until the good one
+enum { MOVING = 1280, STILL = 1920, REST = 100, REVERSE_BATCH = 24 }; // the longest side of a picture, the ms until the good one, and the pictures read at once
 typedef struct { atomic_int refs; Doc doc; const J *clips, *layers; int w, h; double fps; int64_t frames; Mix *mix; } Edit;
 
 typedef struct { uint8_t *px; int w, h; } Shot;
@@ -38,6 +38,8 @@ static double g_rate;            // 1 is real time, 0 rests
 static double g_base, g_next, g_mark, g_span; // the last buffer: its frames from and to, when it was asked for, how long it is
 static double g_hold;            // the clock waits for a picture until then
 static double g_asked, g_fine;   // when the playhead was put to rest somewhere, and the last time that a good picture was made for it
+static bool g_jump, g_alone;     // the hand was still before the last seek; its good picture comes first, and at once
+static atomic_bool g_drop_good, g_drop_next; // what a decoder is at is of no use any more: a good picture, getting ready to play
 static unsigned g_serial;        // counts loads and seeks
 static bool g_blank, g_ended, g_fade_in, g_fade_out; // blank: a new edit, and nobody has said yet where to look
 static struct { unsigned serial; int64_t frame; } g_shown = { .frame = -1 };
@@ -158,7 +160,7 @@ static void read_ahead(void *unused) {
 }
 static void prepare(const char *path, double at, int back) {
     lock(g_spare.l);
-    if (*path && g_spare.state != WORKING && !(g_spare.path && !strcmp(g_spare.path, path) && g_spare.at == at && g_spare.back == back)) {
+    if (*path && g_spare.state != WORKING && !(g_spare.path && !strcmp(g_spare.path, path) && g_spare.at == at && !g_spare.back == !back)) {
         free(g_spare.path);
         g_spare.path = copy_str(path);
         g_spare.at = at;
@@ -185,9 +187,11 @@ static Reader *reader_for(Own own[2], const char *path, double at, bool back, co
     // Reading on to a later place of the same file takes longer than what was read ahead for it.
     if (!close_by || (!back && at > reader_first(o->r) + .1)) {
         lock(g_spare.l);
-        if (g_spare.path && !strcmp(g_spare.path, path) && at < g_spare.at + .5 && at > g_spare.at - (back && g_spare.back ? 5 : .5)) {
+        if (g_spare.path && !strcmp(g_spare.path, path) && (back || !g_spare.back) && at < g_spare.at + .5 && at > g_spare.at - (g_spare.back ? g_spare.back / 24. : .5)) {
             while (g_spare.state != DONE) wait_on(g_spare.l, -1);
             if (reader_near(g_spare.r, path, at)) {
+                // Backwards the batch that was shown makes place, so that only two of them take up memory.
+                for (int i = 0; i < 2 && back; i++) if (own[i].r != busy && own[i].used > o->used) o = &own[i];
                 Reader *mine = o->r;
                 o->r = g_spare.r;
                 g_spare.r = mine;
@@ -227,20 +231,29 @@ static Shot draw(Own own[2], const Edit *e, int64_t frame, int way, double rate)
     const char *path = clip_path(clip);
     // A backward seek at rest needs one picture, not the whole reverse-playback buffer.
     bool back = rate != 0 && runs_back(clip, way);
-    double len = num(get(clip, "len"), 0), local = ((double)frame - begin) * ms, fade = num(get(clip, "fade_ms"), 0);
-    Reader *r = reader_for(own, path, source_time(clip, motion, local, false), back, NULL);
-    Take takes[2] = { { r, clip, back ? 12 : 0 }, { NULL, before, rate != 0 && before && runs_back(before, way) ? 12 : 0 } };
+    double len = num(get(clip, "len"), 0), local = ((double)frame - begin) * ms, fade = num(get(clip, "fade_ms"), 0), at = source_time(clip, motion, local, false);
+    Reader *r = reader_for(own, path, at, back, NULL);
+    Take takes[2] = { { r, clip, back ? REVERSE_BATCH : 0 }, { NULL, before, rate != 0 && before && runs_back(before, way) ? REVERSE_BATCH : 0 } };
     if (before && local < fade) takes[1].r = reader_for(own, clip_path(before), source_time(before, motion_of(before), past_end(before, local), true), takes[1].back, r);
     Shot s = shot_new(e, MOVING);
     screen_picture(takes, e->layers, s.w, s.h, local, (double)frame * ms, s.px);
     if (rate == 0) return s;
     // Backwards, the clip before shows as soon as this one begins to fade.
     double left = way < 0 ? local - fade : len * ms - local, end = source_time(clip, motion, way < 0 ? 0 : (len - 1) * ms, false), first = reader_first(r);
-    // A pause can arrive while reader_for waits on this batch. Keep it short even on a 10-bit file.
-    if (back && first > end + .001) prepare(path, first - .0015, REVERSE_BATCH); // see EARLY in media.c
+    // Each batch decodes from the key frame before it, up to ten seconds back. It has to last until the next one is there,
+    // but the first one after a rest is a short one, to be there soon.
+    if (back && first > end + .001) prepare(path, first - .0015, (int)(REVERSE_BATCH * (at - first > .3 ? fmax(1, fabs(rate)) : 1))); // see EARLY in media.c
     else if (next && left >= 0 && left < 1500 * fmax(1, fabs(rate)))
         prepare(clip_path(next), way < 0 ? source_time(next, motion_of(next), past_end(next, fade - ms), true) : source_time(next, motion_of(next), 0, false), runs_back(next, way) ? REVERSE_BATCH : 0);
     return s;
+}
+/// Whether a picture of the edit can be made soon, without starting ffmpeg anew.
+static bool at_hand(const Own own[2], const Edit *e, int64_t frame) {
+    double begin;
+    const J *before, *clip = clip_at(e, frame, &before, &begin);
+    if (!clip || !*clip_path(clip)) return true;
+    double at = source_time(clip, motion_of(clip), ((double)frame - begin) * 1000 / e->fps, false);
+    return reader_near(own[0].r, clip_path(clip), at) || reader_near(own[1].r, clip_path(clip), at);
 }
 static void show(Shot s) { // with the lock held
     free(g_ready.px);
@@ -251,6 +264,7 @@ static void show(Shot s) { // with the lock held
 static void make_pictures(void *unused) {
     (void)unused;
     Own own[2] = { { reader_new(MOVING), 0 }, { reader_new(MOVING), 0 } };
+    for (int i = 0; i < 2; i++) reader_quits(own[i].r, &g_drop_next);
     double cost = 15; // ms for one picture
     int way = 1;
     lock(g_lock);
@@ -268,22 +282,33 @@ static void make_pictures(void *unused) {
             if (want < 0 || want >= e->frames) { wait_on(g_lock, 10); continue; }
         } else if (rate == 0) {
             if (!fresh && g_shown.frame == want) { wait_on(g_lock, -1); continue; }
+            // Two at once would each take longer than the good picture alone. This reader follows, to be ready to play.
+            if (g_jump && g_fine != g_asked && !at_hand(own, e, want)) {
+                g_alone = true;
+                wake_all(g_lock);
+            }
+            g_jump = false;
+            if (g_alone && g_fine != g_asked) { wait_on(g_lock, -1); continue; }
         } else if (!fresh) { // waits for its picture, which is there
             g_hold = 0;
             continue;
         }
+        atomic_store(&g_drop_next, false);
         hold(e);
         unlock(g_lock);
         Shot s = draw(own, e, want, way, rate);
         lock(g_lock);
+        bool dropped = atomic_load(&g_drop_next);
         if (moves && !fresh) cost = cost * .8 + fmin(now_ms() - now, 200) * .2; // the first one waited for ffmpeg
+        // Nothing sounds backwards, so there the clock waits for a late batch. Otherwise it leaves out what the batch is for.
+        if (rate < 0 && !dropped && g_edit == e && g_serial == serial && g_rate == rate && (position() - (double)want) / (rate * e->fps) > .1) put_head((double)want + 1);
         while (moves && !fresh && g_edit == e && g_serial == serial && g_rate == rate) {
             double left = ((double)(want + (way < 0)) - position()) / (rate * e->fps) * 1000; // backwards a frame begins at its end
             if (left <= 0) break; // never early: whoever takes the picture reads the clock with it
             wait_on(g_lock, (int)left + 1);
         }
         // A picture for a place the playhead has left is still better than an older one, unless it was made ahead.
-        bool good = g_edit == e && (rate == 0 || (g_serial == serial && (g_rate == rate || frame_of(e, position()) == want)));
+        bool good = g_edit == e && !dropped && (rate == 0 || (g_serial == serial && g_rate == rate) || frame_of(e, position()) == want);
         if (good || (!s.px && g_edit == e)) {
             g_shown.serial = serial;
             g_shown.frame = want;
@@ -292,7 +317,7 @@ static void make_pictures(void *unused) {
             show(s);
             s.px = NULL;
         }
-        if (g_serial == serial) g_hold = 0;
+        if (g_serial == serial && !dropped) g_hold = 0;
         free(s.px);
         drop(e);
     }
@@ -301,14 +326,16 @@ static void make_pictures(void *unused) {
 /// Where the playhead rests, the picture is made again from the file as it is, and as large as a screen shows it.
 static void make_good(void *unused) {
     (void)unused;
-    Reader *r[2] = { reader_new(0), reader_new(0) };
+    Reader *r[2] = { reader_new(WHOLE), reader_new(WHOLE) };
+    for (int i = 0; i < 2; i++) reader_quits(r[i], &g_drop_good);
     lock(g_lock);
     for (;;) {
         Edit *e = g_edit;
-        double asked = g_asked, left = asked + REST - now_ms(), begin;
+        double asked = g_asked, left = g_alone ? 0 : asked + REST - now_ms(), begin;
         if (!e || g_blank || g_rate != 0 || g_fine == asked) { wait_on(g_lock, -1); continue; }
         if (left > 0) { wait_on(g_lock, (int)left + 1); continue; }
         int64_t frame = frame_of(e, position());
+        atomic_store(&g_drop_good, false);
         hold(e);
         unlock(g_lock);
         const J *before, *clip = clip_at(e, frame, &before, &begin);
@@ -323,6 +350,7 @@ static void make_good(void *unused) {
         lock(g_lock);
         if (g_edit == e && g_asked == asked && g_rate == 0) {
             g_fine = asked;
+            wake_all(g_lock);
             if (s.px) show(s);
         } else free(s.px);
         drop(e);
@@ -340,6 +368,7 @@ uint64_t crimson_av_open(uint64_t host) {
         g_lock = lock_new();
         g_spare.l = lock_new();
         g_spare.r = reader_new(MOVING);
+        reader_quits(g_spare.r, &g_drop_next); // it takes turns with those of make_pictures
         spawn_thread(make_pictures, NULL);
         spawn_thread(make_good, NULL);
         spawn_thread(read_ahead, NULL);
@@ -376,7 +405,10 @@ uint64_t crimson_av_seek(uint64_t frame) {
     lock(g_lock);
     if (g_edit) put_head((double)frame_of(g_edit, (double)frame) + .001); // a hair past the edge
     g_serial++;
-    g_blank = g_ended = false;
+    g_blank = g_ended = g_alone = false;
+    g_jump = now_ms() - g_asked > 150;
+    atomic_store(&g_drop_good, true);
+    atomic_store(&g_drop_next, g_rate == 0 && (g_jump || g_fine == g_asked));
     g_asked = now_ms();
     if (g_rate != 0) { g_hold = g_asked + 500; g_fade_in = true; }
     wake_all(g_lock);
@@ -398,6 +430,11 @@ uint64_t crimson_av_play(int64_t percent) {
     } else if (rate != 0 && g_rate == 0) {
         g_fade_in = true;
         if (g_shown.serial != g_serial) g_hold = now + 500;
+    }
+    if (rate != 0) {
+        atomic_store(&g_drop_good, true);
+        if (rate < 0 && g_rate == 0 && g_fine == g_asked && g_shown.serial != g_serial) atomic_store(&g_drop_next, true); // it was to go forwards
+        g_alone = false;
     }
     g_rate = rate;
     g_blank = false;

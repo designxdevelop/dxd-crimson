@@ -497,7 +497,7 @@ bool still_read(const char *path, double w, double h, Frame *out) {
 typedef struct { uint8_t *data; double t; } Held;
 /// Reading on is quicker than starting anew at a place up to that many seconds ahead: the picture there builds on
 /// earlier ones, up to ten seconds back.
-static const double AHEAD = 3;
+static const double AHEAD = 3, AHEAD_CARD = .7; // the second one where the pictures in between stay on the card, see stays()
 /// A picture is shown that much before its time: Matroska and WebM keep whole milliseconds, and QuickTime often 600ths of
 /// a second. A third of the pictures of such a film came a frame late, and the ones after them not at all.
 static const double EARLY = .001;
@@ -532,6 +532,8 @@ struct Reader {
     int card;           // which of `cards` decodes
     double from;        // where another ffmpeg has to go on
     bool stuck;         // this one does not answer
+    const atomic_bool *quit; // see reader_quits
+    bool gives_up;      // it was set while this reader was at work, and may no longer be
     Buf log;            // what ffmpeg says, up to `read` already used
     size_t read;
     Held held[WINDOW];  // pictures at or before the playhead, oldest first
@@ -546,6 +548,8 @@ Reader *reader_new(int most) {
     r->most = most;
     return r;
 }
+void reader_quits(Reader *r, const atomic_bool *quit) { r->quit = quit; }
+static bool quits(Reader *r) { return r->gives_up = r->gives_up || (r->quit && atomic_load(r->quit)); }
 const char *reader_error(Reader *r) {
     if (r->error) return r->error;
     for (Film *f = r->films; f; f = f->next) if (f->reader->error) return f->reader->error;
@@ -677,8 +681,12 @@ static bool read_one(Reader *r) {
     if (!r->next.data) r->next.data = zalloc(r->s.bytes);
     // A driver can hang. One that has worked gets more time: a disk that slept takes a while, too, and so does a place far
     // behind a key frame.
-    r->stuck = card && !proc_wait(r->p, atomic_load(&card_works) ? 10000 : 5000);
-    if (r->stuck || proc_read(r->p, r->next.data, r->s.bytes) != r->s.bytes) return false;
+    r->stuck = false;
+    for (int left = atomic_load(&card_works) ? 10000 : 5000; !proc_wait(r->p, 20); left -= 20) {
+        r->stuck = card && left <= 0;
+        if (r->stuck || quits(r)) return false;
+    }
+    if (proc_read(r->p, r->next.data, r->s.bytes) != r->s.bytes) return false;
     r->next.t += 1 / r->m.fps;
     if (!next_time(r, &r->next.t)) { // better none than wrong ones
         if (!card && !r->error) r->error = format("Cannot read %s. This ffmpeg does not say when its pictures are shown.", file_name(r->path));
@@ -688,6 +696,10 @@ static bool read_one(Reader *r) {
     if (r->s.h264 && !r->s.rgb && r->s.depth == 8 && r->s.vs == 1) lower_colors(&r->s, r->next.data);
     return true;
 }
+/// Whether the pictures on the way to a place are left on the card: copying one from there takes longer than decoding it.
+/// Not when ffmpeg turns them: it does so before the filters below, and the card makes other pictures of them.
+static bool stays(const Reader *r) { return cards[r->card] && !strcmp(cards[r->card], "vaapi") && !r->m.rotate; }
+static double ahead(const Reader *r) { return stays(r) ? AHEAD_CARD : AHEAD; }
 static atomic_int *first_for(const Reader *r) { return &first_card[r->most ? r->m.heavy : 0]; }
 /// Starts ffmpeg at `from` and reads the first picture, with the next card when one has none, in the end without.
 static void launch(Reader *r) {
@@ -696,34 +708,39 @@ static void launch(Reader *r) {
     // Every picture is wanted once, whatever its time says, so they get new times in even steps after the old ones are
     // printed, in millionths of a second. A step is a day long, because ffmpeg 6.1, 8.1 and 9.1 repeat a picture that is
     // there for longer than one, and say its time only once.
-    char *filter = format("settb=AVTB,showinfo=checksum=0,settb=100000,setpts=N%s", size);
     for (;; r->card++) {
+        if (r->most == WHOLE && !stays(r)) r->card = NO_CARD; // the processor is quicker than a card that hands out everything
+        const char *card = cards[r->card];
+        char *filter = format("settb=AVTB,showinfo=checksum=0,settb=100000,setpts=N%s%s", !stays(r) ? "" : r->s.depth > 8 ? ",hwdownload,format=p010le" : ",hwdownload,format=nv12", size);
         // Without -xerror a card that fails only leaves pictures out. Threads for several pictures at once are of no use to a
         // card, but each of them needs memory.
-        const char *card = cards[r->card], *argv[] = { tool("ffmpeg"), "-xerror", "-hwaccel", card, "-thread_type", "slice", "-nostdin", "-hide_banner", "-nostats", "-loglevel", "info",
+        const char *argv[] = { tool("ffmpeg"), "-hwaccel_output_format", "vaapi", "-xerror", "-hwaccel", card, "-thread_type", "slice", "-nostdin", "-hide_banner", "-nostats", "-loglevel", "info",
             "-copyts", "-ss", at, "-i", r->path, "-map", "0:V:0", "-an", "-sn", "-dn", "-vf", filter, "-r", "1/100000", "-threads", "1", "-f", "rawvideo", "-pix_fmt", r->s.pix, "-", NULL };
-        if (!card) argv[5] = argv[0]; // the command begins there
+        const char **command = argv + (stays(r) ? 0 : card ? 2 : 7);
+        *command = argv[0];
         r->from = from;
-        r->p = run(card ? argv : argv + 5, P_OUT | P_ERR);
+        r->p = run(command, P_OUT | P_ERR);
+        free(filter);
         r->ready = r->p && read_one(r);
+        if (quits(r)) break;
         if (!r->p) { free(r->error); r->error = copy_str("ffmpeg is not installed, or cannot be started."); break; }
         // When a card does not know the footage, ffmpeg goes on without it by itself, but slowly, for lack of those threads.
         if (!card || (r->ready && !strstr(r->log.p, "Failed setup for format"))) break;
         if (hang_up(r) && !r->ready) break; // past the end of the film
     }
     if (r->ready && cards[r->card]) atomic_store(&card_works, true);
-    if (r->ready && atomic_load(first_for(r)) < r->card) atomic_store(first_for(r), r->card); // no picture for anybody is not a card's fault
+    if (r->ready && r->most != WHOLE && atomic_load(first_for(r)) < r->card) atomic_store(first_for(r), r->card); // no picture for anybody is not a card's fault
     free(at);
     free(size);
-    free(filter);
 }
 static void read_next(Reader *r) {
     r->ready = read_one(r);
-    if (r->ready || !cards[r->card] || hang_up(r)) return;
+    if (r->ready || quits(r) || !cards[r->card] || hang_up(r)) return;
     r->card++; // this one failed in the middle of the film
     launch(r);
 }
 static void start_at(Reader *r, double t) {
+    r->stuck = true; // the old one takes a while to leave the card
     stop(r);
     r->from = t;
     r->next.t = t - 1 / r->m.fps;
@@ -754,7 +771,7 @@ bool reader_near(const Reader *r, const char *path, double seconds) {
     if (!r->path || r->error || strcmp(r->path, path)) return false;
     if (r->still) return true;
     double t = fmax(0, fmin(seconds, r->m.duration - .00001)) + EARLY;
-    return r->count && t >= r->held[0].t && (!r->ready || t < r->next.t + AHEAD);
+    return r->count && t >= r->held[0].t && (!r->ready || t < r->next.t + ahead(r));
 }
 double reader_first(const Reader *r) { return r->still || r->error || !r->count ? 0 : r->held[0].t; }
 const Frame *reader_frame(Reader *r, const char *path, double seconds, int back) {
@@ -762,22 +779,23 @@ const Frame *reader_frame(Reader *r, const char *path, double seconds, int back)
     open_path(r, path);
     if (r->error) return NULL;
     if (r->still) return &r->frame;
+    r->gives_up = false;
     double t = fmax(0, fmin(seconds, r->m.duration - .00001));
     Held *held = r->held;
     if (r->count && t <= held[r->count - 1].t) {
         for (int i = r->count - 1; i >= 0; i--) if (held[i].t <= t + EARLY) { frame_layout(&r->s, held[i].data, &r->frame); return &r->frame; }
     }
-    if (!r->count || (r->count && t + EARLY < held[0].t) || (r->ready && t >= r->next.t && r->count && t > r->next.t + AHEAD)) {
+    if (!r->count || (r->count && t + EARLY < held[0].t) || (r->ready && t >= r->next.t && r->count && t > r->next.t + ahead(r))) {
         // Screen recordings can pause for seconds between two pictures. Go back further until the one under the
         // playhead is found, instead of showing the next one early or reading a long video from its beginning.
-        // Pause lands on the displayed frame, often one or two behind the decoder.
-        r->room = back ? (int)limit(floor(160. * 1024 * 1024 / (double)r->s.bytes), 1, back) : r->most ? 8 : 1;
+        // Pause lands on the displayed frame, often one or two behind the decoder, and up to ten at four times the speed.
+        r->room = back ? (int)limit(floor(160. * 1024 * 1024 / (double)r->s.bytes), 1, back) : r->most && r->most != WHOLE ? 12 : 1;
         for (int i = r->room; i < WINDOW; i++) { free(held[i].data); held[i].data = NULL; }
         double before = back ? fmax(1, r->room - 1) / fmax(r->m.fps, 24) : fmax(.08, 1.5 / r->m.fps);
         for (;;) {
             double begin = fmax(0, t - before);
             start_at(r, begin);
-            if (r->error || begin == 0 || (r->ready && r->next.t <= t + EARLY)) break;
+            if (r->error || quits(r) || begin == 0 || (r->ready && r->next.t <= t + EARLY)) break;
             before *= 4;
         }
     }
@@ -791,7 +809,9 @@ const Frame *reader_frame(Reader *r, const char *path, double seconds, int back)
         held[r->count++] = r->next;
         r->next = (Held){ swap.data, r->next.t };
         read_next(r);
+        if (quits(r)) break;
     }
+    if (quits(r)) { stop(r); return NULL; }
     if (!r->count) {
         if (!r->error) r->error = format("No video frames in %s.", file_name(path));
         return NULL;
