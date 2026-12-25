@@ -253,7 +253,8 @@ def check_wayland(folder):
         recorder.hear("recorder", "countdown", 15)
         recorder.hear("recorder", "recording", 15)
         time.sleep(1)
-        subprocess.run(["swaymsg", "output HEADLESS-1 bg #27aa44 solid_color"], check=True, stdout=subprocess.DEVNULL)
+        # Over the old one. Told to change its own, Sway sets up the display anew, and xdg-desktop-portal-wlr crashes on that.
+        begin("swaybg", "-o", "HEADLESS-1", "-m", "solid_color", "-c", "#27aa44")
         time.sleep(2)
         recorder.tell("stop")
         assert recorder.hear("capture") == {"type": "capture", "project_id": "p1", "path": str(film), "error": ""}

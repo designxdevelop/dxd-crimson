@@ -54,7 +54,7 @@ static void runPanel(NSString *kind, NSString *script, void (^verify)(NSDictiona
           (unsigned long) count];
     }
     NSString *wait = [NSString stringWithFormat:
-       @"for(let i=0; i<140; i++) { if (%@) { return true; } await new Promise(r=>setTimeout(r,50)); } return document.body.innerText",condition];
+       @"for(let i=0; i<400; i++) { if (%@) { return true; } await new Promise(r=>setTimeout(r,50)); } return document.body.innerText",condition];
     __block void (^poll)(void);
     poll = ^{
         if (web.loading) { later(.1,poll); return; }

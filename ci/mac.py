@@ -19,5 +19,5 @@ def one(name):
 done = [one("color")]
 with ThreadPoolExecutor(3) as pool: done.extend(pool.map(one, (name for name in tests if name != "color")))
 for code, name, said in done:
-    if code: print(f"\n===== {name}: {code}", *said[-60:], sep="\n")
+    if code: print(f"\n===== {name}: {code}", *said[-200:], sep="\n")
 sys.exit(any(code for code, _, _ in done))
