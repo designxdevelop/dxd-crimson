@@ -8,6 +8,14 @@ dnf -y -q install --allowerasing clang lld glibc-devel git curl unzip xz which f
   wayland-devel freetype-devel harfbuzz-devel fontconfig-devel libxkbcommon-devel libxcb-devel dbus-devel \
   pipewire-devel gcc-c++ cmake make nasm libva-devel pkgconf-pkg-config diffutils perl-core
 
+# CI can restore the preinstalled toolchain. System libraries still come from AlmaLinux.
+if [[ ${CRIMSON_TOOLS_RESTORED:-} == true && -x /opt/blood/blood &&
+      -s /usr/local/lib/libwgpu_native.so && -s /usr/local/include/webgpu/wgpu.h ]]; then
+  ln -sf /opt/blood/blood /usr/local/bin/blood
+  blood --version
+  exit 0
+fi
+
 case "$(uname -m)" in
   x86_64) SHA=95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a BLOOD=linux-x86_64 ;;
   aarch64) SHA=015fcdf1dbae82e614a783cc38017e5399ae0927a889fe9b69c9b664bc61b47a BLOOD=linux-arm64 ;;

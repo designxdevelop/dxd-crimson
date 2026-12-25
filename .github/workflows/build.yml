@@ -15,8 +15,9 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: build-${{ github.ref }}
-  cancel-in-progress: true
+  # A push to main must never interrupt a full build of an earlier commit.
+  group: build-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 jobs:
   mac:
@@ -103,16 +104,8 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with: { persist-credentials: false }
-      - run: scripts/linux-build-deps.sh
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with: { path: ~/.cache/blood/pkgs, key: "blood-${{ hashFiles('package.lock') }}" }
-      # The public half of the key that signs releases (scripts/sign-release.blood). Without it Crimson does not update itself.
-      - run: |
-          sed -i "s|RELEASE_KEY: str = \"\"|RELEASE_KEY: str = \"$KEY\"|" src/update.blood
-        if: vars.CRIMSON_PUBLIC_KEY != ''
-        shell: bash
-        env: { KEY: "${{ vars.CRIMSON_PUBLIC_KEY }}" }
-      - run: blood pkg fetch
+      - uses: ./.github/actions/linux-setup
+        with: { public-key: "${{ vars.CRIMSON_PUBLIC_KEY }}" }
       - run: blood check
       - run: mkdir -p bin && blood build --release dxd_crimson.main -o bin/crimson && bin/crimson --version
       - run: blood test
@@ -122,7 +115,7 @@ jobs:
         id: codecs
         with:
           key: "media-linux-${{ matrix.arch }}-${{ hashFiles('scripts/build-port-ffmpeg.sh', 'scripts/build-speech.py') }}"
-          path: |
+          path: &linux-media |
             bridges/ffmpeg/ffmpeg
             bridges/ffmpeg/ffprobe
             bridges/ffmpeg/COPYING.txt
@@ -132,16 +125,80 @@ jobs:
       - run: scripts/build-port-ffmpeg.sh && python3 scripts/build-speech.py
         if: steps.codecs.outputs.cache-hit != 'true'
       - run: scripts/package-linux.sh
-      - run: PATH="$PWD/bridges/ffmpeg:$PATH" python3 tests/test_films.py && python3 tests/test_zen_video.py
-        if: matrix.arch == 'x86_64'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: matrix.arch == 'x86_64'
+        if: matrix.arch == 'x86_64' && (github.event_name == 'workflow_dispatch' || github.ref_type == 'tag')
         with: { name: Crimson-FFmpeg-sources, path: dist/Crimson-FFmpeg-sources.tar.gz, if-no-files-found: error }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: matrix.arch == 'x86_64'
         with: { name: speech-fixture, path: bin/jfk.wav }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with: { name: "Crimson-Linux-${{ matrix.arch }}", path: dist/Crimson-Linux-*.tar.gz }
+
+  # The offline tests build patched copies, so they can start before packaging.
+  # Only the package job compiles codecs on a miss.
+  fixtures:
+    outputs:
+      hit: ${{ steps.codecs.outputs.cache-hit }}
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    container: almalinux:9
+    timeout-minutes: 25
+    env:
+      BLOOD_CC: ${{ github.workspace }}/scripts/blood-cc
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { persist-credentials: false }
+      - uses: ./.github/actions/linux-setup
+        with: { public-key: "${{ vars.CRIMSON_PUBLIC_KEY }}" }
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        id: codecs
+        with:
+          key: "media-linux-x86_64-${{ hashFiles('scripts/build-port-ffmpeg.sh', 'scripts/build-speech.py') }}"
+          path: *linux-media
+      - run: ci/linux-fixtures.sh
+        if: steps.codecs.outputs.cache-hit == 'true'
+
+  fixtures-cold:
+    needs: [fixtures, linux]
+    if: needs.fixtures.outputs.hit != 'true'
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    container: almalinux:9
+    timeout-minutes: 25
+    env:
+      BLOOD_CC: ${{ github.workspace }}/scripts/blood-cc
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { persist-credentials: false }
+      - uses: ./.github/actions/linux-setup
+        with: { public-key: "${{ vars.CRIMSON_PUBLIC_KEY }}" }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with: { name: Crimson-Linux-x86_64 }
+      - run: |
+          tar xzf Crimson-Linux-x86_64.tar.gz Crimson/share/bridges/ffmpeg
+          cp -R Crimson/share/bridges/ffmpeg/. bridges/ffmpeg/
+          ci/linux-fixtures.sh
+
+  # One stable check for both cache paths and every window backend.
+  linux-checks:
+    if: ${{ !cancelled() }}
+    needs: [player, linux, fixtures, fixtures-cold, linux-window]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 2
+    steps:
+      - name: Require all Linux suites
+        env:
+          HIT: ${{ needs.fixtures.outputs.hit }}
+          FIXTURES: ${{ needs.fixtures.result }}
+          FALLBACK: ${{ needs.fixtures-cold.result }}
+          PACKAGE: ${{ needs.linux.result }}
+          PLAYER: ${{ needs.player.result }}
+          WINDOW: ${{ needs.linux-window.result }}
+        run: |
+          test "$PACKAGE/$PLAYER/$WINDOW/$FIXTURES" = success/success/success/success
+          if [ "$HIT" = true ]; then
+            test "$FALLBACK" = skipped
+          else
+            test "$FALLBACK" = success
+          fi
 
   linux-app:
     if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
@@ -167,43 +224,48 @@ jobs:
 
   # The window itself, on a display without a screen.
   linux-window:
+    # Use separate machines because both suites check for orphan processes with pgrep.
+    name: ${{ matrix.display == 'x11' && 'linux-window' || 'linux-wayland' }} (${{ matrix.target.arch }}, ${{ matrix.target.runner }})
     needs: linux
     strategy:
       fail-fast: false
       matrix:
-        include: >-
+        display: [x11, wayland]
+        target: >-
           ${{ fromJSON((github.event_name == 'workflow_dispatch' || github.ref_type == 'tag')
           && '[{"arch": "x86_64", "runner": "blacksmith-4vcpu-ubuntu-2404"}, {"arch": "arm64", "runner": "blacksmith-4vcpu-ubuntu-2404-arm"}]'
           || '[{"arch": "x86_64", "runner": "blacksmith-4vcpu-ubuntu-2404"}]') }}
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ matrix.target.runner }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with: { persist-credentials: false }
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with: { name: "Crimson-Linux-${{ matrix.arch }}" }
+        with: { name: "Crimson-Linux-${{ matrix.target.arch }}" }
       # With a driver that draws without a graphics card.
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq xvfb xdotool sway ffmpeg mesa-vulkan-drivers libvulkan1 fonts-dejavu-core >/dev/null
-      - run: tar xzf Crimson-Linux-${{ matrix.arch }}.tar.gz && python3 tests/test_window.py Crimson/bin/crimson out
+      - run: tar xzf Crimson-Linux-${{ matrix.target.arch }}.tar.gz
       - run: python3 tests/test_window.py Crimson/bin/crimson out/wayland --wayland
+        if: matrix.display == 'wayland'
+      - run: python3 tests/test_window.py Crimson/bin/crimson out
+        if: matrix.display == 'x11'
       - run: python3 ci/editor.py Crimson/bin/crimson out
+        if: matrix.display == 'x11'
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: matrix.display == 'x11'
         with: { name: speech-fixture, path: bin }
       - run: python3 tests/test_over.py && python3 tests/test_motion_pixels.py && python3 tests/test_words_port.py
+        if: matrix.display == 'x11'
         env: { CRIMSON_BIN: Crimson/bin/crimson }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
-        with: { name: "test-linux-window-${{ matrix.arch }}", path: out }
+        with: { name: "test-linux-${{ matrix.display == 'x11' && 'window' || 'wayland' }}-${{ matrix.target.arch }}", path: out }
 
   # Records a real screen: Xvfb with a window manager, and the desktop of a Windows runner.
-  recorder:
+  recorder-linux:
     if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
-    needs: [linux, windows-installer]
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-2404, windows-2025]
-    runs-on: blacksmith-4vcpu-${{ matrix.os }}
+    needs: linux
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -211,28 +273,39 @@ jobs:
       - run: |
           sudo apt-get update -q
           sudo apt-get install -y -q clang ffmpeg xvfb openbox libxcb1-dev libxcb-randr0-dev libxcb-xtest0 libwayland-dev libpipewire-0.3-dev
-        if: runner.os == 'Linux'
-      - run: choco install ffmpeg --no-progress -y
-        if: runner.os == 'Windows'
       # Keep ffplay for the moving window, but record and inspect with the distributed binaries.
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with: { name: "Crimson-${{ runner.os }}-x86_64" }
-      - if: runner.os == 'Linux'
-        run: |
+        with: { name: "Crimson-Linux-x86_64" }
+      - run: |
           tar xzf Crimson-Linux-x86_64.tar.gz
           echo "$PWD/Crimson/share/bridges/ffmpeg" >> "$GITHUB_PATH"
           echo "FFMPEG_BIN=$PWD/Crimson/share/bridges/ffmpeg/ffmpeg" >> "$GITHUB_ENV"
-      - if: runner.os == 'Windows'
-        run: |
+      - run: python3 tests/test_capture.py out
+      - run: python3 tests/test_panel.py # here Linux has a browser, too
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with: { name: "test-recorder-Linux", path: out/*.mp4 }
+
+  recorder-windows:
+    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+    needs: windows-installer
+    runs-on: blacksmith-4vcpu-windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { persist-credentials: false }
+      - run: choco install ffmpeg --no-progress -y
+      # Keep ffplay for the moving window, but record and inspect with the distributed binaries.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with: { name: "Crimson-Windows-x86_64" }
+      - run: |
           Expand-Archive Crimson-Windows-x86_64.zip .
           "$PWD\Crimson\share\bridges\ffmpeg" | Out-File -Append $env:GITHUB_PATH
           "FFMPEG_BIN=$PWD\Crimson\share\bridges\ffmpeg\ffmpeg.exe" | Out-File -Append $env:GITHUB_ENV
-      - run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} tests/test_capture.py out
-      - run: python3 tests/test_panel.py # here Linux has a browser, too
-        if: runner.os == 'Linux'
+      - run: python tests/test_capture.py out
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
-        with: { name: "test-recorder-${{ runner.os }}", path: out/*.mp4 }
+        with: { name: "test-recorder-Windows", path: out/*.mp4 }
 
   # Records a Sway display through its portal. Arch has the newest PipeWire and portals, as people with Hyprland and Sway do.
   recorder-wayland:
