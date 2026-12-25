@@ -56,7 +56,7 @@ def run_local(target, root):
         print(f"{target} validation passed", flush=True)
         return target
     except sp.CalledProcessError as exc:
-        if target == "linux" and exc.returncode in (75, 255):
+        if exc.returncode == 75 or (target == "linux" and exc.returncode == 255):
             print("Worker or image unavailable. Using Blacksmith.")
             return None
         raise  # Never turn a test failure into a pass.
@@ -80,7 +80,7 @@ def main():
     if output("gh", "api", f"repos/{REPO}/commits/main", "--jq", ".sha") != sha:
         raise RuntimeError("Expected the current main commit before running local checks.")
     options = ["-f", "release_candidate=true"]
-    with tempfile.TemporaryDirectory(prefix="crimson-candidate-") as folder:
+    with tempfile.TemporaryDirectory(prefix="crimson-candidate-", dir="/tmp") as folder:
         base = Path(folder)
         root = base / "src"
         root.mkdir()

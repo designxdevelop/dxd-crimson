@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Run in a disposable export of the exact release commit. Never sign with a personal identity here.
 set -euo pipefail
+version=$(sed -n 's/^ *toolchain: "\(.*\)".*/\1/p' package.blood)
+[[ -n "$version" && "$(blood --version 2>&1)" == "blood $version "* ]] || exit 75
 temp=$(mktemp -d)
 trap 'rm -rf "$temp"' EXIT
 export CRIMSON_NOTARY_PROFILE=''

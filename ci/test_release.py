@@ -32,6 +32,8 @@ class Routing(unittest.TestCase):
             (root / "ci").mkdir(parents=True)
             (root / "ci/local-linux.sh").touch()
             (root.parent / "linux-input.tar").touch()
+            with patch("release.sp.run", side_effect=subprocess.CalledProcessError(75, "mac")):
+                self.assertIsNone(release.run_local("mac", root))
             for code in (75, 255):
                 with patch("release.sp.run", side_effect=subprocess.CalledProcessError(code, "ssh")):
                     self.assertIsNone(release.run_local("linux", root))
