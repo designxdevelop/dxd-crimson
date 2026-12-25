@@ -55,20 +55,20 @@ CI produces unsigned test builds. The release owner signs both Windows entry poi
 | `python3 tests/test_panel.py` | Whom the server behind the panels talks to, what it lets a page say, and, with a browser, that Escape leaves no empty window |
 | `python3 tests/test_capture.py` | Records a real screen and looks at the film |
 | `python3 tests/test_update.py` | Updates, with a server and a key of its own |
-| `tests/test_linux.sh ARCHIVE` | Installs the package on a fresh system, draws the window, makes a video, and runs the tests of colors, Studio, keys and captions with that system's ffmpeg |
+| `tests/test_linux.sh ARCHIVE` | Installs the package on a fresh system, draws the window, makes a video, and runs the tests of colors, Studio, keys and captions with the bundled FFmpeg |
 | `tests/test_window.ps1` | The window on Windows with keyboard, mouse, file dialogs and right-click menus |
-| `tests/test_window.py` | Linux window sizes, multiple selections, clip menus, pause and split, SIGTERM and process cleanup |
-| `tests/test_words_port.py` | Real local transcription, cached timestamps, a transcript edit, captions and export |
+| `tests/test_window.py` | X11 and Wayland window sizes, multi-selection, clip menus, Claude launch, pause and split, SIGTERM and process cleanup |
+| `tests/test_words_port.py` | Real local transcription, cached timestamps, a text cut, a pause, captions and a second listen to the export |
 | `tests/test_films.py` | Local stand-ins for film generation, chat with a clip, multiple takes and sound effects |
 | `tests/test_windows.ps1 ARCHIVE` | Installs the package for a new user, makes a video, opens the window, removes it |
 
-The tests of the services and the bridges, such as `test_films.py`, `test_zen_video.py` and `test_bridges.py`, run on Linux as they do on a Mac, with doubles instead of the services.
+`ci/creative.py` sets up the tools, films a loopback website, renders a 3D title through MCP and exercises Blender and Baku. The tests use stand-ins for the paid services and for Resolve when it is absent.
 
 `crimson app --headless-render FILE.png` draws the window into a file, without a screen.
 
 ## What it needs to run
 
-- **A processor with AVX2.** Released Blood programs need x86-64-v3: Intel from Haswell (2013), AMD from Zen on. On ARM they need ARMv8.2 with dot product, so a Raspberry Pi 5 but not a 4. An older processor ends the program at once, on Windows with the code `0xC000001D`. The installers notice and say so.
+- **A processor with AVX2.** Released Blood programs need x86-64-v3: Intel from Haswell (2013), AMD from Zen on. On ARM they need ARMv8.2 with dot product, so a Raspberry Pi 5 but not a 4. An older processor ends the program at once, on Windows with the code `0xC000001D`. The command-line installers check the binary or CPU. The Windows installer checks [AVX2 support](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-isprocessorfeaturepresent) before copying files on Windows 10 version 2004 and later.
 - **A graphics driver for the window.** On Linux that is one for Vulkan. Mesa's software driver, llvmpipe, does without a graphics card, but wgpu cannot draw on it where it offers no 16-bit floats (F16), as with older versions of Mesa on some processors: the window opens and stays empty. Commands, agents and exports work there all the same. `tests/test_linux.sh` notices by the size of its picture of the window.
 
 ## When a library changes

@@ -34,8 +34,9 @@ Each cell names the strongest check completed for that feature. **App** means a 
 | Pause and split at the displayed frame, resize and SIGTERM save | Test | Test | App, X11 and Wayland |
 | Ideas, storyboard, cast, references, style and Director | Double | Test | Double |
 | Chat with the selected clip and reject changes to other clips | Double | Test | Double |
-| Claude Code button and selected clip context | Test | Test | App with double |
-| Images, AI video, voice, music and budget checks | Double | Test | Double |
+| Claude Code button and selected clip context | Test | App with double | App with double |
+| Images, AI video, music and budget checks | Double | Test | Double |
+| Voiceover streaming, partial responses and service errors | Double | Double | Double |
 | One to four takes, keep old files, switch takes and retry | Double | Test | Double |
 | Sound effects through Codex | Double | Test | Double |
 | Motion rows, graph, easing, keyframes, grouping and transforms | Test | Test | Test |
@@ -75,4 +76,4 @@ The checks live in [the build workflow](../.github/workflows/build.yml), [the Ma
 
 The Windows owner applies Authenticode to `Crimson.exe` and `bin/crimson.exe` after icon and version stamping, rebuilds the ZIP and the installer from those signed files, then signs `Crimson-Windows-x86_64-Setup.exe`. The release owner signs the final Windows ZIP and both Linux tarballs with [the update signer](../scripts/sign-release.blood) and distributes each matching `.sig`. The Mac app follows the existing Developer ID and notarization process.
 
-Keep signing material outside the repository. Include `Crimson-FFmpeg-sources.tar.gz` and the [FFmpeg license and build notes](../bridges/ffmpeg/README.md) with the release. Verify the final signed files, test an upgrade and get approval before publishing.
+Regenerate `SHA256SUMS.txt` from the final archives and installer after signing. Keep signing material outside the repository. Include `Crimson-FFmpeg-sources.tar.gz` and the [FFmpeg license and build notes](../bridges/ffmpeg/README.md) with the release. Verify the final signed files, test an upgrade and get approval before publishing.
