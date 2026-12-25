@@ -12,6 +12,12 @@ on:
     paths-ignore: *words
   workflow_dispatch:
     inputs:
+      mac_checked:
+        description: Local Mac verification commit (set by ci/release.py only)
+        type: string
+      linux_bundle:
+        description: Staged Linux bundle digest (set by ci/release.py only)
+        type: string
       release_candidate:
         description: Run all platforms and distributions (required before release). Main signs Windows.
         type: boolean
@@ -43,14 +49,17 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with: { persist-credentials: false, fetch-depth: 2 }
-      - run: python3 ci/test_plan.py
+      - run: python3 ci/test_plan.py && python3 ci/test_release.py
       - id: plan
         run: python3 ci/plan.py
         env:
           GH_TOKEN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.token || '' }}
 
   mac:
-    if: inputs.release_candidate || inputs.sign || github.ref_type == 'tag'
+    if: >-
+      (inputs.release_candidate || inputs.sign || github.ref_type == 'tag') &&
+      !(github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+        inputs.release_candidate && inputs.mac_checked == github.sha)
     runs-on: blacksmith-6vcpu-macos-26
     timeout-minutes: 30
     steps:
@@ -119,9 +128,35 @@ jobs:
       - run: tests/test_decoding.sh
       - run: ci/player/run.sh
 
+  # A draft is visible only to writers. This isolated job never checks out
+  # source or executes the unsigned binaries. On a miss the normal jobs run.
+  transfer:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.release_candidate && inputs.linux_bundle != ''
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    permissions: { contents: write }
+    timeout-minutes: 5
+    outputs:
+      ready: ${{ steps.store.outcome == 'success' }}
+    steps:
+      - id: fetch
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ inputs.linux_bundle }}
+        run: |
+          [[ "$DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          tag="stage-$GITHUB_SHA-${DIGEST:0:12}"
+          gh release download "$tag" -R "$GITHUB_REPOSITORY" -p linux.tar
+          echo "$DIGEST  linux.tar" | sha256sum -c -
+      - id: store
+        if: steps.fetch.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with: { name: staged-linux, path: linux.tar, retention-days: 1, if-no-files-found: error }
+
   linux:
-    needs: plan
-    if: needs.plan.outputs.scope == 'all' || needs.plan.outputs.scope == 'app'
+    needs: [plan, transfer]
+    if: "!cancelled() && needs.plan.result == 'success' && (needs.plan.outputs.scope == 'all' || needs.plan.outputs.scope == 'app')"
     strategy:
       fail-fast: false
       matrix:
@@ -133,18 +168,32 @@ jobs:
     container: almalinux:9
     timeout-minutes: 65
     env:
+      LOCAL: ${{ matrix.arch == 'x86_64' && needs.transfer.outputs.ready == 'true' }}
       BLOOD_CC: ${{ github.workspace }}/scripts/blood-cc
     steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: env.LOCAL == 'true'
+        with: { name: staged-linux }
+      - run: tar xf linux.tar dist/Crimson-Linux-x86_64.tar.gz dist/Crimson-FFmpeg-sources.tar.gz bin/jfk.wav
+        if: env.LOCAL == 'true'
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        if: env.LOCAL != 'true'
         with: { persist-credentials: false }
       - uses: ./.github/actions/linux-setup
+        if: env.LOCAL != 'true'
         with: { public-key: "${{ vars.CRIMSON_PUBLIC_KEY }}" }
       - run: blood check
+        if: env.LOCAL != 'true'
       - run: mkdir -p bin && blood build --release dxd_crimson.main -o bin/crimson && bin/crimson --version
+        if: env.LOCAL != 'true'
       - run: blood test
+        if: env.LOCAL != 'true'
       - run: python3 tests/test_panel.py
+        if: env.LOCAL != 'true'
       - run: python3 tests/test_update.py
+        if: env.LOCAL != 'true'
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        if: env.LOCAL != 'true'
         id: codecs
         with:
           key: "media-linux-${{ matrix.arch }}-${{ hashFiles('scripts/build-port-ffmpeg.sh', 'scripts/build-speech.py') }}"
@@ -156,8 +205,9 @@ jobs:
             bin/jfk.wav
             dist/Crimson-FFmpeg-sources.tar.gz
       - run: scripts/build-port-ffmpeg.sh && python3 scripts/build-speech.py
-        if: steps.codecs.outputs.cache-hit != 'true'
+        if: env.LOCAL != 'true' && steps.codecs.outputs.cache-hit != 'true'
       - run: scripts/package-linux.sh
+        if: env.LOCAL != 'true'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: matrix.arch == 'x86_64' && (inputs.release_candidate || inputs.sign || github.ref_type == 'tag')
         with: { name: Crimson-FFmpeg-sources, path: dist/Crimson-FFmpeg-sources.tar.gz, if-no-files-found: error }
@@ -170,10 +220,10 @@ jobs:
   # The offline tests build patched copies, so they can start before packaging.
   # Only the package job compiles codecs on a miss.
   fixtures:
-    needs: plan
-    if: needs.plan.outputs.scope == 'all' || needs.plan.outputs.scope == 'app'
+    needs: [plan, transfer]
+    if: "!cancelled() && needs.plan.result == 'success' && (needs.plan.outputs.scope == 'all' || needs.plan.outputs.scope == 'app')"
     outputs:
-      hit: ${{ steps.codecs.outputs.cache-hit }}
+      hit: ${{ needs.transfer.outputs.ready == 'true' || steps.codecs.outputs.cache-hit == 'true' }}
     runs-on: blacksmith-2vcpu-ubuntu-2404
     container: almalinux:9
     timeout-minutes: 25
@@ -181,20 +231,28 @@ jobs:
       BLOOD_CC: ${{ github.workspace }}/scripts/blood-cc
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        if: needs.transfer.outputs.ready != 'true'
         with: { persist-credentials: false }
       - uses: ./.github/actions/linux-setup
+        if: needs.transfer.outputs.ready != 'true'
         with: { public-key: "${{ vars.CRIMSON_PUBLIC_KEY }}" }
       - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        if: needs.transfer.outputs.ready != 'true'
         id: codecs
         with:
           key: "media-linux-x86_64-${{ hashFiles('scripts/build-port-ffmpeg.sh', 'scripts/build-speech.py') }}"
           path: *linux-media
+      - name: Confirm fixtures passed on the Linux worker
+        if: needs.transfer.outputs.ready == 'true'
+        run: echo "Using the verified bundle from the local fixture run"
       - run: ci/linux-fixtures.sh
         if: steps.codecs.outputs.cache-hit == 'true'
 
   fixtures-cold:
     needs: [fixtures, linux]
-    if: needs.fixtures.outputs.hit != 'true'
+    if: >-
+      !cancelled() && needs.linux.result == 'success' &&
+      needs.fixtures.result == 'success' && needs.fixtures.outputs.hit != 'true'
     runs-on: blacksmith-2vcpu-ubuntu-2404
     container: almalinux:9
     timeout-minutes: 25
@@ -253,7 +311,9 @@ jobs:
         run: echo "All selected suites passed."
 
   linux-app:
-    if: inputs.release_candidate || inputs.sign || github.ref_type == 'tag'
+    if: >-
+      !cancelled() && needs.linux.result == 'success' &&
+      (inputs.release_candidate || inputs.sign || github.ref_type == 'tag')
     needs: linux
     strategy:
       fail-fast: false
@@ -276,6 +336,9 @@ jobs:
 
   # The window itself, on a display without a screen.
   linux-window:
+    # The optional transfer ancestor is skipped on PRs. Require the package
+    # explicitly so GitHub still schedules both display suites.
+    if: "!cancelled() && needs.linux.result == 'success'"
     # Use separate machines because both suites check for orphan processes with pgrep.
     name: ${{ matrix.display == 'x11' && 'linux-window' || 'linux-wayland' }} (${{ matrix.target.arch }}, ${{ matrix.display == 'wayland' && matrix.target.wayland || matrix.target.runner }})
     needs: linux
@@ -316,7 +379,9 @@ jobs:
 
   # Records a real screen: Xvfb with a window manager, and the desktop of a Windows runner.
   recorder-linux:
-    if: inputs.release_candidate || inputs.sign || github.ref_type == 'tag'
+    if: >-
+      !cancelled() && needs.linux.result == 'success' &&
+      (inputs.release_candidate || inputs.sign || github.ref_type == 'tag')
     needs: linux
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 10

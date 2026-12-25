@@ -777,7 +777,8 @@ def test_a_sound_effect_in_words(b):
 
 def main():
     tests = {name[5:].replace("_", " "): test for name, test in globals().items() if name.startswith("test_")}
-    with tempfile.TemporaryDirectory(prefix="crimson-films-") as name, ThreadPoolExecutor(4) as pool:
+    workers = 1 if os.environ.get("CRIMSON_SERIAL_FILMS") == "1" else 4
+    with tempfile.TemporaryDirectory(prefix="crimson-films-") as name, ThreadPoolExecutor(workers) as pool:
         # Keep spaces in the project paths to exercise argument quoting, outside Clang's dependency files.
         program = Path(name).resolve()
         build(program)
