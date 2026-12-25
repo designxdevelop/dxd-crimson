@@ -71,7 +71,7 @@ def main():
         grouped = Path(crimson(*command, "--import", str(source), "--layers"))
         assert grouped.read_text() == normalized
         saved = json.loads(project.read_text())
-        assert saved["exports"]["subtitles"] == str(grouped)
+        assert Path(saved["exports"]["subtitles"]) == grouped
         group = saved["layers"][-1]
         assert group["type"] == "group" and len(group["layers"]) == 2
         first, second = group["layers"]

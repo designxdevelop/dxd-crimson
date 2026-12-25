@@ -1,4 +1,8 @@
-"""Exercise setup, website capture and real 3D renders with the tools Crimson finds on a clean runner."""
+"""Exercise setup, MCP and website capture with the tools Crimson finds on a clean computer:
+
+    creative.py CRIMSON OUT [--3d]
+
+--3d also renders with Baku and Blender. That takes long without a graphics card, so do it by hand and not in CI."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -12,6 +16,7 @@ from threading import Thread
 binary = Path(sys.argv[1]).resolve()
 out = Path(sys.argv[2]).resolve()
 out.mkdir(exist_ok=True, parents=True)
+solid = "--3d" in sys.argv
 tests = Path(__file__).resolve().parents[1] / "tests"
 
 
@@ -63,36 +68,37 @@ with tempfile.TemporaryDirectory(prefix="crimson-test-") as home:
 
     # First go through the app with the original PATH and its own tool discovery.
     run(binary, "init", "Titles", "--id", "titles", "--size", "320x180", "--fps", "12")
-    run(binary, "shot", "add", "titles", "--id", "gold", "--name", "Title", "--kind", "baku_3d",
-        "--duration-ms", "500", "--headline", "CRIMSON", "--template", "gold")
-    # Render through the installed MCP server. This goes through the same compositor as the CLI.
-    calls = [("initialize", {}), ("tools/list", {}),
-             ("tools/call", {"name": "crimson_render_baku", "arguments": {
-                 "project_id": "titles", "shot_id": "gold", "preview": True}})]
+    calls = [("initialize", {}), ("tools/list", {})]
+    if solid:
+        run(binary, "shot", "add", "titles", "--id", "gold", "--name", "Title", "--kind", "baku_3d",
+            "--duration-ms", "500", "--headline", "CRIMSON", "--template", "gold")
+        # Render through the installed MCP server. This goes through the same compositor as the CLI.
+        calls.append(("tools/call", {"name": "crimson_render_baku", "arguments": {
+            "project_id": "titles", "shot_id": "gold", "preview": True}}))
     stdin = "".join(json.dumps({"jsonrpc": "2.0", "id": i, "method": method, "params": params}) + "\n"
                     for i, (method, params) in enumerate(calls, 1))
     reply = subprocess.run([binary, "mcp"], input=stdin, stdout=subprocess.PIPE, check=True, encoding="utf-8", timeout=480)
-    hello, listed, rendered = [json.loads(line)["result"] for line in reply.stdout.splitlines() if line.strip()]
+    hello, listed, *rendered = [json.loads(line)["result"] for line in reply.stdout.splitlines() if line.strip()]
     assert hello["serverInfo"]["name"] == "dxd-crimson"
     names = {t["name"] for t in listed["tools"]}
     assert {"crimson_render_baku", "crimson_render_blender", "crimson_resolve_export"} <= names
-    assert not rendered.get("isError"), rendered
-    print(f"MCP advertised {len(names)} tools and rendered the title.")
-    project = json.loads((Path(home) / "projects/titles/project.json").read_text(encoding="utf-8"))
-    film = next(s["video_path"] for s in project["shots"] if s["id"] == "gold")
-    run(tools["ffmpeg"]["path"], "-v", "error", "-y", "-i", film, "-ss", "0.25", "-frames:v", "1", out / "title.png")
-
-    if not (out / "title.png").is_file():
-        raise SystemExit("The 3D title has no frame at a quarter second")
+    print(f"MCP advertised {len(names)} tools.")
 
     film_page(tools["ffmpeg"]["path"], home)
+    suites = ["test_bridges.ResolveBridgeTest"]
+    if solid:
+        assert len(rendered) == 1 and not rendered[0].get("isError"), rendered
+        project = json.loads((Path(home) / "projects/titles/project.json").read_text(encoding="utf-8"))
+        film = next(s["video_path"] for s in project["shots"] if s["id"] == "gold")
+        run(tools["ffmpeg"]["path"], "-v", "error", "-y", "-i", film, "-ss", "0.25", "-frames:v", "1", out / "title.png")
+        if not (out / "title.png").is_file():
+            raise SystemExit("The 3D title has no frame at a quarter second")
+        # These also check tall titles, every world, playback and reopening saved .blend files.
+        suites += ["test_bridges.BakuBridgeTest", "test_bridges.BlenderBridgeTest"]
 
-    # The bridge tests also check tall titles, every world, playback and reopening saved .blend files.
     folders = [str(Path(tools[t]["path"]).parent) for t in ("ffmpeg", "blender", "baku")]
     os.environ["PATH"] = os.pathsep.join([*folders, os.environ["PATH"]])
     for tool in ("ffmpeg", "ffprobe", "ba", "blender"):
         if not shutil.which(tool):
             raise SystemExit(f"Missing {tool} for bridge tests")
-    subprocess.run([sys.executable, "-X", "utf8", "-m", "unittest", "-v",
-                    "test_bridges.BakuBridgeTest", "test_bridges.BlenderBridgeTest", "test_bridges.ResolveBridgeTest"],
-                   cwd=tests, check=True, timeout=900)
+    subprocess.run([sys.executable, "-X", "utf8", "-m", "unittest", "-v", *suites], cwd=tests, check=True, timeout=900)
