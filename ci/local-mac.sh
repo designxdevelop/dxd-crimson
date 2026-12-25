@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Run in a disposable export of the exact release commit. Never sign with a personal identity here.
+set -euo pipefail
+temp=$(mktemp -d)
+trap 'rm -rf "$temp"' EXIT
+export CRIMSON_NOTARY_PROFILE=''
+export CRIMSON_TEST_TMP="$temp"
+npm install --prefix "$temp/jsdom" --ignore-scripts --silent jsdom@31
+blood pkg fetch
+scripts/build-macos-app.sh --sign -
+ditto -c -k --keepParent dist/Crimson.app "$temp/Crimson.zip"
+ditto -x -k "$temp/Crimson.zip" "$temp/Applications"
+app="$temp/Applications/Crimson.app"
+codesign --verify --deep --strict "$app"
+"$app/Contents/MacOS/Crimson" --version
+python3 ci/mac.py
+python3 ci/editor.py bin/crimson out

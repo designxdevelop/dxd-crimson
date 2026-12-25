@@ -125,3 +125,13 @@ A project looks the same on all three systems. The Mac leaves the drawing to Cor
 - A film of fewer than 6 pictures gets no B-frames, which could be lost when it is copied into the final file.
 - The measurements of a PQ film are passed on only when it is delivered as it is. Once something is cut, graded or laid over it, they no longer describe it.
 - A fade counts from the middle of a frame: the first one shows a little of the new clip, the last one a little of the old.
+
+### Release builds on trusted machines
+
+Run `python3 ci/release.py --plan` to check availability, then `python3 ci/release.py` from a trusted checkout on the release Mac. The command exports the current GitHub main commit and runs local validation before dispatching the full release workflow. A Mac pass can be used immediately for the separate Developer ID signing and notarization process for that commit. The test app itself has an ad-hoc signature and must never ship.
+
+- A Mac with Blood, CMake, npm, FFmpeg and Xcode runs the Mac checks. Installed Resolve is hidden from the offline export test.
+- An existing SSH alias named `omarchy` with rootless Podman builds Linux x64, runs the offline fixtures and transfers a digest-checked bundle via a temporary GitHub draft. Only the public updater key is sent. After importing the bundle, discard the unpublished `stage-…` draft. Never publish it.
+- Windows, ARM64, Linux distribution tests, window tests and signing remain on Blacksmith. Public PRs never contact a personal machine.
+
+A missing machine, SSH disconnect, timeout or failed transfer routes the affected build back to Blacksmith. A failed test stops the launcher. If the release Mac itself is offline, use **Run workflow** with **Run all platforms and distributions** from any device. Leave both local receipt fields blank. The `--hosted` flag selects the same hosted path from the command line.

@@ -1,7 +1,8 @@
 """Run the media round trips and the films alone, for the video decoder of a virtual Mac fails under load, then the rest of the Mac suites three at a time."""
 import os, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
-env = {**os.environ, "PATH": os.path.expanduser("~/.blood/bin:") + os.environ["PATH"], "NODE_PATH": "/tmp/jsdom/node_modules",
+work = os.environ.get("CRIMSON_TEST_TMP", "/tmp")
+env = {**os.environ, "PATH": os.path.expanduser("~/.blood/bin:") + os.environ["PATH"], "NODE_PATH": f"{work}/jsdom/node_modules",
        **{f"{k}_API_KEY": "no key" for k in ("GEMINI", "OPENAI", "OPENCODE", "ANTHROPIC")}}
 tests = {"color": ["python3", "tests/test_color.py"], "studio": ["python3", "tests/test_studio.py"], "e2e": ["tests/test_e2e.sh"],
   "bridges": ["python3", "-m", "unittest", "tests/test_bridges.py", "tests/test_website_motion.py"], "providers": ["python3", "tests/test_providers.py"],
@@ -10,14 +11,19 @@ tests = {"color": ["python3", "tests/test_color.py"], "studio": ["python3", "tes
   "pixels": ["python3", "tests/test_motion_pixels.py"], "motion_ui": ["node", "--test", "tests/test_motion_ui.js"], "web_panels": ["node", "--test", "tests/test_web_panels.js"], "over": ["python3", "tests/test_over.py"], "words": ["python3", "tests/test_words.py"]}
 def one(name):
     t = time.time()
-    with open(f"/tmp/{name}.txt", "w") as log:
+    with open(f"{work}/{name}.txt", "w") as log:
         try: code = subprocess.run(tests[name], stdout=log, stderr=subprocess.STDOUT, env=env, timeout=900, stdin=subprocess.DEVNULL).returncode
         except subprocess.TimeoutExpired: code = "TIMEOUT"
-    said = open(f"/tmp/{name}.txt", errors="replace").read().strip().splitlines()
+    said = open(f"{work}/{name}.txt", errors="replace").read().strip().splitlines()
     print(f"{'ok  ' if code == 0 else 'FAIL'} {name:11} {time.time() - t:5.1f} s  {said[-1][:120] if said else ''}", flush=True)
     return code, name, said
-done = [one("color"), one("films")]
-with ThreadPoolExecutor(3) as pool: done.extend(pool.map(one, (name for name in tests if name not in ("color", "films"))))
+serial = ["color", "films"]
+if "CRIMSON_TEST_TMP" in os.environ:
+    # Exercise the offline export path without switching a real Resolve project.
+    tests["e2e"] = ["sandbox-exec", "-p", '(version 1)(allow default)(deny file-read* (subpath "/Applications/DaVinci Resolve"))', *tests["e2e"]]
+    serial.extend(["e2e", "bridges"])
+done = [one(name) for name in serial]
+with ThreadPoolExecutor(3) as pool: done.extend(pool.map(one, (name for name in tests if name not in serial)))
 for code, name, said in done:
     if code: print(f"\n===== {name}: {code}", *said[-200:], sep="\n")
 sys.exit(any(code for code, _, _ in done))
