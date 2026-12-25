@@ -2,6 +2,7 @@
 """Records a screen with native/port/capture.c, clicks on it, and looks at the films.
 
     python3 tests/test_capture.py [FOLDER]     (Windows, or Linux with Xvfb; needs a C compiler, ffmpeg and ffplay)
+    python3 tests/test_capture.py --wayland [FOLDER]     (a Sway display of its own, shared through its portal and PipeWire)
 
 The films stay in FOLDER when one is given.
 """
@@ -202,12 +203,90 @@ def check_window(r, folder, window, player, whole):
     print("ok   a window, kept when it is closed" + (", without what lies over it" if cover else ""))
 
 
+def wait_for(what, found, seconds=15):
+    end = time.monotonic() + seconds
+    while not (got := found()):
+        assert time.monotonic() < end, "no " + what
+        time.sleep(0.05)
+    return got
+
+
+def check_wayland(folder):
+    """Runs in a D-Bus session of its own. The display changes its color halfway, and the film has to show both."""
+    home = Path(tempfile.mkdtemp(prefix="crimson-sway-"))
+    home.chmod(0o700)
+    (home / "xdg-desktop-portal").mkdir()
+    (home / "xdg-desktop-portal/portals.conf").write_text("[preferred]\ndefault=wlr\n")
+    (home / "xdg-desktop-portal-wlr").mkdir()
+    (home / "xdg-desktop-portal-wlr/config").write_text("[screencast]\nchooser_type=none\noutput_name=HEADLESS-1\nmax_fps=60\n")
+    (home / "sway.conf").write_text("output HEADLESS-1 mode 960x540 bg #9944cc solid_color\n")
+    os.environ.update(HOME=str(home), XDG_RUNTIME_DIR=str(home), XDG_CONFIG_HOME=str(home), XDG_CURRENT_DESKTOP="sway",
+                      WLR_BACKENDS="headless", WLR_RENDERER="pixman", WLR_LIBINPUT_NO_DEVICES="1")
+    os.environ.pop("DISPLAY", None)
+    running = []
+
+    def begin(*command):
+        name = Path(command[0]).name
+        running.append(subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=open(folder / (name + ".log"), "wb"), stderr=subprocess.STDOUT))
+
+    def program(name):
+        places = [d for d in os.environ["PATH"].split(":")] + ["/usr/libexec", "/usr/lib"]
+        return next(str(Path(d) / name) for d in places if (Path(d) / name).is_file())
+
+    recorder = None
+    try:
+        begin("sway", "-c", str(home / "sway.conf"))
+        os.environ["SWAYSOCK"] = str(wait_for("Sway", lambda: next(home.glob("sway-ipc*"), None)))
+        os.environ["WAYLAND_DISPLAY"] = wait_for("display", lambda: next((f.name for f in home.glob("wayland-*") if f.is_socket()), None))
+        begin("pipewire")
+        wait_for("PipeWire", lambda: (home / "pipewire-0").exists())
+        begin("wireplumber")
+        begin(program("xdg-desktop-portal-wlr"), "-l", "DEBUG")
+        time.sleep(1)
+        begin(program("xdg-desktop-portal"), "-v")
+        subprocess.run(["gdbus", "wait", "--session", "-t", "20", "org.freedesktop.portal.Desktop"], check=True)
+        recorder = Recorder(build(folder))
+        seen = look(recorder)
+        assert seen["picker"] and not seen["clicks"] and not seen["note"], seen
+        film = folder / "wayland.mp4"
+        recorder.start(film, "", clicks=False, delay=1)
+        recorder.hear("recorder", "countdown", 15)
+        recorder.hear("recorder", "recording", 15)
+        time.sleep(1)
+        subprocess.run(["swaymsg", "output HEADLESS-1 bg #27aa44 solid_color"], check=True, stdout=subprocess.DEVNULL)
+        time.sleep(2)
+        recorder.tell("stop")
+        assert recorder.hear("capture") == {"type": "capture", "project_id": "p1", "path": str(film), "error": ""}
+        info = look_at(film)
+        assert (info["width"], info["height"], info["r_frame_rate"]) == (960, 540, "30/1") and 2.5 < float(info["duration"]) < 4, info
+        first, last = (frame(film, at, 960, 540)(480, 270) for at in (0.3, float(info["duration"]) - 0.3))
+        assert near(first, (0x99, 0x44, 0xcc)) and near(last, (0x27, 0xaa, 0x44)), (first, last)
+        print("ok   a Wayland display through its portal, before and after it changes")
+    finally:
+        if recorder:
+            recorder.p.kill()
+        for p in reversed(running):
+            p.terminate()
+        for p in running:
+            p.wait(10)
+        shutil.rmtree(home, ignore_errors=True)
+
+
 def main():
     if os.environ.get("FFMPEG_BIN"):
         assert Path(os.environ["FFMPEG_BIN"]).samefile(shutil.which("ffmpeg")), "Unexpected FFmpeg"
-    keep = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else None
+    wayland = "--wayland" in sys.argv
+    if wayland and "crimson-session" not in os.environ:
+        os.execvpe("dbus-run-session", ["dbus-run-session", "--", sys.executable, *sys.argv], {**os.environ, "crimson-session": "1"})
+    rest = [a for a in sys.argv[1:] if a != "--wayland"]
+    keep = Path(rest[0]).resolve() if rest else None
     folder = keep or Path(tempfile.mkdtemp(prefix="crimson-capture-"))
     folder.mkdir(parents=True, exist_ok=True)
+    if wayland:
+        check_wayland(folder)
+        if not keep:
+            shutil.rmtree(folder, ignore_errors=True)
+        return
     server = manager = None
     if not WINDOWS:
         os.environ.pop("WAYLAND_DISPLAY", None)
@@ -219,6 +298,9 @@ def main():
             manager = subprocess.Popen(["openbox", "--sm-disable"], stderr=subprocess.DEVNULL)
             time.sleep(1)
     program = build(folder)
+    if not WINDOWS:
+        subprocess.run([program, "shared"], check=True)
+        print("ok   pictures that a desktop shares, right and wrong")
     recorder, player = Recorder(program), None
     try:
         player = show(recorder)

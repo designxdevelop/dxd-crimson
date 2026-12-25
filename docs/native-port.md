@@ -53,7 +53,7 @@ CI produces unsigned test builds. The release owner signs both Windows entry poi
 | `python3 tests/test_color.py` | Films and photos in SDR, PQ and HLG, number by number, as on the Mac, and that every picture of a film comes at its time |
 | `python3 tests/test_studio.py` | The command line and Web Studio |
 | `python3 tests/test_panel.py` | Whom the server behind the panels talks to, what it lets a page say, and, with a browser, that Escape leaves no empty window |
-| `python3 tests/test_capture.py` | Records a real screen and looks at the film |
+| `python3 tests/test_capture.py` | Records a real screen and looks at the film. With `--wayland`, a private Sway display through its portal and PipeWire |
 | `python3 tests/test_update.py` | Updates, with a server and a key of its own |
 | `tests/test_linux.sh ARCHIVE` | Installs the package on a fresh system, draws the window, makes a video, and runs the tests of colors, Studio, keys and captions with the bundled FFmpeg |
 | `tests/test_window.ps1` | The window on Windows with keyboard, mouse, file dialogs and right-click menus |

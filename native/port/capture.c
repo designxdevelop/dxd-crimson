@@ -15,6 +15,7 @@
 #include <dlfcn.h>
 #include <pipewire/pipewire.h>
 #include <spa/param/video/format-utils.h>
+#include <unistd.h>
 #include <xcb/randr.h>
 #include <xcb/xcb.h>
 #include <xcb/xcbext.h>
@@ -403,7 +404,7 @@ static void cast_state(void *unused, enum pw_stream_state old, enum pw_stream_st
 static void cast_format(void *unused, uint32_t id, const struct spa_pod *param) {
     (void)unused;
     struct spa_video_info_raw f = { 0 };
-    if (!param || id != SPA_PARAM_Format || spa_format_video_raw_parse(param, &f) < 0) return;
+    if (!param || id != SPA_PARAM_Format || spa_format_video_raw_parse(param, &f) < 0 || f.size.width > 16384 || f.size.height > 16384) return;
     cast.w = (int)f.size.width;
     cast.h = (int)f.size.height;
     for (cast.kind = 0; cast.kind < KINDS - 1 && kinds[cast.kind].format != f.format; cast.kind++) {}
@@ -415,6 +416,15 @@ static void cast_format(void *unused, uint32_t id, const struct spa_pod *param) 
     };
     pw.stream_update_params(cast.stream, wants, 2);
 }
+/// Copies some of a picture that the desktop shares. A file is read, not mapped: PipeWire maps it with the rights that the
+/// sender names, which may be none (xdg-desktop-portal-wlr), and a file can be shorter than its sender says.
+static bool copy_shared(const struct spa_data *d, int64_t at, uint8_t *to, size_t n) {
+    if (at < 0 || (uint64_t)at + n > d->maxsize) return false;
+    if (d->type == SPA_DATA_MemFd) return pread((int)d->fd, to, n, (off_t)d->mapoffset + at) == (ssize_t)n;
+    if (d->type != SPA_DATA_MemPtr || !d->data) return false;
+    memcpy(to, (const uint8_t *)d->data + at, n);
+    return true;
+}
 static void cast_picture(void *unused) {
     (void)unused;
     struct pw_buffer *b = NULL, *newer;
@@ -423,28 +433,28 @@ static void cast_picture(void *unused) {
         b = newer;
     }
     if (!b) return;
-    struct spa_data *d = b->buffer->datas;
+    const struct spa_data *d = b->buffer->datas;
     const struct spa_meta_region *part = spa_buffer_find_meta_data(b->buffer, SPA_META_VideoCrop, sizeof *part);
     Rect at = { 0, 0, cast.w, cast.h }; // a window may have less than the whole
     if (part && spa_meta_region_is_valid(part)) at = (Rect){ part->region.position.x, part->region.position.y, (int)part->region.size.width, (int)part->region.size.height };
     size_t each = (size_t)kinds[cast.kind].each;
-    int stride = d->chunk->stride;
+    struct spa_chunk is = { 0 };
+    if (b->buffer->n_datas) is = *(const volatile struct spa_chunk *)d->chunk; // the sender can change it at any time
+    int64_t stride = is.stride, first = is.offset - (stride < 0 ? stride * (cast.h - 1) : 0);
     // Some send one without a picture when only the pointer has moved.
-    if (d->data && d->chunk->size && !(d->chunk->flags & SPA_CHUNK_FLAG_CORRUPTED) && at.x >= 0 && at.y >= 0 && at.w > 0 && at.h > 0 && at.x + at.w <= cast.w && at.y + at.h <= cast.h
-        && (size_t)abs(stride) >= (size_t)cast.w * each && d->chunk->offset + (size_t)abs(stride) * (size_t)cast.h <= d->maxsize) {
+    if (is.size && !(is.flags & SPA_CHUNK_FLAG_CORRUPTED) && at.x >= 0 && at.y >= 0 && at.w > 0 && at.h > 0 && at.w <= cast.w - at.x && at.h <= cast.h - at.y
+        && (stride < 0 ? -stride : stride) >= (int64_t)((size_t)cast.w * each)) {
         if (!r.bytes) make_room(at.w, at.h, kinds[cast.kind].pix, (size_t)at.w * (size_t)at.h * each);
         // ponytail: a window that changes its size is cut off or gets a black edge; scale it here if people do that a lot
         size_t line = (size_t)r.w * each, some = (size_t)(at.w < r.w ? at.w : r.w) * each;
-        const uint8_t *from = (uint8_t *)d->data + d->chunk->offset + (stride < 0 ? (size_t)-stride * (size_t)(cast.h - 1) : 0);
-        if (r.bytes == line * (size_t)r.h) {
-            for (int y = 0; y < r.h; y++) {
-                uint8_t *to = r.px[0] + (size_t)y * line;
-                size_t n = y < at.h ? some : 0;
-                if (n) memcpy(to, from + (ptrdiff_t)(at.y + y) * stride + (size_t)at.x * each, n);
-                memset(to + n, 0, line - n);
-            }
-            hand_over();
+        bool whole = r.bytes == line * (size_t)r.h;
+        for (int y = 0; whole && y < r.h; y++) {
+            uint8_t *to = r.px[0] + (size_t)y * line;
+            size_t n = y < at.h ? some : 0;
+            if (n) whole = copy_shared(d, first + (at.y + y) * stride + (int64_t)((size_t)at.x * each), to, n);
+            memset(to + n, 0, line - n);
         }
+        if (whole) hand_over();
     }
     pw.stream_queue_buffer(cast.stream, b);
 }
@@ -471,7 +481,7 @@ static const char *cast_begin(const Share *s, int fps) {
     spa_pod_builder_add(&b, SPA_FORMAT_VIDEO_size, SPA_POD_CHOICE_RANGE_Rectangle(&SPA_RECTANGLE(1920, 1080), &SPA_RECTANGLE(1, 1), &SPA_RECTANGLE(16384, 16384)),
         SPA_FORMAT_VIDEO_framerate, SPA_POD_CHOICE_RANGE_Fraction(&SPA_FRACTION((uint32_t)fps, 1), &SPA_FRACTION(0, 1), &SPA_FRACTION(240, 1)), 0);
     const struct spa_pod *wants[] = { spa_pod_builder_pop(&b, &object) };
-    if (pw.stream_connect(cast.stream, PW_DIRECTION_INPUT, s->node, PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS | PW_STREAM_FLAG_DONT_RECONNECT, wants, 1) < 0
+    if (pw.stream_connect(cast.stream, PW_DIRECTION_INPUT, s->node, PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_DONT_RECONNECT, wants, 1) < 0
         || pw.thread_loop_start(cast.loop) < 0) return "PipeWire does not share the screen.";
     return NULL;
 }
