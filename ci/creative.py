@@ -94,4 +94,5 @@ with tempfile.TemporaryDirectory(prefix="crimson-test-") as home:
         if not shutil.which(tool):
             raise SystemExit(f"Missing {tool} for bridge tests")
     subprocess.run([sys.executable, "-X", "utf8", "-m", "unittest", "-v",
-                    "test_bridges.BakuBridgeTest", "test_bridges.BlenderBridgeTest"], cwd=tests, check=True, timeout=900)
+                    "test_bridges.BakuBridgeTest", "test_bridges.BlenderBridgeTest", "test_bridges.ResolveBridgeTest"],
+                   cwd=tests, check=True, timeout=900)

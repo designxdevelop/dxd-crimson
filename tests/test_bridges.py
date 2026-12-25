@@ -448,6 +448,7 @@ class BlenderBridgeTest(TempDir):
         common = ["--config", config, "--template", template]
         still = self.blender(*common, "--out", png)
         self.assertEqual((still["ok"], still["frames"], still["width"], still["height"]), (True, 1, *size))
+        self.assertEqual(still["engine"], "CYCLES")
         self.assertPicture(png, size)
         clip = self.blender(*common, "--out", mp4, "--save-blend", blend)
         self.assertEqual((clip["ok"], clip["out"], clip["blend"], clip["frames"]), (True, mp4, blend, 2))
