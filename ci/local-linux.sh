@@ -34,6 +34,7 @@ podman run --rm -v "$work:/build" -v "$media:/media-cache" -w /build \
     mv /media-cache/{new,tools}.tar
   fi
   scripts/package-linux.sh
-  ci/linux-fixtures.sh
+  # Keep concurrent 4K encoders from exhausting the workstation memory.
+  CRIMSON_SERIAL_FILMS=1 PYTHONUNBUFFERED=1 ci/linux-fixtures.sh
 ' >&2
 tar cf - dist/Crimson-Linux-x86_64.tar.gz dist/Crimson-FFmpeg-sources.tar.gz bin/jfk.wav
