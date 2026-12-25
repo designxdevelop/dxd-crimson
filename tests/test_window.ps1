@@ -97,7 +97,8 @@ Wait-For 'it is where it was put' { Test-Path "$harvest\projects\*\project.json"
 
 foreach ($name in 'Äpfel', 'Birnen') {
   $img = [System.Drawing.Bitmap]::new(640, 360)
-  [System.Drawing.Graphics]::FromImage($img).Clear('IndianRed')
+  $color = if ($name -eq 'Äpfel') { 'IndianRed' } else { 'DarkSeaGreen' }
+  [System.Drawing.Graphics]::FromImage($img).Clear($color)
   $img.Save("$person\$name.png")
 }
 Send '^i'
@@ -119,6 +120,7 @@ $bounds = $lane.Current.BoundingRectangle
 [void][Native.User]::SetCursorPos($bounds.X + $bounds.Width / 2, $bounds.Bottom + 35)
 foreach ($what in 8, 16) { [Native.User]::mouse_event($what, 0, 0, 0, 0) }
 Wait-For 'right-click opens the clip menu' { Find 'Put on top of the video' }
+Start-Sleep -Milliseconds 250 # allow the desktop to present the accessible controls
 Save-Screen clip-menu
 Send '{ESC}'
 Wait-For 'Escape closes the clip menu' { !(Find 'Put on top of the video') }
@@ -127,6 +129,12 @@ Wait-For 'Claude received the selected clip and its workspace' {
   (Test-Path "$person\agent.json") -and (Get-Content -Raw "$person\agent.json" | ConvertFrom-Json) -eq 'Ernte im März: Äpfel'
 }
 Wait-For 'the test terminal closed' { (Get-Front) -eq 'Ernte im März - Crimson' }
+function Get-ClipCount { (Get-Content -Raw "$harvest\projects\*\project.json" | ConvertFrom-Json).shots.Count }
+Send '^a'
+Send '^d'
+Wait-For 'both clips were duplicated' { (Get-ClipCount) -eq 4 }
+Send '^z'
+Wait-For 'one undo removed both copies' { (Get-ClipCount) -eq 2 }
 
 Send '^+s'
 Wait-Dialog 'Duplicate Project As'
