@@ -30,7 +30,7 @@ Name: "{userprograms}\Crimson"; Filename: "{app}\Crimson.exe"; WorkingDir: "{%US
 Filename: "{app}\Crimson.exe"; WorkingDir: "{%USERPROFILE}"; Description: "Open Crimson"; Flags: nowait postinstall skipifsilent
 
 [Code]
-function IsProcessorFeaturePresent(Feature: Cardinal): BOOL;
+function IsProcessorFeaturePresent(Feature: Cardinal): Integer;
   external 'IsProcessorFeaturePresent@kernel32.dll stdcall';
 
 function InitializeSetup: Boolean;
@@ -39,7 +39,7 @@ var
 begin
   { Windows added PF_AVX2_INSTRUCTIONS_AVAILABLE (40) in build 19041. }
   GetWindowsVersionEx(Version);
-  Result := (Version.Build < 19041) or IsProcessorFeaturePresent(40);
+  Result := (Version.Build < 19041) or (IsProcessorFeaturePresent(40) <> 0);
   if not Result then
     SuppressibleMsgBox('Crimson needs a processor with AVX2. This computer cannot run it.', mbError, MB_OK, IDOK);
 end;
