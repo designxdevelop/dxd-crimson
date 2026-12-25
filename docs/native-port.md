@@ -45,7 +45,9 @@ CI produces unsigned test builds. The release owner signs both Windows entry poi
 
 ## How it is tested
 
-`.github/workflows/build.yml` runs these tests and keeps the pictures and films that they make. All of it runs on Blacksmith. A change to the program is tested on x64 Linux. Windows, the Mac, ARM and the other distributions run when asked for, because they cost much more: with **Run workflow** on GitHub, or for any commit with `git push -f origin HEAD:refs/tags/test-build`. Do that before a release.
+`.github/workflows/build.yml` runs these tests and keeps the pictures and films that they make. All of it runs on Blacksmith. Pull requests run x64 Linux checks. A change confined to Blood source, packaged prompts and version metadata can skip the independent C and JavaScript player harness. A change confined to that harness runs just its checks. Shared and unknown paths run both. On main, CI can reuse a successful same-repository PR result only when the merged file tree matches the tested tree. Missing proof runs the Linux checks again.
+
+For routine testing, **Run workflow** runs all x64 Linux checks. Before a release, select **Run all platforms and distributions** or push the release candidate with `git push -f origin HEAD:refs/tags/test-build`. Requesting Windows signing also runs the full suite. Use the artifacts from a single successful full run.
 
 | Test | What it looks at |
 | --- | --- |

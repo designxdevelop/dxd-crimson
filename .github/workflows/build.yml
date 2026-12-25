@@ -1,17 +1,25 @@
 name: Crimson
 # A change is built and tested on x64 Linux. The Mac, Windows, ARM and the other distributions cost much more, so they only
-# run when asked for: with "Run workflow", or for any commit with  git push -f origin HEAD:refs/tags/test-build
+# run for release candidates: select the full build, request signing, or push the dedicated test-build tag.
 # Nothing here renders 3D. Before a release do that by hand: python3 ci/creative.py bin/crimson out --3d
 on:
   push:
     branches: [main]
     tags: [test-build]
-    paths-ignore: &words ["**.md", "docs/**"]
+    # Some Markdown files are shipped prompts. Only skip standalone documentation.
+    paths-ignore: &words ["*.md", "docs/**"]
   pull_request:
     paths-ignore: *words
   workflow_dispatch:
     inputs:
-      sign: { description: "Sign the Windows programs on this branch too. Main always does. The windows-release environment has to allow the branch.", type: boolean, default: false }
+      release_candidate:
+        description: Run all platforms and distributions (required before release). Main signs Windows.
+        type: boolean
+        default: false
+      sign:
+        description: Run all platforms and sign Windows on an allowed branch.
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -20,8 +28,29 @@ concurrency:
   cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 jobs:
+  # The short planning job gives superseding PR pushes a chance to cancel this
+  # run before the expensive jobs start. No artificial delay or paid idle step.
+  plan:
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      tree: ${{ steps.plan.outputs.tree }}
+      scope: ${{ steps.plan.outputs.scope }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { persist-credentials: false, fetch-depth: 2 }
+      - run: python3 ci/test_plan.py
+      - id: plan
+        run: python3 ci/plan.py
+        env:
+          GH_TOKEN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.token || '' }}
+
   mac:
-    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+    if: inputs.release_candidate || inputs.sign || github.ref_type == 'tag'
     runs-on: blacksmith-6vcpu-macos-26
     timeout-minutes: 30
     steps:
@@ -67,6 +96,8 @@ jobs:
         with: { name: test-mac-window, path: out/*.png }
 
   player:
+    needs: plan
+    if: needs.plan.outputs.scope == 'all' || needs.plan.outputs.scope == 'player'
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 15
     steps:
@@ -89,11 +120,13 @@ jobs:
       - run: ci/player/run.sh
 
   linux:
+    needs: plan
+    if: needs.plan.outputs.scope == 'all' || needs.plan.outputs.scope == 'app'
     strategy:
       fail-fast: false
       matrix:
         include: >-
-          ${{ fromJSON((github.event_name == 'workflow_dispatch' || github.ref_type == 'tag')
+          ${{ fromJSON((inputs.release_candidate || inputs.sign || github.ref_type == 'tag')
           && '[{"arch": "x86_64", "runner": "blacksmith-2vcpu-ubuntu-2404"}, {"arch": "arm64", "runner": "blacksmith-2vcpu-ubuntu-2404-arm"}]'
           || '[{"arch": "x86_64", "runner": "blacksmith-2vcpu-ubuntu-2404"}]') }}
     runs-on: ${{ matrix.runner }}
@@ -126,7 +159,7 @@ jobs:
         if: steps.codecs.outputs.cache-hit != 'true'
       - run: scripts/package-linux.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: matrix.arch == 'x86_64' && (github.event_name == 'workflow_dispatch' || github.ref_type == 'tag')
+        if: matrix.arch == 'x86_64' && (inputs.release_candidate || inputs.sign || github.ref_type == 'tag')
         with: { name: Crimson-FFmpeg-sources, path: dist/Crimson-FFmpeg-sources.tar.gz, if-no-files-found: error }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: matrix.arch == 'x86_64'
@@ -137,6 +170,8 @@ jobs:
   # The offline tests build patched copies, so they can start before packaging.
   # Only the package job compiles codecs on a miss.
   fixtures:
+    needs: plan
+    if: needs.plan.outputs.scope == 'all' || needs.plan.outputs.scope == 'app'
     outputs:
       hit: ${{ steps.codecs.outputs.cache-hit }}
     runs-on: blacksmith-2vcpu-ubuntu-2404
@@ -180,12 +215,14 @@ jobs:
   # One stable check for both cache paths and every window backend.
   linux-checks:
     if: ${{ !cancelled() }}
-    needs: [player, linux, fixtures, fixtures-cold, linux-window]
+    needs: [plan, player, linux, fixtures, fixtures-cold, linux-window]
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 2
     steps:
       - name: Require all Linux suites
         env:
+          PLAN: ${{ needs.plan.result }}
+          SCOPE: ${{ needs.plan.outputs.scope }}
           HIT: ${{ needs.fixtures.outputs.hit }}
           FIXTURES: ${{ needs.fixtures.result }}
           FALLBACK: ${{ needs.fixtures-cold.result }}
@@ -193,15 +230,30 @@ jobs:
           PLAYER: ${{ needs.player.result }}
           WINDOW: ${{ needs.linux-window.result }}
         run: |
-          test "$PACKAGE/$PLAYER/$WINDOW/$FIXTURES" = success/success/success/success
-          if [ "$HIT" = true ]; then
-            test "$FALLBACK" = skipped
+          test "$PLAN" = success
+          case "$SCOPE" in
+            all|player) test "$PLAYER" = success ;;
+            app|reuse) test "$PLAYER" = skipped ;;
+            *) exit 1 ;;
+          esac
+          if [ "$SCOPE" = player ] || [ "$SCOPE" = reuse ]; then
+            test "$PACKAGE/$WINDOW/$FIXTURES/$FALLBACK" = skipped/skipped/skipped/skipped
           else
-            test "$FALLBACK" = success
+            test "$PACKAGE/$WINDOW/$FIXTURES" = success/success/success
+            if [ "$HIT" = true ]; then
+              test "$FALLBACK" = skipped
+            else
+              test "$FALLBACK" = success
+            fi
           fi
+      # Main checks this successful step in GitHub's job metadata. Never
+      # download PR artifacts or execute PR binaries to authenticate a result.
+      - name: Verified PR ${{ github.event.pull_request.number }} tree ${{ needs.plan.outputs.tree }}
+        if: github.event_name == 'pull_request'
+        run: echo "All selected suites passed."
 
   linux-app:
-    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+    if: inputs.release_candidate || inputs.sign || github.ref_type == 'tag'
     needs: linux
     strategy:
       fail-fast: false
@@ -225,17 +277,18 @@ jobs:
   # The window itself, on a display without a screen.
   linux-window:
     # Use separate machines because both suites check for orphan processes with pgrep.
-    name: ${{ matrix.display == 'x11' && 'linux-window' || 'linux-wayland' }} (${{ matrix.target.arch }}, ${{ matrix.target.runner }})
+    name: ${{ matrix.display == 'x11' && 'linux-window' || 'linux-wayland' }} (${{ matrix.target.arch }}, ${{ matrix.display == 'wayland' && matrix.target.wayland || matrix.target.runner }})
     needs: linux
     strategy:
       fail-fast: false
       matrix:
         display: [x11, wayland]
         target: >-
-          ${{ fromJSON((github.event_name == 'workflow_dispatch' || github.ref_type == 'tag')
+          ${{ fromJSON((inputs.release_candidate || inputs.sign || github.ref_type == 'tag')
           && '[{"arch": "x86_64", "runner": "blacksmith-4vcpu-ubuntu-2404"}, {"arch": "arm64", "runner": "blacksmith-4vcpu-ubuntu-2404-arm"}]'
-          || '[{"arch": "x86_64", "runner": "blacksmith-4vcpu-ubuntu-2404"}]') }}
-    runs-on: ${{ matrix.target.runner }}
+          || '[{"arch": "x86_64", "runner": "blacksmith-4vcpu-ubuntu-2404", "wayland": "blacksmith-2vcpu-ubuntu-2404"}]') }}
+    # Compare the lighter, display-only job on two cores. Full builds retain four.
+    runs-on: ${{ matrix.display == 'wayland' && matrix.target.wayland || matrix.target.runner }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -263,7 +316,7 @@ jobs:
 
   # Records a real screen: Xvfb with a window manager, and the desktop of a Windows runner.
   recorder-linux:
-    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+    if: inputs.release_candidate || inputs.sign || github.ref_type == 'tag'
     needs: linux
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 10
@@ -287,7 +340,7 @@ jobs:
         with: { name: "test-recorder-Linux", path: out/*.mp4 }
 
   recorder-windows:
-    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+    if: inputs.release_candidate || inputs.sign || github.ref_type == 'tag'
     needs: windows-installer
     runs-on: blacksmith-4vcpu-windows-2025
     timeout-minutes: 10
@@ -309,7 +362,7 @@ jobs:
 
   # Records a Sway display through its portal. Arch has the newest PipeWire and portals, as people with Hyprland and Sway do.
   recorder-wayland:
-    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+    if: inputs.release_candidate || inputs.sign || github.ref_type == 'tag'
     runs-on: blacksmith-4vcpu-ubuntu-2404
     container: archlinux:latest
     timeout-minutes: 10
@@ -325,7 +378,7 @@ jobs:
         with: { name: test-recorder-Wayland, path: "out/*.[lm][op][g4]" }
 
   windows:
-    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+    if: inputs.release_candidate || inputs.sign || github.ref_type == 'tag'
     runs-on: blacksmith-4vcpu-windows-2025
     timeout-minutes: 75
     steps:
@@ -432,7 +485,7 @@ jobs:
   # The installer, and the certificate of Design X Develop on it and on every program that is ours. By itself, so that
   # nothing a build downloads can sign. Python and the C runtime come signed by their makers.
   windows-installer:
-    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+    if: inputs.release_candidate || inputs.sign || github.ref_type == 'tag'
     needs: windows
     runs-on: blacksmith-2vcpu-windows-2025
     timeout-minutes: 15
@@ -501,7 +554,7 @@ jobs:
         with: { name: Crimson-Windows-x86_64, path: dist/*.zip, if-no-files-found: error }
 
   windows-app:
-    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+    if: inputs.release_candidate || inputs.sign || github.ref_type == 'tag'
     needs: windows-installer
     runs-on: blacksmith-4vcpu-windows-2025
     timeout-minutes: 40
