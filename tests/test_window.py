@@ -209,7 +209,7 @@ def check_media(win, home):
 def check_signal(win):
     """The end of a session closes the window as its button does. What was changed a moment before is saved."""
     before = win.cuts()
-    win.keys(*["Right"] * 20)
+    win.keys("End", *["Left"] * 20)  # no cut is there yet
     time.sleep(.5)
     win.keys("s")
     time.sleep(.05)
