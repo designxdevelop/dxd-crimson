@@ -221,8 +221,9 @@ test('Studio saves settings before paid export, previews batch outputs and submi
 
 test('Studio provider defaults and explicit CLI overrides survive the browser bridge', { skip }, async t => {
   const app = await studio(t);
-  assert.match(app.el('#director-default').textContent, /OpenCode CLI/);
+  assert.match(app.el('#director-default').textContent, /Gemini/);
   const view = await app.open('providers');
+  assert.equal(view.el('#directorModel').selectedOptions[0].textContent, 'example');
   view.change('#active', 'openai', 'change');
   assert.match(view.el('#keyHint').textContent, /OPENAI_API_KEY/);
   view.change('#model', 'demo', 'change');
