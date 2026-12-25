@@ -4,7 +4,7 @@
 
 **What will you make?** Type a line. Crimson builds the world, films the scene, speaks the words and writes the music. Then cut it by hand, or tell your agent what to change. Free and open source for Mac, Windows and Linux.
 
-**[Watch the reel](https://designxdevelop.com/tools/crimson/)** · **[Download for Mac](https://github.com/designxdevelop/dxd-crimson/releases/latest/download/Crimson-macOS-arm64.zip)** · **[Windows and Linux test builds](docs/platform-parity.md)** · [Releases](https://github.com/designxdevelop/dxd-crimson/releases)
+**[Watch the reel](https://designxdevelop.com/tools/crimson/)** · **[Mac](https://github.com/designxdevelop/dxd-crimson/releases/latest/download/Crimson-macOS-arm64.zip)** · **[Windows](https://github.com/designxdevelop/dxd-crimson/releases/latest/download/Crimson-Windows-x86_64-Setup.exe)** · **[Linux](#make-your-first-video)** · [Releases](https://github.com/designxdevelop/dxd-crimson/releases)
 
 | | | |
 | --- | --- | --- |
@@ -15,9 +15,9 @@
 
 Every picture is a frame of the 90-second reel. It was made in Crimson, voices and music included, for about $6.50.
 
-## Testing 1.0
+## New in 1.0
 
-The tools now run down the whole left side of the editor, beside the preview and the timeline. On a narrow screen, use **Inspect** to open the clip settings. See [what works on each system](docs/platform-parity.md) for test builds, requirements and differences.
+Crimson runs on Windows and Linux, too. The tools now run down the whole left side of the editor, beside the preview and the timeline. On a narrow screen, use **Inspect** to open the clip settings. See [what works on each system](docs/platform-parity.md) for requirements and differences.
 
 ## Editing in Crimson
 
@@ -45,7 +45,10 @@ All of it is in the [release notes](https://github.com/designxdevelop/dxd-crimso
 
 ## Make your first video
 
-1. On an Apple silicon Mac running macOS 15 or later, [download Crimson](https://github.com/designxdevelop/dxd-crimson/releases/latest/download/Crimson-macOS-arm64.zip) and move it to Applications. On Windows and Linux, follow the [test build instructions](docs/platform-parity.md).
+1. Install Crimson:
+   - **Mac**, Apple silicon with macOS 15 or later: [download it](https://github.com/designxdevelop/dxd-crimson/releases/latest/download/Crimson-macOS-arm64.zip) and move it to Applications.
+   - **Windows** 10 or 11, x64: run the [installer](https://github.com/designxdevelop/dxd-crimson/releases/latest/download/Crimson-Windows-x86_64-Setup.exe). It isn't signed with a Windows certificate yet, so Windows may show a warning first.
+   - **Linux**, x86-64 or ARM64: `curl -fsSL https://github.com/designxdevelop/dxd-crimson/releases/latest/download/install.sh | sh`
 2. Open Crimson. The progress bar shows which tools it still needs. You can import and edit footage while they download.
 3. Open **Settings** and add a key. A Google Gemini key covers pictures, film, voices and music. An OpenCode Zen key covers everything except music.
 4. Choose **New Project**, describe the video and get a storyboard with shots, titles, lines and music.

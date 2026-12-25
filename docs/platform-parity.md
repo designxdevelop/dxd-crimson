@@ -1,10 +1,10 @@
-# Crimson 1.0 test builds
+# Crimson on Mac, Windows and Linux
 
-These builds are for testing. The [Crimson workflow](https://github.com/designxdevelop/dxd-crimson/actions/workflows/build.yml) keeps each full run's builds, the matching FFmpeg sources, window captures and sample exports together. Pick the same successful run for every file. Unzip the GitHub artifact once to get the installer or the tarball.
+The [releases](https://github.com/designxdevelop/dxd-crimson/releases/latest) have the finished versions. This page has the test builds, the requirements and what was checked on each system. The [Crimson workflow](https://github.com/designxdevelop/dxd-crimson/actions/workflows/build.yml) keeps each full run's builds, the matching FFmpeg sources, window captures and sample exports together. Pick the same successful run for every file. Unzip the GitHub artifact once to get the installer or the tarball.
 
 | System | What to try |
 | --- | --- |
-| Mac | The [published Mac app](https://github.com/designxdevelop/dxd-crimson/releases/latest) is the last stable version. For this branch use [the Mac build steps](../README.md#build-it-yourself) on Apple silicon with macOS 15 or later. |
+| Mac | The [published Mac app](https://github.com/designxdevelop/dxd-crimson/releases/latest) is the last stable version. To build it yourself, use [the Mac build steps](../README.md#build-it-yourself) on Apple silicon with macOS 15 or later. |
 | Windows x64 | Use `Crimson-Windows-Installer` for the per-user installer or extract `Crimson-Windows-x86_64` in a test folder. The installer sets up Start and the command line. The test executables are unsigned. |
 | Linux x86-64 | Extract `Crimson-Linux-x86_64.tar.gz` to a new folder and run `Crimson/bin/crimson app`. For an installed copy use the command below. |
 | Linux ARM64 | Use `Crimson-Linux-arm64.tar.gz` and the same commands. See the 3D exception below. |
