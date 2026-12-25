@@ -106,11 +106,12 @@ pub fn project_dir(root: str, id: str) -> str fails { CrimsonError } {
     if !is_safe_segment(id) {
         fail crimson_err("invalid_id", "project id contains invalid path characters: $id")
     }
-    std.path.join(projects_dir(root), id)
+    // Every timeline of a video lies in the video's folder and shares its media.
+    std.path.join(projects_dir(root), main_id(id))
 }
 
 pub fn project_json_path(root: str, id: str) -> str fails { CrimsonError } {
-    std.path.join(project_dir(root, id)?, "project.json")
+    std.path.join(project_dir(root, id)?, "${save_name(id)}.json")
 }
 
 pub fn project_subdir(root: str, id: str, bucket: str) -> str fails { CrimsonError } {
@@ -122,27 +123,28 @@ pub fn project_subdir(root: str, id: str, bucket: str) -> str fails { CrimsonErr
 
 /// A document must not redirect reads or writes through a substituted workspace
 /// directory. Links to external footage remain ordinary absolute paths in JSON.
-priv fn check_document_dirs(root: str, dir: str) needs { std.sys.Fs } fails { CrimsonError } {
+priv fn check_document_dirs(root: str, id: str) needs { std.sys.Fs } fails { CrimsonError } {
     if !is_document(root) { return }
-    for path in [root.clone(), projects_dir(root), dir.clone(), "$dir/assets", "$dir/renders", "$dir/exports", "$dir/logs"] {
+    let dir = project_dir(root, id)?
+    for path in [root.clone(), projects_dir(root), dir.clone(), "$dir/assets", "$dir/renders", "$dir/exports", "$dir/logs", "$dir/$SAVES"] {
         if (try std.sys.Fs.stat(path)) is .Ok(meta) && meta.kind != .Dir {
             fail crimson_err("invalid_document", "Expected a directory inside the Crimson package: $path")
         }
     }
-    if (try std.sys.Fs.stat("$dir/project.json")) is .Ok(file) && file.kind != .File {
-        fail crimson_err("invalid_document", "The package needs a regular project.json file.")
+    for file in ["$dir/project.json", project_json_path(root, id)?, "$dir/$MEDIA"] {
+        if (try std.sys.Fs.stat(file)) is .Ok(meta) && meta.kind != .File { fail crimson_err("invalid_document", "The package needs a regular file at $file.") }
     }
 }
 
 pub fn ensure_project_dirs(root: str, id: str) needs { std.sys.Fs } fails { CrimsonError } {
     let dir = project_dir(root, id)?
-    check_document_dirs(root, dir)?
+    check_document_dirs(root, id)?
     // CLI and Studio accept a package as their workspace. Adding a second
     // manifest there would make the document ambiguous the next time it opens.
     if is_document(root) && !(std.sys.Fs.exists("$dir/project.json") ?? false) {
         let parent = projects_dir(root)
         for entry in std.sys.Fs.list(parent) ?? [] {
-            if entry.kind == .Dir && entry.name != id && (std.sys.Fs.exists("$parent/${entry.name}/project.json") ?? false) {
+            if entry.kind == .Dir && entry.name != main_id(id) && (std.sys.Fs.exists("$parent/${entry.name}/project.json") ?? false) {
                 fail crimson_err("already_exists", "This package already contains a project. Choose a new .crimson file.")
             }
         }
@@ -221,26 +223,41 @@ pub fn save_project(root: str, move p: Project) -> Project needs { std.sys.Fs, s
     } catch {
         std.json.Bad { .. } => raw.clone(),
     }
+    keep_save(root, p.id, p.updated_at_ms, SAVE_GAP_MS)
     // In one step: a reader never sees half a project, and two that save at once do not trip over each other.
     try { std.sys.write_text(path, pretty)? } catch { e => fail crimson_err("fs_error", "failed saving $path: $e") }
     p
 }
 
 pub fn load_project(root: str, id: str) -> Project needs { std.sys.Fs } fails { CrimsonError } {
-    let path = project_json_path(root, id)?
-    let home = project_dir(root, id)?
-    check_document_dirs(root, home)?
+    check_document_dirs(root, id)?
+    let now = try read_save(project_json_path(root, id)?, id)
+    if now is .Err(e) && is_damage(e) {
+        // The newest older save that can be read takes its place. The next save puts the damaged one aside.
+        for at in old_saves(root, id) {
+            if (try load_save(root, id, at)) is .Ok(p) { return p }
+        }
+    }
+    opened(root, id, now?)?
+}
+
+/// A project as it stands in a file, before its paths are made whole.
+priv fn read_save(path: str, id: str) -> Project needs { std.sys.Fs } fails { CrimsonError } {
     let text = try {
         std.sys.Fs.read_text(path)?
     } catch {
         std.sys.IoError { .. } => fail crimson_err("not_found", "project '$id' not found"),
         std.Malformed { .. } => fail crimson_err("corrupt", "project '$id' contains invalid UTF-8"),
     }
-    let proj = try {
+    try {
         std.json.decode<Project>(text)?
     } catch {
         e => fail crimson_err("invalid_json", "failed decoding project '$id': $e"),
     }
+}
+
+priv fn opened(root: str, id: str, move proj: Project) -> Project needs { std.sys.Fs } fails { CrimsonError } {
+    let home = project_dir(root, id)?
     validate_project(proj, id)?
     relocate_project(mut proj, "", home)?
     if is_document(root) {
@@ -280,10 +297,19 @@ pub fn load_project(root: str, id: str) -> Project needs { std.sys.Fs } fails { 
 
 /// Move only file fields. A prompt, title, CSS selector or other user text may
 /// happen to contain the same directory and must stay byte-for-byte unchanged.
-priv struct MediaRoots { prefix: str, canonical: str, target: str }
+priv struct MediaRoots {
+    prefix: str = "",
+    canonical: str = "",
+    target: str = "",
+    /// Files that lie somewhere else now. With these, nothing but them is changed.
+    moves: Vec<MovedFile> = [],
+}
 
 priv fn relocate_file(path: str, dirs: MediaRoots) -> str fails { CrimsonError } {
     if path.is_empty() { return "" }
+    if !dirs.moves.is_empty() {
+        return if dirs.moves.find_index(|m| m.from == path) is .Some(ix) { dirs.moves[ix].to.clone() } else { path.clone() }
+    }
     let rel = if dirs.prefix.is_empty() { path.clone() }
         else if path.starts_with(dirs.prefix) { path[dirs.prefix.len()..path.len()].clone() }
         else if !dirs.canonical.is_empty() && path.starts_with(dirs.canonical) { path[dirs.canonical.len()..path.len()].clone() }
@@ -355,6 +381,10 @@ priv fn relocate_project(mut p: Project, source: str, target: str) needs { std.s
         canonical: if resolved.is_empty() || resolved == source { "" } else { "$resolved/" },
         target: target.clone(),
     }
+    relocate_files(mut p, dirs)?
+}
+
+priv fn relocate_files(mut p: Project, dirs: MediaRoots) fails { CrimsonError } {
     for i in 0..p.shots.len() {
         // The takes first: they are checked in the place of their clip, among neighbors as they were.
         let takes: Vec<Shot> = []
@@ -403,7 +433,21 @@ pub fn duplicate_document(root: str, id: str, dest: str, name: str) -> Project n
         e => fail e,
     }
     errdefer { let _ = try std.sys.Fs.remove_tree(projects) }
-    copy_media(move original, source, dest, id, name, "")?
+    // The first timeline first: the file is not a project without it.
+    let rest = timelines(root, id).map(|t| t.id.clone())
+    let copied = copy_media(move original, source, dest, id, name, "")?
+    let there = project_dir(dest, id)?
+    let media = load_media(root, id).map(|m| MediaItem { path: if m.path.starts_with("$source/") && !m.path.starts_with("$source/exports/") { "$there${m.path[source.len()..m.path.len()]}" } else { m.path.clone() }, ..m.clone() })
+    for other in rest {
+        if other == id { continue }
+        let t = load_project(root, other)?
+        t.exports = Exports {}
+        relocate_project(mut t, source, there)?
+        t.name = name.clone()
+        let _ = save_project(dest, move t)?
+    }
+    if !media.is_empty() { save_media(dest, id, media)? }
+    copied
 }
 
 /// An id nobody uses yet, made from a name.
@@ -462,8 +506,9 @@ priv fn copy_media(move p: Project, source: str, root: str, new_id: str, name: s
 }
 
 pub fn delete_project(root: str, id: str) needs { std.sys.Fs } fails { CrimsonError } {
+    if main_id(id) != id { return delete_timeline(root, id)? }
     let dir = project_dir(root, id)?
-    check_document_dirs(root, dir)?
+    check_document_dirs(root, id)?
     try {
         std.sys.Fs.remove_tree(dir)?
     } catch {
@@ -492,7 +537,13 @@ pub fn list_projects(root: str) -> Vec<ProjectSummary> needs { std.sys.Fs } fail
                 CrimsonError { .. } => .None,
             }
             if loaded is .Some(p) {
-                out.push(summarize_project(p))
+                let row = summarize_project(p)
+                let all = timelines(root, p.id)
+                if all.len() > 1 {
+                    for t in all { row.updated_at_ms = std.num.max(row.updated_at_ms, t.updated_at_ms) }
+                    row.timelines = all
+                }
+                out.push(move row)
             }
         }
     }

@@ -1,0 +1,310 @@
+namespace dxd_crimson
+
+// The timelines of a video, its older saves and its media, as the window shows them (timelines.blood keeps them).
+
+@derive(Eq)
+pub enum TimelineAct {
+    Open(str),
+    New,
+    /// Another one that starts out as the open one.
+    Copy,
+    /// The first time it asks.
+    Delete(str),
+    /// Brings back an older save of the open one.
+    GoBack(u64),
+}
+
+@derive(Eq)
+pub enum MediaAct {
+    Import,
+    /// Onto the timeline, or over it.
+    Add(str), Over(str),
+    /// The file has gone somewhere else, and somebody shows where.
+    Find(str),
+    /// Off the list. The file stays.
+    Remove(str),
+    /// Copies everything that still lies elsewhere into the project.
+    Collect,
+}
+
+priv fn media_types() -> str { "mp4 mov m4v png jpg jpeg heic webp mp3 wav m4a aac aiff flac${if std.os.target() is .MacOs { "" } else { " mkv webm ogg opus" }}" }
+
+// ---- What they do --------------------------------------------------------------------------
+
+/// Reads the lists again.
+pub fn read_lists(mut s: Studio) needs { std.sys.Fs } {
+    s.timelines = if s.home { [] } else { timelines(s.root, s.p.id) }
+    let all: Vec<MediaItem> = if s.home { [] } else { load_media(s.root, s.p.id) }
+    set_media(mut s, move all)
+}
+
+priv fn set_media(mut s: Studio, move all: Vec<MediaItem>) needs { std.sys.Fs } {
+    s.missing = all.filter(|m| !(std.sys.Fs.exists(m.path) ?? false)).map(|m| m.path.clone())
+    s.media = all
+}
+
+/// Says what somebody has to know about a project that has just been opened.
+pub fn greet(mut s: Studio) needs { std.sys.Fs } {
+    if is_damaged(s.root, s.p.id) { return say_file(mut s, "The project file was damaged, so this is an older save, from ${ago(s.wall_ms, s.p.updated_at_ms)}. The damaged file is kept.", true, "") }
+    if s.missing.is_empty() { return }
+    say(mut s, if s.missing.len() == 1 { "1 file is missing. Open Media to find it." } else { "${s.missing.len()} files are missing. Open Media to find them." }, true)
+}
+
+/// "12 minutes ago", "1 h 20 min ago", "3 days ago".
+priv fn ago(now: u64, then: u64) -> str {
+    let mins = if now > then { (now - then) / 60_000 } else { 0 }
+    if then == 0 { "some time ago" } else if mins == 0 { "just now" } else if mins == 1 { "1 minute ago" } else if mins < 60 { "$mins minutes ago" } else if mins < 1440 { "${mins / 60} h ${mins % 60} min ago" }
+    else if mins < 2880 { "1 day ago" } else { "${mins / 1440} days ago" }
+}
+
+pub fn timeline_act(mut s: Studio, a: TimelineAct) needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    if s.home { return }
+    let making = s.recording || !s.queue.is_empty() || s.jobs.any(|j| makes_clip(j) || "export resolve plan direct talk words captions".split(" ").contains(j.kind))
+    if making || s.locked() || s.gesture.is_some() { fail crimson_err("busy", "Crimson is still making something in this timeline. Wait for it or stop it first.") }
+    let asked = std.mem.take(mut s.doomed)
+    if a is .Delete(id) { if asked != id { s.doomed = id.clone(); return } }
+    s.writing = .None
+    s.speed = 0
+    save_now(mut s)
+    // Could not save, and says so.
+    if s.save_at != 0 { return }
+    s.wall_ms = now_ms()
+    match a {
+        .Open(id) => if id != s.p.id { enter(mut s, load_project(s.root, id)?); greet(mut s) } else { s.sheet = .None },
+        .New => enter(mut s, add_timeline(s.root, s.p, false, "")?),
+        .Copy => {
+            enter(mut s, add_timeline(s.root, s.p, true, "")?)
+            say(mut s, "This is “${timeline_name(s.p)}”. What you change here leaves the other one alone.", false)
+        },
+        .Delete(id) => {
+            delete_timeline(s.root, id)?
+            if id == s.p.id { enter(mut s, load_project(s.root, main_id(id))?); s.sheet = .Timelines } else { read_lists(mut s) }
+        },
+        .GoBack(at) => {
+            let old = load_save(s.root, s.p.id, at)?
+            // What is there now becomes an older save, too.
+            keep_save(s.root, s.p.id, s.wall_ms, 0)
+            s.hist.mark(s.p, s.sel, "")
+            old.name = s.p.name.clone()
+            s.p = old
+            s.typing = .None
+            s.sheet = .None
+            touched(mut s)
+            go(mut s, 0)
+            say(mut s, "This is the save from ${ago(s.wall_ms, at)}. Undo brings back what you had.", false)
+        },
+    }
+}
+
+pub fn media_act(mut s: Studio, a: MediaAct) needs { ui.desktop.Host, Av, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if s.locked() { return }
+    match a {
+        .Import => import_media(mut s, pick_files(s, "media", "", "Import footage, photos or sound", "Import", "Footage, photos and sound", media_types(), true)),
+        .Add(path) => add_files(mut s, [path.clone()]),
+        .Over(path) => add_over(mut s, [path.clone()]),
+        .Find(path) => {
+            let picked = pick_files(s, "find", path, "Where is ${std.path.file_name(path) ?? path}?", "Use this one", "Footage, photos and sound", media_types(), false)
+            if !picked.is_empty() { found_media(mut s, path, picked[0]) }
+        },
+        .Remove(path) => {
+            let rest = s.media.filter(|m| m.path != path)
+            if (try save_media(s.root, s.p.id, rest)) is .Err(e) { return say(mut s, e.message, true) }
+            read_lists(mut s)
+            if s.media.any(|m| m.path == path) { say(mut s, "It is still used in a timeline.", false) }
+        },
+        .Collect => { s.to_copy = outside(s.root, s.p.id, s.media) },
+    }
+}
+
+/// Copies what was imported into the project, while everybody goes on working with the originals.
+pub fn copy_next(mut s: Studio, mut pool: Vec<std.sys.IoChild>) needs { std.sys.Env, std.sys.Process } {
+    if s.to_copy.is_empty() || s.home || s.copying().is_some() { return }
+    let files = std.mem.take(mut s.to_copy)
+    start(mut s, mut pool, JobSpec { kind: "collect", project: s.p.clone(), files }, "Copying media", 0)
+}
+
+pub fn Studio.copying(s: Studio) -> Option<u64> { s.jobs.find_index(|j| j.kind == "collect") }
+
+/// Into the project and its list, not onto a timeline.
+pub fn import_media(mut s: Studio, paths: [str]) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if s.locked() || paths.is_empty() { return }
+    let new: Vec<MediaItem> = []
+    let error = ""
+    for path in paths { match (try read_media(path)) { .Ok(m) => new.push(m), .Err(e) => { error = e.message } } }
+    if new.is_empty() { return say(mut s, error, true) }
+    match (try add_media(s.root, s.p.id, new)) {
+        .Ok(all) => { set_media(mut s, all); s.to_copy.append_cloned(outside(s.root, s.p.id, new)) },
+        .Err(e) => { error = e.message },
+    }
+    if !error.is_empty() { say(mut s, error, true) }
+}
+
+pub fn found_media(mut s: Studio, old: str, new: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(ix) = s.media.find_index(|m| m.path == old) else { return }
+    let was = s.media[ix].clone()
+    let name = std.path.file_name(new) ?? new
+    let it = match (try read_media(new)) { .Ok(it) => it, .Err(e) => return say(mut s, e.message, true) }
+    if it.kind != was.kind { return say(mut s, "$name is a ${it.kind}. The missing file is a ${was.kind}.", true) }
+    if it.ms + 500 < was.ms { return say(mut s, "$name is shorter than the missing file, so it cannot take its place.", true) }
+    let moves = found_with(old, new, s.missing)
+    media_moved(mut s, moves)
+    say(mut s, if moves.len() == 1 { "Found $name" } else { "Found ${moves.len()} files" }, false)
+}
+
+/// Files lie somewhere else now. Going back in the history does not lose them again.
+pub fn media_moved(mut s: Studio, moves: [MovedFile]) needs { std.sys.Fs, std.sys.Clock } {
+    if (try tell_moved(s.root, s.p.id, moves)) is .Err(e) { say(mut s, e.message, true) }
+    s.p = with_moved(s.p.clone(), moves)
+    for i in 0..s.hist.undo.len() { s.hist.undo[i].p = with_moved(s.hist.undo[i].p.clone(), moves) }
+    for i in 0..s.hist.redo.len() { s.hist.redo[i].p = with_moved(s.hist.redo[i].p.clone(), moves) }
+    drop_drag(mut s, false)
+    touched(mut s)
+    save_now(mut s)
+    read_lists(mut s)
+}
+
+// ---- How they look -------------------------------------------------------------------------
+
+/// Beside the name of the video: the open timeline, and the way to the others.
+priv fn timeline_button(s: Studio, mut v: ui.View<StudioMsg>) {
+    let st = v.style(ui.Style { hover_bg: .Some(rgb(RAISED)), pressed_bg: .Some(rgb(HOVER)), radius: 5.0, pad: ui.Insets.xy(8.0, 0.0) })
+    v.row("timelines", ui.Box { w: .Hug, h: pt(32.0), gap: 5.0, align: .Center, style: st }) { mut v =>
+        v.on_click(StudioMsg.Open(.Timelines))
+        if s.w >= 700.0 { one_line(mut v, "name", clipped_name(timeline_name(s.p), 22), 13.0, ui.FACE_MEDIUM, MUTED) }
+        symbol(mut v, "more", "chevron.down", 9.0, MUTED)
+    }
+}
+
+priv fn timelines_sheet(s: Studio, mut v: ui.View<StudioMsg>) {
+    v.scroll("list", ui.Box { max_h: std.f32.max(120.0, s.h - 420.0), gap: 4.0 }) { mut v =>
+        for i in 0..s.timelines.len() {
+            let t = s.timelines[i]
+            let on = t.id == s.p.id
+            v.row_ix(i, ui.Box { h: pt(38.0), gap: 6.0, align: .Center }) { mut v =>
+                symbol(mut v, "on", if on { "checkmark" } else { "film" }, 12.0, if on { CRIMSON } else { FAINT })
+                if on { line_field(s, mut v, "name", "Name of the timeline", .TimelineName, timeline_name(s.p), .Fill) } else {
+                    let st = v.style(ui.Style { hover_bg: .Some(rgb(RAISED)), pressed_bg: .Some(rgb(HOVER)), radius: 4.0, pad: ui.Insets.xy(PROMPT_PAD_X, 0.0) })
+                    v.row("open", ui.Box { h: pt(34.0), align: .Center, style: st }) { mut v =>
+                        v.on_click(StudioMsg.Timeline(.Open(t.id.clone())))
+                        one_line(mut v, "name", clipped_name(t.name, 40), 13.0, ui.FACE_MEDIUM, TEXT)
+                    }
+                }
+                if s.doomed == t.id { btn(mut v, "sure", "", "Delete it?", Face { tone: .Main, h: 30.0 }, StudioMsg.Timeline(.Delete(t.id.clone()))) }
+                else if main_id(t.id) != t.id { icon_btn(mut v, "delete", "Delete ${t.name}", "trash", 30.0, 12.0, false, StudioMsg.Timeline(.Delete(t.id.clone()))) }
+            }
+        }
+    }
+    v.row("more", ui.Box { gap: 8.0 }) { mut v =>
+        btn(mut v, "new", "plus", "New timeline", Face { h: 34.0 }, StudioMsg.Timeline(.New))
+        btn(mut v, "copy", "plus.square.on.square", "Copy this one", Face { h: 34.0 }, StudioMsg.Timeline(.Copy))
+    }
+    para(mut v, "what", "Each has its own storyboard, clips and sound. All of them share the project’s media.", 12.0, ui.FACE_REGULAR, FAINT, false)
+    if s.saves.is_empty() { return }
+    v.spacer("air", pt(1.0), pt(8.0))
+    label(mut v, "older", "Older saves of “${timeline_name(s.p)}”")
+    v.scroll("saves", ui.Box { max_h: 142.0, gap: 2.0 }) { mut v =>
+        for i in 0..s.saves.len() {
+            v.row_ix(i, ui.Box { h: pt(32.0), align: .Center }) { mut v =>
+                txt(mut v, "when", ago(s.wall_ms, s.saves[i]), 13.0, ui.FACE_REGULAR, TEXT)
+                v.space()
+                btn(mut v, "back", "", "Go back to it", Face { tone: .Quiet, h: 28.0 }, StudioMsg.Timeline(.GoBack(s.saves[i])))
+            }
+        }
+    }
+}
+
+priv fn media_panel(s: Studio, mut v: ui.View<StudioMsg>) {
+    head(mut v, "Media")
+    let b = fields_box(mut v)
+    let used = used_media(s.p)
+    let home = project_dir(s.root, s.p.id) ?? ""
+    v.scroll("fields", b) { mut v =>
+        btn(mut v, "import", "plus", "Import", Face { wide: true, h: 36.0 }, StudioMsg.Media(.Import))
+        if s.media.is_empty() { para(mut v, "empty", "Collect footage, photos and sound here, and add them to the timeline when you are ready.", 12.5, ui.FACE_REGULAR, MUTED, false) }
+        if !s.missing.is_empty() { para(mut v, "gone", if s.missing.len() == 1 { "1 file is not where Crimson last saw it." } else { "${s.missing.len()} files are not where Crimson last saw them. Find one, and Crimson looks for the others beside it." }, 12.5, ui.FACE_REGULAR, WARN, false) }
+        for i in 0..s.media.len() { media_row(s, mut v, i, used.any(|m| m.path == s.media[i].path)) }
+        let away = s.media.filter(|m| !m.path.starts_with("$home/") && !s.missing.contains(m.path)).len()
+        if s.copying() is .Some(ix) {
+            air(mut v, "a1")
+            busy_row(mut v, "copying", clipped_name(if s.jobs[ix].step.is_empty() { s.jobs[ix].label.clone() } else { s.jobs[ix].step.clone() }, 28), "collect")
+            para(mut v, "how", "You can go on working. Until a copy is complete, Crimson uses the original.", 12.0, ui.FACE_REGULAR, FAINT, false)
+        } else if away > 0 {
+            air(mut v, "a1")
+            btn(mut v, "collect", "shippingbox", "Copy into project", Face { wide: true, h: 34.0 }, StudioMsg.Media(.Collect))
+            para(mut v, "why", if away == 1 { "1 file is not in the project yet. Crimson uses it from where it is." } else { "$away files are not in the project yet. Crimson uses them from where they are." }, 12.0, ui.FACE_REGULAR, FAINT, false)
+        }
+    }
+}
+
+priv fn media_row(s: Studio, mut v: ui.View<StudioMsg>, i: u64, used: bool) {
+    let m = s.media[i]
+    let gone = s.missing.contains(m.path)
+    let sound = m.kind == "sound"
+    v.row_ix(i, ui.Box { h: pt(42.0), gap: 6.0, align: .Center }) { mut v =>
+        symbol(mut v, "icon", if gone { "exclamationmark.triangle.fill" } else if sound { "waveform" } else if m.kind == "picture" { "photo" } else { "film" }, 14.0, if gone { WARN } else { MUTED })
+        v.col("what", ui.Box { gap: 1.0 }) { mut v =>
+            one_line(mut v, "name", clipped_name(if m.name.is_empty() { file_title(m.path) } else { m.name.clone() }, if gone { 24 } else { 20 }), 13.0, ui.FACE_MEDIUM, if gone { MUTED } else { TEXT })
+            let length = if m.kind == "picture" { "Picture" } else if m.ms == 0 { if sound { "Sound" } else { "Video" } } else { "${m.ms / 60_000}:${pad2(m.ms / 1000 % 60)}" }
+            txt(mut v, "more", if gone { "Missing" } else if used { "$length · in the timeline" } else { length }, 11.5, ui.FACE_REGULAR, FAINT)
+        }
+        if gone { btn(mut v, "find", "", "Find", Face { h: 28.0 }, StudioMsg.Media(.Find(m.path.clone()))) } else {
+            icon_btn(mut v, "add", "Add ${m.name} to the timeline", "plus", 28.0, 13.0, false, StudioMsg.Media(.Add(m.path.clone())))
+            if !sound { icon_btn(mut v, "over", "Put ${m.name} on top", "square.2.layers.3d", 28.0, 13.0, false, StudioMsg.Media(.Over(m.path.clone()))) }
+        }
+        if !used { icon_btn(mut v, "remove", "Take ${m.name} off the list", "xmark", 24.0, 10.0, false, StudioMsg.Media(.Remove(m.path.clone()))) }
+    }
+}
+
+test "a timeline is added, named, left and deleted in the window, and an older save comes back" {
+    provide { std.sys.Host } {
+        let dir = "${temp_dir()}/crimson-timeline-window-${std.sys.Process.pid()}-${now_ms()}"
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let root = "$dir/Tour.crimson"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.write_text("$dir/a.mov", "film")?
+        let s = new_studio(root, "", Project { id: "", name: "" })
+        enter(mut s, save_project(root, Project { id: "tour", name: "Tour", brand: Brand { name: "Bakery" }, shots: [Shot { id: "s1", name: "A", kind: "media", video_path: "$dir/a.mov", source_ms: 900, duration_ms: 900 }, Shot { id: "s2", name: "B", kind: "media", video_path: "$dir/b.mov", source_ms: 900, duration_ms: 900 }] })?)
+        assert s.media.len() == 2 && s.missing == ["$dir/b.mov"] && s.timelines.len() == 1
+        greet(mut s)
+        assert s.note is .Some(n) && n.bad && n.text.contains("1 file is missing")
+        s.panel = .Media
+        assert on_screen(s, [fields_id().child("import"), fields_id().child("collect"), window_id().child("top").child("title").child("timelines")])
+
+        timeline_act(mut s, .New)?
+        assert s.p.id == "tour~2" && s.p.shots.is_empty() && s.p.brand.name == "Bakery" && s.writing == .Some(.Pitch) && s.hist.undo.is_empty()
+        set_field(mut s, .TimelineName, "Teaser")
+        set_field(mut s, .VideoName, "Trip")
+        timeline_act(mut s, .Open("tour"))?
+        assert s.p.id == "tour" && s.p.name == "Trip" && s.p.shots.len() == 2 && s.timelines.map(|t| t.name.clone()) == ["Timeline 1", "Teaser"]
+        s.sheet = .Timelines
+        assert on_screen(s, [card_id().child("more").child("new"), card_id().child("list")])
+
+        // While something is being made nothing moves.
+        s.queue = ["s1"]
+        assert (try timeline_act(mut s, .Open("tour~2"))) is .Err(_) && s.p.id == "tour"
+        s.queue = []
+        // It asks before it deletes.
+        timeline_act(mut s, .Delete("tour~2"))?
+        assert s.doomed == "tour~2" && timelines(root, "tour").len() == 2
+        timeline_act(mut s, .Delete("tour~2"))?
+        assert s.doomed.is_empty() && s.timelines.len() == 1
+
+        let first = old_saves(root, "tour")[0]
+        s.hist.mark(s.p, "", "")
+        s.p.shots = []
+        touched(mut s)
+        timeline_act(mut s, .GoBack(first))?
+        assert s.p.shots.len() == 2 && s.p.name == "Trip" && s.save_at != 0
+        act(mut s, .Undo)
+        assert s.p.shots.is_empty()
+        act(mut s, .Undo)
+
+        // A file that moved is found, also for a step back.
+        std.sys.write_text("$dir/c.mov", "film")?
+        media_moved(mut s, [MovedFile { from: "$dir/b.mov", to: "$dir/c.mov" }])
+        assert s.missing.is_empty() && s.p.shots[1].video_path == "$dir/c.mov" && load_project(root, "tour")?.shots[1].video_path == "$dir/c.mov"
+        assert !s.hist.undo.any(|h| h.p.shots.any(|x| x.video_path.ends_with("/b.mov")))
+        // It opens where somebody worked last.
+        assert last_timeline(root, "tour") == "tour"
+    }
+}
