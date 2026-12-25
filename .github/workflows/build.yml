@@ -10,6 +10,8 @@ on:
   pull_request:
     paths-ignore: *words
   workflow_dispatch:
+    inputs:
+      sign: { description: "Sign the Windows programs on this branch too. Main always does. The windows-release environment has to allow the branch.", type: boolean, default: false }
 permissions:
   contents: read
 concurrency:
@@ -196,7 +198,7 @@ jobs:
   # Records a real screen: Xvfb with a window manager, and the desktop of a Windows runner.
   recorder:
     if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
-    needs: [linux, windows]
+    needs: [linux, windows-installer]
     strategy:
       fail-fast: false
       matrix:
@@ -348,20 +350,86 @@ jobs:
       - run: python -X utf8 tests/test_films.py
         if: ${{ !cancelled() && hashFiles('bin/crimson.exe') != '' }}
       - run: scripts/package-windows.ps1
-      - name: Install Inno Setup if the runner lacks it
-        run: if (!(Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup --no-progress -y }
-      - run: scripts/build-installer.ps1
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with: { name: Crimson-Windows-Installer, path: dist/*Setup.exe, if-no-files-found: error }
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with: { name: Crimson-Windows-x86_64, path: dist/*.zip }
+        with: { name: windows-unsigned, path: dist/*.zip, if-no-files-found: error }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with: { name: test-window, path: out }
 
-  windows-app:
+  # The installer, and the certificate of Design X Develop on it and on every program that is ours. By itself, so that
+  # nothing a build downloads can sign. Python and the C runtime come signed by their makers.
+  windows-installer:
     if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
     needs: windows
+    runs-on: blacksmith-2vcpu-windows-2025
+    timeout-minutes: 15
+    environment: ${{ (vars.AZURE_SIGNING_ENDPOINT != '' && (github.ref == 'refs/heads/main' || inputs.sign)) && 'windows-release' || '' }}
+    permissions: { contents: read, id-token: write }
+    env:
+      SIGN: ${{ vars.AZURE_SIGNING_ENDPOINT != '' && (github.ref == 'refs/heads/main' || inputs.sign) }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with: { name: windows-unsigned, path: dist }
+      - run: Expand-Archive dist/Crimson-Windows-x86_64.zip stage
+      - uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3
+        if: env.SIGN == 'true'
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Sign the programs
+        if: env.SIGN == 'true'
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
+          files: |
+            ${{ github.workspace }}\stage\Crimson\Crimson.exe
+            ${{ github.workspace }}\stage\Crimson\bin\crimson.exe
+            ${{ github.workspace }}\stage\Crimson\share\bridges\ffmpeg\ffmpeg.exe
+            ${{ github.workspace }}\stage\Crimson\share\bridges\ffmpeg\ffprobe.exe
+            ${{ github.workspace }}\stage\Crimson\share\bridges\speech\whisper-cli.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+      - run: Compress-Archive -Force stage/Crimson dist/Crimson-Windows-x86_64.zip
+      - name: Install Inno Setup if the runner lacks it
+        run: if (!(Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup --no-progress -y }
+      - run: scripts/build-installer.ps1
+      - name: Sign the installer
+        if: env.SIGN == 'true'
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
+          files: |
+            ${{ github.workspace }}\dist\Crimson-Windows-x86_64-Setup.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+      - name: Every signature is good and ours
+        if: env.SIGN == 'true'
+        run: |
+          Remove-Item -Recurse stage; Expand-Archive dist/Crimson-Windows-x86_64.zip stage
+          $files = @(Get-Item dist/*Setup.exe) + @(Get-ChildItem stage -Recurse -Filter *.exe | Where-Object FullName -notlike '*\python\*')
+          if ($files.Count -ne 6) { throw "Expected 6 programs, found: $($files.Name)" }
+          foreach ($file in $files) {
+            $s = Get-AuthenticodeSignature -LiteralPath $file.FullName
+            "$($file.Name): $($s.Status), $($s.SignerCertificate.Subject)"
+            if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Subject -notlike 'CN=Design X Develop LLC,*' -or !$s.TimeStamperCertificate) { throw "$($file.Name) is not signed as it should be." }
+          }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with: { name: Crimson-Windows-Installer, path: dist/*Setup.exe, if-no-files-found: error }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with: { name: Crimson-Windows-x86_64, path: dist/*.zip, if-no-files-found: error }
+
+  windows-app:
+    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+    needs: windows-installer
     runs-on: blacksmith-4vcpu-windows-2025
     timeout-minutes: 40
     steps:
