@@ -1,6 +1,6 @@
 ---
 name: crimson-video
-description: Create, edit, render and deliver marketing videos and short films with Crimson. Use for storyboards, stories with a cast and dialogue, enormous 3D worlds, AI video, filmed web pages, moving titles, AI pictures, voiceovers, music, sound effects, keyframes, timed graphics, 4K HDR delivery, and DaVinci Resolve handoff through the crimson_* MCP tools or the crimson CLI.
+description: Create, edit, render and deliver marketing videos and short films with Crimson. Use for storyboards, stories with a cast and dialogue, 3D worlds, AI video, filmed web pages, moving titles, AI pictures, voiceovers, music, sound effects, keyframes, timed graphics, 4K HDR delivery, and DaVinci Resolve handoff through the crimson_* MCP tools or the crimson CLI.
 ---
 
 # Crimson video
@@ -61,39 +61,28 @@ OpenCode adds the server name in front of each tool, so `crimson_doctor` is list
 
 ## Style
 
-`style` is `calm`, `upbeat`, `cinematic`, `hype`, or how the video should feel in the user's own words, and it stays with the project. Without one the brief decides, and when it does not say how the video should feel, one of the four is drawn at random. What the brief says goes before a style. Nothing is hype unless somebody asks for it outright or it was drawn. The planner knows all of this. When you plan shots yourself, start from here:
-
-| Style | Tempo | A shot lasts | Titles | Comes in | Music |
-| --- | --- | --- | --- | --- | --- |
-| `calm` | 70 to 92 BPM | 4 to 8 seconds | `soft` | `fade`, `cut` within one subject | One level: guitar, piano, soft pads |
-| `upbeat` | 104 to 118 BPM | 1.5 to 4 seconds | `stack`, `soft`, one `quote` | `cut`, a `punch` now and then | A groove with small lifts: indie pop, funk, light house |
-| `cinematic` | 60 to 90 BPM | 3 to 8 seconds | `soft`, few words | Long `fade`, a hard `cut` on the peak | Piano, strings, one swell |
-| `hype` | 128 BPM | 1 or 2 beats | `slam`, `stack`, `rows` | `punch`, `flash` on a drop | Build-up, drop, break, second drop |
-
-In every style a video without a website is made of [worlds and film](#worlds-and-film), about half each, and one with a website has them where it counts. A calm video has no `punch`, `flash`, `slam`, `stack`, `rows`, `quote`, `fly` or `wall`, and no shot under two and a half seconds.
+The project saves `style` as `calm`, `upbeat`, `cinematic`, `hype` or the user's own words. Treat it as a mood. Choose the content, pacing and structure from the brief, giving explicit requests priority.
 
 ## Worlds and film
 
-A slow zoom over a photograph is not a shot. A **world** is: an enormous place, built in 3D and lit like a photograph, that the camera travels through in one take. It is a shot of `kind` `baku_3d` with the `template` `world`. Its `prompt` says in two to four sentences the place, the hour and the light, the one impossible thing in it and how large that is, and the way of the camera. There are deserts, snow, mountains with or without a lake and the open sea; hewn stones, gates, columns, stairs, slabs; letters as tall as houses (the `headline`), liquid metal, a moon of any size, birds, snow, sand and embers; and a screen as large as a house, with the page whose address is in the `prompt` or the picture in `image_path`. There are no people, animals, forests or rooms: those are **film**, `gemini_veo`.
+Use `kind` `baku_3d` with `template` `world` for a custom 3D environment. Describe the scene and camera in `prompt`. For subjects outside the scene API, use `gemini_veo` for generated footage.
 
 1. `crimson_add_shot` with the kind, the template and the prompt.
-2. `crimson_world` with only `project_id` and `clip_id`. It explains the film set, shows six finished worlds and says what this one is for.
+2. `crimson_world` with only `project_id` and `clip_id`. It returns the scene API and the shot requirements.
 3. Write the program and send it as `scene`. It is built in a few seconds, kept on the clip, and shown in four pictures. `frames` picks others. When it does not work the answer says why.
-4. Look: the subject whole and large, something near, something in the middle, a horizon, nothing burnt out, and one thing that cannot be. Correct it and send it again. Three rounds are normal.
+4. Check the frames for composition, camera collisions and exposure. Fix any issues and send the revised scene.
 5. `crimson_make_clip` with `preview` for a quick draft. In full a world takes about ten seconds a frame at 1920 × 1080, four minutes for every second of it, so leave that to `crimson render` or the Export button at the end.
 
 When nobody writes a scene, `crimson_make_clip` and `crimson render` have the storyboard model write it, look at it and correct it, for about 20 cents.
 
 Two ways join worlds and film into one take. They are the `transition` of the second shot:
 
-- `through`: the world ends at an opening, a gate, a gap between columns, a ring of stones, behind which the next shot is already running, and the camera flies into it. The film behind it is made first and two seconds longer than its shot, because it is seen before its cut.
-- `flow`: film begins with the last picture of the world or film before it and goes on from there. Its `prompt` says what happens next, not what is in that picture.
-
-Begin with something we believe and end somewhere that cannot be, or the other way round, in one light and one direction of travel.
+- `through` shows the next shot in an opening in the world. Make the following film first, two seconds longer than its shot, so it can start before the cut.
+- `flow` continues a film or world from its last frame. Describe what happens next in the new film's `prompt`.
 
 ## Short films
 
-"A three-minute short film about an old lighthouse keeper who finds a message in a bottle and answers it" is a whole brief. `crimson_generate_storyboard` turns it into a script of up to five minutes, a cast and dialogue. It needs no website, no logo and no brand.
+`crimson_generate_storyboard` can plan a film up to five minutes long with a script, cast and dialogue.
 
 **Ask first.** A film costs about 7 cents a second with Google, so three minutes come to about $13. The answer of `crimson_generate_storyboard` ends with the price of this one. Tell the person, and pass what they agree to as `budget_usd`. Without it nothing is made when the video still needs more than $2. `crimson render` has `--budget` for the same. Never choose the amount yourself.
 
@@ -106,28 +95,15 @@ Begin with something we believe and end somewhere that cannot be, or the other w
 **Every shot is one camera setup.** The `prompt` says how near we are, who does what, the light, and what is heard. Name the cast in it and in `cast`, but do not describe them again.
 
 - `gemini_veo`, 3 to 10 seconds, wherever somebody acts or speaks. `dialogue` has one line for each speaker, like `Tom: I thought nobody would ever write.` Allow 0.4 seconds a word and one second more. Its first frame is made with the cast, unless `image_path` has one
-- a [world](#worlds-and-film), 4 to 8 seconds, for the wide shot that shows how small everybody is, and for dreams, memories and the moment in which the story leaves the ground
-- `gemini_image`, 2 to 4 seconds with a slow move, only for a thing that lies still, and one shot in eight at most
-- one `title_card` for the name of the film, near the start, as a [cinematic title](#cinematic-titles): `gold`, `molten` or `fog`
+- Other options include [worlds](#worlds-and-film), `gemini_image` for stills and `title_card` for [cinematic titles](#cinematic-titles).
 
 Music goes on the music track and gets quieter by itself when somebody speaks. Ask for none in a prompt. Only Gemini's picture models, directly or through Zen, are shown the cast's pictures. The others read the looks as words, and faces drift.
 
 ## Cinematic titles
 
-The name of a film should not be plain type. Three templates of a `title_card` are built and lit in 3D. They are free and take a few minutes:
+Three optional `title_card` templates render in 3D. They are free and take a few minutes. Use `gold` for gold lettering, `molten` for molten metal or `fog` for backlit mist. Allow 4 to 6 seconds, one to four words in `headline` and an optional short `subheadline`.
 
-- `gold`: letters of gold laid into black rock, and a light that passes over them. Legends, history, drama
-- `molten`: white-hot metal runs into the letters, embers rise. Action, revenge, sport
-- `fog`: letters cut out of a dark wall, with light and mist behind them. Thrillers, mysteries, science
-
-Give one 4 to 6 seconds, one to four words in `headline` and at most a short line in `subheadline`. Let it stand alone: no other text on it, a quiet moment before it and a hit in the music under its light.
-
-**A title sequence** is the opening of a film, 20 to 40 seconds: five to eight shots without a story, all of one material and one light (macro film of ink, dust, metal or skin, and worlds), credits set small into the quiet part of the pictures, cut on the music, and the name of the film at the end. Ask `crimson_generate_storyboard` for "a title sequence for …" with the names of the people. When you plan it yourself, put each credit on the shot as text with `crimson_motion`: what they did in small type, the name below it, off the middle, 3 seconds at least. Never invent names.
-
-**A filmed title** is letters in the real world, like a rusty sign in the desert at dawn or letters of ice that crack. It costs what film costs, about 40 cents:
-
-1. A picture first (`gemini_image`, 3 cents): `The word "ASH" as five-meter letters of raw concrete, standing on a salt flat at dawn, seen from low down, long shadows. Exactly these three letters, spelled A S H, no other writing.` Look at it with `crimson_look` and check every letter.
-2. Then turn it into film with `crimson_edit_clip`: `kind` `gemini_veo` and `keep` `start`, and in the prompt what moves: the light, dust, the camera. End it with `The letters stay exactly as they are.`
+For credits, use text layers in `crimson_motion` and only the names provided. For a filmed title, generate a still with `gemini_image`, check its spelling with `crimson_look`, then use `crimson_edit_clip` with `kind` `gemini_veo` and `keep` `start` to animate it. Specify what moves and what stays fixed.
 
 ## Changing a clip that exists
 
@@ -160,16 +136,16 @@ Use Crimson tools to update projects. Do not write `project.json` directly while
 
 ### Voice, music and effects
 
-- `prompt` of a voice is spoken word for word. `style` directs it like an actor: who this is, attitude, pace, one habit. A key makes ten lines a minute; Crimson waits when there are more.
-- The brief of a piece of music names the tempo ("128 BPM"), and changes get lines of their own that begin with their time in the video: `0:03.750 Drop: kick on every beat`, `0:26.250 Final hit: one impact, then echo`. The track is cut so that its drop and its last hit land there. Pictures pump on its beat in a hype video, and from 120 BPM on when no preset is picked.
-- An effect has a moment: a door that falls shut on the cut, a whoosh into the title, wind under a silent world. Put it where it belongs with `start_ms`; the hit is what has to land on the cut, not the beginning of the file. Few and exact is better than many. The prompt says what makes the sound, how big and how near it is and how it ends: `One enormous low drum hit with a metallic edge, then a long dark tail`. One sound in each. `seconds` is 1 to 30, and hits need 3 to 5 for their tail.
+- Use only spoken words in the voice clip's `prompt` or the `text` argument of `crimson_add_voiceover`. Put delivery notes in `style`. Gemini through Zen skips delivery notes.
+- Give music tempo in BPM. For timed changes, start each cue on a new line with its time in the video in `m:ss.sss` format. Pictures pulse on the beat in a hype video, and from 120 BPM when no preset is picked.
+- Describe one effect per call. Use `start_ms` for its position and `seconds` for its length, from 1 to 30.
 
 ## Framing and delivery
 
 1. Read `crimson_get_project`. Keep the canvas unchanged for alternate export sizes. Use `crimson_canvas` to resize the working composition only when requested.
 2. Use `crimson_motion`. Its `motions` keys are existing shot IDs. A supplied `layers` array replaces the whole stack, so merge it with the current layers first. Omit `layers` to preserve the stack. Keep image sources inside the project assets folder.
 3. Position and scale use percentages. Rotation uses clockwise degrees. Key times are local milliseconds. Text, captions, shapes, callouts, images, cursors, adjustments, groups, nulls and cameras can span cuts. See `docs/motion.md`.
-4. Titles: give a text layer an `animator` instead of fading the whole block. By `word` with `clip` and a `y` of 115 it rises out of its line; by `character` with a small `y` and `opacity` 0 it cascades. Keep one kind of movement through the film, 500 to 900 ms for each part and 25 to 90 ms between them. Move things that belong together with one `null` as their `parent`. Set `motionBlur` on what moves fast. A picture inside letters is a `matte`.
+4. Titles: a text layer can have an `animator`. By `word` with `clip` and a `y` of 115 it rises out of its line; by `character` with a small `y` and `opacity` 0 it cascades. Move things that belong together with one `null` as their `parent`. Set `motionBlur` on what moves fast. A picture inside letters is a `matte`.
 5. Use `crimson_assemble_video` with `deliveries` for alternate sizes. H.264 and PNG require SDR. PQ and HLG require HEVC or ProRes. Transparency and graphics-only output require ProRes 4444 or PNG. An HDR output does not recover clipped highlights from an SDR recording.
 
 A 600 ms push into a shot can use this motion request.

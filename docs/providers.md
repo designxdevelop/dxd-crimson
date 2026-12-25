@@ -114,7 +114,7 @@ crimson plan launch --brief "Introduce the studio in 15 seconds" --style upbeat
 crimson opencode direct launch --prompt "Slow the opening down. Give shot-01 a two-word headline and let shot-02 fade in."
 ```
 
-`--style` is `calm`, `upbeat`, `cinematic`, `hype` or your own words, and stays with the project. Without one the brief decides, and when the brief does not say how the video should feel, Crimson draws one of the four at random. What the brief says goes before a style. A calm video never punches, flashes or rushes, whatever the model answers: Crimson checks the plan. `--shots 8` asks for that many shots.
+`--style` is `calm`, `upbeat`, `cinematic`, `hype` or your own words, and stays with the project. Without one the brief decides, and when the brief does not say how the video should feel, Crimson draws one of the four at random. Presets describe the mood. The planner chooses the opening, shots and music for your brief. A calm video never punches, flashes or rushes, whatever the model answers: Crimson checks the plan. `--shots 8` asks for that many shots.
 
 For offline work use `crimson plan launch --template`. A Gemini project without a key also receives the starter storyboard through the CLI. An explicit OpenAI, Anthropic or Zen selection with no key fails without changing providers.
 
