@@ -55,6 +55,13 @@ def main():
             assert next(item for item in statuses if item["id"] == "zen")["status"] == "ready"
             del env[alias]
         env["OPENCODE_API_KEY"] = zen
+        # A connected Zen account must not silently take over a new project.
+        env["GEMINI_API_KEY"] = "no key"
+        crimson("init", "Defaults", "--id", "defaults")
+        defaults = json.loads((home / "projects/defaults/project.json").read_text())["provider"]
+        assert all(defaults[k] == "gemini" for k in ("active", "images", "videos", "voices"))
+        assert defaults["director"] == "" and defaults["gemini_text_model"] == "gemini-4-neon"
+        env["GEMINI_API_KEY"] = "synthetic-gemini-credential"
         # Reject an unknown provider before a Keychain lookup or HTTP request.
         catalog = json.loads(crimson("models", "--provider", "invalid", success=False))
         assert catalog["error"] and not catalog["models"] and not catalog["id"]

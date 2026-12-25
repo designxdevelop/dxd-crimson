@@ -925,7 +925,7 @@ async function direct(prompt, model) {
 
 function directorRoute() {
   const settings = store.project?.provider || {};
-  return settings.director?.trim() || (!settings.active || settings.active === 'gemini' ? 'opencode' : settings.active);
+  return settings.director?.trim() || settings.active || 'gemini';
 }
 const providerName = id => store.providers.find(p => p.id === id)?.name ||
   ({ zen: 'OpenCode Zen', gemini: 'Google Gemini', openai: 'OpenAI', anthropic: 'Anthropic', opencode: 'OpenCode CLI' })[id] || id;
