@@ -1,6 +1,6 @@
 # Crimson 1.0 test builds
 
-These builds are for testing. The [Crimson workflow](https://github.com/designxdevelop/dxd-crimson/actions/workflows/build.yml) keeps each build, the matching FFmpeg sources, window captures and sample exports together. Pick the same successful run for every file. Unzip the GitHub artifact once to get the installer or the tarball.
+These builds are for testing. The [Crimson workflow](https://github.com/designxdevelop/dxd-crimson/actions/workflows/build.yml) keeps each full run's builds, the matching FFmpeg sources, window captures and sample exports together. Pick the same successful run for every file. Unzip the GitHub artifact once to get the installer or the tarball.
 
 | System | What to try |
 | --- | --- |
@@ -40,7 +40,7 @@ Each cell names the strongest check completed for that feature. **App** means a 
 | One to four takes, keep old files, switch takes and retry | Double | Test | Double |
 | Sound effects through Codex | Double | Test | Double |
 | Motion rows, graph, easing, keyframes, grouping and transforms | Test | Test | Test |
-| Editor and compositor numeric agreement | 42,242 checks | Open | 42,242 checks |
+| Editor and compositor numeric agreement | 42,242 checks | 42,242 checks | 42,242 checks |
 | Text by character, word and line, parents, four matte modes and shutter blur | Media | Media | Media |
 | Website motion, title cards, camera crop and reframing | Media | Media | Media |
 | Baku worlds, 3D film titles and Blender scenes | Media | Open | Media on x64 |

@@ -58,7 +58,7 @@ Set-Location $person
 crimson --version
 crimson doctor
 & $python -X utf8 "$PSScriptRoot\..\ci\creative.py" "$app\bin\crimson.exe" $results
-if ($LASTEXITCODE) { throw 'Setup or 3D rendering failed' }
+if ($LASTEXITCODE) { throw 'Setup or filming a website failed' }
 crimson app --headless-render "$results\home.png"
 Assert 'the window is drawn without a screen' ((Get-Item "$results\home.png").Length -gt 20000)
 crimson init 'Windows Reel' --id windows-reel --brief Test --aspect 16:9 --fps 30

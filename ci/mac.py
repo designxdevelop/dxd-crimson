@@ -1,4 +1,4 @@
-"""Run the media round trips alone, then the rest of the Mac suites two at a time."""
+"""Run the media round trips alone, then the rest of the Mac suites three at a time."""
 import os, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 env = {**os.environ, "PATH": os.path.expanduser("~/.blood/bin:") + os.environ["PATH"], "NODE_PATH": "/tmp/jsdom/node_modules",
@@ -17,7 +17,7 @@ def one(name):
     print(f"{'ok  ' if code == 0 else 'FAIL'} {name:11} {time.time() - t:5.1f} s  {said[-1][:120] if said else ''}", flush=True)
     return code, name, said
 done = [one("color")]
-with ThreadPoolExecutor(2) as pool: done.extend(pool.map(one, (name for name in tests if name != "color")))
+with ThreadPoolExecutor(3) as pool: done.extend(pool.map(one, (name for name in tests if name != "color")))
 for code, name, said in done:
     if code: print(f"\n===== {name}: {code}", *said[-60:], sep="\n")
 sys.exit(any(code for code, _, _ in done))

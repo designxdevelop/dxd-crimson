@@ -45,7 +45,7 @@ CI produces unsigned test builds. The release owner signs both Windows entry poi
 
 ## How it is tested
 
-`.github/workflows/build.yml` runs these tests for every change, and keeps the pictures and films that they make.
+`.github/workflows/build.yml` runs these tests and keeps the pictures and films that they make. All of it runs on Blacksmith. A change to the program is tested on x64 Linux. Windows, the Mac, ARM and the other distributions run when asked for, because they cost much more: with **Run workflow** on GitHub, or for any commit with `git push -f origin HEAD:refs/tags/test-build`. Do that before a release.
 
 | Test | What it looks at |
 | --- | --- |
@@ -62,7 +62,7 @@ CI produces unsigned test builds. The release owner signs both Windows entry poi
 | `tests/test_films.py` | Local stand-ins for film generation, chat with a clip, multiple takes and sound effects |
 | `tests/test_windows.ps1 ARCHIVE` | Installs the package for a new user, makes a video, opens the window, removes it |
 
-`ci/creative.py` sets up the tools, films a loopback website, renders a 3D title through MCP and exercises Blender and Baku. The tests use stand-ins for the paid services and for Resolve when it is absent.
+`ci/creative.py` sets up the tools, lists them through MCP and films a loopback website. CI renders no 3D. Before a release run `python3 ci/creative.py bin/crimson out --3d` on a computer with a graphics card. It also renders a title through MCP and exercises Blender and Baku. The tests use stand-ins for the paid services and for Resolve when it is absent.
 
 `crimson app --headless-render FILE.png` draws the window into a file, without a screen.
 
