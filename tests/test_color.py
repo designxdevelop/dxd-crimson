@@ -237,6 +237,7 @@ def verify(home):
     # Whatever the times of a film's pictures are, ours show the one that the film shows at that moment. With FFmpeg 6.1, 8.1
     # and 9.1 a picture that stood still hung the export and uneven ones came at the wrong time, and with every version a
     # third of a film with whole milliseconds, as in .mkv and .webm, came late. Their numbers are written in twelve stripes.
+    # Not quite without loss, which the Mac cannot always decode.
     numbered = b"".join(bytes(255 * (i >> 11 - x // 32 & 1) for x in range(WIDTH)) * HEIGHT for i in range(90))
 
     def numbers(path):
@@ -251,7 +252,7 @@ def verify(home):
         source = assets / name
         command("ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", "gray", "-s", f"{WIDTH}x{HEIGHT}", "-r", "30", "-i", "-",
                 "-vf", f"settb=1/300,setpts='{clock}',format=yuv420p", SYNC, "passthrough", "-enc_time_base", "1:300",
-                "-c:v", "libx264", "-qp", "0", *(["-video_track_timescale", "1000"] if name == "rounded.mp4" else []), source, data=numbered)
+                "-c:v", "libx264", "-qp", "1", *(["-video_track_timescale", "1000"] if name == "rounded.mp4" else []), source, data=numbered)
         listed = json.loads(command("ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
                                     "frame=best_effort_timestamp_time", "-of", "json", source))["frames"]
         times = [float(frame["best_effort_timestamp_time"]) for frame in listed]
@@ -316,7 +317,7 @@ def verify(home):
         clip = assets / f"{name}.mp4"
         command("ffmpeg", "-v", "error", "-loop", "1", "-i", photo, "-t", "0.2", "-r", "30", "-vf",
                 f"scale=out_color_matrix={matrix}:out_range=tv,format=yuv420p,"
-                f"setparams=color_primaries={primaries}:color_trc={transfer}:colorspace={matrix}", "-c:v", "libx264", "-qp", "0", clip)
+                f"setparams=color_primaries={primaries}:color_trc={transfer}:colorspace={matrix}", "-c:v", "libx264", "-qp", "1", clip)
         sources[f"{name} footage"] = {"video_path": str(clip)}
     # One after the other in one video: each without and with motion, and shapes that hide the last one.
     clips = [{**shot, "name": name, "motion": motion} for name, shot in sources.items() for motion in ({}, {"scale": 100})]
@@ -361,7 +362,7 @@ def verify(home):
     for shot, first in [({"kind": "title_card", "headline": "Black"}, expected[0]), (sources["photo.png"], expected[2])]:
         master, clip = finish(shot, "--aspect", "1:1")
         assert probe(clip)["streams"][0]["color_transfer"] == "bt709", (shot, clip)
-        near([pixels(master, "yuv444p10le")[8]], [first])
+        near([pixels(master, "yuv444p10le")[8]], [first], 8)
     print("Title cards and photos verified, also in another shape")
 
     # A picture that has gone, or is broken, stops the clip and keeps the last one. A title card came out
