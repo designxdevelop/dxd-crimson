@@ -1,6 +1,6 @@
 # Makes dist\Crimson-Windows-x86_64.zip from bin\crimson.exe, with everything Crimson brings along.
 # scripts\install.ps1 puts it in its place.
-# The test package is unsigned. The release owner signs the final files before distribution.
+# The package is unsigned. The windows-installer job of .github/workflows/build.yml signs its programs.
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 Set-Location "$PSScriptRoot\.."

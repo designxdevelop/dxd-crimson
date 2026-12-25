@@ -1,4 +1,4 @@
-# Compile the same archive used by the updater. For a release, sign its executables first.
+# Compile the same archive used by the updater. For a release, its programs are signed first.
 param([string]$Archive = "$PSScriptRoot\..\dist\Crimson-Windows-x86_64.zip")
 $ErrorActionPreference = 'Stop'
 $compiler = Get-Command ISCC.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source

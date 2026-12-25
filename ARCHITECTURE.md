@@ -103,7 +103,10 @@ Finder projects are `.crimson` packages containing `project.json` and the folder
 
 ```
 projects/<id>/
-├── project.json
+├── project.json    # The first timeline
+├── timeline-2.json # Another one, with the id <id>~2
+├── media.json      # What was imported, in a timeline or not
+├── versions/       # Older saves, damaged files and deleted timelines
 ├── assets/         # AI pictures, voices, music, logos
 ├── renders/        # Every made clip, and the .blend files of 3D ones
 ├── exports/        # Movies, PNG sequences, SRT, FCPXML, EDL and contact sheets
@@ -112,7 +115,7 @@ projects/<id>/
 
 ## `project.json`
 
-The store resolves project-managed paths when opening a package, including nested Motion layers and layout overrides. References outside the project stay linked. Missing optional fields take their defaults. `provider` contains model IDs and task choices. The workspace keeps model defaults and personal kits separately. Keys live in Keychain or the process environment.
+The store resolves project-managed paths when opening a package, including nested Motion layers and layout overrides. References outside the project stay linked until their file is copied in. Imports are copied by a background job that writes to a temporary name and compares the sizes before any timeline uses the copy. Missing optional fields take their defaults. `provider` contains model IDs and task choices. The workspace keeps model defaults and personal kits separately. Keys live in Keychain or the process environment.
 
 ```json
 {
