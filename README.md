@@ -49,7 +49,7 @@ All of it is in the [release notes](https://github.com/designxdevelop/dxd-crimso
 1. Install Crimson:
    - **Mac**, Apple silicon with macOS 15 or later: [download it](https://cdn.designxdevelop.com/crimson/Crimson-macOS-arm64.zip) and move it to Applications.
    - **Windows** 10 or 11, x64: run the [installer](https://cdn.designxdevelop.com/crimson/Crimson-Windows-x86_64-Setup.exe).
-   - **Linux**, x86-64 or ARM64: `curl -fsSL https://cdn.designxdevelop.com/crimson/install.sh | sh`
+   - **Linux**, x86-64 or ARM64: `curl -fsSL https://github.com/designxdevelop/dxd-crimson/releases/latest/download/install.sh | sh`
 2. Open Crimson. The progress bar shows which tools it still needs. You can import and edit footage while they download.
 3. Open **Settings** and add a key. A Google Gemini key covers pictures, film, voices and music. To use another provider, add its key and select it for each task in **Models**.
 4. Choose **New Project**, describe the video and get a storyboard with shots, titles, lines and music.
