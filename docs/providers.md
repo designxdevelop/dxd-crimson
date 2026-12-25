@@ -56,7 +56,7 @@ crimson provider launch --active zen --model gemini-4-neon \
 
 - **Writing and editing** use [Responses, Messages, Chat Completions or Gemini generateContent](https://opencode.ai/docs/console/api/inference/) according to the model family.
 - **[Stills](https://opencode.ai/docs/console/api/images/)** include Nano Banana 3 and 2.1, GPT Image 2.5 Sunburst, Grok Imagine Image, MiniMax H3 Image and Seedream 5.5. Nano Banana and MiniMax request 1K, 2K or 4K based on the canvas’s longer side. Size options and prices vary by model. Crimson stores generated stills as PNG files.
-- **[Narration](https://opencode.ai/docs/console/api/inference/)** uses the selected model’s voice list. Gemini TTS defaults to `Kore`, Grok Voice to `eve`, Kokoro to `af_heart`, Sonic to `helpful woman` and Voxtral to `en_paul_neutral`. Crimson accepts up to 60,000 UTF-8 bytes of script per Zen voice clip. Individual providers may accept less.
+- **[Narration](https://opencode.ai/docs/console/api/inference/)** uses the selected model’s voice list. Gemini TTS defaults to `Kore`, Grok Voice to `eve`, Kokoro to `af_heart`, Sonic to `helpful woman` and Voxtral to `en_paul_neutral`. For Gemini TTS through Zen, Crimson saves delivery notes in the project but sends only the script because Zen adds those notes to the spoken text. Choose Gemini directly to use delivery notes. Crimson accepts up to 60,000 UTF-8 bytes of script per Zen voice clip. Individual providers may accept less.
 
 ### Text to video and image to video
 
