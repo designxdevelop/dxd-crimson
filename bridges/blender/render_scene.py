@@ -17,6 +17,7 @@ import argparse
 import json
 import math
 import os
+from pathlib import Path
 import re
 import shutil
 import subprocess
@@ -31,7 +32,8 @@ DEFAULTS = {
     "primary_color": "#ff2e4c", "accent_color": "#f4f4f8", "bg_color": "#0b0b10",
     "width": 1920, "height": 1080, "fps": 30, "frames": 90, "samples": 32,
 }
-FONTS = ("/System/Library/Fonts/Avenir Next.ttc", "/System/Library/Fonts/Supplemental/Arial Bold.ttf")
+FONTS = ("/System/Library/Fonts/Avenir Next.ttc", "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+         str(Path(__file__).resolve().parents[2] / "fonts" / "NunitoSans-Bold.ttf"))
 LENS = 40.0
 HALF = 12 / LENS  # half of the frame's short side, per unit of distance
 
@@ -96,7 +98,8 @@ class Rig:
 
         bpy.ops.wm.read_factory_settings(use_empty=True)
         self.scene = s = bpy.context.scene
-        s.render.engine = "BLENDER_EEVEE"
+        # Match Crimson's template default. Headless EEVEE may abort before Python can catch a missing EGL driver.
+        s.render.engine = c.get("engine") or "CYCLES"
         s.eevee.use_raytracing = True
         s.render.resolution_x, s.render.resolution_y = self.width, self.height
         s.render.resolution_percentage = 100
@@ -105,7 +108,9 @@ class Rig:
         s.eevee.taa_render_samples = s.cycles.samples = c["samples"]
         s.view_settings.view_transform = "Standard"  # AgX would shift brand colours and screenshots
         self.font = None
-        for path in ([c["font_path"]] if c["font_path"] else []) + list(FONTS):
+        for path in (c["font_path"], *FONTS):
+            if not path or not os.path.isfile(path):
+                continue
             try:
                 self.font = bpy.data.fonts.load(path)
                 break
@@ -491,8 +496,6 @@ def main():
     if args.mode == "template":
         TEMPLATES[args.template](Rig(cfg))
         scene = bpy.context.scene
-        if cfg.get("engine"):
-            scene.render.engine = cfg["engine"]
         default_frame = (scene.frame_start + scene.frame_end) // 2
         blend = os.path.abspath(args.save_blend) if args.save_blend else ""
     else:

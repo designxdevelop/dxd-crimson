@@ -10,7 +10,7 @@ Choose **Canvas** to change the project's working size or frame rate. **Export**
 | Graphics with transparency | ProRes 4444 MOV | SDR, PQ or HLG | Enable alpha or render graphics only |
 | Individual frames | PNG sequence | SDR | Supports transparency, no audio |
 
-For several versions, add each configuration to the batch. You can render up to 12 versions of one cut. Save a preset to reuse a configuration. The project keeps its exports in `exports/`. **Copy to folder…** on Mac creates a new folder for the last batch and any available subtitle and timeline files, keeping earlier copies intact.
+For several versions, add each configuration to the batch. You can render up to 12 versions of one cut. Save a preset to reuse a configuration. The project keeps its exports in `exports/`. **Copy to folder…** in the desktop app creates a new folder for the last batch and any available subtitle and timeline files, keeping earlier copies intact.
 
 ## Sizing and color
 

@@ -1,6 +1,6 @@
 # How Crimson is built
 
-One [Blood](https://blood-lang.org/) 0.0.19 program runs the Mac editor, command line, MCP server and loopback Web Studio. It calls Objective-C for AppKit, WebKit, ScreenCaptureKit, AVFoundation and the Core Image compositor. Other processes include FFmpeg, Chrome, Blender, Baku, DaVinci Resolve, OpenCode and provider clients.
+One [Blood](https://blood-lang.org/) 0.0.21 program runs the editor, command line, MCP server and loopback Web Studio. On a Mac it calls Objective-C for AppKit, WebKit, ScreenCaptureKit, AVFoundation and the Core Image compositor, [elsewhere](#linux-and-windows) a part of its own in C. Other processes include FFmpeg, Chrome, Blender, Baku, DaVinci Resolve, OpenCode and provider clients.
 
 | File | What it does |
 | --- | --- |
@@ -11,9 +11,9 @@ One [Blood](https://blood-lang.org/) 0.0.19 program runs the Mac editor, command
 | `src/edit.blood` | Trim, split, reorder, undo, and the fields an agent may change |
 | `src/timeline.blood` | Where everything lies on the timeline, and what a hand does to it there |
 | `src/takes.blood` | Every version of a clip that was made. A take is the clip as it was then |
-| `src/words.blood`, `src/words_panel.blood`, `bridges/speech/` | What is said in a video, and cutting by it. A small Swift program asks Apple's speech recognition, on this Mac |
+| `src/words.blood`, `src/words_panel.blood`, `bridges/speech/` | Local transcription and text-based edits. Apple Speech on macOS 26 or later, with a local Whisper listener for other systems and missing speech assets |
 | `src/layers.blood` | What lies over the video, as the timeline sees it |
-| `src/tools.blood` | Python, Chrome, Baku and Blender for a Mac without them: exact versions, checked by their SHA-256, in a folder of their own. Whatever is installed already goes first |
+| `src/tools.blood` | Checks for existing tools and installs missing ones from pinned downloads. Verifies the SHA-256 of each download before use |
 | `scripts/build-ffmpeg.sh`, `bridges/ffmpeg/` | FFmpeg and x264 from source, for the app |
 | `src/which.blood` | Which video and which clip somebody means: by id, by name, by file, or the one open and selected in the editor, which it writes to `.open.json` in the workspace |
 | `src/talk.blood` | The chat about one clip: what the model is told, the pictures it sees, and the changes it may make. Also opens Claude Code with that clip |
@@ -37,6 +37,8 @@ One [Blood](https://blood-lang.org/) 0.0.19 program runs the Mac editor, command
 | `src/baku.blood`, `src/blender.blood`, `src/resolve.blood`, `src/opencode.blood` | The other apps |
 | `src/mcp.blood`, `src/server.blood` | MCP over stdio, and the browser version on `127.0.0.1` |
 | `src/update.blood` | Keeps an installed app current |
+| `src/platform.blood`, `native/port/` | What macOS, Linux and Windows do differently |
+| `src/textbox.blood`, `src/menu.blood`, `src/secret.blood`, `src/recorder.blood`, `src/icons.blood` | Parts of the editor that the Mac brings along: the box for prompts, the menu, the field for API keys, the sheet for recordings, the icons |
 
 ## How a clip gets made
 
@@ -63,16 +65,26 @@ A storyboard counts in beats, so every cut falls on one. The music brief names a
 
 The model keeps the tempo exactly but not always the lengths. `src/audio.blood` finds the beats and the loud parts in what came back and cuts the track into pieces that put each cue where the video needs it. A cue is called what stands before its colon.
 
+## Linux and Windows
+
+The editor, the command line and the agents' tools are the same program on all three. What `native/*.m` does with Apple's frameworks, `native/port/*.c` does on Linux and Windows, behind the same functions: `media.c`, `player.c`, `sound.c` and `strip.c` play and show the footage, `render.c`, `motion.c`, `type.c` and `color.c` put pictures together with the numbers of Core Image, `card.c` draws title cards. Footage is read and written by the `ffmpeg` program, type is set by HarfBuzz and FreeType. `desk.c` has the dialogs: the desktop portal or zenity on Linux, the system's own on Windows. `ask.c` keeps API keys in the desktop's keyring, or in a file that only its owner can read where there is none, and in the Credential Manager on Windows.
+
+`panel.c` opens Motion, Export, Canvas and AI providers in a window of the browser that is there, and serves these pages on `127.0.0.1`, only to who has the key of this start. A page never names a file, and API keys are typed in Crimson's own window. On Linux the class of these windows has `crimson` in it, so a desktop's rule for `.*crimson.*` fits them all. `capture.c` records the screen through the desktop portal and PipeWire under Wayland, else with ffmpeg. `src/realtime.blood` has OpenAI speak.
+
+`.github/workflows/build.yml` builds and tests both. Linux is built on AlmaLinux 9, so the program runs wherever glibc is 2.34 or newer, and `tests/test_linux.sh` makes a video with the package on six systems. On Windows `tests/test_window.ps1` uses the window with the keyboard and the mouse, from a new project to closing it. `scripts/linux-build-deps.sh` and `scripts/windows-build-deps.ps1` get what a build needs, `scripts/package-linux.sh` makes the archive that `scripts/install.sh` installs, `scripts/package-windows.ps1` the one for `scripts/install.ps1`. `THIRD-PARTY-NOTICES.txt` lists the works of others in them. [docs/native-port.md](docs/native-port.md) explains how to build and test it all, and the rules by which its pictures equal the Mac's.
+
 ## Updates
 
 An installed app asks GitHub for the newest release at start and once a day. The download is unpacked into `~/Library/Caches/com.designxdevelop.crimson/update` and kept only if `codesign` finds the identifier and team of Design X Develop and `spctl` finds Apple's notarization. It goes in when you restart from the message, or when the app closes, by two renames that are undone if the second fails. An app signed by anyone else never asks.
+
+On Linux and Windows the archive has a file with an Ed25519 signature beside it, and nothing looks into an archive before that proves it to be ours. The public half of the key is in the program, but only in what GitHub builds for a release, so a Crimson you built yourself never asks. The new version waits in `.crimson-update` beside the app, once it has started there and said its version. On Linux it goes in by the same two renames. Windows does not always move a folder in which a program runs, so there the files change places one by one, and all go back if one of them cannot.
 
 The editor, the `crimson` command and the MCP server are one program, so one update serves all three:
 
 - At every start an app in an Applications folder sees to the `crimson` command in Terminal (`keep_command`). That is a link to the program inside the app. A `crimson` that is anything else stays.
 - `crimson update` and the `crimson_update` tool download and check a release the same way, then put it in at once. A lock on `update.lock` in the cache folder keeps two updates from getting in each other's way.
-- An open editor holds a shared lock on its own program file. An update from outside sees that, leaves the app alone and tells the editor with a distributed notification. The editor then shows the message to restart.
-- An MCP server looks at its program file whenever a request comes in. If an update has replaced it, it starts over as the new program, which answers that request.
+- An open editor holds a shared lock on its own program file. An update from outside sees that, leaves the app alone and tells the editor with a distributed notification, or on Linux and Windows by touching `update.bell` in the cache folder. The editor then shows the message to restart.
+- An MCP server looks at its program file whenever a request comes in. If an update has replaced it, it starts over as the new program, which answers that request. On Windows the new program is its child, and it only waits for that.
 - Commands in a terminal window and answers to agents mention a new version. For that they ask GitHub at most once a day and keep the answer in `newest` in the cache folder. Output for scripts stays as it was: the mention goes to stderr, and for agents into a content block of its own.
 
 To publish a version:
@@ -81,10 +93,13 @@ To publish a version:
 2. `./scripts/build-macos-app.sh` builds and signs `dist/Crimson.app`.
 3. `./scripts/notarize.sh` sends it to Apple with the account signed in to Xcode, waits, and staples the ticket. A few minutes.
 4. `ditto -c -k --norsrc --noextattr --noqtn --noacl --keepParent dist/Crimson.app Crimson-macOS-arm64.zip`, then attach that file to a GitHub release tagged `v<version>`. Its name must stay the same.
+5. Follow [the platform signing steps](docs/platform-parity.md#before-publication) for Authenticode, update signatures, the Windows installer and the corresponding FFmpeg source archive. Use files from the same commit on every platform.
+
+The release key is 32 random bytes as Base64 (`openssl rand -base64 32`), made once and kept with the other keys of the company, not in this repository. The script prints its public half. That goes into the repository variable `CRIMSON_PUBLIC_KEY` on GitHub, from where the build puts it into the program. Without that variable the builds do not update themselves. `python3 tests/test_update.py` tries all of this on Linux and Windows with a key and a server of its own.
 
 ## Where projects live
 
-Finder projects are `.crimson` packages containing `project.json` and the folders below. The Mac app also opens earlier project folders and their JSON files. The installed workspace defaults to `~/Movies/Crimson`. Checkouts default to `.crimson`. Use `CRIMSON_HOME` or `--workspace` to override it. Workspace projects use this layout.
+Finder projects are `.crimson` packages containing `project.json` and the folders below. The Mac app also opens earlier project folders and their JSON files. The installed workspace defaults to `~/Movies/Crimson`, or `Crimson` in the videos folder on Linux and Windows. Checkouts default to `.crimson`. Use `CRIMSON_HOME` or `--workspace` to override it. Workspace projects use this layout.
 
 ```
 projects/<id>/
@@ -201,7 +216,7 @@ A `fade` works for every clip, footage too. The player and the export draw it ov
 
 ## The browser version (`crimson studio`, `127.0.0.1:4310`)
 
-It binds to this Mac only, checks `Host` and `Origin`, takes only JSON for changes, serves media sandboxed, and runs one render at a time.
+It listens on the loopback interface, checks `Host` and `Origin`, takes only JSON for changes, serves media sandboxed, and runs one render at a time.
 
 Static UI files:
 - `GET /` -> `web/index.html`
@@ -302,7 +317,7 @@ A world is a short program on `bridges/baku/stage.js`, a film set for enormous p
 - **Who writes it.** `write_scene` in `src/world.blood` has the storyboard model write the program, builds it, shows the model four pictures and lets it correct them, up to five requests in all. Errors go back to it, too. Agents and the Director do the same themselves through the `crimson_world` tool, and `crimson world` does it from a shell. The program is kept as `assets/world-<shot>-<time>.js` and written again only when the words of the shot change.
 - **What is seen through the opening.** The clip behind it is made first (`making_order`), generated film two seconds longer than its shot (`film_lead`). It goes to Blender as one lossless file. The opening shows it exactly as a flat screen would, untouched by the light and the lens of the world, so the crossing is the same picture on both sides of the cut. Its sound comes up while the camera flies in.
 - **How it is rendered.** Cycles with 40 samples (16 for a title in light), noise removed, motion blur, on the graphics chip where Blender finds one. A draft has 12 samples, 640 pixels and 8 frames a second. In a video beyond Full HD or 30 frames a second a world is made at that size, with every second or third frame, and the cut scales it up, unless the clip says `"full_size": true` (`render_size` in `src/baku.blood`).
-- **What may go wrong.** Baku gives the graphics card to a few Blenders at a time, for all programs of this Mac together, and about one render in ten fails for no reason. So `src/baku.blood` renders four frames at a time, waits for a place as long as it takes, asks again after an error, and carries on in a new Blender when one dies. Baku itself would start an empty Blender in the place of a dead one and render that: every command but `session.reset` therefore says `--no-start`. The frames wait in `renders/<shot>-<hash>-frames` until all of them are there. The hash covers all that can be seen in them, so the next render makes only the missing ones.
+- **What may go wrong.** Baku shares a limited number of Blender workers across programs on the same computer. A worker can stop in the middle of a render. So `src/baku.blood` renders four frames at a time, waits for a place as long as it takes, asks again after an error, and carries on in a new Blender when one dies. Baku itself would start an empty Blender in the place of a dead one and render that: every command but `session.reset` therefore says `--no-start`. The frames wait in `renders/<shot>-<hash>-frames` until all of them are there. The hash covers all that can be seen in them, so the next render makes only the missing ones.
 
 ### 2. Blender 5.1+ Python Bridge (`bridges/blender/render_scene.py`)
 Invoked as:
@@ -323,7 +338,7 @@ blender -b /path/to/existing.blend --python bridges/blender/render_scene.py -- \
 Prints one final machine-readable JSON line prefixed with `CRIMSON_JSON:` containing `{ "ok": true, "out": "...", "blend": "...", "frames": N, "width": W, "height": H, "engine": "..." }`.
 
 ### 3. DaVinci Resolve Python Bridge (`bridges/resolve/resolve_bridge.py`)
-Invoked via `/Applications/DaVinci Resolve/DaVinci Resolve.app/Contents/Applications/ResolvePython`:
+Crimson looks for ResolvePython in Resolve's installation folder on each desktop. Set `RESOLVE_PYTHON` to point to another installation.
 ```sh
 ResolvePython bridges/resolve/resolve_bridge.py \
   --mode status|sync|render \

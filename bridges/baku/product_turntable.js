@@ -35,6 +35,11 @@ scene.frame_start = 1;
 scene.frame_end = P.frames;
 scene.eevee.taa_render_samples = P.samples;
 scene.eevee.use_raytracing = true;
+if (P.card === false) { // EEVEE only works with a graphics card, Cycles makes do with the processor
+  scene.render.engine = 'CYCLES';
+  scene.cycles.samples = P.samples;
+  scene.cycles.use_denoising = true;
+}
 scene.view_settings.view_transform = 'Standard'; // AgX would shift brand colours and screenshots
 
 const ASPECT = P.width / P.height;

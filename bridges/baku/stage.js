@@ -81,7 +81,7 @@ export class Stage {
     this.seconds = P.frames / P.fps;
     const s = (this.scene = C.scene);
     const r = s.render;
-    r.engine = options.engine || 'CYCLES';
+    r.engine = (P.card !== false && options.engine) || 'CYCLES';
     r.resolution_x = Math.round(P.width);
     r.resolution_y = Math.round(P.height);
     r.resolution_percentage = 100;
@@ -94,14 +94,14 @@ export class Stage {
     r.use_motion_blur = options.blur !== 0;
     r.motion_blur_shutter = options.blur ?? 0.5;
     const c = s.cycles;
-    // Five times as fast as the processor, which Blender takes by itself where there is no graphics chip to use.
-    c.device = 'GPU';
+    // Five times as fast as the processor.
+    c.device = P.card === false ? 'CPU' : 'GPU';
     c.samples = P.samples;
     c.use_adaptive_sampling = true;
     c.adaptive_threshold = 0.03;
     c.use_denoising = true;
     c.denoiser = 'OPENIMAGEDENOISE';
-    c.denoising_use_gpu = true;
+    c.denoising_use_gpu = P.card !== false;
     c.max_bounces = 6;
     c.glossy_bounces = 4;
     c.diffuse_bounces = 2;
@@ -836,6 +836,7 @@ export class Stage {
   press(wall, words, depth) {
     wall.modifiers.clear();
     wall.data.polygons.foreach_set('use_smooth', new Array(6).fill(false));
+    const cuts = [];
     const tools = words.letters.map((ob, i) => {
       const cut = ob.copy();
       cut.data = ob.data.copy();
@@ -852,13 +853,25 @@ export class Stage {
       const mod = wall.modifiers.new(`Cut ${i}`, 'BOOLEAN');
       mod.operation = 'DIFFERENCE';
       mod.solver = 'MANIFOLD';
+      cuts.push(mod);
       mod.object = tool;
       ob.location = [ob.location.x, depth + ob.data.extrude - 0.01, ob.location.z]; // a hair above the floor
       return tool;
     });
     // The result is kept, so that no frame has to cut again.
     C.view_layer.update();
-    const mesh = D.meshes.new_from_object(wall.evaluated_get(C.evaluated_depsgraph_get()));
+    let mesh = D.meshes.new_from_object(wall.evaluated_get(C.evaluated_depsgraph_get()));
+    // Some fonts have overlapping contours. The fast boolean can lose the entire wall.
+    if (mesh.vertices.length <= 8) {
+      D.meshes.remove(mesh);
+      for (const cut of cuts) {
+        cut.solver = 'EXACT';
+        cut.use_self = true;
+        cut.use_hole_tolerant = true;
+      }
+      C.view_layer.update();
+      mesh = D.meshes.new_from_object(wall.evaluated_get(C.evaluated_depsgraph_get()));
+    }
     wall.modifiers.clear();
     wall.data = mesh;
     for (const tool of tools) D.objects.remove(tool);

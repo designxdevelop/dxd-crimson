@@ -43,12 +43,13 @@ USAGE:
   crimson <command> [options]
 
 CORE COMMANDS:
-  app | ui [--headless-render PNG]     Launch the native video editor
+  app | ui [PROJECT] [--headless-render PNG]
+                                       Launch the native video editor, with a project if you name one
                                        (--workspace DIR works with every command)
   doctor [--json]                      Inspect Blood, OpenCode, Baku, Blender, Resolve, FFmpeg, Gemini
   studio [--port 4310] [--open]        Launch the local Blood-served Web Studio UI
   mcp                                  Start native stdio MCP server (JSON-RPC 2.0) for OpenCode
-  setup                                Get what is missing now: Python, Chrome, Baku and Blender. The app does this by itself
+  setup                                Get missing tools for websites, Words and 3D. The app does this by itself
   update                               Get the newest version: the app, this command and the MCP server change together
   providers                            Show credential status for each AI provider
   models [--provider zen]              Refresh linked model lists, without generating content
@@ -91,7 +92,7 @@ RENDERING & ENGINES:
   blender open <blend_file>
   captions <project_id> [--transcribe | --import FILE.srt] [--layers]   Save SRT, optionally add a Motion group
   words <project_id> [--cut "these words | and these"] [--no-ums] [--no-pauses] [--captions] [--language de-DE]
-                                       Write down what is said, on this Mac and for free, and cut the video by cutting the text
+                                       Transcribe locally for free and edit the video by cutting the text
   canvas <project_id> [--size 4k|WxH] [--fps 30]
   motion <project_id> --file FILE      Apply {motions: {shot_id: {...}}, layers: [...]} from JSON
   assemble <project_id> [--aspect RATIO] [--size 720p|1080p|1440p|4k|WxH] [--rate 23.976|29.97|59.94|FPS]
@@ -164,12 +165,35 @@ priv fn named(root: str, args: [str]) -> (str, Vec<str>) needs { std.sys.Env, st
     (at, out)
 }
 
-priv fn run_cli(args: [str]) -> u8 needs { std.sys.Host, ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, Av } {
+priv fn run_cli(args: [str]) -> u8 needs { std.sys.Host, ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, Av, Port } {
+    if !(std.os.target() is .MacOs) {
+        // Tell the viewer and the recorder where this copy keeps its tools before starting their threads.
+        let paths = PortRequest { path: resolve_ffmpeg_bin() ?? "", out: tool_path(browser_tool()), ..port_request() }
+        let _ = native_reply("tools", std.json.encode(paths))
+    }
+    if args.len() == 2 && args[0] == "native" {
+        let request = try { bytes_to_str_lossy(std.sys.Stdio.read_all_bytes(64_000_000)?) } catch {
+            e => { std.sys.Stdio.eprintln("crimson: cannot read the native request ($e)"); return 2u8 }
+        }
+        let _ = try std.sys.Stdio.write_out(if args[1] == "voice" { record_take(request) } else { native_reply(args[1], request) })
+        return 0u8
+    }
+    let editor = !args.is_empty() && (args[0] == "app" || args[0] == "ui")
+    let document = ""
+    if editor && args.len() > 1 && !args[1].starts_with("--") {
+        document = try { find_document(flag_val(args, "--workspace", resolve_workspace_root()), args[1])? } catch {
+            e => {
+                std.sys.Stdio.eprintln("crimson: ${e.message}")
+                return 1u8
+            },
+        }
+    }
     // The app opens its editor from Finder and the Dock (no args, or macOS -psn_* launch arg), and from Terminal.
-    if app_bundle() is .Some(app) && (args.is_empty() || args[0].starts_with("-psn_") || (args.len() == 1 && (args[0] == "app" || args[0] == "ui"))) {
-        // Started by the `crimson` link it would have no name, icon or permissions of its own.
-        if Av.is_app() == 0 { return if open_app(app) { 0u8 } else { 1u8 } }
-        return run_desktop_app(resolve_workspace_root(), resolve_repo_root())
+    if app_bundle() is .Some(app) && (args.is_empty() || args[0].starts_with("-psn_") || (editor && args.len() == (if document.is_empty() { 1u64 } else { 2u64 }))) {
+        // Started by the `crimson` link it would have no name, icon or permissions of its own on a Mac, and keep the
+        // console window on Windows.
+        if Av.is_app() == 0 { return if open_app(app, document) { 0u8 } else { 1u8 } }
+        return run_desktop_app(resolve_workspace_root(), resolve_repo_root(), document)
     }
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
         out_ln(usage())
@@ -189,12 +213,12 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Host, ui.WindowHost, ui.deskt
     let repo_root = resolve_repo_root()
     let cmd = args[0]
 
-    if cmd == "app" || cmd == "ui" {
+    if editor {
         let headless_out = flag_val(args, "--headless-render", "")
         if !headless_out.is_empty() {
-            return run_desktop_headless_render(root, repo_root, headless_out, flag_val(args, "--panel", "home"))
+            return run_desktop_headless_render(root, repo_root, headless_out, flag_val(args, "--panel", "home"), flag_val(args, "--size", ""))
         }
-        return run_desktop_app(root, repo_root)
+        return run_desktop_app(root, repo_root, document)
     }
 
     // The editor's background work: a job on stdin, news on stdout.
@@ -214,15 +238,19 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Host, ui.WindowHost, ui.deskt
         for (name, what, ok) in [
             ("FFmpeg", "every clip and export", t.ffmpeg.available),
             ("Chrome", "websites and moving titles", t.chrome.available),
+            ("Words", "local transcription", t.words.available),
             ("Baku", "quick 3D scenes", t.baku.available),
             ("Blender", "cinematic 3D scenes", t.blender.available),
             ("DaVinci Resolve", "finishing and grading", t.resolve.available),
             ("OpenCode", "external Director", t.opencode.available),
         ] {
             // What Crimson gets by itself is never missing for long.
-            let own = "FFmpeg Chrome Baku Blender".split(" ").contains(name)
+            let own = name == "Chrome" || (name == "Words" && !t.words.path.is_empty()) || (!linux_arm() && (name == "Blender" || name == "Baku"))
             out_ln("${if ok { "ready  " } else if own { "comes  " } else { "missing" }}  $name: $what")
         }
+        if !t.ffmpeg.available { out_ln(t.ffmpeg.detail) }
+        if !t.words.available { out_ln(t.words.detail) }
+        if linux_arm() && (!t.baku.available || !t.blender.available) { out_ln(ARM_3D) }
         for provider in rep.providers { out_ln("  ${provider.name} · ${provider.status}") }
         tell_news()
         return 0u8
@@ -283,7 +311,7 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Host, ui.WindowHost, ui.deskt
             update_now()?
         } else if cmd == "setup" {
             set_up(|step| { let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str("\r$step ")) })?
-            "Crimson has everything it needs."
+            if linux_arm() { "Setup complete. $ARM_3D" } else { "Crimson has everything it needs." }
         } else if cmd == "init" {
             if args.len() < 2 {
                 fail crimson_err("usage", "usage: crimson init <name> [--id ID] [--brief TEXT] [--aspect 16:9|9:16|1:1|4:5|3:2|21:9] [--size 4k|WxH] [--fps 30]")
@@ -490,7 +518,8 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Host, ui.WindowHost, ui.deskt
                     log
                 } else if sub == "import" {
                     clip.track = flag_val(args, "--track", "")
-                    clip.path = try { std.sys.Fs.resolve(flag_val(args, "--file", ""))? } catch { std.sys.IoError { .. } => fail crimson_err("not_found", "--file not found") }
+                    clip.path = real_path(flag_val(args, "--file", ""))
+                    if clip.path.is_empty() { fail crimson_err("not_found", "--file not found") }
                     let volume: Option<u64> = if flag_val(args, "--volume", "").is_empty() { .None } else { .Some(flag_u64(args, "--volume", 100)) }
                     let saved = add_audio_file(root, move p, move clip, volume)?
                     "Added ${saved.audio_clips[saved.audio_clips.len() - 1].name} to the ${saved.audio_clips[saved.audio_clips.len() - 1].track} track"
@@ -643,7 +672,7 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Host, ui.WindowHost, ui.deskt
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Live, ui.desktop.CredentialHost.Live, Av } {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Live, ui.desktop.CredentialHost.Live, Av, Port } {
         let args = std.os.args()
         run_cli(args)
     }

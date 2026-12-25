@@ -1,0 +1,474 @@
+namespace dxd_crimson
+
+// The box a prompt is typed into on Linux and Windows. The toolkit only edits single lines, and the Mac
+// lays Apple's own text view over the spot. The text itself stays in the project; a Pen is the rest.
+
+/// Lines are this far apart.
+priv const PEN_LINE: f32 = 18.0
+const BLINK: u64 = 530_000_000
+
+/// One line on screen: text[from..to]. The next one starts at `next`.
+@derive(Eq, Copy)
+pub struct Row { pub from: u64, pub to: u64, pub next: u64 }
+
+/// What Undo goes back to.
+pub struct Before { pub text: str, pub anchor: u64, pub caret: u64 }
+
+pub struct Pen {
+    /// The prompt it writes in (`box_key`).
+    pub key: str = "",
+    /// What it left there. Anything else has come from outside.
+    pub text: str = "",
+    /// The selection, in bytes. The caret is the end that moves.
+    pub anchor: u64 = 0,
+    pub caret: u64 = 0,
+    /// Where Up and Down aim, in points; negative when that is where the caret is.
+    pub goal: f32 = -1.0,
+    /// How far the text is scrolled.
+    pub top: f32 = 0.0,
+    /// What an input method has on its way. It shows at the caret, with a caret of its own.
+    pub marked: str = "",
+    pub marked_at: u64 = 0,
+    /// Clicks of a press that is still down, and what it took: a drag goes on by letters, words or paragraphs.
+    pub clicks: u32 = 0,
+    pub took_from: u64 = 0,
+    pub took_to: u64 = 0,
+    pub undo: Vec<Before> = [],
+    pub redo: Vec<Before> = [],
+    /// The last change typed a letter (1) or erased one (2), and another one belongs to the same step.
+    pub run: u8 = 0,
+    pub shows: bool = true,
+    /// When the caret blinks next.
+    pub blink_at: u64 = 0,
+}
+
+pub fn blank_pen() -> Pen { Pen {} }
+
+priv fn Pen.lo(p: Pen) -> u64 { if p.caret < p.anchor { p.caret } else { p.anchor } }
+priv fn Pen.hi(p: Pen) -> u64 { if p.caret < p.anchor { p.anchor } else { p.caret } }
+
+/// The text as it shows, and where the caret is in it.
+priv fn Pen.shown(p: Pen, text: str) -> (str, u64) {
+    let at = ui.edit_snap(std.bytes.of_str(text), 0, text.len(), p.caret)
+    if p.marked.is_empty() { return (text.clone(), at) }
+    ("${text[0..at]}${p.marked}${text[at..]}", at + std.num.min(p.marked_at, p.marked.len()))
+}
+
+/// Breaks text into lines that fit. Spaces hang over the end, and a word that is too long is cut.
+pub fn rows_of(text: str, width: f32, measure: |[u8]| -> f32) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    let from = 0u64
+    let cut = 0u64
+    let i = 0u64
+    let x: f32 = 0.0
+    while i < text.len() {
+        let next = std.text.next_grapheme(text, i)
+        if text.byte(i) == 10u8 || text.byte(i) == 13u8 {
+            rows.push(Row { from, to: i, next })
+            from = next
+            cut = next
+            i = next
+            x = 0.0
+            continue
+        }
+        let w = measure(std.bytes.of_str(text)[i..next])
+        if text.byte(i) == 32u8 {
+            cut = next
+        } else if x + w > width && i > from {
+            if cut == from { cut = i }
+            rows.push(Row { from, to: cut, next: cut })
+            from = cut
+            i = cut
+            x = 0.0
+            continue
+        }
+        x += w
+        i = next
+    }
+    rows.push(Row { from, to: text.len(), next: text.len() })
+    rows
+}
+
+/// The line a place is on. Where a paragraph was wrapped, that is the lower one.
+priv fn row_at(rows: Vec<Row>, at: u64) -> u64 {
+    let r = rows.len() - 1
+    while r > 0 && rows[r].from > at { r -= 1 }
+    r
+}
+
+/// The last place of a line. Behind the space a line was wrapped at, the next one has begun.
+priv fn row_end(text: str, row: Row) -> u64 {
+    if row.next == row.to && row.to < text.len() && row.to > row.from { std.text.prev_grapheme(text, row.to) } else { row.to }
+}
+
+/// The place in a line that is closest to x.
+priv fn place_in(text: str, row: Row, x: f32, measure: |[u8]| -> f32) -> u64 {
+    let end = row_end(text, row)
+    let left: f32 = 0.0
+    let i = row.from
+    while i < end {
+        let next = std.text.next_grapheme(text, i)
+        // Letters side by side are not as wide as alone, so this takes the whole beginning of the line.
+        let right = measure(std.bytes.of_str(text)[row.from..next])
+        if x < (left + right) / 2.0 { return i }
+        left = right
+        i = next
+    }
+    end
+}
+
+/// What a click with this many clicks takes: a place, a word, a paragraph.
+priv fn unit_at(text: str, at: u64, clicks: u32) -> (u64, u64) {
+    if clicks < 2 { return (at, at) }
+    let bytes = std.bytes.of_str(text)
+    if clicks == 2 { return ui.edit_run(bytes, 0, text.len(), at) }
+    let from = at
+    let to = at
+    while from > 0 && text.byte(from - 1) != 10u8 { from -= 1 }
+    while to < text.len() && text.byte(to) != 10u8 { to += 1 }
+    (from, to)
+}
+
+/// Pasted text without what a prompt has no use for.
+pub fn plain_text(text: str) -> str {
+    let out = ""
+    for c in text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ").chars() {
+        if c == 10u32 || (c >= 32u32 && c != 127u32) { out.push_char(std.text.Char(c)) }
+    }
+    out
+}
+
+/// The caret stays where it is, but the next letter begins a new step for Undo.
+priv fn put_caret(mut p: Pen, at: u64, extend: bool) {
+    p.caret = at
+    if !extend { p.anchor = at }
+    p.goal = -1.0
+    p.run = 0
+}
+
+/// Replaces a part of the prompt. `run` is what the change continues, if the last one was the same.
+priv fn rewrite(mut s: Studio, field: Field, from: u64, to: u64, put: str, run: u8) {
+    let text = s.written(field)
+    let now = "${text[0..from]}$put${text[to..]}"
+    if now == text { return }
+    let old = Before { text: text.clone(), anchor: s.pen.anchor, caret: s.pen.caret }
+    set_field(mut s, field, now)
+    // The Director is at work, and the prompt stays as it is.
+    if s.written(field) != now { return }
+    // One step of Undo is a word with the space behind it.
+    let new_word = run == 1 && put != " " && from > 0 && text.byte(from - 1) == 32u8
+    if run == 0 || s.pen.run != run || new_word { s.pen.undo.push(old) }
+    if s.pen.undo.len() > 100 { let _ = try s.pen.undo.remove(0) }
+    s.pen.redo = []
+    put_caret(mut s.pen, from + put.len(), false)
+    s.pen.run = run
+    s.pen.text = now
+}
+
+/// Puts back what was there before the last change (or after it).
+priv fn step_back(mut s: Studio, field: Field, redo: bool) {
+    let step = if redo { s.pen.redo.try_pop() } else { s.pen.undo.try_pop() }
+    let .Some(b) = step else { return }
+    let old = Before { text: s.written(field), anchor: s.pen.anchor, caret: s.pen.caret }
+    set_field(mut s, field, b.text)
+    if redo { s.pen.undo.push(old) } else { s.pen.redo.push(old) }
+    s.pen.text = s.written(field)
+    s.pen.anchor = b.anchor
+    s.pen.caret = b.caret
+    s.pen.goal = -1.0
+    s.pen.run = 0
+}
+
+/// Without a window every letter is as wide as the next one.
+priv fn width_of(host: u64, text: [u8]) -> f32 needs { ui.WindowHost } {
+    if host == 0 { return text.len().to_f32() * 7.0 }
+    ui.WindowHost.measure_text(host, text, PROMPT_PT, own_face(ui.FACE_REGULAR).to_u64(), [])
+}
+
+/// Whether a box is interested. What it leaves goes on to the panel around it and to the shortcuts.
+pub fn pen_takes(s: Studio, field: Field, overflow: f32, ev: ui.InputEvent) -> bool {
+    let on = s.writing == .Some(field)
+    match ev.kind {
+        .Down { button: .Left, .. } | .Text { .. } | .Composing { .. } | .Focus | .Blur => true,
+        .Move | .Up { .. } | .Cancel => on && s.pen.clicks > 0,
+        .Wheel { dy, .. } => on && ((dy < 0.0 && s.pen.top > 0.0) || (dy > 0.0 && s.pen.top < overflow)),
+        .Key { key, .. } => !(ui.edit_key(key, ev.mods) is .Pass) || (key is .Enter | .Space | .Up | .Down | .PageUp | .PageDown),
+        _ => false,
+    }
+}
+
+/// Something happened to the box of a prompt.
+pub fn on_pen(mut s: Studio, field: Field, ev: ui.InputEvent) needs { ui.WindowHost } {
+    if ev.kind is .Blur {
+        if s.writing == .Some(field) { s.writing = .None }
+        s.pen = blank_pen()
+        return
+    }
+    s.writing = .Some(field)
+    let key = s.box_key()
+    let text = s.written(field)
+    if s.pen.key != key || s.pen.text != text {
+        // A new box, or a preset or the Director has written into this one.
+        s.pen = Pen { key, text: text.clone(), anchor: text.len(), caret: text.len(), clicks: s.pen.clicks }
+    }
+    s.pen.shows = true
+    s.pen.blink_at = s.now + BLINK
+    // The click that opened it comes next, and means the text where it is now.
+    if ev.kind is .Focus { return }
+    let host = s.host
+    let width = ev.rect.w - 2.0 * PROMPT_PAD_X
+    let room = ev.rect.h - 2.0 * PROMPT_PAD_Y
+    let rows = rows_of(text, width, |t| width_of(host, t))
+    let end = text.len()
+    let bytes = std.bytes.of_str(text)
+    match ev.kind {
+        .Down { clicks, .. } => {
+            let line = std.f32.clamp((ev.y - PROMPT_PAD_Y + s.pen.top) / PEN_LINE, 0.0, (rows.len() - 1).to_f32()).to_u64()
+            let at = place_in(text, rows[line], ev.x - PROMPT_PAD_X, |t| width_of(host, t))
+            s.pen.marked = ""
+            s.pen.clicks = clicks
+            let (from, to) = if ev.mods.shift { (s.pen.anchor, s.pen.anchor) } else { unit_at(text, at, clicks) }
+            s.pen.took_from = from
+            s.pen.took_to = to
+            put_caret(mut s.pen, if ev.mods.shift { at } else { from }, ev.mods.shift)
+            if !ev.mods.shift { s.pen.caret = to }
+        },
+        .Move => {
+            let y = std.f32.max(0.0, ev.y - PROMPT_PAD_Y + s.pen.top)
+            let line = std.f32.min(y / PEN_LINE, (rows.len() - 1).to_f32()).to_u64()
+            let (from, to) = unit_at(text, place_in(text, rows[line], ev.x - PROMPT_PAD_X, |t| width_of(host, t)), s.pen.clicks)
+            let back = from < s.pen.took_from
+            s.pen.anchor = if back { s.pen.took_to } else { s.pen.took_from }
+            s.pen.caret = if back { from } else { std.num.max(to, s.pen.took_to) }
+        },
+        .Up { .. } | .Cancel => { s.pen.clicks = 0 },
+        .Wheel { dy, precise, .. } => {
+            let most = std.f32.max(0.0, rows.len().to_f32() * PEN_LINE - room)
+            s.pen.top = std.f32.clamp(s.pen.top + (if precise { dy } else { dy * 0.6 }), 0.0, most)
+            return
+        },
+        .Composing { text: marked, caret } => {
+            if s.pen.lo() != s.pen.hi() { rewrite(mut s, field, s.pen.lo(), s.pen.hi(), "", 0) }
+            s.pen.marked = marked.clone()
+            s.pen.marked_at = caret
+        },
+        .Text { text: put } => {
+            s.pen.marked = ""
+            rewrite(mut s, field, s.pen.lo(), s.pen.hi(), plain_text(put), if s.pen.lo() == s.pen.hi() { 1 } else { 0 })
+        },
+        .Key { key, .. } => match ui.edit_key(key, ev.mods) {
+            .Move { unit, right, extend } => {
+                let row = rows[row_at(rows, s.pen.caret)]
+                let at = if unit is .Line {
+                    if ev.mods.cmd { if right { end } else { 0 } } else if right { row_end(text, row) } else { row.from }
+                } else if unit is .Grapheme && !extend && s.pen.lo() != s.pen.hi() {
+                    if right { s.pen.hi() } else { s.pen.lo() }
+                } else { ui.edit_step(bytes, 0, end, s.pen.caret, right, unit) }
+                put_caret(mut s.pen, at, extend)
+            },
+            .Delete { unit, right } => {
+                if s.pen.lo() != s.pen.hi() { rewrite(mut s, field, s.pen.lo(), s.pen.hi(), "", 0) }
+                else {
+                    let to = ui.edit_step(bytes, 0, end, s.pen.caret, right, unit)
+                    rewrite(mut s, field, std.num.min(to, s.pen.caret), std.num.max(to, s.pen.caret), "", if unit is .Grapheme { 2 } else { 0 })
+                }
+            },
+            .SelectAll => { put_caret(mut s.pen, 0, false); s.pen.caret = end },
+            .Copy | .Cut => if s.pen.lo() != s.pen.hi() {
+                let kept = ui.engine.host_clipboard_write(host, text[s.pen.lo()..s.pen.hi()].clone())
+                if kept && ui.edit_key(key, ev.mods) is .Cut { rewrite(mut s, field, s.pen.lo(), s.pen.hi(), "", 0) }
+            },
+            .Paste => if ui.engine.host_clipboard_read(host) is .Some(got) { rewrite(mut s, field, s.pen.lo(), s.pen.hi(), plain_text(got), 0) },
+            .Undo => step_back(mut s, field, false),
+            .Redo => step_back(mut s, field, true),
+            .Pass => match key {
+                .Enter => rewrite(mut s, field, s.pen.lo(), s.pen.hi(), "\n", 0),
+                .Space => rewrite(mut s, field, s.pen.lo(), s.pen.hi(), " ", if s.pen.lo() == s.pen.hi() { 1 } else { 0 }),
+                .Up | .Down | .PageUp | .PageDown => {
+                    let r = row_at(rows, s.pen.caret)
+                    let goal = if s.pen.goal >= 0.0 { s.pen.goal } else { width_of(host, bytes[rows[r].from..s.pen.caret]) }
+                    let by = if key is .Up | .Down { 1u64 } else { std.f32.max(1.0, room / PEN_LINE - 1.0).to_u64() }
+                    let at = if key is .Up | .PageUp {
+                        if r == 0 { 0 } else { place_in(text, rows[r - std.num.min(r, by)], goal, |t| width_of(host, t)) }
+                    } else if r + 1 == rows.len() { end } else { place_in(text, rows[std.num.min(r + by, rows.len() - 1)], goal, |t| width_of(host, t)) }
+                    put_caret(mut s.pen, at, ev.mods.shift)
+                    s.pen.goal = goal
+                },
+                _ => {},
+            },
+        },
+        _ => {},
+    }
+    // The caret stays in sight.
+    let (shown, at) = s.pen.shown(s.written(field))
+    let rows = rows_of(shown, width, |t| width_of(host, t))
+    let y = row_at(rows, at).to_f32() * PEN_LINE
+    s.pen.top = std.f32.clamp(s.pen.top, y + PEN_LINE - room, y)
+    s.pen.top = std.f32.clamp(s.pen.top, 0.0, std.f32.max(0.0, rows.len().to_f32() * PEN_LINE - room))
+}
+
+/// Draws a prompt and takes what is typed and clicked in it.
+pub fn pen_box(s: Studio, mut v: ui.View<StudioMsg>, field: Field, w: f32, h: f32) {
+    let on = s.writing == .Some(field)
+    let font = ui.Font.sized(PROMPT_PT, own_face(ui.FACE_REGULAR))
+    let width = w - 2.0 * PROMPT_PAD_X
+    let words = s.written(field)
+    let (text, at) = if on { s.pen.shown(words) } else { (words.clone(), 0u64) }
+    let empty = text.is_empty()
+    let hint = s.hint(field)
+    let seen = if empty { hint } else { text }
+    let rows = rows_of(seen, width, |t| v.measure_bytes(t, font))
+    let top = if on && !empty { s.pen.top } else { 0.0 }
+    let room = h - 2.0 * PROMPT_PAD_Y
+    let overflow = std.f32.max(0.0, rows.len().to_f32() * PEN_LINE - room)
+    let st = v.style(ui.Style {
+        bg: .Some(rgb(WELL)), border_w: 1.0, border: .Some(rgb(if on { CRIMSON } else { LINE })), hover_border: .Some(rgb(if on { CRIMSON } else { HOVER })),
+        radius: 4.0, clip_children: true, pad: ui.Insets.xy(PROMPT_PAD_X, PROMPT_PAD_Y),
+    })
+    v.col("$field", ui.Box { h: pt(h), style: st }) { mut v =>
+        v.describe(0u8, words)
+        for r in 0..rows.len() {
+            let row = rows[r]
+            let y = r.to_f32() * PEN_LINE - top
+            if y + PEN_LINE < -PROMPT_PAD_Y || y > h { continue }
+            let line = ui.Rect { x: PROMPT_PAD_X, y: PROMPT_PAD_Y + y, w: width + 40.0, h: PEN_LINE }
+            // What is selected, or underlined because an input method still works on it.
+            let marked = on && !s.pen.marked.is_empty()
+            let from = if marked { at - std.num.min(s.pen.marked_at, s.pen.marked.len()) } else { s.pen.lo() }
+            let to = if marked { from + s.pen.marked.len() } else { s.pen.hi() }
+            if on && !empty && from < to && from < row.next && to > row.from || on && from < to && row.next == row.to && from <= row.from && to > row.from {
+                let x0 = if from > row.from { v.measure_text(seen[row.from..from], font) } else { 0.0 }
+                // A selected line break is a little space behind the line.
+                let x1 = if to > row.to { v.measure_text(seen[row.from..row.to], font) + 5.0 } else { v.measure_text(seen[row.from..to], font) }
+                let bar = if marked { ui.Rect { x: line.x + x0, y: line.y + PEN_LINE - 2.0, w: x1 - x0, h: 1.0 } } else { ui.Rect { x: line.x + x0, y: line.y, w: x1 - x0, h: PEN_LINE } }
+                let _ = v.paint_rect(ui.PaintRect { at: bar, fill: if marked { rgb(TEXT) } else { ui.Color.from_rgb(CRIMSON, 0.4) } })
+            }
+        }
+        for r in 0..rows.len() {
+            let row = rows[r]
+            let y = r.to_f32() * PEN_LINE - top
+            if y + PEN_LINE < -PROMPT_PAD_Y || y > h { continue }
+            let _ = v.paint_text(seen[row.from..row.to].clone(), ui.PaintText {
+                at: ui.Rect { x: PROMPT_PAD_X, y: PROMPT_PAD_Y + y, w: width + 40.0, h: PEN_LINE }, color: rgb(if empty { FAINT } else { TEXT }), font,
+            })
+        }
+        if on {
+            let r = row_at(rows, at)
+            let y = if empty { 0.0 } else { r.to_f32() * PEN_LINE - top }
+            let x = if empty { 0.0 } else { v.measure_text(seen[rows[r].from..at], font) }
+            if y > -PEN_LINE && y < h {
+                v.spacer("down", pt(1.0), pt(y))
+                v.row("line", ui.Box { h: pt(PEN_LINE) }) { mut v =>
+                    v.spacer("over", pt(x), pt(1.0))
+                    let ink = v.style(ui.Style { bg: .Some(if s.pen.shows { rgb(CRIMSON) } else { ui.Color.clear() }) })
+                    v.col("caret", ui.Box { w: pt(1.5), h: pt(PEN_LINE - 1.0), style: ink }) { mut v => v.decorative() }
+                }
+            }
+        }
+    }
+    v.on_input(|move e: ui.InputEvent| -> ui.Reply<StudioMsg> {
+        if field is .Talk && e.kind is .Key { key: .Enter, repeat: false } && !e.mods.shift && !e.mods.opt { return .Send(StudioMsg.Talk) }
+        // Done writing.
+        if e.kind is .Key { key: .Escape | .Tab, .. } || (e.kind is .Key { key: .Enter, .. } && e.mods.cmd) { return .Send(StudioMsg.Do(.Leave)) }
+        if pen_takes(s, field, overflow, e) { .Send(StudioMsg.Pen { field, ev: move e }) } else { .Pass }
+    })
+}
+
+/// Outside the Mac nothing lies over the window that would tell the system about the text in it: the shape
+/// of the mouse pointer, and where an input method opens its list.
+pub fn sync_pen(mut s: Studio, mut sh: ui.Window, scene: ui.Scene<StudioMsg>) needs { ui.WindowHost } {
+    let caret: Option<ui.Rect> = if s.writing is .Some(f) { scene.rect_of(prompt_id(f).child("line").child("caret")) } else { .None }
+    if caret != s.ime {
+        s.ime = caret
+        let _ = sh.set_ime_cursor(if caret is .Some(r) { ui.ImeCursor.at(r, 0u32, 0u32) } else { sh.core.ime_cursor })
+    }
+    let over = if scene.eph.input_hover is .Some(t) { [Field.Talk, Field.Prompt, Field.Brief, Field.Ask, Field.Pitch, Field.Looks, Field.Dialogue].any(|f| t.owner.key == prompt_id(f).bits) } else { false }
+    let _ = sh.set_cursor(if over || s.pen.clicks > 0 { .Text } else { s.cursor })
+}
+
+priv fn seven(text: [u8]) -> f32 { text.len().to_f32() * 7.0 }
+
+test "a prompt breaks into lines, and a click finds its letter" {
+    let rows = rows_of("one two three\n\nfour", 60.0, seven)
+    // Eight letters fit. The spaces hang over.
+    assert rows == [Row { from: 0, to: 8, next: 8 }, Row { from: 8, to: 13, next: 14 }, Row { from: 14, to: 14, next: 15 }, Row { from: 15, to: 19, next: 19 }]
+    assert rows_of("", 60.0, seven) == [Row { from: 0, to: 0, next: 0 }]
+    assert rows_of("a\n", 60.0, seven).len() == 2
+    // A word without an end is cut.
+    assert rows_of("abcdefghijklmnopqrst", 60.0, seven).len() == 3
+    let text = "one two three\n\nfour"
+    assert place_in(text, rows[0], 0.0, seven) == 0 && place_in(text, rows[0], 10.0, seven) == 1 && place_in(text, rows[0], 900.0, seven) == 7
+    assert place_in(text, rows[1], 900.0, seven) == 13 && place_in(text, rows[2], 900.0, seven) == 14
+    assert row_at(rows, 8) == 1 && row_at(rows, 14) == 2 && row_at(rows, 19) == 3
+    assert plain_text("a\tb\r\nc\u{0007}\u{00e9}") == "a    b\nc\u{00e9}"
+}
+
+priv fn happen(mut s: Studio, move kind: ui.InputKind, mods: ui.Mods, x: f32, y: f32) needs { ui.WindowHost } {
+    on_pen(mut s, .Pitch, ui.InputEvent { kind: move kind, x, y, rect: ui.Rect { x: 0.0, y: 0.0, w: 520.0, h: 104.0 }, mods, time_ns: 0 })
+}
+priv fn key(mut s: Studio, key: ui.KeyIn, mods: ui.Mods) needs { ui.WindowHost } { happen(mut s, .Key { key, repeat: false }, mods, 0.0, 0.0) }
+priv fn write(mut s: Studio, text: str) needs { ui.WindowHost } { for i in 0..text.len() { happen(mut s, .Text { text: text[i..i + 1].clone() }, ui.Mods {}, 0.0, 0.0) } }
+
+test "typing, selecting and undoing in a prompt" {
+    provide { ui.WindowHost } {
+        let s = new_studio("/nowhere", "/nowhere", Project { id: "e", name: "E", brief: "A teaser. ".repeat(60) })
+        // The first click means the text as it was before the box opened.
+        happen(mut s, .Focus, ui.Mods {}, 0.0, 0.0)
+        happen(mut s, .Down { button: .Left, clicks: 1 }, ui.Mods {}, PROMPT_PAD_X + 14.0, PROMPT_PAD_Y + 2.0)
+        assert s.writing == .Some(.Pitch) && s.pen.caret == 2 && s.pen.top == 0.0
+        happen(mut s, .Blur, ui.Mods {}, 0.0, 0.0)
+        s.p.brief = ""
+        let none = ui.Mods {}
+        let shift = ui.Mods { shift: true }
+        let ctrl = ui.Mods { cmd: true }
+        write(mut s, "Red")
+        key(mut s, .Space, none)
+        write(mut s, "drop")
+        key(mut s, .Enter, none)
+        write(mut s, "end")
+        assert s.p.brief == "Red drop\nend" && s.writing == .Some(.Pitch) && s.pen.caret == 12
+        // A word at a time.
+        key(mut s, .Char { ch: 122u32 }, ctrl)
+        assert s.p.brief == "Red drop\n"
+        key(mut s, .Char { ch: 122u32 }, ctrl)
+        key(mut s, .Char { ch: 122u32 }, ctrl)
+        assert s.p.brief == "Red "
+        key(mut s, .Char { ch: 122u32 }, ui.Mods { cmd: true, shift: true })
+        assert s.p.brief == "Red drop"
+        key(mut s, .Left, ui.Mods { opt: true, shift: true })
+        assert s.pen.lo() == 4 && s.pen.hi() == 8
+        write(mut s, "ink")
+        assert s.p.brief == "Red ink"
+        key(mut s, .Home, none)
+        key(mut s, .Right, shift)
+        key(mut s, .Delete, none)
+        assert s.p.brief == "ed ink"
+        // A double-click takes the word, and a drag goes on by words.
+        happen(mut s, .Down { button: .Left, clicks: 2 }, none, PROMPT_PAD_X + 1.0, PROMPT_PAD_Y + 2.0)
+        assert s.pen.lo() == 0 && s.pen.hi() == 2
+        happen(mut s, .Move, none, PROMPT_PAD_X + 30.0, PROMPT_PAD_Y + 2.0)
+        assert s.pen.lo() == 0 && s.pen.hi() == 6
+        happen(mut s, .Up { button: .Left }, none, 0.0, 0.0)
+        // Something still on its way in an input method is not part of the prompt.
+        happen(mut s, .Composing { text: "ni", caret: 2 }, none, 0.0, 0.0)
+        assert s.p.brief.is_empty() && s.pen.shown("") == ("ni", 2u64)
+        happen(mut s, .Text { text: "\u{4f60}" }, none, 0.0, 0.0)
+        assert s.p.brief == "\u{4f60}" && s.pen.marked.is_empty()
+        // A preset writes into the box.
+        set_field(mut s, .Pitch, "A teaser. ".repeat(60))
+        key(mut s, .End, none)
+        assert s.pen.undo.is_empty() && s.pen.caret == s.p.brief.len() && s.pen.top > 0.0
+        key(mut s, .Home, ctrl)
+        assert s.pen.caret == 0 && s.pen.top == 0.0
+        key(mut s, .Down, none)
+        key(mut s, .Down, none)
+        let two = s.pen.caret
+        key(mut s, .Up, none)
+        key(mut s, .Up, none)
+        assert two > 100 && s.pen.caret == 0
+        happen(mut s, .Wheel { dx: 0.0, dy: 30.0, precise: true }, none, 0.0, 0.0)
+        assert s.pen.top == 30.0 && s.pen.caret == 0
+        happen(mut s, .Blur, none, 0.0, 0.0)
+        assert s.writing.is_none()
+    }
+}

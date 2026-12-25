@@ -4,6 +4,8 @@ Clips sit in one row and close up by themselves. Voices, music and effects have 
 
 ## The timeline
 
+Use Ctrl for Command (⌘) and Alt for Option on Windows and Linux. Right-click a clip to see its shortcuts. In a narrow window, **Inspect** opens the settings beside the selection.
+
 - **Several clips at once.** Command-click adds a clip, Shift-click everything up to it, and a frame drawn over empty space selects what it touches. Then drag, copy or delete them together.
 - **Trim.** Drag an edge, or press **Q** and **W** to cut the start or the end at the playhead. **S** splits.
 - **Copies.** Hold Option and drag. ⌘C, ⌘X, ⌘V and ⌘D work, too.
@@ -23,7 +25,7 @@ Clips sit in one row and close up by themselves. Voices, music and effects have 
 
 ## Cut the words
 
-Open **Words** and Crimson writes down what is said in your footage and voiceovers. That happens on your Mac, costs nothing, and needs macOS 26.
+Open **Words** and Crimson writes down what is said in your footage and voiceovers. Transcription runs on your computer for free. On macOS 26 or later, Crimson asks Apple Speech first. Windows, Linux and Macs without an available Apple language model use local Whisper. It downloads the speech model once. Your footage stays on your computer.
 
 Select words as in any text and press Delete: they are gone from the video. **Remove ums** and **Shorten pauses** clean up a whole interview. **Add captions** puts the words on the picture, each one lit as it is said. The music goes on under your cuts.
 

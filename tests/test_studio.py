@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run after building Crimson with python3 tests/test_studio.py on macOS.
+"""Run after building Crimson with python3 tests/test_studio.py.
 
 Exercise the command line and the loopback Web Studio API with synthetic media.
 Set CRIMSON_BIN to test a packaged build. Requires FFmpeg with libx264.
@@ -118,6 +118,7 @@ def verify(tmp):
     home, repo = tmp / "Fixture.crimson", tmp / "resources"
     env = {"HOME": str(tmp), "PATH": os.environ["PATH"], "TMPDIR": str(tmp),
            "CRIMSON_ROOT": str(repo), "CRIMSON_HOME": str(home)}
+    env.update({name: os.environ[name] for name in ("SYSTEMROOT", "TEMP", "USERPROFILE", "LOCALAPPDATA") if name in os.environ})  # Windows
     shutil.copytree(ROOT / "web", repo / "web")
     size = f"{WIDTH}x{HEIGHT}"
     run(env, BINARY, "init", "Test reel", "--id", "reel", "--size", size, "--fps", "30")
@@ -136,7 +137,7 @@ def verify(tmp):
             _, script = request("GET", "/" + resource, raw=True)
             assert script == (repo / "web" / resource).read_bytes()
         data = request("GET", BASE)["project"]
-        data["shots"] = [{"id": "noise", "kind": "media", "name": "Grain", "video_path": str(footage),
+        data["shots"] = [{"id": "noise", "kind": "media", "name": "Grain", "video_path": footage.as_posix(),
                           "duration_ms": 200, "status": "ready"}]
         updated = request("PUT", BASE, data)
         assert updated["timeline"]["total_frames"] == FRAMES
@@ -145,7 +146,7 @@ def verify(tmp):
         upload = request("POST", BASE + "/motion-image", {"png": base64.b64encode(red).decode()})
         logo = Path(upload["path"])
         assert logo.parent == project / "assets" and logo.read_bytes() == red
-        layers = [{"id": "logo", "type": "image", "path": str(logo), "x": 50, "y": 50, "width": 15, "height": 15,
+        layers = [{"id": "logo", "type": "image", "path": logo.as_posix(), "x": 50, "y": 50, "width": 15, "height": 15,
                    "start_ms": 0, "duration_ms": 200}]
         motion = {"fit": "fill", "keyframes": [{"property": "scale", "time": 0, "value": 100, "easing": "easeInOut"},
                                               {"property": "scale", "time": 200, "value": 110}]}
@@ -163,7 +164,7 @@ def verify(tmp):
         run(env, BINARY, "motion", "reel", "--file", patch)
         saved = request("GET", BASE)["project"]
         assert saved["layers"] == layers and saved["shots"][0]["motion"] == motion
-        assert saved["shots"][0]["video_path"] == str(footage)
+        assert saved["shots"][0]["video_path"] == footage.as_posix()
         assert json.loads(manifest.read_text())["layers"][0]["path"] == "assets/" + logo.name
 
         deliveries = [{"codec": "prores422hq"}, {"codec": "png"}]

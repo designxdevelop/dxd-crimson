@@ -394,7 +394,7 @@
     const keys = missing.map(id => envNames[id] || vendors[id]);
     text('keyHint', data.native ? (missing.length ? 'Set up in Settings · ' + missing.map(id => vendors[id]).join(', ') :
       'Manage keys in Settings. A refresh lists models without sending your project.') :
-      'Manage keys in Mac Settings' + (keys.length ? ' or configure ' + keys.join(', ') : '') + '.');
+      'Manage keys in Crimson Settings' + (keys.length ? ' or configure ' + keys.join(', ') : '') + '.');
     text('kitReason', kitMessage || 'Choose a kit as a starting point, then change any model.');
     validateMix();
   }
@@ -617,7 +617,7 @@
     });
     $('kitName').onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); $('storeKit').click(); } };
     renderModels();
-    // Opening model choices on this Mac refreshes only the linked Zen catalog.
+    // Opening model choices refreshes only the linked Zen catalog.
     if (data.native && linked('zen')) discover(true);
   }
   function open(payload) {
@@ -708,6 +708,7 @@
     }
     if (event.key === 'Enter' && event.target === $('presetName')) $('store').click();
   });
+  if (!navigator.platform.startsWith('Mac')) $('reveal').textContent = navigator.platform.startsWith('Win') ? 'Show in Explorer' : 'Show in folder';
   window.addEventListener('resize', () => { if (canvas || output) update(); });
   window.CrimsonOutput = { open, onModels, onCopy: (message, error) => {
     $('copyExports').disabled = false;
