@@ -1,0 +1,88 @@
+namespace dxd_crimson
+
+// A server on this computer plays OpenAI: no key, no network.
+
+/// Answers one caller after the other. Each hears a greeting, the answer to its settings, then its `script`. Returns what
+/// they all said.
+priv fn play_openai(listener: std.os.Fd, scripts: Vec<Vec<str>>, until: u64) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let said: Vec<str> = []
+    for script in scripts {
+        let _: Option<()> = try {
+            let line = http.Socket.from_fd(std.sys.Net.accept(listener)?)?
+            defer line.close_before(until)
+            let key = ""
+            loop {
+                let .Some(head) = line.read_line_str(4096, until)? else { break }
+                if head.is_empty() { break }
+                if head.starts_with("Sec-WebSocket-Key: ") { key = head[19..head.len()].clone() }
+                else if head.starts_with("GET ") || head.starts_with("Authorization: ") { said.push(head) }
+            }
+            line.write_all(std.bytes.of_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${http.websocket_accept_key(key)}\r\n\r\n"), until)?
+            let got = std.bytes.Bytes.new()
+            let turns: Vec<(Vec<str>, u64)> = [(["{\"type\":\"session.created\"}"], 1), (["{\"type\":\"session.updated\"}"], 2), (script.clone(), 0)]
+            for (events, wanted) in turns {
+                let answers = wanted
+                for e in events { line.write_all(http.ws_encode_frame(true, 1, std.bytes.of_str(e), .None).view_of(), until)? }
+                while answers > 0 {
+                    match http.ws_decode_frame(got.view_of(), 65536) {
+                        .Frame { frame, consumed } => {
+                            said.push(std.text.from_utf8_lossy(frame.payload.view_of()))
+                            got.consume(consumed)
+                            answers -= 1
+                        },
+                        _ => {
+                            let part = std.bytes.Bytes.new()
+                            if line.read(mut part, 4096, until)? == 0 { break }
+                            got.push_bytes(part.view_of())
+                        },
+                    }
+                }
+            }
+        }
+    }
+    said
+}
+
+test "a voiceover is recorded whole or not at all, and errors keep the server's words to themselves" {
+    provide { std.sys.Host, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let path = "${temp_dir()}/crimson-take-${std.sys.Process.pid()}-${now_ms()}.wav"
+        defer remove_if_exists(path)
+        let delta = "{\"type\":\"response.output_audio.delta\",\"delta\":\"AQIDBA==\"}"
+        let done = "{\"type\":\"response.done\",\"response\":{\"status\":\"completed\"}}"
+        // Longer than a frame may be by default.
+        let long = "{\"type\":\"response.output_audio.delta\",\"delta\":\"${"AAAA".repeat(400_000)}\"}"
+        let cases: Vec<(Vec<str>, str)> = [
+            ([], TAKE_LOST),
+            (["{\"type\":"], TAKE_LOST),
+            ([done.clone()], TAKE_REFUSED),
+            ([delta.clone(), "{\"type\":\"response.done\",\"response\":{\"status\":\"incomplete\"}}"], TAKE_REFUSED),
+            (["{\"type\":\"response.output_audio.delta\",\"delta\":\"===\"}", done.clone()], TAKE_REFUSED),
+            (["{\"type\":\"error\",\"error\":{\"message\":\"must not escape\"}}"], TAKE_REFUSED),
+            (["{\"type\":\"error\",\"error\":{\"code\":\"insufficient_quota\"}}"], TAKE_LIMIT),
+            ([delta.clone(), long, delta.clone(), done.clone()], ""),
+        ]
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let until = std.sys.Clock.now() + 20_000_000_000
+        let r = VoiceRequest { model: "gpt-realtime-test", voice: "marin", style: "soft", text: "A test of “quoted” text.\nAnd a second line.", path: path.clone() }
+        let dial = http.WsDialConfig { allow_insecure: true, allow_private_ips: true, client: http.WsClientConfig { max_frame_bytes: 4_194_304 } }
+        let scripts = cases.map(|c| c.0.clone())
+        let said = scope {
+            let server = fork { play_openai(listener, scripts, until) }
+            for (_, expected) in cases {
+                let got = match (try take(r, "test-key", "ws://127.0.0.1:$port/v1/realtime?model=x", dial, until)) { .Ok(_) => "", .Err(e) => e.message }
+                assert got == expected
+                assert (std.sys.Fs.exists(path) ?? false) == expected.is_empty()
+            }
+            match std.tasks.Task.join(move server) { .Ok(all) => all, .Err { .. } => [] }
+        }
+        let last = said[said.len() - 5..said.len()]
+        assert last[0] == "GET /v1/realtime?model=x HTTP/1.1" && last[1] == "Authorization: Bearer test-key"
+        assert last[2].contains("\"voice\":\"marin\"") && last[2].contains("Read the user's entire script verbatim") && last[2].contains("when possible. soft\"")
+        assert last[3].contains(std.json.encode(r.text)) && last[4] == "{\"type\":\"response.create\"}"
+        let wav = std.sys.Fs.read(path)?
+        assert wav.len() == 44 + 1_200_008 && wav[0..4] == std.bytes.of_str("RIFF") && wav[44..48] == [1u8, 2, 3, 4]
+        assert wav[4] == 0xacu8 && wav[40] == 0x88u8 // both lengths, first byte
+    }
+}

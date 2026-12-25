@@ -5,7 +5,7 @@ description: Create, edit, render and deliver marketing videos and short films w
 
 # Crimson video
 
-Crimson keeps each video as a project: a `project.json` plus `assets/`, `renders/`, `exports/` and `logs/` under `.crimson/projects/<project_id>/` (or `$CRIMSON_HOME/projects/<project_id>/`). The app, the MCP tools, the CLI and the Web Studio all work on those same files. The Mac app keeps its projects in `~/Movies/Crimson/projects/`.
+Crimson keeps each video as a project: a `project.json` plus `assets/`, `renders/`, `exports/` and `logs/` under `.crimson/projects/<project_id>/` (or `$CRIMSON_HOME/projects/<project_id>/`). The app, the MCP tools, the CLI and the Web Studio all work on those same files. The installed app keeps its projects in `~/Movies/Crimson/projects/`, on Linux and Windows in `Crimson/projects/` in the videos folder.
 
 ## Usual order
 
@@ -100,7 +100,7 @@ Begin with something we believe and end somewhere that cannot be, or the other w
 **The cast** is everybody and everything that comes back: a person, a place or a thing with a `name`, a `look` in 25 to 50 words and, for whoever speaks, a `voice`. An animal that acts is a person. Crimson makes one picture of each when a shot first needs it, and makes every shot they are in with those pictures. `crimson_cast` changes them:
 
 - another `look` or `picture` marks exactly the shots they are in as out of date, a new name (`rename`) marks none
-- `picture` is an image on this Mac, such as the person's own dog, product or drawing. `none` drops it again
+- `picture` is an image on this computer, such as the person's own dog, product or drawing. `none` drops it again
 - `make` makes the picture now, or another take of it
 
 **Every shot is one camera setup.** The `prompt` says how near we are, who does what, the light, and what is heard. Name the cast in it and in `cast`, but do not describe them again.
@@ -288,5 +288,5 @@ Render the shots before you export. A shot with no render has no clip to link, s
 - Import a local SRT with `crimson captions ID --import FILE.srt`. Only use `crimson captions ID --transcribe` when the user authorizes paid transcription of the exported audio through Zen.
 - **Something is missing**: `crimson setup` gets Python, Chrome, Baku and Blender. The installed app does it by itself. Without a connection moving titles become still cards.
 - **A shot has `status: "error"`**: read its `last_error`, fix the cause, and render that shot again.
-- **Titles**: still ones are set with macOS CoreText (`bridges/title_card/render_card.js`), moving ones are filmed in Chrome (`bridges/web/scene.html`). For the name of a film, use a [cinematic title](#cinematic-titles). For a brand in 3D, use `baku_3d` (`title_monolith`) or `blender_3d` (`title_card`).
+- **Titles**: still ones are set with macOS CoreText (`bridges/title_card/render_card.js`) or by Crimson on Windows and Linux (`native/port/card.c`), moving ones are filmed in Chrome (`bridges/web/scene.html`). For the name of a film, use a [cinematic title](#cinematic-titles). For a brand in 3D, use `baku_3d` (`title_monolith`) or `blender_3d` (`title_card`).
 - **A Baku error**: it returns `code`, `message` and `fix_hint`. Apply the hint before you change anything else.

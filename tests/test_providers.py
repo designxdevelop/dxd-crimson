@@ -1,10 +1,13 @@
 """Offline CLI smoke test. Run after building bin/crimson. No network or Keychain keys."""
 import json
+import os
 import subprocess
+import sys
+from stand_in import stand_in, isolated_home
 import tempfile
 from pathlib import Path
 
-CRIMSON = Path(__file__).resolve().parents[1] / "bin" / "crimson"
+CRIMSON = Path(os.environ.get("CRIMSON_BIN", Path(__file__).resolve().parents[1] / "bin" / "crimson")).resolve()
 PROVIDERS = {
     "openai": "OPENAI_API_KEY",
     "anthropic": "ANTHROPIC_API_KEY",
@@ -13,29 +16,24 @@ PROVIDERS = {
 }
 
 
+def director():
+    assert sys.argv[2:10] == ["run", "--standalone", "--agent", "director", "--model", "openai/gpt-6.3-astra", "--format", "json"]
+    assert "private direction" not in " ".join(sys.argv)
+    request = sys.stdin.read()
+    if "simulate failure" in request:
+        message = "synthetic-openai-credential"
+        print(message, file=sys.stderr)
+        print(json.dumps({"type": "error", "error": {"data": {"message": message}}}))
+    else:
+        assert "private direction" in request
+        print(json.dumps({"type": "text", "part": {"text": "Use a tighter opening."}}))
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="crimson provider test ") as tmp:
         home = Path(tmp)
-        stub = home / "opencode"
-        stub.write_text("""#!/bin/sh
-set -eu
-case "$*" in *"private direction"*) exit 2 ;; esac
-test "$1" = "run" && test "$2" = "--standalone"
-test "$3" = "--agent" && test "$4" = "director"
-test "$5" = "--model" && test "$6" = "openai/gpt-6.3-astra"
-test "$7" = "--format" && test "$8" = "json"
-request="$(cat)"
-case "$request" in
-  *"simulate failure"*)
-    echo "$OPENAI_API_KEY" >&2
-    printf '{"type":"error","error":{"data":{"message":"%s"}}}\\n' "$OPENAI_API_KEY"
-    ;;
-  *"private direction"*) echo '{"type":"text","part":{"text":"Use a tighter opening."}}' ;;
-  *) exit 3 ;;
-esac
-""")
-        stub.chmod(0o700)
-        env = {"HOME": tmp, "CRIMSON_HOME": tmp, "OPENCODE_BIN": str(stub), "PATH": "/usr/bin:/bin"}
+        stub = stand_in(home, "opencode", __file__, "--director")
+        env = dict(isolated_home(home), OPENCODE_BIN=stub.as_posix())
         env.update({variable: f"synthetic-{name}-credential" for name, variable in PROVIDERS.items()})
 
         def crimson(*args, success=True):
@@ -124,4 +122,4 @@ esac
 
 
 if __name__ == "__main__":
-    main()
+    director() if sys.argv[1:2] == ["--director"] else main()

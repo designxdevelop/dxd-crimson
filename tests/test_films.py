@@ -8,14 +8,19 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
-import shlex
+from stand_in import EXE, clean_env, stand_in
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import traceback
 
 ROOT = Path(__file__).resolve().parents[1]
+PROGRAM = "bin/crimson" + EXE
+TOOLS = str(ROOT / "bridges/ffmpeg")
+if os.name != "nt":
+    TOOLS += ":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 KEYS = {"GEMINI_API_KEY": "synthetic-gemini-credential", "OPENAI_API_KEY": "sk-synthetic-openai-credential", "OPENCODE_API_KEY": "oc_synthetic_credential"}
 GOOGLE = "https://generativelanguage.googleapis.com/v1beta"
 ZEN = "https://opencode.ai/inference/google/v1beta/models/gemini-nano-banana-3:generateContent"
@@ -30,9 +35,21 @@ def mime(data):
     return "image/jpeg" if base64.b64decode(data)[:3] == b"\xff\xd8\xff" else "image/png"
 
 
+def note(log, call):
+    """A file for every call: when several programs add to one at the same time, Windows loses lines."""
+    log.mkdir(exist_ok=True)
+    (log / f"{time.time_ns()}-{os.getpid()}.json").write_text(json.dumps(call))
+
+
+def noted(log):
+    calls = [json.loads(path.read_text()) for path in sorted(log.glob("*.json"))]
+    shutil.rmtree(log, ignore_errors=True)
+    return calls
+
+
 def mock_curl(work, args):
     """Only the program under test calls this, with an empty environment. Every call is written down."""
-    os.environ["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+    os.environ["PATH"] = TOOLS
     lines = [line.split(" = ", 1) for line in sys.stdin.read().splitlines()]
     fields = {name: json.loads(value) for name, value in lines}
     url = args[args.index("--url") + 1] if "--url" in args else fields["url"]
@@ -72,8 +89,9 @@ def mock_curl(work, args):
             block = {"type": "video", "data": base64.b64encode(film.read_bytes()).decode()}
         elif call["kind"] == "music":
             call["prompt"] = body["input"]
-            ffmpeg("-f", "lavfi", "-i", "sine=220:d=40", work / "music.mp3")
-            block = {"type": "audio", "data": base64.b64encode((work / "music.mp3").read_bytes()).decode()}
+            # Every packaged encoder supports AAC. The mock needs only a duration.
+            ffmpeg("-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono:d=40", work / "bed.m4a")
+            block = {"type": "audio", "data": base64.b64encode((work / "bed.m4a").read_bytes()).decode()}
         else:
             call["prompt"] = body["input"] if isinstance(body["input"], str) else json.dumps(body["input"])
             block = {"type": "text", "text": (work / "answer.json").read_text()}
@@ -89,20 +107,18 @@ def mock_curl(work, args):
     if (work / "refuse").exists() and (work / "refuse").read_text() in call["kind"] + " " + call["prompt"]:
         status, answer = 400, {"error": {"message": "Refused by the double."}}
         call["refused"] = True
-    with (work / "calls.jsonl").open("a") as log:
-        log.write(json.dumps(call) + "\n")
+    note(work / "calls", call)
     sys.stdout.write(json.dumps(answer) + "\n" + str(status))
 
 
 def mock_baku(work, args):
     """Baku without a Blender. A list in trouble.json says what goes wrong next: [["render.frame", "INVALID_STATE"], …]"""
-    os.environ["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+    os.environ["PATH"] = TOOLS
     assert args[0] == "--session", args
     name, start, args = args[1], "--no-start" not in args, [a for a in args[2:] if a != "--no-start"]
     command, given = args[0], {k[2:]: v for k, v in zip(args[1::2], args[2::2])}
     scene, trouble = work / f"{name}.session", work / "trouble.json"
-    with (work / "baku.jsonl").open("a") as log:
-        log.write(json.dumps({"do": command, "session": name, **given}) + "\n")
+    note(work / "baku", {"do": command, "session": name, **given})
 
     def wrong(code, message="Something is wrong."):
         sys.stderr.write(json.dumps({"ok": False, "error": {"code": code, "message": message, "fix_hint": ""}}))
@@ -124,18 +140,24 @@ def mock_baku(work, args):
         if code == "DEATH":
             scene.unlink()
             wrong("CONNECTION_ERROR", "daemon closed the socket before responding")
+        if code == "NO_CARD":
+            scene.write_text(json.dumps({**json.loads(scene.read_text()), "card": False}))
+            wrong("INVALID_STATE", "No GPU backend could be initialised; the scene is still available on CPU")
         if code:
             wrong(code)
     if command == "session.reset":
-        scene.write_text(json.dumps(given))
+        scene.write_text(json.dumps({**given, "card": not scene.exists() or json.loads(scene.read_text())["card"]}))
     size = json.loads(scene.read_text())
+    if command == "session.info":
+        return sys.stdout.write(json.dumps({"gpu": {"enabled": size["card"]}}))
     if command.startswith("render."):
         assert "built" in size, "Rendered without a scene"
         picture = work / f"{size['width']}x{size['height']}.png"
         if not picture.exists():
             ffmpeg("-f", "lavfi", "-i", f"color=red:s={size['width']}x{size['height']}", "-frames:v", "1", picture)
     if command == "script.run":
-        assert Path(given["path"]).read_text().startswith("const PARAMS = ")
+        source = Path(given["path"]).read_text()
+        assert source.startswith("const PARAMS = ") and f'"card":{json.dumps(size["card"])}' in source, source[:900]
         scene.write_text(json.dumps({**size, "built": True}))
         return sys.stdout.write(json.dumps({"result": {"arrival": 3}}))
     if command == "render.sequence":
@@ -148,7 +170,7 @@ def mock_baku(work, args):
 
 def mock_codex(work, args):
     """Codex's app server, as far as a sound effect needs it, and the place its sounds are fetched from."""
-    os.environ["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+    os.environ["PATH"] = TOOLS
     if args != ["app-server"]:
         assert args[-1] == "https://sounds.test/effect?sig=1", args
         return ffmpeg("-f", "lavfi", "-i", f"sine=440:d={(work / 'seconds').read_text()}", "-af", "volume=-30dB", args[args.index("-o") + 1])
@@ -167,8 +189,7 @@ def mock_codex(work, args):
                 continue
             assert (given["threadId"], given["server"], given["tool"]) == (thread, "codex_apps", "sound.generate_audio")
             (work / "seconds").write_text(str(given["arguments"]["seconds"]))
-            with (work / "calls.jsonl").open("a") as log:
-                log.write(json.dumps({"kind": "effect", "prompt": given["arguments"]["caption"]["description"]}) + "\n")
+            note(work / "calls", {"kind": "effect", "prompt": given["arguments"]["caption"]["description"]})
             full = "refuse" in given["arguments"]["caption"]["description"]
             answer = {"content": [{"type": "text", "text": "Your limit resets at noon."}], "isError": True} if full else {"content": [
                 {"type": "resource_link", "name": f"a.{kind}", "_meta": {"openai/downloadUrl": url}} for kind, url in (("dat", "https://sounds.test/no"), ("wav", "https://sounds.test/effect?sig=1"))]}
@@ -181,30 +202,26 @@ def mock_codex(work, args):
 def build(work):
     """A copy of the program that talks to the double. Which test is calling shows in the folder it runs in."""
     blood = shutil.which("blood") or str(Path.home() / ".blood" / "bin" / "blood")
-    for part in ("src", "native", "bridges", "web"):
+    for part in ("src", "native", "bridges", "web", "fonts"):
         shutil.copytree(ROOT / part, work / part)
     for part in ("package.blood", "package.lock"):
         shutil.copyfile(ROOT / part, work / part)
-    double = work / "curl-double"
-    double.write_text("#!/bin/sh\nexec " + shlex.join([sys.executable, str(Path(__file__).resolve()), "--mock"]) + ' "$@"\n')
-    double.chmod(0o700)
-    baku = work / "baku-double"
-    baku.write_text("#!/bin/sh\nexec " + shlex.join([sys.executable, str(Path(__file__).resolve()), "--baku"]) + ' "$@"\n')
-    baku.chmod(0o700)
-    codex = work / "codex-double"
-    codex.write_text("#!/bin/sh\nexec " + shlex.join([sys.executable, str(Path(__file__).resolve()), "--codex"]) + ' "$@"\n')
-    codex.chmod(0o700)
-    for name, old, new in (("providers", "/usr/bin/curl", double), ("effects", "/usr/bin/curl", codex), ("doctor", "/usr/bin/security", "/usr/bin/false")):
+    double = stand_in(work, "curl", __file__, "--mock")
+    stand_in(work, "baku", __file__, "--baku")
+    codex = stand_in(work, "codex", __file__, "--codex")
+    for name, old, new in (
+        ("providers", "std.sys.command(curl_bin())", f"std.sys.command({json.dumps(double.as_posix())})"),
+        ("effects", "run_cmd(curl_bin(),", f"run_cmd({json.dumps(codex.as_posix())},"),
+        ("doctor", '"/usr/bin/security"', '"/usr/bin/false"'),
+        ("doctor", "else { saved_secret(account) }", 'else { "" }'),
+    ):
         path = work / f"src/{name}.blood"
-        text = path.read_text()
-        if text.count(f'"{old}"') != 1:
+        text = path.read_text(encoding="utf-8")
+        if text.count(old) != 1:
             raise RuntimeError(f"{old} is called differently now. No test will be run until this file is updated.")
-        path.write_text(text.replace(f'"{old}"', json.dumps(str(new))))
-    subprocess.run([blood, "build", "dxd_crimson.main", "-o", "bin/crimson"], cwd=work, env=clean_env(), check=True, capture_output=True, text=True, timeout=600)
-
-
-def clean_env():
-    return {k: v for k, v in os.environ.items() if k in ("HOME", "PATH", "TMPDIR", "BLOOD_HOME", "BLOOD_TOOLCHAIN", "DEVELOPER_DIR")}
+        path.write_text(text.replace(old, new), encoding="utf-8")
+    (work / "bin").mkdir()
+    subprocess.run([blood, "build", "dxd_crimson.main", "-o", PROGRAM], cwd=work, env=clean_env(), check=True, timeout=600)
 
 
 class Bench:
@@ -213,12 +230,12 @@ class Bench:
     def __init__(self, program, work):
         work.mkdir()
         self.program, self.work = program, work
-        self.env = {**clean_env(), **KEYS, "CRIMSON_HOME": str(work / "home"), "CRIMSON_ROOT": str(program), "BAKU_BIN": str(program / "baku-double"), "CODEX_BIN": str(program / "codex-double")}
+        self.env = {**clean_env(), **KEYS, "CRIMSON_HOME": str(work / "home"), "CRIMSON_ROOT": str(program), "BAKU_BIN": str(program / ("baku-double" + EXE)), "CODEX_BIN": str(program / ("codex-double" + EXE))}
         for name in ("picture.png", "picture.jpg"):
             ffmpeg("-f", "lavfi", "-i", "testsrc=s=1376x768", "-frames:v", "1", work / name)
 
     def run(self, *args, ok=True, stdin=""):
-        out = subprocess.run([self.program / "bin/crimson", *args], cwd=self.work, env=self.env, input=stdin, capture_output=True, text=True, timeout=300)
+        out = subprocess.run([self.program / PROGRAM, *args], cwd=self.work, env=self.env, input=stdin, capture_output=True, encoding="utf-8", timeout=300)
         if (self.work / "failure").exists():
             raise AssertionError((self.work / "failure").read_text())
         assert (out.returncode == 0) == ok, out.stdout[-3000:] + out.stderr[-3000:]
@@ -238,16 +255,11 @@ class Bench:
 
     def paid(self):
         """What was asked for since the last look."""
-        log = self.work / "calls.jsonl"
-        calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
-        log.unlink(missing_ok=True)
-        return calls
+        return noted(self.work / "calls")
 
     def baku(self, *trouble):
         """What Baku was asked since the last look, and what it stumbles over next."""
-        log = self.work / "baku.jsonl"
-        calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
-        log.unlink(missing_ok=True)
+        calls = noted(self.work / "baku")
         (self.work / "trouble.json").write_text(json.dumps(trouble))
         return calls
 
@@ -443,6 +455,32 @@ def test_the_app_gets_every_picture_as_it_comes(b):
     b.paid()
 
 
+def test_chat_stays_on_the_selected_clip(b):
+    b.run("init", "chat")
+    b.edit("chat", lambda p: p["shots"][0].update(kind="gemini_image", prompt="A white room.",
+                                                 image_path=(b.work / "picture.jpg").as_posix()))
+    original = b.load("chat")
+    spec = {"kind": "talk", "root": (b.work / "home").as_posix(), "repo_root": b.program.as_posix(),
+            "project": original, "target": "talk:shot-01", "text": "Still too bright",
+            "talk": [{"clip": "shot-01", "you": "Dim the lamps", "said": "Lamps dimmed."},
+                     {"clip": "shot-02", "you": "Off topic", "said": "Other clip."}]}
+
+    def reply(clip, ok):
+        edit = {"clip_id": clip, "field": "prompt", "value": "A dark room."}
+        (b.work / "answer.json").write_text(json.dumps({"answer": "Darker now.", "edits": [edit]}))
+        said = b.run("job", stdin=json.dumps(spec), ok=ok)
+        events = [json.loads(line[1:]) for line in said.splitlines() if line.startswith("@{")]
+        return events[-1]
+
+    done = reply("shot-01", True)
+    assert done["done"] and done["log"] == "Darker now." and done["edits"][0]["value"] == "A dark room.", done
+    asked, = b.paid()
+    assert "Still too bright" in asked["prompt"] and "Dim the lamps" in asked["prompt"]
+    assert "Off topic" not in asked["prompt"] and "image" in asked["prompt"]
+    assert "Only the selected clip" in reply("shot-02", False)["error"]
+    assert b.load("chat") == original  # The editor applies a proposal as one undoable change.
+
+
 def test_a_picture_of_your_own(b):
     b.run("init", "dog")
     own = b.work / "home/projects/dog/assets/reference-1.png"
@@ -612,6 +650,14 @@ def test_a_world_gets_finished_whatever_baku_says(b):
     assert frames(b.baku())[0] == (4, 7), "It does not start over"
     assert picture_size(b.load("w")["shots"][0]["video_path"]) == "1920,1080,24/1,24" and not list(renders.glob("*-frames"))
 
+    # Without a graphics card that works, the same Blender goes on with the processor: a new one would try the card again.
+    # Extend past the existing footage so this is a repair, not a request for a new take.
+    b.edit("w", lambda p: p["shots"][0].update(duration_ms=1200))
+    b.baku(*[["render.sequence", "NO_CARD"]] * 3)
+    b.run("render", "w", "--shot", "gate")
+    calls = [c["do"] for c in b.baku()]
+    assert calls.count("session.reset") == 2 and calls.count("session.shutdown") == 2 and calls[0] == calls[-1] == "session.shutdown", calls
+
     # Pictures of another scene are of no use, and go.
     b.edit("w", lambda p: p["shots"][0].update(duration_ms=1500))
     b.baku(["render.sequence", ""], ["render.sequence", "JOB_CANCELLED"])
@@ -693,6 +739,12 @@ def test_three_takes_of_everything(b):
     assert "This clip costs about $1.12" in ask(takes=4, budget_usd=1) and b.paid() == []
     ask(takes=2, budget_usd=1)
     assert kinds(b.paid()) == ["video"] * 2 and b.load("many")["takes_each"] == 2
+    saved = b.load("many")["shots"][0]["takes"]
+    b.edit("many", lambda p: p["shots"][0].update(prompt="A sunrise."))
+    ask(takes=4, budget_usd=2)
+    updated = b.load("many")["shots"][0]["takes"]
+    assert kinds(b.paid()) == ["video"] * 4 and len(updated) == len(saved) + 4
+    assert all(Path(t["video_path"]).is_file() for t in updated) and all(t in updated for t in saved)
     # The app makes them side by side: every one is a file of its own, with a first frame of its own.
     b.edit("many", lambda p: p["shots"][1].update(prompt="Rosa laughs."))
     job = lambda n: b.run("job", stdin=json.dumps({"kind": "shot", "root": str(b.work / "home"), "repo_root": str(b.program), "project": b.load("many"), "target": "her", "again": n > 0}))
@@ -725,10 +777,11 @@ def test_a_sound_effect_in_words(b):
 
 def main():
     tests = {name[5:].replace("_", " "): test for name, test in globals().items() if name.startswith("test_")}
-    with tempfile.TemporaryDirectory(prefix="crimson films ") as name, ThreadPoolExecutor(4) as pool:
+    with tempfile.TemporaryDirectory(prefix="crimson-films-") as name, ThreadPoolExecutor(4) as pool:
+        # Keep spaces in the project paths to exercise argument quoting, outside Clang's dependency files.
         program = Path(name).resolve()
         build(program)
-        running = [(said, pool.submit(test, Bench(program, program / f"test-{n}"))) for n, (said, test) in enumerate(tests.items())]
+        running = [(said, pool.submit(test, Bench(program, program / f"test {n}"))) for n, (said, test) in enumerate(tests.items())]
         for said, result in running:
             result.result()
             print("ok", said)

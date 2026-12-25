@@ -2235,7 +2235,9 @@
     return el;
   }
   // Clicks in the names choose like in the lanes: Shift up to here, Command one more.
-  const how = ev => ev.shiftKey ? 'range' : ev.metaKey || ev.ctrlKey ? 'toggle' : '';
+  const mac = navigator.platform.startsWith('Mac');
+  const addToSelection = ev => ev.shiftKey || ev.metaKey || (!mac && ev.ctrlKey);
+  const how = ev => ev.shiftKey ? 'range' : addToSelection(ev) ? 'toggle' : '';
   function layerRow(e, ids) {
     const { item } = e, on = ids.has(item.id), title = M.layerName(item);
     const label = button(title, ev => { choose(item.id, false, how(ev)); scrollSelected(); }, 'name', item.type);
@@ -2525,8 +2527,8 @@
     }, false);
   }
   $('tracks').addEventListener('pointerdown', ev => {
-    if (ev.button !== 0 || ev.ctrlKey || ev.target.closest('.groupbar')) return;
-    const el = ev.target.closest('.bar-clip'), marker = ev.target.closest('.key'), add = ev.shiftKey || ev.metaKey;
+    if (ev.button !== 0 || (mac && ev.ctrlKey) || ev.target.closest('.groupbar')) return;
+    const el = ev.target.closest('.bar-clip'), marker = ev.target.closest('.key'), add = addToSelection(ev);
     pause();
     const scrubbing = e => seek(Math.min(last, snapTime(fromClient(e.clientX), null, !e.altKey)), true, true);
     if (ev.target.closest('#ruler')) {
@@ -2685,7 +2687,7 @@
     span0 = graph.scale;
   }
   function dragPoints(event, el) {
-    const name = el.dataset.owner + '|' + el.dataset.keys, add = event.shiftKey || event.metaKey, had = s.keys.includes(name), several = s.keys.length > 1;
+    const name = el.dataset.owner + '|' + el.dataset.keys, add = addToSelection(event), had = s.keys.includes(name), several = s.keys.length > 1;
     if (locked(ownedBy(el.dataset.owner))) return;
     if (add) s.keys = had ? s.keys.filter(k => k !== name) : [...s.keys, name];
     else if (!had) s.keys = [name];
@@ -2714,14 +2716,14 @@
     });
   }
   $('graph').addEventListener('pointerdown', ev => {
-    if (ev.button !== 0 || ev.ctrlKey || !graph || ev.target.closest('button')) return;
+    if (ev.button !== 0 || (mac && ev.ctrlKey) || !graph || ev.target.closest('button')) return;
     pause();
     const { handle, name, keys, track } = ev.target.dataset;
     if (handle) return pullHandle(ev, name, handle);
     if (keys) return dragPoints(ev, ev.target);
     if (track) { s.tracks = [track]; s.keys = []; if (owner(current()) === trackOf(track)) s.property = track.slice(trackOf(track).length + 1); return redraw(); }
     if (s.speed) return;
-    const rect = $('graph').getBoundingClientRect(), box = div('marquee'), add = ev.shiftKey || ev.metaKey, before = add ? s.keys : [];
+    const rect = $('graph').getBoundingClientRect(), box = div('marquee'), add = addToSelection(ev), before = add ? s.keys : [];
     const { tracks, X, Y } = graph, names = tracks.map(t => t.name);
     beginDrag(ev, (move, dx, dy) => {
       const [x1, x2] = [ev.clientX - rect.left, move.clientX - rect.left].sort((a, b) => a - b), [y1, y2] = [ev.clientY - rect.top, move.clientY - rect.top].sort((a, b) => a - b);
@@ -2999,7 +3001,17 @@
   });
   resize.observe($('stage'));
   resize.observe($('scroller'));
-  window.CrimsonMotion = { open, receive, cancel };
+  // Other keyboards have other names for the keys.
+  if (!mac) {
+    const named = t => t.replace(/[⌥⇧⌘]+/g, (keys, at) => {
+      const mods = [keys.includes('⌘') && 'Ctrl', keys.includes('⌥') && 'Alt', keys.includes('⇧') && 'Shift'];
+      const next = t[at + keys.length];
+      return mods.filter(Boolean).join('+') + (next && !/\s/.test(next) ? '+' : '');
+    }).replace('Return', 'Enter');
+    document.querySelectorAll('[title*="⌘"]').forEach(el => { el.title = named(el.title); });
+    document.querySelectorAll('#shortcuts dd').forEach(el => { el.textContent = named(el.textContent); });
+  }
+  window.CrimsonMotion = { open, receive, cancel, changed: () => changes() !== s.initial };
   window.addEventListener('message', e => {
     if (e.source === window.parent && e.origin === location.origin && e.data) receive(e.data);
   });

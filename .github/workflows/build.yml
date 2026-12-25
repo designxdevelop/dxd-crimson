@@ -1,0 +1,378 @@
+name: Crimson
+# A change is built and tested on x64 Linux. The Mac, Windows, ARM and the other distributions cost much more, so they only
+# run when asked for: with "Run workflow", or for any commit with  git push -f origin HEAD:refs/tags/test-build
+# Nothing here renders 3D. Before a release do that by hand: python3 ci/creative.py bin/crimson out --3d
+on:
+  push:
+    branches: [main]
+    tags: [test-build]
+    paths-ignore: &words ["**.md", "docs/**"]
+  pull_request:
+    paths-ignore: *words
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mac:
+    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+    runs-on: blacksmith-6vcpu-macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { persist-credentials: false }
+      - name: Install the pinned Blood toolchain and test dependencies
+        run: |
+          version="$(sed -n 's/^ *toolchain: "\(.*\)".*/\1/p' package.blood)"
+          file="blood-$version-macos-arm64.tar.gz"
+          mkdir -p ~/.blood/bin /tmp/blood /tmp/jsdom
+          cd /tmp/blood
+          curl -fsSL --retry 3 --remote-name-all "https://github.com/anomalyco/blood/releases/download/v$version/{$file,SHA256SUMS.txt}"
+          grep " $file\$" SHA256SUMS.txt | shasum -a 256 -c -
+          tar xzf "$file"
+          ln -s /tmp/blood/blood ~/.blood/bin/blood
+          brew install -q ffmpeg cmake
+          npm install --prefix /tmp/jsdom --silent jsdom@31
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        id: codecs
+        with:
+          key: "media-mac-arm64-${{ hashFiles('scripts/build-ffmpeg.sh') }}"
+          path: ~/Library/Caches/com.designxdevelop.crimson-build/ffmpeg-*
+      - name: Build a local test app and check the installed copy
+        run: |
+          ~/.blood/bin/blood pkg fetch
+          scripts/build-macos-app.sh --sign -
+          ditto -c -k --keepParent dist/Crimson.app "$RUNNER_TEMP/Crimson.zip"
+          ditto -x -k "$RUNNER_TEMP/Crimson.zip" "$RUNNER_TEMP/Applications"
+          app="$RUNNER_TEMP/Applications/Crimson.app"
+          codesign --verify --deep --strict "$app"
+          "$app/Contents/MacOS/Crimson" --version
+      # At once, so that a later step may fail.
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        if: steps.codecs.outputs.cache-hit != 'true'
+        with:
+          key: ${{ steps.codecs.outputs.cache-primary-key }}
+          path: ~/Library/Caches/com.designxdevelop.crimson-build/ffmpeg-*
+      - run: python3 ci/mac.py
+      - run: python3 ci/editor.py bin/crimson out
+        if: ${{ !cancelled() && hashFiles('bin/crimson') != '' }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with: { name: test-mac-window, path: out/*.png }
+
+  player:
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { persist-credentials: false }
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang-19 ffmpeg python3-numpy libfreetype-dev libharfbuzz-dev libfontconfig-dev fonts-dejavu-core
+          echo /usr/lib/llvm-19/bin >> "$GITHUB_PATH"
+      - run: clang -std=c23 -O3 -march=x86-64-v3 -Wall -Wextra -Werror tests/test_curves.c -lm -o curves && ./curves
+      - name: Compare the portable compositor with the Motion editor
+        run: |
+          clang -std=c23 -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections tests/test_motion_parity.c native/port/json.c native/port/sys.c -lpthread -lm -o compare-motion
+          node tests/test_motion_parity.js | ./compare-motion
+      - name: Exercise Motion and Web Studio
+        run: |
+          npm install --prefix "$RUNNER_TEMP/crimson-js" --ignore-scripts --silent jsdom@31
+          NODE_PATH="$RUNNER_TEMP/crimson-js/node_modules" node --test tests/test_motion_ui.js tests/test_web_panels.js
+      - run: tests/test_decoding.sh
+      - run: ci/player/run.sh
+
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include: >-
+          ${{ fromJSON((github.event_name == 'workflow_dispatch' || github.ref_type == 'tag')
+          && '[{"arch": "x86_64", "runner": "blacksmith-2vcpu-ubuntu-2404"}, {"arch": "arm64", "runner": "blacksmith-2vcpu-ubuntu-2404-arm"}]'
+          || '[{"arch": "x86_64", "runner": "blacksmith-2vcpu-ubuntu-2404"}]') }}
+    runs-on: ${{ matrix.runner }}
+    container: almalinux:9
+    timeout-minutes: 65
+    env:
+      BLOOD_CC: ${{ github.workspace }}/scripts/blood-cc
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { persist-credentials: false }
+      - run: scripts/linux-build-deps.sh
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with: { path: ~/.cache/blood/pkgs, key: "blood-${{ hashFiles('package.lock') }}" }
+      # The public half of the key that signs releases (scripts/sign-release.blood). Without it Crimson does not update itself.
+      - run: |
+          sed -i "s|RELEASE_KEY: str = \"\"|RELEASE_KEY: str = \"$KEY\"|" src/update.blood
+        if: vars.CRIMSON_PUBLIC_KEY != ''
+        shell: bash
+        env: { KEY: "${{ vars.CRIMSON_PUBLIC_KEY }}" }
+      - run: blood pkg fetch
+      - run: blood check
+      - run: mkdir -p bin && blood build --release dxd_crimson.main -o bin/crimson && bin/crimson --version
+      - run: blood test
+      - run: python3 tests/test_panel.py
+      - run: python3 tests/test_update.py
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        id: codecs
+        with:
+          key: "media-linux-${{ matrix.arch }}-${{ hashFiles('scripts/build-port-ffmpeg.sh', 'scripts/build-speech.py') }}"
+          path: |
+            bridges/ffmpeg/ffmpeg
+            bridges/ffmpeg/ffprobe
+            bridges/ffmpeg/COPYING.txt
+            bridges/speech/whisper-*
+            bin/jfk.wav
+            dist/Crimson-FFmpeg-sources.tar.gz
+      - run: scripts/build-port-ffmpeg.sh && python3 scripts/build-speech.py
+        if: steps.codecs.outputs.cache-hit != 'true'
+      - run: scripts/package-linux.sh
+      - run: PATH="$PWD/bridges/ffmpeg:$PATH" python3 tests/test_films.py && python3 tests/test_zen_video.py
+        if: matrix.arch == 'x86_64'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: matrix.arch == 'x86_64'
+        with: { name: Crimson-FFmpeg-sources, path: dist/Crimson-FFmpeg-sources.tar.gz, if-no-files-found: error }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: matrix.arch == 'x86_64'
+        with: { name: speech-fixture, path: bin/jfk.wav }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with: { name: "Crimson-Linux-${{ matrix.arch }}", path: dist/Crimson-Linux-*.tar.gz }
+
+  linux-app:
+    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+    needs: linux
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["ubuntu:22.04", "ubuntu:24.04", "debian:12", "debian:13", "fedora:latest", "archlinux:latest", "opensuse/tumbleweed:latest"]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with: { name: Crimson-Linux-x86_64 }
+      - run: docker run --rm -v "$PWD:/repo" -w /repo ${{ matrix.image }} bash tests/test_linux.sh Crimson-Linux-x86_64.tar.gz out
+      - run: sudo chmod -R a+rX out; echo "name=$(echo '${{ matrix.image }}' | tr ':/' '--')" >> "$GITHUB_OUTPUT"
+        id: tag
+        if: always()
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with: { name: "test-${{ steps.tag.outputs.name }}", path: out }
+
+  # The window itself, on a display without a screen.
+  linux-window:
+    needs: linux
+    strategy:
+      fail-fast: false
+      matrix:
+        include: >-
+          ${{ fromJSON((github.event_name == 'workflow_dispatch' || github.ref_type == 'tag')
+          && '[{"arch": "x86_64", "runner": "blacksmith-4vcpu-ubuntu-2404"}, {"arch": "arm64", "runner": "blacksmith-4vcpu-ubuntu-2404-arm"}]'
+          || '[{"arch": "x86_64", "runner": "blacksmith-4vcpu-ubuntu-2404"}]') }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with: { name: "Crimson-Linux-${{ matrix.arch }}" }
+      # With a driver that draws without a graphics card.
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq xvfb xdotool sway ffmpeg mesa-vulkan-drivers libvulkan1 fonts-dejavu-core >/dev/null
+      - run: tar xzf Crimson-Linux-${{ matrix.arch }}.tar.gz && python3 tests/test_window.py Crimson/bin/crimson out
+      - run: python3 tests/test_window.py Crimson/bin/crimson out/wayland --wayland
+      - run: python3 ci/editor.py Crimson/bin/crimson out
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with: { name: speech-fixture, path: bin }
+      - run: python3 tests/test_over.py && python3 tests/test_motion_pixels.py && python3 tests/test_words_port.py
+        env: { CRIMSON_BIN: Crimson/bin/crimson }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with: { name: "test-linux-window-${{ matrix.arch }}", path: out }
+
+  # Records a real screen: Xvfb with a window manager, and the desktop of a Windows runner.
+  recorder:
+    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+    needs: [linux, windows]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-2404, windows-2025]
+    runs-on: blacksmith-4vcpu-${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { persist-credentials: false }
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q clang ffmpeg xvfb openbox libxcb1-dev libxcb-randr0-dev libxcb-xtest0 libwayland-dev libpipewire-0.3-dev
+        if: runner.os == 'Linux'
+      - run: choco install ffmpeg --no-progress -y
+        if: runner.os == 'Windows'
+      # Keep ffplay for the moving window, but record and inspect with the distributed binaries.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with: { name: "Crimson-${{ runner.os }}-x86_64" }
+      - if: runner.os == 'Linux'
+        run: |
+          tar xzf Crimson-Linux-x86_64.tar.gz
+          echo "$PWD/Crimson/share/bridges/ffmpeg" >> "$GITHUB_PATH"
+          echo "FFMPEG_BIN=$PWD/Crimson/share/bridges/ffmpeg/ffmpeg" >> "$GITHUB_ENV"
+      - if: runner.os == 'Windows'
+        run: |
+          Expand-Archive Crimson-Windows-x86_64.zip .
+          "$PWD\Crimson\share\bridges\ffmpeg" | Out-File -Append $env:GITHUB_PATH
+          "FFMPEG_BIN=$PWD\Crimson\share\bridges\ffmpeg\ffmpeg.exe" | Out-File -Append $env:GITHUB_ENV
+      - run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} tests/test_capture.py out
+      - run: python3 tests/test_panel.py # here Linux has a browser, too
+        if: runner.os == 'Linux'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with: { name: "test-recorder-${{ runner.os }}", path: out/*.mp4 }
+
+  # Records a Sway display through its portal. Arch has the newest PipeWire and portals, as people with Hyprland and Sway do.
+  recorder-wayland:
+    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    container: archlinux:latest
+    timeout-minutes: 10
+    steps:
+      - run: pacman -Syu --noconfirm --needed clang dbus ffmpeg git glib2 libxcb pipewire python sway swaybg wayland wireplumber xdg-desktop-portal xdg-desktop-portal-wlr >/dev/null
+      # Its right to a higher priority, which a container cannot give, would keep it from starting.
+      - run: setcap -r /usr/bin/sway
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { persist-credentials: false }
+      - run: python tests/test_capture.py --wayland out
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with: { name: test-recorder-Wayland, path: "out/*.[lm][op][g4]" }
+
+  windows:
+    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+    runs-on: blacksmith-4vcpu-windows-2025
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { persist-credentials: false }
+      - name: Blood
+        run: |
+          $version = (Select-String -Path package.blood -Pattern 'toolchain: "(.*)"').Matches[0].Groups[1].Value
+          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.ps1" -OutFile "$env:RUNNER_TEMP\install.ps1"
+          & "$env:RUNNER_TEMP\install.ps1" -Version $version -InstallRoot "$env:RUNNER_TEMP\blood" -NoPathUpdate
+          "$env:RUNNER_TEMP\blood\bin" | Out-File -Append $env:GITHUB_PATH
+          clang scripts/blood-cc.c -o scripts/blood-cc.exe
+          "BLOOD_CC=$pwd\scripts\blood-cc.exe" | Out-File -Append $env:GITHUB_ENV
+      - run: blood --version; clang --version; where.exe lld-link
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        id: libs
+        with: { path: native/port/windows, key: "windows-libs-${{ hashFiles('scripts/windows-build-deps.ps1') }}" }
+      - run: scripts/windows-build-deps.ps1
+        if: steps.libs.outputs.cache-hit != 'true'
+      # At once, so that a later step may fail.
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        if: steps.libs.outputs.cache-hit != 'true'
+        with: { path: native/port/windows, key: "${{ steps.libs.outputs.cache-primary-key }}" }
+      # The public half of the key that signs releases (scripts/sign-release.blood). Without it Crimson does not update itself.
+      - run: |
+          sed -i "s|RELEASE_KEY: str = \"\"|RELEASE_KEY: str = \"$KEY\"|" src/update.blood
+        if: vars.CRIMSON_PUBLIC_KEY != ''
+        shell: bash
+        env: { KEY: "${{ vars.CRIMSON_PUBLIC_KEY }}" }
+      - run: blood pkg fetch
+      - run: blood check
+      - run: mkdir bin, out; blood build --release dxd_crimson.main -o bin/crimson.exe; bin/crimson.exe --version
+      - run: bin/crimson.exe app --headless-render out/home.png
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        id: codecs
+        with:
+          key: "media-windows-x64-${{ hashFiles('scripts/build-port-ffmpeg.sh', 'scripts/build-speech.py') }}"
+          path: |
+            bridges/ffmpeg/*.exe
+            bridges/ffmpeg/COPYING.txt
+            bridges/speech/whisper-*
+            bin/jfk.wav
+      - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2
+        if: steps.codecs.outputs.cache-hit != 'true'
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            make diffutils nasm tar xz git perl
+            mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-pkgconf
+      - run: scripts/build-port-ffmpeg.sh
+        if: steps.codecs.outputs.cache-hit != 'true'
+        shell: msys2 {0}
+      - run: python scripts/build-speech.py
+        if: steps.codecs.outputs.cache-hit != 'true'
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        if: steps.codecs.outputs.cache-hit != 'true'
+        with:
+          key: ${{ steps.codecs.outputs.cache-primary-key }}
+          path: |
+            bridges/ffmpeg/*.exe
+            bridges/ffmpeg/COPYING.txt
+            bridges/speech/whisper-*
+            bin/jfk.wav
+      - run: '"$pwd\bridges\ffmpeg" | Out-File -Append $env:GITHUB_PATH'
+      - run: python -X utf8 ci/editor.py bin/crimson.exe out
+      - run: tests/test_window.ps1 bin/crimson.exe out
+      - run: python tests/test_color.py && python tests/test_studio.py && python tests/test_over.py && python tests/test_motion_pixels.py
+        env: { CRIMSON_BIN: bin/crimson.exe }
+      - run: blood test
+      - name: Compare the editor and the Windows compositor
+        run: |
+          $p = 'native/port'
+          clang -std=c23 -O2 -march=x86-64-v3 -fms-runtime-lib=dll -DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_CRT_SECURE_NO_WARNINGS `
+            -I "$p/windows/include" -I "$p/windows/include/harfbuzz" -L "$p/windows/lib" -fuse-ld=lld `
+            tests/test_motion_parity.c "$p/json.c" "$p/sys.c" "$p/media.c" "$p/type.c" "$p/color.c" `
+            -lharfbuzz -lfreetype -ladvapi32 -lgdi32 -lole32 -lshell32 -luser32 -lws2_32 -o bin/compare-motion.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node tests/test_motion_parity.js | bin/compare-motion.exe
+      - name: Exercise Motion and Web Studio
+        run: |
+          npm install --prefix "$env:RUNNER_TEMP/crimson-js" --ignore-scripts --silent jsdom@31
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:NODE_PATH = "$env:RUNNER_TEMP/crimson-js/node_modules"
+          node --test tests/test_motion_ui.js tests/test_web_panels.js
+      - run: python tests/test_panel.py
+      - run: python tests/test_update.py
+      - run: python tests/test_words_port.py
+      - run: python -X utf8 tests/test_providers.py && python -X utf8 tests/test_transcribe.py
+        if: ${{ !cancelled() && hashFiles('bin/crimson.exe') != '' }}
+        env: { CRIMSON_BIN: bin/crimson.exe }
+      - run: python -X utf8 tests/test_zen_video.py
+        if: ${{ !cancelled() && hashFiles('bin/crimson.exe') != '' }}
+      - run: python -X utf8 tests/test_films.py
+        if: ${{ !cancelled() && hashFiles('bin/crimson.exe') != '' }}
+      - run: scripts/package-windows.ps1
+      - name: Install Inno Setup if the runner lacks it
+        run: if (!(Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup --no-progress -y }
+      - run: scripts/build-installer.ps1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with: { name: Crimson-Windows-Installer, path: dist/*Setup.exe, if-no-files-found: error }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with: { name: Crimson-Windows-x86_64, path: dist/*.zip }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with: { name: test-window, path: out }
+
+  windows-app:
+    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+    needs: windows
+    runs-on: blacksmith-4vcpu-windows-2025
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with: { name: Crimson-Windows-x86_64 }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with: { name: Crimson-Windows-Installer }
+      - run: tests/test_installer.ps1
+      - run: tests/test_windows.ps1 Crimson-Windows-x86_64.zip out
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with: { name: test-windows, path: out }

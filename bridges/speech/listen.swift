@@ -7,6 +7,9 @@ import AVFoundation
 import Speech
 
 struct Problem: Error { let words: String }
+// Exit 2 means the language model is unavailable. Let Crimson try the local
+// Whisper listener in that case, while reporting audio and file errors as-is.
+struct Unavailable: Error { let words: String }
 
 @available(macOS 26, *)
 func listen(_ file: String, _ language: String?) async throws -> (String, [[Any]]) {
@@ -14,11 +17,13 @@ func listen(_ file: String, _ language: String?) async throws -> (String, [[Any]
     let asset = AVURLAsset(url: URL(fileURLWithPath: file))
     guard let track = try? await asset.loadTracks(withMediaType: .audio).first else { return (wanted.identifier, []) }
     guard let locale = await SpeechTranscriber.supportedLocale(equivalentTo: wanted) else {
-        throw Problem(words: "This Mac cannot write down \(Locale.current.localizedString(forIdentifier: wanted.identifier) ?? wanted.identifier).")
+        throw Unavailable(words: "This Mac cannot write down \(Locale.current.localizedString(forIdentifier: wanted.identifier) ?? wanted.identifier).")
     }
     let transcriber = SpeechTranscriber(locale: locale, transcriptionOptions: [], reportingOptions: [], attributeOptions: [.audioTimeRange])
-    if let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) { try await request.downloadAndInstall() }
-    guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber]) else { throw Problem(words: "Speech recognition is not ready on this Mac. Try again in a minute.") }
+    do {
+        if let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) { try await request.downloadAndInstall() }
+    } catch { throw Unavailable(words: error.localizedDescription) }
+    guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber]) else { throw Unavailable(words: "Speech recognition is not ready on this Mac. Try again in a minute.") }
 
     // The analyzer reads sound files, not films: hand it the sound alone, in the form it likes.
     let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("crimson-listen-\(UUID().uuidString).caf")
@@ -89,12 +94,14 @@ func listen(_ file: String, _ language: String?) async throws -> (String, [[Any]
 @main struct Listen {
     static func main() async {
         let args = CommandLine.arguments
-        func fail(_ words: String) -> Never { FileHandle.standardError.write(Data((words + "\n").utf8)); exit(1) }
+        func fail(_ words: String, _ status: Int32 = 1) -> Never { FileHandle.standardError.write(Data((words + "\n").utf8)); exit(status) }
         if args.count < 2 { fail("usage: listen FILE [LANGUAGE]") }
-        guard #available(macOS 26, *) else { fail("Reading what is said needs macOS 26 or later.") }
+        guard #available(macOS 26, *) else { fail("Apple Speech needs macOS 26 or later.", 2) }
         do {
             let (language, words) = try await listen(args[1], args.count > 2 && !args[2].isEmpty ? args[2] : nil)
             print(String(decoding: try JSONSerialization.data(withJSONObject: ["language": language, "words": words]), as: UTF8.self))
-        } catch let problem as Problem { fail(problem.words) } catch { fail(error.localizedDescription) }
+        } catch let unavailable as Unavailable { fail(unavailable.words, 2) }
+        catch let problem as Problem { fail(problem.words) }
+        catch { fail(error.localizedDescription) }
     }
 }

@@ -4,22 +4,24 @@ Run after building bin/crimson. No usable credential, Keychain lookup, HTTP,
 or real project is needed. Paid actions hit local validation errors only.
 """
 import json
+import os
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
+from stand_in import EXE, isolated_home
 
 
-CRIMSON = Path(__file__).resolve().parents[1] / "bin" / "crimson"
+CRIMSON = Path(os.environ.get("CRIMSON_BIN", Path(__file__).resolve().parents[1] / "bin" / "crimson")).resolve()
 
 
 def main():
     ffmpeg = shutil.which("ffmpeg")
-    assert ffmpeg and Path(ffmpeg).with_name("ffprobe").is_file(), "Install FFmpeg and ffprobe"
+    assert ffmpeg and Path(ffmpeg).with_name("ffprobe" + EXE).is_file(), "Install FFmpeg and ffprobe"
     with tempfile.TemporaryDirectory(prefix="crimson captions test ") as tmp:
         home = Path(tmp).resolve()
         env = {
-            "HOME": str(home), "CRIMSON_HOME": str(home), "PATH": "/usr/bin:/bin",
+            **isolated_home(home),
             "FFMPEG_BIN": ffmpeg,
             # Reject a credential containing spaces even if local validation regresses.
             "OPENCODE_API_KEY": "synthetic invalid key",
@@ -69,7 +71,7 @@ def main():
         grouped = Path(crimson(*command, "--import", str(source), "--layers"))
         assert grouped.read_text() == normalized
         saved = json.loads(project.read_text())
-        assert saved["exports"]["subtitles"] == str(grouped)
+        assert Path(saved["exports"]["subtitles"]) == grouped
         group = saved["layers"][-1]
         assert group["type"] == "group" and len(group["layers"]) == 2
         first, second = group["layers"]

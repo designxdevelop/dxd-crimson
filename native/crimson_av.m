@@ -164,6 +164,9 @@ static void fill_app_menu(void) {
 // ---- Updates --------------------------------------------------------------------------------
 // The editor, the `crimson` command and the MCP server are the same program in different processes.
 
+uint64_t crimson_av_prepare(void) { return 0; } // only native/port/desk.c has something to do
+uint64_t crimson_av_belong(void) { return 0; }
+
 uint64_t crimson_av_is_app(void) {
     return NSBundle.mainBundle.bundleIdentifier != nil;
 }
