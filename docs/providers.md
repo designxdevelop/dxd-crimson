@@ -2,7 +2,7 @@
 
 Add keys in **Settings**, then open **Models** to pick a provider and model for each task. Choose **Save** to keep the choices in this project. In the desktop app, **Default models** on the home screen sets the starting choices for new projects. You can also check **Also use these models for new projects** while saving an existing project’s choices. New projects start with direct Gemini for writing, direction, images, video, voice and music. Adding another key leaves these choices in place until you select a different provider.
 
-The desktop app stores credentials in the macOS Keychain, Windows Credential Manager or the Linux desktop keyring. If the Linux keyring is unavailable, Crimson uses an owner-only file. An environment variable for that provider takes precedence over a saved key.
+The desktop app stores credentials in the macOS Keychain, Windows Credential Manager or the Linux desktop keyring. If the Linux keyring is unavailable, Crimson uses an owner-only file. An environment variable for that provider takes precedence over a saved key. **Forget saved key** removes the local copy. If **Environment** still appears, unset the provider’s environment variable and restart Crimson to disconnect it.
 
 | Planner | Environment variable | Default model | Automatic Director |
 | --- | --- | --- | --- |
