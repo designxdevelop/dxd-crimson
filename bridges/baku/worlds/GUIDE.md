@@ -1,6 +1,6 @@
 # Worlds
 
-A world is a place the camera moves through in one take. You write it as a short program with Crimson's film set, Blender renders it like a photograph: real sky light, stone, water, sand, snow, haze. It is the expansive shot of a film: a horizon, something enormous, and one thing that cannot be.
+Write one continuous 3D shot with Crimson's Stage API. Choose the setting, scale, lighting and camera movement to fit the requested shot.
 
 ```js
 import { Stage } from './stage.js';
@@ -47,24 +47,10 @@ Metres. x goes to the right, y away from the camera, z up. The camera starts nea
 
 Looks for slab, letters and liquid: 'chrome', 'gold', 'glass', 'black', 'stone', 'light', or a colour such as '#8d0f1c'. `s.level(x, y)` is the height of the ground, to stand things on dunes: sink them by a metre.
 
-## What makes it look real, and large
-
-- One idea. A place, one thing in it that does not belong there, and nothing else. An empty world with one slab in it is stronger than ten things.
-- Three distances: something small close to the camera's way that passes by (a rock, a column, a crest of sand), the subject in the middle, the horizon behind. Without the first one nothing seems to move.
-- Low sun from the side or from ahead. turn -70 to -30 or 30 to 70 models everything; 0 makes silhouettes and a path of light on water; near 180 everything is evenly lit and dull, which only snow and screens can use.
-- Low camera: 1.5 to 4 metres. It travels 5 to 20 metres a second: 25 to 100 metres in a shot of five seconds. Over mountains and seas it may be higher and faster. A slow one looks like a zoom into a picture.
-- Look at the subject, but not dead in the middle all the time: let the gaze wander from one thing to the next.
-- The subject has to fill a third of the picture's height at some moment. A thing 20 metres high fills it from about 60 metres away.
-- Give the size away: birds, steps, a door, columns.
-- Exposure between -0.3 and 0.2. Nothing may burn out but the sun.
-- The camera never flies through things. Keep three metres from everything.
-
-## From real to surreal
-
-The light, the ground and the weather stay true, always. One thing breaks the rules: its size (a moon that fills a quarter of the sky, letters as tall as houses), its material (liquid metal in the air, a black slab without a scratch in a desert), its place (stairs in the open sea, a screen between dunes) or its behaviour (a gate with another day behind it). One. Say it with the same calm as the rest.
+Check the camera path for collisions and keep the subject visible. Set exposure for the lighting in this shot.
 
 ## Into the next clip
 
-When the job says that this world opens into the next clip, the next clip is seen through an opening and the camera flies into it. Then the cut cannot be seen. Give the opening a frame that belongs there: two stones and a beam, a gap between columns, the inside of a ring of blocks. `s.opening('Way through', { width, height, at })`: at is its middle, it stands a little behind the middle of the frame, and is a metre or two larger than the hole on every side. The last point of `fly` lies two metres behind the front of the frame, in the middle of the hole at eye level, the last look far beyond it. The flight is steady: pace [1.3, 0.4]. The opening has to fill the picture in the last frame.
+When the job says that this world opens into the next clip, the next clip is seen through an opening and the camera flies into it. Then the cut cannot be seen. Design the opening to suit the scene. `s.opening('Way through', { width, height, at })`: at is its middle, it stands a little behind the middle of the frame, and is a metre or two larger than the hole on every side. The last point of `fly` lies two metres behind the front of the frame, in the middle of the hole at eye level, the last look far beyond it. The flight is steady: pace [1.3, 0.4]. The opening has to fill the picture in the last frame.
 
 When the job says that the next clip carries on from this one, its film begins with your last frame. End on a frame that holds as a picture, with the subject whole and a place where something can happen, and come to rest: pace [1.6, 0].
