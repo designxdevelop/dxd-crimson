@@ -4,7 +4,7 @@
 
 **What will you make?** Type a line. Crimson builds the world, films the scene, speaks the words and writes the music. Then cut it by hand, or tell your agent what to change. Free and open source for Mac, Windows and Linux.
 
-**[Watch the reel](https://designxdevelop.com/tools/crimson/)** · **[Mac](https://github.com/designxdevelop/dxd-crimson/releases/latest/download/Crimson-macOS-arm64.zip)** · **[Windows](https://github.com/designxdevelop/dxd-crimson/releases/latest/download/Crimson-Windows-x86_64-Setup.exe)** · **[Linux](#make-your-first-video)** · [Releases](https://github.com/designxdevelop/dxd-crimson/releases)
+**[Watch the reel](https://designxdevelop.com/tools/crimson/)** · **[Mac](https://cdn.designxdevelop.com/crimson/Crimson-macOS-arm64.zip)** · **[Windows](https://cdn.designxdevelop.com/crimson/Crimson-Windows-x86_64-Setup.exe)** · **[Linux](#make-your-first-video)** · [Releases](https://github.com/designxdevelop/dxd-crimson/releases)
 
 | | | |
 | --- | --- | --- |
@@ -26,6 +26,7 @@ Crimson runs on Windows and Linux, too. The tools now run down the whole left si
 - **Motion works like After Effects.** Property rows with keyframes, a graph editor, text animations, parents, mattes and motion blur.
 - **A timeline with room.** Move several clips at once, lay films over films, drag fades, and fold a pile of layers into one bar.
 - **Cut by the words.** Crimson writes down what is said. Delete a sentence and it is gone from the video.
+- **Several timelines in one project,** and Media to collect footage before you need it.
 - **Two to four takes at once.** Set it for the whole video and pick the best. The price shows first.
 - **One download.** Crimson brings FFmpeg along and gets Chrome, Blender and the rest by itself.
 
@@ -46,9 +47,9 @@ All of it is in the [release notes](https://github.com/designxdevelop/dxd-crimso
 ## Make your first video
 
 1. Install Crimson:
-   - **Mac**, Apple silicon with macOS 15 or later: [download it](https://github.com/designxdevelop/dxd-crimson/releases/latest/download/Crimson-macOS-arm64.zip) and move it to Applications.
-   - **Windows** 10 or 11, x64: run the [installer](https://github.com/designxdevelop/dxd-crimson/releases/latest/download/Crimson-Windows-x86_64-Setup.exe). It isn't signed with a Windows certificate yet, so Windows may show a warning first.
-   - **Linux**, x86-64 or ARM64: `curl -fsSL https://github.com/designxdevelop/dxd-crimson/releases/latest/download/install.sh | sh`
+   - **Mac**, Apple silicon with macOS 15 or later: [download it](https://cdn.designxdevelop.com/crimson/Crimson-macOS-arm64.zip) and move it to Applications.
+   - **Windows** 10 or 11, x64: run the [installer](https://cdn.designxdevelop.com/crimson/Crimson-Windows-x86_64-Setup.exe).
+   - **Linux**, x86-64 or ARM64: `curl -fsSL https://cdn.designxdevelop.com/crimson/install.sh | sh`
 2. Open Crimson. The progress bar shows which tools it still needs. You can import and edit footage while they download.
 3. Open **Settings** and add a key. A Google Gemini key covers pictures, film, voices and music. To use another provider, add its key and select it for each task in **Models**.
 4. Choose **New Project**, describe the video and get a storyboard with shots, titles, lines and music.
