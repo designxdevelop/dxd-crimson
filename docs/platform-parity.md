@@ -43,11 +43,11 @@ Each cell names the strongest check completed for that feature. **App** means a 
 | Editor and compositor numeric agreement | 42,242 checks | 42,242 checks | 42,242 checks |
 | Text by character, word and line, parents, four matte modes and shutter blur | Media | Media | Media |
 | Website motion, title cards, camera crop and reframing | Media | Media | Media |
-| Baku worlds, 3D film titles and Blender scenes | Media | Open | Media on x64 |
+| Baku worlds, 3D film titles and Blender scenes | Media | Media | Media on x64 |
 | Title sequences, credits and world recovery after interruption | Double | Test | Double |
 | Screen and window recording, countdown, stop and discard | Double | Media | Media on X11, a display on Wayland |
 | Microphone and computer sound from physical devices | Open | Open | Open |
-| Words, timed transcript, delete a quote, shorten pauses and caption | Open | Media | Media |
+| Words, timed transcript, delete a quote, shorten pauses and caption | Media | Media | Media |
 | SRT, timed captions and transcription request checks | Test | Test | Test |
 | Voiceover, effects, music ducking and overlapping film sound | Media | Media | Media |
 | 4K, SDR, PQ, HLG, H.264, HEVC, ProRes and alpha export | Media | Media | Media |
@@ -58,14 +58,14 @@ Each cell names the strongest check completed for that feature. **App** means a 
 | Model selection, saved settings and provider errors | Double | Test | Double |
 | Setup, progress, checksum rejection and resumed downloads | Test | Test | Package |
 | Updating the running command and MCP server, rejecting invalid updates | Test | Package | Package |
-| Installer and removal | Open | Open | Package |
+| Installer and removal | Open | Package | Package |
 
 The checks live in [the build workflow](../.github/workflows/build.yml), [the Mac suite](../ci/mac.py), [the player harness](../ci/player/run.sh) and [tests](../tests). `blood test` covers shared editor state and platform-specific branches. The Motion comparisons use the same [editor cases](../tests/test_motion_parity.js) on all three desktops. Frame tests decode the exported files. Service tests use local stand-ins and synthetic credentials. No live generation is required.
 
 ## Where systems differ
 
 - **Linux coverage.** The x86-64 package is tested on Arch, Debian 12 and 13, Fedora, openSUSE Tumbleweed and Ubuntu 22.04 and 24.04. The desktop checks use X11 and Sway. The architecture and driver requirements above still apply. A terminal and MCP work without the Vulkan window.
-- **Intel laptop.** The x86-64 package sustained 29.95 fps for 1080p30 HEVC Main 10 PQ with VA-API on Iris Plus under Omarchy and Hyprland. All 122 consecutive frames appeared. The software fallback sustained 29.9 fps. The native 557 × 722 window showed the clocks and all 14 tools, including Words and Style. Measuring display calibration or physical audio needs separate testing.
+- **Intel laptop.** The x86-64 package sustained 29.95 fps for 1080p30 HEVC Main 10 PQ with VA-API on Iris Plus under Omarchy and Hyprland. All 122 consecutive frames appeared. The software fallback sustained 29.9 fps. The same footage in reverse at 2x shows 43 to 45 pictures a second, with one gap of up to half a second near the start. A jump to a distant place takes 0.26 to 0.49 seconds. Rotated phone clips do not use this faster decoding. The native 557 × 722 window showed the clocks and all 14 tools, including Words and Style. Measuring display calibration or physical audio needs separate testing.
 - **Linux ARM64.** The pinned Baku release has no native Linux ARM64 download. Install your distribution's Blender or point `BLENDER_BIN` at it. For a Baku world or film title, render on a supported machine and import the movie. Setup explains this limit. It still gets Chrome, Python and Words where needed.
 - **Recording.** The [recording guide](recording.md#linux-and-windows) covers cursor capture, window occlusion, audio and permissions. Wayland uses PipeWire and the desktop portal. Its picker controls what can be shared. Global click highlighting is unavailable there. For an editable pointer use Motion. On Linux computer sound includes Crimson, so mute playback when recording. Windows and Linux use the editor's stop and discard controls.
 - **Words.** Apple Speech remains the first choice on macOS 26 and later. If its language assets are unavailable, Crimson uses the local Whisper listener used by the other desktops. Whisper downloads the base model once. Timing and supported languages can vary. Optional provider transcription is separate.
