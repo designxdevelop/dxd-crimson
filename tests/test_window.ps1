@@ -63,7 +63,8 @@ function Wait-End($what) {
   Wait-For $what { $app.HasExited }
   if ($app.ExitCode -or (Get-Item "$results\app.log").Length) { throw "It ended with $($app.ExitCode): $(Get-Content "$results\app.log")" }
 }
-function Get-Key { '{"account":"openai_api_key"}' | & $Program native secret }
+# The first Add key button belongs to Gemini, the default provider.
+function Get-Key { '{"account":"gemini_api_key"}' | & $Program native secret }
 
 # Not USERPROFILE: without the desktop in there, Windows' dialogs complain.
 $person = "$env:PUBLIC\Jörg Test"
