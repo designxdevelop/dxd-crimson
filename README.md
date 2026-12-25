@@ -50,7 +50,7 @@ All of it is in the [release notes](https://github.com/designxdevelop/dxd-crimso
    - **Windows** 10 or 11, x64: run the [installer](https://github.com/designxdevelop/dxd-crimson/releases/latest/download/Crimson-Windows-x86_64-Setup.exe). It isn't signed with a Windows certificate yet, so Windows may show a warning first.
    - **Linux**, x86-64 or ARM64: `curl -fsSL https://github.com/designxdevelop/dxd-crimson/releases/latest/download/install.sh | sh`
 2. Open Crimson. The progress bar shows which tools it still needs. You can import and edit footage while they download.
-3. Open **Settings** and add a key. A Google Gemini key covers pictures, film, voices and music. An OpenCode Zen key covers everything except music.
+3. Open **Settings** and add a key. A Google Gemini key covers pictures, film, voices and music. To use another provider, add its key and select it for each task in **Models**.
 4. Choose **New Project**, describe the video and get a storyboard with shots, titles, lines and music.
 5. Press **Make all**. It shows the total before it spends anything.
 
