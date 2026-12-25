@@ -250,6 +250,10 @@ def check_wayland(folder):
         assert seen["picker"] and not seen["clicks"] and not seen["note"], seen
         film = folder / "wayland.mp4"
         recorder.start(film, "", clicks=False, delay=1)
+        # The portal sends a still screen once, and now and then before PipeWire has connected us. The next change brings another
+        # picture. Do not have it begin anew instead: xdg-desktop-portal-wlr 0.8 does not survive that.
+        time.sleep(1)
+        begin("swaybg", "-o", "HEADLESS-1", "-m", "solid_color", "-c", "#9944cc")
         recorder.hear("recorder", "countdown", 15)
         recorder.hear("recorder", "recording", 15)
         time.sleep(1)

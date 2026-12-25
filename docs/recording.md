@@ -22,6 +22,7 @@ Click **Record**, set the options, and choose what to record. Crimson counts dow
 | A window that others cover | recorded whole | recorded whole | recorded whole with ffmpeg 8.1 or newer and a graphics driver, else Crimson says to keep it in front |
 
 - Under Wayland it needs PipeWire and the xdg-desktop-portal of your desktop, such as `xdg-desktop-portal-hyprland`, `-wlr`, `-gnome` or `-kde`. Which of them share single windows is up to them. If one is missing, the sheet says so.
+- On Sway and similar desktops a recording of a completely still screen can wait for its first picture. It begins as soon as something on the screen changes. After 30 seconds without a picture Crimson gives up and says so.
 - The film has the chosen frame rate throughout. A still desktop repeats its picture.
 - A window keeps the size it has at the start. If it grows or shrinks, it is fitted into that size. Under Wayland it is cut off or gets a black edge.
 - There is no **Include menu bar**, and no icon beside the clock: return to Crimson to stop.
