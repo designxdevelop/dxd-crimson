@@ -20,13 +20,44 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           CDN_TOKEN: ${{ secrets.CDN_TOKEN }} # may only write to crimson/
         run: |
+          set -euo pipefail
           test -n "$CDN_TOKEN" || { echo "The secret CDN_TOKEN is missing."; exit 1; }
           cdn=https://cdn.designxdevelop.com
           gh release download -R "$GITHUB_REPOSITORY" -D files -p 'Crimson-macOS-*.zip' -p 'Crimson-Windows-*' -p 'Crimson-Linux-*' -p SHA256SUMS.txt
           cd files
           sha256sum --check --ignore-missing SHA256SUMS.txt
-          for f in *; do
+
+          # The Windows ZIP can exceed the CDN's 100 MB request limit. The old
+          # object stays available until the CDN assembles all parts in order.
+          multipart() (
+            file=$1
+            key="crimson/$file"
+            work=$(mktemp -d)
+            upload=(curl -fsS "$cdn/api/objects/upload" --url-query "key=$key" -H "Authorization: Bearer $CDN_TOKEN")
+            start=$("${upload[@]}" -X POST -H 'Content-Type: application/octet-stream' --data-binary '')
+            id=$(jq -er '.uploadId | select(type == "string" and length > 0)' <<< "$start")
+            upload+=(--url-query "uploadId=$id")
+            trap '"${upload[@]}" -X DELETE -o /dev/null || true' EXIT
+            bytes=$(jq -er '.partBytes | select(. >= 5242880 and . < 100000000)' <<< "$start")
+            split -b "$bytes" -a 4 "$file" "$work/part-"
+            number=0
+            for chunk in "$work"/part-*; do
+              number=$((number + 1))
+              "${upload[@]}" --retry 3 --url-query "part=$number" -T "$chunk" |
+                jq -ec --argjson n "$number" 'select(.ok and .partNumber == $n and .etag) | {partNumber, etag}' >> "$work/parts"
+            done
+            jq -s '{parts: .}' "$work/parts" > "$work/finish.json"
+            "${upload[@]}" -X POST -H 'Content-Type: application/json' --data-binary "@$work/finish.json" |
+              jq -e --arg k "$key" --argjson size "$(wc -c < "$file")" '.ok and .key == $k and .size == $size' > /dev/null
+            trap - EXIT
+          )
+
+          for f in Crimson-* SHA256SUMS.txt; do
             echo "Sending $f"
+            if [ "$(wc -c < "$f")" -ge 100000000 ]; then
+              multipart "$f"
+              continue
+            fi
             curl -fsS --retry 3 -o /dev/null -X PUT "$cdn/api/objects" -H "Authorization: Bearer $CDN_TOKEN" \
               -H "X-DXD-Object-Key: crimson/$f" -H "Content-Type: application/octet-stream" --data-binary "@$f"
           done
