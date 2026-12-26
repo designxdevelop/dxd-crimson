@@ -7,6 +7,7 @@ import ast
 import inspect
 import json
 import os
+import plistlib
 import re
 import shutil
 import subprocess
@@ -563,10 +564,21 @@ class BakuBridgeTest(TempDir):
 
 
 class SourceTest(unittest.TestCase):
-    def test_no_former_name(self):
-        former = re.compile("blood" + r"[\s_-]?" + "shot", re.I)
-        files = [p for d in (BRIDGES, ROOT / "tests") for p in d.rglob("*") if p.is_file() and p.suffix != ".pyc"]
-        self.assertEqual([str(p) for p in files if former.search(p.name + p.read_text(errors="ignore"))], [])
+    def test_crimson_identity(self):
+        # Bloodshot is a renderer now. Keep it distinct from the app, its bundle
+        # identifier, project namespace and environment variables.
+        info = plistlib.loads((ROOT / "macos/Info.plist").read_bytes())
+        self.assertEqual(info["CFBundleIdentifier"], "com.designxdevelop.crimson")
+        self.assertEqual(info["CFBundleName"], "Crimson")
+        self.assertIn("Name=Crimson", (ROOT / "scripts/crimson.desktop").read_text().splitlines())
+        self.assertIn('name: "dxd_crimson"', (ROOT / "package.blood").read_text())
+        former = r"blood[\s_-]?shot"
+        stale = re.compile(rf"(?:dxd[-_]|com\.designxdevelop\.){former}\b|"
+                           rf"\b{former}(?:\.app|\.exe|_HOME|_ROOT)\b", re.I)
+        for folder in (BRIDGES, ROOT / "tests"):
+            for p in folder.rglob("*"):
+                if p.is_file() and p.suffix in {".py", ".js", ".m", ".c", ".sh", ".blood", ".md"}:
+                    self.assertNotRegex(p.name + "\n" + p.read_text(encoding="utf-8"), stale, str(p))
 
     def test_baku_templates_share_one_rig(self):
         rigs = {p.read_text().split("// ---- shared rig")[1].split("// ---- end shared rig")[0]

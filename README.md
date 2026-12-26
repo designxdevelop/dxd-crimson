@@ -38,7 +38,7 @@ All of it is in the [release notes](https://github.com/designxdevelop/dxd-crimso
 
 ## What you can make
 
-- **Film scenes** with people who look the same in every shot, and speak. String them together into [short films](docs/films.md) of up to five minutes.
+- **Film scenes** with people who look the same in every shot, and speak. Plan a [film](docs/films.md) up to an hour long by setting a storyboard target.
 - **[3D worlds](docs/worlds.md)** as big as a landscape, rendered locally for free. Fly through one, and come out in the next scene.
 - **Any look.** Clay, anime, a 1930s cartoon, a woodblock print. Keep the moment and change the word.
 - **Voices, music and sound effects.** Type a line and pick a voice. Describe a track, or a thunderclap. The music dips when someone speaks.

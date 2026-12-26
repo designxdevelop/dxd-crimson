@@ -1,8 +1,10 @@
 # Make a short film
 
-A video needs no website. Ask for a film, a story or a scene of up to five minutes, in the app or from your agent:
+A video needs no website. Ask for a film, a story or a scene in the app or through your agent.
 
 > A three-minute short film about an old lighthouse keeper who finds a message in a bottle and answers it.
+
+Set **Target** in **Ideas** to `3:00` for this example. Choose a minimum or maximum if you want some flexibility. The target can be up to one hour. For longer stories, Crimson writes sections of up to two minutes each and carries the cast and story forward. **Timed outline** lays out the same running time locally without calling a model.
 
 Crimson writes the story, the lines and a cast. It makes one picture of every person, place and thing that comes back, and films each shot with those pictures, so they look the same throughout. Your dog, your product or a drawing can play a part, too, from a picture of your own. Change a look or a line, and only the clips it touches have to be made again.
 

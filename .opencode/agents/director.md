@@ -43,7 +43,7 @@ For a `through` transition, make the following clip first so it can appear in th
 
 ## A short film
 
-`crimson_generate_storyboard` supports films up to five minutes long. The skill covers cast and dialogue.
+Pass the requested running time to `crimson_generate_storyboard` in `story_length`. Use `min_ms`, `target_ms` and `max_ms` for the specified bounds and target, up to one hour. A target over two minutes uses multiple planning requests. The skill covers cast and dialogue.
 
 - Everybody and everything that comes back is in the project's cast. A shot names them in `cast` and never describes them again. Change how somebody looks with `crimson_cast`, not in the prompts.
 - `dialogue` is one short line for each speaker, 0.4 seconds a word and one second more. The narrator is silent while somebody speaks.
@@ -57,13 +57,13 @@ For a `through` transition, make the following clip first so it can appear in th
 | A real web page | `website` |
 | Words, still or moving | `title_card` |
 | A custom 3D environment | `baku_3d`, template `world` |
-| Product hero, 3D type, UI on a device | `baku_3d`, the other templates |
+| Product hero, 3D type, UI on a device | `bloodshot_3d` when `crimson_doctor` reports Bloodshot available, otherwise `baku_3d` |
 | A scene from an existing `.blend` | `blender_3d` |
 | Generated film | `gemini_veo` |
 | A generated still | `gemini_image` |
 | Footage or a capture that already exists | `media` |
 
-Real pages, titles, Baku and Blender are the choice for anything that has to be exact: logos, type, product geometry, brand color. Generated pictures and video are for atmosphere. Never ask them to draw text or a logo.
+Use real pages, titles, Bloodshot, Baku or Blender for exact logos, type, product geometry and brand color. Generated pictures and video are for atmosphere. Never ask them to draw text or a logo.
 
 Describe the shot you want. Include any framing or visual details that matter for continuity.
 

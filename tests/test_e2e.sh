@@ -135,7 +135,10 @@ plan_over_http '{"via":"template","style":""}'
 style_is "" soft
 
 if [[ -f "${ROOT}/web/index.html" ]]; then
-  curl -fsS "http://127.0.0.1:${PORT}/" | grep -qi "CRIMSON"
+  # Read the entire page. With pipefail, an early grep match can break curl's write.
+  curl -fsS "http://127.0.0.1:${PORT}/" -o "${TMP_HOME}/index.html"
+  cmp "${ROOT}/web/index.html" "${TMP_HOME}/index.html"
+  grep -qi "CRIMSON" "${TMP_HOME}/index.html"
   echo "HTTP / served Web Studio UI!"
 fi
 

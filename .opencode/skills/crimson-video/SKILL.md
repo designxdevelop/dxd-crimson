@@ -36,14 +36,14 @@ OpenCode adds the server name in front of each tool, so `crimson_doctor` is list
 | `crimson_list_projects` | none | Every video, those saved as `.crimson` files too |
 | `crimson_create_project` | **name**, id, brief, aspect (`16:9`, `9:16`, `1:1`, `4:5`, `3:2`, `21:9`, `4k`), fps, brand_name, primary_color | A new, empty video. Without `brand_name` the brand is a placeholder, "Crimson by DXD", which belongs in no video |
 | `crimson_get_project` | **project_id** | The project, with exact frames and timecodes |
-| `crimson_add_shot` | **project_id**, **name**, **kind**, duration_ms, prompt, headline, subheadline, template, camera_motion, transition, image_path, video_path, blend_path, cast, dialogue | One shot added at the end |
+| `crimson_add_shot` | **project_id**, **name**, **kind**, duration_ms, prompt, headline, subheadline, template, bloodshot, camera_motion, transition, image_path, video_path, blend_path, cast, dialogue | One shot added at the end |
 | `crimson_cast` | **project_id**, name, kind, look, voice, picture, rename, make, remove | The cast of a film read, or one member added, changed, pictured or removed |
 | `crimson_edit_clip` | **project_id**, **clip_id**, set, keep, position, delete | One shot or sound changed, moved or deleted |
 | `crimson_words` | **project_id**, cut, remove_ums, shorten_pauses, captions, language | What is said in the video, with times. `cut` takes quotes and cuts the video there. Free, on this Mac |
 | `crimson_world` | **project_id**, **clip_id**, scene, frames | A world built, kept on its clip and shown in pictures. Without `scene` and `frames`: how to write one |
 | `crimson_make_clip` | **project_id**, **clip_id**, preview, budget_usd | That clip filmed, rendered or generated |
 | `crimson_look` | **project_id**, clip_id, at_ms | Pictures of a finished clip, or one of every clip |
-| `crimson_generate_storyboard` | **project_id**, brief, style, shot_count | Shots, voice lines and a music brief. They replace the current ones |
+| `crimson_generate_storyboard` | **project_id**, brief, style, story_length, shot_count | Shots, voice lines and a music brief. They replace the current ones |
 | `crimson_generate_image` | **project_id**, **prompt**, filename, model, aspect | A generated still in `assets/` |
 | `crimson_generate_video` | **project_id**, **prompt**, filename, image_path, model, aspect, duration_ms | 3 to 15 seconds of AI video. `image_path` becomes its first frame |
 | `crimson_add_voiceover` | **project_id**, **text**, voice, style, start_ms, volume | A spoken line on the voice track |
@@ -82,7 +82,7 @@ Two ways join worlds and film into one take. They are the `transition` of the se
 
 ## Short films
 
-`crimson_generate_storyboard` can plan a film up to five minutes long with a script, cast and dialogue.
+`crimson_generate_storyboard` can plan a film up to one hour long with a script, cast and dialogue. Pass a requested duration in `story_length`, for example `{"target_ms":1800000}` for 30 minutes. Include `min_ms` or `max_ms` for bounds. Omit the object to keep saved settings or pass `{}` to clear them. Long targets use multiple planning requests, one per two minutes or fraction thereof.
 
 **Ask first.** A film costs about 7 cents a second with Google, so three minutes come to about $13. The answer of `crimson_generate_storyboard` ends with the price of this one. Tell the person, and pass what they agree to as `budget_usd`. Without it nothing is made when the video still needs more than $2. `crimson render` has `--budget` for the same. Never choose the amount yourself.
 
@@ -125,7 +125,8 @@ Use Crimson tools to update projects. Do not write `project.json` directly while
 
 ### Values
 
-- `kind`: `website`, `title_card`, `baku_3d`, `blender_3d`, `gemini_image`, `gemini_veo`, `media`
+- `kind`: `website`, `title_card`, `bloodshot_3d`, `baku_3d`, `blender_3d`, `gemini_image`, `gemini_veo`, `media`
+- When `crimson_doctor` reports Bloodshot available, prefer `bloodshot_3d` for `product_turntable`, `title_monolith` and `device_showcase`. The optional `bloodshot` object sets `shape`, `orbit`, `light`, `roughness` and `samples`. Use `crimson_make_clip` with `preview` for a draft. Keep the renderer on existing shots unless asked to switch.
 - `prompt` of a `website`: the address. Several addresses with spaces between them make a wall. With one address a wall shows that site's own pages
 - `camera_motion` of a `website`: `static` holds the top of the page, `fly` swings it in, `wall` is a tilted wall of pages, anything else scrolls
 - `camera_motion` of an AI picture: `zoom_in`, `zoom_out`, `pan_left`, `pan_right`, `static`
