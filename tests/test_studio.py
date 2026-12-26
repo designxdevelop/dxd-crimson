@@ -33,14 +33,14 @@ def run(env, *args, data=None, success=True):
 
 
 @contextmanager
-def studio(env):
+def studio(env, binary=BINARY):
     # No --open. Wait for this subprocess to announce the exact bind before use.
     with socket.socket() as s:
         s.bind((HOST, 0))
         port = s.getsockname()[1]
     log = Path(env["HOME"]) / "studio.log"
     with log.open("wb") as out:
-        server = subprocess.Popen([BINARY, "studio", "--port", str(port)], env=env, cwd=env["HOME"],
+        server = subprocess.Popen([binary, "studio", "--port", str(port)], env=env, cwd=env["HOME"],
                                   stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
         try:
             deadline = time.monotonic() + 15

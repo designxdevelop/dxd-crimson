@@ -31,6 +31,7 @@ When the request is for direction or feedback only, give it without changing the
 
 The project's style describes how the video should feel. Let the brief guide the opening, subject, shot choices, rhythm and ending. Honor specific requests over a preset.
 
+- When the project has `prefer_local_3d` enabled, favor local 3D for shots that suit it. Keep explicit requests for other media and leave existing clips alone unless the user asks to change them.
 - Estimate 0.4 seconds per spoken word plus 0.5 seconds per sentence. Use the duration from `crimson_make_clip` to check for overlapping lines.
 - Keep text and faces out of the top 12% and bottom 20% of a 9:16 frame, where the app's own controls sit.
 - Never invent product claims, numbers, customers or quotes. Use the brief for brand details. Omit the placeholders "Crimson by DXD" and "Powered by Blood".

@@ -91,8 +91,10 @@ async function studio(t, prepare = () => {}) {
     }
     if (url === path + '/motion-image') return reply({ path: '/tmp/projects/sample/assets/imported.png' });
     if (url === path + '/estimate') return reply(config.estimate);
+    if (url === path + '/cinemify' && method === 'POST' && config.cinemify) return reply(await config.cinemify());
     if (url === path + '/plan' && method === 'POST') {
       project.story_length = data.story_length;
+      project.prefer_local_3d = data.prefer_local_3d;
       return reply({ ok: true, project, timeline });
     }
     if (url === path + '/assemble') {
@@ -189,7 +191,7 @@ test('storyboard durations save independently and round-trip through the offline
   el('#plan-form').requestSubmit();
   await app.flush();
   assert.deepEqual(app.last('/plan'), {
-    brief: 'A synthetic project', style: '', via: 'template', shot_count: 0,
+    brief: 'A synthetic project', style: '', via: 'template', shot_count: 0, prefer_local_3d: false,
     story_length: { min_ms: 90125, target_ms: 180000, max_ms: 3600000 },
   });
   click('#btn-plan');
@@ -198,6 +200,155 @@ test('storyboard durations save independently and round-trip through the offline
   click('#plan-form [data-close]');
   click('#btn-plan');
   assert.equal(el('#story-min').value, '1:30.125');
+});
+
+test('Cinemify reviews one saved-model suggestion and appends only the edited direction', { skip }, async t => {
+  const app = await studio(t, p => {
+    p.brief = 'Original';
+    p.provider.director = 'openai';
+  });
+  const { click, el, change } = app;
+  const original = '  A storm at sea.\nKeep the ending quiet.  ';
+  app.config.cinemify = () => ({ direction: 'Hold on the horizon.', why: 'It reveals <em>scale</em>.' });
+  change('#project-form [name=brief]', original);
+  click('#btn-plan');
+  change('#plan-form [name=style]', 'Natural light');
+  click('[data-ms="90000"]');
+  click('[name=prefer_local_3d]');
+  assert.match(el('#cinemify-hint').textContent, /Google Gemini.*example.*1 text request.*charges/i);
+  assert.ok(app.calls.every(c => c.method === 'GET'));
+  click('#cinemify-request');
+  click('#cinemify-request');
+  el('#plan-form').requestSubmit();
+  await app.flush();
+  assert.deepEqual(app.last('/cinemify'), {
+    brief: original, style: 'Natural light', prefer_local_3d: true,
+    story_length: { min_ms: 0, target_ms: 90000, max_ms: 0 },
+  });
+  assert.equal(el('#plan-form [name=brief]').value, original);
+  assert.equal(el('#cinemify-direction').value, 'Hold on the horizon.');
+  assert.equal(el('#cinemify-why').textContent, 'It reveals <em>scale</em>.');
+  assert.equal(el('#cinemify-why').childElementCount, 0);
+  change('#cinemify-direction', '  ');
+  assert.ok(el('#cinemify-add').disabled);
+  change('#cinemify-direction', '  Start close.\nPull back.  ');
+  el('#plan-form').requestSubmit();
+  click('#cinemify-add');
+  assert.equal(el('#plan-form [name=brief]').value, original + '\n\nStart close.\nPull back.');
+  assert.equal(app.project.brief, 'Original');
+  assert.deepEqual(app.calls.filter(c => c.method !== 'GET').map(c => c.url), ['/api/projects/sample/cinemify']);
+  assert.ok(el('#dlg-plan').open && el('#cinemify-review').hidden);
+  click('#plan-shots');
+  await app.flush();
+  assert.deepEqual(app.last('/plan'), {
+    brief: original + '\n\nStart close.\nPull back.', style: 'Natural light', prefer_local_3d: true,
+    story_length: { min_ms: 0, target_ms: 90000, max_ms: 0 }, via: 'provider', shot_count: 0,
+  });
+});
+
+test('Local 3D is independent of Cinemify, including with the offline template', { skip }, async t => {
+  const app = await studio(t, p => { p.prefer_local_3d = true; p.brief = 'A crossing'; });
+  const { click, el, change, w } = app;
+  click('#btn-plan');
+  assert.ok(el('[name=prefer_local_3d]').checked);
+  change('#plan-form [name=via]', 'template');
+  assert.ok(el('#cinemify-request').disabled);
+  click('#cinemify-request');
+  const enter = new w.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+  el('#plan-form [name=style]').dispatchEvent(enter);
+  assert.ok(enter.defaultPrevented);
+  assert.ok(app.calls.every(c => c.method === 'GET'));
+  click('#plan-shots');
+  await app.flush();
+  assert.equal(app.last('/plan').prefer_local_3d, true);
+  click('#btn-plan');
+  click('[name=prefer_local_3d]');
+  click('#plan-shots');
+  await app.flush();
+  assert.equal(app.last('/plan').prefer_local_3d, false);
+  assert.equal(app.last('/cinemify'), undefined);
+});
+
+test('Cinemify rejects invalid input and changed providers before a paid request', { skip }, async t => {
+  const app = await studio(t);
+  const { click, el, change } = app;
+  click('#btn-plan');
+  assert.ok(el('#cinemify-request').disabled);
+  change('#plan-form [name=brief]', 'A river');
+  change('#story-target', 'bad');
+  click('#cinemify-request');
+  assert.equal(el('#story-target').getAttribute('aria-invalid'), 'true');
+  change('#story-target', '1m');
+  Object.assign(app.project.provider, { active: 'zen', zen_model: 'new-model' });
+  click('#cinemify-request');
+  await app.flush();
+  assert.match(el('#cinemify-error').textContent, /providers changed/);
+  assert.match(el('#cinemify-hint').textContent, /OpenCode Zen.*new-model/);
+  assert.equal(el('#plan-form [name=brief]').value, 'A river');
+  app.project.provider.active = 'openai';
+  click('#cinemify-request');
+  await app.flush();
+  assert.ok(el('#cinemify-request').disabled);
+  assert.match(el('#cinemify-hint').textContent, /Connect OpenAI/);
+  assert.ok(app.calls.every(c => c.method === 'GET'));
+});
+
+test('Cinemify uses the draft aspect and can stop before or after sending the request', { skip }, async t => {
+  const app = await studio(t, p => { p.brief = 'A river'; });
+  const { click, el, change } = app;
+  change('[name="format.aspect"]', '9:16');
+  click('#btn-plan');
+  change('#plan-form [name=brief]', 'A waterfall');
+  click('#cinemify-request');
+  click('#cinemify-stop');
+  await app.flush();
+  assert.ok(app.calls.every(c => c.method === 'GET'));
+
+  let finish;
+  app.config.cinemify = () => new Promise(resolve => { finish = resolve; });
+  click('#cinemify-request');
+  await app.flush();
+  assert.equal(app.last('/cinemify').aspect, '9:16');
+  assert.ok(!el('#cinemify-stop').hidden && el('#plan-shots').disabled);
+  click('#cinemify-stop');
+  finish({ direction: 'Frame the falls vertically.', why: 'It shows height.' });
+  await app.flush();
+  assert.ok(el('#dlg-plan').open && el('#cinemify-review').hidden);
+  assert.ok(!el('#plan-shots').disabled && !el('#plan-form [name=brief]').readOnly);
+  assert.equal(el('#plan-form [name=brief]').value, 'A waterfall');
+  assert.equal(el('[name="format.aspect"]').value, '9:16');
+  assert.equal(app.project.format.aspect, '16:9');
+  assert.deepEqual(app.calls.filter(c => c.method !== 'GET').map(c => c.url), ['/api/projects/sample/cinemify']);
+});
+
+test('Late replies, errors and discard leave the open brief and project untouched', { skip }, async t => {
+  const app = await studio(t, p => { p.brief = 'A river'; });
+  const { click, el, change } = app;
+  let stale;
+  app.config.cinemify = () => new Promise(resolve => { stale = resolve; });
+  click('#btn-plan');
+  click('#cinemify-request');
+  await app.flush();
+  click('#plan-form [data-close]');
+  click('#btn-plan');
+  change('#plan-form [name=brief]', 'The coast');
+  app.config.cinemify = () => ({ direction: '  ', why: 'Missing suggestion' });
+  click('#cinemify-request');
+  await app.flush();
+  assert.ok(!el('#cinemify-error').hidden && el('#cinemify-review').hidden);
+  app.config.cinemify = () => ({ direction: 'The shore', why: 'New reason' });
+  click('#cinemify-request');
+  await app.flush();
+  stale({ direction: 'Old river', why: 'Old reason' });
+  await app.flush();
+  assert.equal(el('#cinemify-direction').value, 'The shore');
+  click('#cinemify-discard');
+  assert.equal(el('#cinemify-direction').value, '');
+  assert.equal(el('#cinemify-why').textContent, '');
+  assert.equal(el('#plan-form [name=brief]').value, 'The coast');
+  assert.equal(app.project.brief, 'A river');
+  assert.ok(!el('#plan-shots').disabled && !el('[name=prefer_local_3d]').disabled);
+  assert.ok(app.calls.every(c => c.method === 'GET' || c.url.endsWith('/cinemify')));
 });
 
 test('storyboard presets estimate provider requests and Auto clears the duration range', { skip }, async t => {

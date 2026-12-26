@@ -93,12 +93,18 @@ def web(env):
         # Web Studio's Save duration action updates the project without replacing the edit.
         saved = request("PUT", BASE, project)["project"]
         assert saved["story_length"] == project["story_length"] and saved["shots"] == project["shots"]
-        body = {"via": "template", "brief": "The tide turns."}
+        assert not saved["prefer_local_3d"]
+        before = path.read_bytes()
+        for draft in [{"brief": "   "}, {"brief": "Test", "story_length": limits(5000, 3000)}]:
+            request("POST", BASE + "/cinemify", draft, status=400)
+            assert path.read_bytes() == before
+        body = {"via": "template", "brief": "The tide turns.", "prefer_local_3d": True}
         result = request("POST", BASE + "/plan", body)
-        assert result["ok"]
+        assert result["ok"] and result["project"]["prefer_local_3d"]
         schedule(result, project["story_length"], 4320, 36)
         target = limits(180000, 300000, 360000)
-        result = request("POST", BASE + "/plan", dict(body, story_length=target, shot_count=75))
+        result = request("POST", BASE + "/plan", dict(body, story_length=target, shot_count=75, prefer_local_3d=False))
+        assert not result["project"]["prefer_local_3d"]
         assert result["ok"]
         schedule(result, target, 7200, 75)
         schedule(request("GET", BASE), target, 7200, 75)
@@ -131,6 +137,34 @@ def mock_sections(home):
     schedule(json.loads(invoke("show", "reel", "--json")), limits(target=180000), 4320, 36)
     assert not noted(home / "calls")
     env.update(KEYS)
+    # Both editors request only text. A draft with a URL must neither film
+    # a site nor change the on-disk edit, even if the provider answers badly.
+    draft = {"brief": "A letterpress invitation. https://example.org", "style": "Dry humor",
+             "aspect": "4:5", "story_length": limits(target=9000), "prefer_local_3d": True}
+    notes = {"direction": "Stay on the paper as the type lifts.", "why": "The impression reveals the date."}
+    before = manifest(env).read_bytes()
+    (home / "answer.json").write_text(json.dumps(notes))
+    with studio(env, binary) as request:
+        assert request("POST", BASE + "/cinemify", draft) == notes
+        call, = noted(home / "calls")
+        assert call["kind"] == "text" and set(call["schema"]["required"]) == set(notes)
+        assert json.loads(call["prompt"].splitlines()[-1]) == draft
+        assert "Prefer locally rendered 3D" in call["prompt"] and "lighthouse" not in call["prompt"]
+        assert manifest(env).read_bytes() == before
+        (home / "answer.json").write_text('{"direction": "   ", "why": "Missing"}')
+        request("POST", BASE + "/cinemify", draft, status=500)
+        assert len(noted(home / "calls")) == 1 and manifest(env).read_bytes() == before
+    (home / "answer.json").write_text(json.dumps(notes))
+    project = json.loads(before)
+    spec = {"kind": "cinemify", "root": env["CRIMSON_HOME"], "repo_root": str(program), "project": project}
+    response = run(env, binary, "job", data=json.dumps(spec).encode()).decode()
+    event, = [json.loads(line[1:]) for line in response.splitlines() if line.startswith("@{")]
+    assert event["done"] and not event["error"] and not event["plan"]
+    assert event["suggestion"]["notes"] == notes and event["suggestion"]["source"]["brief"] == project["brief"]
+    call, = noted(home / "calls")
+    assert call["kind"] == "text" and "Prefer locally" not in call["prompt"]
+    assert manifest(env).read_bytes() == before
+    print("Cinemify passed. One text request, draft-only review, no project writes or media.")
     # Twenty image shots per section. Only text planning requests are expected.
     shots = [{"name": f"Beacon {i + 1}", "kind": "gemini_image", "beats": 6, "cast": ["Ida"],
               "prompt": f"Ida walks through room {i + 1}."} for i in range(20)]

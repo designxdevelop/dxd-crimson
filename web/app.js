@@ -106,8 +106,8 @@ function shotState(shot) {
 
 /* ---------- API ---------- */
 
-async function api(method, path, body) {
-  const init = { method };
+async function api(method, path, body, signal) {
+  const init = { method, signal };
   if ((method === 'POST' || method === 'PUT') && body !== undefined) {
     init.headers = { 'content-type': 'application/json' };
     init.body = JSON.stringify(body ?? {});
@@ -533,6 +533,7 @@ async function loadProjects() {
 }
 
 function openProject(res) {
+  if ($('dlg-plan').open) $('dlg-plan').close();
   Object.assign(store, { project: res.project, timeline: res.timeline || null, shotId: res.project.shots?.[0]?.id || '', shotDrafts: {}, projectDraft: {}, outputs: {}, shotOut: {}, batchIndex: 0, rev: Date.now() });
   history.replaceState(null, '', `#${encodeURIComponent(res.project.id)}`);
   $('director-form').reset();
@@ -984,6 +985,92 @@ function readLength(report = false, savingOnly = false) {
   return length;
 }
 
+// A suggestion belongs only to this open dialog. Neither previewing it nor
+// adding it to the text field should save drafts or replace any shots.
+let suggestion = null;
+
+function paintCinemify() {
+  const { brief, style, via, prefer_local_3d } = $('plan-form').elements;
+  const settings = store.project?.provider || {};
+  const id = settings.active || 'gemini';
+  const model = settings[id === 'gemini' ? 'gemini_text_model' : id + '_model'];
+  const provider = [providerName(id), model].filter(Boolean).join(' · ');
+  const info = store.providers.find(p => p.id === id);
+  const missing = info && info.status !== 'ready';
+  const offline = via.value === 'template';
+  const action = $('cinemify-request');
+  const reviewing = Boolean(suggestion?.ready);
+  const pending = suggestion && !reviewing;
+  action.hidden = Boolean(suggestion);
+  $('cinemify-stop').hidden = !pending;
+  action.disabled = Boolean(store.busy || suggestion || offline || missing || !brief.value.trim());
+  const hint = $('cinemify-hint');
+  const message = reviewing ? 'Review and edit the suggestion before adding it.' :
+    pending ? 'Waiting for ' + providerName(id) + '. Charges may still apply if you stop waiting.' :
+    offline ? 'Cinemify is unavailable with the offline template.' :
+    missing ? 'Connect ' + providerName(id) + ' in Providers to use Cinemify.' :
+    provider + ' · 1 text request. Charges may apply.';
+  if (hint.textContent !== message) hint.textContent = message;
+  $('cinemify-review').hidden = !reviewing;
+  $('cinemify-add').disabled = !reviewing || !$('cinemify-direction').value.trim();
+  // Keep the source intact until the user accepts or discards the addition.
+  brief.readOnly = style.readOnly = Boolean(suggestion);
+  via.disabled = prefer_local_3d.disabled = $('story-length').disabled = Boolean(suggestion);
+  $('save-duration').disabled = $('plan-shots').disabled = Boolean(store.busy || suggestion);
+}
+
+function clearSuggestion() {
+  suggestion?.controller.abort();
+  suggestion = null;
+  $('cinemify-direction').value = '';
+  $('cinemify-why').textContent = '';
+  $('cinemify-error').hidden = true;
+  paintCinemify();
+}
+
+async function cinemifyBrief() {
+  const dialog = $('dlg-plan');
+  const { brief, style, via, prefer_local_3d } = $('plan-form').elements;
+  const pid = store.project?.id;
+  if (!dialog.open || !pid || suggestion || store.busy || via.value === 'template' || $('cinemify-request').disabled) return;
+  const story_length = readLength(true, true);
+  if (!story_length || !brief.value.trim()) return;
+  const body = { brief: brief.value, style: style.value, story_length, prefer_local_3d: prefer_local_3d.checked };
+  const aspect = store.projectDraft['format.aspect'];
+  const reviewed = JSON.stringify(store.project.provider);
+  const request = { controller: new AbortController() };
+  const active = () => suggestion === request && dialog.open && store.project?.id === pid;
+  suggestion = request;
+  $('cinemify-error').hidden = true;
+  paintCinemify();
+  try {
+    // Check the saved route before the one billable request. beforeGeneration
+    // also flushes drafts, which a read-only preview must leave alone.
+    const fresh = await api('GET', projectPath(pid), undefined, request.controller.signal);
+    if (!active()) return;
+    if (JSON.stringify(fresh.project.provider) !== reviewed) {
+      accept(pid, fresh);
+      throw Error('The providers changed in another window. Review the updated model before retrying.');
+    }
+    if (aspect && aspect !== fresh.project.format.aspect) {
+      body.aspect = reshape(fresh.project.format, aspect).aspect;
+    }
+    const { direction, why } = await api('POST', projectPath(pid, '/cinemify'), body, request.controller.signal);
+    if (!active()) return;
+    if (typeof direction !== 'string' || !direction.trim()) throw Error('The provider returned no suggestion.');
+    $('cinemify-direction').value = direction.trim();
+    $('cinemify-why').textContent = typeof why === 'string' ? why.trim() : '';
+    request.ready = true;
+    paintCinemify();
+    $('cinemify-direction').focus();
+  } catch (err) {
+    if (!active()) return;
+    clearSuggestion();
+    $('cinemify-error').textContent = err.message;
+    $('cinemify-error').hidden = false;
+  }
+}
+
 const plan = (body) => job('AI Plan', async (pid) => {
   if (body.via === 'template') await flush(pid);
   else await beforeGeneration(pid);
@@ -1060,6 +1147,7 @@ function paintMediaProvider() {
 }
 
 function paintProvider() {
+  if ($('dlg-plan').open) paintCinemify();
   const settings = store.project?.provider || {};
   const id = settings.active || 'gemini';
   const info = store.providers.find(provider => provider.id === id);
@@ -1105,7 +1193,7 @@ async function loadHealth() {
 
 /* ---------- wiring ---------- */
 
-const value = (el) => (el.type === 'number' ? Math.round(Number(el.value)) : el.value);
+const value = (el) => el.type === 'checkbox' ? el.checked : el.type === 'number' ? Math.round(Number(el.value)) : el.value;
 const formBody = (form) => Object.fromEntries([...form.elements].filter((el) => el.name).map((el) => [el.name, value(el)]));
 
 function onShotInput({ target }) {
@@ -1143,8 +1231,28 @@ function wire() {
   $('btn-plan').onclick = () => {
     $('plan-form').elements.brief.value = store.projectDraft.brief ?? store.project.brief ?? '';
     $('plan-form').elements.style.value = store.project.style || '';
+    $('plan-form').elements.prefer_local_3d.checked = store.project.prefer_local_3d === true;
+    clearSuggestion();
     showLength(store.projectDraft.story_length ?? store.project.story_length);
     $('dlg-plan').showModal();
+  };
+  $('dlg-plan').onclose = () => { if (!$('dlg-plan').open) clearSuggestion(); };
+  $('cinemify-request').onclick = cinemifyBrief;
+  $('cinemify-stop').onclick = $('cinemify-discard').onclick = () => {
+    clearSuggestion();
+    $('cinemify-request').focus();
+  };
+  $('cinemify-add').onclick = () => {
+    const direction = $('cinemify-direction').value.trim();
+    if (!suggestion?.ready || !direction || !$('dlg-plan').open) return;
+    const brief = $('plan-form').elements.brief;
+    brief.value += '\n\n' + direction;
+    clearSuggestion();
+    brief.focus();
+    brief.setSelectionRange(brief.value.length, brief.value.length);
+  };
+  $('plan-form').onkeydown = e => {
+    if (e.key === 'Enter' && e.target.tagName === 'INPUT' && !e.isComposing) e.preventDefault();
   };
   $('duration-presets').onclick = ({ target }) => {
     const preset = target.dataset.ms;
@@ -1159,7 +1267,13 @@ function wire() {
       readLength();
     }
   };
-  $('plan-form').oninput = () => readLength();
+  $('plan-form').oninput = ({ target }) => {
+    if (target !== $('cinemify-direction')) {
+      $('cinemify-error').hidden = true;
+      readLength();
+    }
+    paintCinemify();
+  };
   $('save-duration').onclick = async () => {
     const length = readLength(true, true);
     if (!length) return;
@@ -1223,6 +1337,7 @@ function wire() {
   };
   $('plan-form').onsubmit = (e) => {
     e.preventDefault();
+    if (suggestion || store.busy || !$('dlg-plan').open) return;
     const story_length = readLength(true);
     if (!story_length) return;
     $('dlg-plan').close();

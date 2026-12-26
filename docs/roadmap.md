@@ -1,6 +1,13 @@
 # Crimson roadmap
 
-## 1.1.1 · Fixes in this patch
+## 1.1.2 · Storyboard controls
+
+- **Cinemify my prompt** suggests a way to photograph your idea and explains one choice. Edit, accept or discard the suggestion before planning. Your original words stay in the brief.
+- **Prefer local 3D** asks the planner to use local rendering where it suits the subject. You can use it with or without Cinemify. Review the proposed shots and cost before making media.
+
+See [how to write a shot](cinematography.md) for examples.
+
+## 1.1.1 · Editing fixes
 
 - **Storyboards.** With **From the brief**, the planner develops a direction for this video and carries it across sections. Only a world with a **Through** transition gets instructions for building an opening. Review the direction in **Ideas** and the shots on the timeline before choosing **Make all**. A new storyboard starts fresh.
 - **Voice timing.** The planner leaves space for narration and checks the actual recording lengths as they arrive. It fits the lines around dialogue and manually placed voices. Audio files imported together or added consecutively from Media start one after another, even across tracks.

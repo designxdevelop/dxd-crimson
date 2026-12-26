@@ -69,7 +69,9 @@ Everything you make lands on [one timeline](docs/editing.md). Trim it, split it,
 
 ## Storyboard and rendering controls
 
-Leave **From the brief** selected to let the planner develop a direction for your video. Review the direction in **Ideas** and the shots on the timeline before **Make all**. See the [1.1.1 fixes and proposed 1.2.0 roadmap](docs/roadmap.md).
+Leave **From the brief** selected to let the planner develop a direction for your video. Review the direction in **Ideas** and the shots on the timeline before **Make all**. See the [latest changes and 1.2.0 roadmap](docs/roadmap.md).
+
+In 1.1.2, choose **Cinemify my prompt** below the brief to get a suggested camera direction and a short explanation. Edit the suggestion, then choose **Add to brief** or **Discard**. This uses one request to your storyboard text model. **Prefer local 3D** works independently and asks the planner to favor local renders where they fit. See [how to write a shot](docs/cinematography.md).
 
 In **Ideas**, pick a target of **1:30**, **3:00**, **5:00** or **30:00**, or type any duration up to one hour in **Minimum**, **Target** or **Maximum**. Leave a field empty to give the planner room. **Auto** clears the three fields. **Timed outline** makes an editable timeline locally at no charge. AI storyboards longer than two minutes use several planning requests. The window shows how many before you start.
 
