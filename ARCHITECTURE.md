@@ -1,6 +1,6 @@
 # How Crimson is built
 
-One [Blood](https://blood-lang.org/) 0.0.21 program runs the editor, command line, MCP server and loopback Web Studio. On a Mac it calls Objective-C for AppKit, WebKit, ScreenCaptureKit, AVFoundation and the Core Image compositor, [elsewhere](#linux-and-windows) a part of its own in C. Other processes include FFmpeg, Chrome, Blender, Baku, DaVinci Resolve, OpenCode and provider clients.
+One [Blood](https://blood-lang.org/) 0.0.21 program runs the native desktop editor, command line, MCP server and optional local automation API. On a Mac it calls Objective-C for AppKit, ScreenCaptureKit, AVFoundation and the Core Image compositor, [elsewhere](#linux-and-windows) a part of its own in C. Other processes include FFmpeg, Chrome, Blender, Baku, DaVinci Resolve, OpenCode and provider clients.
 
 | File | What it does |
 | --- | --- |
@@ -31,11 +31,11 @@ One [Blood](https://blood-lang.org/) 0.0.21 program runs the editor, command lin
 | `src/gemini.blood`, `src/openai.blood`, `src/zen_video.blood`, `src/zen_voice.blood` | Generated media |
 | `src/documents.blood`, `native/crimson_documents.m` | Home, recent projects, menus, Finder and package access |
 | `native/crimson_capture.m` | Window and display recording with optional sound |
-| `src/panels.blood`, `native/crimson_panel.m`, `web/motion/`, `web/output/` | Motion, canvas, export and model panels |
+| `src/panels.blood`, `src/tool_ui.blood`, `src/motion_ui.blood`, `src/export_ui.blood`, `src/canvas_ui.blood`, `src/providers_ui.blood`, `src/compare_ui.blood` | Native Motion, canvas, export, model and Compare takes sheets |
 | `src/captions.blood`, `src/transcribe.blood` | Local subtitle files and optional Zen transcription |
 | `src/delivery.blood`, `native/crimson_motion.m`, `native/crimson_render.m` | Output validation, layers, color conversion and rendering |
 | `src/baku.blood`, `src/blender.blood`, `src/resolve.blood`, `src/opencode.blood` | The other apps |
-| `src/mcp.blood`, `src/server.blood` | MCP over stdio, and the browser version on `127.0.0.1` |
+| `src/mcp.blood`, `src/server.blood` | MCP over stdio, and the optional local automation API on `127.0.0.1` |
 | `src/update.blood` | Keeps an installed app current |
 | `src/platform.blood`, `native/port/` | What macOS, Linux and Windows do differently |
 | `src/textbox.blood`, `src/menu.blood`, `src/secret.blood`, `src/recorder.blood`, `src/icons.blood` | Parts of the editor that the Mac brings along: the box for prompts, the menu, the field for API keys, the sheet for recordings, the icons |
@@ -213,20 +213,13 @@ When somebody changes a clip but wants to keep its look, `after` holds a picture
 
 `cut`, `punch` (lands too large and snaps to size), `flash`, `fade`, `through` or `flow`. Punch and flash are part of the clip's own media. Moving pages and moving type land by themselves, and footage takes neither.
 
-A `fade` works for every clip, footage too. The player and the export draw it over the picture of the clip before, in linear light, so changing it makes no clip again. It takes `transition_ms`, or half a second when that is 0, and never more than half of the clip. The clip before runs on past its cut while its media lasts, then holds its last frame. The first clip fades in from the background. Layers stay above a fade, and the sound cuts. The browser version plays a cut there and exports the fade.
+A `fade` works for every clip, footage too. The player and the export draw it over the picture of the clip before, in linear light, so changing it makes no clip again. It takes `transition_ms`, or half a second when that is 0, and never more than half of the clip. The clip before runs on past its cut while its media lasts, then holds its last frame. The first clip fades in from the background. Layers stay above a fade, and the sound cuts. The player and export play a cut there and export the fade.
 
 `through` belongs to the clip right after a world. The film of that clip is seen through an opening of the world before its cut, and the camera ends inside it, so the last frame of the world is the picture before the first frame of the clip. `flow` belongs to generated film after a world or after other film: its first frame is the last picture of the clip before. Anywhere else both are a plain cut (`can_enter` in `src/model.blood`).
 
-## The browser version (`crimson studio`, `127.0.0.1:4310`)
+## The local automation API (`crimson studio`, `127.0.0.1:4310`)
 
-It listens on the loopback interface, checks `Host` and `Origin`, takes only JSON for changes, serves media sandboxed, and runs one render at a time.
-
-Static UI files:
-- `GET /` -> `web/index.html`
-- `GET /styles.css` -> `web/styles.css`
-- `GET /app.js` -> `web/app.js`
-
-Shared panels load from `/motion/` and `/output/`. `POST /api/models` requests available IDs for linked accounts. The project routes `POST /api/projects/:id/preview` and `POST /api/projects/:id/motion-image` handle a composited preview and a local layer asset respectively.
+All editing UI is native Blood in the desktop app; there is no web UI and no WebKit view. The optional loopback API remains for automated clients and tests. It checks `Host` and `Origin`, takes only JSON for changes, serves media sandboxed, and runs one render at a time. `POST /api/models` requests available IDs for linked accounts. `POST /api/projects/:id/preview` and `POST /api/projects/:id/motion-image` handle a composited preview and a local layer asset respectively.
 
 JSON API:
 - `GET /api/health` ->

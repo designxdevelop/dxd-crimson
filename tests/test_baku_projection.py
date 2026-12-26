@@ -52,7 +52,7 @@ class ProjectionPreflight(unittest.TestCase):
         guide = (baku.BRIDGE / "SCENE.md").read_text(encoding="utf-8")
         for key, scan in scans.items():
             self.assertIn(key, guide)
-            sample = baku.ROOT / "web/surfaces" / (key.replace(":", "-") + ".png")
+            sample = baku.ROOT / "assets/surfaces" / (key.replace(":", "-") + ".png")
             self.assertTrue(sample.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"), sample)
             for channel in ["diff", "nor_gl", "disp", "arm"]:
                 path = baku.BRIDGE / "surfaces" / f"{scan['name']}_{channel}_{scan.get('resolution', '1k')}.jpg"

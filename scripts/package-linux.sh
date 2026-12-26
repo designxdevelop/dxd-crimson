@@ -20,7 +20,7 @@ strip --strip-unneeded "$APP/lib/libwgpu_native.so"
 
 cp LICENSE "$APP/share/LICENSE.txt"
 cp THIRD-PARTY-NOTICES.txt "$APP/share/"
-cp -R opencode.json bridges web fonts .opencode "$APP/share/"
+cp -R opencode.json bridges assets fonts .opencode "$APP/share/"
 
 # A minimal desktop can run the editor and still lack the X11 capture or VA-API
 # libraries. Prefer the system's driver stack and use these copies as a fallback.

@@ -23,7 +23,6 @@ podman run --rm -v "$work:/build" -v "$media:/media-cache" -w /build \
   blood build --release dxd_crimson.main -o bin/crimson
   bin/crimson --version
   blood test
-  python3 tests/test_panel.py
   python3 tests/test_update.py
   if test -f /media-cache/tools.tar; then
     tar xf /media-cache/tools.tar

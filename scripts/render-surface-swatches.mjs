@@ -10,7 +10,7 @@ import {scans} from '../bridges/baku/scene_spec.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const kit = join(root, 'bridges/baku');
-const destination = resolve(process.argv[2] || join(root, 'web/surfaces'));
+const destination = resolve(process.argv[2] || join(root, 'assets/surfaces'));
 const script = readFileSync(join(kit, 'directed.js'), 'utf8');
 const sizes = {dark_rock: .48, walnut: .42, jute: .051, plaster: .25, steel: .54, soil: .68, shore: .72, ochre: .74};
 

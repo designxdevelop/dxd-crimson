@@ -93,7 +93,7 @@ def verify_preview(home, env, binary):
     assert restored["video_path"] == original["video_path"] and restored["image_path"] == original["image_path"]
     assert restored["duration_ms"] == original["duration_ms"]
     assert not noted(home / "calls")
-    print("Native job and Web Studio passed. Mixed media preview, no providers, conversion and reopen.")
+    print("Native job and local API passed. Mixed media preview, no providers, conversion and reopen.")
 
 
 def writer_stub(home, args):

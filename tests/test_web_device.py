@@ -97,7 +97,7 @@ def exercise(home):
     # The absent optional sound helper must be reported, without losing the film.
     assert "No draft sound" in preview["note"]
     assert len(noted(home / "requests")) == 2
-    print("Web Studio and MCP passed. Local-only authoring, edit conflicts, saved scenes and assembled previews.")
+    print("Local API and MCP passed. Local-only authoring, edit conflicts, saved scenes and assembled previews.")
 
 
 if __name__ == "__main__":

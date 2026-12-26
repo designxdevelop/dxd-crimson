@@ -12,7 +12,7 @@ The light disappears before the eye moves. The audience gets a fraction of a sec
 
 ## Try it in Crimson
 
-1. Write the idea on the opening screen or under **Ideas → Storyboard**. In Web Studio, open **AI Plan**.
+1. Write the idea on the opening screen or under **Ideas → Storyboard**.
 2. If you want to build more shots locally, turn on **Prefer local 3D**. It also works when you write the whole brief yourself.
 3. Choose **Cinemify my prompt**. Read the suggested direction and the explanation below it. Change anything that feels wrong.
 4. Choose **Add to brief** to append the edited direction. Only the direction goes into the brief. **Discard** keeps your original. On desktop, Undo removes an accepted addition in one step.

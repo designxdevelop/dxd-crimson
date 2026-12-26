@@ -82,7 +82,7 @@ python3 examples/direction/make_film.py afterlight --workspace "$work"
 python3 examples/direction/make_film.py murmuration --workspace "$work"
 python3 examples/direction/make_film.py glasswing --workspace "$work"
 python3 examples/direction/make_film.py autumn --workspace "$work"
-./bin/crimson studio --workspace "$work" --open
+./bin/crimson app --workspace "$work"
 ```
 
 Each project lives under `$work/projects/<film>`. The script uses `init --empty`, `direction --file` and `shot add --scene` in a temporary workspace. It moves the completed project into place after validation and refuses to overwrite an existing project. The new project owns its scene data. Edits leave the examples intact.

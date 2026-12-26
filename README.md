@@ -27,7 +27,7 @@ Crimson runs on Windows and Linux, too. The tools now run down the whole left si
 
 ![Motion, open on a perfume ad. A glass drop fills the canvas beside the words Eau de Render, with keyframes for opacity and tracking on the timeline below.](docs/images/motion.png)
 
-- **Motion works like After Effects.** Property rows with keyframes, a graph editor, text animations, parents, mattes and motion blur.
+- **Motion works like After Effects.** Native layers, property rows with keyframes and easing, text animations, parents, mattes and motion blur.
 - **A timeline with room.** Move several clips at once, lay films over films, drag fades, and fold a pile of layers into one bar.
 - **Cut by the words.** Crimson writes down what is said. Delete a sentence and it is gone from the video.
 - **Several timelines in one project,** and Media to collect footage before you need it.
@@ -73,7 +73,7 @@ Leave **From the brief** selected to let the planner develop a direction for you
 
 Open **Ideas**, describe the film in **Creative direction** and choose **Cinemify Storyboard**. Review the proposed creative bible, individual shots and local setups. Keep a shot as it is by clearing **Apply to this shot**. The original prompt stays editable. [Direct a whole film](docs/storyboard-direction.md) or [open the example projects](examples/direction/README.md).
 
-Select **Local 3D** on desktop or **Prefer Local 3D** in Web Studio. **Preview film** plays a moving cut from local scenes without buying generated media. Use **Convert shot** to change a clip’s type and restore its earlier version later. Crimson flags clips that still need a setup before media generation. **Keep method** on a shot allows that shot to use its existing provider. Writing a plan or a revision still uses the selected text model and may incur fees. Local scene checks, manual lens controls and rendering prepared 3D scenes need no model request.
+Select **Local 3D** on desktop. **Preview film** plays a moving cut from local scenes without buying generated media. Use **Convert shot** to change a clip’s type and restore its earlier version later. Crimson flags clips that still need a setup before media generation. **Keep method** on a shot allows that shot to use its existing provider. Writing a plan or a revision still uses the selected text model and may incur fees. Local scene checks, manual lens controls and rendering prepared 3D scenes need no model request.
 
 You can [import a textured GLB](docs/mesh-import.md), use a real lighting panorama or bring your own material maps. Name the model in your brief to reuse it through the film. **Media → +** beside a model adds a moving local shot without contacting a provider.
 
@@ -143,11 +143,10 @@ Crimson is written in [Blood](https://blood-lang.org/). For [Windows and Linux](
 ./scripts/build-macos-app.sh            # bundles dist/Crimson.app with Bloodshot on Apple silicon
 ./scripts/build-macos-app.sh --preview  # separate Studio Preview app and workspace
 python3 tests/test_color.py             # HDR, alpha, playback and framing
-python3 tests/test_studio.py            # command line and web editor
+python3 tests/test_studio.py            # command line and local automation API
 python3 tests/test_story_length.py --with-mock  # timing and section continuity
 python3 tests/test_bloodshot.py          # GPU smoke test on Apple silicon
 python3 tests/test_films.py             # short films, with a stand-in for the paid models
-./tests/test_panels.sh                  # Mac editor sheets
 ```
 
 [Architecture](ARCHITECTURE.md) describes the project format, the native parts, the bridges and the API. To look inside finished projects, copy a folder from [examples](examples) into `~/Movies/Crimson/projects/`, or make a small one with editable layers: `python3 examples/motion-study/create.py "$HOME/Movies/Crimson"`.

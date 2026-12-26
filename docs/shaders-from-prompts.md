@@ -101,4 +101,4 @@ Use `--preview` to compile and inspect the patch, affected shots, controls, capa
 
 A request that needs a lamp-driven mask is reported as an approximation with its exact limitation before anything is applied. Add `--accept-approximation` only after reviewing it. A missing operation is refused. Geometry, camera, timing, lights, sibling users of a shared material and later visits stay untouched; the next shot keeps its resolved scene. Every change is one undo step, persists across reopening, and invalidates only the affected shot previews.
 
-The shared Web Studio API is `GET/POST /api/projects/{id}/shots/{shot_id}/shader`, with `POST /api/projects/{id}/shader` for undo, redo and listing. MCP exposes the same operations as `crimson_shader`.
+The local automation API exposes `GET/POST /api/projects/{id}/shots/{shot_id}/shader`, with `POST /api/projects/{id}/shader` for undo, redo and listing. MCP exposes the same operations as `crimson_shader`.

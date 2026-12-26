@@ -2,7 +2,7 @@
 
 Run alone with python3 tests/test_direction.py, or in test_story_length.py
 --with-mock. The package under test has no production network transport or
-Keychain reader. The only HTTP requests go to its loopback Web Studio.
+Keychain reader. The only HTTP requests go to its loopback local API.
 """
 from copy import deepcopy
 import json
@@ -90,7 +90,7 @@ def mock_direction(home, env, binary):
         assert not calls()
         assert scene_of("shot-02")["objects"][0]["position"] == [1, 2, 3]
         assert scene_of("shot-02")["camera"]["lens"] == 70
-        # The desktop and Web Studio share this camera path. Only the
+        # The desktop and local API share this camera path. Only the
         # requested overrides are stored, so later directions can still flow.
         optics = api + "/shots/shot-02/optics"
         current = request("GET", optics)

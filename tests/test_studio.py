@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run after building Crimson with python3 tests/test_studio.py.
 
-Exercise the command line and the loopback Web Studio API with synthetic media.
+Exercise the command line and the loopback local API with synthetic media.
 Set CRIMSON_BIN to test a packaged build. Requires FFmpeg with libx264.
 """
 import base64
@@ -47,7 +47,7 @@ def studio(env, binary=BINARY):
             while True:
                 if server.poll() is not None or time.monotonic() > deadline:
                     raise RuntimeError(f"Studio failed to start ({server.poll()}): {log.read_text()}")
-                if f"Web Studio listening on http://{HOST}:{port}" in log.read_text():
+                if f"Local API listening on http://{HOST}:{port}" in log.read_text():
                     try:
                         with socket.create_connection((HOST, port), timeout=1):
                             break
@@ -119,7 +119,7 @@ def verify(tmp):
     env = {"HOME": str(tmp), "PATH": os.environ["PATH"], "TMPDIR": str(tmp),
            "CRIMSON_ROOT": str(repo), "CRIMSON_HOME": str(home)}
     env.update({name: os.environ[name] for name in ("SYSTEMROOT", "TEMP", "USERPROFILE", "LOCALAPPDATA") if name in os.environ})  # Windows
-    shutil.copytree(ROOT / "web", repo / "web")
+    shutil.copytree(ROOT / "assets", repo / "assets")
     size = f"{WIDTH}x{HEIGHT}"
     run(env, BINARY, "init", "Test reel", "--id", "reel", "--size", size, "--fps", "30")
     project = home / "projects" / "reel"
@@ -133,17 +133,9 @@ def verify(tmp):
     red = run(env, "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=red:s=64x64", "-frames:v", "1",
               "-c:v", "png", "-f", "image2pipe", "-")
     with studio(env) as request:
-        for resource in ["motion/model.js", "output/output.js"]:
-            _, script = request("GET", "/" + resource, raw=True)
-            assert script == (repo / "web" / resource).read_bytes()
-        samples = list((repo / "web/surfaces").glob("*.png"))
-        assert len(samples) >= 8
-        for image in samples:
-            headers, data = request("GET", "/surfaces/" + image.name, raw=True)
-            assert headers["Content-Type"] == "image/png" and data == image.read_bytes()
-            assert data[:8] == b"\x89PNG\r\n\x1a\n" and data[16:24] == bytes.fromhex("0000010000000060")
-        request("GET", "/surfaces/app.js", status=404)
-        request("GET", "/surfaces/scan-missing.png", status=404)
+        request("GET", "/", status=404)
+        request("GET", "/app.js", status=404)
+        request("GET", "/motion/model.js", status=404)
         data = request("GET", BASE)["project"]
         data["shots"] = [{"id": "noise", "kind": "media", "name": "Grain", "video_path": footage.as_posix(),
                           "duration_ms": 200, "status": "ready"}]
@@ -242,4 +234,4 @@ def verify(tmp):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="crimson-studio-") as scratch:
         verify(Path(scratch).resolve())
-    print("CLI + Web Studio passed. Project, preview, batch, movie and PNG streams, ranges and invalid inputs.")
+    print("CLI + local API passed. Project, preview, batch, movie and PNG streams, ranges and invalid inputs.")

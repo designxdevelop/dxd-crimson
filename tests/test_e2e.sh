@@ -76,7 +76,7 @@ assert "e2e-reel" in r3["result"]["content"][0]["text"]
 print("MCP verified:", len(tools), "tools, listed e2e-reel")
 PY
 
-echo "=== 6. Native Blood HTTP Web Studio server & security verification ==="
+echo "=== 6. Native Blood local automation API & security verification ==="
 PORT=14319
 "${BIN}" studio --port "${PORT}" > "${TMP_HOME}/studio.log" 2>&1 &
 SERVER_PID=$!
@@ -105,7 +105,7 @@ test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: applica
 test "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/api/projects/e2e-reel/media/logs/anything.txt")" = "403"
 echo "HTTP security gates verified (Host 403, Origin 403, Content-Type 415, Bad JSON 400, logs bucket 403)!"
 
-echo "=== 7. A style from the Terminal, an agent and the browser ==="
+echo "=== 7. A style from the Terminal, an agent and the local API ==="
 # What the project keeps, and how its opening title moves.
 style_is() {
   python3 - "${CRIMSON_HOME}/projects/e2e-style/project.json" "$@" <<'PY'
@@ -134,12 +134,5 @@ style_is calm soft
 plan_over_http '{"via":"template","style":""}'
 style_is "" soft
 
-if [[ -f "${ROOT}/web/index.html" ]]; then
-  # Read the entire page. With pipefail, an early grep match can break curl's write.
-  curl -fsS "http://127.0.0.1:${PORT}/" -o "${TMP_HOME}/index.html"
-  cmp "${ROOT}/web/index.html" "${TMP_HOME}/index.html"
-  grep -qi "CRIMSON" "${TMP_HOME}/index.html"
-  echo "HTTP / served Web Studio UI!"
-fi
 
 echo "=== ALL E2E CHECKS PASSED ==="

@@ -65,7 +65,7 @@ static const J *raw(const Spec *s, const char *key) {
     const J *v = s->patch ? get(s->patch, key) : NULL;
     return v ? v : get(s->base, key);
 }
-// These draws have to be identical to web/motion/model.js, including overflow at 32 bits.
+// These draws have to be identical to the native Motion editor, including overflow at 32 bits.
 static uint32_t draw_number(uint32_t seed, uint32_t n) {
     uint32_t v = (seed ^ (n * 0x9e3779b1u)) * 0x85ebca6bu;
     v = (v ^ (v >> 13)) * 0xc2b2ae35u;

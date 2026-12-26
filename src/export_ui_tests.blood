@@ -1,0 +1,485 @@
+namespace dxd_crimson
+
+priv fn export_test_project() -> Project {
+    Project {
+        id: "export-test",
+        name: "Export test",
+        format: Format { width: 1920, height: 1080, fps: 30, aspect: "16:9" },
+        shots: [Shot { id: "shot-01", name: "Opening", kind: "title_card", duration_ms: 2000, headline: "Hello" }],
+    }
+}
+
+priv fn export_test_act(mut s: Studio, code: str, mut pool: Vec<std.sys.IoChild>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let cmds = ui.Cmds.new<StudioMsg>()
+    export_command(mut s, code, mut pool, mut cmds)
+}
+
+test "export opens with project delivery and presets and edits raw fields" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let project = export_test_project()
+        project.delivery = Delivery { codec: "hevc", color: "pq", width: 1280, height: 720, rate: "23.976", quality: "high", mbps: 10 }
+        let saved: Vec<Delivery> = []
+        saved.push(Delivery { name: "Saved reel", codec: "prores422hq", color: "sdr", quality: "high" })
+        project.presets = saved
+        let s = new_studio("/work", "/nowhere", project.clone())
+        s.home = true
+        s.sheet = .Tool
+        s.tool = "output"
+        s.export_ui.batch.push(Delivery {})
+        s.export_ui.error = "old error"
+        s.export_ui.note = "old note"
+        s.export_ui.preset_name = "old name"
+        s.export_ui.transcribe_layers = true
+        export_open(mut s)
+        assert s.export_ui.open
+        assert s.export_ui.draft == project.delivery
+        assert s.export_ui.presets.len() == 1 && s.export_ui.presets[0].name == "Saved reel"
+        assert s.export_ui.batch.is_empty() && s.export_ui.error.is_empty() && s.export_ui.note.is_empty()
+        assert s.export_ui.preset_name.is_empty() && !s.export_ui.transcribe_layers
+        assert !s.export_ui.follows_canvas
+        assert s.export_ui.raw_width == "1280" && s.export_ui.raw_height == "720"
+        assert s.export_ui.raw_rate == "23.976" && s.export_ui.raw_mbps == "10"
+        assert s.export_ui.quality_custom && s.export_ui.quality_preset == "high"
+        assert export_field_text(s, EXPORT_FIELD_WIDTH) == "1280"
+        assert export_field_text(s, EXPORT_FIELD_HEIGHT) == "720"
+        assert export_field_text(s, EXPORT_FIELD_RATE) == "23.976"
+        assert export_field_text(s, EXPORT_FIELD_MBPS) == "10"
+        assert export_field_text(s, EXPORT_FIELD_PRESET).is_empty()
+        assert export_validation(s).is_empty()
+        assert export_aspect_on(s.export_ui.draft, s.p.format, "16:9")
+        assert export_resolution_on(s.export_ui.draft, s.p.format, 720)
+
+        // A default delivery follows the canvas and project clock.
+        let plain = new_studio("/work", "/nowhere", export_test_project())
+        plain.home = true
+        export_open(mut plain)
+        assert plain.export_ui.follows_canvas
+        assert plain.export_ui.raw_width == "1920" && plain.export_ui.raw_height == "1080"
+        assert plain.export_ui.raw_rate.is_empty() && plain.export_ui.raw_mbps == "40"
+        assert export_validation(plain).is_empty()
+        assert export_aspect_on(plain.export_ui.draft, plain.p.format, "16:9")
+        assert export_resolution_on(plain.export_ui.draft, plain.p.format, 1080)
+
+        // Editing width leaves follow mode and keeps the other dimension.
+        export_set_field(mut plain, EXPORT_FIELD_WIDTH, "3840")
+        assert !plain.export_ui.follows_canvas && plain.export_ui.draft.width == 3840 && plain.export_ui.draft.height == 1080
+        assert export_field_text(plain, EXPORT_FIELD_WIDTH) == "3840"
+        assert !export_aspect_on(plain.export_ui.draft, plain.p.format, "16:9")
+        export_set_field(mut plain, EXPORT_FIELD_HEIGHT, "2160")
+        assert plain.export_ui.draft.width == 3840 && plain.export_ui.draft.height == 2160
+        assert export_aspect_on(plain.export_ui.draft, plain.p.format, "16:9")
+        assert export_resolution_on(plain.export_ui.draft, plain.p.format, 2160)
+        // Bad raw text stays visible while the last valid draft value survives.
+        export_set_field(mut plain, EXPORT_FIELD_WIDTH, "abc")
+        assert export_field_text(plain, EXPORT_FIELD_WIDTH) == "abc" && plain.export_ui.draft.width == 3840
+        assert export_validation(plain) == "Enter a width and height."
+        export_set_field(mut plain, EXPORT_FIELD_WIDTH, "3840")
+        assert export_validation(plain).is_empty()
+
+        // Rates parse only when valid; project clock is empty.
+        export_set_field(mut plain, EXPORT_FIELD_RATE, "60")
+        assert plain.export_ui.draft.rate == "60" && export_validation(plain).is_empty()
+        export_set_field(mut plain, EXPORT_FIELD_RATE, "24000/1001")
+        assert plain.export_ui.draft.rate == "23.976"
+        assert export_validation(plain).is_empty()
+        export_set_field(mut plain, EXPORT_FIELD_RATE, "999")
+        assert export_field_text(plain, EXPORT_FIELD_RATE) == "999" && plain.export_ui.draft.rate == "23.976"
+        assert export_validation(plain).contains("1–240 fps")
+        export_set_field(mut plain, EXPORT_FIELD_RATE, "")
+        assert plain.export_ui.draft.rate.is_empty() && export_validation(plain).is_empty()
+
+        let pool = Vec.new_linear<std.sys.IoChild>()
+        defer { pool.drain_with({ move c => c.abort() }) }
+
+        // Codec limits color and channels, and custom bitrate keeps raw input.
+        export_test_act(mut plain, "codec:hevc", mut pool)
+        export_test_act(mut plain, "color:pq", mut pool)
+        assert plain.export_ui.draft.codec == "hevc" && plain.export_ui.draft.color == "pq"
+        export_test_act(mut plain, "codec:h264", mut pool)
+        assert plain.export_ui.draft.color == "sdr"
+        export_test_act(mut plain, "color:pq", mut pool)
+        assert plain.export_ui.draft.color == "sdr" && plain.export_ui.error.contains("HDR needs HEVC or ProRes")
+        export_test_act(mut plain, "quality:custom", mut pool)
+        assert plain.export_ui.quality_custom && plain.export_ui.draft.mbps == 40
+        export_set_field(mut plain, EXPORT_FIELD_MBPS, "0")
+        assert plain.export_ui.draft.mbps == 40
+        assert export_validation(plain) == "Choose a bitrate between 1 and 500 Mbps."
+        export_set_field(mut plain, EXPORT_FIELD_MBPS, "24")
+        assert plain.export_ui.draft.mbps == 24 && export_validation(plain).is_empty()
+        export_test_act(mut plain, "quality:maximum", mut pool)
+        assert !plain.export_ui.quality_custom && plain.export_ui.draft.quality == "maximum" && plain.export_ui.draft.mbps == 0
+        export_test_act(mut plain, "codec:prores4444", mut pool)
+        assert plain.export_ui.draft.quality == "high" && plain.export_ui.draft.mbps == 0
+        export_test_act(mut plain, "alpha:graphics", mut pool)
+        assert plain.export_ui.draft.alpha && plain.export_ui.draft.graphics_only
+        // Graphics-only needs a Motion layer.
+        assert export_validation(plain).contains("Add a layer in Motion")
+        export_test_act(mut plain, "codec:h264", mut pool)
+        assert !plain.export_ui.draft.alpha && !plain.export_ui.draft.graphics_only && export_validation(plain).is_empty()
+        export_test_act(mut plain, "alpha:alpha", mut pool)
+        assert !plain.export_ui.draft.alpha && plain.export_ui.error.contains("ProRes 4444 or PNG")
+
+        // Match canvas follows the project size and rate again.
+        export_test_act(mut plain, "match", mut pool)
+        assert plain.export_ui.follows_canvas && plain.export_ui.raw_width == "1920" && plain.export_ui.raw_height == "1080"
+        assert plain.export_ui.raw_rate.is_empty() && plain.export_ui.draft.width == 0 && plain.export_ui.draft.height == 0 && plain.export_ui.draft.rate.is_empty()
+        // Swap makes the width and height explicit and swapped.
+        export_test_act(mut plain, "swap", mut pool)
+        assert !plain.export_ui.follows_canvas && plain.export_ui.raw_width == "1080" && plain.export_ui.raw_height == "1920"
+        assert plain.export_ui.draft.width == 1080 && plain.export_ui.draft.height == 1920
+
+        // Aspect and resolution chips rebuild even dimensions from the short edge.
+        export_test_act(mut plain, "aspect:4:5", mut pool)
+        assert plain.export_ui.raw_width == "1080" && plain.export_ui.raw_height == "1350"
+        assert plain.export_ui.draft.width == 1080 && plain.export_ui.draft.height == 1350
+        export_test_act(mut plain, "resolution:720", mut pool)
+        assert plain.export_ui.raw_width == "720" && plain.export_ui.raw_height == "900"
+        export_test_act(mut plain, "aspect:16:9", mut pool)
+        assert plain.export_ui.raw_width == "1280" && plain.export_ui.raw_height == "720"
+        assert plain.export_ui.draft.width == 1280 && plain.export_ui.draft.height == 720
+
+        // Summary mentions size, rate, codec and a bitrate estimate.
+        let summary = export_summary(plain)
+        assert summary.contains("1280 × 720") && summary.contains("30 fps") && summary.contains("H.264") && summary.contains("Mbps")
+    }
+}
+
+test "export presets and batch validate, save, load, remove and delete" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let s = new_studio("/work", "/nowhere", export_test_project())
+        s.home = true
+        s.sheet = .Tool
+        s.tool = "output"
+        export_open(mut s)
+        let pool = Vec.new_linear<std.sys.IoChild>()
+        defer { pool.drain_with({ move c => c.abort() }) }
+
+        // Built-in presets.
+        export_test_act(mut s, "preset:1", mut pool)
+        assert s.export_ui.draft.width == 3840 && s.export_ui.draft.height == 2160
+        assert s.export_ui.draft.codec == "hevc" && s.export_ui.draft.color == "pq" && s.export_ui.draft.name.is_empty()
+        assert s.export_ui.raw_width == "3840" && s.export_ui.raw_height == "2160" && !s.export_ui.follows_canvas
+        assert export_matches_preset(s.export_ui.draft, export_builtin_delivery(1, s.p.format), s.p.format)
+        export_test_act(mut s, "preset:2", mut pool)
+        assert s.export_ui.draft.codec == "hevc" && s.export_ui.draft.color == "hlg"
+        export_test_act(mut s, "preset:3", mut pool)
+        assert s.export_ui.draft.width == 1080 && s.export_ui.draft.height == 1920 && s.export_ui.draft.codec == "h264"
+        export_test_act(mut s, "preset:4", mut pool)
+        assert s.export_ui.draft.codec == "prores422hq" && s.export_ui.follows_canvas
+        export_test_act(mut s, "preset:5", mut pool)
+        assert s.export_ui.draft.codec == "prores4444" && s.export_ui.draft.alpha && s.export_ui.draft.graphics_only
+        assert export_validation(s).contains("Add a layer in Motion")
+        export_test_act(mut s, "preset:0", mut pool)
+        assert s.export_ui.follows_canvas && s.export_ui.draft.width == 0 && s.export_ui.draft.codec == "h264" && s.export_ui.draft.color == "sdr"
+
+        // Save a preset: name rules, duplicates, limit and deletion.
+        export_test_act(mut s, "preset:1", mut pool)
+        export_test_act(mut s, "store_preset", mut pool)
+        assert !s.export_ui.error.is_empty() && s.export_ui.presets.is_empty()
+        export_set_field(mut s, EXPORT_FIELD_PRESET, "Launch reel")
+        assert export_field_text(s, EXPORT_FIELD_PRESET) == "Launch reel"
+        export_test_act(mut s, "store_preset", mut pool)
+        assert s.export_ui.error.is_empty() && s.export_ui.presets.len() == 1 && s.export_ui.presets[0].name == "Launch reel"
+        assert s.export_ui.presets[0].codec == "hevc" && s.export_ui.presets[0].width == 3840
+        assert s.export_ui.preset_name.is_empty()
+        export_set_field(mut s, EXPORT_FIELD_PRESET, "launch reel")
+        export_test_act(mut s, "store_preset", mut pool)
+        assert s.export_ui.error == "This name is already in use." && s.export_ui.presets.len() == 1
+        export_set_field(mut s, EXPORT_FIELD_PRESET, "")
+        export_test_act(mut s, "store_preset", mut pool)
+        assert s.export_ui.error == "Enter a name for this preset."
+        let long = ""
+        for _ in 0..65 { long.push("a") }
+        export_set_field(mut s, EXPORT_FIELD_PRESET, long)
+        export_test_act(mut s, "store_preset", mut pool)
+        assert s.export_ui.error.contains("64 characters") && s.export_ui.presets.len() == 1
+        export_test_act(mut s, "preset:3", mut pool)
+        export_set_field(mut s, EXPORT_FIELD_PRESET, "Vertical")
+        export_test_act(mut s, "store_preset", mut pool)
+        assert s.export_ui.presets.len() == 2 && s.export_ui.error.is_empty()
+        export_test_act(mut s, "preset:6", mut pool)
+        assert s.export_ui.draft.codec == "hevc" && s.export_ui.draft.width == 3840
+        export_test_act(mut s, "preset_delete:0", mut pool)
+        assert s.export_ui.presets.len() == 1 && s.export_ui.presets[0].name == "Vertical"
+
+        // Batch add, duplicate, load, remove.
+        export_test_act(mut s, "preset:3", mut pool)
+        export_test_act(mut s, "batch_add", mut pool)
+        assert s.export_ui.batch.len() == 1 && s.export_ui.batch[0].height == 1920
+        export_test_act(mut s, "batch_add", mut pool)
+        assert s.export_ui.batch.len() == 1 && s.export_ui.error.contains("already")
+        export_test_act(mut s, "preset:1", mut pool)
+        export_test_act(mut s, "batch_add", mut pool)
+        assert s.export_ui.batch.len() == 2
+        export_test_act(mut s, "batch_load:0", mut pool)
+        assert s.export_ui.draft.height == 1920 && s.export_ui.batch.len() == 2
+        export_test_act(mut s, "batch_remove:0", mut pool)
+        assert s.export_ui.batch.len() == 1 && s.export_ui.batch[0].codec == "hevc"
+
+        // The batch holds at most twelve different versions.
+        s.export_ui.batch = []
+        export_test_act(mut s, "preset:0", mut pool)
+        for i in 0..12u64 {
+            export_set_field(mut s, EXPORT_FIELD_WIDTH, "${1000 + i * 2}")
+            export_set_field(mut s, EXPORT_FIELD_HEIGHT, "720")
+            export_test_act(mut s, "batch_add", mut pool)
+        }
+        assert s.export_ui.batch.len() == 12 && s.export_ui.error.is_empty()
+        export_set_field(mut s, EXPORT_FIELD_WIDTH, "2000")
+        export_test_act(mut s, "batch_add", mut pool)
+        assert s.export_ui.batch.len() == 12 && s.export_ui.error.contains("12")
+
+        // Save settings writes the project draft and presets, and stays open.
+        export_test_act(mut s, "preset:1", mut pool)
+        export_test_act(mut s, "save", mut pool)
+        assert s.export_ui.error.is_empty()
+        assert s.p.delivery.codec == "hevc" && s.p.delivery.width == 3840 && s.p.delivery.height == 2160
+        assert s.p.presets.len() == 1 && s.p.presets[0].name == "Vertical"
+        assert s.sheet is .Tool && s.export_ui.open && s.export_ui.note == "Export settings saved."
+        assert s.note is .Some(n) && !n.bad && n.text == "Export settings saved."
+    }
+}
+
+test "export actions refuse invalid settings, stale clips and busy jobs" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let s = new_studio("/work", "/nowhere", export_test_project())
+        s.home = true
+        s.sheet = .Tool
+        s.tool = "output"
+        export_open(mut s)
+        let pool = Vec.new_linear<std.sys.IoChild>()
+        defer { pool.drain_with({ move c => c.abort() }) }
+
+        // Invalid field blocks saving and leaves the project unchanged.
+        export_set_field(mut s, EXPORT_FIELD_WIDTH, "abc")
+        export_test_act(mut s, "save", mut pool)
+        assert s.export_ui.error == "Enter a width and height."
+        assert s.p.delivery == Delivery {} && s.sheet is .Tool
+        export_set_field(mut s, EXPORT_FIELD_WIDTH, "1920")
+        assert export_validation(s).is_empty()
+
+        // Export writes settings first, then refuses a stale render order.
+        s.export_orders = "stale"
+        export_test_act(mut s, "export", mut pool)
+        assert s.export_ui.error.contains("clips to make changed")
+        assert s.sheet is .Tool && s.jobs.is_empty()
+        assert s.export_ui.open
+
+        // Busy jobs stop export after settings are kept.
+        s.export_orders = export_orders(s.p)
+        s.jobs.push(Job { kind: "shot", project: s.p.id.clone(), target: "", label: "Making" })
+        export_test_act(mut s, "export", mut pool)
+        assert s.export_ui.error.contains("Wait for the current job to finish")
+        assert s.jobs.len() == 1 && s.sheet is .Tool
+
+        // Send to Resolve refuses a stale order and closes the sheet like the old sheet did.
+        s.jobs = []
+        s.export_orders = "stale"
+        export_test_act(mut s, "resolve", mut pool)
+        assert s.export_ui.error.contains("clips to make changed")
+        assert s.sheet is .None && !s.export_ui.open && s.jobs.is_empty()
+
+        // Caption actions require a Zen key when transcribing; SRT starts a captions job.
+        s.sheet = .Tool
+        s.tool = "output"
+        export_open(mut s)
+        s.key_changes.push(ProviderStatus { id: "zen", name: "OpenCode Zen", status: "missing", notes: "" })
+        export_test_act(mut s, "transcribe_layers", mut pool)
+        assert s.export_ui.transcribe_layers
+        export_test_act(mut s, "transcribe", mut pool)
+        assert s.sheet is .Settings && s.export_ui.error.contains("OpenCode Zen key")
+    }
+}
+
+test "canvas opens, edits, resets, validates and applies while keeping playhead time" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let project = export_test_project()
+        let s = new_studio("/work", "/nowhere", project.clone())
+        s.home = true
+        s.sheet = .Tool
+        s.tool = "canvas"
+        s.head = ms_to_nearest_frame(1000, 24)
+        s.p.format = Format { width: 1920, height: 1080, fps: 24, aspect: "16:9" }
+        s.tl = compute_timeline(s.p)
+        s.head = ms_to_nearest_frame(1000, s.tl.fps)
+        assert s.head == 24
+        s.canvas_ui.error = "old"
+        canvas_open(mut s)
+        assert s.canvas_ui.open && s.canvas_ui.error.is_empty()
+        assert s.canvas_ui.raw_width == "1920" && s.canvas_ui.raw_height == "1080" && s.canvas_ui.raw_fps == "24"
+        assert canvas_field_text(s, CANVAS_FIELD_WIDTH) == "1920"
+        assert canvas_field_text(s, CANVAS_FIELD_HEIGHT) == "1080"
+        assert canvas_field_text(s, CANVAS_FIELD_FPS) == "24"
+        assert canvas_validation(s.canvas_ui).is_empty()
+
+        // Field edits keep raw text.
+        canvas_set_field(mut s, CANVAS_FIELD_FPS, "25")
+        assert canvas_field_text(s, CANVAS_FIELD_FPS) == "25"
+        canvas_action(mut s, "reset")
+        assert s.canvas_ui.raw_fps == "24"
+        canvas_set_field(mut s, CANVAS_FIELD_WIDTH, "3840")
+        canvas_set_field(mut s, CANVAS_FIELD_HEIGHT, "2160")
+        assert canvas_validation(s.canvas_ui).is_empty()
+        canvas_action(mut s, "swap")
+        assert s.canvas_ui.raw_width == "2160" && s.canvas_ui.raw_height == "3840"
+        canvas_action(mut s, "aspect:16:9")
+        assert s.canvas_ui.raw_width == "3840" && s.canvas_ui.raw_height == "2160"
+        canvas_action(mut s, "resolution:1440")
+        assert s.canvas_ui.raw_width == "2560" && s.canvas_ui.raw_height == "1440"
+        canvas_action(mut s, "aspect:9:16")
+        assert s.canvas_ui.raw_width == "1440" && s.canvas_ui.raw_height == "2560"
+        canvas_action(mut s, "resolution:720")
+        assert s.canvas_ui.raw_width == "720" && s.canvas_ui.raw_height == "1280"
+        canvas_action(mut s, "reset")
+        assert s.canvas_ui.raw_width == "1920" && s.canvas_ui.raw_height == "1080" && s.canvas_ui.raw_fps == "24"
+
+        // Invalid dimensions and frame rates stay on the sheet and change nothing.
+        let before = s.p.format.clone()
+        canvas_set_field(mut s, CANVAS_FIELD_WIDTH, "63")
+        assert !canvas_validation(s.canvas_ui).is_empty()
+        canvas_action(mut s, "apply")
+        assert !s.canvas_ui.error.is_empty() && s.sheet is .Tool && s.p.format == before
+        canvas_set_field(mut s, CANVAS_FIELD_WIDTH, "1920")
+        canvas_set_field(mut s, CANVAS_FIELD_FPS, "241")
+        canvas_action(mut s, "apply")
+        assert s.canvas_ui.error.contains("1 to 240") && s.p.format == before
+        canvas_set_field(mut s, CANVAS_FIELD_FPS, "30")
+        assert canvas_validation(s.canvas_ui).is_empty()
+
+        // Apply marks history, changes the format, keeps the playhead at one second and closes.
+        let before_undo = s.hist.undo.len()
+        canvas_action(mut s, "apply")
+        assert s.p.format.width == 1920 && s.p.format.height == 1080 && s.p.format.fps == 30
+        assert s.tl.fps == 30 && s.head == 30
+        assert s.hist.undo.len() == before_undo + 1
+        assert s.canvas_ui.error.is_empty() && !s.canvas_ui.open && s.sheet is .None
+        assert s.note is .Some(n) && !n.bad && n.text.contains("30 fps")
+
+        // Cancel closes without applying.
+        s.sheet = .Tool
+        canvas_open(mut s)
+        canvas_set_field(mut s, CANVAS_FIELD_WIDTH, "1280")
+        canvas_action(mut s, "cancel")
+        assert s.sheet is .None && !s.canvas_ui.open && s.p.format.width == 1920
+    }
+}
+
+
+test "export and canvas sheets lay out their native controls" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let project = export_test_project()
+        project.exports = Exports {
+            master_mp4: "/work/exports/out.mp4",
+            contact_sheet: "/work/exports/sheet.png",
+            subtitles: "/work/exports/out.srt",
+            fcpxml_path: "/work/exports/out.fcpxml",
+            reviews: [ExportReview {
+                name: "out.mp4", summary: "1 moment to check.", has_audio: true,
+                notes: [ReviewNote { kind: "flash", at_ms: 1000, end_ms: 1500, text: "Check flashing." }],
+            }],
+        }
+        let s = new_studio("/work", "/nowhere", project)
+        s.home = true
+        s.sheet = .Tool
+        s.tool = "output"
+        export_open(mut s)
+        let scene = ui.Scene.open<StudioMsg>(2048u64, WIN_W, WIN_H)
+        let _ = scene.step_outline_with(s, mut ui.FakeShell {}, ui.OutlineText {}, draw_studio)
+        let card = ui.Id.root().child("frame").child("sheet").child("center").child("middle").child("card")
+        assert scene.rect_of(card.child("export_sheet")) is .Some(_)
+        assert scene.rect_of(card.child("export_sheet").child("export_scroll").child("preset_builtins")) is .Some(_)
+        assert scene.rect_of(card.child("export_sheet").child("export_scroll").child("dims_row").child("width_field")) is .Some(_)
+        assert scene.rect_of(card.child("export_sheet").child("export_footer").child("export_go")) is .Some(_)
+
+        s.tool = "canvas"
+        canvas_open(mut s)
+        let canvas_scene = ui.Scene.open<StudioMsg>(2048u64, WIN_W, WIN_H)
+        let _ = canvas_scene.step_outline_with(s, mut ui.FakeShell {}, ui.OutlineText {}, draw_studio)
+        assert canvas_scene.rect_of(card.child("canvas_sheet")) is .Some(_)
+        assert canvas_scene.rect_of(card.child("canvas_sheet").child("canvas_scroll").child("canvas_dims_row").child("canvas_width_field")) is .Some(_)
+        assert canvas_scene.rect_of(card.child("canvas_sheet").child("canvas_footer").child("canvas_apply")) is .Some(_)
+    }
+}
+
+test "export action routes through the desktop host for folder copying and ordinary actions" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.Process.Test, std.sys.Clock.Fixed, ui.desktop.Host.Live } {
+        let s = new_studio("/work", "/nowhere", export_test_project())
+        s.home = true
+        s.sheet = .Tool
+        s.tool = "output"
+        export_open(mut s)
+        let pool = Vec.new_linear<std.sys.IoChild>()
+        defer { pool.drain_with({ move c => c.abort() }) }
+        let cmds = ui.Cmds.new<StudioMsg>()
+        export_action(mut s, "save", mut pool, mut cmds)
+        assert s.export_ui.error.is_empty() && s.export_ui.note == "Export settings saved."
+        let cmds2 = ui.Cmds.new<StudioMsg>()
+        export_action(mut s, "cancel", mut pool, mut cmds2)
+        assert !s.export_ui.open && s.sheet is .None
+    }
+}
+
+test "export review notes seek on the timeline and last-export buttons send view commands" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let project = export_test_project()
+        project.exports = Exports {
+            master_mp4: "/work/exports/out.mp4",
+            contact_sheet: "/work/exports/sheet.png",
+            subtitles: "/work/exports/out.srt",
+            fcpxml_path: "/work/exports/out.fcpxml",
+            reviews: [ExportReview {
+                name: "out.mp4", summary: "1 moment to check.", has_audio: true,
+                notes: [ReviewNote { kind: "freeze", at_ms: 1250, end_ms: 1900, text: "Little movement." }],
+            }],
+        }
+        let s = new_studio("/work", "/nowhere", project)
+        s.home = true
+        s.sheet = .Tool
+        s.tool = "output"
+        s.speed = 100
+        export_open(mut s)
+        let pool = Vec.new_linear<std.sys.IoChild>()
+        defer { pool.drain_with({ move c => c.abort() }) }
+        export_test_act(mut s, "review:0:0", mut pool)
+        assert s.speed == 0 && s.head == ms_to_nearest_frame(1250, s.tl.fps)
+        assert s.sheet is .None && !s.export_ui.open
+
+        let cmds = ui.Cmds.new<StudioMsg>()
+        export_test_act_cmds(mut s, "last", mut pool, mut cmds)
+        assert cmds.len() == 1
+        match cmds.pop() {
+            .Some(ui.Effect.Send { msg }) => match move msg { .PlayFile(path) => assert path == "/work/exports/out.mp4", _ => assert false },
+            _ => assert false,
+        }
+        let reveal = ui.Cmds.new<StudioMsg>()
+        export_test_act_cmds(mut s, "reveal", mut pool, mut reveal)
+        match reveal.pop() {
+            .Some(ui.Effect.Send { msg }) => match move msg { .Reveal(path) => assert path == "/work/exports/out.mp4", _ => assert false },
+            _ => assert false,
+        }
+        let sheet = ui.Cmds.new<StudioMsg>()
+        export_test_act_cmds(mut s, "sheet", mut pool, mut sheet)
+        match sheet.pop() {
+            .Some(ui.Effect.Send { msg }) => match move msg { .PlayFile(path) => assert path == "/work/exports/sheet.png", _ => assert false },
+            _ => assert false,
+        }
+        let srt = ui.Cmds.new<StudioMsg>()
+        export_test_act_cmds(mut s, "subtitles", mut pool, mut srt)
+        match srt.pop() {
+            .Some(ui.Effect.Send { msg }) => match move msg { .Reveal(path) => assert path == "/work/exports/out.srt", _ => assert false },
+            _ => assert false,
+        }
+        let xml = ui.Cmds.new<StudioMsg>()
+        export_test_act_cmds(mut s, "xml", mut pool, mut xml)
+        match xml.pop() {
+            .Some(ui.Effect.Send { msg }) => match move msg { .Reveal(path) => assert path == "/work/exports/out.fcpxml", _ => assert false },
+            _ => assert false,
+        }
+    }
+}
+
+priv fn export_test_act_cmds(mut s: Studio, code: str, mut pool: Vec<std.sys.IoChild>, mut cmds: ui.Cmds<StudioMsg>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    export_command(mut s, code, mut pool, mut cmds)
+}

@@ -23,7 +23,7 @@ class Planning(unittest.TestCase):
             self.assertEqual(plan.affected(paths), "all")
 
     def test_shared_unknown_empty_and_renames(self):
-        for path in ["web/index.html", "native/port/sys.c", "package.lock", "tests/test_films.py",
+        for path in ["assets/looks/world.png", "native/port/sys.c", "package.lock", "tests/test_films.py",
                      ".github/workflows/build.yml", "src/new.c", "unknown", "ci/plan.py"]:
             self.assertEqual(plan.affected([path]), "all")
         self.assertEqual(plan.affected([]), "all")

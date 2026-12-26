@@ -51,7 +51,7 @@ try {
   foreach ($file in 'ffmpeg\ffmpeg.exe', 'ffmpeg\ffprobe.exe', 'ffmpeg\COPYING.txt', 'speech\whisper-cli.exe', 'speech\whisper-LICENSE.txt') {
     if (!(Test-Path -LiteralPath "bridges\$file")) { throw "Build $file before packaging." }
   }
-  Copy-Item -Recurse opencode.json, bridges, web, fonts, .opencode "$app\share"
+  Copy-Item -Recurse opencode.json, bridges, assets, fonts, .opencode "$app\share"
   Copy-Item LICENSE "$app\share\LICENSE.txt"
   Copy-Item THIRD-PARTY-NOTICES.txt "$app\share"
   Set-Content "$app\share\VERSION" $version

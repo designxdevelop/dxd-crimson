@@ -2,7 +2,7 @@
 
 CRIMSON_BIN may point at a packaged CLI. Add --with-mock to build the existing
 test_films double in a temporary copy and check multi-request planning too.
-Only Web Studio on loopback is used. No provider account or credentials needed.
+Only the local automation API on loopback is used. No provider account or credentials needed.
 """
 import argparse
 import json
@@ -137,7 +137,7 @@ def web(env):
         schedule(result, limits(target=120000), 2880)
         project = result["project"]
         project["story_length"] = limits(90000, 180000, 300000)
-        # Web Studio's Save duration action updates the project without replacing the edit.
+        # The local API save duration action updates the project without replacing the edit.
         saved = request("PUT", BASE, project)["project"]
         assert saved["story_length"] == project["story_length"] and saved["shots"] == project["shots"]
         assert not saved["prefer_local_3d"]
@@ -160,7 +160,7 @@ def web(env):
             request("POST", BASE + "/plan", {**body, **bad}, status=400)
             assert path.read_bytes() == before, bad
     schedule(json.loads(cli(env, "show", "reel", "--json")), target, 7200, 75)
-    print("Web Studio passed. Saved timing, offline planning, invalid requests and reopening in the CLI.")
+    print("Local API passed. Saved timing, offline planning, invalid requests and reopening in the CLI.")
 
 
 def local_sections(home, env, binary):

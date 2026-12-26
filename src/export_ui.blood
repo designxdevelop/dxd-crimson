@@ -1,0 +1,1262 @@
+namespace dxd_crimson
+
+// Native Export sheet. It edits a draft Delivery, its batch and project presets.
+// Nothing reaches the project or disk until Save settings, Export or Quick draft.
+
+pub const EXPORT_FIELD_WIDTH: u64 = 2000u64
+pub const EXPORT_FIELD_HEIGHT: u64 = 2001u64
+pub const EXPORT_FIELD_RATE: u64 = 2002u64
+pub const EXPORT_FIELD_MBPS: u64 = 2003u64
+pub const EXPORT_FIELD_PRESET: u64 = 2004u64
+
+pub struct ExportUi {
+    pub open: bool = false,
+    pub draft: Delivery = Delivery {},
+    pub raw_width: str = ""
+    pub raw_height: str = ""
+    pub raw_rate: str = ""
+    pub raw_mbps: str = ""
+    pub preset_name: str = ""
+    pub follows_canvas: bool = true,
+    pub batch: Vec<Delivery> = [],
+    pub presets: Vec<Delivery> = [],
+    pub error: str = "",
+    pub note: str = "",
+    pub transcribe_layers: bool = false,
+    /// Whether the quality chip row is on Custom bitrate.
+    pub quality_custom: bool = false,
+    /// The last preset quality chosen, restored when leaving Custom bitrate.
+    pub quality_preset: str = "high",
+}
+
+// ---- Small helpers -------------------------------------------------------------------------
+
+priv fn export_parse_u64(text: str) -> u64 {
+    let clean = text.trim().clone()
+    try { std.num.parse_u64(clean)? } catch {
+        std.Malformed { .. } => 0u64,
+        std.Overflow { .. } => 0u64,
+    }
+}
+
+priv fn export_even(x: u64) -> u64 { ((x + 1) / 2) * 2 }
+
+priv fn export_even_f(x: f64) -> u64 { (std.f64.round(x / 2.0) * 2.0).to_u64() }
+
+/// Matches the old panel's pair(ratio, short edge): the short edge stays exact.
+priv fn export_pair(num: u64, den: u64, edge: u64) -> (u64, u64) {
+    if num == 0 || den == 0 { return (0u64, 0u64) }
+    if num > den {
+        (export_even((edge * num + den / 2) / den), edge)
+    } else {
+        (edge, export_even((edge * den + num / 2) / num))
+    }
+}
+
+priv fn export_compressed(codec: str) -> bool { codec == "h264" || codec == "hevc" }
+
+priv fn export_alpha_ok(codec: str) -> bool { codec == "prores4444" || codec == "png" }
+
+priv fn export_codec_ok(codec: str) -> bool {
+    codec == "h264" || codec == "hevc" || codec == "prores422hq" || codec == "prores4444" || codec == "png"
+}
+
+priv fn export_quality_ok(quality: str) -> bool {
+    quality == "draft" || quality == "standard" || quality == "high" || quality == "maximum"
+}
+
+priv fn export_rate_ok(text: str) -> bool {
+    let t = text.trim()
+    if t.is_empty() { return true }
+    if t == "23.976" || t == "24000/1001" || t == "29.97" || t == "30000/1001" || t == "59.94" || t == "60000/1001" { return true }
+    let n = export_parse_u64(t)
+    n >= 1 && n <= 240
+}
+
+priv fn export_norm_rate(text: str) -> str {
+    let t = text.trim().clone()
+    if t == "24000/1001" || t == "23.976" { "23.976" }
+    else if t == "30000/1001" || t == "29.97" { "29.97" }
+    else if t == "60000/1001" || t == "59.94" { "59.94" }
+    else { t }
+}
+
+priv fn export_rate_display(rate: str) -> str {
+    if rate == "24000/1001" { "23.976" }
+    else if rate == "30000/1001" { "29.97" }
+    else if rate == "60000/1001" { "59.94" }
+    else { rate.clone() }
+}
+
+priv fn export_rate_text(rate: str, fps: u64) -> str {
+    if rate.is_empty() { "$fps" } else { export_rate_display(rate) }
+}
+
+priv fn export_rate_value(rate: str, fps: u64) -> f64 {
+    if rate.is_empty() { return fps.to_f64() }
+    let r = export_norm_rate(rate)
+    if r == "23.976" { return 24000.0 / 1001.0 }
+    if r == "29.97" { return 30000.0 / 1001.0 }
+    if r == "59.94" { return 60000.0 / 1001.0 }
+    let n = std.num.parse_f64(r) ?? 0.0
+    if n > 0.0 { n } else { fps.to_f64() }
+}
+
+priv fn export_codec_name(codec: str) -> str {
+    if codec == "h264" { "H.264" }
+    else if codec == "hevc" { "HEVC" }
+    else if codec == "prores422hq" { "ProRes 422 HQ" }
+    else if codec == "prores4444" { "ProRes 4444" }
+    else if codec == "png" { "PNG" }
+    else { codec.clone() }
+}
+
+priv fn export_color_label(color: str) -> str {
+    if color == "sdr" { "SDR" }
+    else if color == "pq" { "PQ" }
+    else if color == "hlg" { "HLG" }
+    else { color.clone() }
+}
+
+priv fn export_dims(d: Delivery, f: Format) -> (u64, u64) {
+    if d.width == 0 && d.height == 0 { (f.width, f.height) } else { (d.width, d.height) }
+}
+
+priv fn export_aspect_dims(aspect: str) -> (u64, u64) {
+    if aspect == "16:9" { (16u64, 9u64) }
+    else if aspect == "9:16" { (9u64, 16u64) }
+    else if aspect == "1:1" { (1u64, 1u64) }
+    else if aspect == "4:5" { (4u64, 5u64) }
+    else if aspect == "3:2" { (3u64, 2u64) }
+    else if aspect == "21:9" { (21u64, 9u64) }
+    else { (0u64, 0u64) }
+}
+
+pub fn export_aspect_on(d: Delivery, f: Format, aspect: str) -> bool {
+    let (w, h) = export_dims(d, f)
+    if w == 0 || h == 0 { return false }
+    let (num, den) = export_aspect_dims(aspect)
+    if num == 0 || den == 0 { return false }
+    std.f64.abs(w.to_f64() - h.to_f64() * num.to_f64() / den.to_f64()) < 1.01
+}
+
+pub fn export_resolution_on(d: Delivery, f: Format, short: u64) -> bool {
+    let (w, h) = export_dims(d, f)
+    if w == 0 || h == 0 { return false }
+    std.num.min(w, h) == short
+}
+
+pub fn export_identity(d: Delivery, f: Format) -> str {
+    let (w, h) = export_dims(d, f)
+    let fps = if d.rate.is_empty() { "${f.fps}" } else { export_norm_rate(d.rate) }
+    let bitrate = if d.mbps != 0 { "${d.mbps}" } else { d.quality.clone() }
+    "${w}x$h-$fps-${d.codec}-${d.color}-$bitrate-${d.alpha}-${d.graphics_only}"
+}
+
+pub fn export_matches_preset(a: Delivery, b: Delivery, f: Format) -> bool {
+    if export_identity(a, f) != export_identity(b, f) { return false }
+    let a_size = a.width != 0 || a.height != 0
+    let b_size = b.width != 0 || b.height != 0
+    let a_rate = !a.rate.is_empty()
+    let b_rate = !b.rate.is_empty()
+    a_size == b_size && a_rate == b_rate
+}
+
+// ---- Presets -------------------------------------------------------------------------------
+
+priv fn export_builtin_count() -> u64 { 6u64 }
+
+priv fn export_builtin_name(index: u64) -> str {
+    if index == 0 { "Match canvas · H.264" }
+    else if index == 1 { "4K HDR · PQ" }
+    else if index == 2 { "4K HDR · HLG" }
+    else if index == 3 { "Vertical · 1080 × 1920" }
+    else if index == 4 { "Editing master · ProRes 422 HQ" }
+    else if index == 5 { "Graphics · ProRes 4444" }
+    else { "" }
+}
+
+pub fn export_builtin_delivery(index: u64, f: Format) -> Delivery {
+    let name = export_builtin_name(index)
+    if index == 1 || index == 2 {
+        let (w, h) = export_pair(f.width, f.height, 2160u64)
+        Delivery {
+            name: name.clone(), width: w, height: h, rate: "", codec: "hevc",
+            color: if index == 1 { "pq" } else { "hlg" },
+            quality: "high", mbps: 0, alpha: false, graphics_only: false,
+        }
+    } else if index == 3 {
+        Delivery { name, width: 1080, height: 1920, rate: "", codec: "h264", color: "sdr", quality: "high", mbps: 0, alpha: false, graphics_only: false }
+    } else if index == 4 {
+        Delivery { name, width: 0, height: 0, rate: "", codec: "prores422hq", color: "sdr", quality: "high", mbps: 0, alpha: false, graphics_only: false }
+    } else if index == 5 {
+        Delivery { name, width: 0, height: 0, rate: "", codec: "prores4444", color: "sdr", quality: "high", mbps: 0, alpha: true, graphics_only: true }
+    } else {
+        Delivery { name, width: 0, height: 0, rate: "", codec: "h264", color: "sdr", quality: "high", mbps: 0, alpha: false, graphics_only: false }
+    }
+}
+
+priv fn export_load_delivery(mut s: Studio, d_in: Delivery, keep_name: bool) {
+    let f = s.p.format.clone()
+    let d = d_in.clone()
+    if !keep_name { d.name = "" }
+    if d.rate == "project" {
+        d.rate = ""
+    }
+    let orig_mbps = d.mbps
+    let follow = d.width == 0 || d.height == 0
+    if follow {
+        d.width = 0
+        d.height = 0
+    }
+    if d.codec == "h264" || d.codec == "png" { d.color = "sdr" }
+    if !export_alpha_ok(d.codec) {
+        d.alpha = false
+        d.graphics_only = false
+    }
+    let custom = orig_mbps > 0
+    let qp = "high"
+    if !custom && export_quality_ok(d.quality) { qp = d.quality.clone() }
+    if export_compressed(d.codec) {
+        if custom {
+            d.quality = "high"
+            d.mbps = orig_mbps
+        } else {
+            d.quality = qp.clone()
+            d.mbps = 0
+        }
+    } else {
+        d.quality = "high"
+        d.mbps = 0
+    }
+    let raw_w = if follow { "${f.width}" } else { "${d.width}" }
+    let raw_h = if follow { "${f.height}" } else { "${d.height}" }
+    let raw_r = if d.rate.is_empty() { "" } else { export_rate_display(d.rate) }
+    let raw_m = if orig_mbps > 0 { "${orig_mbps}" } else { "40" }
+    s.export_ui.draft = move d
+    s.export_ui.follows_canvas = follow
+    s.export_ui.raw_width = raw_w
+    s.export_ui.raw_height = raw_h
+    s.export_ui.raw_rate = raw_r
+    s.export_ui.raw_mbps = raw_m
+    s.export_ui.quality_custom = custom
+    s.export_ui.quality_preset = qp
+    s.export_ui.note = ""
+}
+
+// ---- State and validation ------------------------------------------------------------------
+
+pub fn export_open(mut s: Studio) {
+    s.export_ui.open = true
+    s.export_ui.batch = []
+    s.export_ui.presets = s.p.presets.clone()
+    s.export_ui.error = ""
+    s.export_ui.note = ""
+    s.export_ui.preset_name = ""
+    s.export_ui.transcribe_layers = false
+    let draft = s.p.delivery.clone()
+    export_load_delivery(mut s, draft, true)
+}
+
+/// The current draft's problem, including raw field syntax the draft has not accepted.
+pub fn export_validation(s: Studio) -> str {
+    let ui = s.export_ui
+    let f = s.p.format
+    if !ui.follows_canvas {
+        if export_parse_u64(ui.raw_width) == 0 || export_parse_u64(ui.raw_height) == 0 {
+            return "Enter a width and height."
+        }
+    }
+    if !export_rate_ok(ui.raw_rate) {
+        return "Use 1–240 fps, 23.976, 29.97 or 59.94."
+    }
+    if export_compressed(ui.draft.codec) && ui.quality_custom {
+        let mbps = export_parse_u64(ui.raw_mbps)
+        if mbps < 1 || mbps > 500 { return "Choose a bitrate between 1 and 500 Mbps." }
+    }
+    if (try delivery_format(ui.draft, f)) is .Err(e) { return e.message.clone() }
+    if ui.draft.graphics_only && s.p.layers.is_empty() {
+        return "Add a layer in Motion before exporting graphics only."
+    }
+    ""
+}
+
+priv fn export_fail(mut s: Studio, message: str) {
+    let text = message.clone()
+    s.export_ui.error = text.clone()
+    say(mut s, text, true)
+}
+
+pub fn export_summary(s: Studio) -> str {
+    let ui = s.export_ui
+    let d = ui.draft
+    let f = s.p.format
+    let (w, h) = export_dims(d, f)
+    let seconds = s.tl.total_ms.to_f64() / 1000.0
+    let fps_value = export_rate_value(d.rate, f.fps)
+    let parts: Vec<str> = []
+    parts.push("$w × $h")
+    let timing = "${export_rate_text(d.rate, f.fps)} fps"
+    if seconds > 0.0 {
+        let frames = std.f64.round(fps_value * seconds).to_u64()
+        timing.push(" · $frames frames")
+    }
+    parts.push(timing)
+    let encoding = "${export_codec_name(d.codec)} · ${export_color_label(d.color)}"
+    if d.graphics_only { encoding.push(" + alpha · Graphics only") }
+    else if d.alpha { encoding.push(" + alpha") }
+    parts.push(encoding)
+    if export_compressed(d.codec) {
+        let bpp = if d.quality == "draft" { 0.042 }
+            else if d.quality == "standard" { 0.085 }
+            else if d.quality == "maximum" { 0.32 }
+            else { 0.16 }
+        let target = d.mbps.to_f64()
+        if target == 0.0 {
+            target = w.to_f64() * h.to_f64() * fps_value * bpp * (if d.codec == "hevc" { 0.75 } else { 1.0 }) / 1_000_000.0
+            if target < 0.5 { target = 0.5 } else if target > 250.0 { target = 250.0 }
+        }
+        let tenths = std.f64.round(target * 10.0).to_u64()
+        let bitrate = "${tenths / 10}.${tenths % 10} Mbps"
+        if seconds > 0.0 {
+            let mb_f = target * seconds / 8.0
+            let mb = mb_f.to_u64()
+            if mb.to_f64() < mb_f - 0.000001 { mb += 1 }
+            bitrate.push(" · ≈ $mb MB")
+        }
+        parts.push(bitrate)
+    }
+    std.text.join(parts, " · ")
+}
+
+pub fn export_hint(s: Studio) -> str {
+    let ui = s.export_ui
+    let d = ui.draft
+    let f = s.p.format
+    let (w, h) = export_dims(d, f)
+    let hints: Vec<str> = []
+    if d.codec == "h264" { hints.push("Choose HEVC or ProRes to enable HDR.") }
+    if d.color != "sdr" { hints.push("The editor previews SDR. Check HDR on a compatible display in QuickTime.") }
+    if d.graphics_only { hints.push("Only Motion layers are exported. The background is transparent.") }
+    if d.codec == "png" || d.graphics_only { hints.push("No audio is included.") }
+    if w > 0 && h > 0 && f.height > 0 && f.width > 0 {
+        if std.f64.abs(w.to_f64() * f.height.to_f64() / h.to_f64() - f.width.to_f64()) > 1.0 {
+            hints.push("Framing changes with the aspect ratio. Review it in Motion.")
+        }
+    }
+    std.text.join(hints, " ")
+}
+
+pub fn export_info(s: Studio) -> str {
+    let batch: Vec<Delivery> = if !s.export_ui.batch.is_empty() { s.export_ui.batch.clone() } else {
+        let one: Vec<Delivery> = []
+        one.push(s.export_ui.draft.clone())
+        one
+    }
+    let est = estimate_project(s.p)
+    let all_graphics = batch.len() > 0 && !batch.any(|d| !d.graphics_only)
+    let any_plain = batch.any(|d| !d.graphics_only)
+    let any_audio = batch.any(|d| !d.graphics_only && d.codec != "png")
+    let messages: Vec<str> = []
+    if all_graphics && est.unmade > 0 {
+        let price = if est.variable { " Provider charges vary." }
+            else if est.cents > 0 { " Estimated cost $$${est.cents / 100}.${pad2(est.cents % 100)}.".clone() }
+            else { "" }
+        messages.push("Send to Resolve also makes all missing clips.$price")
+    }
+    if any_plain && est.unmade > 0 {
+        let note = "${est.unmade} ${if est.unmade == 1 { "clip will be made first" } else { "clips will be made first" }}"
+        if est.variable { note.push(". Provider charges vary") }
+        else if est.cents > 0 { note.push(" for about $$${est.cents / 100}.${pad2(est.cents % 100)}") }
+        note.push(".")
+        messages.push(note)
+    }
+    if any_audio && est.silent > 0 {
+        messages.push("${est.silent} ${if est.silent == 1 { "unmade sound will be skipped." } else { "unmade sounds will be skipped." }}")
+    }
+    if s.busy() { messages.push("Wait for the current job to finish before exporting.") }
+    std.text.join(messages, " ")
+}
+
+priv fn export_batch_detail(d: Delivery) -> str {
+    let out = "${export_codec_name(d.codec)} · ${export_color_label(d.color)}"
+    if d.graphics_only { out.push(" · Graphics") }
+    else if d.alpha { out.push(" · Alpha") }
+    else if export_compressed(d.codec) {
+        if d.mbps > 0 { out.push(" · ${d.mbps} Mbps") } else { out.push(" · ${d.quality}") }
+    }
+    out
+}
+
+pub fn export_batch_label(d: Delivery, f: Format) -> str {
+    let (w, h) = export_dims(d, f)
+    let rate = export_rate_text(d.rate, f.fps)
+    "$w × $h · $rate fps · ${export_batch_detail(d)}"
+}
+
+priv fn export_queue_has(batch: Vec<Delivery>, d: Delivery, f: Format) -> bool {
+    let id = export_identity(d, f)
+    for item in batch {
+        if export_identity(item, f) == id { return true }
+    }
+    false
+}
+
+// ---- Field editing -------------------------------------------------------------------------
+
+pub fn export_set_field(mut s: Studio, id: u64, text: str) {
+    s.export_ui.error = ""
+    s.export_ui.note = ""
+    if id == EXPORT_FIELD_WIDTH {
+        if s.export_ui.follows_canvas {
+            let h = export_parse_u64(s.export_ui.raw_height)
+            s.export_ui.follows_canvas = false
+            if h > 0 { s.export_ui.draft.height = h }
+        }
+        s.export_ui.raw_width = text.clone()
+        let w = export_parse_u64(text)
+        if w > 0 { s.export_ui.draft.width = w }
+        let problem = export_validation(s)
+        s.export_ui.error = problem
+        return
+    }
+    if id == EXPORT_FIELD_HEIGHT {
+        if s.export_ui.follows_canvas {
+            let w = export_parse_u64(s.export_ui.raw_width)
+            s.export_ui.follows_canvas = false
+            if w > 0 { s.export_ui.draft.width = w }
+        }
+        s.export_ui.raw_height = text.clone()
+        let h = export_parse_u64(text)
+        if h > 0 { s.export_ui.draft.height = h }
+        let problem = export_validation(s)
+        s.export_ui.error = problem
+        return
+    }
+    if id == EXPORT_FIELD_RATE {
+        s.export_ui.raw_rate = text.clone()
+        let t = text.trim()
+        if t.is_empty() {
+            s.export_ui.draft.rate = ""
+        } else if export_rate_ok(text) {
+            s.export_ui.draft.rate = export_norm_rate(text)
+        }
+        let problem = export_validation(s)
+        s.export_ui.error = problem
+        return
+    }
+    if id == EXPORT_FIELD_MBPS {
+        s.export_ui.raw_mbps = text.clone()
+        if export_compressed(s.export_ui.draft.codec) && s.export_ui.quality_custom {
+            let n = export_parse_u64(text)
+            if n >= 1 && n <= 500 { s.export_ui.draft.mbps = n }
+        }
+        let problem = export_validation(s)
+        s.export_ui.error = problem
+        return
+    }
+    if id == EXPORT_FIELD_PRESET {
+        s.export_ui.preset_name = text.clone()
+        let problem = export_validation(s)
+        s.export_ui.error = problem
+    }
+}
+
+pub fn export_field_text(s: Studio, id: u64) -> str {
+    if id == EXPORT_FIELD_WIDTH { return s.export_ui.raw_width.clone() }
+    if id == EXPORT_FIELD_HEIGHT { return s.export_ui.raw_height.clone() }
+    if id == EXPORT_FIELD_RATE { return s.export_ui.raw_rate.clone() }
+    if id == EXPORT_FIELD_MBPS { return s.export_ui.raw_mbps.clone() }
+    if id == EXPORT_FIELD_PRESET { return s.export_ui.preset_name.clone() }
+    ""
+}
+
+// ---- Actions -------------------------------------------------------------------------------
+
+priv fn export_store_preset(mut s: Studio) {
+    let problem = export_validation(s)
+    if !problem.is_empty() { export_fail(mut s, problem); return }
+    let name = s.export_ui.preset_name.trim().clone()
+    if name.is_empty() { export_fail(mut s, "Enter a name for this preset."); return }
+    if name.len() > 64 { export_fail(mut s, "Use a preset name up to 64 characters."); return }
+    let lower = std.text.lower(name)
+    if s.export_ui.presets.any(|p| std.text.lower(p.name) == lower) {
+        export_fail(mut s, "This name is already in use.")
+        return
+    }
+    if s.export_ui.presets.len() >= 48 {
+        export_fail(mut s, "Delete an old preset to add another.")
+        return
+    }
+    let saved = s.export_ui.draft.clone()
+    saved.name = name
+    s.export_ui.presets.push(move saved)
+    s.export_ui.preset_name = ""
+    s.export_ui.error = ""
+    s.export_ui.note = "Preset saved."
+    say(mut s, "Preset saved.", false)
+}
+
+priv fn export_delete_preset(mut s: Studio, index: u64) {
+    if index >= s.export_ui.presets.len() { return }
+    let _ = s.export_ui.presets.try_remove(index)
+    s.export_ui.error = ""
+    s.export_ui.note = "Preset deleted."
+}
+
+priv fn export_persist_settings(mut s: Studio) {
+    let draft = s.export_ui.draft.clone()
+    let presets = s.export_ui.presets.clone()
+    s.p.delivery = draft
+    s.p.presets = presets
+}
+
+priv fn export_save_settings(mut s: Studio) needs { std.sys.Fs, std.sys.Clock } {
+    let problem = export_validation(s)
+    if !problem.is_empty() { export_fail(mut s, problem); return }
+    if !s.export_ui.batch.is_empty() {
+        let batch = s.export_ui.batch.clone()
+        if (try validate_batch(batch, s.p.format)) is .Err(e) { export_fail(mut s, e.message.clone()); return }
+    }
+    export_persist_settings(mut s)
+    touched(mut s)
+    save_now(mut s)
+    s.export_ui.error = ""
+    s.export_ui.note = "Export settings saved."
+    say(mut s, "Export settings saved.", false)
+}
+
+priv fn export_close(mut s: Studio) {
+    s.export_ui.open = false
+    s.export_ui.error = ""
+    s.export_ui.note = ""
+    s.sheet = .None
+}
+
+priv fn export_do_export(mut s: Studio, mut pool: Vec<std.sys.IoChild>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let problem = export_validation(s)
+    if !problem.is_empty() { export_fail(mut s, problem); return }
+    let f = s.p.format.clone()
+    let deliveries: Vec<Delivery> = if s.export_ui.batch.is_empty() {
+        let one: Vec<Delivery> = []
+        one.push(s.export_ui.draft.clone())
+        one
+    } else { s.export_ui.batch.clone() }
+    if (try validate_batch(deliveries.clone(), f)) is .Err(e) { export_fail(mut s, e.message.clone()); return }
+    export_persist_settings(mut s)
+    touched(mut s)
+    save_now(mut s)
+    if s.busy() {
+        export_fail(mut s, "Wait for the current job to finish, then export.")
+        return
+    }
+    if deliveries.any(|d| !d.graphics_only) {
+        if (try check_export_order(s)) is .Err(e) { export_fail(mut s, e.message.clone()); return }
+        if !all_described(mut s) {
+            s.export_ui.open = false
+            return
+        }
+    }
+    let spec = JobSpec { kind: "export", project: s.p.clone(), preview: false, deliveries: deliveries.clone() }
+    start(mut s, mut pool, move spec, "Export", s.tl.total_frames)
+    export_close(mut s)
+}
+
+priv fn export_quick_delivery(f: Format) -> Delivery {
+    let rate = "${std.num.min(f.fps, 30u64)}"
+    let short = std.num.min(720u64, std.num.min(f.width, f.height))
+    let pair = export_pair(f.width, f.height, short)
+    let w = pair.0
+    let h = pair.1
+    if w > 4096 || h > 4096 {
+        let long = std.num.max(w, h)
+        let scale = 4096.0 / long.to_f64()
+        w = std.num.max(64u64, export_even_f(w.to_f64() * scale))
+        h = std.num.max(64u64, export_even_f(h.to_f64() * scale))
+    }
+    Delivery { name: "", width: w, height: h, rate, codec: "h264", color: "sdr", quality: "draft", mbps: 0, alpha: false, graphics_only: false }
+}
+
+priv fn export_do_draft(mut s: Studio, mut pool: Vec<std.sys.IoChild>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let problem = export_validation(s)
+    if !problem.is_empty() { export_fail(mut s, problem); return }
+    let quick = export_quick_delivery(s.p.format)
+    let one: Vec<Delivery> = []
+    one.push(quick.clone())
+    if (try validate_batch(one.clone(), s.p.format)) is .Err(e) { export_fail(mut s, e.message.clone()); return }
+    export_persist_settings(mut s)
+    touched(mut s)
+    save_now(mut s)
+    if s.busy() {
+        export_fail(mut s, "Wait for the current job to finish, then export.")
+        return
+    }
+    if !quick.graphics_only {
+        if (try check_export_order(s)) is .Err(e) { export_fail(mut s, e.message.clone()); return }
+        if !all_described(mut s) {
+            s.export_ui.open = false
+            return
+        }
+    }
+    let spec = JobSpec { kind: "export", project: s.p.clone(), preview: true, deliveries: one.clone() }
+    start(mut s, mut pool, move spec, "Export", s.tl.total_frames)
+    export_close(mut s)
+}
+
+priv fn export_do_resolve(mut s: Studio, mut pool: Vec<std.sys.IoChild>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if s.busy() {
+        export_fail(mut s, "Wait for the current job to finish, then export.")
+        return
+    }
+    if !all_described(mut s) {
+        s.export_ui.open = false
+        return
+    }
+    save_now(mut s)
+    if (try check_export_order(s)) is .Err(e) {
+        s.sheet = .None
+        s.export_ui.open = false
+        export_fail(mut s, e.message.clone())
+        return
+    }
+    let spec = JobSpec { kind: "resolve", project: s.p.clone() }
+    start(mut s, mut pool, move spec, "DaVinci Resolve", 0)
+    export_close(mut s)
+}
+
+priv fn export_do_captions(mut s: Studio, mut pool: Vec<std.sys.IoChild>, code: str) needs { std.sys.Env, std.sys.Process } {
+    if s.busy() {
+        export_fail(mut s, "Let the current job finish before making subtitles.")
+        return
+    }
+    if code == "transcribe" || code == "transcribe_now" || code == "transcribe_audio" {
+        if !s.connected("zen") {
+            let msg = "Add an OpenCode Zen key for transcription."
+            s.export_ui.error = msg.clone()
+            s.export_ui.open = false
+            s.sheet = .Settings
+            say(mut s, msg, true)
+            return
+        }
+        let target = if s.export_ui.transcribe_layers { "layers" } else { "transcribe" }
+        let spec = JobSpec { kind: "captions", target, project: s.p.clone() }
+        start(mut s, mut pool, move spec, "Captions", 0)
+    } else {
+        let spec = JobSpec { kind: "captions", target: "write", project: s.p.clone() }
+        start(mut s, mut pool, move spec, "Captions", 0)
+    }
+    export_close(mut s)
+}
+
+priv fn export_do_aspect(mut s: Studio, aspect: str) {
+    let (num, den) = export_aspect_dims(aspect)
+    if num == 0 || den == 0 { export_fail(mut s, "Choose an aspect ratio from the list."); return }
+    let (w, h) = export_dims(s.export_ui.draft, s.p.format)
+    let short = std.num.min(w, h)
+    if short == 0 { short = std.num.min(s.p.format.width, s.p.format.height) }
+    if short == 0 { short = 1080 }
+    let pair = export_pair(num, den, short)
+    s.export_ui.follows_canvas = false
+    s.export_ui.draft.width = pair.0
+    s.export_ui.draft.height = pair.1
+    s.export_ui.raw_width = "${pair.0}"
+    s.export_ui.raw_height = "${pair.1}"
+    s.export_ui.error = ""
+    s.export_ui.note = ""
+}
+
+priv fn export_do_resolution(mut s: Studio, short: u64) {
+    if short == 0 { return }
+    let (w, h) = export_dims(s.export_ui.draft, s.p.format)
+    if w == 0 || h == 0 { export_fail(mut s, "Enter a width and height."); return }
+    let pair = export_pair(w, h, short)
+    s.export_ui.follows_canvas = false
+    s.export_ui.draft.width = pair.0
+    s.export_ui.draft.height = pair.1
+    s.export_ui.raw_width = "${pair.0}"
+    s.export_ui.raw_height = "${pair.1}"
+    s.export_ui.error = ""
+    s.export_ui.note = ""
+}
+
+priv fn export_do_swap(mut s: Studio) {
+    let old_w = s.export_ui.raw_width.clone()
+    let old_h = s.export_ui.raw_height.clone()
+    s.export_ui.raw_width = old_h
+    s.export_ui.raw_height = old_w
+    s.export_ui.follows_canvas = false
+    let w = export_parse_u64(s.export_ui.raw_width)
+    let h = export_parse_u64(s.export_ui.raw_height)
+    if w > 0 { s.export_ui.draft.width = w }
+    if h > 0 { s.export_ui.draft.height = h }
+    s.export_ui.error = ""
+    s.export_ui.note = ""
+}
+
+priv fn export_do_match(mut s: Studio) {
+    s.export_ui.follows_canvas = true
+    s.export_ui.draft.width = 0
+    s.export_ui.draft.height = 0
+    s.export_ui.draft.rate = ""
+    s.export_ui.raw_width = "${s.p.format.width}"
+    s.export_ui.raw_height = "${s.p.format.height}"
+    s.export_ui.raw_rate = ""
+    s.export_ui.error = ""
+    s.export_ui.note = ""
+}
+
+priv fn export_do_codec(mut s: Studio, codec: str) {
+    if !export_codec_ok(codec) { export_fail(mut s, "Choose H.264, HEVC, ProRes 422 HQ, ProRes 4444 or PNG."); return }
+    s.export_ui.draft.codec = codec.clone()
+    if codec == "h264" || codec == "png" { s.export_ui.draft.color = "sdr" }
+    if !export_alpha_ok(codec) {
+        s.export_ui.draft.alpha = false
+        s.export_ui.draft.graphics_only = false
+    }
+    if export_compressed(codec) {
+        if s.export_ui.quality_custom {
+            s.export_ui.draft.quality = "high"
+            let n = export_parse_u64(s.export_ui.raw_mbps)
+            if n >= 1 && n <= 500 { s.export_ui.draft.mbps = n } else { s.export_ui.draft.mbps = 0 }
+        } else {
+            s.export_ui.draft.quality = s.export_ui.quality_preset.clone()
+            s.export_ui.draft.mbps = 0
+        }
+    } else {
+        s.export_ui.draft.quality = "high"
+        s.export_ui.draft.mbps = 0
+    }
+    s.export_ui.error = ""
+    s.export_ui.note = ""
+}
+
+priv fn export_do_color(mut s: Studio, color: str) {
+    if color != "sdr" && color != "pq" && color != "hlg" {
+        export_fail(mut s, "Choose SDR, PQ or HLG.")
+        return
+    }
+    let codec = s.export_ui.draft.codec.clone()
+    if color != "sdr" && (codec == "h264" || codec == "png") {
+        export_fail(mut s, "HDR needs HEVC or ProRes. Use SDR for H.264 and PNG.")
+        return
+    }
+    s.export_ui.draft.color = color.clone()
+    s.export_ui.error = ""
+    s.export_ui.note = ""
+}
+
+priv fn export_do_quality(mut s: Studio, quality: str) {
+    let codec = s.export_ui.draft.codec.clone()
+    if quality == "custom" {
+        if export_compressed(codec) {
+            s.export_ui.quality_custom = true
+            s.export_ui.draft.quality = "high"
+            let n = export_parse_u64(s.export_ui.raw_mbps)
+            if n >= 1 && n <= 500 { s.export_ui.draft.mbps = n } else { s.export_ui.draft.mbps = 0 }
+        } else { export_fail(mut s, "Custom bitrate is available for H.264 and HEVC."); return }
+    } else if export_quality_ok(quality) {
+        s.export_ui.quality_custom = false
+        s.export_ui.quality_preset = quality.clone()
+        if export_compressed(codec) { s.export_ui.draft.quality = quality.clone() } else { s.export_ui.draft.quality = "high" }
+        s.export_ui.draft.mbps = 0
+    } else {
+        export_fail(mut s, "Choose a quality preset or Custom bitrate.")
+        return
+    }
+    s.export_ui.error = ""
+    s.export_ui.note = ""
+}
+
+priv fn export_do_alpha(mut s: Studio, mode: str) {
+    if !export_alpha_ok(s.export_ui.draft.codec) {
+        export_fail(mut s, "Transparency needs ProRes 4444 or PNG.")
+        return
+    }
+    if mode == "opaque" {
+        s.export_ui.draft.alpha = false
+        s.export_ui.draft.graphics_only = false
+    } else if mode == "alpha" {
+        s.export_ui.draft.alpha = true
+        s.export_ui.draft.graphics_only = false
+    } else if mode == "graphics" || mode == "graphics_only" {
+        s.export_ui.draft.alpha = true
+        s.export_ui.draft.graphics_only = true
+    } else { return }
+    s.export_ui.error = ""
+    s.export_ui.note = ""
+}
+
+priv fn export_do_preset(mut s: Studio, index: u64) {
+    let builtins = export_builtin_count()
+    if index < builtins {
+        let d = export_builtin_delivery(index, s.p.format)
+        export_load_delivery(mut s, d, false)
+        return
+    }
+    let saved = index - builtins
+    if saved < s.export_ui.presets.len() {
+        let d = s.export_ui.presets[saved].clone()
+        export_load_delivery(mut s, d, false)
+    }
+}
+
+priv fn export_batch_add(mut s: Studio) {
+    let problem = export_validation(s)
+    if !problem.is_empty() { export_fail(mut s, problem); return }
+    if s.export_ui.batch.len() >= 12 {
+        export_fail(mut s, "A batch can hold up to 12 versions.")
+        return
+    }
+    let draft = s.export_ui.draft.clone()
+    let batch = s.export_ui.batch.clone()
+    if export_queue_has(batch, draft, s.p.format) {
+        export_fail(mut s, "This version is already in the batch.")
+        return
+    }
+    s.export_ui.batch.push(draft)
+    s.export_ui.error = ""
+    s.export_ui.note = ""
+}
+
+priv fn export_batch_remove(mut s: Studio, index: u64) {
+    if index >= s.export_ui.batch.len() { return }
+    let _ = s.export_ui.batch.try_remove(index)
+    s.export_ui.error = ""
+    s.export_ui.note = ""
+}
+
+priv fn export_batch_load(mut s: Studio, index: u64) {
+    if index >= s.export_ui.batch.len() { return }
+    let d = s.export_ui.batch[index].clone()
+    export_load_delivery(mut s, d, false)
+}
+
+priv fn export_do_review(mut s: Studio, code: str) {
+    let parts = code.split(":")
+    if parts.len() != 3 { return }
+    let report = export_parse_u64(parts[1])
+    let note = export_parse_u64(parts[2])
+    if report >= s.p.exports.reviews.len() { return }
+    let notes = s.p.exports.reviews[report].notes.len()
+    if note >= notes { return }
+    let ms = s.p.exports.reviews[report].notes[note].at_ms
+    s.speed = 0
+    let frame = ms_to_nearest_frame(ms, s.tl.fps)
+    go(mut s, frame)
+    follow(mut s)
+    s.sheet = .None
+    s.export_ui.open = false
+}
+
+/// Every Export action except the folder picker, which needs ui.desktop.Host.
+pub fn export_command(mut s: Studio, code: str, mut pool: Vec<std.sys.IoChild>, mut cmds: ui.Cmds<StudioMsg>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if code == "cancel" || code == "close" {
+        s.export_ui.open = false
+        s.sheet = .None
+        return
+    }
+    if code == "save" {
+        export_save_settings(mut s)
+        return
+    }
+    if code == "export" || code == "apply" {
+        export_do_export(mut s, mut pool)
+        return
+    }
+    if code == "draft" || code == "quick_draft" {
+        export_do_draft(mut s, mut pool)
+        return
+    }
+    if code == "resolve" || code == "send_resolve" {
+        export_do_resolve(mut s, mut pool)
+        return
+    }
+    if code == "srt" || code == "export_srt" || code == "transcribe" || code == "transcribe_now" || code == "transcribe_audio" {
+        export_do_captions(mut s, mut pool, code)
+        return
+    }
+    if code == "transcribe_layers" || code == "caption_layers" {
+        s.export_ui.transcribe_layers = !s.export_ui.transcribe_layers
+        s.export_ui.error = ""
+        return
+    }
+    if code == "last" || code == "open_last" {
+        if !s.p.exports.master_mp4.is_empty() { cmds.send(.PlayFile(s.p.exports.master_mp4.clone())) }
+        return
+    }
+    if code == "reveal" || code == "reveal_master" {
+        if !s.p.exports.master_mp4.is_empty() { cmds.send(.Reveal(s.p.exports.master_mp4.clone())) }
+        return
+    }
+    if code == "sheet" || code == "contact_sheet" {
+        if !s.p.exports.contact_sheet.is_empty() { cmds.send(.PlayFile(s.p.exports.contact_sheet.clone())) }
+        return
+    }
+    if code == "subtitles" || code == "reveal_srt" {
+        if !s.p.exports.subtitles.is_empty() { cmds.send(.Reveal(s.p.exports.subtitles.clone())) }
+        return
+    }
+    if code == "xml" || code == "reveal_xml" {
+        if !s.p.exports.fcpxml_path.is_empty() { cmds.send(.Reveal(s.p.exports.fcpxml_path.clone())) }
+        return
+    }
+    if code.starts_with("review_at:") || code.starts_with("reviewAt:") {
+        let cut = if code.starts_with("review_at:") { 10u64 } else { 9u64 }
+        let ms = export_parse_u64(code[cut..code.len()].clone())
+        s.speed = 0
+        let frame = ms_to_nearest_frame(ms, s.tl.fps)
+        go(mut s, frame)
+        follow(mut s)
+        s.sheet = .None
+        s.export_ui.open = false
+        return
+    }
+    if code == "review" || code.starts_with("review:") {
+        export_do_review(mut s, code)
+        return
+    }
+    if code == "match" || code == "match_canvas" {
+        export_do_match(mut s)
+        return
+    }
+    if code == "swap" {
+        export_do_swap(mut s)
+        return
+    }
+    if code == "batch_add" || code == "add_batch" || code == "add" {
+        export_batch_add(mut s)
+        return
+    }
+    if code == "store_preset" || code == "save_preset" {
+        export_store_preset(mut s)
+        return
+    }
+    if code.starts_with("aspect:") {
+        export_do_aspect(mut s, code[7..code.len()].clone())
+        return
+    }
+    if code.starts_with("resolution:") {
+        export_do_resolution(mut s, export_parse_u64(code[11..code.len()]))
+        return
+    }
+    if code.starts_with("codec:") {
+        export_do_codec(mut s, code[6..code.len()].clone())
+        return
+    }
+    if code.starts_with("color:") {
+        export_do_color(mut s, code[6..code.len()].clone())
+        return
+    }
+    if code.starts_with("quality:") {
+        export_do_quality(mut s, code[8..code.len()].clone())
+        return
+    }
+    if code.starts_with("alpha:") {
+        export_do_alpha(mut s, code[6..code.len()].clone())
+        return
+    }
+    if code.starts_with("channels:") {
+        export_do_alpha(mut s, code[9..code.len()].clone())
+        return
+    }
+    if code.starts_with("preset_delete:") {
+        export_delete_preset(mut s, export_parse_u64(code[14..code.len()]))
+        return
+    }
+    if code.starts_with("delete_preset:") {
+        export_delete_preset(mut s, export_parse_u64(code[14..code.len()]))
+        return
+    }
+    if code.starts_with("preset_load:") {
+        export_do_preset(mut s, export_parse_u64(code[12..code.len()]))
+        return
+    }
+    if code.starts_with("preset:") {
+        export_do_preset(mut s, export_parse_u64(code[7..code.len()]))
+        return
+    }
+    if code.starts_with("batch_remove:") {
+        export_batch_remove(mut s, export_parse_u64(code[13..code.len()]))
+        return
+    }
+    if code.starts_with("remove_batch:") {
+        export_batch_remove(mut s, export_parse_u64(code[13..code.len()]))
+        return
+    }
+    if code.starts_with("batch_load:") {
+        export_batch_load(mut s, export_parse_u64(code[11..code.len()]))
+        return
+    }
+    if code.starts_with("load_batch:") {
+        export_batch_load(mut s, export_parse_u64(code[11..code.len()]))
+    }
+}
+
+priv fn export_copy_last(mut s: Studio, mut pool: Vec<std.sys.IoChild>) needs { ui.desktop.Host, std.sys.Env, std.sys.Process } {
+    let picked: Result<Option<Vec<str>>, ui.desktop.Error> = try ui.desktop.Host.open_files(ui.desktop.OpenFileOptions {
+        title: .Some("Copy last export"),
+        prompt: .Some("Copy"),
+        can_choose_files: false,
+        can_choose_directories: true,
+        allows_multiple: false,
+    })
+    match move picked {
+        .Ok(.Some(paths)) => {
+            if !paths.is_empty() {
+                let spec = JobSpec { kind: "copy", target: paths[0].clone(), project: s.p.clone() }
+                start(mut s, mut pool, move spec, "Copying", 0)
+            }
+        },
+        .Ok(.None) => {},
+        .Err(_) => export_fail(mut s, "Could not open the folder picker."),
+    }
+}
+
+pub fn export_action(mut s: Studio, code: str, mut pool: Vec<std.sys.IoChild>, mut cmds: ui.Cmds<StudioMsg>)
+    needs { ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if code == "copy_last" || code == "copyExports" || code == "copy_exports" || code == "copy_to_folder" {
+        export_copy_last(mut s, mut pool)
+        return
+    }
+    export_command(mut s, code, mut pool, mut cmds)
+}
+
+// ---- Drawing -------------------------------------------------------------------------------
+
+priv fn export_sheet_height(s: Studio) -> f32 {
+    std.f32.min(680.0, std.f32.max(200.0, s.h - 220.0))
+}
+
+priv fn export_review_time(ms: u64) -> str {
+    let rest = ms % 1000
+    let millis = if rest < 10 { "00$rest" } else if rest < 100 { "0$rest" } else { "$rest" }
+    "${pad2(ms / 60000)}:${pad2((ms / 1000) % 60)}.$millis"
+}
+
+priv fn export_review_summary(s: Studio) -> str {
+    let count = 0u64
+    let incomplete = false
+    for report in s.p.exports.reviews {
+        count += report.notes.len()
+        if !report.error.is_empty() || report.truncated { incomplete = true }
+    }
+    if count > 0 { "$count ${if count == 1 { "moment" } else { "moments" }} to check" }
+    else if incomplete { "Checks incomplete" }
+    else { "No issues spotted" }
+}
+
+priv fn export_channels_mode(d: Delivery) -> u64 {
+    if d.graphics_only { 2u64 } else if d.alpha { 1u64 } else { 0u64 }
+}
+
+priv fn export_preset_section(s: Studio, mut v: ui.View<StudioMsg>, state: ExportUi) {
+    label(mut v, "presets_label", "Presets")
+    v.grid("preset_builtins", ui.Box { gap: 5.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+        for i in 0..export_builtin_count() {
+            let preset = export_builtin_delivery(i, s.p.format)
+            let on = export_matches_preset(state.draft, preset, s.p.format)
+            chip(mut v, "preset_builtin_$i", export_builtin_name(i), on, StudioMsg.ToolAct("export:preset:$i"))
+        }
+    }
+    for i in 0..state.presets.len() {
+        let preset = state.presets[i]
+        let display = if preset.name.is_empty() { "Preset ${i + 1}" } else { preset.name.clone() }
+        v.row("saved_preset_$i", ui.Box { gap: 5.0, align: .Center }) { mut v =>
+            chip(mut v, "saved_preset_chip_$i", display.clone(), export_matches_preset(state.draft, preset, s.p.format), StudioMsg.ToolAct("export:preset:${export_builtin_count() + i}"))
+            icon_btn(mut v, "saved_preset_del_$i", "Delete $display", "trash", 28.0, 11.0, false, StudioMsg.ToolAct("export:preset_delete:$i"))
+        }
+    }
+    v.row("preset_name_row", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        line_field(s, mut v, "preset_name_field", "Preset name (up to 64 characters)", .Tool(EXPORT_FIELD_PRESET), state.preset_name.clone(), .Fill)
+        btn(mut v, "store_preset", "plus", "Save preset", Face { h: 34.0, off: state.presets.len() >= 48 }, StudioMsg.ToolAct("export:store_preset"))
+    }
+}
+
+pub fn export_sheet(s: Studio, mut v: ui.View<StudioMsg>) {
+    let state = s.export_ui
+    let problem = export_validation(s)
+    let busy = s.busy()
+    let f = s.p.format
+    let codec = state.draft.codec.clone()
+    let compressed = export_compressed(codec)
+    let alpha_ok = export_alpha_ok(codec)
+    let can_hdr = codec != "h264" && codec != "png"
+    let duplicate = export_queue_has(state.batch, state.draft, f)
+    let hints = export_hint(s)
+    let info = export_info(s)
+    let summary = export_summary(s)
+    let cues = visible_captions(s.p).len()
+    let master = s.p.exports.master_mp4.clone()
+    let contact = s.p.exports.contact_sheet.clone()
+    let video_name = std.path.file_name(master) ?? master.clone()
+    let has_video = std.text.lower(master).ends_with(".mp4") || std.text.lower(master).ends_with(".mov") || std.text.lower(master).ends_with(".m4v")
+    let caption_model = s.p.provider.zen_caption_model.clone()
+    let audio_notice = "Export an MP4 or MOV with audio to enable paid transcription through Zen."
+    if has_video {
+        audio_notice = "Transcribe the audio from $video_name with $caption_model. Only audio goes to OpenCode Zen. Provider charges apply."
+    }
+
+    v.col("export_sheet", ui.Box { gap: 10.0 }) { mut v =>
+        v.scroll("export_scroll", ui.Box { h: pt(export_sheet_height(s)), gap: 10.0 }) { mut v =>
+            export_preset_section(s, mut v, state)
+
+            v.row("aspect_head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                label(mut v, "aspect_label", "Aspect ratio")
+                v.space()
+                btn(mut v, "match_canvas", "", "Match canvas", Face { tone: .Quiet, h: 28.0 }, StudioMsg.ToolAct("export:match"))
+            }
+            v.row("aspect_row", ui.Box { gap: 5.0, align: .Center }) { mut v =>
+                for aspect in ["16:9", "9:16", "1:1", "4:5", "3:2", "21:9"] {
+                    chip(mut v, "aspect_${aspect.replace(":", "x")}", aspect, export_aspect_on(state.draft, f, aspect), StudioMsg.ToolAct("export:aspect:${aspect}"))
+                }
+            }
+            v.row("dims_row", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                label(mut v, "width_label", "Width")
+                line_field(s, mut v, "width_field", "Width", .Tool(EXPORT_FIELD_WIDTH), state.raw_width.clone(), .Fill)
+                btn(mut v, "swap_dims", "", "Swap", Face { tone: .Quiet, h: 34.0 }, StudioMsg.ToolAct("export:swap"))
+                label(mut v, "height_label", "Height")
+                line_field(s, mut v, "height_field", "Height", .Tool(EXPORT_FIELD_HEIGHT), state.raw_height.clone(), .Fill)
+            }
+            v.row("resolution_row", ui.Box { gap: 5.0, align: .Center }) { mut v =>
+                for (short, name) in [(720u64, "720p"), (1080u64, "1080p"), (1440u64, "1440p"), (2160u64, "4K")] {
+                    chip(mut v, "resolution_$short", name, export_resolution_on(state.draft, f, short), StudioMsg.ToolAct("export:resolution:$short"))
+                }
+            }
+
+            v.row("codec_row", ui.Box { gap: 5.0, align: .Center }) { mut v =>
+                for (code, name) in [("h264", "H.264"), ("hevc", "HEVC"), ("prores422hq", "ProRes 422 HQ"), ("prores4444", "ProRes 4444"), ("png", "PNG")] {
+                    chip(mut v, "codec_$code", name, codec == code, StudioMsg.ToolAct("export:codec:$code"))
+                }
+            }
+            v.row("rate_row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                label(mut v, "rate_label", "Frame rate")
+                line_field(s, mut v, "rate_field", "Project · ${f.fps}", .Tool(EXPORT_FIELD_RATE), state.raw_rate.clone(), pt(150.0))
+                para(mut v, "rate_hint", "1–240 fps, 23.976, 29.97 or 59.94", 12.0, ui.FACE_REGULAR, FAINT, false)
+            }
+            v.row("color_row", ui.Box { gap: 5.0, align: .Center }) { mut v =>
+                label(mut v, "color_label", "Color")
+                chip(mut v, "color_sdr", "SDR", state.draft.color == "sdr", StudioMsg.ToolAct("export:color:sdr"))
+                chip(mut v, "color_pq", "HDR · PQ", state.draft.color == "pq", StudioMsg.ToolAct("export:color:pq"))
+                chip(mut v, "color_hlg", "HDR · HLG", state.draft.color == "hlg", StudioMsg.ToolAct("export:color:hlg"))
+                if !can_hdr { para(mut v, "color_limit", "HDR needs HEVC or ProRes.", 12.0, ui.FACE_REGULAR, FAINT, false) }
+            }
+            if compressed {
+                let quality = if state.quality_custom { "custom" } else { state.quality_preset.clone() }
+                v.row("quality_row", ui.Box { gap: 5.0, align: .Center }) { mut v =>
+                    label(mut v, "quality_label", "Quality")
+                    for (key, name) in [("draft", "Draft"), ("standard", "Standard"), ("high", "High"), ("maximum", "Maximum"), ("custom", "Custom")] {
+                        chip(mut v, "quality_$key", name, quality == key, StudioMsg.ToolAct("export:quality:$key"))
+                    }
+                }
+                if state.quality_custom {
+                    v.row("mbps_row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        label(mut v, "mbps_label", "Video bitrate")
+                        line_field(s, mut v, "mbps_field", "Mbps", .Tool(EXPORT_FIELD_MBPS), state.raw_mbps.clone(), pt(130.0))
+                        para(mut v, "mbps_hint", "1–500 Mbps", 12.0, ui.FACE_REGULAR, FAINT, false)
+                    }
+                }
+            }
+            if alpha_ok {
+                let mode = export_channels_mode(state.draft)
+                v.row("alpha_row", ui.Box { gap: 5.0, align: .Center }) { mut v =>
+                    label(mut v, "alpha_label", "Channels")
+                    chip(mut v, "alpha_opaque", "Opaque", mode == 0, StudioMsg.ToolAct("export:alpha:opaque"))
+                    chip(mut v, "alpha_alpha", "Include alpha", mode == 1, StudioMsg.ToolAct("export:alpha:alpha"))
+                    chip(mut v, "alpha_graphics", "Graphics only", mode == 2, StudioMsg.ToolAct("export:alpha:graphics"))
+                }
+            }
+            if !hints.is_empty() { para(mut v, "export_hints", hints, 12.0, ui.FACE_REGULAR, MUTED, false) }
+            para(mut v, "export_summary", summary, 12.5, ui.FACE_MEDIUM, TEXT, false)
+            if !info.is_empty() { para(mut v, "export_info", info, 12.0, ui.FACE_REGULAR, MUTED, false) }
+
+            v.row("batch_head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                label(mut v, "batch_label", if state.batch.is_empty() { "Batch" } else { "Batch · ${state.batch.len()}/12" })
+                v.space()
+                let add_off = !problem.is_empty() || state.batch.len() >= 12 || duplicate
+                btn(mut v, "batch_add", if duplicate { "checkmark" } else { "plus" }, if duplicate { "Added" } else { "+ Add" }, Face { h: 30.0, off: add_off }, StudioMsg.ToolAct("export:batch_add"))
+            }
+            if state.batch.is_empty() {
+                para(mut v, "batch_explain", "Add this version, then choose another size or format.", 12.0, ui.FACE_REGULAR, FAINT, false)
+            } else {
+                para(mut v, "batch_explain", "Only the listed versions will export.", 12.0, ui.FACE_REGULAR, FAINT, false)
+                for i in 0..state.batch.len() {
+                    let item = state.batch[i]
+                    v.row("batch_row_$i", ui.Box { gap: 5.0, align: .Center }) { mut v =>
+                        btn(mut v, "batch_pick_$i", "", export_batch_label(item, f), Face { tone: .Quiet, h: 30.0, wide: true }, StudioMsg.ToolAct("export:batch_load:$i"))
+                        icon_btn(mut v, "batch_remove_$i", "Remove version ${i + 1}", "xmark", 28.0, 11.0, false, StudioMsg.ToolAct("export:batch_remove:$i"))
+                    }
+                }
+            }
+
+            air(mut v, "captions_air")
+            label(mut v, "captions_label", "Captions & timeline files")
+            para(mut v, "captions_help", "$cues visible Motion ${if cues == 1 { "caption" } else { "captions" }} · Export as SRT for Resolve. Import SRT or VTT in Motion under Text.", 12.0, ui.FACE_REGULAR, MUTED, false)
+            v.row("captions_actions", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                btn(mut v, "export_srt", "", "Export SRT", Face { h: 30.0, off: busy || cues == 0 }, StudioMsg.ToolAct("export:srt"))
+                if !s.p.exports.subtitles.is_empty() {
+                    btn(mut v, "reveal_srt", "", "Reveal last SRT", Face { tone: .Quiet, h: 30.0 }, StudioMsg.ToolAct("export:subtitles"))
+                }
+                if !s.p.exports.fcpxml_path.is_empty() {
+                    btn(mut v, "reveal_xml", "", "Reveal FCPXML", Face { tone: .Quiet, h: 30.0 }, StudioMsg.ToolAct("export:xml"))
+                }
+            }
+            para(mut v, "audio_notice", audio_notice, 12.0, ui.FACE_REGULAR, MUTED, false)
+            v.row("transcribe_row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                btn(mut v, "transcribe_layers", if state.transcribe_layers { "checkmark" } else { "circle" }, "Add editable captions to Motion", Face { tone: .Quiet, h: 30.0 }, StudioMsg.ToolAct("export:transcribe_layers"))
+                v.describe(if state.transcribe_layers { ui.SELECTED } else { 0u8 }, "Add editable captions to Motion")
+                v.space()
+                btn(mut v, "transcribe", "waveform", "Send audio to Zen & transcribe", Face { h: 30.0, off: busy || !has_video }, StudioMsg.ToolAct("export:transcribe"))
+            }
+
+            if !master.is_empty() {
+                air(mut v, "last_air")
+                label(mut v, "last_label", "Last export")
+                v.row("last_row", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                    btn(mut v, "last_open", "play.fill", "Open", Face { tone: .Quiet, h: 30.0 }, StudioMsg.ToolAct("export:last"))
+                    btn(mut v, "last_reveal", "folder", "Show in $FINDER", Face { tone: .Quiet, h: 30.0 }, StudioMsg.ToolAct("export:reveal"))
+                    btn(mut v, "copy_exports", "plus.square.on.square", "Copy to folder…", Face { h: 30.0, off: busy }, StudioMsg.ToolAct("export:copy_last"))
+                    if !contact.is_empty() && contact != master {
+                        btn(mut v, "last_sheet", "photo", "Contact sheet", Face { tone: .Quiet, h: 30.0 }, StudioMsg.ToolAct("export:sheet"))
+                    }
+                }
+            }
+
+            if !s.p.exports.reviews.is_empty() {
+                air(mut v, "review_air")
+                label(mut v, "review_label", "Last export · ${export_review_summary(s)}")
+                for i in 0..s.p.exports.reviews.len() {
+                    let report = s.p.exports.reviews[i]
+                    let info_text = if !report.error.is_empty() {
+                        report.error.clone()
+                    } else {
+                        "${report.summary}${if report.has_audio { "" } else { " No audio track." }}"
+                    }
+                    v.col("review_file_$i", ui.Box { gap: 3.0 }) { mut v =>
+                        txt(mut v, "review_name", report.name.clone(), 12.5, ui.FACE_SEMIBOLD, TEXT)
+                        para(mut v, "review_info", info_text, 12.0, ui.FACE_REGULAR, if !report.error.is_empty() { WARN } else { MUTED }, false)
+                        for j in 0..report.notes.len() {
+                            let note = report.notes[j]
+                            let range = "${export_review_time(note.at_ms)} – ${export_review_time(note.end_ms)}"
+                            btn(mut v, "review_note_${i}_$j", "", "$range · ${note.text}", Face { tone: .Quiet, h: 30.0, wide: true }, StudioMsg.ToolAct("export:review:$i:$j"))
+                        }
+                    }
+                }
+            }
+        }
+
+        let shown_error = if !problem.is_empty() { problem.clone() } else { state.error.clone() }
+        if !shown_error.is_empty() { para(mut v, "export_error", shown_error, 12.5, ui.FACE_REGULAR, WARN, false) }
+        if !state.note.is_empty() { para(mut v, "export_note", state.note.clone(), 12.0, ui.FACE_REGULAR, MUTED, false) }
+        v.row("export_footer", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            btn(mut v, "send_resolve", "", "Send to Resolve", Face { tone: .Quiet, h: 34.0, off: busy }, StudioMsg.ToolAct("export:resolve"))
+            btn(mut v, "save_settings", "", "Save settings", Face { tone: .Quiet, h: 34.0, off: !problem.is_empty() }, StudioMsg.ToolAct("export:save"))
+            v.space()
+            if state.batch.is_empty() && !state.draft.graphics_only && codec != "png" {
+                btn(mut v, "quick_draft", "", "Quick draft", Face { h: 34.0, off: !problem.is_empty() || busy }, StudioMsg.ToolAct("export:draft"))
+            }
+            let export_label = if state.batch.is_empty() { "Export" } else { "Export batch (${state.batch.len()})".clone() }
+            btn(mut v, "export_go", "", export_label, Face { tone: .Main, h: 34.0, off: !problem.is_empty() || busy }, StudioMsg.ToolAct("export:export"))
+        }
+    }
+}

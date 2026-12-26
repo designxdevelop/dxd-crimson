@@ -1,6 +1,6 @@
 # Bundled surfaces and lighting
 
-Crimson includes small pictures of these surfaces in `web/surfaces`. The [sample builder](../../../scripts/render-surface-swatches.mjs) renders the texture picker at 256 × 96 pixels through Baku. Run `node scripts/render-surface-swatches.mjs` from the project root after updating a scan.
+Crimson includes small pictures of these surfaces in `assets/surfaces`. The [sample builder](../../../scripts/render-surface-swatches.mjs) renders the texture picker at 256 × 96 pixels through Baku. Run `node scripts/render-surface-swatches.mjs` from the project root after updating a scan.
 
 ## Rock geometry and detail
 

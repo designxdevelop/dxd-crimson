@@ -1,0 +1,285 @@
+namespace dxd_crimson
+
+priv fn providers_test_project() -> Project {
+    Project { id: "providers-test", name: "Providers", provider: ProviderConfig {} }
+}
+
+test "the providers sheet opens a draft and edits every route and model" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let p = providers_test_project()
+        let s = new_studio("/work", "/nowhere", p.clone())
+        let seeded: Vec<ModelKit> = []
+        seeded.push(ModelKit { name: "Saved Mix", provider: p.provider.clone() })
+        save_kits("/work", seeded)?
+        s.providers_ui.error = "old error"
+        s.providers_ui.note = "old note"
+        let pool = Vec.new_linear<std.sys.IoChild>()
+        defer { pool.drain_with({ move c => c.abort() }) }
+        providers_open(mut s)
+        assert s.providers_ui.open && s.providers_ui.initialized
+        assert s.providers_ui.draft == p.provider
+        assert s.providers_ui.kits.len() == 1 && s.providers_ui.kits[0].name == "Saved Mix"
+        assert s.providers_ui.error.is_empty() && s.providers_ui.note.is_empty()
+        assert !s.providers_ui.use_defaults && s.providers_ui.selected_kit.is_empty()
+        assert providers_field_text(s, PROVIDERS_FIELD_BASE) == "gemini-4-neon"
+        assert providers_field_text(s, PROVIDERS_FIELD_BASE + 1).is_empty()
+
+        // Storyboard route and a custom model ID.
+        providers_action(mut s, "route:active:openai", mut pool)
+        assert s.providers_ui.draft.active == "openai"
+        assert providers_field_text(s, PROVIDERS_FIELD_BASE) == "gpt-6.3-astra"
+        providers_set_field(mut s, PROVIDERS_FIELD_BASE, "my-custom-model-2")
+        assert providers_field_text(s, PROVIDERS_FIELD_BASE) == "my-custom-model-2"
+        assert s.providers_ui.draft.openai_model == "my-custom-model-2"
+
+        // Automatic Director has no model; explicit routes pick defaults; OpenCode uses provider/model.
+        providers_action(mut s, "route:director:zen", mut pool)
+        assert s.providers_ui.draft.director == "zen" && s.providers_ui.draft.director_model == "gpt-5.4-mini"
+        providers_action(mut s, "route:director:auto", mut pool)
+        assert s.providers_ui.draft.director.is_empty() && s.providers_ui.draft.director_model.is_empty()
+        assert providers_field_text(s, PROVIDERS_FIELD_BASE + 1).is_empty()
+        providers_action(mut s, "route:director:opencode", mut pool)
+        assert s.providers_ui.draft.director == "opencode"
+        assert s.providers_ui.draft.director_model == "anthropic/claude-sonnet-5-6"
+        providers_set_field(mut s, PROVIDERS_FIELD_BASE + 1, "openai/gpt-6.3-astra")
+        assert s.providers_ui.draft.director_model == "openai/gpt-6.3-astra"
+
+        // Image to video automatic clears its own model; choosing a route sets a compatible default.
+        providers_action(mut s, "route:image_video:gemini", mut pool)
+        assert s.providers_ui.draft.image_video == "gemini"
+        assert s.providers_ui.draft.image_video_model == "gemini-omni-1.2-flash"
+        providers_set_field(mut s, PROVIDERS_FIELD_BASE + 4, "custom-video-1")
+        assert s.providers_ui.draft.image_video_model == "custom-video-1"
+        providers_action(mut s, "route:image_video:auto", mut pool)
+        assert s.providers_ui.draft.image_video.is_empty() && s.providers_ui.draft.image_video_model.is_empty()
+        providers_set_field(mut s, PROVIDERS_FIELD_BASE + 4, "ignored")
+        assert providers_field_text(s, PROVIDERS_FIELD_BASE + 4).is_empty()
+
+        // Media routes use the old tables and keep the right per-route fields.
+        providers_action(mut s, "route:images:zen", mut pool)
+        providers_action(mut s, "route:images:openai", mut pool)
+        assert s.providers_ui.draft.images == "openai" && s.providers_ui.draft.openai_image_model == "gpt-image-2.5-flare"
+        providers_action(mut s, "route:videos:zen", mut pool)
+        assert s.providers_ui.draft.videos == "zen" && s.providers_ui.draft.zen_video_model == "gemini-omni-1.2-flash"
+        providers_action(mut s, "route:voices:openai", mut pool)
+        assert s.providers_ui.draft.voices == "openai" && s.providers_ui.draft.openai_voice_model == "gpt-realtime-2.1-mini"
+        providers_action(mut s, "route:captions:zen", mut pool)
+        providers_action(mut s, "route:music:gemini", mut pool)
+        assert s.providers_ui.draft.zen_caption_model == "whisper-large-v3-turbo"
+        assert s.providers_ui.draft.gemini_music_model == "lyria-4"
+
+        // Kit name keeps its raw text.
+        providers_action(mut s, "save_kit", mut pool)
+        assert s.providers_ui.naming_kit
+        providers_set_field(mut s, PROVIDERS_KIT_NAME_FIELD, "My Kit")
+        assert providers_field_text(s, PROVIDERS_KIT_NAME_FIELD) == "My Kit"
+    }
+}
+
+test "providers validates drafts and saves defaults on home and with the project toggle" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let p = providers_test_project()
+        let s = new_studio("/work", "/nowhere", p.clone())
+        let pool = Vec.new_linear<std.sys.IoChild>()
+        defer { pool.drain_with({ move c => c.abort() }) }
+        s.sheet = .Tool
+        s.tool = "providers"
+        providers_open(mut s)
+
+        // Invalid raw text stays visible, does not destroy the valid draft value, and blocks save.
+        providers_set_field(mut s, PROVIDERS_FIELD_BASE, "sk-not-a-model")
+        assert providers_field_text(s, PROVIDERS_FIELD_BASE) == "sk-not-a-model"
+        assert s.providers_ui.draft.gemini_text_model == "gemini-4-neon"
+        providers_action(mut s, "save", mut pool)
+        assert !s.providers_ui.error.is_empty() && s.sheet is .Tool
+        assert s.p.provider == p.provider
+
+        // validate_providers also reports semantic route errors.
+        providers_set_field(mut s, PROVIDERS_FIELD_BASE, "gemini-custom")
+        s.providers_ui.draft.images = "anthropic"
+        providers_action(mut s, "save", mut pool)
+        assert s.providers_ui.error.contains("Zen, OpenAI or Gemini")
+        assert s.p.provider == p.provider
+        s.providers_ui.draft.images = "gemini"
+
+        // A project save applies to the project and undo snapshot, without changing defaults.
+        providers_action(mut s, "save", mut pool)
+        assert s.providers_ui.error.is_empty()
+        assert s.sheet is .None && !s.providers_ui.open
+        assert s.p.provider.gemini_text_model == "gemini-custom"
+        assert model_defaults("/work") == ProviderConfig {}
+        assert s.hist.undo.len() == 1
+
+        // The project toggle also saves defaults for new projects.
+        providers_open(mut s)
+        providers_action(mut s, "route:active:anthropic", mut pool)
+        providers_set_field(mut s, PROVIDERS_FIELD_BASE, "claude-opus-5-6")
+        providers_action(mut s, "defaults", mut pool)
+        assert s.providers_ui.use_defaults
+        providers_action(mut s, "save", mut pool)
+        assert s.providers_ui.error.is_empty()
+        let defaults = model_defaults("/work")
+        assert defaults.active == "anthropic" && defaults.anthropic_model == "claude-opus-5-6"
+        assert s.p.provider.active == "anthropic" && s.p.provider.anthropic_model == "claude-opus-5-6"
+
+        // The home screen always saves defaults.
+        let home = new_studio("/work", "/nowhere", Project { id: "", name: "Crimson", provider: ProviderConfig {} })
+        home.home = true
+        let first = ModelKit { name: "Existing", provider: ProviderConfig {} }
+        let seeded: Vec<ModelKit> = []
+        seeded.push(first)
+        save_kits("/work", seeded)?
+        let before = load_kits("/work")
+        providers_open(mut home)
+        providers_action(mut home, "route:voices:zen", mut pool)
+        providers_set_field(mut home, PROVIDERS_FIELD_BASE + 5, "gemini-3.8-flash-lite-tts")
+        providers_action(mut home, "save", mut pool)
+        assert home.providers_ui.error.is_empty()
+        let saved = model_defaults("/work")
+        assert saved.voices == "zen" && saved.zen_voice_model == "gemini-3.8-flash-lite-tts"
+        assert load_kits("/work") == before
+        assert home.note is .Some(n) && !n.bad && n.text.contains("new projects")
+    }
+}
+
+test "providers kits apply, save, validate and delete through the sheet" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let p = providers_test_project()
+        let s = new_studio("/work", "/nowhere", p)
+        let pool = Vec.new_linear<std.sys.IoChild>()
+        defer { pool.drain_with({ move c => c.abort() }) }
+        providers_open(mut s)
+
+        // Quick Draft picks its table models on the best linked routes.
+        providers_action(mut s, "kit:builtin:0", mut pool)
+        assert s.providers_ui.selected_kit == "builtin:0"
+        assert s.providers_ui.draft.active == "zen" && s.providers_ui.draft.zen_model == "gpt-5.4-mini"
+        assert s.providers_ui.draft.director == "zen" && s.providers_ui.draft.director_model == "claude-haiku-5-5"
+        assert s.providers_ui.draft.images == "gemini" && s.providers_ui.draft.gemini_image_model == "gemini-nano-banana-2.1"
+        assert s.providers_ui.draft.videos == "zen" && s.providers_ui.draft.zen_video_model == "grok-imagine-video-1.5-lite"
+        assert s.providers_ui.draft.image_video == "zen" && s.providers_ui.draft.image_video_model == "seedance-2.5-flash"
+        assert s.providers_ui.draft.voices == "gemini" && s.providers_ui.draft.gemini_voice_model == "gemini-3.8-flash-lite-tts"
+        assert s.providers_ui.draft.zen_caption_model == "whisper-large-v3-turbo"
+        assert s.providers_ui.draft.gemini_music_model == "lyria-3-clip-preview"
+        assert s.providers_ui.note.contains("smaller text models")
+
+        // All Zen routes every supported task through Zen and leaves music alone.
+        providers_action(mut s, "all_zen", mut pool)
+        assert s.providers_ui.selected_kit.is_empty()
+        for task in [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64] {
+            assert get_route(s.providers_ui.draft, task) == "zen"
+        }
+        assert s.providers_ui.draft.active == "zen"
+        assert s.providers_ui.draft.director == "zen" && s.providers_ui.draft.director_model == "claude-haiku-5-5"
+        assert s.providers_ui.draft.images == "zen" && s.providers_ui.draft.zen_image_model == "gemini-nano-banana-2.1"
+        assert s.providers_ui.draft.image_video == "zen"
+        assert s.providers_ui.draft.voices == "zen" && s.providers_ui.draft.zen_voice_model == "gemini-3.8-flash-lite-tts"
+        assert s.providers_ui.draft.zen_caption_model == "whisper-large-v3-turbo"
+        assert s.providers_ui.draft.gemini_music_model == "lyria-3-clip-preview"
+
+        // Save the current draft as a custom kit; reject duplicates and reserved names.
+        providers_action(mut s, "save_kit", mut pool)
+        providers_set_field(mut s, PROVIDERS_KIT_NAME_FIELD, "My Mix")
+        providers_action(mut s, "store_kit", mut pool)
+        assert s.providers_ui.kits.len() == 1 && s.providers_ui.kits[0].name == "My Mix"
+        assert s.providers_ui.selected_kit == "saved:0" && !s.providers_ui.naming_kit
+        assert s.providers_ui.kit_name.is_empty() && s.providers_ui.error.is_empty()
+        let saved_provider = s.providers_ui.kits[0].provider.clone()
+
+        providers_action(mut s, "save_kit", mut pool)
+        providers_set_field(mut s, PROVIDERS_KIT_NAME_FIELD, "my mix")
+        providers_action(mut s, "store_kit", mut pool)
+        assert s.providers_ui.kits.len() == 1 && !s.providers_ui.error.is_empty()
+        providers_action(mut s, "cancel_kit", mut pool)
+        providers_action(mut s, "save_kit", mut pool)
+        providers_set_field(mut s, PROVIDERS_KIT_NAME_FIELD, "Cinematic")
+        providers_action(mut s, "store_kit", mut pool)
+        assert s.providers_ui.kits.len() == 1 && !s.providers_ui.error.is_empty()
+        providers_action(mut s, "cancel_kit", mut pool)
+
+        // Edit away from the kit, then apply the saved kit to restore its provider choices.
+        providers_action(mut s, "route:active:gemini", mut pool)
+        assert s.providers_ui.draft.active == "gemini"
+        providers_action(mut s, "kit:saved:0", mut pool)
+        assert s.providers_ui.draft == saved_provider && s.providers_ui.selected_kit == "saved:0"
+        assert s.providers_ui.note.contains("Saved on this device")
+
+        // Save persists the kit list and closes the sheet.
+        s.sheet = .Tool
+        providers_action(mut s, "save", mut pool)
+        assert s.providers_ui.error.is_empty() && s.sheet is .None
+        assert load_kits("/work").len() == 1 && load_kits("/work")[0].name == "My Mix"
+
+        // Reopen, delete the saved kit and save again.
+        providers_open(mut s)
+        assert s.providers_ui.kits.len() == 1
+        providers_action(mut s, "kit:saved:0", mut pool)
+        providers_action(mut s, "delete_kit", mut pool)
+        assert s.providers_ui.kits.is_empty() && s.providers_ui.selected_kit.is_empty()
+        s.sheet = .Tool
+        providers_action(mut s, "save", mut pool)
+        assert load_kits("/work").is_empty()
+
+        // Cancel closes without applying the draft.
+        let before = s.p.provider.clone()
+        providers_open(mut s)
+        providers_action(mut s, "route:active:openai", mut pool)
+        s.sheet = .Tool
+        providers_action(mut s, "cancel", mut pool)
+        assert s.sheet is .None && !s.providers_ui.open && s.p.provider == before
+    }
+}
+
+test "providers catalog results merge and refresh guards duplicate jobs" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let s = new_studio("/work", "/nowhere", providers_test_project())
+        let pool = Vec.new_linear<std.sys.IoChild>()
+        defer { pool.drain_with({ move c => c.abort() }) }
+        providers_open(mut s)
+        s.providers_ui.checking = true
+        let rows: Vec<ModelList> = []
+        rows.push(ModelList { id: "zen", models: ["gpt-5.4-mini", "gemini-nano-banana-3"], images: ["gemini-nano-banana-3"] })
+        rows.push(ModelList { id: "openai", models: [], error: "No key found. Add a key in Settings." })
+        providers_catalog_ready(mut s, rows, "")
+        assert !s.providers_ui.checking && s.providers_ui.catalog_refreshed
+        assert s.providers_ui.catalog.len() == 2
+        assert s.providers_ui.note.contains("OpenCode Zen · 2 models")
+        assert s.providers_ui.note.contains("OpenAI · No key found")
+        assert s.note is .Some(n) && n.bad
+
+        // A Zen-only refresh updates Zen and leaves the other provider's row alone.
+        let zen_only: Vec<ModelList> = []
+        zen_only.push(ModelList { id: "zen", models: ["gpt-5.4-mini"] })
+        providers_catalog_ready(mut s, zen_only, "Catalog refresh timed out. You can still use saved models.")
+        assert s.providers_ui.catalog.len() == 2
+        assert s.providers_ui.catalog_error.contains("timed out")
+        assert s.providers_ui.note.contains("timed out")
+        let zen = s.providers_ui.catalog[0]
+        assert zen.id == "zen" && zen.models.len() == 1
+        assert s.providers_ui.catalog[1].id == "openai"
+
+        // An active refresh or existing models job is not duplicated.
+        s.providers_ui.checking = true
+        providers_action(mut s, "refresh", mut pool)
+        assert s.jobs.is_empty() && s.providers_ui.checking
+        s.providers_ui.checking = false
+        s.jobs.push(Job { kind: "models", project: "", target: "", label: "Checking models" })
+        providers_action(mut s, "refresh", mut pool)
+        assert s.jobs.len() == 1 && !s.providers_ui.checking
+        s.jobs = []
+        s.providers_ui.checking = true
+        providers_action(mut s, "refresh_zen", mut pool)
+        assert s.jobs.is_empty()
+    }
+}
+
+test "the providers sheet draws its controls" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let s = new_studio("/work", "/nowhere", providers_test_project())
+        providers_open(mut s)
+        s.sheet = .Tool
+        s.tool = "providers"
+        let sheet = ui.Id.root().child("frame").child("sheet").child("center").child("middle").child("card").child("providers_sheet")
+        assert on_screen(s, [sheet.child("providers_top").child("refresh_models"), sheet.child("providers_scroll").child("kit_actions").child("save_kit"), sheet.child("providers_scroll").child("kit_actions").child("zen_all"), sheet.child("providers_scroll").child("task_0"), sheet.child("providers_actions").child("providers_save"), sheet.child("providers_actions").child("providers_cancel")])
+    }
+}

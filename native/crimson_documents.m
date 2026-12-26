@@ -85,14 +85,16 @@ static NSArray<NSString *> *projectPaths(NSArray<NSURL *> *recent, NSURL *worksp
     if (!workspace) return paths.array;
     // Direct packages also belong on the start screen even when Open Recent was
     // cleared. Do not descend into projects, their media, or other user folders.
-    NSArray<NSURL *> *files = [NSFileManager.defaultManager contentsOfDirectoryAtURL:workspace
-        includingPropertiesForKeys:@[NSURLIsDirectoryKey, NSURLContentModificationDateKey]
-        options:NSDirectoryEnumerationSkipsHiddenFiles error:nil];
     NSMutableArray<NSURL *> *packages = [NSMutableArray array];
-    for (NSURL *url in files) {
-        NSNumber *directory = nil;
-        if (hasProjectExtension(url) && [url getResourceValue:&directory forKey:NSURLIsDirectoryKey error:nil] &&
-            directory.boolValue) [packages addObject:url];
+    for (NSURL *folder in @[workspace, [workspace URLByAppendingPathComponent:@"projects" isDirectory:YES]]) {
+        NSArray<NSURL *> *files = [NSFileManager.defaultManager contentsOfDirectoryAtURL:folder
+            includingPropertiesForKeys:@[NSURLIsDirectoryKey, NSURLContentModificationDateKey]
+            options:NSDirectoryEnumerationSkipsHiddenFiles error:nil];
+        for (NSURL *url in files) {
+            NSNumber *directory = nil;
+            if (hasProjectExtension(url) && [url getResourceValue:&directory forKey:NSURLIsDirectoryKey error:nil] &&
+                directory.boolValue && ![packages containsObject:url]) [packages addObject:url];
+        }
     }
     [packages sortUsingComparator:^NSComparisonResult(NSURL *a, NSURL *b) {
         NSDate *ad = nil, *bd = nil;

@@ -5,7 +5,7 @@ description: Create, edit, render and deliver marketing videos and short films w
 
 # Crimson video
 
-Crimson keeps each video as a project: a `project.json` plus `assets/`, `renders/`, `exports/` and `logs/` under `.crimson/projects/<project_id>/` (or `$CRIMSON_HOME/projects/<project_id>/`). The app, the MCP tools, the CLI and the Web Studio all work on those same files. The installed app keeps its projects in `~/Movies/Crimson/projects/`, on Linux and Windows in `Crimson/projects/` in the videos folder.
+Crimson keeps each video as a project: a `project.json` plus `assets/`, `renders/`, `exports/` and `logs/` under `.crimson/projects/<project_id>/` (or `$CRIMSON_HOME/projects/<project_id>/`). The native desktop app, the MCP tools, the CLI and the local automation API all work on those same files. The installed app keeps its projects in `~/Movies/Crimson/projects/`, on Linux and Windows in `Crimson/projects/` in the videos folder.
 
 ## Usual order
 
@@ -170,7 +170,6 @@ Run it as `./bin/crimson` from the repository. `crimson --help` is the authority
 ```sh
 crimson doctor [--json]
 crimson app
-crimson studio [--port 4310] [--open]
 crimson mcp
 crimson update
 crimson providers

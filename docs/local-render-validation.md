@@ -19,7 +19,7 @@ The edit contains 96 frames looking across a rocky inlet, 96 at a moving fennel 
 - The first product framing cut into the silhouette by about 49 pixels in scouting. With permission from the shot, one gate adjustment brought all 96 positions inside with a minimum reported margin of about 18 pixels. This leaves the saved lens and motion unchanged.
 - An early local job made the three moving draft clips in about 52, 54 and 41 seconds. Assembly took about 1.3 seconds. This was the initial surface version, at 640 × 360 and 24 fps. A CPU comparison of the revised stone scene took about 235 and 273 seconds for the two Baku shots during another GPU export. These are different workloads.
 - The updated stone preview had 288 decoded frames in 12 seconds. The local check found no uniform or identical adjacent thumbnails. The camera clears the foreground, the opposing light holds through the cut to the stem, and the final sweep passes across the cap. Noise in the heel and loss of fine stem detail are visible at draft sampling.
-- The native job, Web Studio, CLI and MCP paths were also tested against offline doubles. A real Chrome session read a loopback site. The ad and walkthrough cases followed different routes. Making local pictures never authorized a missing AI take. A blocked shot remained available for a deliberate conversion.
+- The native job, local automation API, CLI and MCP paths were also tested against offline doubles. A real Chrome session read a loopback site. The ad and walkthrough cases followed different routes. Making local pictures never authorized a missing AI take. A blocked shot remained available for a deliberate conversion.
 
 ### Full motion, quality and time
 

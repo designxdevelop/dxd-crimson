@@ -19,6 +19,46 @@
 
 #pragma clang diagnostic ignored "-Wdeprecated-declarations" // the synchronous AVAsset getters: local files only
 
+// Never return keys to a web view, a project file, logs or the clipboard. The only consumer
+// of this synchronous reply is the native credential store. 1 means forget, 0 means cancel.
+static BOOL textShortcut(NSEvent *event) {
+    if ((event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask) != NSEventModifierFlagCommand) return NO;
+    NSString *name = @{@"a":@"selectAll:",@"c":@"copy:",@"v":@"paste:",@"x":@"cut:"}[event.charactersIgnoringModifiers.lowercaseString];
+    return name && [NSApp sendAction:NSSelectorFromString(name) to:nil from:nil];
+}
+@interface CrimsonSecret : NSSecureTextField @end
+@implementation CrimsonSecret
+- (BOOL)performKeyEquivalent:(NSEvent *)e { return textShortcut(e) || [super performKeyEquivalent:e]; }
+@end
+
+uint64_t crimson_av_key(const uint8_t *json, size_t len, uint8_t *out, size_t cap) {
+    @autoreleasepool {
+        NSDictionary *info = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:json length:len] options:0 error:nil];
+        NSAlert *alert = [NSAlert new];
+        alert.messageText = [info[@"name"] stringByAppendingString:@" API key"];
+        alert.informativeText = @"Saved in your Mac’s Keychain. An environment variable takes precedence over a saved key.";
+        CrimsonSecret *field = [[CrimsonSecret alloc] initWithFrame:NSMakeRect(0,0,350,26)];
+        field.placeholderString = @"Paste a new key";
+        field.bezelStyle = NSTextFieldRoundedBezel;
+        alert.accessoryView = field;
+        [alert addButtonWithTitle:@"Save"];
+        [alert addButtonWithTitle:@"Cancel"];
+        if ([info[@"ready"] boolValue]) [alert addButtonWithTitle:@"Forget saved key"];
+        alert.window.initialFirstResponder = field;
+        NSModalResponse action = alert.runModal;
+        if (action == NSAlertThirdButtonReturn) return 1;
+        if (action != NSAlertFirstButtonReturn) return 0;
+        NSString *secret = [field.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        field.stringValue = @"";
+        NSData *data = [secret dataUsingEncoding:NSUTF8StringEncoding];
+        if (data.length < 2 || data.length > cap || [secret rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound)
+            return cap + 1;
+        memcpy(out,data.bytes,data.length);
+        return data.length;
+    }
+}
+
+
 extern uint64_t blood_mac_set_external_texture(uint64_t host, uint64_t slot, uint64_t kind, uint64_t object, uint64_t flags);
 
 enum { SLOT_VIEWER = 1, SLOT_TIMELINE = 2, KIND_PIXEL_BUFFER = 1 };
@@ -893,7 +933,6 @@ uint64_t crimson_text_read(uint8_t *out, size_t cap) {
 // A single notification pipe services playback, recording and editor sheets. Keep the replies
 // queued until Blood has read them; a capture can finish while a different sheet is open.
 #import "crimson_capture.h"
-#import "crimson_panel.h"
 
 static NSMutableArray<NSData *> *g_replies;
 
@@ -911,20 +950,13 @@ uint64_t crimson_av_panel(const uint8_t *json, size_t len) {
         NSDictionary *payload = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:json length:len] options:0 error:nil];
         if (!payload) return 0;
         NSString *project = payload[@"project"][@"id"];
-        if ([payload[@"kind"] isEqual:@"capture"]) {
-            if (CrimsonIsCapturing()) { CrimsonStopCapture(); return 1; }
-            NSString *name = [NSString stringWithFormat:@"Recording %@.mp4", NSUUID.UUID.UUIDString];
-            NSString *path = [payload[@"assets"] stringByAppendingPathComponent:name];
-            CrimsonStartCapture(path, ^(NSString *file, NSString *message) {
-                enqueue_reply(@{@"type":@"capture", @"project_id":project, @"path":file ?: @"", @"error":message ?: @""});
-            });
-        } else {
-            CrimsonOpenPanel(payload, ^(NSDictionary *changes) {
-                NSMutableDictionary *result = [changes mutableCopy];
-                result[@"project_id"] = project;
-                enqueue_reply(result);
-            });
-        }
+        if (![payload[@"kind"] isEqual:@"capture"]) return 0;
+        if (CrimsonIsCapturing()) { CrimsonStopCapture(); return 1; }
+        NSString *name = [NSString stringWithFormat:@"Recording %@.mp4", NSUUID.UUID.UUIDString];
+        NSString *path = [payload[@"assets"] stringByAppendingPathComponent:name];
+        CrimsonStartCapture(path, ^(NSString *file, NSString *message) {
+            enqueue_reply(@{@"type":@"capture", @"project_id":project, @"path":file ?: @"", @"error":message ?: @""});
+        });
         return 1;
     }
 }

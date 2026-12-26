@@ -114,13 +114,13 @@ Use `crimson_make_clip` with `preview: true` for a quick check, then `crimson_lo
 
 ## Shared budget ledger
 
-`crimson_budget` reads or changes the same project ledger used by the desktop editor, Web Studio and `crimson budget`. Send `action` `set_limit` with `limit_usd` or `limit_cents` to save a project cap. Reserve known costs with `reserve` and a stable `key`; the result is `reserved`, `waiting`, `duplicate` or `unknown_price`. Record `job_id` with `submit` before polling. A failure after submission becomes `unresolved` and keeps the full amount held. Use `reconcile` with `succeeded`, `confirmed_unbilled`, `failed_billed`, `cancelled` or `still_pending`; only confirmed unbilled outcomes release the hold. `retry` promotes a waiting order once funds are free. `local_start`, `local_advance` and `local_finish` track local progress independently of the paid limit.
+`crimson_budget` reads or changes the same project ledger used by the desktop editor and `crimson budget`. Send `action` `set_limit` with `limit_usd` or `limit_cents` to save a project cap. Reserve known costs with `reserve` and a stable `key`; the result is `reserved`, `waiting`, `duplicate` or `unknown_price`. Record `job_id` with `submit` before polling. A failure after submission becomes `unresolved` and keeps the full amount held. Use `reconcile` with `succeeded`, `confirmed_unbilled`, `failed_billed`, `cancelled` or `still_pending`; only confirmed unbilled outcomes release the hold. `retry` promotes a waiting order once funds are free. `local_start`, `local_advance` and `local_finish` track local progress independently of the paid limit.
 
 ## Pinned rules and evidence
 
 `crimson_rule` lists or edits the project's pinned creative rules and preserved source evidence. `add`, `edit`, `pin`, `unpin` and `remove` change rules; `evidence` stores a brand color, font or website claim with source and quote. `propose` previews a full `proposal` rules list and returns every changed rule with its affected shots and exceptions. `apply` saves it. A pinned rule change or removal requires its ID in `approved` and a nonempty `reason`; otherwise the proposal is refused and the project stays unchanged.
 
-Sound clips can carry a structured `anchor` (`shot_start`, `shot_end`, `cut`, or `contact` with `at_ms`) and `pronunciation` rules through `crimson_edit_clip`. The Web Studio API exposes the same ledger at `GET/POST /api/projects/{id}/budget` and rules at `GET/POST /api/projects/{id}/rules`.
+Sound clips can carry a structured `anchor` (`shot_start`, `shot_end`, `cut`, or `contact` with `at_ms`) and `pronunciation` rules through `crimson_edit_clip`. The local automation API exposes the same ledger at `GET/POST /api/projects/{id}/budget` and rules at `GET/POST /api/projects/{id}/rules`.
 
 
 ## Surface rules

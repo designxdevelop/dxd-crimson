@@ -15,7 +15,7 @@ Gemini also accepts `GOOGLE_API_KEY`. Zen checks `OPENCODE_API_KEY`, `OPENCODE_Z
 
 ## Check model access
 
-Opening the desktop model picker automatically checks **only linked Zen**. Other providers and Web Studio refresh on demand. Use **Refresh models** for all linked accounts. A catalog request sends the provider its credential and requests available model IDs. It sends no project data and starts no generation. Built-in choices and manual IDs remain available if a refresh fails.
+Opening the desktop model picker refreshes linked model lists on demand with **Refresh models**. A catalog request sends the provider its credential and requests available model IDs. It sends no project data and starts no generation. Built-in choices and manual IDs remain available if a refresh fails.
 
 Use `crimson providers --json` to check for local credentials, `crimson models --provider zen` to test one account’s catalog access, or `crimson models` for every linked provider. Zen returns [models available to the key’s workspace](https://opencode.ai/docs/console/api/models/). The `models` array contains all compatible IDs. The `images`, `videos`, `voices` and `captions` arrays identify media choices.
 

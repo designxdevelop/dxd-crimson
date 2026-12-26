@@ -9,8 +9,6 @@ import subprocess
 PLAYER_ONLY = {
     "ci/player/make.py", "ci/player/play.c", "ci/player/run.sh",
     "tests/test_curves.c", "tests/test_decoding.c", "tests/test_decoding.sh",
-    "tests/test_motion_parity.c", "tests/test_motion_parity.js",
-    "tests/test_motion_ui.js", "tests/test_web_panels.js",
 }
 
 

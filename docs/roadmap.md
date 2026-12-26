@@ -6,7 +6,7 @@ Read the [1.5 scope](1.5.md) for the AI-native storytelling, video, editing and 
 
 ## 1.3 · Implemented foundation
 
-Read the [1.3 scope and acceptance checks](1.3.md) and [Shaders from prompts](shaders-from-prompts.md). Surface rule graphs, pinned creative rules, the shared budget ledger, warm set reuse and anchored cues are available through the CLI, Web Studio API and MCP.
+Read the [1.3 scope and acceptance checks](1.3.md) and [Shaders from prompts](shaders-from-prompts.md). Surface rule graphs, pinned creative rules, the shared budget ledger, warm set reuse and anchored cues are available through the desktop app, CLI, local automation API and MCP.
 
 ## 1.2.0 · Cinemify Storyboard and local films
 

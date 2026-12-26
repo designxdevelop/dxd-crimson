@@ -25,8 +25,8 @@ tests = {"color": ["python3", "tests/test_color.py"], "studio": ["python3", "tes
   "mcp_direction": ["python3", "tests/test_mcp_direction.py"],
   "bridges": ["python3", "-m", "unittest", "tests/test_bridges.py", "tests/test_website_motion.py", "tests/test_site_source.py"], "providers": ["python3", "tests/test_providers.py"],
   "transcribe": ["python3", "tests/test_transcribe.py"], "zen_video": ["python3", "tests/test_zen_video.py"], "documents": ["tests/test_documents.sh"],
-  "films": ["python3", "tests/test_films.py"], "capture": ["tests/test_capture.sh"], "motion": ["tests/test_motion.sh"], "voice": ["tests/test_voice.sh"], "panels": ["tests/test_panels.sh"],
-  "pixels": ["python3", "tests/test_motion_pixels.py"], "motion_ui": ["node", "--test", "tests/test_motion_ui.js"], "web_panels": ["node", "--test", "tests/test_web_panels.js", "tests/test_compare.js"], "over": ["python3", "tests/test_over.py"], "words": ["python3", "tests/test_words.py"]}
+  "films": ["python3", "tests/test_films.py"], "capture": ["tests/test_capture.sh"], "motion": ["tests/test_motion.sh"], "voice": ["tests/test_voice.sh"],
+  "pixels": ["python3", "tests/test_motion_pixels.py"], "over": ["python3", "tests/test_over.py"], "words": ["python3", "tests/test_words.py"]}
 def one(name):
     t = time.time()
     with open(f"{work}/{name}.txt", "w") as log:

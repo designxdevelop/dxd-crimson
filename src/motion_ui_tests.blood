@@ -1,0 +1,174 @@
+namespace dxd_crimson
+
+priv fn motion_test_project() -> Project {
+    Project {
+        id: "motion-test",
+        name: "Motion test",
+        brand: Brand { name: "Test", primary_color: "#ff2e4c", font: "" },
+        format: Format { width: 1920, height: 1080, fps: 30, aspect: "16:9" },
+        shots: [
+            Shot { id: "shot-01", name: "A", kind: "media", duration_ms: 2000, motion: std.json.Value.parse(r#"{"scale":100,"custom":"keep"}"#) ?? .Null },
+            Shot { id: "shot-02", name: "B", kind: "title_card", duration_ms: 1000 },
+        ],
+        layers: [
+            std.json.Value.parse(r#"{"id":"layer-01","type":"text","text":"Hello","start_ms":0,"duration_ms":2000,"unknown":42}"#) ?? .Null,
+        ],
+    }
+}
+
+priv fn motion_key_value_at(v: std.json.Value, prop: str, time: i64) -> Option<f64> {
+    for k in mui_keys_of(v) {
+        if json_text(k, "property") == prop && mui_key_time(k) == time { return .Some(mui_key_value(k)) }
+    }
+    .None
+}
+
+test "motion sheet edits a private draft, keyframes and layers, then applies" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let original = motion_test_project()
+        let s = new_studio("/work", "/nowhere", original.clone())
+        s.sel = "shot-01"
+        s.head = 15
+        motion_open(mut s)
+        assert s.motion_ui.open && s.motion_ui.draft is .Some(p) && p == original
+        assert s.motion_ui.head_ms == 500 && s.motion_ui.shot == 0 && s.motion_ui.layer == "layer-01"
+        assert motion_field_text(s, MF_HEAD) == "500"
+        assert motion_field_text(s, MF_SHOT_X) == "50"
+        assert motion_field_text(s, MF_LAYER_TEXT) == "Hello"
+
+        // Shot fields parse on use while raw typing is kept.
+        motion_set_field(mut s, MF_SHOT_X, "25")
+        assert motion_field_text(s, MF_SHOT_X) == "25"
+        let .Some(d) = s.motion_ui.draft else { assert false; return }
+        assert mui_num(d.shots[0].motion, "x", 0.0) == 25.0 && json_text(d.shots[0].motion, "custom") == "keep"
+        assert s.p == original
+        motion_set_field(mut s, MF_SHOT_X, "12.")
+        assert motion_field_text(s, MF_SHOT_X) == "12."
+        motion_set_field(mut s, MF_SHOT_X, "abc")
+        assert motion_field_text(s, MF_SHOT_X) == "abc"
+        let .Some(d2) = s.motion_ui.draft else { assert false; return }
+        assert mui_num(d2.shots[0].motion, "x", 0.0) == 12.0
+
+        // Shot fit, reverse, speed and keyframes.
+        let pool = Vec.new_linear<std.sys.IoChild>()
+        defer { pool.drain_with({ move c => c.abort() }) }
+        let cmds = ui.Cmds.new<StudioMsg>()
+        motion_action(mut s, "sfit:fit", mut pool, mut cmds)
+        motion_action(mut s, "shotreverse", mut pool, mut cmds)
+        motion_action(mut s, "sspeed:50", mut pool, mut cmds)
+        motion_action(mut s, "head:back", mut pool, mut cmds)
+        assert s.motion_ui.head_ms == 0
+        motion_action(mut s, "head:fwd", mut pool, mut cmds)
+        assert s.motion_ui.head_ms == 500
+        motion_action(mut s, "key:s:scale", mut pool, mut cmds)
+        let .Some(d3) = s.motion_ui.draft else { assert false; return }
+        assert json_text(d3.shots[0].motion, "fit") == "fit" && mcp_arg_bool(d3.shots[0].motion, "reverse", false)
+        assert mui_num(d3.shots[0].motion, "speed", 0.0) == 50.0 && mui_num(d3.shots[0].motion, "endSpeed", 0.0) == 50.0
+        assert motion_key_value_at(d3.shots[0].motion, "scale", 500) == .Some(100.0)
+        motion_action(mut s, "ksel:s:0", mut pool, mut cmds)
+        assert s.motion_ui.shot_key_set && motion_field_text(s, MF_SHOT_KEY_TIME) == "500"
+        motion_set_field(mut s, MF_SHOT_KEY_VALUE, "150")
+        motion_set_field(mut s, MF_SHOT_KEY_TIME, "700")
+        motion_action(mut s, "kease:s:bezier", mut pool, mut cmds)
+        motion_set_field(mut s, MF_SHOT_KEY_CURVE, "0.1, 0.2, 0.3, 0.4")
+        let .Some(d4) = s.motion_ui.draft else { assert false; return }
+        assert s.motion_ui.shot_key_time == 700 && motion_key_value_at(d4.shots[0].motion, "scale", 700) == .Some(150.0)
+        let ks = mui_keys_of(d4.shots[0].motion)
+        assert json_text(ks[0], "easing") == "bezier" && ks[0].get_view("curve") is .Some(c) && c is .List { items } && items.len() == 4
+
+        // New layer defaults and inspector edits.
+        motion_action(mut s, "add:caption", mut pool, mut cmds)
+        let .Some(d5) = s.motion_ui.draft else { assert false; return }
+        assert d5.layers.len() == 2 && s.motion_ui.layer == "layer-02"
+        let cap = d5.layers[1]
+        assert layer_kind(cap) == "caption" && json_text(cap, "text") == "Your caption"
+        assert mcp_arg_u64(cap, "start_ms", 0) == 500 && mcp_arg_u64(cap, "duration_ms", 0) == 2500
+        assert json_text(cap, "highlight") == "#ff2e4c" && mcp_arg_bool(cap, "hug", false)
+        assert mui_num(cap, "width", 0.0) == 75.0 && mui_num(cap, "height", 0.0) == 13.0 && mui_num(cap, "radius", 0.0) == 22.0
+        motion_set_field(mut s, MF_LAYER_TEXT, "New words")
+        motion_set_field(mut s, MF_LAYER_X, "40")
+        motion_action(mut s, "layer:hidden", mut pool, mut cmds)
+        let .Some(d6) = s.motion_ui.draft else { assert false; return }
+        assert json_text(d6.layers[1], "text") == "New words" && mui_num(d6.layers[1], "x", 0.0) == 40.0 && mcp_arg_bool(d6.layers[1], "hidden", false)
+
+        // Layer keyframes, selected key editing and presets keep unknown fields.
+        motion_action(mut s, "layer:select:layer-01", mut pool, mut cmds)
+        motion_action(mut s, "lprop:opacity", mut pool, mut cmds)
+        motion_action(mut s, "key:l:opacity", mut pool, mut cmds)
+        let .Some(d7) = s.motion_ui.draft else { assert false; return }
+        assert motion_key_value_at(d7.layers[0], "opacity", 500) == .Some(100.0)
+        motion_action(mut s, "ksel:l:0", mut pool, mut cmds)
+        motion_set_field(mut s, MF_LAYER_KEY_VALUE, "35")
+        motion_set_field(mut s, MF_LAYER_KEY_TIME, "600")
+        let .Some(d8) = s.motion_ui.draft else { assert false; return }
+        assert motion_key_value_at(d8.layers[0], "opacity", 600) == .Some(35.0) && s.motion_ui.layer_key_time == 600
+        motion_action(mut s, "preset:fade", mut pool, mut cmds)
+        let .Some(d9) = s.motion_ui.draft else { assert false; return }
+        assert motion_key_value_at(d9.layers[0], "opacity", 500) == .Some(0.0)
+        assert motion_key_value_at(d9.layers[0], "opacity", 980) == .Some(100.0)
+        assert mui_num(d9.layers[0], "unknown", 0.0) == 42.0 && json_text(d9.layers[0], "text") == "Hello"
+
+        // Duplicate and reorder.
+        motion_action(mut s, "layer:dup", mut pool, mut cmds)
+        let .Some(d10) = s.motion_ui.draft else { assert false; return }
+        assert d10.layers.len() == 3 && s.motion_ui.layer != "layer-01"
+
+        // Apply commits the draft, records history, moves the playhead, says a note and closes.
+        let before = s.p.clone()
+        let undo_before = s.hist.undo.len()
+        motion_action(mut s, "apply", mut pool, mut cmds)
+        assert s.sheet is .None && !s.motion_ui.open && s.motion_ui.draft.is_none()
+        assert s.p != before && s.hist.undo.len() == undo_before + 1 && s.head == 15
+        assert s.note is .Some(n) && n.text == "Motion applied."
+        assert json_text(s.p.shots[0].motion, "fit") == "fit" && json_text(s.p.shots[0].motion, "custom") == "keep"
+        assert s.p.layers.len() == 3 && mui_num(s.p.layers[0], "unknown", 0.0) == 42.0
+        assert json_text(s.p.layers[2], "text") == "New words" && json_text(s.p.layers[1], "text") == "Hello"
+        let saved = load_project("/work", "motion-test")?
+        assert saved.layers.len() == 3 && json_text(saved.shots[0].motion, "fit") == "fit"
+    }
+}
+
+test "motion cancel discards the draft and apply rejects paths outside project assets" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let original = motion_test_project()
+        let s = new_studio("/work", "/nowhere", original.clone())
+        s.sheet = .Tool
+        s.tool = "motion"
+        s.sel = "shot-01"
+        let pool = Vec.new_linear<std.sys.IoChild>()
+        defer { pool.drain_with({ move c => c.abort() }) }
+        let cmds = ui.Cmds.new<StudioMsg>()
+        motion_open(mut s)
+        motion_set_field(mut s, MF_SHOT_X, "33")
+        motion_action(mut s, "add:text", mut pool, mut cmds)
+        let undo = s.hist.undo.len()
+        motion_action(mut s, "cancel", mut pool, mut cmds)
+        assert s.sheet is .None && !s.motion_ui.open && s.motion_ui.draft.is_none()
+        assert s.p == original && s.hist.undo.len() == undo
+
+        // Locked layers ignore inspector edits.
+        s.sheet = .Tool
+        motion_open(mut s)
+        motion_action(mut s, "layer:locked", mut pool, mut cmds)
+        motion_set_field(mut s, MF_LAYER_TEXT, "Should not apply")
+        let .Some(dl) = s.motion_ui.draft else { assert false; return }
+        assert json_text(dl.layers[0], "text") == "Hello" && mcp_arg_bool(dl.layers[0], "locked", false)
+
+        // A picture path outside assets/renders is refused and the sheet stays open.
+        motion_action(mut s, "add:image", mut pool, mut cmds)
+        motion_set_field(mut s, MF_LAYER_PATH, "/outside/secret.png")
+        motion_action(mut s, "apply", mut pool, mut cmds)
+        assert s.motion_ui.open && s.sheet is .Tool && !s.motion_ui.error.is_empty()
+        assert s.p == original && s.hist.undo.len() == undo
+    }
+}
+
+test "motion sheet draws native controls" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let s = new_studio("/work", "/nowhere", motion_test_project())
+        s.sheet = .Tool
+        s.tool = "motion"
+        motion_open(mut s)
+        assert on_screen(s, [card_id().child("motion_sheet")])
+    }
+}

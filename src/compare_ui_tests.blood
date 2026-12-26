@@ -1,0 +1,234 @@
+namespace dxd_crimson
+
+priv fn compare_fixture() -> Studio {
+    let shot = Shot {
+        id: "s", name: "Soundstage", kind: "gemini_veo", prompt: "Waves",
+        video_path: "active.mp4", source_ms: 2000, trim_in_ms: 500, duration_ms: 1650,
+        takes: [
+            Shot { id: "one", name: "One", video_path: "a.mp4", source_ms: 500, trim_in_ms: 100 },
+            Shot { id: "two", name: "Two", video_path: "active.mp4", source_ms: 5000, trim_in_ms: 0 },
+            Shot { id: "three", name: "Three", video_path: "c.mp4", source_ms: 2000, trim_in_ms: 0 },
+        ],
+    }
+    let intro = Shot { id: "intro", name: "Intro", kind: "title_card", duration_ms: 1000 }
+    let p = Project {
+        id: "p", name: "P", format: Format { width: 1920, height: 1080, fps: 24 },
+        shots: [intro, shot],
+    }
+    let s = new_studio("/nowhere", "/nowhere", p)
+    select(mut s, "s")
+    s.head = 27
+    s
+}
+
+test "compare opens on the current take, the last other take and the playhead" {
+    let s = compare_fixture()
+    compare_open(mut s)
+    assert s.compare_ui.open && s.compare_ui.shot_id == "s" && s.compare_ui.current == "two"
+    assert s.compare_ui.take_a == "two" && s.compare_ui.take_b == "three"
+    assert s.compare_ui.fps == 24 && s.compare_ui.width == 1920 && s.compare_ui.height == 1080
+    assert s.compare_ui.canvas_w == 640 && s.compare_ui.canvas_h == 360
+    assert s.compare_ui.frames == 40 && s.compare_ui.count == 36 && s.compare_ui.frame == 3
+    assert s.compare_ui.error.is_empty() && !s.compare_ui.blind && !s.compare_ui.ready
+    assert compare_timecode(3, 24) == "00:00:00:03"
+    assert compare_timecode(26, 24) == "00:00:01:02"
+    // Before the clip starts the comparison stays on its first frame.
+    s.head = 5
+    compare_open(mut s)
+    assert s.compare_ui.frame == 0
+    // Past the end of the clip it stays on its last shared frame.
+    s.head = 200
+    compare_open(mut s)
+    assert s.compare_ui.frame == 35
+}
+
+test "compare filters takes by unique id and video, and reports shared-frame problems" {
+    let shot = Shot {
+        id: "s", name: "S", kind: "gemini_veo", video_path: "active.mp4", duration_ms: 1000, source_ms: 2000,
+        takes: [
+            Shot { id: "", name: "Empty", video_path: "empty.mp4" },
+            Shot { id: "two", name: "Two", video_path: "b.mp4" },
+            Shot { id: "two", name: "Dup", video_path: "dup.mp4" },
+            Shot { id: "missing", name: "Missing" },
+            Shot { id: "three", name: "Three", video_path: "c.mp4" },
+        ],
+    }
+    let picks = compare_picks(shot, "two")
+    assert picks.len() == 2 && picks[0].id == "two" && picks[0].number == 2
+    assert picks[1].id == "three" && picks[1].number == 5
+    // The current take uses the shot's latest video and trim.
+    let .Some(current_src) = compare_source(shot, "two", "two") else { assert false; return }
+    assert current_src.video_path == "active.mp4" && current_src.source_ms == 2000
+    let .Some(old_src) = compare_source(shot, "two", "three") else { assert false; return }
+    assert old_src.video_path == "c.mp4" && old_src.source_ms == 0
+    assert compare_take_frames(shot, "two", "two", 24) == 48
+    assert compare_take_frames(shot, "two", "three", 24) == 72
+
+    // No common frames: one take's trim uses up all of its footage.
+    let p = Project {
+        id: "p", name: "P", format: Format { fps: 24 },
+        shots: [Shot {
+            id: "s", name: "S", kind: "gemini_veo", video_path: "active.mp4", duration_ms: 1000,
+            source_ms: 2000, trim_in_ms: 0,
+            takes: [
+                Shot { id: "one", name: "One", video_path: "a.mp4", source_ms: 300, trim_in_ms: 300 },
+                Shot { id: "two", name: "Two", video_path: "active.mp4", source_ms: 5000 },
+            ],
+        }],
+    }
+    let s = new_studio("/nowhere", "/nowhere", p)
+    select(mut s, "s")
+    compare_open(mut s)
+    assert s.compare_ui.take_a == "two" && s.compare_ui.take_b == "one"
+    assert s.compare_ui.count == 0 && s.compare_ui.frame == 0
+    assert s.compare_ui.error == "These takes have no frames in common."
+    assert !compare_can_use(s.compare_ui) && !compare_seek(mut s, 1) && !compare_step(mut s, 1)
+
+    // Fewer than two usable takes.
+    s.p.shots[0].takes = [Shot { id: "one", name: "One", video_path: "a.mp4", source_ms: 1000 }]
+    s.p.shots[0].video_path = ""
+    compare_open(mut s)
+    assert s.compare_ui.count == 0 && s.compare_ui.error == "Make two takes of this shot to compare them."
+}
+
+test "compare frame stepping clamps, take selection swaps sides and blind hides names" {
+    let s = compare_fixture()
+    compare_open(mut s)
+    assert s.compare_ui.count == 36 && s.compare_ui.frame == 3
+    assert compare_seek(mut s, 100) && s.compare_ui.frame == 35
+    assert !compare_seek(mut s, 100) && s.compare_ui.frame == 35
+    assert compare_step(mut s, -10) && s.compare_ui.frame == 25
+    assert compare_step(mut s, 10) && s.compare_ui.frame == 35
+    assert compare_seek(mut s, 0) && s.compare_ui.frame == 0
+    assert !compare_step(mut s, -1) && s.compare_ui.frame == 0
+    assert compare_step(mut s, 1) && s.compare_ui.frame == 1
+    assert compare_seek(mut s, 35)
+
+    // B becomes the short take, and the frame clamps to its shorter range.
+    assert compare_pick(mut s, false, 0)
+    assert s.compare_ui.take_a == "two" && s.compare_ui.take_b == "one"
+    assert s.compare_ui.count == 10 && s.compare_ui.frame == 9
+    // Picking the take already on the other side swaps the two sides.
+    assert compare_pick(mut s, true, 0)
+    assert s.compare_ui.take_a == "one" && s.compare_ui.take_b == "two" && s.compare_ui.count == 10
+    // A same or missing choice changes nothing.
+    assert !compare_pick(mut s, true, 0) && !compare_pick(mut s, true, 99)
+    assert s.compare_ui.take_a == "one" && s.compare_ui.take_b == "two"
+    compare_swap_ids(mut s)
+    assert s.compare_ui.take_a == "two" && s.compare_ui.take_b == "one"
+    assert compare_take_at(s, "one") == .Some(0u64) && compare_take_at(s, "three") == .Some(2u64)
+    assert compare_take_at(s, "nope").is_none()
+
+    // Blind comparison shuffles once, ignores take changes, and hides its state.
+    assert compare_toggle_blind(mut s)
+    assert s.compare_ui.blind && s.compare_ui.take_a == "one" && s.compare_ui.take_b == "two"
+    assert !compare_pick(mut s, true, 2) && s.compare_ui.take_a == "one" && s.compare_ui.take_b == "two"
+    assert compare_toggle_blind(mut s) && !s.compare_ui.blind
+    assert s.compare_ui.take_a == "one" && s.compare_ui.take_b == "two"
+}
+
+test "compare builds the native preview request and fits the canvas" {
+    let shot = Shot {
+        id: "s", name: "S", kind: "gemini_veo", video_path: "active.mp4",
+        image_path: "still.png", duration_ms: 1650, source_ms: 2000, trim_in_ms: 500,
+        motion_offset_ms: 20, motion_span_ms: 400,
+        takes: [
+            Shot { id: "one", name: "One", video_path: "a.mp4", image_path: "a.png", duration_ms: 900, source_ms: 500, trim_in_ms: 100 },
+            Shot { id: "two", name: "Two", video_path: "active.mp4", source_ms: 5000 },
+        ],
+    }
+    let json = compare_preview_json(shot, "two", "one", 24, 3, 640, 360) ?? ""
+    assert json.contains("\"width\":640") && json.contains("\"height\":360")
+    assert json.contains("\"localMS\":125")
+    assert json.contains("\"path\":\"a.mp4\"") && json.contains("\"rendered\":\"a.mp4\"")
+    assert json.contains("\"still\":\"a.png\"") && json.contains("\"original\":\"\"")
+    assert json.contains("\"in_ms\":100") && json.contains("\"len_ms\":900") && json.contains("\"fps\":24")
+    // The current take uses the clip's latest trim and still.
+    let cur = compare_preview_json(shot, "two", "two", 24, 0, 640, 360) ?? ""
+    assert cur.contains("\"path\":\"active.mp4\"") && cur.contains("\"still\":\"still.png\"")
+    assert cur.contains("\"in_ms\":500") && cur.contains("\"len_ms\":1650")
+    assert cur.contains("\"motion_offset_ms\":20") && cur.contains("\"motion_span_ms\":400")
+    assert compare_preview_json(shot, "two", "missing", 24, 0, 640, 360).is_none()
+    assert compare_canvas(1920, 1080) == (640u64, 360u64)
+    assert compare_canvas(1080, 1920) == (404u64, 720u64)
+    assert compare_canvas(1000, 1000) == (640u64, 640u64)
+}
+
+test "compare choosing a side sends the take command and closes the sheet" {
+    provide { std.sys.Host, Av } {
+        let s = compare_fixture()
+        s.sheet = .Tool
+        s.tool = "compare"
+        compare_open(mut s)
+        s.compare_ui.ready = true
+        s.compare_ui.a_img = ui.ImageId { raw: 1u32 }
+        s.compare_ui.b_img = ui.ImageId { raw: 2u32 }
+        s.compare_ui.a_key = "k"
+        s.compare_ui.b_key = "k"
+        s.compare_ui.a_loaded = "k"
+        s.compare_ui.b_loaded = "k"
+        assert compare_can_use(s.compare_ui)
+        s.compare_ui.take_a = "three"
+        let cmds = ui.Cmds.new<StudioMsg>()
+        compare_action(mut s, "useA", mut cmds)
+        assert s.sheet is .None && !s.compare_ui.open
+        assert cmds.len() == 1
+        match cmds.pop() {
+            .Some(ui.Effect.Send { msg }) => match move msg {
+                .Take { id, at } => assert id == "s" && at == 2,
+                _ => assert false,
+            },
+            _ => assert false,
+        }
+        // The current take needs no command; the sheet still closes.
+        s.sheet = .Tool
+        compare_open(mut s)
+        s.compare_ui.ready = true
+        s.compare_ui.a_img = ui.ImageId { raw: 1u32 }
+        s.compare_ui.b_img = ui.ImageId { raw: 2u32 }
+        s.compare_ui.a_key = "k"
+        s.compare_ui.b_key = "k"
+        s.compare_ui.a_loaded = "k"
+        s.compare_ui.b_loaded = "k"
+        assert s.compare_ui.take_a == "two" && s.compare_ui.take_a == s.compare_ui.current
+        let again = ui.Cmds.new<StudioMsg>()
+        compare_action(mut s, "useA", mut again)
+        assert s.sheet is .None && again.is_empty()
+        // Unusable previews cannot choose anything.
+        s.sheet = .Tool
+        compare_open(mut s)
+        s.compare_ui.ready = false
+        let blocked = ui.Cmds.new<StudioMsg>()
+        compare_action(mut s, "useB", mut blocked)
+        assert s.sheet is .Tool && blocked.is_empty()
+    }
+}
+
+test "compare sheet lays out previews, transport and actions" {
+    let s = compare_fixture()
+    compare_open(mut s)
+    s.sheet = .Tool
+    s.tool = "compare"
+    let scene = ui.Scene.open<StudioMsg>(2048u64, WIN_W, WIN_H)
+    let _ = scene.step_outline_with(s, mut ui.FakeShell {}, ui.OutlineText {}, draw_studio)
+    assert scene.rect_of(window_id()).is_some()
+    // An error state and blind mode draw too.
+    s.compare_ui.error = "Could not preview A."
+    s.compare_ui.blind = true
+    let failed = ui.Scene.open<StudioMsg>(2048u64, WIN_W, WIN_H)
+    let _ = failed.step_outline_with(s, mut ui.FakeShell {}, ui.OutlineText {}, draw_studio)
+    assert failed.rect_of(window_id()).is_some()
+}
+
+test "compare sheet draws an empty shared range with take choices" {
+    let s = compare_fixture()
+    compare_open(mut s)
+    s.sheet = .Tool
+    s.tool = "compare"
+    s.compare_ui.count = 0
+    s.compare_ui.frame = 0
+    s.compare_ui.error = "These takes have no frames in common."
+    let scene = ui.Scene.open<StudioMsg>(2048u64, WIN_W, WIN_H)
+    let _ = scene.step_outline_with(s, mut ui.FakeShell {}, ui.OutlineText {}, draw_studio)
+    assert scene.rect_of(window_id()).is_some()
+}

@@ -1,0 +1,657 @@
+namespace dxd_crimson
+
+// Native Compare takes sheet. Shows two takes of the selected clip at the same
+// local frame, rendered through the same native preview the viewer uses.
+
+pub struct CompareUi {
+    pub open: bool = false,
+    pub shot_id: str = "",
+    pub current: str = "",
+    pub take_a: str = "",
+    pub take_b: str = "",
+    pub frame: u64 = 0,
+    pub count: u64 = 0,
+    pub fps: u64 = 30,
+    /// Frames of this clip on the timeline, before checking the available take footage.
+    pub frames: u64 = 0,
+    pub width: u64 = 1920,
+    pub height: u64 = 1080,
+    /// Preview canvas sent to the native frame renderer.
+    pub canvas_w: u64 = 640,
+    pub canvas_h: u64 = 360,
+    pub a_jpeg: str = "",
+    pub b_jpeg: str = "",
+    pub a_img: ui.ImageId = ui.ImageId { raw: 0u32 },
+    pub b_img: ui.ImageId = ui.ImageId { raw: 0u32 },
+    /// Key (frame|take id) of the JPEG in a_jpeg/b_jpeg.
+    pub a_key: str = "",
+    pub b_key: str = "",
+    /// Key last decoded into a_img/b_img.
+    pub a_loaded: str = "",
+    pub b_loaded: str = "",
+    pub error: str = "",
+    pub note: str = "",
+    pub ready: bool = false,
+    pub blind: bool = false,
+}
+
+@derive(std.Json)
+priv struct ComparePreviewClip {
+    pub path: str,
+    pub still: str,
+    pub original: str,
+    pub rendered: str,
+    pub motion_offset_ms: u64,
+    pub motion_span_ms: u64,
+    pub in_ms: u64,
+    pub len_ms: u64,
+    pub fps: u64,
+    pub motion: std.json.Value,
+}
+
+@derive(std.Json, Copy)
+priv struct ComparePreviewReq {
+    pub width: u64,
+    pub height: u64,
+    pub localMS: f64,
+}
+
+@derive(std.Json)
+priv struct ComparePreviewCall {
+    pub request: ComparePreviewReq,
+    pub clip: ComparePreviewClip,
+}
+
+@derive(std.Json)
+priv struct ComparePreviewReply {
+    pub error: str = "",
+    pub note: str = "",
+    pub dataURL: str = "",
+    pub sourceWidth: u64 = 0,
+    pub sourceHeight: u64 = 0,
+}
+
+priv struct ComparePick {
+    pub id: str,
+    pub number: u64,
+}
+
+priv fn compare_join(a: str, b: str) -> str {
+    if a.is_empty() { b.clone() } else if b.is_empty() { a.clone() } else { "$a $b" }
+}
+
+/// The current take is the one whose media the clip plays now.
+pub fn compare_current_id(shot: Shot) -> str {
+    if take_now(shot) is .Some(ix) && ix < shot.takes.len() { shot.takes[ix].id.clone() } else { "" }
+}
+
+/// Takes that can be compared: a nonempty, unique id and video in the effective source.
+pub fn compare_picks(shot: Shot, current: str) -> Vec<ComparePick> {
+    let out = Vec.new<ComparePick>()
+    for i in 0..shot.takes.len() {
+        let t = shot.takes[i]
+        if t.id.is_empty() { continue }
+        if out.any(|p| p.id == t.id) { continue }
+        let has_video = if t.id == current { !shot.video_path.is_empty() } else { !t.video_path.is_empty() }
+        if !has_video { continue }
+        out.push(ComparePick { id: t.id.clone(), number: i + 1 })
+    }
+    out
+}
+
+/// The shot itself for the current take (it carries the latest trim); the stored take otherwise.
+pub fn compare_source(shot: Shot, current: str, id: str) -> Option<Shot> {
+    if id.is_empty() { return .None }
+    if id == current { return .Some(shot.clone()) }
+    for t in shot.takes {
+        if t.id == id { return .Some(t.clone()) }
+    }
+    .None
+}
+
+/// Number of usable frames a take contributes, capped by the clip's own frames.
+pub fn compare_take_frames(shot: Shot, current: str, id: str, fps: u64) -> u64 {
+    let .Some(src) = compare_source(shot, current, id) else { return 0 }
+    let ms = if src.source_ms > 0 {
+        if src.source_ms > src.trim_in_ms { src.source_ms - src.trim_in_ms } else { 0 }
+    } else {
+        src.duration_ms
+    }
+    if ms == 0 { return 0 }
+    let f = if fps == 0 { 1 } else { fps }
+    (ms * f + 999) / 1000
+}
+
+/// Fits the project format into an even canvas within 640 by 720.
+pub fn compare_canvas(width: u64, height: u64) -> (u64, u64) {
+    let w = if width == 0 { 1920 } else { width }
+    let h = if height == 0 { 1080 } else { height }
+    if w >= h {
+        let out_w = 640
+        let raw = (h * out_w + w / 2) / w
+        let out_h = std.num.max(2u64, raw / 2 * 2)
+        (out_w, out_h)
+    } else {
+        let out_h = 720
+        let raw = (w * out_h + h / 2) / h
+        let out_w = std.num.max(2u64, raw / 2 * 2)
+        (out_w, out_h)
+    }
+}
+
+/// Recomputes how many frames both selected takes share and clamps the playhead.
+pub fn compare_recount(mut s: Studio) {
+    let .Some(ix) = find_shot_index(s.p, s.compare_ui.shot_id.clone()) else {
+        s.compare_ui.count = 0
+        return
+    }
+    let shot = s.p.shots[ix].clone()
+    let current = s.compare_ui.current.clone()
+    let picks = compare_picks(shot, current.clone())
+    let total = if picks.len() < 2 {
+        0
+    } else {
+        let fa = compare_take_frames(shot, current.clone(), s.compare_ui.take_a.clone(), s.compare_ui.fps)
+        let fb = compare_take_frames(shot, current, s.compare_ui.take_b.clone(), s.compare_ui.fps)
+        std.num.min(s.compare_ui.frames, std.num.min(fa, fb))
+    }
+    s.compare_ui.count = total
+    if total == 0 {
+        s.compare_ui.frame = 0
+    } else if s.compare_ui.frame >= total {
+        s.compare_ui.frame = total - 1
+    }
+}
+
+pub fn compare_open(mut s: Studio) {
+    let keep_a = s.compare_ui.a_img
+    let keep_b = s.compare_ui.b_img
+    s.compare_ui = CompareUi {}
+    s.compare_ui.a_img = keep_a
+    s.compare_ui.b_img = keep_b
+    s.compare_ui.open = true
+    let .Some(ix) = s.shot() else {
+        s.compare_ui.error = "Select a clip to compare its takes."
+        return
+    }
+    let shot = s.p.shots[ix].clone()
+    s.compare_ui.shot_id = shot.id.clone()
+    let current = compare_current_id(shot.clone())
+    s.compare_ui.current = current.clone()
+    let fps = if s.tl.fps > 0 { s.tl.fps } else if s.p.format.fps > 0 { s.p.format.fps } else { 30 }
+    s.compare_ui.fps = fps
+    let width = if s.p.format.width > 0 { s.p.format.width } else { 1920 }
+    let height = if s.p.format.height > 0 { s.p.format.height } else { 1080 }
+    s.compare_ui.width = width
+    s.compare_ui.height = height
+    let (cw, ch) = compare_canvas(width, height)
+    s.compare_ui.canvas_w = cw
+    s.compare_ui.canvas_h = ch
+
+    let start_frame = 0
+    let timeline_frames = 0
+    if s.tl.shots.find_index(|t| t.id == shot.id) is .Some(t) {
+        start_frame = s.tl.shots[t].start_frame
+        timeline_frames = s.tl.shots[t].frames
+    }
+    let base_ms = if shot.duration_ms == 0 { 1000 } else { shot.duration_ms }
+    let dur_frames = (base_ms * fps + 999) / 1000
+    let frames = if timeline_frames > 0 { timeline_frames } else if dur_frames > 0 { dur_frames } else { 1 }
+    s.compare_ui.frames = frames
+    let at = if s.head > start_frame { s.head - start_frame } else { 0 }
+    s.compare_ui.frame = if at >= frames { frames - 1 } else { at }
+
+    let picks = compare_picks(shot, current.clone())
+    if !picks.is_empty() {
+        let first = if picks.any(|p| p.id == current) { current.clone() } else { picks[0].id.clone() }
+        let second = ""
+        for p in picks {
+            if p.id != first { second = p.id.clone() }
+        }
+        s.compare_ui.take_a = first
+        s.compare_ui.take_b = second
+    }
+    compare_recount(mut s)
+    if s.compare_ui.count == 0 {
+        let picks_now = compare_picks(s.p.shots[ix], current)
+        s.compare_ui.error = if picks_now.len() < 2 {
+            "Make two takes of this shot to compare them."
+        } else {
+            "These takes have no frames in common."
+        }
+    }
+}
+
+/// Moves the comparison playhead inside the shared range. True when it moved.
+pub fn compare_seek(mut s: Studio, frame: u64) -> bool {
+    if s.compare_ui.count == 0 { return false }
+    let next = std.num.min(frame, s.compare_ui.count - 1)
+    if next == s.compare_ui.frame { return false }
+    s.compare_ui.frame = next
+    true
+}
+
+pub fn compare_step(mut s: Studio, delta: i64) -> bool {
+    if s.compare_ui.count == 0 { return false }
+    let now = s.compare_ui.frame
+    let next = if delta < 0 {
+        let back = (0 - delta).to_u64()
+        if now > back { now - back } else { 0 }
+    } else {
+        let fwd = delta.to_u64()
+        let raw = now + fwd
+        if raw >= s.compare_ui.count { s.compare_ui.count - 1 } else { raw }
+    }
+    if next == now { return false }
+    s.compare_ui.frame = next
+    true
+}
+
+/// Picks the k-th filtered take for one side, keeping the two sides apart.
+pub fn compare_pick(mut s: Studio, side_a: bool, k: u64) -> bool {
+    if s.compare_ui.blind { return false }
+    let .Some(ix) = find_shot_index(s.p, s.compare_ui.shot_id.clone()) else { return false }
+    let shot = s.p.shots[ix].clone()
+    let picks = compare_picks(shot, s.compare_ui.current.clone())
+    if k >= picks.len() { return false }
+    let id = picks[k].id.clone()
+    let old = if side_a { s.compare_ui.take_a.clone() } else { s.compare_ui.take_b.clone() }
+    if id == old { return false }
+    let other = if side_a { s.compare_ui.take_b.clone() } else { s.compare_ui.take_a.clone() }
+    if id == other {
+        if side_a { s.compare_ui.take_b = old.clone() } else { s.compare_ui.take_a = old.clone() }
+    }
+    if side_a { s.compare_ui.take_a = id.clone() } else { s.compare_ui.take_b = id.clone() }
+    compare_recount(mut s)
+    true
+}
+
+pub fn compare_swap_ids(mut s: Studio) {
+    let a = s.compare_ui.take_a.clone()
+    let b = s.compare_ui.take_b.clone()
+    s.compare_ui.take_a = b
+    s.compare_ui.take_b = a
+}
+
+/// Blind comparison hides take names and shuffles the pair once when turned on.
+pub fn compare_toggle_blind(mut s: Studio) -> bool {
+    let .Some(ix) = find_shot_index(s.p, s.compare_ui.shot_id.clone()) else { return false }
+    let picks = compare_picks(s.p.shots[ix], s.compare_ui.current.clone())
+    if picks.len() < 2 { return false }
+    s.compare_ui.blind = !s.compare_ui.blind
+    if s.compare_ui.blind { compare_swap_ids(mut s) }
+    true
+}
+
+/// Index in shot.takes, for choosing with StudioMsg.Take.
+pub fn compare_take_at(s: Studio, id: str) -> Option<u64> {
+    let .Some(ix) = s.shot() else { return .None }
+    s.p.shots[ix].takes.find_index(|t| t.id == id)
+}
+
+pub fn compare_can_use(c: CompareUi) -> bool {
+    c.count > 0 && c.ready && c.error.is_empty() && c.a_img.raw != 0u32 && c.b_img.raw != 0u32 &&
+        c.a_loaded == c.a_key && c.b_loaded == c.b_key
+}
+
+pub fn compare_timecode(frame: u64, fps: u64) -> str { format_timecode(frame, fps) }
+
+pub fn compare_preview_json(shot: Shot, current: str, id: str, fps: u64, frame: u64, width: u64, height: u64) -> Option<str> {
+    let .Some(src) = compare_source(shot, current, id) else { return .None }
+    if src.video_path.is_empty() { return .None }
+    let f = if fps == 0 { 1 } else { fps }
+    let clip = ComparePreviewClip {
+        path: src.video_path.clone(),
+        still: src.image_path.clone(),
+        original: "",
+        rendered: src.video_path.clone(),
+        motion_offset_ms: src.motion_offset_ms,
+        motion_span_ms: src.motion_span_ms,
+        in_ms: src.trim_in_ms,
+        len_ms: src.duration_ms,
+        fps: f,
+        motion: src.motion.clone(),
+    }
+    let call = ComparePreviewCall {
+        request: ComparePreviewReq { width, height, localMS: frame.to_f64() * 1000.0 / f.to_f64() },
+        clip,
+    }
+    .Some(std.json.encode(call))
+}
+
+priv fn compare_fetch(mut s: Studio, shot: Shot, id: str, side: u8) needs { Av } {
+    let name = if side == 0 { "A" } else { "B" }
+    let request = compare_preview_json(shot, s.compare_ui.current.clone(), id.clone(), s.compare_ui.fps, s.compare_ui.frame, s.compare_ui.canvas_w, s.compare_ui.canvas_h)
+    let .Some(payload) = request else {
+        s.compare_ui.error = compare_join(s.compare_ui.error.clone(), "That take is unavailable.")
+        return
+    }
+    let room: u64 = 4_194_304
+    let raw: buf<u8> = std.buf.filled<u8>(room, 0u8)
+    let n = {
+        let dst = std.buf.slice_u8_mut(mut raw, 0u64, room)
+        Av.preview(std.bytes.of_str(payload), mut dst)
+    }
+    if n == 0 || n > room {
+        s.compare_ui.error = compare_join(s.compare_ui.error.clone(), "Could not preview $name.".clone())
+        return
+    }
+    let body = std.buf.slice_u8(raw, 0u64, n)
+    let text = std.text.from_utf8_slice(body) ?? ""
+    let reply = std.json.decode<ComparePreviewReply>(text) ?? ComparePreviewReply {}
+    if !reply.error.is_empty() {
+        s.compare_ui.error = compare_join(s.compare_ui.error.clone(), reply.error.clone())
+        return
+    }
+    if !reply.note.is_empty() {
+        s.compare_ui.note = compare_join(s.compare_ui.note.clone(), reply.note.clone())
+    }
+    if reply.dataURL.starts_with("data:image/jpeg;base64,") {
+        let key = "${s.compare_ui.frame}|$id"
+        if side == 0 {
+            s.compare_ui.a_jpeg = reply.dataURL.clone()
+            s.compare_ui.a_key = key
+            s.compare_ui.a_loaded = ""
+        } else {
+            s.compare_ui.b_jpeg = reply.dataURL.clone()
+            s.compare_ui.b_key = key
+            s.compare_ui.b_loaded = ""
+        }
+    } else if reply.note.is_empty() {
+        s.compare_ui.error = compare_join(s.compare_ui.error.clone(), "Could not preview $name.".clone())
+    }
+}
+
+/// Renders both sides for the current frame and takes.
+pub fn compare_refresh(mut s: Studio) needs { Av } {
+    s.compare_ui.a_jpeg = ""
+    s.compare_ui.b_jpeg = ""
+    s.compare_ui.a_key = ""
+    s.compare_ui.b_key = ""
+    s.compare_ui.a_loaded = ""
+    s.compare_ui.b_loaded = ""
+    s.compare_ui.ready = false
+    s.compare_ui.error = ""
+    s.compare_ui.note = ""
+    if !s.compare_ui.open { return }
+    let .Some(ix) = find_shot_index(s.p, s.compare_ui.shot_id.clone()) else {
+        s.compare_ui.error = "This clip is no longer in the video."
+        return
+    }
+    let shot = s.p.shots[ix].clone()
+    let picks = compare_picks(shot, s.compare_ui.current.clone())
+    compare_recount(mut s)
+    if s.compare_ui.count == 0 {
+        s.compare_ui.error = if picks.len() < 2 {
+            "Make two takes of this shot to compare them."
+        } else {
+            "These takes have no frames in common."
+        }
+        return
+    }
+    if s.compare_ui.frame >= s.compare_ui.count { s.compare_ui.frame = s.compare_ui.count - 1 }
+    let a = s.compare_ui.take_a.clone()
+    let b = s.compare_ui.take_b.clone()
+    compare_fetch(mut s, shot.clone(), a, 0)
+    compare_fetch(mut s, shot, b, 1)
+    s.compare_ui.ready = s.compare_ui.error.is_empty() && !s.compare_ui.a_jpeg.is_empty() && !s.compare_ui.b_jpeg.is_empty()
+}
+
+/// Opens the sheet and fetches both previews. Call from a scope that holds Av.
+pub fn compare_start(mut s: Studio) needs { Av } {
+    compare_open(mut s)
+    compare_refresh(mut s)
+}
+
+pub fn compare_action(mut s: Studio, code: str, mut cmds: ui.Cmds<StudioMsg>) needs { Av } {
+    if code == "close" || code == "cancel" {
+        s.compare_ui.open = false
+        s.sheet = .None
+        return
+    }
+    if !s.compare_ui.open { return }
+    if code == "refresh" || code == "retry" {
+        compare_refresh(mut s)
+        return
+    }
+    if code == "prev" { if compare_step(mut s, -1) { compare_refresh(mut s) }; return }
+    if code == "next" { if compare_step(mut s, 1) { compare_refresh(mut s) }; return }
+    if code == "back10" { if compare_step(mut s, -10) { compare_refresh(mut s) }; return }
+    if code == "fwd10" { if compare_step(mut s, 10) { compare_refresh(mut s) }; return }
+    if code == "start" { if compare_seek(mut s, 0) { compare_refresh(mut s) }; return }
+    if code == "end" {
+        if s.compare_ui.count > 0 && compare_seek(mut s, s.compare_ui.count - 1) { compare_refresh(mut s) }
+        return
+    }
+    if code == "swap" {
+        compare_swap_ids(mut s)
+        compare_refresh(mut s)
+        return
+    }
+    if code == "blind" {
+        if compare_toggle_blind(mut s) { compare_refresh(mut s) }
+        return
+    }
+    if code == "useA" || code == "useB" {
+        if !compare_can_use(s.compare_ui) { return }
+        let id = if code == "useA" { s.compare_ui.take_a.clone() } else { s.compare_ui.take_b.clone() }
+        let .Some(at) = compare_take_at(s, id.clone()) else { return }
+        let .Some(ix) = find_shot_index(s.p, s.compare_ui.shot_id.clone()) else { return }
+        let shot_id = s.p.shots[ix].id.clone()
+        s.compare_ui.open = false
+        s.sheet = .None
+        if id != s.compare_ui.current { cmds.send(StudioMsg.Take { id: shot_id, at }) }
+        return
+    }
+    if (try std.text.split_once(code, ":")) is .Ok(pair) {
+        let side = pair.before.clone()
+        let rest = pair.after.clone()
+        if side != "a" && side != "b" { return }
+        let k = std.num.parse_u64(rest) ?? 999_999u64
+        if compare_pick(mut s, side == "a", k) { compare_refresh(mut s) }
+    }
+}
+
+pub fn compare_set_field(mut s: Studio, id: u64, text: str) { let _ = s; let _ = id; let _ = text }
+
+pub fn compare_field_text(s: Studio, id: u64) -> str { let _ = s; let _ = id; "" }
+
+priv fn compare_decode(mut sh: ui.Window, mut c: CompareUi, side: u8) needs { ui.WindowHost } {
+    let jpeg = if side == 0 { c.a_jpeg.clone() } else { c.b_jpeg.clone() }
+    let key = if side == 0 { c.a_key.clone() } else { c.b_key.clone() }
+    let loaded = if side == 0 { c.a_loaded.clone() } else { c.b_loaded.clone() }
+    if jpeg.is_empty() || loaded == key { return }
+    let prefix = "data:image/jpeg;base64,"
+    if !jpeg.starts_with(prefix) {
+        if side == 0 { c.a_jpeg = ""; c.a_loaded = key } else { c.b_jpeg = ""; c.b_loaded = key }
+        if c.error.is_empty() { c.error = if side == 0 { "Could not preview A." } else { "Could not preview B." } }
+        c.ready = false
+        return
+    }
+    let b64 = jpeg[prefix.len()..].clone()
+    let old = if side == 0 { c.a_img } else { c.b_img }
+    let .Ok(data) = (try std.enc.base64_decode_vec(std.bytes.of_str(b64), .Standard)) else {
+        if side == 0 { c.a_jpeg = "" } else { c.b_jpeg = "" }
+        if c.error.is_empty() { c.error = if side == 0 { "Could not preview A." } else { "Could not preview B." } }
+        c.ready = false
+        return
+    }
+    let .Ok(img) = (try image.decode(data, image.Caps { max_pixels: 720 * 720 })) else {
+        if side == 0 { c.a_jpeg = "" } else { c.b_jpeg = "" }
+        if c.error.is_empty() { c.error = if side == 0 { "Could not preview A." } else { "Could not preview B." } }
+        c.ready = false
+        return
+    }
+    let id = sh.replace_image(old, img.pixels, img.w.to_u64(), img.h.to_u64())
+    if side == 0 {
+        c.a_img = id
+        c.a_loaded = key
+    } else {
+        c.b_img = id
+        c.b_loaded = key
+    }
+}
+
+pub fn show_compare_images(mut s: Studio, mut sh: ui.Window) needs { ui.WindowHost } {
+    if !s.compare_ui.open { return }
+    compare_decode(mut sh, mut s.compare_ui, 0)
+    compare_decode(mut sh, mut s.compare_ui, 1)
+}
+
+priv fn compare_number(s: Studio, id: str) -> u64 {
+    let .Some(ix) = s.shot() else { return 0 }
+    let takes = s.p.shots[ix].takes
+    for i in 0..takes.len() {
+        if takes[i].id == id { return i + 1 }
+    }
+    0
+}
+
+priv fn compare_label(s: Studio, side: u8, id: str, blind: bool) -> str {
+    let letter = if side == 0 { "A" } else { "B" }
+    if blind { return letter.clone() }
+    let n = compare_number(s, id)
+    let current = if id == s.compare_ui.current { " (Current)" } else { "" }
+    "$letter · Take $n$current"
+}
+
+priv fn compare_side(s: Studio, mut v: ui.View<StudioMsg>, side: u8, pw: f32, ph: f32) {
+    let c = s.compare_ui
+    let blind = c.blind
+    let id = if side == 0 { c.take_a.clone() } else { c.take_b.clone() }
+    let letter = if side == 0 { "A" } else { "B" }
+    let key = if side == 0 { "sideA" } else { "sideB" }
+    let panel_w = 380.0f32
+    let usable = compare_can_use(c)
+    let .Some(ix) = s.shot() else { return }
+    let shot = s.p.shots[ix].clone()
+    let picks = compare_picks(shot, c.current.clone())
+    let shown_img = side == 0 && c.a_img.raw != 0u32 && !c.a_jpeg.is_empty() && c.a_loaded == c.a_key ||
+        side == 1 && c.b_img.raw != 0u32 && !c.b_jpeg.is_empty() && c.b_loaded == c.b_key
+    v.col(key, ui.Box { w: pt(panel_w), gap: 8.0 }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, h: pt(30.0), align: .Center, gap: 8.0 }) { mut v =>
+            txt(mut v, "name", compare_label(s, side, id.clone(), blind), 13.5, ui.FACE_SEMIBOLD, TEXT)
+            v.space()
+            btn(mut v, "use", "", "Use $letter", Face { tone: .Main, h: 28.0, off: !usable }, StudioMsg.ToolAct("compare:use$letter"))
+        }
+        let well = v.style(ui.Style { bg: .Some(rgb(0u32)), radius: 6.0, border_w: 1.0, border: .Some(rgb(LINE)), clip_children: true })
+        v.col("well", ui.Box { w: pt(pw), h: pt(ph), align: .Center, justify: .Center, style: well }) { mut v =>
+            if shown_img {
+                v.image("frame", ui.Size { w: pw, h: ph }, if side == 0 { c.a_img } else { c.b_img })
+            } else {
+                let msg = if !c.error.is_empty() {
+                    if blind { "Could not preview" } else { "Could not preview $letter".clone() }
+                } else if c.count == 0 {
+                    "No shared frames"
+                } else if !c.note.is_empty() {
+                    "No picture"
+                } else {
+                    "Loading…"
+                }
+                para(mut v, "wait", msg, 12.0, ui.FACE_REGULAR, MUTED, true)
+            }
+        }
+        compare_choice_row(s, mut v, side, picks, blind)
+    }
+}
+
+priv fn compare_choice_row(s: Studio, mut v: ui.View<StudioMsg>, side: u8, picks: Vec<ComparePick>, blind: bool) {
+    let c = s.compare_ui
+    let id = if side == 0 { c.take_a.clone() } else { c.take_b.clone() }
+    let letter = if side == 0 { "A" } else { "B" }
+    if !blind {
+        v.row("takes", ui.Box { w: .Fill, h: pt(30.0), gap: 6.0, align: .Center }) { mut v =>
+            label(mut v, "pick", "$letter · Take")
+            for k in 0..picks.len() {
+                let p = picks[k]
+                chip(mut v, "t$k", "${p.number}", p.id == id, StudioMsg.ToolAct("compare:${if side == 0 { "a" } else { "b" }}:$k"))
+            }
+        }
+    } else {
+        v.row("takes", ui.Box { w: .Fill, h: pt(30.0), align: .Center }) { mut v =>
+            txt(mut v, "hidden", "$letter · Names hidden", 12.0, ui.FACE_REGULAR, FAINT)
+        }
+    }
+}
+
+pub fn compare_sheet(s: Studio, mut v: ui.View<StudioMsg>) {
+    let c = s.compare_ui
+    let .Some(ix) = s.shot() else {
+        para(mut v, "empty", "Select a clip to compare its takes.", 13.0, ui.FACE_REGULAR, MUTED, false)
+        return
+    }
+    let shot = s.p.shots[ix].clone()
+    let current = c.current.clone()
+    let picks = compare_picks(shot, current.clone())
+    let blind = c.blind
+    let has_common = c.count > 0
+    let usable = compare_can_use(c)
+
+    // Shot and current take.
+    v.row("info", ui.Box { w: .Fill, h: pt(24.0), align: .Center, gap: 10.0 }) { mut v =>
+        txt(mut v, "shot", if shot.name.is_empty() { "Untitled clip" } else { shot.name.clone() }, 14.0, ui.FACE_SEMIBOLD, TEXT)
+        if !blind {
+            let cur = compare_number(s, current.clone())
+            if cur > 0 { txt(mut v, "current", "Current take $cur", 12.5, ui.FACE_REGULAR, MUTED) }
+        }
+        v.space()
+        txt(mut v, "count", if has_common { "${picks.len()} takes" } else { "" }, 12.0, ui.FACE_REGULAR, FAINT)
+    }
+
+    let aspect_ok = c.canvas_w > 0 && c.canvas_h > 0
+    let pw = if aspect_ok { std.f32.floor(std.f32.min(376.0, 300.0 * c.canvas_w.to_f32() / c.canvas_h.to_f32())) } else { 376.0 }
+    let ph = if aspect_ok { std.f32.floor(std.f32.min(300.0, 376.0 * c.canvas_h.to_f32() / c.canvas_w.to_f32())) } else { 211.0 }
+    if has_common {
+        v.row("previews", ui.Box { w: .Fill, gap: 12.0 }) { mut v =>
+            compare_side(s, mut v, 0, pw, ph)
+            compare_side(s, mut v, 1, pw, ph)
+        }
+    } else {
+        let notice = v.style(ui.Style { bg: .Some(rgb(WELL)), border_w: 1.0, border: .Some(rgb(LINE)), radius: 6.0, pad: ui.Insets.all(20.0) })
+        v.col("notice", ui.Box { w: .Fill, style: notice }) { mut v =>
+            let msg = if !c.error.is_empty() { c.error.clone() } else { "These takes have no frames in common." }
+            para(mut v, "message", msg, 13.0, ui.FACE_MEDIUM, MUTED, true)
+        }
+        if picks.len() >= 2 {
+            v.row("free_choices", ui.Box { w: .Fill, gap: 12.0 }) { mut v =>
+                v.col("pickA", ui.Box { w: pt(380.0) }) { mut v => compare_choice_row(s, mut v, 0, picks.clone(), blind) }
+                v.col("pickB", ui.Box { w: pt(380.0) }) { mut v => compare_choice_row(s, mut v, 1, picks, blind) }
+            }
+        }
+    }
+
+    if has_common && !c.error.is_empty() {
+        let msg = if blind { "Could not preview the takes." } else { c.error.clone() }
+        para(mut v, "error", msg, 12.5, ui.FACE_REGULAR, WARN, false)
+    }
+    if has_common && !c.note.is_empty() {
+        let msg = if blind { "The takes could not all be shown." } else { c.note.clone() }
+        para(mut v, "note", msg, 12.0, ui.FACE_REGULAR, MUTED, false)
+    }
+
+    // Transport.
+    v.row("transport", ui.Box { w: .Fill, h: pt(34.0), align: .Center, gap: 6.0 }) { mut v =>
+        btn(mut v, "start", "", "Start", Face { h: 30.0, off: !has_common || c.frame == 0 }, StudioMsg.ToolAct("compare:start"))
+        btn(mut v, "back10", "", "-10", Face { h: 30.0, off: !has_common || c.frame == 0 }, StudioMsg.ToolAct("compare:back10"))
+        btn(mut v, "prev", "", "Previous", Face { h: 30.0, off: !has_common || c.frame == 0 }, StudioMsg.ToolAct("compare:prev"))
+        btn(mut v, "next", "", "Next", Face { h: 30.0, off: !has_common || c.frame + 1 >= c.count }, StudioMsg.ToolAct("compare:next"))
+        btn(mut v, "fwd10", "", "+10", Face { h: 30.0, off: !has_common || c.frame + 10 >= c.count }, StudioMsg.ToolAct("compare:fwd10"))
+        btn(mut v, "end", "", "End", Face { h: 30.0, off: !has_common || c.frame + 1 >= c.count }, StudioMsg.ToolAct("compare:end"))
+        v.space()
+        if has_common {
+            txt(mut v, "frame", "Frame ${c.frame} / ${c.count - 1}", 12.5, ui.FACE_MEDIUM, TEXT)
+            txt(mut v, "time", compare_timecode(c.frame, c.fps), 12.5, ui.FACE_REGULAR, MUTED)
+        }
+    }
+
+    // Actions.
+    v.row("actions", ui.Box { w: .Fill, h: pt(34.0), align: .Center, gap: 8.0 }) { mut v =>
+        btn(mut v, "swap", "", "Swap A/B", Face { h: 30.0, off: picks.len() < 2 }, StudioMsg.ToolAct("compare:swap"))
+        btn(mut v, "blind", "", if blind { "Blind: On" } else { "Blind" }, Face { tone: if blind { .Main } else { .Plain }, h: 30.0, off: picks.len() < 2 }, StudioMsg.ToolAct("compare:blind"))
+        if has_common && !usable {
+            btn(mut v, "retry", "", if c.error.is_empty() && c.note.is_empty() { "Load previews" } else { "Try again" }, Face { h: 30.0 }, StudioMsg.ToolAct("compare:refresh"))
+        }
+        v.space()
+        btn(mut v, "cancel", "", "Cancel", Face { tone: .Quiet, h: 30.0 }, StudioMsg.ToolAct("compare:close"))
+    }
+}

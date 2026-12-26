@@ -1,0 +1,102 @@
+namespace dxd_crimson
+
+// Older Crimson workspaces kept every project as a folder. A .crimson package holds the same files
+// under a Finder document, so opening Home or running `crimson migrate` moves old folders into that form.
+
+/// Rewrites a moved legacy project, including files under exports/ that now travel with the package.
+priv fn relocate_migrated(mut p: Project, source: str, target: str) needs { std.sys.Fs } fails { CrimsonError } {
+    let resolved = if source.is_empty() { "" } else { real_path(source) }
+    let dirs = MediaRoots {
+        prefix: if source.is_empty() { "" } else { "$source/" },
+        canonical: if resolved.is_empty() || resolved == source { "" } else { "$resolved/" },
+        target: target.clone(),
+        move_exports: true,
+    }
+    relocate_files(mut p, dirs)?
+}
+
+/// Rewrites saved versions inside the moved project. They are optional history; a damaged one is left alone.
+priv fn migrate_versions(pkg: str, id: str, legacy: str, home: str) needs { std.sys.Fs } {
+    let dir = "$home/versions"
+    for entry in std.sys.Fs.list(dir) ?? [] {
+        if entry.kind != .File || !entry.name.ends_with(".json") || entry.name.starts_with("damaged-") { continue }
+        let path = "$dir/${entry.name}"
+        let text = std.sys.Fs.read_text(path) ?? ""
+        if text.is_empty() { continue }
+        if (try std.json.decode<Project>(text)) is .Ok(version) {
+            let moved = version.clone()
+            let result: Result<(), CrimsonError> = try {
+                relocate_migrated(mut moved, legacy, home)?
+                ()
+            }
+            if result is .Ok(_) {
+                let raw = std.json.encode(moved)
+                let _ = try std.sys.Fs.write_atomic(path, std.bytes.of_str(raw))
+            }
+        }
+    }
+}
+
+priv fn migrate_one(workspace: str, id: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let legacy = project_dir(workspace, id) ?? ""
+    if legacy.is_empty() || !(std.sys.Fs.exists("$legacy/project.json") ?? false) { return false }
+    let refs = timelines(workspace, id)
+    if refs.is_empty() { return false }
+    let loaded: Vec<Project> = []
+    for t in refs {
+        if (try load_project(workspace, t.id)) is .Ok(p) { loaded.push(p) }
+    }
+    if loaded.is_empty() { return false }
+    let media_before = load_media(workspace, id)
+    let pdir = projects_dir(workspace)
+    let file = unused_name(pdir, loaded[0].name, false)
+    let pkg = "$pdir/$file"
+    let projects = "$pkg/projects"
+    if (try std.sys.Fs.make_dir_all(projects)) is .Err(_) { return false }
+    if (try std.sys.Fs.rename(legacy, "$projects/$id")) is .Err(_) {
+        let _ = try std.sys.Fs.remove_tree(pkg)
+        return false
+    }
+    let home = "$projects/$id"
+    let ok = true
+    for p in loaded {
+        let moved = p.clone()
+        let result: Result<(), CrimsonError> = try {
+            relocate_migrated(mut moved, legacy, home)?
+            let _ = save_project(pkg, move moved)?
+            ()
+        }
+        if result is .Err(_) { ok = false; break }
+    }
+    if ok && !media_before.is_empty() {
+        let media = media_before.map(|m| MediaItem {
+            path: if m.path.starts_with("$legacy/") { "$home${m.path[legacy.len()..m.path.len()]}" } else { m.path.clone() },
+            ..m.clone()
+        })
+        let result: Result<(), CrimsonError> = try { save_media(pkg, id, media)?; () }
+        if result is .Err(_) { ok = false }
+    }
+    if !ok {
+        // Put the old folder back exactly where it was.
+        let _ = try std.sys.Fs.rename(home, legacy)
+        let _ = try std.sys.Fs.remove_tree(pkg)
+        return false
+    }
+    migrate_versions(pkg, id, legacy, home)
+    true
+}
+
+/// Converts every legacy project folder in a workspace into a .crimson package beside it.
+/// Returns the number converted. Projects already in packages are untouched.
+pub fn migrate_legacy_projects(workspace: str) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    if is_document(workspace) { return 0 }
+    let pdir = projects_dir(workspace)
+    let entries = std.sys.Fs.list(pdir) ?? []
+    let count = 0u64
+    for entry in entries {
+        if entry.kind != .Dir || entry.name.starts_with(".") || entry.name.ends_with(".crimson") || !is_safe_segment(entry.name) { continue }
+        if !(std.sys.Fs.exists("$pdir/${entry.name}/project.json") ?? false) { continue }
+        if migrate_one(workspace, entry.name) { count += 1 }
+    }
+    count
+}

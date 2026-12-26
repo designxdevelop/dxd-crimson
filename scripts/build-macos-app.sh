@@ -74,7 +74,7 @@ cp "${ROOT}/LICENSE" "${APP}/Contents/Resources/LICENSE.txt"
 cp "${ROOT}/THIRD-PARTY-NOTICES.txt" "${APP}/Contents/Resources/"
 cp "${ROOT}/opencode.json" "${APP}/Contents/Resources/opencode.json"
 cp -R "${ROOT}/bridges" "${APP}/Contents/Resources/bridges"
-cp -R "${ROOT}/web" "${APP}/Contents/Resources/web"
+cp -R "${ROOT}/assets" "${APP}/Contents/Resources/assets"
 cp -R "${ROOT}/.opencode" "${APP}/Contents/Resources/.opencode"
 find "${APP}/Contents/Resources" -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null || true
 

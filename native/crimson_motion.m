@@ -50,7 +50,7 @@ static double ease(NSDictionary *key, double t) {
     return t;
 }
 
-// Random numbers that come out the same in the editor (web/motion/model.js), in every export and on every Mac.
+// Random numbers that come out the same in the editor (the native Motion editor), in every export and on every Mac.
 static uint32_t hash(uint32_t seed, uint32_t n) {
     uint32_t h = (seed ^ (n * 0x9e3779b1u)) * 0x85ebca6bu;
     h = (h ^ (h >> 13)) * 0xc2b2ae35u;

@@ -49,10 +49,12 @@ The app, the `crimson` command and the MCP server use the same program. On Windo
 crimson doctor
 crimson assemble motion-study --size 4k --codec hevc --color-space pq
 crimson assemble motion-study --batch
-crimson studio --open
 crimson setup
 crimson update
+crimson migrate
 ```
+
+`crimson migrate` moves older project folders in the workspace into combined `.crimson` packages beside them. The desktop app does the same when Home opens. Each package keeps every timeline, take, asset, render, export and saved version.
 
 `setup` gets missing copies of Python, Chrome and Baku on supported systems. Baku supplies its own headless runtime. Only standalone legacy scenes need a separate Blender installation. Windows and Linux also download the Words speech model. Automatic setup at launch defers Chrome until a page capture or web title needs it. Reading website text for a story uses Python and the system curl. The app keeps its own tools in `~/Library/Application Support/Crimson/tools` on Mac, `%LOCALAPPDATA%\Crimson\tools` on Windows and `$XDG_DATA_HOME/crimson/tools` (normally `~/.local/share/crimson/tools`) on Linux. See [Linux ARM64 and other platform differences](platform-parity.md).
 
@@ -74,12 +76,12 @@ sudo ln -s /Applications/Crimson.app/Contents/MacOS/Crimson /usr/local/bin/crims
 
 The installed app keeps its workspace in `Crimson` inside Movies on Mac and Videos on Windows and Linux. Linux follows the desktop's configured videos folder. A source build uses `.crimson` by default. Set `CRIMSON_HOME` or pass `--workspace DIR` to change it. See `crimson --help` for the full command list.
 
-`crimson mcp` is the local stdio server that [your agent](../README.md#ask-your-agent-for-a-video) starts. It can also apply [motion data](motion.md), change model choices, export a batch and hand the timeline to DaVinci Resolve. `crimson studio --open` runs a local web editor.
+`crimson mcp` is the local stdio server that [your agent](../README.md#ask-your-agent-for-a-video) starts. It can also apply [motion data](motion.md), change model choices, export a batch and hand the timeline to DaVinci Resolve.
 
 
 ## Budget, shared rules and anchored cues
 
-The project keeps one ledger shared by the desktop editor, Web Studio, the CLI and MCP. Reserve known cost before a provider request, record the submission job ID, and reconcile unresolved work before retrying. Cancellation alone never refunds a reservation.
+The project keeps one ledger shared by the desktop editor, the CLI and MCP. Reserve known cost before a provider request, record the submission job ID, and reconcile unresolved work before retrying. Cancellation alone never refunds a reservation.
 
 ```sh
 crimson budget film set_limit --limit 2

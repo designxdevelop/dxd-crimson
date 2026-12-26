@@ -1,6 +1,6 @@
 # Editing in Motion
 
-Select a clip and open **Motion** in the desktop app, or **Motion & layers** in Web Studio. The preview is silent and SDR. It uses the same compositor as export but may skip preview frames while you drag. For an unmade clip, you can still design graphics over the placeholder.
+Select a clip and open **Motion** in the desktop app. The preview is silent and SDR. It uses the same compositor as export but may skip preview frames while you drag. For an unmade clip, you can still design graphics over the placeholder.
 
 **Apply** saves the session. **Cancel** lets you discard it. One Undo in the desktop editor reverses an applied session. On Windows and Linux use Ctrl for ⌘ and Alt for Option.
 
@@ -52,8 +52,8 @@ Presets replace the tracks they animate. Undo restores the original keys. A shot
 
 ## Import artwork and captions
 
-- **Image** copies a local asset into the project. Web Studio rasterizes to PNG with a maximum long edge of 4096 pixels. The desktop app keeps the original file.
+- **Image** adds a picture already in the project to the composition.
 - **Text → Import SRT or VTT…** accepts files up to 2 MiB with up to 10,000 cues inside the cut. Motion groups them in batches of 1,000 and keeps the original timing. Undo removes the whole import. Expand a group and double-click text on the canvas to edit it. Inline WebVTT timestamps can drive word highlighting.
 - **More → Import Lottie JSON…** converts simple Bodymovin shapes, solids, text and transform keys to editable layers. Curved paths are sampled. Animated artwork can use its first shape or color. Parenting, precompositions, expressions, media assets and 3D effects are unsupported. Check the converted artwork against the source.
 
-Press **?** for shortcuts. The [motion data reference](motion.md) describes the saved properties and timing.
+The [motion data reference](motion.md) describes the saved properties and timing.

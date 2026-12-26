@@ -53,14 +53,14 @@ Each cell names the strongest check completed for that feature. **App** means a 
 | 4K, SDR, PQ, HLG, H.264, HEVC, ProRes and alpha export | Media | Media | Media |
 | Batch export, copy to folder, contact sheets and timeline files | Media | Test | Media |
 | Resolve import, sync and delivery | Double | Test | Double |
-| Web Studio, preview, range requests and media validation | Media | Media | Media |
+| Preview, range requests and media validation | Media | Media | Media |
 | Command line and MCP tools | Media | Test | Package |
 | Model selection, saved settings and provider errors | Double | Test | Double |
 | Setup, progress, checksum rejection and resumed downloads | Test | Test | Package |
 | Updating the running command and MCP server, rejecting invalid updates | Test | Package | Package |
 | Installer and removal | Open | Package | Package |
 
-The checks live in [the build workflow](../.github/workflows/build.yml), [the Mac suite](../ci/mac.py), [the player harness](../ci/player/run.sh) and [tests](../tests). `blood test` covers shared editor state and platform-specific branches. The Motion comparisons use the same [editor cases](../tests/test_motion_parity.js) on all three desktops. Frame tests decode the exported files. Service tests use local stand-ins and synthetic credentials. No live generation is required.
+The checks live in [the build workflow](../.github/workflows/build.yml), [the Mac suite](../ci/mac.py), [the player harness](../ci/player/run.sh) and [tests](../tests). `blood test` covers shared editor state and platform-specific branches. Frame tests decode the exported files. Service tests use local stand-ins and synthetic credentials. No live generation is required.
 
 ## Where systems differ
 

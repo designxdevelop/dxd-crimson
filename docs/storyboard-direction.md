@@ -12,9 +12,9 @@ With one shot selected, **Preview shot** checks that clip and **Render shot** us
 
 **Watch a render on the Mac.** Pause on the shot being made. As Baku finishes groups of frames, the player shows a small copy of the latest picture. Longer Bloodshot glass shots can show the start of each completed section. Single-pass studio jobs hand back the clip at the end. The frame number on the picture follows the render. Press Play or scrub to another shot to see the edit again. These temporary pictures stay on this computer and never enter your take list.
 
-You can start at step 4 with an existing storyboard. The Web Studio toolbar also has **Cinemify…**. To try an actual storyboard response without sending a writing request, [open the Tideline instructions](../examples/direction/README.md#tideline).
+You can start at step 4 with an existing storyboard. The desktop **Ideas** panel also has **Cinemify Storyboard**. To try an actual storyboard response without sending a writing request, [open the Tideline instructions](../examples/direction/README.md#tideline).
 
-## Make a local preview in Web Studio
+## Make a local preview
 
 Open **AI Plan**, enter a brief and enable **Prefer Local 3D**. With duration on **Auto**, “make a two minute brand film” fills in **2:00**. You can edit the time or select a preset.
 
@@ -24,7 +24,7 @@ Open **AI Plan**, enter a brief and enable **Prefer Local 3D**. With duration on
 
 Both preview actions replace the storyboard and open a separate draft MP4. They never buy footage, stills or sound. A blocked shot stops the new plan before it replaces your existing edit. Once a plan is saved, you can retry a failed render with **Preview film** without paying to rewrite it. Turn off **Add a local soundtrack to the preview** to skip the local score. Imported sound stays. Voice and sound suggestions remain editable until you choose to make them.
 
-### Web Studio API
+### Local automation API
 
 Set `X-Crimson-Revision` to the project's `updated_at_ms` on preview requests. To use the selected text provider, send the following body to `POST /api/projects/{id}/provider-preview`.
 
@@ -86,7 +86,7 @@ Uncheck **Apply to this shot** to keep a setup. When an earlier change would aff
 
 Each section carries forward the creative bible, cast, sets and last poses. Crimson checks the new setups before asking for more. If a section fails, the existing edit stays intact. Planning again starts from the beginning and may incur new writing charges. For your own writer, `plan --request` and `plan --response` still exchange a single complete answer for up to two minutes without contacting a provider.
 
-**Local 3D** on the desktop and **Prefer Local 3D** in Web Studio set the same project preference. The writing model you choose for Plan, Cinemify or an optional visual review can be remote and can charge for requests. Whole-board Cinemify uses one writing pass per eight eligible shots, rounded up, with at least one pass for the bible. Later passes inherit the bible, established sets and prior state. Repeating a request can incur another charge. Closing the dialog cannot undo a request already received by a provider.
+**Local 3D** sets the project’s local rendering preference. The writing model you choose for Plan, Cinemify or an optional visual review can be remote and can charge for requests. Whole-board Cinemify uses one writing pass per eight eligible shots, rounded up, with at least one pass for the bible. Later passes inherit the bible, established sets and prior state. Repeating a request can incur another charge. Closing the dialog cannot undo a request already received by a provider.
 
 - By default the writing request contains text and scene data. Attachment paths, key values and the take archive are excluded. Text you put in the brief, shot data and visible titles is part of the request.
 - **Share pictures** or **Share reference images** opts in to up to six reference images per pass, with a 24 MB aggregate limit. **Share 3 frames** is separate and applies to one selected take. These controls send pictures to the named provider.
@@ -121,7 +121,7 @@ To skip the writer, click **+** next to a model. This adds a three-second Baku c
 
 Open **Materials** on a Baku shot. Click the material name to see which objects use each surface, including layers on another material. Select one to change its tint or roughness. Changes on different surfaces stay together until you apply them. **Texture** lists the existing surface, the clip image when available, imported maps and [bundled physical surfaces](baku-scenes.md#use-the-correct-physical-scale). The eight small samples use the same side light so you can compare the grain. A new scan on a tinted surface starts with **Match material tint**. Clear it and use a white tint to see the original colors. Changes to one finish in a [layered material](baku-scenes.md#blend-two-real-finishes) leave the other finishes in place. Check **Keep later shots unchanged** to isolate a change to this angle. **Apply materials** records one undoable edit. Preview the shot to see it. No writing request is needed.
 
-On desktop, choose **Texture → Import texture maps…**. Select a single image or matching files together. For example, select `ash_color.jpg`, `ash_normal.png`, `ash_roughness.jpg` and `ash_height.png`. Import copies the maps into the project in the background. Apply assigns them to a surface. The same maps can be used on other sets, in later shots and in Web Studio. See [texture and displacement controls](baku-scenes.md#textures-and-real-relief) for limits.
+On desktop, choose **Texture → Import texture maps…**. Select a single image or matching files together. For example, select `ash_color.jpg`, `ash_normal.png`, `ash_roughness.jpg` and `ash_height.png`. Import copies the maps into the project in the background. Apply assigns them to a surface. The same maps can be used on other sets and in later shots. See [texture and displacement controls](baku-scenes.md#textures-and-real-relief) for limits.
 
 For a Baku set, import a material once and reference its ID in several shots. Each map is optional. Supply at least one. Use PNG or JPEG images, with OpenGL tangent-space normals. The writer sees names and channel availability. The image files stay with the project.
 
