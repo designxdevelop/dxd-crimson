@@ -103,7 +103,7 @@ foreach ($name in 'Äpfel', 'Birnen') {
   $img.Save("$person\$name.png")
 }
 Send '^i'
-Wait-Dialog 'Add footage, photos or sound'
+Wait-Dialog 'Import media, 3D models or HDR lighting'
 Write-Name $person
 Send '~'
 Start-Sleep 2
