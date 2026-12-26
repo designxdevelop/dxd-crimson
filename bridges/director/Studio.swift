@@ -74,19 +74,27 @@ import FoundationModels
         // A single shape-preserving cubic through all landmarks. Forcing a
         // horizontal tangent at every landmark created false ridges along
         // sloping walls and a visible kink below the lip.
-        let slopes = (0..<4).map { (widths[$0+1] - widths[$0]) / (levels[$0+1] - levels[$0]) }
+        let slopes = widths.indices.dropLast().map { i -> Double in
+            let rise = widths[i + 1] - widths[i]
+            let interval = levels[i + 1] - levels[i]
+            return rise / interval
+        }
         let tangent = widths.indices.map { i -> Double in
-            guard i > 0, i < 4 else { return 0 }
+            guard i > 0, i < slopes.count else { return 0 }
             let a = slopes[i-1], b = slopes[i]
             return a * b > 0 ? 2 * a * b / (a + b) : 0
         }
         var outside = [[Double]]()
         for i in 0..<(widths.count - 1) {
+            let interval = levels[i + 1] - levels[i]
+            let delta = widths[i + 1] - widths[i]
             for j in 0..<6 {
                 let t = Double(j) / 6
-                let interval = levels[i+1] - levels[i]
-                let bridge = t * (1 - t) * interval * ((1 - t) * tangent[i] - t * tangent[i+1])
-                let r = widths[i] + (widths[i+1] - widths[i]) * (t * t * (3 - 2 * t)) + bridge
+                let u = 1.0 - t
+                let bend = u * tangent[i] - t * tangent[i + 1]
+                let bridge = t * u * interval * bend
+                let smooth = t * t * (3.0 - 2.0 * t)
+                let r = widths[i] + delta * smooth + bridge
                 let z = levels[i] + t * interval
                 outside.append([r * scale, z * h])
             }
