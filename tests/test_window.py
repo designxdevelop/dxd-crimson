@@ -141,7 +141,10 @@ def check_agent(win, home):
     run("xdotool", "mousemove", "--window", win.id, "400", "750", "click", "1")
     time.sleep(.4)
     win.look("selected")
-    run("xdotool", "mousemove", "--window", win.id, "1352", "233", "click", "1")
+    # The clip inspector now starts with the 28 px Convert shot row and
+    # the 8 px fields gap above the prompt and its actions.
+    agent_y = 233 + 28 + 8
+    run("xdotool", "mousemove", "--window", win.id, "1352", str(agent_y), "click", "1")
     opened = home / "agent.json"
     until = time.monotonic() + 6
     while not opened.exists() and time.monotonic() < until:
