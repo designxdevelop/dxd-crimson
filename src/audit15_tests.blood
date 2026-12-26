@@ -1,0 +1,97 @@
+namespace dxd_crimson
+
+test "checkpoint restore keeps current spending ledger" {
+    provide { std.sys.Host } {
+        let scratch = "${temp_dir()}/crimson-audit-cp-${std.sys.Process.pid()}-${now_ms()}"
+        std.sys.Fs.create_dir(scratch)?
+        defer { let _ = try std.sys.Fs.remove_tree(scratch) }
+        let root = "$scratch/Crimson"
+        let p = create_project(root, "reel", "Reel", "", "16:9", 24, "", "", false)?
+        p.shots = [Shot { id: "shot-01", name: "Opening", kind: "title_card", duration_ms: 1000, headline: "One" }]
+        p.ledger.limit_cents = .Some(100)
+        let _ = save_project(root, move p)?
+        let _ = save_checkpoint(root, "reel", "Before", "")?
+        let cur = load_project(root, "reel")?
+        cur.ledger.limit_cents = .Some(900)
+        cur.shots[0].headline = "Two"
+        let _ = save_project(root, move cur)?
+        let _ = restore_checkpoint(root, "reel", "Before", [])?
+        let after = load_project(root, "reel")?
+        assert after.shots[0].headline == "One" && after.ledger.limit_cents == .Some(900u64)
+    }
+}
+
+test "edit plans enforce conflicts and refuse stale undo" {
+    provide { std.sys.Host } {
+        let scratch = "${temp_dir()}/crimson-audit-plan-${std.sys.Process.pid()}-${now_ms()}"
+        std.sys.Fs.create_dir(scratch)?
+        defer { let _ = try std.sys.Fs.remove_tree(scratch) }
+        let root = "$scratch/Crimson"
+        let p = create_project(root, "reel", "Reel", "", "16:9", 24, "", "", false)?
+        p.shots = [Shot { id: "shot-01", name: "Opening", kind: "title_card", duration_ms: 2000, approved: true, headline: "One" }]
+        p.story.beats = [Beat { id: "beat-1", title: "Opening", lines: [DialogueLine { id: "line-1", beat_id: "beat-1", speaker: "Rosa", text: "Hello", caption_text: "Hello" }], shot_ids: ["shot-01"] }]
+        p.layers = [std.json.Value.parse(r##"{"id":"story-captions","type":"group","start_ms":0,"duration_ms":2000,"layers":[{"id":"story-caption-line-1","type":"caption","text":"Hello","start_ms":0,"duration_ms":1000}]}"##) ?? .Null]
+        let p = save_project(root, move p)?
+        // Protected shot conflicts block apply.
+        let blocked = plan_from_instruction(p.clone(), "trim shot-01 by 2 frames")?
+        let refused = try { apply_edit_plan(root, p.clone(), blocked, "blocked", false)? }
+        assert refused.is_err()
+        // Cutting a line removes its printed caption and bumps the story revision.
+        let before_rev = p.story.revision
+        let cut_plan = plan_from_instruction(p.clone(), "cut the first line")?
+        let cut = apply_edit_plan(root, p.clone(), cut_plan, "cut-line", false)?
+        let cutp = load_project(root, "reel")?
+        assert cut.applied && cutp.story.revision == before_rev + 1
+        assert cutp.story.beats[0].lines.is_empty()
+        assert !cutp.layers.any(|l| json_text(l, "id") == "story-captions")
+        // Undo refuses after a later edit so it cannot silently erase it.
+        cutp.shots[0].approved = false
+        let cutp = save_project(root, move cutp)?
+        let trim = plan_from_instruction(cutp.clone(), "trim shot-01 by 1 frames")?
+        let trimmed = apply_edit_plan(root, cutp.clone(), trim, "trim-later", false)?
+        let after_trim = load_project(root, "reel")?
+        assert trimmed.applied
+        let stale_ok = try { let _ = undo_edit_plan(root, after_trim, "cut-line")?; true } catch { CrimsonError { .. } => false }
+        assert !stale_ok
+    }
+}
+
+test "relink refuses unverified impostors and job ledgers span timelines" {
+    provide { std.sys.Host } {
+        let scratch = "${temp_dir()}/crimson-audit-port-${std.sys.Process.pid()}-${now_ms()}"
+        std.sys.Fs.create_dir(scratch)?
+        defer { let _ = try std.sys.Fs.remove_tree(scratch) }
+        let root = "$scratch/Crimson"
+        let old = "$scratch/old"
+        let fresh = "$scratch/new"
+        std.sys.Fs.make_dir_all(old)?
+        std.sys.Fs.make_dir_all(fresh)?
+        std.sys.write_text("$old/clip.mov", "same")?
+        let p = create_project(root, "reel", "Reel", "", "16:9", 24, "", "", false)?
+        p.shots = [Shot { id: "shot-01", name: "Clip", kind: "media", video_path: "$old/clip.mov" }]
+        let p = save_project(root, move p)?
+        std.sys.Fs.rename("$old/clip.mov", "$fresh/clip.mov")?
+        let report = relink_media(root, p.clone(), old, fresh, true)?
+        assert report.moved.is_empty() && report.refused.any(|r| r.kind == "unverified") && load_project(root, "reel")?.shots[0].video_path == "$old/clip.mov"
+        // Jobs on a second timeline use the shared project ledger without mismatch.
+        let second = add_timeline(root, p, true, "Short")?
+        let data = std.json.Value.parse("{}") ?? .Null
+        let job = create_job(root, second.id.clone(), data)?
+        assert job.project_id == second.id && list_jobs(root, "reel")?.len() == 1
+    }
+}
+
+test "an invalid short leaves no new timeline behind" {
+    provide { std.sys.Host } {
+        let scratch = "${temp_dir()}/crimson-audit-short-${std.sys.Process.pid()}-${now_ms()}"
+        std.sys.Fs.create_dir(scratch)?
+        defer { let _ = try std.sys.Fs.remove_tree(scratch) }
+        let root = "$scratch/Crimson"
+        let p = create_project(root, "pod", "Pod", "", "16:9", 24, "", "", false)?
+        p.shots = [Shot { id: "shot-01", name: "Talk", kind: "media", video_path: "/talk.mp4", duration_ms: 5000, source_ms: 5000 }]
+        let p = save_project(root, move p)?
+        let before = timelines(root, "pod").len()
+        let bad_ok = try { let _ = make_short(root, "", mut p.clone(), 0, 2000, "Bad", "bogus", false, "")?; true } catch { CrimsonError { .. } => false }
+        assert !bad_ok && timelines(root, "pod").len() == before
+    }
+}

@@ -890,12 +890,22 @@ priv fn ep_apply_one(mut p: Project, step: EditPlanStep, home: str) -> EditPlanS
         let line = p.story.beats[bi].lines[li].clone()
         out.before = std.json.encode(line.clone())
         let _ = p.story.beats[bi].lines.try_remove(li)
+        p.story.beats[bi].status = "revised"
+        p.story.revision += 1
         if !line.audio_clip_id.is_empty() {
             let _ = remove_clip(mut p, line.audio_clip_id.clone())
         }
+        // Remove the line's managed caption and rebuild the remaining story captions.
+        let kept_layers: Vec<std.json.Value> = p.layers.filter(|l| {
+            let id = json_text(l, "id")
+            id != "story-captions" && id != "story-caption-${line.id}" && !id.starts_with("story-caption-")
+        })
+        p.layers = kept_layers
+        let timing = story_compute_timing(p, p.story.clone())
+        story_replace_captions(mut p, timing.lines, compute_timeline(p).total_ms)
         let _ = retime_anchored_cues(mut p)
         out.after = "removed"
-        out.effect = "cut story line '$target' and its sound"
+        out.effect = "cut story line '$target', its sound and its caption"
         return out
     }
 
@@ -1610,6 +1620,9 @@ pub fn apply_edit_plan(root: str, p: Project, plan: EditPlan, key_arg: str, dry_
         summary: enriched.effects.summary.clone(),
     }
     if dry_run { return result }
+    if !enriched.checks.ok {
+        fail crimson_err("plan_conflict", "Plan has blocking conflicts: ${std.text.join(enriched.checks.conflicts.clone(), " ")}")
+    }
     // Snapshot before the single save; if saving fails, remove only this new snapshot.
     if !key.is_empty() {
         let dir = std.path.join(home, "versions/plans")
@@ -1646,9 +1659,17 @@ pub fn undo_edit_plan(root: str, p: Project, key_arg: str) -> PlanUndoResult nee
     let snap = try { std.json.decode<PlanSnapshot>(text)? } catch { std.json.Bad { .. } => fail crimson_err("bad_snapshot", "Plan snapshot for '$key' is damaged.") }
     if snap.project_id != p.id { fail crimson_err("bad_snapshot", "Plan snapshot belongs to '${snap.project_id}', not '${p.id}'.") }
     let before_rev = project_revision(p)
+    // Refuse to erase later edits made after the plan being undone.
+    for r in p.applied_plans {
+        if r.key == key && !r.after_revision.is_empty() && r.after_revision != before_rev {
+            fail crimson_err("stale_undo", "Plan '$key' is not the latest change (expected revision ${r.after_revision}, current $before_rev). Undo later plans first.")
+        }
+    }
     let removed = p.applied_plans.any(|r| r.key == key)
     let restored = snap.project.clone()
     restored.id = p.id.clone()
+    // Preserve append-only spending history across undo.
+    restored.ledger = p.ledger.clone()
     let kept: Vec<PlanReceipt> = []
     for r in p.applied_plans { if r.key != key { kept.push(r.clone()) } }
     restored.applied_plans = kept

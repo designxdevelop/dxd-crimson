@@ -192,7 +192,7 @@ CAST (people, places and things that look the same in every shot of a film):
 RENDERING & ENGINES:
   review FILE                          Check a movie for holds, flashes and audio peaks. Returns timecoded JSON
   preview-film <project_id>  (local motion preview, no provider requests)
-  render <project_id> [--shot ID] [--preview] [--takes N] [--budget DOLLARS] [--dry-run]
+  render <project_id> [--shot ID] [--preview] [--takes N] [--budget DOLLARS] [--aspect RATIO] [--out FILE] [--background] [--dry-run]
                                        --dry-run checks scene data and prints the queue and estimate as JSON without making media.
                                        Without --shot: makes every clip and sound that is missing or out of date, then exports.
                                        Says the price first, and makes nothing if it is above the budget ($2 without one).
@@ -247,7 +247,7 @@ VOICE, MUSIC & SOUND EFFECTS:
   shorts <project_id> highlights|make|reframe|translate|safe ...
   checkpoint <project_id> save NAME|list|show NAME|compare A B|restore NAME [--shots IDS]|delete NAME
   jobs [project_id] [--json] [--follow] | jobs <project_id> pause|resume|cancel|retry ID
-  manifest <project_id> | verify <project_id> | relink <project_id> --from DIR --to DIR [--apply] | publish <project_id> --target DIR | hash <project_id> | media <project_id> | cache <project_id> list|stats|verify|clear
+  manifest <project_id> | verify <project_id> | relink <project_id> --from DIR --to DIR [--apply] | publish <project_id> --target DIR | hash <project_id> | cache <project_id> list|stats|verify|clear
 """
 }
 
@@ -300,6 +300,123 @@ priv fn named(root: str, args: [str]) -> (str, Vec<str>) needs { std.sys.Env, st
     (at, out)
 }
 
+priv fn sh_quote(s: str) -> str {
+    "'${s.replace("'", "'\\''")}'"
+}
+
+priv fn bg_project_ref(args: [str]) -> str {
+    if args.len() < 2 { return "" }
+    let cmd = args[0]
+    if cmd == "edit" && args.len() > 2 && "trim split cut transition fade volume".split(" ").contains(args[1]) { return args[2].clone() }
+    if args[1].starts_with("--") { return "" }
+    args[1].clone()
+}
+
+priv fn is_background_cmd(cmd: str) -> bool {
+    ["render", "assemble", "story", "edit", "graphics", "shorts", "transitions", "resolve", "continuity", "publish"].any(|c| c == cmd)
+}
+
+priv fn start_background_cli(root: str, repo_root: str, args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let project_ref = bg_project_ref(args)
+    if project_ref.is_empty() {
+        std.sys.Stdio.eprintln("crimson error [usage]: --background needs a command with a project.")
+        return 1u8
+    }
+    let found = try { find_video(root, project_ref)? } catch {
+        e => { std.sys.Stdio.eprintln("crimson error [${e.code}]: ${e.message}"); return 1u8 }
+    }
+    let (at, pid) = found
+    let me = std.sys.Process.self_path() ?? ""
+    if me.is_empty() {
+        std.sys.Stdio.eprintln("crimson error [no_self]: Crimson cannot find its own program file.")
+        return 1u8
+    }
+    let key = flag_val(args, "--key", "bg-${args[0]}-${pid}-${now_ms()}")
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("key", key.clone())
+    w.field_str("kind", args[0].clone())
+    w.field_str("target", pid.clone())
+    w.field_str("state", "queued")
+    w.end_object()
+    let data = try { std.json.Value.parse(w.finish())? } catch { std.json.Bad { .. } => return 1u8 }
+    let job = try { create_job(at.clone(), pid.clone(), data)? } catch {
+        e => { std.sys.Stdio.eprintln("crimson error [${e.code}]: ${e.message}"); return 1u8 }
+    }
+    let logs = project_dir(at.clone(), pid.clone()) ?? ""
+    let log_name = if logs.is_empty() { "job-${job.id}.log".clone() } else { std.path.join(logs, "logs/job-${job.id}.log") }
+    let log_parent = std.path.parent(log_name.clone()) ?? ""
+    if !log_parent.is_empty() {
+        let _ = try { std.sys.Fs.make_dir_all(log_parent)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let clean: Vec<str> = []
+    for a in args { if a != "--background" { clean.push(a.clone()) } }
+    let child: Vec<str> = [me.clone(), "_bg", at.clone(), pid.clone(), job.id.clone(), log_name.clone()]
+    for a in clean { child.push(a.clone()) }
+    let cmdline = std.text.join(child.map(|c| sh_quote(c)), " ")
+    let script = if std.os.target() is .Windows {
+        let win_args = std.text.join(child.map(|c| if c.contains(" ") { "\"$c\"" } else { c.clone() }), " ")
+        "start \"\" /B ${win_args} > ${log_name} 2>&1"
+    } else {
+        "nohup ${cmdline} > ${sh_quote(log_name)} 2>&1 & echo $!"
+    }
+    let shell = if std.os.target() is .Windows { "cmd.exe" } else { "/bin/sh" }
+    let cmd = std.sys.command(shell)
+    std.sys.arg(mut cmd, if std.os.target() is .Windows { "/c" } else { "-c" })
+    std.sys.arg(mut cmd, script)
+    let ran: Result<std.sys.Output, std.sys.IoError> = try { .Ok(std.sys.Process.run_status(cmd)?) } catch { e => .Err(e) }
+    match ran {
+        .Err(e) => {
+            let ew = std.json.Writer.new()
+            ew.begin_object()
+            ew.field_bool("force", true)
+            ew.field_str("error", "Could not start background process.")
+            ew.field_str("code", "spawn_failed")
+            ew.field_str("state", "failed")
+            ew.end_object()
+            let failed_data = try { std.json.Value.parse(ew.finish())? } catch { std.json.Bad { .. } => .Null }
+            let _ = try { fail_job(at.clone(), pid.clone(), job.id.clone(), failed_data)?; true } catch { CrimsonError { .. } => false }
+            std.sys.Stdio.eprintln("crimson error [spawn_failed]: $e")
+            return 1u8
+        },
+        .Ok(out) => {
+            if exit_code_of(out.status) != 0 {
+                std.sys.Stdio.eprintln("crimson error [spawn_failed]: Background process could not be started.")
+                return 1u8
+            }
+        },
+    }
+    let _ = repo_root
+    if has_flag(args, "--json") { out_ln(std.json.encode(job)); 0u8 }
+    else { out_ln("Started background job ${job.id} for $pid. Log: $log_name\nFollow: crimson jobs $pid --follow"); 0u8 }
+}
+
+priv fn run_background_child(args: [str]) -> u8 needs { std.sys.Host, ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, Av, Port } {
+    if args.len() < 6 {
+        std.sys.Stdio.eprintln("crimson error [usage]: background worker arguments are incomplete.")
+        return 2u8
+    }
+    let at = args[1].clone()
+    let pid = args[2].clone()
+    let job_id = args[3].clone()
+    let log_name = args[4].clone()
+    let inner: Vec<str> = []
+    for i in 5..args.len() { inner.push(args[i].clone()) }
+    let start_data = std.json.Value.parse("{\"force\":true,\"text\":\"Running in background.\"}") ?? .Null
+    let _ = try { progress_job(at.clone(), pid.clone(), job_id.clone(), start_data)?; true } catch { CrimsonError { .. } => false }
+    let code = run_cli(inner)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("force", true)
+    if code == 0 { w.field_str("result", log_name.clone()); w.field_str("note", "Background command finished.") }
+    else { w.field_str("error", "Background command failed. See $log_name"); w.field_str("code", "background_failed"); w.field_str("state", "failed") }
+    w.end_object()
+    let done_data = try { std.json.Value.parse(w.finish())? } catch { std.json.Bad { .. } => .Null }
+    if code == 0 { let _ = try { finish_job(at.clone(), pid.clone(), job_id.clone(), done_data)?; true } catch { CrimsonError { .. } => false } }
+    else { let _ = try { fail_job(at.clone(), pid.clone(), job_id.clone(), done_data)?; true } catch { CrimsonError { .. } => false } }
+    code
+}
+
 priv fn run_cli(args: [str]) -> u8 needs { std.sys.Host, ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, Av, Port } {
     if !(std.os.target() is .MacOs) {
         // Tell the viewer and the recorder where this copy keeps its tools before starting their threads.
@@ -348,6 +465,9 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Host, ui.WindowHost, ui.deskt
     let repo_root = resolve_repo_root()
     let cmd = args[0]
 
+    if cmd == "_bg" { return run_background_child(args) }
+    if has_flag(args, "--background") && is_background_cmd(cmd) { return start_background_cli(root, repo_root, args) }
+
     if editor {
         let headless_out = flag_val(args, "--headless-render", "")
         if !headless_out.is_empty() {
@@ -362,7 +482,7 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Host, ui.WindowHost, ui.deskt
 
     // 1.5 command surface: each area owns its parser in its own module.
     let local15 = without_workspace(args)
-    if cmd == "story" || cmd == "transitions" || cmd == "graphics" || cmd == "continuity" || cmd == "shorts" || cmd == "checkpoint" || cmd == "checkpoints" || cmd == "jobs" || cmd == "manifest" || cmd == "verify" || cmd == "relink" || cmd == "publish" || cmd == "hash" || cmd == "media" || cmd == "cache" || (cmd == "edit" && local15.len() > 2 && !"trim split cut transition fade volume".split(" ").contains(local15[1])) {
+    if cmd == "story" || cmd == "transitions" || cmd == "graphics" || cmd == "continuity" || cmd == "shorts" || cmd == "checkpoint" || cmd == "checkpoints" || cmd == "jobs" || cmd == "manifest" || cmd == "verify" || cmd == "relink" || cmd == "publish" || cmd == "hash" || cmd == "cache" || (cmd == "edit" && local15.len() > 2 && !"trim split cut transition fade volume".split(" ").contains(local15[1])) {
         if cli15(root, repo_root, local15) is .Some(result) {
             match result {
                 .Ok(text) => {
@@ -860,7 +980,21 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Host, ui.WindowHost, ui.deskt
                             fail crimson_err("render_partial_failure", "One or more shots failed during render-all:\n${r.log}")
                         }
                         if cents > 0 { let _ = finish_paid_order(root, r.project.clone(), order_id, job_id, cents, true, now_ms())? }
-                        "Master: ${r.master_mp4}\nFCPXML: ${r.fcpxml_path}\nEDL: ${r.edl_path}\n\n${r.log}"
+                        let out_path = flag_val(args, "--out", "")
+                        let aspect_flag = flag_val(args, "--aspect", "")
+                        let master = r.master_mp4.clone()
+                        if !aspect_flag.is_empty() {
+                            let delivery = cli_delivery(args, r.project.clone())?
+                            let (delivered, _) = save_versions(root, repo_root, r.project.clone(), [delivery])?
+                            master = delivered.exports.master_mp4.clone()
+                        }
+                        if !out_path.is_empty() {
+                            let parent = std.path.parent(out_path.clone()) ?? ""
+                            if !parent.is_empty() { let _ = try { std.sys.Fs.make_dir_all(parent)?; true } catch { std.sys.IoError { .. } => false } }
+                            let _ = try { std.sys.Fs.copy_file_with(master.clone(), out_path.clone(), std.sys.CopyOptions {})?; true } catch { std.sys.IoError { .. } => false }
+                            master = out_path
+                        }
+                        "Master: $master\nFCPXML: ${r.fcpxml_path}\nEDL: ${r.edl_path}\n\n${r.log}"
                     }
                 }
                 match outcome {

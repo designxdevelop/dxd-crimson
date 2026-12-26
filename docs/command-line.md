@@ -91,8 +91,11 @@ crimson story light animatic --voices temp --score draft
 crimson edit light plan "Give beat four a close-up and cut the second line" > edit.json
 crimson edit light apply edit.json --dry-run
 crimson edit light apply edit.json --key beat4-cut
+crimson render light --aspect 9:16 --out harbor-short.mp4 --background
 crimson jobs light --follow
 ```
+
+Commands that take a project can run with `--background`. They return a job ID immediately, write output to `logs/job-<id>.log` in the project folder, and record progress in the job ledger. `crimson jobs <project> --follow` waits for active jobs and prints the final state. `crimson render` also accepts `--aspect` and `--out` for a delivery copy.
 
 Story commands edit beats and lines (`story <project> beat <id>` / `story <project> line <id|add>`), regenerate only changed unapproved beats and export Fountain, plain text or JSON. `crimson edit <project> ripple|roll|slip|cut-text|replace-line|jl|marker|crossfade|auto-level ...` covers text-based edits, and `crimson transitions` manages saved fades and transitions.
 
@@ -113,7 +116,7 @@ crimson publish light --target /Volumes/Publish
 crimson cache light stats
 ```
 
-Every command prints human text by default and structured JSON with `--json`. `crimson jobs <project>` lists the persistent job ledger, while `--follow` waits for jobs to finish. Export writes `exports/<project>-manifest.json` with SHA-256 checksums, which `crimson verify <project>` checks again.
+Every command prints human text by default and structured JSON with `--json`. `crimson jobs <project>` lists the persistent job ledger, while `--follow` waits for jobs to finish. Export writes `exports/<project>-manifest.json` with SHA-256 checksums, which `crimson verify <project>` checks again (`crimson verify <project> --media` verifies source media hashes instead). Record media hashes with `crimson hash <project>` before moving files so relinking can verify replacements.
 
 ## Budget, shared rules and anchored cues
 
