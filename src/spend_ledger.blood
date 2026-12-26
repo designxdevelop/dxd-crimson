@@ -1,0 +1,474 @@
+namespace dxd_crimson
+
+/// One intent to spend money, from reservation to receipt.
+@derive(std.Json, std.Eq)
+pub struct SpendOrder {
+    pub id: str = "",
+    pub kind: str = "",
+    pub target: str = "",
+    pub amount_cents: u64 = 0,
+    pub known: bool = true,
+    pub state: str = "",
+    pub job_id: str = "",
+    pub idempotency_key: str = "",
+    pub created_ms: u64 = 0,
+    pub updated_ms: u64 = 0,
+    pub actual_cents: u64 = 0,
+    pub receipt_id: str = "",
+    pub note: str = "",
+}
+
+/// Money confirmed as billed by a provider. Receipts are the only money that
+/// stays spent after an order leaves the reserved/submitted/unresolved states.
+@derive(std.Json, std.Eq)
+pub struct SpendReceipt {
+    pub id: str = "",
+    pub order_id: str = "",
+    pub job_id: str = "",
+    pub amount_cents: u64 = 0,
+    pub kind: str = "",
+    pub target: str = "",
+    pub at_ms: u64 = 0,
+    pub note: str = "",
+}
+
+/// Progress for local work, which never spends money and is never blocked by the limit.
+@derive(std.Json, std.Eq)
+pub struct LocalProgress {
+    pub id: str = "",
+    pub shot_id: str = "",
+    pub kind: str = "render",
+    pub state: str = "pending",
+    pub frames_done: u64 = 0,
+    pub frames_total: u64 = 0,
+    pub updated_ms: u64 = 0,
+    pub key: str = "",
+}
+
+@derive(std.Json, std.Eq)
+pub struct SpendRequest {
+    pub kind: str = "",
+    pub target: str = "",
+    pub amount_cents: u64 = 0,
+    pub known: bool = true,
+    pub job_id: str = "",
+    pub idempotency_key: str = "",
+    pub note: str = "",
+}
+
+/// Status is one of "reserved", "waiting", "duplicate", "unknown_price".
+@derive(std.Json, std.Eq)
+pub struct ReserveResult {
+    pub status: str = "",
+    pub order: Option<SpendOrder> = .None,
+    pub message: str = "",
+}
+
+@derive(std.Json, std.Eq)
+pub struct SpendLedger {
+    pub limit_cents: Option<u64> = .None,
+    pub orders: Vec<SpendOrder> = [],
+    pub receipts: Vec<SpendReceipt> = [],
+    pub local: Vec<LocalProgress> = [],
+    pub seq: u64 = 0,
+}
+
+priv fn holds_budget(state: str) -> bool {
+    state == "reserved" || state == "submitted" || state == "unresolved"
+}
+
+/// Receipts plus every order still holding its full reserved amount.
+/// Succeeded orders count through their receipt; waiting, failed and cancelled hold nothing.
+pub fn committed_cents(l: SpendLedger) -> u64 {
+    let total = 0u64
+    for i in 0..l.receipts.len() {
+        total += l.receipts[i].amount_cents
+    }
+    for i in 0..l.orders.len() {
+        if holds_budget(l.orders[i].state) {
+            total += l.orders[i].amount_cents
+        }
+    }
+    total
+}
+
+pub fn remaining_cents(l: SpendLedger) -> Option<u64> {
+    if l.limit_cents is .Some(limit) {
+        let used = committed_cents(l)
+        if used >= limit { .Some(0) } else { .Some(limit - used) }
+    } else {
+        .None
+    }
+}
+
+pub fn find_order(l: SpendLedger, id: str) -> Option<u64> {
+    l.orders.find_index(|o| o.id == id)
+}
+
+pub fn set_limit(mut l: SpendLedger, cents: Option<u64>) {
+    l.limit_cents = cents
+}
+
+pub fn waiting_orders(l: SpendLedger) -> Vec<SpendOrder> {
+    let out: Vec<SpendOrder> = []
+    for i in 0..l.orders.len() {
+        if l.orders[i].state == "waiting" { out.push(l.orders[i].clone()) }
+    }
+    out
+}
+
+pub fn active_orders(l: SpendLedger) -> Vec<SpendOrder> {
+    let out: Vec<SpendOrder> = []
+    for i in 0..l.orders.len() {
+        if holds_budget(l.orders[i].state) { out.push(l.orders[i].clone()) }
+    }
+    out
+}
+
+pub fn reserve_order(mut l: SpendLedger, req: SpendRequest, now_ms: u64) -> ReserveResult {
+    if !req.idempotency_key.is_empty() {
+        let key = req.idempotency_key.clone()
+        for i in 0..l.orders.len() {
+            let state = l.orders[i].state.clone()
+            if l.orders[i].idempotency_key == key && state != "failed" && state != "cancelled" {
+                return ReserveResult {
+                    status: "duplicate",
+                    order: .Some(l.orders[i].clone()),
+                    message: "An order for this key already exists.",
+                }
+            }
+        }
+    }
+    if !req.known {
+        return ReserveResult {
+            status: "unknown_price",
+            order: .None,
+            message: "The price is unknown. No order was reserved or sent.",
+        }
+    }
+    let committed = committed_cents(l)
+    let blocked = if l.limit_cents is .Some(limit) {
+        committed > limit || req.amount_cents > limit - committed
+    } else {
+        false
+    }
+    l.seq += 1
+    let id = "order-${l.seq}"
+    if blocked {
+        let order = SpendOrder {
+            id,
+            kind: req.kind.clone(),
+            target: req.target.clone(),
+            amount_cents: req.amount_cents,
+            known: true,
+            state: "waiting",
+            job_id: req.job_id.clone(),
+            idempotency_key: req.idempotency_key.clone(),
+            created_ms: now_ms,
+            updated_ms: now_ms,
+            note: req.note.clone(),
+        }
+        let saved = order.clone()
+        l.orders.push(move order)
+        ReserveResult {
+            status: "waiting",
+            order: .Some(saved),
+            message: "The budget is full. This order is waiting and holds no money.",
+        }
+    } else {
+        let order = SpendOrder {
+            id,
+            kind: req.kind.clone(),
+            target: req.target.clone(),
+            amount_cents: req.amount_cents,
+            known: true,
+            state: "reserved",
+            job_id: req.job_id.clone(),
+            idempotency_key: req.idempotency_key.clone(),
+            created_ms: now_ms,
+            updated_ms: now_ms,
+            note: req.note.clone(),
+        }
+        let saved = order.clone()
+        l.orders.push(move order)
+        ReserveResult {
+            status: "reserved",
+            order: .Some(saved),
+            message: "",
+        }
+    }
+}
+
+pub fn mark_submitted(mut l: SpendLedger, order_id: str, job_id: str, now_ms: u64) -> bool {
+    let .Some(at) = find_order(l, order_id) else { return false }
+    if l.orders[at].state == "reserved" {
+        l.orders[at].state = "submitted"
+        if !job_id.is_empty() { l.orders[at].job_id = job_id.clone() }
+        l.orders[at].updated_ms = now_ms
+        return true
+    }
+    l.orders[at].state == "submitted" && l.orders[at].job_id == job_id
+}
+
+/// The request may have reached the provider and its result is unknown. Hold the whole amount.
+pub fn mark_unresolved(mut l: SpendLedger, order_id: str, note: str, now_ms: u64) -> bool {
+    let .Some(at) = find_order(l, order_id) else { return false }
+    if l.orders[at].state == "reserved" || l.orders[at].state == "submitted" {
+        l.orders[at].state = "unresolved"
+        l.orders[at].updated_ms = now_ms
+        if !note.is_empty() { l.orders[at].note = note.clone() }
+        return true
+    }
+    false
+}
+
+pub fn record_receipt(mut l: SpendLedger, order_id: str, job_id: str, actual_cents: u64, now_ms: u64, note: str) -> bool {
+    let .Some(at) = find_order(l, order_id) else { return false }
+    let state = l.orders[at].state.clone()
+    if !holds_budget(state) { return false }
+    l.seq += 1
+    let rid = "receipt-${l.seq}"
+    let receipt = SpendReceipt {
+        id: rid.clone(),
+        order_id: l.orders[at].id.clone(),
+        job_id: job_id.clone(),
+        amount_cents: actual_cents,
+        kind: l.orders[at].kind.clone(),
+        target: l.orders[at].target.clone(),
+        at_ms: now_ms,
+        note: note.clone(),
+    }
+    l.receipts.push(move receipt)
+    l.orders[at].state = "succeeded"
+    l.orders[at].actual_cents = actual_cents
+    l.orders[at].receipt_id = rid
+    l.orders[at].updated_ms = now_ms
+    if !job_id.is_empty() { l.orders[at].job_id = job_id.clone() }
+    true
+}
+
+pub fn reconcile_order(mut l: SpendLedger, order_id: str, outcome: str, job_id: str, actual_cents: u64, now_ms: u64, note: str) -> bool {
+    let .Some(at) = find_order(l, order_id) else { return false }
+    let state = l.orders[at].state.clone()
+    if outcome == "succeeded" || outcome == "failed_billed" {
+        return record_receipt(mut l, order_id, job_id, actual_cents, now_ms, note)
+    }
+    if outcome == "confirmed_unbilled" || outcome == "failed_unbilled" {
+        if state == "succeeded" { return false }
+        l.orders[at].state = "failed"
+        l.orders[at].actual_cents = 0
+        l.orders[at].receipt_id = ""
+        l.orders[at].updated_ms = now_ms
+        if !note.is_empty() { l.orders[at].note = note.clone() }
+        return true
+    }
+    if outcome == "cancelled" || outcome == "still_pending" || outcome == "unresolved" {
+        if !holds_budget(state) { return false }
+        l.orders[at].state = "unresolved"
+        l.orders[at].updated_ms = now_ms
+        if !note.is_empty() { l.orders[at].note = note.clone() }
+        return true
+    }
+    false
+}
+
+pub fn start_local(mut l: SpendLedger, shot_id: str, key: str, kind: str, frames_total: u64, now_ms: u64) -> str {
+    l.seq += 1
+    let id = "local-${l.seq}"
+    l.local.push(LocalProgress {
+        id: id.clone(),
+        shot_id: shot_id.clone(),
+        kind: kind.clone(),
+        state: "running",
+        frames_done: 0,
+        frames_total,
+        updated_ms: now_ms,
+        key: key.clone(),
+    })
+    id
+}
+
+pub fn advance_local(mut l: SpendLedger, id: str, frames_done: u64, now_ms: u64) {
+    let .Some(at) = l.local.find_index(|p| p.id == id) else { return }
+    if l.local[at].state == "done" || l.local[at].state == "failed" { return }
+    let done = if l.local[at].frames_total > 0 && frames_done > l.local[at].frames_total {
+        l.local[at].frames_total
+    } else {
+        frames_done
+    }
+    l.local[at].state = "running"
+    l.local[at].frames_done = done
+    l.local[at].updated_ms = now_ms
+}
+
+pub fn finish_local(mut l: SpendLedger, id: str, ok: bool, now_ms: u64) {
+    let .Some(at) = l.local.find_index(|p| p.id == id) else { return }
+    l.local[at].state = if ok { "done" } else { "failed" }
+    if ok && l.local[at].frames_total > 0 { l.local[at].frames_done = l.local[at].frames_total }
+    l.local[at].updated_ms = now_ms
+}
+
+pub fn retry_waiting(mut l: SpendLedger, order_id: str, now_ms: u64) -> ReserveResult {
+    let .Some(at) = find_order(l, order_id) else {
+        return ReserveResult { status: "duplicate", order: .None, message: "No such order." }
+    }
+    let state = l.orders[at].state.clone()
+    if state != "waiting" {
+        return ReserveResult { status: "duplicate", order: .Some(l.orders[at].clone()), message: "The order is not waiting." }
+    }
+    let key = l.orders[at].idempotency_key.clone()
+    if !key.is_empty() {
+        for i in 0..l.orders.len() {
+            if i != at && l.orders[i].idempotency_key == key {
+                let other = l.orders[i].state.clone()
+                if other != "failed" && other != "cancelled" {
+                    return ReserveResult {
+                        status: "duplicate",
+                        order: .Some(l.orders[i].clone()),
+                        message: "An order for this key already exists.",
+                    }
+                }
+            }
+        }
+    }
+    let committed = committed_cents(l)
+    let blocked = if l.limit_cents is .Some(limit) {
+        committed > limit || l.orders[at].amount_cents > limit - committed
+    } else {
+        false
+    }
+    if blocked {
+        l.orders[at].updated_ms = now_ms
+        return ReserveResult {
+            status: "waiting",
+            order: .Some(l.orders[at].clone()),
+            message: "The budget is still full. This order stays waiting and holds no money.",
+        }
+    }
+    l.orders[at].state = "reserved"
+    l.orders[at].updated_ms = now_ms
+    ReserveResult {
+        status: "reserved",
+        order: .Some(l.orders[at].clone()),
+        message: "",
+    }
+}
+
+test "two dollar cap holds unresolved work and waits without duplicating keys" {
+    let l = SpendLedger { limit_cents: .Some(200u64) }
+    let first = reserve_order(mut l, SpendRequest { kind: "image", target: "shot-01", amount_cents: 140, idempotency_key: "shot-01-image" }, 1000)
+    assert first.status == "reserved"
+    let .Some(order_a) = first.order else { assert false; return }
+    assert order_a.id == "order-1" && order_a.amount_cents == 140 && order_a.state == "reserved"
+    assert mark_submitted(mut l, order_a.id, "job-a", 1100)
+    assert mark_unresolved(mut l, order_a.id, "restart during submission", 1200)
+    assert committed_cents(l) == 140 && remaining_cents(l) == .Some(60)
+    let second = reserve_order(mut l, SpendRequest { kind: "image", target: "shot-02", amount_cents: 70, idempotency_key: "shot-02-image" }, 1300)
+    assert second.status == "waiting"
+    let .Some(order_b) = second.order else { assert false; return }
+    assert order_b.id == "order-2" && order_b.state == "waiting"
+    assert committed_cents(l) == 140 && remaining_cents(l) == .Some(60)
+    assert waiting_orders(l).len() == 1 && active_orders(l).len() == 1
+    let before = l.orders.len()
+    let again = reserve_order(mut l, SpendRequest { kind: "image", target: "shot-02", amount_cents: 70, idempotency_key: "shot-02-image" }, 1400)
+    assert again.status == "duplicate"
+    let .Some(dup) = again.order else { assert false; return }
+    assert dup.id == order_b.id && l.orders.len() == before
+    assert find_order(l, order_a.id) == .Some(0) && find_order(l, "order-999").is_none()
+}
+
+test "reconcile succeeded records one receipt idempotently" {
+    let l = SpendLedger { limit_cents: .Some(200u64) }
+    let made = reserve_order(mut l, SpendRequest { kind: "image", target: "shot-01", amount_cents: 100, idempotency_key: "img-1" }, 100)
+    let .Some(order) = made.order else { assert false; return }
+    assert mark_submitted(mut l, order.id, "job-1", 120)
+    assert reconcile_order(mut l, order.id, "succeeded", "job-1", 80, 200, "billed")
+    assert l.receipts.len() == 1 && l.receipts[0].id == "receipt-2" && l.receipts[0].amount_cents == 80
+    assert l.receipts[0].job_id == "job-1" && l.receipts[0].order_id == order.id
+    assert l.orders[0].state == "succeeded" && l.orders[0].actual_cents == 80 && l.orders[0].receipt_id == l.receipts[0].id
+    assert committed_cents(l) == 80 && remaining_cents(l) == .Some(120)
+    assert !reconcile_order(mut l, order.id, "succeeded", "job-1", 80, 250, "again")
+    assert !record_receipt(mut l, order.id, "job-1", 80, 260, "again")
+    assert l.receipts.len() == 1 && committed_cents(l) == 80
+}
+
+test "cancelled never infers a refund unless unbilled is confirmed" {
+    let l = SpendLedger { limit_cents: .Some(200u64) }
+    let made = reserve_order(mut l, SpendRequest { kind: "video", target: "shot-01", amount_cents: 150, idempotency_key: "vid-1" }, 1000)
+    let .Some(order) = made.order else { assert false; return }
+    assert mark_submitted(mut l, order.id, "job-v", 1010)
+    assert reconcile_order(mut l, order.id, "cancelled", "job-v", 0, 1020, "ambiguous")
+    assert l.orders[0].state == "unresolved" && committed_cents(l) == 150 && l.receipts.is_empty()
+    assert reconcile_order(mut l, order.id, "still_pending", "job-v", 0, 1030, "still unclear")
+    assert l.orders[0].state == "unresolved" && committed_cents(l) == 150 && l.receipts.is_empty()
+    assert reconcile_order(mut l, order.id, "confirmed_unbilled", "job-v", 0, 1040, "provider confirms no charge")
+    assert l.orders[0].state == "failed" && l.orders[0].actual_cents == 0 && l.receipts.is_empty()
+    assert committed_cents(l) == 0 && remaining_cents(l) == .Some(200)
+    assert !reconcile_order(mut l, order.id, "bogus_outcome", "job-v", 0, 1050, "")
+}
+
+test "unknown price is rejected without creating or sending an order" {
+    let l = SpendLedger { limit_cents: .Some(200u64) }
+    let res = reserve_order(mut l, SpendRequest { kind: "effect", target: "shot-01", amount_cents: 50, known: false, idempotency_key: "fx-1" }, 1000)
+    assert res.status == "unknown_price" && res.order.is_none()
+    assert l.orders.is_empty() && l.receipts.is_empty() && committed_cents(l) == 0
+    assert remaining_cents(l) == .Some(200)
+}
+
+test "local progress advances while the budget is exhausted" {
+    let l = SpendLedger { limit_cents: .Some(100u64) }
+    let made = reserve_order(mut l, SpendRequest { kind: "image", target: "shot-01", amount_cents: 100, idempotency_key: "img-cap" }, 1000)
+    assert made.status == "reserved"
+    assert committed_cents(l) == 100 && remaining_cents(l) == .Some(0)
+    let id = start_local(mut l, "shot-01", "render-key", "render", 10, 2000)
+    assert l.local.len() == 1 && l.local[0].id == id && l.local[0].state == "running"
+    advance_local(mut l, id, 4, 2100)
+    assert l.local[0].frames_done == 4 && l.local[0].state == "running" && committed_cents(l) == 100
+    advance_local(mut l, id, 9, 2200)
+    finish_local(mut l, id, true, 2300)
+    assert l.local[0].frames_done == 10 && l.local[0].state == "done" && l.local[0].updated_ms == 2300
+    assert committed_cents(l) == 100
+}
+
+test "waiting order promotes after reconciliation releases funds" {
+    let l = SpendLedger { limit_cents: .Some(200u64) }
+    let first = reserve_order(mut l, SpendRequest { kind: "image", target: "shot-01", amount_cents: 140, idempotency_key: "a" }, 1000)
+    let .Some(order_a) = first.order else { assert false; return }
+    assert mark_submitted(mut l, order_a.id, "job-a", 1010)
+    let second = reserve_order(mut l, SpendRequest { kind: "voice", target: "shot-02", amount_cents: 70, idempotency_key: "b" }, 1020)
+    let .Some(order_b) = second.order else { assert false; return }
+    assert second.status == "waiting" && order_b.state == "waiting"
+    let still = retry_waiting(mut l, order_b.id, 1030)
+    assert still.status == "waiting" && committed_cents(l) == 140
+    assert reconcile_order(mut l, order_a.id, "confirmed_unbilled", "job-a", 0, 1040, "not billed")
+    assert committed_cents(l) == 0
+    let promoted = retry_waiting(mut l, order_b.id, 1050)
+    assert promoted.status == "reserved"
+    let .Some(order_b2) = promoted.order else { assert false; return }
+    assert order_b2.id == order_b.id && order_b2.state == "reserved" && order_b2.updated_ms == 1050
+    assert committed_cents(l) == 70 && remaining_cents(l) == .Some(130)
+    assert waiting_orders(l).is_empty()
+    set_limit(mut l, .None)
+    assert remaining_cents(l).is_none()
+}
+
+test "failed billed records actual receipt and unbilled releases hold" {
+    let l = SpendLedger { limit_cents: .Some(300u64) }
+    let one = reserve_order(mut l, SpendRequest { kind: "video", target: "shot-01", amount_cents: 120, idempotency_key: "v1" }, 10)
+    let .Some(a) = one.order else { assert false; return }
+    assert reconcile_order(mut l, a.id, "failed_billed", "job-x", 45, 20, "partially billed")
+    assert l.orders[0].state == "succeeded" && l.receipts.len() == 1 && l.receipts[0].amount_cents == 45
+    assert committed_cents(l) == 45
+    let two = reserve_order(mut l, SpendRequest { kind: "video", target: "shot-02", amount_cents: 100, idempotency_key: "v2" }, 30)
+    let .Some(b) = two.order else { assert false; return }
+    assert reconcile_order(mut l, b.id, "failed_unbilled", "job-y", 100, 40, "not billed")
+    assert l.orders[1].state == "failed" && l.orders[1].actual_cents == 0 && l.receipts.len() == 1
+    assert committed_cents(l) == 45 && remaining_cents(l) == .Some(255)
+    let three = reserve_order(mut l, SpendRequest { kind: "voice", target: "shot-03", amount_cents: 20, idempotency_key: "v3" }, 50)
+    let .Some(c) = three.order else { assert false; return }
+    assert mark_submitted(mut l, c.id, "job-z", 60)
+    assert mark_submitted(mut l, c.id, "job-z", 70)
+    assert !mark_submitted(mut l, c.id, "other-job", 80)
+    assert !mark_submitted(mut l, a.id, "job-x", 90)
+    assert !mark_unresolved(mut l, a.id, "late", 100)
+}

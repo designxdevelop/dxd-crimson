@@ -1,0 +1,170 @@
+namespace dxd_crimson
+
+priv fn toggle_shader(mut s: Studio) {
+    s.writing = .None
+    if s.board.shader_open { s.board.shader_open = false; return }
+    s.board.shader_open = true
+    s.board.optics = LensEdit {}
+    s.board.materials = MaterialEdit {}
+    s.board.shader_error = ""
+    s.board.shader_preview = .None
+}
+
+priv fn shader_request_from(s: Studio) -> ShaderRequest {
+    let objects: Vec<str> = []
+    for part in s.board.shader_objects.split(",") {
+        let clean = part.trim().clone()
+        if !clean.is_empty() { objects.push(clean) }
+    }
+    ShaderRequest {
+        shot: s.sel.clone(),
+        objects,
+        material: s.board.shader_material.trim().clone(),
+        brief: s.board.shader_brief.trim().clone(),
+        graph: .Null,
+        scope: if s.board.shader_scope_all { "all" } else { "here" },
+        only_here: !s.board.shader_scope_all,
+        accept_approximation: s.board.shader_accept,
+        fork: s.board.shader_fork,
+        use_revision: s.board.shader_use.trim().clone(),
+        preview: false,
+        ..ShaderRequest {}
+    }
+}
+
+priv fn preview_shader(mut s: Studio) needs { std.sys.Clock } {
+    let req = shader_request_from(s)
+    req.preview = true
+    let result: Result<(Project, ShaderResult), CrimsonError> = try { apply_shader_rule(s.p, req, now_ms())? }
+    match move result {
+        .Err(e) => {
+            s.board.shader_error = e.message.clone()
+            s.board.shader_preview = .None
+            say(mut s, e.message, true)
+        },
+        .Ok(pair) => {
+            let (_, out) = pair
+            s.board.shader_error = ""
+            s.board.shader_preview = .Some(out.clone())
+            say(mut s, out.message, false)
+        },
+    }
+}
+
+priv fn apply_shader(mut s: Studio) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if s.locked() { return }
+    let req = shader_request_from(s)
+    let result: Result<(Project, ShaderResult), CrimsonError> = try {
+        let (next, out) = apply_shader_rule(s.p, req, now_ms())?
+        if out.changed { preflight_setup_change(s.repo_root, s.p, next)? }
+        (next, out)
+    }
+    match move result {
+        .Err(e) => {
+            s.board.shader_error = e.message.clone()
+            say(mut s, e.message, true)
+        },
+        .Ok(pair) => {
+            let (next, out) = pair
+            if out.changed {
+                take_board(mut s, move next)
+                s.board.shader_use = ""
+            }
+            s.board.shader_error = ""
+            s.board.shader_preview = .Some(out.clone())
+            say(mut s, out.message, false)
+        },
+    }
+}
+
+priv fn use_shader_revision(mut s: Studio, at: u64) needs { std.sys.Clock } {
+    if at >= s.p.shaders.len() { return }
+    s.board.shader_use = s.p.shaders[at].id.clone()
+    s.board.shader_error = ""
+    s.board.shader_preview = .None
+    preview_shader(mut s)
+}
+
+priv fn shader_number(v: f64) -> str {
+    let rounded = std.f64.round(v * 1000.0) / 1000.0
+    "$rounded"
+}
+
+priv fn shader_panel(s: Studio, mut v: ui.View<StudioMsg>, sh: Shot) {
+    v.col("shader_panel", ui.Box { gap: 8.0 }) { mut v =>
+        board_info(mut v, "shader_help", "Preview a surface rule before applying it. A saved rule can be reused.", false)
+        prompt_box(s, mut v, .ShaderBrief, 92.0)
+        line_field(s, mut v, "shader_objects", "lip, tooth or lantern#2", .ShaderObjects, s.board.shader_objects, .Fill)
+        line_field(s, mut v, "shader_material", "Existing material or leave blank", .ShaderMaterial, s.board.shader_material, .Fill)
+        board_toggle(mut v, "shader_scope_all", "Change shared set (every use)", s.board.shader_scope_all, StudioMsg.Board(.ShaderScopeAll))
+        board_toggle(mut v, "shader_accept", "Allow timed approximation", s.board.shader_accept, StudioMsg.Board(.ShaderAccept))
+        board_toggle(mut v, "shader_fork", "Fork for this shot", s.board.shader_fork, StudioMsg.Board(.ShaderFork))
+        v.grid("shader_actions", ui.Box { gap: 6.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+            btn(mut v, "shader_preview", "", "Preview surface", Face { wide: true, h: 32.0 }, StudioMsg.Board(.ShaderPreview))
+            btn(mut v, "shader_apply", "", "Apply surface", Face { tone: .Main, wide: true, h: 32.0, off: s.locked() }, StudioMsg.Board(.ShaderApply))
+        }
+        v.grid("shader_history", ui.Box { gap: 6.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+            btn(mut v, "shader_undo", "", "Undo", Face { wide: true, h: 30.0 }, StudioMsg.Board(.ShaderUndo))
+            btn(mut v, "shader_redo", "", "Redo", Face { wide: true, h: 30.0 }, StudioMsg.Board(.ShaderRedo))
+        }
+        if !s.board.shader_error.is_empty() { board_info(mut v, "shader_error", s.board.shader_error, true) }
+        if !sh.shader_bindings.is_empty() {
+            label(mut v, "shader_bindings_label", "Current surface rules")
+            for i in 0..sh.shader_bindings.len() {
+                let b = sh.shader_bindings[i]
+                let name = ""
+                if s.p.shaders.find_index(|r| r.id == b.revision) is .Some(rix) { name = s.p.shaders[rix].name.clone() }
+                let rev = if name.is_empty() { b.revision.clone() } else { "${b.revision} · $name" }
+                let targets = if b.targets.is_empty() { "studio" } else { std.text.join(b.targets, ", ") }
+                let scope = if b.scope.is_empty() { "here" } else { b.scope.clone() }
+                board_info(mut v, "shader_binding_$i", "$rev · ${b.material} · $targets · $scope", false)
+            }
+        }
+        if !s.p.shaders.is_empty() {
+            label(mut v, "shader_saved_label", "Saved rules")
+            for i in 0..s.p.shaders.len() {
+                let rev = s.p.shaders[i]
+                let on = s.board.shader_use == rev.id
+                v.row("shader_saved_$i", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                    v.col("shader_saved_info_$i", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+                        one_line(mut v, "shader_saved_name", "${rev.id} · ${rev.name} v${rev.version}", 12.5, ui.FACE_MEDIUM, TEXT)
+                        if !rev.intent.is_empty() { one_line(mut v, "shader_saved_intent", clipped(rev.intent.clone(), 70), 11.5, ui.FACE_REGULAR, MUTED) }
+                    }
+                    btn(mut v, "shader_use", if on { "checkmark" } else { "" }, "Use", Face { tone: .Quiet, h: 28.0 }, StudioMsg.Board(.ShaderUse(i)))
+                }
+            }
+        } else {
+            board_info(mut v, "shader_saved_empty", "No saved surface rules yet.", false)
+        }
+        if s.board.shader_preview is .Some(r) {
+            v.col("shader_result", ui.Box { gap: 4.0 }) { mut v =>
+                let status = if r.support.status.is_empty() { "exact" } else { r.support.status.clone() }
+                let ink = if status == "missing" || status == "approximation" { WARN } else { TEXT }
+                v.row("shader_support_row", ui.Box { h: pt(24.0), gap: 6.0, align: .Center }) { mut v =>
+                    label(mut v, "shader_support_label", "Support")
+                    txt(mut v, "shader_status", status.clone(), 12.5, ui.FACE_SEMIBOLD, ink)
+                }
+                if !r.message.is_empty() { para(mut v, "shader_message", r.message, 12.5, ui.FACE_REGULAR, if status == "missing" { WARN } else { MUTED }, false) }
+                for i in 0..r.limitations.len() { para(mut v, "shader_limit_$i", r.limitations[i], 12.0, ui.FACE_REGULAR, WARN, false) }
+                let targets = if r.targets.is_empty() { "none" } else { std.text.join(r.targets, ", ") }
+                let affected = if r.affected_shots.is_empty() { "none" } else { std.text.join(r.affected_shots, ", ") }
+                let unchanged = if r.preview.unchanged_shots.is_empty() { "none" } else { std.text.join(r.preview.unchanged_shots, ", ") }
+                board_info(mut v, "shader_targets", "Targets · $targets", false)
+                board_info(mut v, "shader_affected", "Affected shots · $affected", false)
+                board_info(mut v, "shader_unchanged", "Unchanged shots · $unchanged", false)
+                if !r.controls.is_empty() {
+                    label(mut v, "shader_controls_label", "Controls")
+                    for i in 0..r.controls.len() {
+                        let c = r.controls[i]
+                        let unit = if c.unit.is_empty() { "" } else { " ${c.unit}" }
+                        v.row("shader_control_$i", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                            label(mut v, "shader_control_label", c.label)
+                            v.space()
+                            txt(mut v, "shader_control_value", "${shader_number(c.value)}$unit", 12.5, ui.FACE_REGULAR, TEXT)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

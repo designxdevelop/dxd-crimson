@@ -75,3 +75,30 @@ The goal is to build new, reusable shaders by describing rules in ordinary langu
 5. **Keep the result editable.** Save a named material revision and its dependencies. Reuse it by reference or fork it for one shot. Undo restores the previous bindings and take. Changing one control invalidates only the affected previews.
 
 **First acceptance check.** Ask for the printed tide, then say “Raise the orange line by ten centimetres and leave the ink alone.” Both ends of the gradient move by 0.10 m. The ink pattern, geometry, timing, camera and next shot stay identical. Reopen the project, undo once and check the original height.
+
+
+## Using the 1.3 rule compiler
+
+The proposed workflow is available as one typed operation on Baku and Bloodshot shots. It stores a versioned graph of typed operations and controls, compiles to native material controls, reports exact support, a visible approximation or a missing operation, and never runs code or starts a paid order.
+
+```sh
+# Apply the printed tide to the two foreground rocks in the wide shot only.
+crimson shader tideline shot-01 \
+  --brief "In the wide shot, make just those two rocks look screen-printed. Three broad tones of charcoal and warm paper. Below the high-water mark, print turns persimmon. Keep the sea photographic." \
+  --objects lip,tooth --only-here
+
+# Change one control in ordinary language. Both gradient ends move 0.10 m; ink, geometry, camera, timing and shot-02 stay identical.
+crimson shader tideline shot-01 \
+  --brief "Raise the orange line by ten centimetres and leave the ink alone."
+
+# Reopen a project, undo or redo, and inspect saved revisions and bindings.
+crimson shader tideline undo
+crimson shader tideline redo
+crimson shader tideline list shot-01
+```
+
+Use `--preview` to compile and inspect the patch, affected shots, controls, capability report and render-key changes without saving. Use `--graph FILE` for a direct rule graph, `--use REVISION` to reuse a named material on another shot, and `--fork` to make a one-shot derivative that keeps the shared revision intact. Use `--set ink_breakup=0.3` to change controls numerically. On an imported model, target one finish slot as `lantern#2`; the other slots keep their materials.
+
+A request that needs a lamp-driven mask is reported as an approximation with its exact limitation before anything is applied. Add `--accept-approximation` only after reviewing it. A missing operation is refused. Geometry, camera, timing, lights, sibling users of a shared material and later visits stay untouched; the next shot keeps its resolved scene. Every change is one undo step, persists across reopening, and invalidates only the affected shot previews.
+
+The shared Web Studio API is `GET/POST /api/projects/{id}/shots/{shot_id}/shader`, with `POST /api/projects/{id}/shader` for undo, redo and listing. MCP exposes the same operations as `crimson_shader`.

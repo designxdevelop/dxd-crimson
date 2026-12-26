@@ -1,0 +1,544 @@
+namespace dxd_crimson
+
+/// The slice of a project restored by a surface-rule undo or redo.
+@derive(std.Json, std.Eq)
+pub struct ShaderSnapshot {
+    pub label: str = "",
+    pub shots: Vec<Shot> = [],
+    pub worlds: Vec<SceneWorld> = [],
+    pub shaders: Vec<ShaderRevision> = [],
+}
+
+@derive(std.Json, std.Eq)
+pub struct ShaderRequest {
+    pub shot: str = "",
+    pub objects: Vec<str> = [],
+    pub material: str = "",
+    pub brief: str = "",
+    pub graph: std.json.Value = .Null,
+    pub scope: str = "here",
+    pub only_here: bool = false,
+    pub accept_approximation: bool = false,
+    pub fork: bool = false,
+    pub use_revision: str = "",
+    pub revision_id: str = "",
+    pub name: str = "",
+    pub controls: Vec<ShaderControl> = [],
+    pub shots: Vec<str> = [],
+    pub preview: bool = false,
+    /// Internal: update an existing binding when replaying a shared revision change.
+    @std.Json(omit_empty: true)
+    pub edit_binding: Option<u64> = .None,
+}
+
+@derive(std.Json, std.Eq)
+pub struct ShaderPreview {
+    pub shot: str = "",
+    pub targets: Vec<str> = [],
+    pub material: str = "",
+    pub before_key: str = "",
+    pub after_key: str = "",
+    pub affected_shots: Vec<str> = [],
+    pub unchanged_shots: Vec<str> = [],
+    pub patch: std.json.Value = .Null,
+}
+
+@derive(std.Json, std.Eq)
+pub struct ShaderResult {
+    pub action: str = "apply",
+    pub shot: str = "",
+    pub revision: str = "",
+    pub material: str = "",
+    pub name: str = "",
+    pub version: u64 = 0,
+    pub intent: str = "",
+    pub targets: Vec<str> = [],
+    pub affected_shots: Vec<str> = [],
+    pub controls: Vec<ShaderControl> = [],
+    pub support: ShaderSupport = ShaderSupport {},
+    pub limitations: Vec<str> = [],
+    pub bindings: Vec<ShaderBinding> = [],
+    pub revisions: Vec<ShaderRevision> = [],
+    pub patch: std.json.Value = .Null,
+    pub preview: ShaderPreview = ShaderPreview {},
+    pub changed: bool = false,
+    pub message: str = "",
+    pub history_undo: u64 = 0,
+    pub history_redo: u64 = 0,
+}
+
+
+@derive(std.Json)
+pub struct ShaderEnvelope {
+    pub result: ShaderResult,
+    pub project: Project,
+    pub timeline: TimelineSummary,
+}
+
+pub fn shader_envelope(result: ShaderResult, p: Project) -> ShaderEnvelope {
+    ShaderEnvelope { result: result.clone(), timeline: compute_timeline(p.clone()), project: p.clone() }
+}
+
+pub fn shader_state(p: Project, shot_id: str) -> ShaderResult {
+    let bindings: Vec<ShaderBinding> = []
+    if find_shot_index(p, shot_id) is .Some(ix) { bindings.append_cloned(p.shots[ix].shader_bindings) }
+    ShaderResult {
+        action: "read", shot: shot_id.clone(), bindings, revisions: p.shaders.clone(),
+        changed: false, history_undo: p.shader_undo.len(), history_redo: p.shader_redo.len(),
+    }
+}
+
+pub fn shader_undo(mut p: Project) -> bool {
+    let .Some(snap) = p.shader_undo.try_pop() else { return false }
+    p.shader_redo.push(ShaderSnapshot { label: snap.label.clone(), shots: p.shots.clone(), worlds: p.worlds.clone(), shaders: p.shaders.clone() })
+    p.shots = snap.shots
+    p.worlds = snap.worlds
+    p.shaders = snap.shaders
+    true
+}
+
+pub fn shader_redo(mut p: Project) -> bool {
+    let .Some(snap) = p.shader_redo.try_pop() else { return false }
+    p.shader_undo.push(ShaderSnapshot { label: snap.label.clone(), shots: p.shots.clone(), worlds: p.worlds.clone(), shaders: p.shaders.clone() })
+    p.shots = snap.shots
+    p.worlds = snap.worlds
+    p.shaders = snap.shaders
+    true
+}
+
+priv fn shader_snapshot(p: Project, label: str) -> ShaderSnapshot {
+    ShaderSnapshot { label: label.clone(), shots: p.shots.clone(), worlds: p.worlds.clone(), shaders: p.shaders.clone() }
+}
+
+priv fn revision_base_id(id: str) -> str {
+    let at: Option<u64> = .None
+    let i = 0u64
+    while i + 2 < id.len() {
+        if id.byte(i) == 45u8 && id.byte(i + 1) == 118u8 {
+            let tail = id[i + 2..id.len()].clone()
+            let ok = !tail.is_empty()
+            for j in 0..tail.len() {
+                let b = tail.byte(j)
+                if b < 48u8 || b > 57u8 { ok = false }
+            }
+            if ok { at = .Some(i) }
+        }
+        i += 1
+    }
+    if at is .Some(pos) { id[0..pos].clone() } else { id.clone() }
+}
+
+priv fn new_revision_id(p: Project, base: str) -> str {
+    let candidate = if base.is_empty() { "rule-01" } else { base.clone() }
+    if p.shaders.find_index(|r| r.id == candidate).is_none() { return candidate }
+    let n = 2u64
+    while p.shaders.any(|r| r.id == "${candidate}-v$n") { n += 1 }
+    "${candidate}-v$n"
+}
+
+priv fn shader_mat_id_ok(id: str) -> bool {
+    if id.is_empty() || id.len() > 60 || id == "." || id.contains("..") { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let letter = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        let digit = b >= 48u8 && b <= 57u8
+        if !letter && !digit && b != 95u8 && b != 45u8 && b != 46u8 { return false }
+    }
+    true
+}
+
+priv fn material_in_scene(scene: std.json.Value, id: str) -> bool {
+    if scene.get_view("materials") is .Some(list) && list is .List { items } {
+        for i in 0..items.len() { if json_text(items[i], "id") == id { return true } }
+    }
+    false
+}
+
+priv fn unique_material_id(scene: std.json.Value, base: str) -> str {
+    let root = if shader_mat_id_ok(base) { base.clone() } else { "surface-rule" }
+    if !material_in_scene(scene, root) { return root }
+    let n = 2u64
+    while material_in_scene(scene, "${root}-$n") { n += 1 }
+    "${root}-$n"
+}
+
+priv fn shader_object(scene: std.json.Value, id: str) -> Option<std.json.Value> {
+    if scene.get_view("objects") is .Some(list) && list is .List { items } {
+        for i in 0..items.len() {
+            if json_text(items[i], "id") == id { return .Some(items[i].clone()) }
+        }
+    }
+    .None
+}
+
+priv fn parse_target_ref(raw: str) -> (str, Option<u64>) fails { CrimsonError } {
+    let at: Option<u64> = .None
+    let i = 0u64
+    while i < raw.len() {
+        if raw.byte(i) == 35u8 { at = .Some(i) }
+        i += 1
+    }
+    if at is .Some(pos) {
+        let id = raw[0..pos].trim().clone()
+        let tail = raw[pos + 1..raw.len()].trim().clone()
+        let slot = try { std.num.parse_u64(tail)? } catch { std.Malformed { .. } => fail crimson_err("bad_shader", "Use object#slot with a whole slot number."), std.Overflow { .. } => fail crimson_err("bad_shader", "Use object#slot with a whole slot number.") }
+        return (id, .Some(slot))
+    }
+    (raw.trim().clone(), .None)
+}
+
+priv fn json_slot_finishes(object: std.json.Value, slot: u64, material: str) -> std.json.Value {
+    let items: Vec<std.json.Value> = []
+    let found = false
+    if object.get_view("finishes") is .Some(list) && list is .List { items: old } {
+        for i in 0..old.len() {
+            let entry = old[i].clone()
+            if scene_field(entry, "slot").as_u64() == .Some(slot) {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_u64("slot", slot)
+                w.field_str("material", material)
+                w.end_object()
+                items.push(std.json.Value.parse(w.finish()) ?? .Null)
+                found = true
+            } else { items.push(entry) }
+        }
+    }
+    if !found {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_u64("slot", slot)
+        w.field_str("material", material)
+        w.end_object()
+        items.push(std.json.Value.parse(w.finish()) ?? .Null)
+    }
+    let parts: Vec<str> = []
+    for item in items { parts.push(item.encode()) }
+    std.json.Value.parse("[${std.text.join(parts, ",")}]") ?? .Null
+}
+
+priv fn build_delta(material: std.json.Value, object_patches: Vec<std.json.Value>, replace_material: bool) -> std.json.Value {
+    let mat = material.clone()
+    if replace_material { set_json(mut mat, "replace", .Bool { value: true }) }
+    let objects: Vec<str> = []
+    for patch in object_patches { objects.push(patch.encode()) }
+    std.json.Value.parse("{\"materials\":[${mat.encode()}],\"objects\":[${std.text.join(objects, ",")}]}") ?? .Null
+}
+
+priv fn target_scene_patch(shot: Shot, targets: Vec<str>, material_id: str, scene: std.json.Value) -> (Vec<std.json.Value>, Vec<str>) fails { CrimsonError } {
+    let patches: Vec<std.json.Value> = []
+    let names: Vec<str> = []
+    for raw in targets {
+        let (id, slot) = parse_target_ref(raw)?
+        let .Some(obj) = shader_object(scene, id) else { fail crimson_err("bad_shader", "The scene has no object named '$id'.") }
+        if !names.contains(id) { names.push(id.clone()) }
+        if slot is .Some(n) {
+            let finishes = json_slot_finishes(obj, n, material_id)
+            patches.push(std.json.Value.parse("{\"id\":${std.json.encode(id)},\"finishes\":${finishes.encode()}}") ?? .Null)
+        } else {
+            if obj.get_view("finishes") is .Some(list) && list is .List { items } && items.len() > 0 {
+                fail crimson_err("bad_shader", "Object '$id' uses imported finish slots. Name the slot as '$id#N'.")
+            }
+            patches.push(std.json.Value.parse("{\"id\":${std.json.encode(id)},\"material\":${std.json.encode(material_id)}}") ?? .Null)
+        }
+    }
+    (patches, names)
+}
+
+priv fn targets_from_request(shot: Shot, req: ShaderRequest, scene: std.json.Value) -> Vec<str> fails { CrimsonError } {
+    if !req.objects.is_empty() { return req.objects.clone() }
+    if !req.material.is_empty() {
+        let out: Vec<str> = []
+        if scene.get_view("objects") is .Some(list) && list is .List { items } {
+            for i in 0..items.len() {
+                let id = json_text(items[i], "id")
+                if json_text(items[i], "material") == req.material { out.push(id.clone()) }
+                if items[i].get_view("finishes") is .Some(list) && list is .List { items: finishes } {
+                    for j in 0..finishes.len() {
+                        if json_text(finishes[j], "material") == req.material && scene_field(finishes[j], "slot").as_u64() is .Some(slot) {
+                            out.push("$id#$slot")
+                        }
+                    }
+                }
+            }
+        }
+        if out.is_empty() { fail crimson_err("bad_shader", "No objects in this shot use material '${req.material}'.") }
+        return out
+    }
+    // no target named; caller may use an existing binding
+    []
+}
+
+priv fn keys_before(p: Project) -> Map<str, str> {
+    let m = Map.new<str, str>()
+    for s in p.shots { m.insert(s.id.clone(), shot_render_key(p, s)) }
+    m
+}
+
+fn shader_map_has(m: Map<str, str>, key: str) -> bool { m.lookup(key).is_some() }
+
+/// Apply or preview a typed surface rule. The project is cloned first; a
+/// validation or capability error leaves the caller's project untouched.
+pub fn apply_shader_rule(p: Project, req: ShaderRequest, now: u64) -> (Project, ShaderResult) fails { CrimsonError } {
+    let .Some(ix) = find_shot_index(p, req.shot) else { fail crimson_err("bad_shot", "Select a shot with an editable surface.") }
+    let original = p.clone()
+    let before_keys = keys_before(p)
+    let label = if req.brief.trim().is_empty() { req.name.clone() } else { req.brief.trim() }
+    let snapshot = shader_snapshot(p, label)
+
+    let next = p.clone()
+    let action = if req.preview { "preview" } else if req.use_revision.is_empty() { "apply" } else { "use" }
+    let scope = if req.scope.trim().is_empty() { "here" } else { req.scope.trim() }
+    if !["here", "all", "visits"].any(|s| s == scope) { fail crimson_err("bad_shader", "Scope must be here, all or visits.") }
+    if req.only_here && scope == "all" { fail crimson_err("bad_shader", "Choose either a one-visit change or every use, not both.") }
+
+    // 1. Find an existing binding for a control-only edit or reuse.
+    let binding_index: Option<u64> = .None
+    if !req.use_revision.is_empty() {
+        // library revision selected directly
+    } else if req.graph.is_null() && !req.brief.trim().is_empty() {
+        // Try the most relevant existing binding if this reads as a control change.
+        let last_binding = next.shots[ix].shader_bindings.len()
+        if last_binding > 0 {
+            for j in 0..last_binding {
+                let bi = last_binding - 1 - j
+                let b = next.shots[ix].shader_bindings[bi]
+                if req.objects.is_empty() && req.material.is_empty() { binding_index = .Some(bi); break }
+                if !req.material.is_empty() && b.material == req.material { binding_index = .Some(bi); break }
+                if !req.objects.is_empty() && b.targets == req.objects { binding_index = .Some(bi); break }
+            }
+        }
+    }
+
+    let revision = ShaderRevision {}
+    let targets: Vec<str> = []
+    let binding_material = ""
+    let edit_binding: Option<u64> = .None
+    let replace_material = false
+    let old_revision_id = ""
+
+    if !req.use_revision.is_empty() {
+        let .Some(at) = p.shaders.find_index(|r| r.id == req.use_revision) else { fail crimson_err("bad_shader", "No saved rule revision named '${req.use_revision}'.") }
+        let found = p.shaders[at].clone()
+        if req.edit_binding is .Some(bi) { edit_binding = req.edit_binding; revision = found }
+        else if req.fork {
+            let base_id = revision_base_id(found.id)
+            let fork = ShaderRevision { id: new_revision_id(p, "${base_id}-fork"), name: "${found.name} copy", version: found.version + 1, intent: found.intent.clone(), graph: found.graph.clone(), controls: found.controls.clone(), material_id: found.material_id.clone(), base_material: found.base_material.clone(), dependencies: found.dependencies.clone(), created_ms: now }
+            revision = fork
+        } else { revision = found }
+    } else if !req.graph.is_null() {
+        if !req.graph.is_object() { fail crimson_err("bad_shader", "Give a version 1 rule graph object.") }
+        let graph_controls: Vec<ShaderControl> = if !req.controls.is_empty() { req.controls.clone() } else {
+            let raw = scene_field(req.graph, "controls")
+            if raw.is_null() { [] } else { try { std.json.decode<Vec<ShaderControl>>(raw.encode())? } catch { std.json.Bad { .. } => fail crimson_err("bad_shader", "Check the graph controls.") } }
+        }
+        let base_id = if req.revision_id.trim().is_empty() { "rule-01" } else { req.revision_id.trim().clone() }
+        let rid = new_revision_id(p, base_id)
+        let mid = if !req.name.trim().is_empty() && shader_mat_id_ok(slugify(req.name.trim())) { slugify(req.name.trim()) } else { "surface-rule" }
+        revision = ShaderRevision { id: rid, name: if req.name.trim().is_empty() { "Surface rule" } else { req.name.trim() }, version: 1, intent: req.brief.trim(), graph: req.graph.clone(), controls: graph_controls, material_id: mid, base_material: "", dependencies: [], created_ms: now }
+    } else if !req.brief.trim().is_empty() {
+        // Existing binding? Try ordinary-language adjustment first.
+        if binding_index is .Some(bi) {
+            let b = p.shots[ix].shader_bindings[bi]
+            if p.shaders.find_index(|r| r.id == b.revision) is .Some(sri) {
+                let old = p.shaders[sri]
+                let adjusted = adjust_controls(req.brief, old.controls, old.graph)
+                let changed_controls: Option<Vec<ShaderControl>> = if adjusted is .Some(list) { adjusted } else if !req.controls.is_empty() {
+                    let copy = old.controls.clone()
+                    let matched = false
+                    for c in req.controls {
+                        let .Some(ci) = copy.find_index(|x| x.id == c.id) else { continue }
+                        if c.value < copy[ci].min || c.value > copy[ci].max { fail crimson_err("bad_shader", "Control '${c.id}' must be between ${copy[ci].min} and ${copy[ci].max}.") }
+                        copy[ci].value = c.value
+                        matched = true
+                    }
+                    if matched { .Some(copy) } else { .None }
+                } else { .None }
+                if changed_controls is .Some(new_controls) {
+                    let version = old.version + 1
+                    let base = revision_base_id(old.id)
+                    let rid = if req.fork { new_revision_id(p, "${base}-fork-v$version") } else { new_revision_id(p, "${base}-v$version") }
+                    let made = ShaderRevision { id: rid, name: if req.fork { "${old.name} fork" } else { old.name.clone() }, version, intent: old.intent.clone(), graph: old.graph.clone(), controls: new_controls, material_id: old.material_id.clone(), base_material: old.base_material.clone(), dependencies: old.dependencies.clone(), created_ms: now }
+                    revision = made
+                    edit_binding = .Some(bi)
+                    old_revision_id = old.id.clone()
+                }
+            }
+        }
+        if revision.id.is_empty() {
+            let .Some(recipe) = recipe_from_brief(req.brief) else {
+                fail crimson_err("bad_shader", "This request needs a structured rule graph or a supported recipe such as the printed tide, chipped porcelain or dyed glass. No renderer was changed.")
+            }
+            revision = ShaderRevision { created_ms: now, intent: req.brief.trim(), ..recipe }
+            // Reuse an identical library revision if this recipe is already there.
+            if p.shaders.find_index(|r| r.id == revision.id && r.graph.encode() == revision.graph.encode() && r.controls == revision.controls) is .Some(at) {
+                revision = p.shaders[at].clone()
+            }
+        }
+    } else {
+        // Control edit with explicit controls but no brief/graph.
+        if binding_index is .Some(bi) {
+            let b = p.shots[ix].shader_bindings[bi]
+            if p.shaders.find_index(|r| r.id == b.revision) is .Some(sri) {
+                let old = p.shaders[sri]
+                if req.controls.is_empty() { fail crimson_err("bad_shader", "Name a brief, a graph, a saved revision or control values to change.") }
+                let copy = old.controls.clone()
+                for c in req.controls {
+                    let .Some(ci) = copy.find_index(|x| x.id == c.id) else { fail crimson_err("bad_shader", "No control named '${c.id}'.") }
+                    if c.value < copy[ci].min || c.value > copy[ci].max { fail crimson_err("bad_shader", "Control '${c.id}' must be between ${copy[ci].min} and ${copy[ci].max}.") }
+                    copy[ci].value = c.value
+                }
+                let version = old.version + 1
+                let rid = if req.fork { new_revision_id(p, "${revision_base_id(old.id)}-fork-v$version") } else { new_revision_id(p, "${revision_base_id(old.id)}-v$version") }
+                revision = ShaderRevision { id: rid, name: if req.fork { "${old.name} fork" } else { old.name.clone() }, version, intent: old.intent.clone(), graph: old.graph.clone(), controls: copy, material_id: old.material_id.clone(), base_material: old.base_material.clone(), dependencies: old.dependencies.clone(), created_ms: now }
+                edit_binding = .Some(bi)
+                old_revision_id = old.id.clone()
+            }
+        }
+        if revision.id.is_empty() { fail crimson_err("bad_shader", "Name a brief, a graph, a saved revision or control values to change.") }
+    }
+
+    // 2. Establish the targets, binding material and scene.
+    let current_shot = next.shots[ix].clone()
+    let bound = if edit_binding is .Some(bi) { current_shot.shader_bindings[bi].clone() } else { ShaderBinding {} }
+    if edit_binding is .Some(_) {
+        targets = bound.targets.clone()
+        binding_material = bound.material.clone()
+        replace_material = true
+    } else {
+        let scene = if current_shot.kind == "bloodshot_3d" { std.json.Value.Null } else { resolve_scene(next, current_shot)? }
+        if current_shot.kind == "bloodshot_3d" {
+            if !req.objects.is_empty() || !req.material.is_empty() { fail crimson_err("bad_shader", "Bloodshot surface rules change the studio body; omit object and material targets.") }
+            targets = ["product"]
+        } else {
+            targets = targets_from_request(current_shot, req, scene)?
+            if targets.is_empty() { fail crimson_err("bad_shader", "Name the objects or material this rule should change.") }
+        }
+        // Compile once with the revision's material id to check support.
+        let report_id = if revision.material_id.is_empty() { "surface-rule" } else { revision.material_id.clone() }
+        let probe = if current_shot.kind == "bloodshot_3d" {
+            compile_bloodshot_checked(revision.graph.clone(), revision.controls.clone(), report_id)?
+        } else {
+            compile_baku(revision.graph.clone(), revision.controls.clone(), report_id)?
+        }
+        if !shader_support_allows(probe.support, req.accept_approximation) {
+            if probe.support.status == "missing" {
+                let why = std.text.join(probe.support.limitations, " ")
+                fail crimson_err("unsupported_shader", "This rule needs an operation this renderer cannot do: $why")
+            }
+            let why = std.text.join(probe.support.limitations, " ")
+            fail crimson_err("shader_approximation", "Before applying, review this approximation: $why Pass accept_approximation to use it as a timed approximation, or adjust the brief. Nothing was changed.")
+        }
+        binding_material = if current_shot.kind == "bloodshot_3d" { "studio" } else { unique_material_id(scene, report_id) }
+    }
+    let final_shot = next.shots[ix].clone()
+    let scene = if final_shot.kind == "bloodshot_3d" { std.json.Value.Null } else { resolve_scene(next, final_shot)? }
+    let compiled = if final_shot.kind == "bloodshot_3d" {
+        compile_bloodshot(revision.graph.clone(), revision.controls.clone(), binding_material)
+    } else {
+        compile_baku_for_apply(revision.graph.clone(), revision.controls.clone(), binding_material, req.accept_approximation)?
+    }
+
+    // 3. Build and apply the patch.
+    let delta: std.json.Value = .Null
+    if final_shot.kind == "bloodshot_3d" {
+        let base = std.json.Value.parse(std.json.encode(final_shot.bloodshot ?? BloodshotSettings {})) ?? .Null
+        let merged = scene_patch(base, compiled.material.clone(), false)?
+        next.shots[ix].bloodshot = .Some(studio_settings(merged)?)
+        check_bloodshot(next.shots[ix])?
+        delta = compiled.material.clone()
+        if !req.preview {
+            if !next.shaders.any(|r| r.id == revision.id) { next.shaders.push(revision.clone()) }
+            let bindings = next.shots[ix].shader_bindings.clone()
+            if edit_binding is .Some(bi) {
+                next.shots[ix].shader_bindings[bi].revision = revision.id.clone()
+                next.shots[ix].shader_bindings[bi].targets = targets.clone()
+            } else {
+                bindings.push(ShaderBinding { revision: revision.id.clone(), material: binding_material.clone(), targets: targets.clone(), scope: scope.clone(), shots: [final_shot.id.clone()] })
+                next.shots[ix].shader_bindings = bindings
+            }
+        }
+    } else {
+        let (object_patches, target_names) = target_scene_patch(final_shot, targets.clone(), binding_material, scene)?
+        targets = target_names
+        delta = build_delta(compiled.material, object_patches, replace_material)
+        if scope == "all" && !final_shot.world.is_empty() && edit_binding.is_none() {
+            let .Some(wi) = next.worlds.find_index(|w| w.id == final_shot.world) else { fail crimson_err("bad_shader", "Shared set '${final_shot.world}' is missing.") }
+            next.worlds[wi].scene = scene_patch(next.worlds[wi].scene.clone(), delta, true)?
+        } else {
+            let only = scope == "here" || req.only_here || edit_binding is .Some(_)
+            update_scoped_scene(mut next, ix, delta, true, .None, .None, only)?
+        }
+        if !req.preview {
+            if !next.shaders.any(|r| r.id == revision.id) { next.shaders.push(revision.clone()) }
+            let bindings = next.shots[ix].shader_bindings.clone()
+            if edit_binding is .Some(bi) {
+                next.shots[ix].shader_bindings[bi].revision = revision.id.clone()
+                next.shots[ix].shader_bindings[bi].targets = targets.clone()
+            } else {
+                bindings.push(ShaderBinding { revision: revision.id.clone(), material: binding_material.clone(), targets: targets.clone(), scope: scope.clone(), shots: [final_shot.id.clone()] })
+                next.shots[ix].shader_bindings = bindings
+            }
+        }
+    }
+
+    // A shared revision by reference updates every visit using it unless
+    // the request forked this shot. One history snapshot reverses all visits.
+    if !req.preview && !req.fork && !old_revision_id.is_empty() {
+        let others: Vec<(u64, u64)> = []
+        for si in 0..next.shots.len() {
+            for bi in 0..next.shots[si].shader_bindings.len() {
+                let b = next.shots[si].shader_bindings[bi]
+                if b.revision == old_revision_id { others.push((si, bi)) }
+            }
+        }
+        for (si, bi) in others {
+            let shot_id = next.shots[si].id.clone()
+            let b = next.shots[si].shader_bindings[bi]
+            let again = ShaderRequest { shot: shot_id, scope: if b.scope.is_empty() { "here" } else { b.scope.clone() }, only_here: b.scope != "all", accept_approximation: req.accept_approximation, use_revision: revision.id.clone(), edit_binding: .Some(bi), preview: false, ..ShaderRequest {} }
+            let (after, _) = apply_shader_rule(next.clone(), again, now)?
+            next = after
+        }
+        next.shader_undo = p.shader_undo.clone()
+        next.shader_undo.push(snapshot.clone())
+        if next.shader_undo.len() > 100 { let _ = next.shader_undo.try_remove(0) }
+        next.shader_redo = []
+    }
+
+    // 4. Validate the edited project and compute preview keys.
+    if !next.shaders.any(|r| r.id == revision.id) && !req.preview { next.shaders.push(revision.clone()) }
+    validate_setup_change(p, next)?
+    let after_keys = keys_before(next)
+    let affected: Vec<str> = []
+    let unchanged: Vec<str> = []
+    for s in next.shots {
+        if before_keys.lookup(s.id) is .Some(key) && after_keys.lookup(s.id) is .Some(now_key) && key != now_key { affected.push(s.id.clone()) } else { unchanged.push(s.id.clone()) }
+    }
+    let preview = ShaderPreview {
+        shot: req.shot.clone(), targets: targets.clone(), material: binding_material.clone(),
+        before_key: before_keys.lookup(req.shot) ?? "", after_key: after_keys.lookup(req.shot) ?? "",
+        affected_shots: affected.clone(), unchanged_shots: unchanged.clone(), patch: delta.clone(),
+    }
+    let changed = !req.preview
+    if changed {
+        next.shader_undo.push(snapshot)
+        if next.shader_undo.len() > 100 { let _ = next.shader_undo.try_remove(0) }
+        next.shader_redo = []
+    }
+    let bindings = if find_shot_index(next, req.shot) is .Some(ix) { next.shots[ix].shader_bindings.clone() } else { [] }
+    let message = if req.preview {
+        "Preview only. Nothing was saved. ${affected.len()} shot${if affected.len() == 1 { "" } else { "s" }} would change; ${unchanged.len()} stay identical."
+    } else if affected.len() > 1 {
+        "Applied ${revision.name} to ${affected.len()} affected shots. Undo restores every binding and take."
+    } else {
+        "Applied ${revision.name}. Undo restores the previous surface; later shots keep their incoming state."
+    }
+    let result = ShaderResult {
+        action, shot: req.shot.clone(), revision: revision.id.clone(), material: binding_material.clone(),
+        name: revision.name.clone(), version: revision.version, intent: revision.intent.clone(), targets: targets.clone(),
+        affected_shots: affected, controls: compiled.controls.clone(), support: compiled.support.clone(), limitations: compiled.support.limitations.clone(),
+        bindings, revisions: next.shaders.clone(), patch: delta, preview,
+        changed, message, history_undo: next.shader_undo.len(), history_redo: next.shader_redo.len(),
+    }
+    if changed { (next, result) } else { (original, result) }
+}

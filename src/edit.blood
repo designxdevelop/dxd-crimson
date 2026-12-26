@@ -28,6 +28,7 @@ pub fn set_shot_frames(mut p: Project, ix: u64, frames: u64, fps: u64) {
     let duration = frames_to_ms(n, fps)
     if duration < p.shots[ix].duration_ms { remember_scene_span(mut p.shots[ix]) }
     p.shots[ix].duration_ms = duration
+    let _ = retime_anchored_cues(mut p)
 }
 
 /// Moves a clip's in point: positive cuts into the clip, negative brings back what was trimmed off.
@@ -45,6 +46,7 @@ pub fn trim_shot_start(mut p: Project, tl: TimelineSummary, ix: u64, delta: i64)
     }
     p.shots[ix].trim_in_ms = frame_to_trim_ms((trim + d).to_u64(), tl.fps)
     p.shots[ix].duration_ms = frames_to_ms((have - d).to_u64(), tl.fps)
+    let _ = retime_anchored_cues(mut p)
 }
 
 // A structural edit can remove the only definition of an actor in an
@@ -60,6 +62,7 @@ pub fn move_shot(mut p: Project, from: u64, to: u64) {
         let _ = try p.shots.insert(to, move s)
         if previous is .Some(was) { preserve_cut_poses(was, mut p) }
     }
+    let _ = retime_anchored_cues(mut p)
 }
 
 /// Moves several clips together to a cut, in the order they have.
@@ -74,6 +77,7 @@ pub fn move_shots(mut p: Project, ids: Vec<str>, to: u64) {
     p.shots.append_cloned(held)
     p.shots.append_cloned(after)
     if previous is .Some(was) { preserve_cut_poses(was, mut p) }
+    let _ = retime_anchored_cues(mut p)
 }
 
 /// Shows an earlier or later part of the same footage in the same place: `by` frames later in it.
@@ -133,7 +137,7 @@ pub fn clip_span(p: Project, tl: TimelineSummary, id: str) -> Option<(u64, u64)>
 pub fn close_gap(mut p: Project, tl: TimelineSummary, from: u64, frames: u64) {
     for i in 0..p.audio_clips.len() {
         let (start, _) = audio_span(p, tl, i)
-        if p.audio_clips[i].track != "music" && start > from { move_audio(mut p, i, if start >= from + frames { start - frames } else { from }, tl.fps) }
+        if p.audio_clips[i].track != "music" && start > from { shift_audio(mut p, i, if start >= from + frames { start - frames } else { from }, tl.fps) }
     }
     for i in 0..p.layers.len() {
         let (start, _) = layer_span(p, tl, i)
@@ -175,25 +179,25 @@ pub fn cut_time(mut p: Project, from: u64, to: u64) -> u64 {
         let (start, len) = audio_span(p, tl, ix)
         let end = start + len
         if end <= a { continue }
-        if start >= b { move_audio(mut p, ix, start - (b - a), tl.fps); continue }
+        if start >= b { shift_audio(mut p, ix, start - (b - a), tl.fps); continue }
         // Too little left of it to hear is nothing.
         let head = a >= start + MIN_CLIP_FRAMES
         let tail = end >= b + MIN_CLIP_FRAMES
         if p.audio_clips[ix].path.is_empty() || (!head && !tail) {
             if start >= a && end <= b { let _ = p.audio_clips.try_remove(ix) }
-            else if start >= a { move_audio(mut p, ix, a, tl.fps) }
+            else if start >= a { shift_audio(mut p, ix, a, tl.fps) }
             continue
         }
         if head && tail {
             let fresh = split_clip(mut p, tl, id, b) ?? ""
-            if find_audio_index(p, fresh) is .Some(at) { move_audio(mut p, at, a, tl.fps) }
+            if find_audio_index(p, fresh) is .Some(at) { shift_audio(mut p, at, a, tl.fps); p.audio_clips[at].anchor = .None }
             trim_audio_end(mut p, tl, ix, a)
             p.audio_clips[ix].fade_out_ms = .Some(0)
         } else if head {
             trim_audio_end(mut p, tl, ix, a)
         } else {
             trim_audio_start(mut p, tl, ix, b)
-            move_audio(mut p, ix, a, tl.fps)
+            shift_audio(mut p, ix, a, tl.fps)
         }
     }
     let layers: Vec<std.json.Value> = []
@@ -201,6 +205,7 @@ pub fn cut_time(mut p: Project, from: u64, to: u64) -> u64 {
     p.layers = layers
     // Leave the last file on disk, but don't hand it out with the shorter edit.
     p.exports.subtitles = ""
+    let _ = retime_anchored_cues(mut p)
     b - a
 }
 
@@ -325,9 +330,16 @@ pub fn timeline_frames(p: Project, tl: TimelineSummary) -> u64 {
     end
 }
 
-pub fn move_audio(mut p: Project, ix: u64, to: u64, fps: u64) {
+priv fn shift_audio(mut p: Project, ix: u64, to: u64, fps: u64) {
     p.audio_clips[ix].planned_ms = .None
     p.audio_clips[ix].start_ms = frames_to_ms(to, fps)
+}
+
+/// A manual move detaches a cue from its anchor. Structural edits use
+/// `shift_audio` and retime anchored cues after the new picture is known.
+pub fn move_audio(mut p: Project, ix: u64, to: u64, fps: u64) {
+    p.audio_clips[ix].anchor = .None
+    shift_audio(mut p, ix, to, fps)
 }
 
 /// Drags a sound's front edge to a timeline frame. What is under the rest of it stays put.
@@ -340,6 +352,7 @@ pub fn trim_audio_start(mut p: Project, tl: TimelineSummary, ix: u64, to: u64) {
     let at = if to < lo { lo } else if to > hi { hi } else { to }
     p.audio_clips[ix].trim_in_ms = frame_to_trim_ms(trim + at - start, tl.fps)
     p.audio_clips[ix].planned_ms = .None
+    p.audio_clips[ix].anchor = .None
     p.audio_clips[ix].start_ms = frames_to_ms(at, tl.fps)
     p.audio_clips[ix].duration_ms = frames_to_ms(start + len - at, tl.fps)
 }
@@ -382,6 +395,7 @@ pub fn split_clip(mut p: Project, tl: TimelineSummary, id: str, at: u64) -> Opti
         trim_tail(mut tail.trim_in_ms, mut tail.duration_ms, at - t.start_frame, t.frames, tl.fps)
         p.shots[ix].duration_ms = frames_to_ms(at - t.start_frame, tl.fps)
         let _ = try p.shots.insert(ix + 1, move tail)
+        let _ = retime_anchored_cues(mut p)
         // Both halves are still what was made, even where their neighbors count. Nobody pays twice for a cut.
         if fresh {
             for at in ix..ix + 2 {
@@ -402,6 +416,7 @@ pub fn split_clip(mut p: Project, tl: TimelineSummary, id: str, at: u64) -> Opti
     trim_tail(mut tail.trim_in_ms, mut tail.duration_ms, at - start, len, tl.fps)
     // It comes up once and goes away once, not at the cut.
     tail.fade_in_ms = .Some(0)
+    tail.anchor = .None
     p.audio_clips[ix].fade_out_ms = .Some(0)
     tail.start_ms = frames_to_ms(at, tl.fps)
     p.audio_clips[ix].duration_ms = frames_to_ms(at - start, tl.fps)
@@ -436,6 +451,7 @@ pub fn duplicate_clip(mut p: Project, tl: TimelineSummary, id: str) -> Option<st
     let twin = p.audio_clips[ix].clone()
     twin.id = next_audio_id(p)
     twin.planned_ms = .None
+    twin.anchor = .None
     twin.start_ms = frames_to_ms(start + len, tl.fps)
     let new_id = twin.id.clone()
     let _ = try p.audio_clips.insert(ix + 1, move twin)
@@ -447,6 +463,7 @@ pub fn remove_clip(mut p: Project, id: str) -> bool {
         let previous = prior_cut(p)
         if p.shots.try_remove(ix).is_none() { return false }
         if previous is .Some(was) { preserve_cut_poses(was, mut p) }
+        let _ = retime_anchored_cues(mut p)
         return true
     }
     if find_audio_index(p, id) is .Some(ix) { return p.audio_clips.try_remove(ix).is_some() }
@@ -456,7 +473,7 @@ pub fn remove_clip(mut p: Project, id: str) -> bool {
 
 /// What may be set on a clip from outside. The rest is the renderer's own bookkeeping.
 pub const SHOT_FIELDS: str = "name kind duration_ms prompt headline subheadline template script_path blend_path image_path video_path transition transition_ms camera_motion motion trim_in_ms volume cast dialogue full_size bloodshot"
-pub const AUDIO_FIELDS: str = "name prompt voice style start_ms trim_in_ms duration_ms volume fade_in_ms fade_out_ms auto_duck"
+pub const AUDIO_FIELDS: str = "name prompt voice style start_ms trim_in_ms duration_ms volume fade_in_ms fade_out_ms auto_duck anchor pronunciation"
 
 /// The JSON of a clip with the fields in `set` changed. A misspelt field is refused, not ignored.
 pub fn with_fields(clip: str, set: std.json.Value, allowed: str) -> str fails { CrimsonError, std.json.Bad } {
@@ -589,6 +606,11 @@ pub fn apply_audio_media(mut p: Project, done: AudioClip) -> bool {
     let .Some(ix) = find_audio_index(p, done.id) else { return false }
     if done.track == "voice" && voice_for(p.provider.voices, p.audio_clips[ix].voice) == done.voice {
         p.audio_clips[ix].voice = done.voice.clone()
+    }
+    if done.track == "voice" && !p.audio_clips[ix].path.is_empty() && p.audio_clips[ix].path != done.path {
+        let was = p.audio_clips[ix].clone()
+        keep_audio_take(mut was)
+        for take in was.takes.clone() { if !p.audio_clips[ix].takes.any(|t| t.path == take.path) { p.audio_clips[ix].takes.push(take.clone()) } }
     }
     p.audio_clips[ix].path = done.path.clone()
     p.audio_clips[ix].source_ms = done.source_ms

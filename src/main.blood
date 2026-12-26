@@ -74,6 +74,26 @@ priv fn story_flags(args: [str], saved: StoryLength) -> StoryLength fails { Crim
     length
 }
 
+priv fn claimed_pronunciations(text: str) -> Vec<Pronunciation> fails { CrimsonError } {
+    let rules: Vec<Pronunciation> = []
+    for part in text.replace(";", ",").split(",") {
+        let clean = part.trim().clone()
+        if clean.is_empty() { continue }
+        let pairs = try { std.text.split_once(clean, "=")? } catch { std.NotFound { .. } => fail crimson_err("bad_pronunciation", "Write pronunciation pairs as word=say, like Blood=blud.") }
+        let word = pairs.before.trim().clone()
+        if word.is_empty() { fail crimson_err("bad_pronunciation", "Each pronunciation needs a word before =.") }
+        rules.push(Pronunciation { word, say: pairs.after.trim().clone() })
+    }
+    if !check_pronunciation(rules) { fail crimson_err("bad_pronunciation", "Each pronunciation needs one unique word and a replacement under 120 characters.") }
+    rules
+}
+
+priv fn clip_anchor(text: str) -> Option<CueAnchor> fails { CrimsonError } {
+    if text.trim().is_empty() { return .None }
+    let .Some(anchor) = parse_anchor(text) else { fail crimson_err("bad_anchor", "Use an anchor like end:shot-02, shot-02+150 or shot-02@1200.") }
+    .Some(anchor)
+}
+
 priv fn usage() -> str {
     """
 CRIMSON, powered by Blood
@@ -117,6 +137,16 @@ PROJECT & TIMELINE:
   prop <project_id> [ID --file MODEL.glb | ID --add] [--json]
   panorama <project_id> [ID --file LIGHTING.hdr] [--json]
   surface <project_id> [ID --color FILE --normal FILE --height FILE --roughness FILE --metallic FILE --ao FILE] [--json]
+  shader <project_id> <shot_id> [--brief TEXT | --graph FILE] [--objects A,B | --material ID] [--scope here|all] [--only-here]
+                         [--accept-approximation] [--use REVISION [--fork]] [--set KEY=VALUE,...] [--name NAME] [--preview] [--json]
+                                       Describe and compile an editable surface rule, reuse a named revision or fork it
+  shader <project_id> list [SHOT_ID] | undo | redo    Inspect named revisions/bindings or restore a surface edit
+  rule <project_id> [add TEXT --pinned --scope all|IDS --except IDS | edit ID TEXT | pin ID | unpin ID | remove ID | evidence KIND VALUE --source SRC | propose FILE.json [--apply]] [--json]
+                                       Pin creative rules and keep website/brand evidence across planning
+  budget <project_id> [read|set_limit|reserve|submit|unresolved|reconcile|retry|local_start|local_advance|local_finish] [--limit DOLLARS]
+                        [--kind K] [--target ID] [--key KEY] [--amount DOLLARS] [--known true|false] [--order ID] [--job ID]
+                        [--outcome succeeded|confirmed_unbilled|failed_unbilled|cancelled|still_pending] [--actual DOLLARS] [--note TEXT]
+                        [--shot ID] [--frames N] [--done N] [--ok true|false] [--json]   Read or change the shared project ledger
   cinemify <project_id> [--shot ID --change TEXT | --include-manual] [--references] [--review-frames]    Ask the writing provider for a reviewable JSON proposal
                         [--request | --response FILE --source HASH]   Export a request or validate your model's answer offline
                         Use --request --shot ID --review-frames to include three images from your local take
@@ -180,8 +210,17 @@ VOICE, MUSIC & SOUND EFFECTS:
                                        Write an instrumental track
   audio effect <project_id> --prompt TEXT [--seconds 2] [--at MS] [--volume 100]
                                        Make a sound effect with your ChatGPT plan, through Codex. It costs nothing extra
-  audio import <project_id> --file FILE [--track effect|music|voice] [--at MS] [--name NAME] [--volume 100] [--no-duck]
+  audio import <project_id> --file FILE [--track effect|music|voice] [--at MS] [--name NAME] [--volume 100] [--no-duck] [--anchor ANCHOR]
                                        Put a sound file on the timeline. It is copied into the project
+  audio anchor <project_id> <audio_id> ANCHOR|none    Pin a cue to end:shot-02, shot-02+150 or shot-02@1200
+  audio pronounce <project_id> <audio_id> word=say,...|none   Change voice pronunciation; printed captions stay
+  audio take <project_id> <audio_id> [N]              List or switch to an earlier voice take
+  edit trim <project_id> <shot> (--by FRAMES | --duration-ms MS)   Trim the front or set the shot length
+  edit split <project_id> <clip> --at-ms MS           Split a shot, sound or overlay at a timeline time
+  edit cut <project_id> --from-ms MS --to-ms MS       Remove a time range from picture, sound, captions and overlays
+  edit transition <project_id> <shot> cut|fade|punch|flash|through|flow [--ms MS]   Set the shot entrance
+  edit fade <project_id> <audio_id> [--in MS|none] [--out MS|none]   Set sound fades in milliseconds
+  edit volume <project_id> <clip> --value 0..100|150  Set a shot or sound volume
   audio remove <project_id> <audio_id>
   audio voices                         List the voices
 """
@@ -223,11 +262,11 @@ priv fn named(root: str, args: [str]) -> (str, Vec<str>) needs { std.sys.Env, st
     let out: Vec<str> = []
     for a in args { out.push(a.clone()) }
     let cmd = args[0]
-    let (video, clip): (u64, u64) = if "copy show timelines media plan cast captions provider canvas motion assemble preview-film direction surface prop panorama".split(" ").contains(cmd) { (1, 0) }
+    let (video, clip): (u64, u64) = if "copy show timelines media plan cast captions provider canvas motion assemble preview-film direction surface prop panorama budget rule shader".split(" ").contains(cmd) { (1, 0) }
         else if cmd == "render" || cmd == "cinemify" { (1, (out.find_index(|a| a == "--shot") ?? 0) + 1) }
         else if cmd == "world" || cmd == "scene" || cmd == "convert" { (1, 2) }
         else if cmd == "baku" || (args.len() > 3 && ((cmd == "blender" && args[1] == "render") || (cmd == "audio" && args[1] == "remove"))) { (2, 3) }
-        else if "shot audio resolve opencode".split(" ").contains(cmd) { (2, 0) }
+        else if "shot audio resolve opencode edit".split(" ").contains(cmd) { (2, 0) }
         else { (0, 0) }
     if video == 0 || args.len() <= video || args[video].starts_with("--") { return (root.clone(), out) }
     let (at, id) = find_video(root, args[video])?
@@ -480,6 +519,70 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Host, ui.WindowHost, ui.deskt
             if args.len() < 4 { fail crimson_err("usage", "usage: crimson convert <project> <shot> local|video|image|website|title|media") }
             let p = load_project(root, args[1])?
             std.json.encode(save_conversion(root, repo_root, p, args[2], ConvertChoice { to: args[3].clone() })?)
+        } else if cmd == "budget" {
+            if args.len() < 2 { fail crimson_err("usage", "usage: crimson budget <project_id> [action] [options]") }
+            let p = load_project(root, args[1])?
+            budget_cli(root, args, p)?
+        } else if cmd == "shader" {
+            if args.len() < 3 { fail crimson_err("usage", usage_of("shader")) }
+            let p = load_project(root, args[1])?
+            if args[2] == "undo" || args[2] == "redo" {
+                let before = p.clone()
+                let ok = if args[2] == "undo" { shader_undo(mut p) } else { shader_redo(mut p) }
+                if ok { let _ = preflight_setup_change(repo_root, before, p)?; p = save_project(root, move p)?; }
+                let result = ShaderResult { action: args[2].clone(), changed: ok, message: if ok { if args[2] == "undo" { "Undid the last surface-rule change." } else { "Redid the surface-rule change." } } else { "Nothing to ${args[2]}." }, history_undo: p.shader_undo.len(), history_redo: p.shader_redo.len(), revisions: p.shaders.clone(), ..ShaderResult {} }
+                std.json.encode(result)
+            } else if args[2] == "list" {
+                let shot = if args.len() > 3 && !args[3].starts_with("--") { args[3].clone() } else { "" }
+                let state = shader_state(p, shot)
+                std.json.encode(ShaderResult { action: "list", revisions: state.revisions, bindings: state.bindings, ..ShaderResult {} })
+            } else {
+                let shot_id = args[2].clone()
+                let graph_file = flag_val(args, "--graph", flag_val(args, "--rules", ""))
+                let graph: std.json.Value = if graph_file.is_empty() { .Null } else {
+                    let raw = read_scene(graph_file)?
+                    let parsed = std.json.Value.parse(raw) ?? .Null
+                    if parsed.get_view("graph") is .Some(inner) && inner.is_object() { inner.to_owned() } else { parsed }
+                }
+                let objects: Vec<str> = []
+                if has_flag(args, "--objects") { for part in flag_val(args, "--objects", "").split(",") { let clean = part.trim().clone(); if !clean.is_empty() { objects.push(clean) } } }
+                let controls: Vec<ShaderControl> = []
+                if has_flag(args, "--set") {
+                    for part in flag_val(args, "--set", "").split(",") {
+                        let clean = part.trim().clone()
+                        if clean.is_empty() { continue }
+                        let pair = try { std.text.split_once(clean, "=")? } catch { std.NotFound { .. } => fail crimson_err("bad_shader", "Write --set key=value pairs, like tide_height=0.28.") }
+                        let value = try { std.num.parse_f64(pair.after.trim())? } catch { std.Malformed { .. } => fail crimson_err("bad_shader", "Give control values as numbers.") }
+                        controls.push(ShaderControl { id: pair.before.trim().clone(), value })
+                    }
+                }
+                let req = ShaderRequest {
+                    shot: shot_id, objects, material: flag_val(args, "--material", ""), brief: flag_val(args, "--brief", ""),
+                    graph, scope: flag_val(args, "--scope", "here"), only_here: has_flag(args, "--only-here"),
+                    accept_approximation: has_flag(args, "--accept-approximation") || has_flag(args, "--allow-approximation"),
+                    fork: has_flag(args, "--fork"), use_revision: flag_val(args, "--use", flag_val(args, "--revision", "")),
+                    revision_id: flag_val(args, "--revision-id", ""), name: flag_val(args, "--name", ""), controls,
+                    preview: has_flag(args, "--preview") || has_flag(args, "--dry-run"),
+                }
+                if req.brief.trim().is_empty() && req.graph.is_null() && req.use_revision.is_empty() && req.controls.is_empty() {
+                    fail crimson_err("usage", "Give --brief, --graph, --use or --set to change a surface.")
+                }
+                let before = p.clone()
+                let (next, result) = apply_shader_rule(p, req, now_ms())?
+                if result.changed {
+                    let _ = preflight_setup_change(repo_root, before, next)?
+                    let saved = save_project(root, move next)?
+                    let out = result.clone()
+                    out.history_undo = saved.shader_undo.len()
+                    out.history_redo = saved.shader_redo.len()
+                    out.revisions = saved.shaders.clone()
+                    std.json.encode(out)
+                } else { std.json.encode(result) }
+            }
+        } else if cmd == "rule" {
+            if args.len() < 2 { fail crimson_err("usage", "usage: crimson rule <project_id> [action] [options]") }
+            let p = load_project(root, args[1])?
+            rules_cli(root, args, p)?
         } else if cmd == "direction" || cmd == "cinemify" || cmd == "scene" || cmd == "surface" || cmd == "prop" || cmd == "panorama" {
             if args.len() < 2 || (cmd == "scene" && args.len() < 3) { fail crimson_err("usage", usage_of(cmd)) }
             let p = load_project(root, args[1])?
@@ -659,7 +762,10 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Host, ui.WindowHost, ui.deskt
             let ids: Vec<str> = if sid.is_empty() { to_make(p, preview) } else { [sid.clone()] }
             check_local_batch(p, ids)?
             let cents = cents_for(p, ids)
-            let budget = budget_cents(flag_val(args, "--budget", "${FREE_HAND / 100}"))?
+            let requested_budget = budget_cents(flag_val(args, "--budget", "${FREE_HAND / 100}"))?
+            let budget = if p.ledger.limit_cents is .Some(_) {
+                std.num.min(requested_budget, remaining_cents(p.ledger) ?? 0)
+            } else { requested_budget }
             let times = takes_said(p, ids)
             let price = "Making ${if ids.len() == 1 { "1 clip" } else { "${ids.len()} clips" }}${if times.is_empty() { "" } else { ", $times of every film and picture," }} costs about ${cents_text(cents)}${other_rates(p)}"
             if has_flag(args, "--dry-run") {
@@ -667,18 +773,56 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Host, ui.WindowHost, ui.deskt
                 preflight_scenes(repo_root, p, ids, preview)?
                 render_report(p, ids, preview)
             } else {
-                if cents > budget { fail crimson_err("over_budget", "$price. Nothing was made. To go ahead: crimson render ${if is_document(root) { "\"$root\"" } else { pid.clone() }} --budget ${(cents + 99) / 100}") }
-                if cents > 0 { std.sys.Stdio.eprintln("$price") }
-                if !sid.is_empty() {
-                    let r = render_takes(root, repo_root, move p, sid, preview)?
-                    if !r.ok { fail crimson_err("render_failed", r.log) }
-                    "Rendered ${sid} -> ${r.output_path}\n${r.log}"
-                } else {
-                    let r = render_all_and_assemble(root, repo_root, move p, preview)?
-                    if !r.ok {
-                        fail crimson_err("render_partial_failure", "One or more shots failed during render-all:\n${r.log}")
+                if cents > budget {
+                    if p.ledger.limit_cents is .Some(_) {
+                        let queued = p.clone()
+                        let wait_target = if sid.is_empty() { "batch" } else { sid.clone() }
+                        let queue_req = SpendRequest { kind: "batch", target: wait_target.clone(), amount_cents: cents, known: true, idempotency_key: "wait-${p.id}-${wait_target}-${cents}" }
+                        let _ = reserve_order(mut queued.ledger, queue_req, now_ms())
+                        let _ = save_project(root, move queued)?
+                        fail crimson_err("budget_wait", "$price. The new order waits: the project limit leaves ${cents_text(budget)}. No provider request was sent. Local work can continue.")
                     }
-                    "Master: ${r.master_mp4}\nFCPXML: ${r.fcpxml_path}\nEDL: ${r.edl_path}\n\n${r.log}"
+                    fail crimson_err("over_budget", "$price. Nothing was made. To go ahead: crimson render ${if is_document(root) { "\"$root\"" } else { pid.clone() }} --budget ${(cents + 99) / 100}")
+                }
+                if cents > 0 { std.sys.Stdio.eprintln("$price") }
+                let order_id = ""
+                let job_id = ""
+                if cents > 0 {
+                    let kind = if sid.is_empty() { "batch" } else if find_audio_index(p, sid) is .Some(ix) { p.audio_clips[ix].track.clone() } else if find_shot_index(p, sid) is .Some(ix) { p.shots[ix].kind.clone() } else { "media" }
+                    let target = if sid.is_empty() { "batch" } else { sid.clone() }
+                    let (reserved, oid, jid) = begin_paid_order(root, p.clone(), kind, target, cents, now_ms())?
+                    p = reserved
+                    order_id = oid
+                    job_id = jid
+                }
+                let outcome: Result<str, CrimsonError> = try {
+                    if !sid.is_empty() {
+                        let r = render_takes(root, repo_root, p.clone(), sid, preview)?
+                        if !r.ok {
+                            let _ = finish_paid_order(root, r.project.clone(), order_id, job_id, cents, false, now_ms())?
+                            fail crimson_err("render_failed", r.log)
+                        }
+                        if cents > 0 { let _ = finish_paid_order(root, r.project.clone(), order_id, job_id, cents, true, now_ms())? }
+                        "Rendered ${sid} -> ${r.output_path}\n${r.log}"
+                    } else {
+                        let r = render_all_and_assemble(root, repo_root, p.clone(), preview)?
+                        if !r.ok {
+                            let _ = finish_paid_order(root, r.project.clone(), order_id, job_id, cents, false, now_ms())?
+                            fail crimson_err("render_partial_failure", "One or more shots failed during render-all:\n${r.log}")
+                        }
+                        if cents > 0 { let _ = finish_paid_order(root, r.project.clone(), order_id, job_id, cents, true, now_ms())? }
+                        "Master: ${r.master_mp4}\nFCPXML: ${r.fcpxml_path}\nEDL: ${r.edl_path}\n\n${r.log}"
+                    }
+                }
+                match outcome {
+                    .Ok(text) => text,
+                    .Err(e) => {
+                        if cents > 0 && !order_id.is_empty() {
+                            let latest = load_project(root, p.id)?
+                            let _ = try { finish_paid_order(root, latest, order_id, job_id, cents, false, now_ms())?; true } catch { CrimsonError { .. } => false }
+                        }
+                        fail e
+                    },
                 }
             }
         } else if cmd == "gemini" {
@@ -712,12 +856,47 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Host, ui.WindowHost, ui.deskt
             } else {
                 let p = load_project(root, args[2])?
                 let clip = AudioClip { id: "", track: "music", start_ms: flag_u64(args, "--at", 0), name: flag_val(args, "--name", "") }
-                if sub == "voice" {
+                if sub == "anchor" && args.len() > 4 {
+                    let id = args[3].clone()
+                    let .Some(ix) = find_audio_index(p, id) else { fail crimson_err("not_found", "no audio clip '$id'") }
+                    let text = args[4].clone()
+                    p.audio_clips[ix].anchor = if text.trim() == "none" || text.trim() == "off" { .None } else { clip_anchor(text)? }
+                    let _ = retime_anchored_cues(mut p)
+                    let saved = save_project(root, move p)?
+                    let c = saved.audio_clips[ix]
+                    let where = if c.anchor is .Some(a) { describe_anchor(a) } else { "free" }
+                    "Cue '$id' is now ${where} at ${c.start_ms} ms."
+                } else if sub == "pronounce" && args.len() > 4 {
+                    let id = args[3].clone()
+                    let .Some(ix) = find_audio_index(p, id) else { fail crimson_err("not_found", "no audio clip '$id'") }
+                    let text = args[4].clone()
+                    p.audio_clips[ix].pronunciation = if text.trim() == "none" || text.trim() == "off" { [] } else { claimed_pronunciations(text)? }
+                    let saved = save_project(root, move p)?
+                    let c = saved.audio_clips[ix]
+                    let n = c.pronunciation.len()
+                    "Saved $n pronunciation ${if n == 1 { "rule" } else { "rules" }} for '$id'. Printed captions are unchanged."
+                } else if sub == "take" && args.len() > 3 {
+                    let id = args[3].clone()
+                    let .Some(ix) = find_audio_index(p, id) else { fail crimson_err("not_found", "no audio clip '$id'") }
+                    if args.len() == 4 {
+                        let c = p.audio_clips[ix]
+                        let names: Vec<str> = c.takes.map(|t| "${std.path.file_name(t.path) ?? t.path}")
+                        if names.is_empty() { "No earlier takes." } else { "Current: ${std.path.file_name(c.path) ?? c.path}
+Earlier: ${std.text.join(names, ", ")}" }
+                    } else {
+                        let at = try { std.num.parse_u64(args[4])? } catch { std.Malformed { .. } => fail crimson_err("bad_audio", "Give a take number."), std.Overflow { .. } => fail crimson_err("bad_audio", "Give a take number.") }
+                        if !choose_audio_take(mut p.audio_clips[ix], at) { fail crimson_err("bad_audio", "That take does not exist.") }
+                        let _ = save_project(root, move p)?
+                        "Playing take $at of '$id'. Earlier takes stay."
+                    }
+                } else if sub == "voice" {
                     clip.track = "voice"
                     clip.prompt = flag_val(args, "--text", "")
                     clip.voice = flag_val(args, "--voice", project_voice(p.provider, ""))
                     clip.style = flag_val(args, "--style", "")
                     clip.volume = flag_u64(args, "--volume", 100)
+                    clip.anchor = clip_anchor(flag_val(args, "--anchor", ""))?
+                    clip.pronunciation = claimed_pronunciations(flag_val(args, "--pronounce", ""))?
                     let (_, log) = add_generated_audio(root, move p, move clip, !has_flag(args, "--at"))?
                     log
                 } else if sub == "music" {
@@ -737,6 +916,7 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Host, ui.WindowHost, ui.deskt
                     clip.auto_duck = !has_flag(args, "--no-duck")
                     clip.path = real_path(flag_val(args, "--file", ""))
                     if clip.path.is_empty() { fail crimson_err("not_found", "--file not found") }
+                    clip.anchor = clip_anchor(flag_val(args, "--anchor", ""))?
                     let volume: Option<u64> = if flag_val(args, "--volume", "").is_empty() { .None } else { .Some(flag_u64(args, "--volume", 100)) }
                     let saved = add_audio_file(root, move p, move clip, volume, !has_flag(args, "--at"))?
                     "Added ${saved.audio_clips[saved.audio_clips.len() - 1].name} to the ${saved.audio_clips[saved.audio_clips.len() - 1].track} track"
@@ -749,6 +929,79 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Host, ui.WindowHost, ui.deskt
                 } else {
                     fail crimson_err("usage", "usage: crimson audio voice|music|effect|import|remove <project_id> ...")
                 }
+            }
+        } else if cmd == "edit" {
+            if args.len() < 3 { fail crimson_err("usage", usage_of("edit")) }
+            let sub = args[1]
+            let p = load_project(root, args[2])?
+            let tl = compute_timeline(p)
+            if sub == "trim" && args.len() > 3 {
+                let id = args[3].clone()
+                let .Some(ix) = find_shot_index(p, id) else { fail crimson_err("bad_shot", "Select a shot to trim.") }
+                if has_flag(args, "--by") {
+                    let frames = try { std.num.parse_i64(flag_val(args, "--by", "0"))? } catch { std.Malformed { .. } => fail crimson_err("bad_edit", "Give --by a whole number of frames."), std.Overflow { .. } => fail crimson_err("bad_edit", "Give --by a whole number of frames.") }
+                    trim_shot_start(mut p, tl, ix, frames)
+                } else if has_flag(args, "--duration-ms") {
+                    let ms = try { std.num.parse_u64(flag_val(args, "--duration-ms", ""))? } catch { std.Malformed { .. } => fail crimson_err("bad_edit", "Give --duration-ms a positive length."), std.Overflow { .. } => fail crimson_err("bad_edit", "Give --duration-ms a positive length.") }
+                    if ms == 0 { fail crimson_err("bad_edit", "Choose a duration of at least one millisecond.") }
+                    set_shot_frames(mut p, ix, ms_to_nearest_frame(ms, tl.fps), tl.fps)
+                } else { fail crimson_err("usage", "Use --by FRAMES or --duration-ms MS with edit trim.") }
+                let saved = save_project(root, move p)?
+                let cut = compute_timeline(saved)
+                "Trimmed ‘$id’ to ${cut.shots[ix].start_tc} → ${cut.shots[ix].end_tc} (${cut.shots[ix].frames} frames). An anchored cues followed."
+            } else if sub == "split" && args.len() > 3 {
+                let id = args[3].clone()
+                let ms = try { std.num.parse_u64(flag_val(args, "--at-ms", ""))? } catch { std.Malformed { .. } => fail crimson_err("bad_edit", "Give --at-ms a timeline time."), std.Overflow { .. } => fail crimson_err("bad_edit", "Give --at-ms a timeline time.") }
+                let at = ms_to_nearest_frame(ms, tl.fps)
+                let .Some(fresh) = split_clip(mut p, tl, id.clone(), at) else { fail crimson_err("bad_edit", "That cut is outside the clip or leaves fewer than two frames.") }
+                let saved = save_project(root, move p)?
+                let cut = compute_timeline(saved)
+                "Split ‘$id’ at ${cut.shots[0].start_tc}. New clip: $fresh."
+            } else if sub == "cut" {
+                let from = ms_to_nearest_frame(try { std.num.parse_u64(flag_val(args, "--from-ms", "0"))? } catch { std.Malformed { .. } => fail crimson_err("bad_edit", "Give --from-ms a timeline time."), std.Overflow { .. } => fail crimson_err("bad_edit", "Give --from-ms a timeline time.") }, tl.fps)
+                let to = ms_to_nearest_frame(try { std.num.parse_u64(flag_val(args, "--to-ms", ""))? } catch { std.Malformed { .. } => fail crimson_err("bad_edit", "Give --to-ms a timeline time."), std.Overflow { .. } => fail crimson_err("bad_edit", "Give --to-ms a timeline time.") }, tl.fps)
+                if to <= from { fail crimson_err("bad_edit", "Give an end after the start.") }
+                let gone = cut_time(mut p, from, to)
+                if gone == 0 { fail crimson_err("bad_edit", "That range is empty or outside the video.") }
+                let _ = save_project(root, move p)?
+                "Removed ${gone} frames (${gone * 1000 / tl.fps} ms). Anchored cues followed, captions and overlays were cut, and music stayed on its own clock."
+            } else if sub == "transition" && args.len() > 4 {
+                let id = args[3].clone()
+                let how = args[4].clone()
+                if !["cut", "fade", "punch", "flash", "through", "flow"].any(|t| t == how) { fail crimson_err("bad_edit", "Choose cut, fade, punch, flash, through or flow.") }
+                let .Some(ix) = find_shot_index(p, id) else { fail crimson_err("bad_shot", "Select a shot.") }
+                p.shots[ix].transition = how.clone()
+                p.shots[ix].transition_ms = if how == "fade" { flag_u64(args, "--ms", if p.shots[ix].transition_ms == 0 { 500 } else { p.shots[ix].transition_ms }) } else { 0 }
+                let _ = validate_setup_change(p, p)?
+                let saved = save_project(root, move p)?
+                let extra = if saved.shots[ix].transition == "fade" { " (${saved.shots[ix].transition_ms} ms)" } else { "" }
+                "Transition on ‘$id’ is now ${saved.shots[ix].transition}$extra."
+            } else if sub == "fade" && args.len() > 3 {
+                let id = args[3].clone()
+                let .Some(ix) = find_audio_index(p, id) else { fail crimson_err("not_found", "Select a sound clip.") }
+                if has_flag(args, "--in") {
+                    let text = flag_val(args, "--in", "")
+                    if text == "none" || text == "off" { p.audio_clips[ix].fade_in_ms = .None }
+                    else { p.audio_clips[ix].fade_in_ms = .Some(try { std.num.parse_u64(text)? } catch { std.Malformed { .. } => fail crimson_err("bad_edit", "Give --in a millisecond length or none."), std.Overflow { .. } => fail crimson_err("bad_edit", "Give --in a millisecond length or none.") }) }
+                }
+                if has_flag(args, "--out") {
+                    let text = flag_val(args, "--out", "")
+                    if text == "none" || text == "off" { p.audio_clips[ix].fade_out_ms = .None }
+                    else { p.audio_clips[ix].fade_out_ms = .Some(try { std.num.parse_u64(text)? } catch { std.Malformed { .. } => fail crimson_err("bad_edit", "Give --out a millisecond length or none."), std.Overflow { .. } => fail crimson_err("bad_edit", "Give --out a millisecond length or none.") }) }
+                }
+                let saved = save_project(root, move p)?
+                let c = saved.audio_clips[ix]
+                "Fades for ‘$id’: in ${if c.fade_in_ms is .Some(ms) { "$ms ms" } else { "auto" }}, out ${if c.fade_out_ms is .Some(ms) { "$ms ms" } else { "auto" }}."
+            } else if sub == "volume" && args.len() > 3 {
+                let id = args[3].clone()
+                let value = std.num.clamp(flag_u64(args, "--value", 100), 0u64, 150u64)
+                if find_shot_index(p, id) is .Some(ix) { p.shots[ix].volume = value }
+                else if find_audio_index(p, id) is .Some(ix) { p.audio_clips[ix].volume = value }
+                else { fail crimson_err("not_found", "Select a shot or sound clip.") }
+                let _ = save_project(root, move p)?
+                "Volume for ‘$id’ is $value%."
+            } else {
+                fail crimson_err("usage", usage_of("edit"))
             }
         } else if cmd == "baku" {
             if args.len() < 4 || args[1] != "run" {

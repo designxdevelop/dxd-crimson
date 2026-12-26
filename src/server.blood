@@ -39,6 +39,14 @@ priv const R_PROVIDER_PREVIEW: u32 = 49
 priv const R_SEQUENCE: u32 = 41
 priv const R_ESTIMATE: u32 = 42
 priv const R_MEDIA: u32 = 40
+priv const R_BUDGET_GET: u32 = 50
+priv const R_BUDGET_POST: u32 = 51
+priv const R_RULES_GET: u32 = 52
+priv const R_RULES_POST: u32 = 53
+priv const R_SHADER_GET: u32 = 54
+priv const R_SHADER_POST: u32 = 55
+priv const R_SHADER_ROOT: u32 = 56
+priv const R_TIMELINE_EDIT: u32 = 57
 
 @derive(std.Json)
 priv struct ProjectSnapshot {
@@ -133,7 +141,7 @@ priv struct PlanReq {
     pub story_length: Option<StoryLength> = .None,
 }
 
-@derive(std.Json)
+@derive(std.Json, Copy)
 priv struct PlanInfo {
     pub story_length: StoryLength,
     pub writer_parts: u64,
@@ -444,7 +452,7 @@ priv fn err_resp(err: CrimsonError) -> http.Response {
     } else if "already_exists duplicate_shot_id one_video missing_audio voice_timing stale_direction local_3d_required needs_setup needs_local site_in_story device_unavailable".split(" ").contains(err.code) ||
         (err.code.starts_with("missing_") && err.code.ends_with("_key")) {
         409u16
-    } else if "device_length device_brief device_mode device_tour".split(" ").contains(err.code) {
+    } else if "device_length device_brief device_mode device_tour pinned_rule".split(" ").contains(err.code) {
         400u16
     } else if err.code == "forbidden_script_path" || err.code == "forbidden_image_path" || err.code == "forbidden_bucket" {
         403u16
@@ -494,6 +502,14 @@ priv layer StudioExchange(work_root: str, repo_root: str, port: u16): http.Excha
         b.add(http.Method.Post, "/api/projects/{id}/shots/{shot_id}/render", R_SHOT_RENDER)?
         b.add(http.Method.Get, "/api/projects/{id}/shots/{shot_id}/optics", R_LENS_GET)?
         b.add(http.Method.Get, "/api/projects/{id}/shots/{shot_id}/materials", R_MATERIALS_GET)?
+        b.add(http.Method.Get, "/api/projects/{id}/budget", R_BUDGET_GET)?
+        b.add(http.Method.Post, "/api/projects/{id}/budget", R_BUDGET_POST)?
+        b.add(http.Method.Get, "/api/projects/{id}/rules", R_RULES_GET)?
+        b.add(http.Method.Post, "/api/projects/{id}/rules", R_RULES_POST)?
+        b.add(http.Method.Post, "/api/projects/{id}/shader", R_SHADER_ROOT)?
+        b.add(http.Method.Post, "/api/projects/{id}/timeline", R_TIMELINE_EDIT)?
+        b.add(http.Method.Get, "/api/projects/{id}/shots/{shot_id}/shader", R_SHADER_GET)?
+        b.add(http.Method.Post, "/api/projects/{id}/shots/{shot_id}/shader", R_SHADER_POST)?
         b.add(http.Method.Post, "/api/projects/{id}/shots/{shot_id}/materials", R_MATERIALS_APPLY)?
         b.add(http.Method.Post, "/api/projects/{id}/shots/{shot_id}/convert", R_CONVERT)?
         b.add(http.Method.Post, "/api/projects/{id}/shots/{shot_id}/optics", R_LENS_APPLY)?
@@ -797,6 +813,103 @@ priv layer StudioExchange(work_root: str, repo_root: str, port: u16): http.Excha
             }
             match action {
                 .Ok(env) => http.Response.json(200u16, env),
+                .Err(e) => err_resp(e),
+            }
+        } else if rid == R_TIMELINE_EDIT {
+            let action: Result<TimelineEditResult, CrimsonError> = try {
+                let before = read_revision(work_root, req.param(0) ?? "", revision)?
+                let raw = body_str_of(req)
+                let data = try { std.json.Value.parse(if raw.trim().is_empty() { "{}" } else { raw })? } catch { std.json.Bad { .. } => fail crimson_err("bad_edit", "Send a JSON object with a timeline action.") }
+                edit_timeline(work_root, before, data)?
+            }
+            match action {
+                .Ok(result) => http.Response.json(200u16, result),
+                .Err(e) => err_resp(e),
+            }
+        } else if rid == R_SHADER_GET {
+            let action: Result<ShaderResult, CrimsonError> = try {
+                let p = read_revision(work_root, req.param(0) ?? "", revision)?
+                shader_state(p, req.param(1) ?? "")
+            }
+            match action {
+                .Ok(result) => http.Response.json(200u16, result),
+                .Err(e) => err_resp(e),
+            }
+        } else if rid == R_SHADER_POST || rid == R_SHADER_ROOT {
+            let action: Result<ShaderEnvelope, CrimsonError> = try {
+                let before = read_revision(work_root, req.param(0) ?? "", revision)?
+                let raw = body_str_of(req)
+                let data = try { std.json.Value.parse(if raw.trim().is_empty() { "{}" } else { raw })? } catch { std.json.Bad { .. } => fail crimson_err("bad_shader", "Send a JSON object with shader fields.") }
+                let how = mcp_arg_str(data, "action", "")
+                let shot_id = if rid == R_SHADER_POST { req.param(1) ?? "" } else { mcp_arg_str(data, "clip_id", "") }
+                if how == "undo" || how == "redo" {
+                    let ok = if how == "undo" { shader_undo(mut before) } else { shader_redo(mut before) }
+                    if ok { let _ = preflight_setup_change(repo_root, read_revision(work_root, before.id, .None)?, before)?; let _ = save_project(work_root, move before)?; }
+                    let p = load_project(work_root, req.param(0) ?? "")?
+                    let result = ShaderResult { action: how.clone(), changed: ok, message: if ok { if how == "undo" { "Undid the last surface-rule change." } else { "Redid the surface-rule change." } } else { "Nothing to $how." }, history_undo: p.shader_undo.len(), history_redo: p.shader_redo.len(), revisions: p.shaders.clone(), ..ShaderResult {} }
+                    shader_envelope(result, p)
+                } else if how == "read" || how == "list" {
+                    shader_envelope(shader_state(before, shot_id), before)
+                } else {
+                    let .Ok(req_form) = (try std.json.decode<ShaderRequest>(data.encode())) else { fail crimson_err("bad_shader", "Check the shader request fields.") }
+                    if shot_id.is_empty() { req_form.shot = mcp_arg_str(data, "shot", "") } else { req_form.shot = shot_id.clone() }
+                    if how == "preview" { req_form.preview = true }
+                    let (next, result) = apply_shader_rule(before.clone(), req_form, now_ms())?
+                    if result.changed {
+                        let _ = preflight_setup_change(repo_root, before, next)?
+                        let saved = save_project(work_root, move next)?
+                        shader_envelope(result, saved)
+                    } else { shader_envelope(result, before) }
+                }
+            }
+            match action {
+                .Ok(env) => http.Response.json(200u16, env),
+                .Err(e) => err_resp(e),
+            }
+        } else if rid == R_RULES_GET {
+            let action: Result<RulesView, CrimsonError> = try {
+                let p = read_revision(work_root, req.param(0) ?? "", revision)?
+                rules_view(p, [], "")
+            }
+            match action {
+                .Ok(view) => http.Response.json(200u16, view),
+                .Err(e) => err_resp(e),
+            }
+        } else if rid == R_RULES_POST {
+            let action: Result<RulesView, CrimsonError> = try {
+                let before = read_revision(work_root, req.param(0) ?? "", revision)?
+                let raw = body_str_of(req)
+                let data = try { std.json.Value.parse(if raw.trim().is_empty() { "{}" } else { raw })? } catch { std.json.Bad { .. } => fail crimson_err("bad_rule", "Send a JSON object with a rule action.") }
+                let next = before.clone()
+                let (changed, view) = rules_action(mut next, data, now_ms())?
+                if changed { let _ = save_project(work_root, move next)? }
+                view
+            }
+            match action {
+                .Ok(view) => http.Response.json(200u16, view),
+                .Err(e) => err_resp(e),
+            }
+        } else if rid == R_BUDGET_GET {
+            let action: Result<SpendView, CrimsonError> = try {
+                let p = read_revision(work_root, req.param(0) ?? "", revision)?
+                spend_view(p, "", .None, "", false)
+            }
+            match action {
+                .Ok(view) => http.Response.json(200u16, view),
+                .Err(e) => err_resp(e),
+            }
+        } else if rid == R_BUDGET_POST {
+            let action: Result<SpendView, CrimsonError> = try {
+                let before = read_revision(work_root, req.param(0) ?? "", revision)?
+                let raw = body_str_of(req)
+                let data = try { std.json.Value.parse(if raw.trim().is_empty() { "{}" } else { raw })? } catch { std.json.Bad { .. } => fail crimson_err("bad_budget", "Send a JSON object with a ledger action.") }
+                let next = before.clone()
+                let view = budget_action(mut next, data, now_ms())?
+                if view.changed { let _ = save_project(work_root, move next)? }
+                view
+            }
+            match action {
+                .Ok(view) => http.Response.json(200u16, view),
                 .Err(e) => err_resp(e),
             }
         } else if rid == R_MATERIALS_GET {

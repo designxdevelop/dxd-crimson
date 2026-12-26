@@ -1,0 +1,1991 @@
+namespace dxd_crimson
+
+/// Crimson 1.3 "shaders from prompts": typed rule graphs compiled to native
+/// Baku materials or Bloodshot studio controls, with explicit capability
+/// reports, deterministic brief recipes and ordinary-language control edits.
+/// This module is pure data: no project fields, executable source, paths or
+/// URLs are ever accepted in a graph.
+@derive(std.Json, std.Eq)
+pub struct ShaderControl {
+    pub id: str = "",
+    pub label: str = "",
+    pub unit: str = "",
+    pub min: f64 = 0.0,
+    pub max: f64 = 1.0,
+    pub default: f64 = 0.0,
+    pub value: f64 = 0.0,
+    pub step: f64 = 0.01,
+}
+
+@derive(std.Json, std.Eq)
+pub struct ShaderRevision {
+    pub id: str = "",
+    pub name: str = "",
+    pub version: u64 = 1,
+    pub intent: str = "",
+    pub graph: std.json.Value = .Null,
+    pub controls: Vec<ShaderControl> = [],
+    pub material_id: str = "",
+    pub base_material: str = "",
+    pub dependencies: Vec<str> = [],
+    pub created_ms: u64 = 0,
+}
+
+@derive(std.Json, std.Eq)
+pub struct ShaderTarget {
+    pub objects: Vec<str> = [],
+    pub material: str = "",
+    pub shot: str = "",
+    pub scope: str = "here",
+}
+
+@derive(std.Json, std.Eq)
+pub struct ShaderSupport {
+    pub status: str = "exact",
+    pub limitations: Vec<str> = [],
+    pub operations: Vec<str> = [],
+}
+
+@derive(std.Json, std.Eq)
+pub struct ShaderCompilation {
+    pub support: ShaderSupport = ShaderSupport {},
+    pub material: std.json.Value = .Null,
+    pub controls: Vec<ShaderControl> = [],
+    pub material_id: str = "",
+}
+
+@derive(std.Json, std.Eq)
+pub struct ShaderBinding {
+    pub revision: str = "",
+    pub material: str = "",
+    pub targets: Vec<str> = [],
+    pub scope: str = "here",
+    pub shots: Vec<str> = [],
+}
+
+@derive(std.Json, std.Eq)
+priv struct PreparedGraph {
+    material: std.json.Value,
+    ops: Vec<std.json.Value>,
+    controls: Vec<ShaderControl>,
+    operations: Vec<str>,
+    missing: Vec<str>,
+    approximations: Vec<str>,
+    has_emission: bool,
+    op_total: u64,
+}
+
+const SHADER_UNITS: [str; 8] = ["", "m", "cm", "mm", "deg", "0-1", "s", "nits"]
+const SHADER_WEIGHTS: [str; 9] = ["roughness", "metallic", "transmission", "coat", "coatRoughness", "sheen", "subsurface", "anisotropy", "alpha"]
+const SHADER_FORBIDDEN: [str; 20] = ["glsl", "code", "script", "path", "url", "file", "python", "javascript", "driver", "eval",
+    "expr", "expression", "source_code", "shader_source", "input", "inputs", "link", "links", "edge_from", "node_graph"]
+const SHADER_SCANS: [str; 7] = ["scan:walnut", "scan:jute", "scan:plaster", "scan:steel", "scan:soil", "scan:shore", "scan:ochre"]
+const SHADER_MATERIAL_KEYS: [str; 19] = ["base", "type", "color", "roughness", "metallic", "transmission", "coat", "coatRoughness",
+    "sheen", "subsurface", "anisotropy", "alpha", "emission", "strength", "ior", "absorption", "grain", "texture", "keys"]
+const SHADER_TEXTURE_KEYS: [str; 12] = ["source", "projection", "matchColor", "scale", "tile", "turn", "amount", "stretch", "offset",
+    "relief", "height", "displace"]
+const SHADER_GRAIN_KEYS: [str; 7] = ["size", "aspect", "axis", "rings", "height", "roughness", "contrast"]
+const SHADER_BLENDS: [str; 8] = ["mix", "multiply", "screen", "add", "overlay", "difference", "darken", "lighten"]
+const SHADER_CHANNELS: [str; 11] = ["color", "strength", "roughness", "metallic", "transmission", "coat", "coatRoughness",
+    "sheen", "subsurface", "anisotropy", "alpha"]
+
+priv fn shader_err(message: str) -> CrimsonError { crimson_err("bad_shader", message) }
+
+priv fn in_list(items: [str], item: str) -> bool {
+    for x in items { if x == item { return true } }
+    false
+}
+
+priv fn shader_id(s: str) -> bool {
+    if s.is_empty() || s.len() > 60 || s == "." || s.contains("..") { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let letter = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        let digit = b >= 48u8 && b <= 57u8
+        if !letter && !digit && b != 95u8 && b != 45u8 { return false }
+    }
+    true
+}
+
+priv fn shader_material_id(s: str) -> bool {
+    if s.is_empty() || s.len() > 60 || s == "." || s.contains("..") { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let letter = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        let digit = b >= 48u8 && b <= 57u8
+        if !letter && !digit && b != 95u8 && b != 45u8 && b != 46u8 { return false }
+    }
+    true
+}
+
+priv fn shader_color(s: str) -> bool {
+    if s.len() != 7 || s.byte(0) != 35u8 { return false }
+    for i in 1..7 {
+        let b = s.byte(i)
+        let digit = b >= 48u8 && b <= 57u8
+        let upper = b >= 65u8 && b <= 70u8
+        let lower = b >= 97u8 && b <= 102u8
+        if !digit && !upper && !lower { return false }
+    }
+    true
+}
+
+priv fn shader_texture_scan(source: str) -> bool { in_list(SHADER_SCANS, source) }
+
+priv fn shader_texture_source(source: str) -> bool {
+    source == "artwork" || source == "dark_rock" || shader_texture_scan(source)
+}
+
+priv fn jstr(s: str) -> std.json.Value { .Str { value: s.clone() } }
+
+priv fn num_value(n: f64) -> std.json.Value {
+    if std.f64.is_finite(n) && std.f64.floor(n) == n && n.abs() <= 1.0e15 { .Number { value: std.json.Number { text: "${n.to_i64()}" } } }
+    else { std.json.Value.from_f64(n) }
+}
+
+priv fn list_value(items: Vec<std.json.Value>) -> std.json.Value { .List { items: items.clone().items } }
+
+priv fn shader_obj(pairs: [(str, std.json.Value)]) -> std.json.Value {
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    for pair in pairs {
+        let (key, value) = pair
+        keys.push(key.clone())
+        values.push(value.clone())
+    }
+    .Object { keys: keys.items, values: values.items }
+}
+
+priv fn shader_obj_vec(pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    for pair in pairs {
+        let (key, value) = pair
+        keys.push(key.clone())
+        values.push(value.clone())
+    }
+    .Object { keys: keys.items, values: values.items }
+}
+
+priv fn field_owned(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if v.get_view(key) is .Some(found) { .Some(found.to_owned()) } else { .None }
+}
+
+priv fn check_keys(v: std.json.Value, allowed: [str], label: str) fails { CrimsonError } {
+    let .Object { keys, .. } = v else { fail shader_err("${label} needs an object.") }
+    let seen = Set.new<str>()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if !seen.insert(key.clone()) { fail shader_err("${label} repeats the field '$key'.") }
+        if !in_list(allowed, key) { fail shader_err("${label}.${key} is not a supported field.") }
+    }
+}
+
+priv fn scan_fields(v: std.json.Value, depth: u64) fails { CrimsonError } {
+    if depth > 12 { fail shader_err("This shader graph is nested too deeply.") }
+    match v {
+        .Object { keys, values } => {
+            let seen = Set.new<str>()
+            for i in 0..keys.len() {
+                let key = keys[i]
+                if key.is_empty() || key.len() > 80 || !seen.insert(key.clone()) { fail shader_err("A shader object has an empty, overlong or repeated field '$key'.") }
+                if in_list(SHADER_FORBIDDEN, key) {
+                    if key == "input" || key == "inputs" || key == "link" || key == "links" {
+                        fail shader_err("Shader graphs are acyclic lists of ops; remove '$key' links or cycles.")
+                    }
+                    fail shader_err("Executable or external field '$key' is not allowed in shader graphs.")
+                }
+                scan_fields(values[i], depth + 1)?
+            }
+        },
+        .List { items } => {
+            if items.len() > 256 { fail shader_err("A shader list has too many entries.") }
+            for i in 0..items.len() { scan_fields(items[i], depth + 1)? }
+        },
+        .Str { value } => { if value.len() > 8192 { fail shader_err("A shader text value is too long.") } },
+        .Number { .. } => {
+            let .Some(n) = v.as_f64() else { fail shader_err("Use finite numbers in shader graphs.") }
+            if !std.f64.is_finite(n) || n.abs() > 1.0e15 { fail shader_err("A shader number is outside the supported range.") }
+        },
+        _ => {},
+    }
+}
+
+priv fn check_color_text(text: str, label: str) fails { CrimsonError } {
+    if !shader_color(text) { fail shader_err("${label} needs a #rrggbb colour.") }
+}
+
+priv fn check_color_value(raw: std.json.Value, label: str) fails { CrimsonError } {
+    let .Some(text) = raw.as_str() else { fail shader_err("${label} needs a #rrggbb colour.") }
+    check_color_text(text, label)?
+}
+
+priv fn check_num_range(n: f64, lo: f64, hi: f64, label: str) fails { CrimsonError } {
+    if !std.f64.is_finite(n) || n < lo || n > hi { fail shader_err("${label} must be a number between $lo and $hi.") }
+}
+
+priv fn text_opt(v: std.json.Value, key: str, label: str) -> Option<str> fails { CrimsonError } {
+    let .Some(raw) = field_owned(v, key) else { return .None }
+    let .Some(text) = raw.as_str() else { fail shader_err("${label}.${key} needs text.") }
+    .Some(text.clone())
+}
+
+priv fn text_req(v: std.json.Value, key: str, label: str) -> str fails { CrimsonError } {
+    let .Some(text) = text_opt(v, key, label)? else { fail shader_err("${label} needs $key.") }
+    text
+}
+
+priv fn bool_opt(v: std.json.Value, key: str, label: str) -> Option<bool> fails { CrimsonError } {
+    let .Some(raw) = field_owned(v, key) else { return .None }
+    let .Some(flag) = raw.as_bool() else { fail shader_err("${label}.${key} needs true or false.") }
+    .Some(flag)
+}
+
+priv fn plain_num_opt(v: std.json.Value, key: str, label: str) -> Option<f64> fails { CrimsonError } {
+    let .Some(raw) = field_owned(v, key) else { return .None }
+    let .Some(n) = raw.as_f64() else { fail shader_err("${label}.${key} needs a number.") }
+    if !std.f64.is_finite(n) || n.abs() > 1.0e15 { fail shader_err("${label}.${key} needs a finite number.") }
+    .Some(n)
+}
+
+priv fn resolve_number(raw: std.json.Value, controls: Map<str, f64>, label: str, depth: u64) -> f64 fails { CrimsonError } {
+    if depth > 8 { fail shader_err("${label} nests control references too deeply.") }
+    match raw {
+        .Number { .. } => {
+            let .Some(n) = raw.as_f64() else { fail shader_err("${label} needs a finite number.") }
+            if !std.f64.is_finite(n) || n.abs() > 1.0e15 { fail shader_err("${label} needs a finite number.") }
+            n
+        },
+        .Object { .. } => {
+            check_keys(raw, ["control", "add", "multiply"], label)?
+            let id = text_req(raw, "control", label)?
+            let .Some(base) = controls.lookup(id) else { fail shader_err("${label} refers to unknown control '$id'.") }
+            let add = if field_owned(raw, "add") is .Some(v) { resolve_number(v, controls, "${label}.add", depth + 1)? } else { 0.0 }
+            let mul = if field_owned(raw, "multiply") is .Some(v) { resolve_number(v, controls, "${label}.multiply", depth + 1)? } else { 1.0 }
+            let result = base * mul + add
+            if !std.f64.is_finite(result) || result.abs() > 1.0e15 { fail shader_err("${label} resolves to an unsupported number.") }
+            result
+        },
+        _ => fail shader_err("${label} needs a number or control reference."),
+    }
+}
+
+priv fn num_opt(v: std.json.Value, key: str, controls: Map<str, f64>, label: str) -> Option<f64> fails { CrimsonError } {
+    let .Some(raw) = field_owned(v, key) else { return .None }
+    .Some(resolve_number(raw, controls, "${label}.${key}", 0)?)
+}
+
+priv fn num_req(v: std.json.Value, key: str, controls: Map<str, f64>, label: str) -> f64 fails { CrimsonError } {
+    let .Some(n) = num_opt(v, key, controls, label)? else { fail shader_err("${label} needs $key.") }
+    n
+}
+
+priv fn resolve_bounded_triple(raw: std.json.Value, controls: Map<str, f64>, label: str, lo: f64, hi: f64) -> std.json.Value fails { CrimsonError } {
+    let .List { items } = raw else { fail shader_err("${label} needs three numbers.") }
+    if items.len() != 3 { fail shader_err("${label} needs three numbers.") }
+    let out: Vec<std.json.Value> = []
+    for i in 0..3 {
+        let n = resolve_number(items[i].clone(), controls, "${label}[$i]", 0)?
+        check_num_range(n, lo, hi, "${label}[$i]")?
+        out.push(num_value(n))
+    }
+    list_value(out)
+}
+
+priv fn resolve_vec3(raw: std.json.Value, controls: Map<str, f64>, label: str) -> std.json.Value fails { CrimsonError } {
+    resolve_bounded_triple(raw, controls, label, -30000.0, 30000.0)?
+}
+
+priv fn resolve_direction(raw: std.json.Value, controls: Map<str, f64>, label: str) -> std.json.Value fails { CrimsonError } {
+    let vec = resolve_vec3(raw, controls, label)?
+    let .List { items } = vec else { fail shader_err("${label} needs three numbers.") }
+    let squared = 0.0
+    for i in 0..items.len() {
+        let n = items[i].as_f64() ?? 0.0
+        squared += n * n
+    }
+    if squared <= 1.0e-8 { fail shader_err("${label} needs a nonzero direction.") }
+    vec
+}
+
+priv fn resolve_uv_pair(raw: std.json.Value, controls: Map<str, f64>, label: str, lo: f64, hi: f64, neutral: f64) -> std.json.Value fails { CrimsonError } {
+    let .List { items } = raw else { fail shader_err("${label} needs [u,v] numbers.") }
+    if items.len() != 2 && items.len() != 3 { fail shader_err("${label} needs [u,v] numbers.") }
+    let out: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        let n = resolve_number(items[i].clone(), controls, "${label}[$i]", 0)?
+        check_num_range(n, lo, hi, "${label}[$i]")?
+        if i == 2 && n != neutral { fail shader_err("${label}[2] must be $neutral for UV projection.") }
+        out.push(num_value(n))
+    }
+    list_value(out)
+}
+
+priv fn resolve_range(raw: std.json.Value, controls: Map<str, f64>, label: str) -> std.json.Value fails { CrimsonError } {
+    let .List { items } = raw else { fail shader_err("${label} needs two numbers.") }
+    if items.len() != 2 { fail shader_err("${label} needs two numbers.") }
+    let a = resolve_number(items[0].clone(), controls, "${label}[0]", 0)?
+    let b = resolve_number(items[1].clone(), controls, "${label}[1]", 0)?
+    check_num_range(a, -10000.0, 10000.0, "${label}[0]")?
+    check_num_range(b, -10000.0, 10000.0, "${label}[1]")?
+    if a == b { fail shader_err("${label} needs two distinct values.") }
+    let out: Vec<std.json.Value> = []
+    out.push(num_value(a))
+    out.push(num_value(b))
+    list_value(out)
+}
+
+priv fn validate_control(c: ShaderControl, label: str) fails { CrimsonError } {
+    if !shader_id(c.id) { fail shader_err("${label} needs a safe control ID of 1 to 60 letters, digits, underscores or hyphens.") }
+    if c.label.trim().is_empty() || c.label.len() > 80 { fail shader_err("${label} needs a nonblank label up to 80 characters.") }
+    if !in_list(SHADER_UNITS, c.unit) { fail shader_err("${label}.unit must be one of \"\", m, cm, mm, deg, 0-1, s or nits.") }
+    if !std.f64.is_finite(c.min) || !std.f64.is_finite(c.max) || !std.f64.is_finite(c.default) || !std.f64.is_finite(c.value) || !std.f64.is_finite(c.step) {
+        fail shader_err("${label} needs finite numbers.")
+    }
+    if c.step <= 0.0 { fail shader_err("${label}.step must be positive.") }
+    if c.min > c.max || c.default < c.min || c.default > c.max { fail shader_err("${label} needs min <= default <= max.") }
+    if c.value < c.min || c.value > c.max { fail shader_err("${label}.value must stay between min and max.") }
+}
+
+pub fn validate_shader_controls(controls: [ShaderControl]) -> Result<(), CrimsonError> {
+    let seen = Set.new<str>()
+    for c in controls {
+        if !seen.insert(c.id.clone()) { return .Err(shader_err("Shader controls repeat the ID '${c.id}'.")) }
+        if (try validate_control(c, "control '${c.id}'")) is .Err(e) { return .Err(e) }
+    }
+    .Ok(())
+}
+
+priv fn control_from_json(v: std.json.Value, label: str) -> ShaderControl fails { CrimsonError } {
+    check_keys(v, ["id", "label", "unit", "min", "max", "default", "value", "step"], label)?
+    let id = text_req(v, "id", label)?
+    let label_text = text_opt(v, "label", label)? ?? ""
+    let unit = text_opt(v, "unit", label)? ?? ""
+    let min = plain_num_opt(v, "min", label)? ?? 0.0
+    let max = plain_num_opt(v, "max", label)? ?? 1.0
+    let default = plain_num_opt(v, "default", label)? ?? 0.0
+    let value = plain_num_opt(v, "value", label)? ?? default
+    let step = plain_num_opt(v, "step", label)? ?? 0.01
+    let c = ShaderControl { id, label: label_text, unit, min, max, default, value, step }
+    validate_control(c, label)?
+    c
+}
+
+priv fn prepare_controls(graph: std.json.Value, passed: [ShaderControl]) -> (Vec<ShaderControl>, Map<str, f64>) fails { CrimsonError } {
+    let out: Vec<ShaderControl> = []
+    let seen = Set.new<str>()
+    if field_owned(graph, "controls") is .Some(raw) {
+        let .List { items } = raw else { fail shader_err("Shader graph controls must be a list.") }
+        if items.len() > 64 { fail shader_err("Shader graph has too many controls.") }
+        for i in 0..items.len() {
+            let c = control_from_json(items[i].clone(), "controls[$i]")?
+            if !seen.insert(c.id.clone()) { fail shader_err("Shader graph repeats the control ID '${c.id}'.") }
+            out.push(c)
+        }
+    }
+    let passed_seen = Set.new<str>()
+    for c in passed {
+        if !passed_seen.insert(c.id.clone()) { fail shader_err("Shader controls repeat the ID '${c.id}'.") }
+        validate_control(c, "control '${c.id}'")?
+        if out.find_index(|x| x.id == c.id) is .Some(ix) { out[ix] = c.clone() } else { out.push(c.clone()) }
+    }
+    let values = Map.new<str, f64>()
+    for c in out { values.insert(c.id.clone(), c.value) }
+    (out, values)
+}
+
+priv fn resolve_absorption_value(raw: std.json.Value, controls: Map<str, f64>, label: str) -> std.json.Value fails { CrimsonError } {
+    check_keys(raw, ["color", "distance"], label)?
+    let color = text_req(raw, "color", label)?
+    check_color_text(color, "${label}.color")?
+    let distance = num_req(raw, "distance", controls, label)?
+    check_num_range(distance, 0.0001, 10000.0, "${label}.distance")?
+    shader_obj([("color", jstr(color)), ("distance", num_value(distance))])
+}
+
+priv fn resolve_grain_value(raw: std.json.Value, controls: Map<str, f64>, label: str) -> std.json.Value fails { CrimsonError } {
+    check_keys(raw, SHADER_GRAIN_KEYS, label)?
+    if field_owned(raw, "size") is .None { fail shader_err("${label} needs size.") }
+    let resolved = raw.clone()
+    let variation = false
+    if field_owned(raw, "size") is .Some(v) {
+        let n = resolve_number(v, controls, "${label}.size", 0)?
+        check_num_range(n, 0.00001, 100.0, "${label}.size")?
+        set_json(mut resolved, "size", num_value(n))
+    }
+    if field_owned(raw, "aspect") is .Some(v) {
+        let n = resolve_number(v, controls, "${label}.aspect", 0)?
+        check_num_range(n, 1.0, 300.0, "${label}.aspect")?
+        set_json(mut resolved, "aspect", num_value(n))
+    }
+    if field_owned(raw, "axis") is .Some(v) {
+        let axis = resolve_direction(v, controls, "${label}.axis")?
+        set_json(mut resolved, "axis", axis)
+    }
+    if bool_opt(raw, "rings", label)? is .Some(_) { }
+    if field_owned(raw, "height") is .Some(v) {
+        let n = resolve_number(v, controls, "${label}.height", 0)?
+        check_num_range(n, -0.1, 0.1, "${label}.height")?
+        if n != 0.0 { variation = true }
+        set_json(mut resolved, "height", num_value(n))
+    }
+    if field_owned(raw, "roughness") is .Some(v) {
+        let n = resolve_number(v, controls, "${label}.roughness", 0)?
+        check_num_range(n, 0.0, 1.0, "${label}.roughness")?
+        if n > 0.0 { variation = true }
+        set_json(mut resolved, "roughness", num_value(n))
+    }
+    if field_owned(raw, "contrast") is .Some(v) {
+        let n = resolve_number(v, controls, "${label}.contrast", 0)?
+        check_num_range(n, 0.0, 1.0, "${label}.contrast")?
+        if n > 0.0 { variation = true }
+        set_json(mut resolved, "contrast", num_value(n))
+    }
+    if !variation { fail shader_err("${label} needs height, roughness or contrast variation.") }
+    resolved
+}
+
+priv fn resolve_texture_value(raw: std.json.Value, controls: Map<str, f64>, label: str) -> std.json.Value fails { CrimsonError } {
+    check_keys(raw, SHADER_TEXTURE_KEYS, label)?
+    let source = text_req(raw, "source", label)?
+    if !shader_texture_source(source) { fail shader_err("${label}.source '$source' is not an allowed bundled surface, artwork or scan.") }
+    let projection = text_opt(raw, "projection", label)? ?? "triplanar"
+    if projection != "triplanar" && projection != "uv" { fail shader_err("${label}.projection must be triplanar or uv.") }
+    let uv = projection == "uv"
+    let resolved = raw.clone()
+    let .Object { keys, values } = raw else { fail shader_err("${label} needs an object.") }
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let val = values[i].clone()
+        match key {
+            "source" | "projection" => continue,
+            "matchColor" => { if val.as_bool().is_none() { fail shader_err("${label}.matchColor needs true or false.") } },
+            "scale" => {
+                let n = resolve_number(val, controls, "${label}.scale", 0)?
+                check_num_range(n, 0.001, 1000.0, "${label}.scale")?
+                set_json(mut resolved, "scale", num_value(n))
+            },
+            "tile" => {
+                let n = resolve_number(val, controls, "${label}.tile", 0)?
+                check_num_range(n, 0.001, 10000.0, "${label}.tile")?
+                set_json(mut resolved, "tile", num_value(n))
+            },
+            "turn" => {
+                let n = resolve_number(val, controls, "${label}.turn", 0)?
+                check_num_range(n, -3600.0, 3600.0, "${label}.turn")?
+                set_json(mut resolved, "turn", num_value(n))
+            },
+            "amount" => {
+                let n = resolve_number(val, controls, "${label}.amount", 0)?
+                check_num_range(n, 0.0, 1.0, "${label}.amount")?
+                set_json(mut resolved, "amount", num_value(n))
+            },
+            "relief" => {
+                let n = resolve_number(val, controls, "${label}.relief", 0)?
+                check_num_range(n, 0.0, 3.0, "${label}.relief")?
+                set_json(mut resolved, "relief", num_value(n))
+            },
+            "height" | "displace" => {
+                let n = resolve_number(val, controls, "${label}.${key}", 0)?
+                check_num_range(n, -0.25, 0.25, "${label}.${key}")?
+                set_json(mut resolved, key, num_value(n))
+            },
+            "stretch" => {
+                if uv {
+                    let v = resolve_uv_pair(val, controls, "${label}.stretch", 0.0001, 100.0, 1.0)?
+                    set_json(mut resolved, "stretch", v)
+                } else {
+                    let v = resolve_bounded_triple(val, controls, "${label}.stretch", 0.0001, 100.0)?
+                    set_json(mut resolved, "stretch", v)
+                }
+            },
+            "offset" => {
+                if uv {
+                    let v = resolve_uv_pair(val, controls, "${label}.offset", -30000.0, 30000.0, 0.0)?
+                    set_json(mut resolved, "offset", v)
+                } else {
+                    let v = resolve_vec3(val, controls, "${label}.offset")?
+                    set_json(mut resolved, "offset", v)
+                }
+            },
+            _ => fail shader_err("${label}.${key} is not a supported texture field."),
+        }
+    }
+    if resolved.get_view("tile").is_some() && (uv || resolved.get_view("scale").is_some()) {
+        fail shader_err("${label}.tile sets a repeat distance in metres. Use triplanar projection and omit scale.")
+    }
+    resolved
+}
+
+priv fn resolve_material(raw: std.json.Value, controls: Map<str, f64>, label: str) -> std.json.Value fails { CrimsonError } {
+    check_keys(raw, SHADER_MATERIAL_KEYS, label)?
+    let base_opt = text_opt(raw, "base", label)?
+    let type_opt = text_opt(raw, "type", label)?
+    if base_opt is .Some(b) && type_opt is .Some(t) && b != t { fail shader_err("${label} has different base and type values.") }
+    let base = if base_opt is .Some(b) { b.clone() } else if type_opt is .Some(t) { t.clone() } else { "surface" }
+    if !["surface", "unlit", "frame_glaze"].any(|k| k == base) { fail shader_err("${label}.base must be surface or unlit.") }
+    if field_owned(raw, "keys").is_some() { fail shader_err("${label}.keys is not supported; use a time_key operation.") }
+    let resolved = raw.clone()
+    let .Object { keys, values } = raw else { fail shader_err("${label} needs an object.") }
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let val = values[i].clone()
+        match key {
+            "base" | "type" => continue,
+            "color" | "emission" => check_color_value(val, "${label}.${key}")?,
+            "roughness" | "metallic" | "transmission" | "coat" | "coatRoughness" | "sheen" | "subsurface" | "anisotropy" | "alpha" => {
+                let n = resolve_number(val, controls, "${label}.${key}", 0)?
+                check_num_range(n, 0.0, 1.0, "${label}.${key}")?
+                set_json(mut resolved, key, num_value(n))
+            },
+            "strength" => {
+                let n = resolve_number(val, controls, "${label}.strength", 0)?
+                check_num_range(n, 0.0, 10000.0, "${label}.strength")?
+                set_json(mut resolved, "strength", num_value(n))
+            },
+            "ior" => {
+                let n = resolve_number(val, controls, "${label}.ior", 0)?
+                check_num_range(n, 1.0, 5.0, "${label}.ior")?
+                set_json(mut resolved, "ior", num_value(n))
+            },
+            "absorption" => {
+                let a = resolve_absorption_value(val, controls, "${label}.absorption")?
+                set_json(mut resolved, "absorption", a)
+            },
+            "grain" => {
+                let g = resolve_grain_value(val, controls, "${label}.grain")?
+                set_json(mut resolved, "grain", g)
+            },
+            "texture" => {
+                let t = resolve_texture_value(val, controls, "${label}.texture")?
+                set_json(mut resolved, "texture", t)
+            },
+            _ => fail shader_err("${label}.${key} is not a supported material field."),
+        }
+    }
+    resolved
+}
+
+priv fn shader_layer_kind(kind: str) -> bool {
+    ["gradient", "noise", "wave", "cell", "edge", "light", "bands", "facing", "cavity", "random"].any(|k| k == kind)
+}
+
+priv fn spatial_kind(kind: str) -> bool {
+    ["gradient", "noise", "wave", "cell", "edge"].any(|k| k == kind)
+}
+
+priv fn shader_known_op(kind: str) -> bool {
+    shader_layer_kind(kind) || ["emission", "lamp_emission", "grain", "texture", "absorption", "transmission", "anisotropy", "time_key", "flow"].any(|k| k == kind)
+}
+
+priv fn append_layer_shape(kind: str, mut a: Vec<str>) {
+    if spatial_kind(kind) {
+        for key in ["space", "scale", "stretch", "offset", "flow"] { a.push(key.clone()) }
+    }
+    if kind == "noise" || kind == "wave" {
+        for key in ["detail", "distortion"] { a.push(key.clone()) }
+    }
+    if kind == "gradient" || kind == "wave" { a.push("axis") }
+    if kind == "light" || kind == "bands" { a.push("direction") }
+    if kind == "cavity" {
+        a.push("distance")
+        a.push("local")
+    }
+}
+
+priv fn layer_allowed(kind: str) -> Vec<str> {
+    let a: Vec<str> = []
+    for key in ["id", "op", "color", "opacity", "strength", "blend", "bands", "range", "bump", "displace", "material"] { a.push(key.clone()) }
+    for w in SHADER_WEIGHTS { a.push(w.clone()) }
+    append_layer_shape(kind, mut a)
+    a
+}
+
+priv fn mix_layer_allowed(kind: str) -> Vec<str> {
+    let a: Vec<str> = []
+    for key in ["id", "op", "material", "opacity", "bands", "range"] { a.push(key.clone()) }
+    append_layer_shape(kind, mut a)
+    a
+}
+
+priv fn state_op_allowed(kind: str) -> Vec<str> {
+    let a: Vec<str> = ["id", "op"]
+    match kind {
+        "emission" => { for k in ["color", "strength", "keys", "ramp"] { a.push(k.clone()) } },
+        "lamp_emission" => { for k in ["color", "strength", "keys", "ramp", "lamp"] { a.push(k.clone()) } },
+        "grain" => { for k in SHADER_GRAIN_KEYS { a.push(k.clone()) } },
+        "texture" => { for k in SHADER_TEXTURE_KEYS { a.push(k.clone()) } },
+        "absorption" => { for k in ["color", "distance"] { a.push(k.clone()) } },
+        "transmission" => { for k in ["color", "distance", "value", "weight", "transmission"] { a.push(k.clone()) } },
+        "anisotropy" => { for k in ["value", "weight", "anisotropy"] { a.push(k.clone()) } },
+        "time_key" => { for k in ["channel", "keys", "ease"] { a.push(k.clone()) } },
+        "flow" => { for k in ["layer", "target", "flow", "vector"] { a.push(k.clone()) } },
+        _ => {},
+    }
+    a
+}
+
+priv fn layer_writes(v: std.json.Value) -> bool {
+    if v.get_view("material").is_some() { return true }
+    if v.get_view("color").is_some() || v.get_view("strength").is_some() || v.get_view("bump").is_some() || v.get_view("displace").is_some() { return true }
+    for w in SHADER_WEIGHTS { if v.get_view(w).is_some() { return true } }
+    false
+}
+
+priv fn resolve_layer_op(raw: std.json.Value, kind: str, controls: Map<str, f64>, label: str) -> std.json.Value fails { CrimsonError } {
+    let resolved = raw.clone()
+    let .Object { keys, values } = raw else { fail shader_err("${label} needs an object.") }
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let val = values[i].clone()
+        match key {
+            "id" | "op" | "material" => continue,
+            "color" => check_color_value(val, "${label}.color")?,
+            "opacity" => {
+                let n = resolve_number(val, controls, "${label}.opacity", 0)?
+                check_num_range(n, 0.0, 1.0, "${label}.opacity")?
+                set_json(mut resolved, "opacity", num_value(n))
+            },
+            "strength" => {
+                let n = resolve_number(val, controls, "${label}.strength", 0)?
+                check_num_range(n, 0.0, 10000.0, "${label}.strength")?
+                set_json(mut resolved, "strength", num_value(n))
+            },
+            "blend" => {
+                let .Some(text) = val.as_str() else { fail shader_err("${label}.blend needs a blend name.") }
+                if !in_list(SHADER_BLENDS, text) { fail shader_err("${label}.blend is not a supported blend.") }
+            },
+            "bands" => {
+                let n = resolve_number(val, controls, "${label}.bands", 0)?
+                check_num_range(n, 2.0, 256.0, "${label}.bands")?
+                if std.f64.floor(n) != n { fail shader_err("${label}.bands needs a whole number.") }
+                set_json(mut resolved, "bands", num_value(n))
+            },
+            "range" => {
+                let r = resolve_range(val, controls, "${label}.range")?
+                set_json(mut resolved, "range", r)
+            },
+            "bump" => {
+                let n = resolve_number(val, controls, "${label}.bump", 0)?
+                check_num_range(n, -10.0, 10.0, "${label}.bump")?
+                set_json(mut resolved, "bump", num_value(n))
+            },
+            "displace" => {
+                let n = resolve_number(val, controls, "${label}.displace", 0)?
+                check_num_range(n, -0.25, 0.25, "${label}.displace")?
+                set_json(mut resolved, "displace", num_value(n))
+            },
+            "roughness" | "metallic" | "transmission" | "coat" | "coatRoughness" | "sheen" | "subsurface" | "anisotropy" | "alpha" => {
+                let n = resolve_number(val, controls, "${label}.${key}", 0)?
+                check_num_range(n, 0.0, 1.0, "${label}.${key}")?
+                set_json(mut resolved, key, num_value(n))
+            },
+            "space" => {
+                let .Some(text) = val.as_str() else { fail shader_err("${label}.space needs generated, object or world.") }
+                if !["generated", "object", "world"].any(|k| k == text) { fail shader_err("${label}.space needs generated, object or world.") }
+            },
+            "scale" => {
+                let n = resolve_number(val, controls, "${label}.scale", 0)?
+                check_num_range(n, 0.0001, 10000.0, "${label}.scale")?
+                set_json(mut resolved, "scale", num_value(n))
+            },
+            "stretch" | "offset" | "flow" => {
+                let v = resolve_vec3(val, controls, "${label}.${key}")?
+                set_json(mut resolved, key, v)
+            },
+            "detail" => {
+                let n = resolve_number(val, controls, "${label}.detail", 0)?
+                check_num_range(n, 0.0, 15.0, "${label}.detail")?
+                set_json(mut resolved, "detail", num_value(n))
+            },
+            "distortion" => {
+                let n = resolve_number(val, controls, "${label}.distortion", 0)?
+                check_num_range(n, -100.0, 100.0, "${label}.distortion")?
+                set_json(mut resolved, "distortion", num_value(n))
+            },
+            "axis" => {
+                let .Some(text) = val.as_str() else { fail shader_err("${label}.axis needs X, Y or Z.") }
+                if !["X", "Y", "Z"].any(|k| k == text) { fail shader_err("${label}.axis needs X, Y or Z.") }
+            },
+            "direction" => {
+                let v = resolve_direction(val, controls, "${label}.direction")?
+                set_json(mut resolved, "direction", v)
+            },
+            "distance" => {
+                let n = resolve_number(val, controls, "${label}.distance", 0)?
+                check_num_range(n, 0.0001, 100.0, "${label}.distance")?
+                set_json(mut resolved, "distance", num_value(n))
+            },
+            "local" => { if val.as_bool().is_none() { fail shader_err("${label}.local needs true or false.") } },
+            _ => fail shader_err("${label}.${key} is not a supported layer field."),
+        }
+    }
+    if resolved.get_view("blend").is_some() && resolved.get_view("color").is_none() && resolved.get_view("material").is_none() {
+        fail shader_err("${label}.blend needs a colour to blend.")
+    }
+    resolved
+}
+
+priv fn resolve_number_keys(raw: std.json.Value, controls: Map<str, f64>, label: str, hi: f64) -> Vec<(f64, f64)> fails { CrimsonError } {
+    let .List { items } = raw else { fail shader_err("${label} needs a list of keys.") }
+    if items.len() < 1 || items.len() > 32 { fail shader_err("${label} needs 1 to 32 keys.") }
+    let previous = -1.0
+    let out: Vec<(f64, f64)> = []
+    for i in 0..items.len() {
+        let item = items[i].clone()
+        check_keys(item, ["t", "value"], "${label}[$i]")?
+        let t = num_req(item, "t", controls, "${label}[$i]")?
+        check_num_range(t, 0.0, 1.0, "${label}[$i].t")?
+        if t <= previous { fail shader_err("${label}[$i].t must increase.") }
+        let v = num_req(item, "value", controls, "${label}[$i]")?
+        check_num_range(v, 0.0, hi, "${label}[$i].value")?
+        previous = t
+        out.push((t, v))
+    }
+    out
+}
+
+priv fn ramp_value(pairs: Vec<(f64, f64)>, scale: f64) -> std.json.Value {
+    let items: Vec<std.json.Value> = []
+    for pair in pairs {
+        let (t, v) = pair
+        items.push(shader_obj([("t", num_value(t)), ("value", num_value(v * scale))]))
+    }
+    list_value(items)
+}
+
+priv fn resolve_time_key_list(raw: std.json.Value, controls: Map<str, f64>, channel: str, label: str) -> std.json.Value fails { CrimsonError } {
+    let .List { items } = raw else { fail shader_err("${label} needs a list of keys.") }
+    if items.len() < 1 || items.len() > 32 { fail shader_err("${label} needs 1 to 32 keys.") }
+    let previous = -1.0
+    let out: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        let item = items[i].clone()
+        check_keys(item, ["t", "value"], "${label}[$i]")?
+        let t = num_req(item, "t", controls, "${label}[$i]")?
+        check_num_range(t, 0.0, 1.0, "${label}[$i].t")?
+        if t <= previous { fail shader_err("${label}[$i].t must increase.") }
+        let raw_value = field_owned(item, "value")
+        let .Some(val) = raw_value else { fail shader_err("${label}[$i] needs value.") }
+        let value = if channel == "color" {
+            check_color_value(val, "${label}[$i].value")?
+            val.clone()
+        } else {
+            let n = resolve_number(val, controls, "${label}[$i].value", 0)?
+            let hi = if channel == "strength" { 10000.0 } else { 1.0 }
+            check_num_range(n, 0.0, hi, "${label}[$i].value")?
+            num_value(n)
+        }
+        previous = t
+        out.push(shader_obj([("t", num_value(t)), ("value", value)]))
+    }
+    list_value(out)
+}
+
+priv fn without_keys(v: std.json.Value, skip: [str]) -> std.json.Value {
+    if v is .Object { keys, values } {
+        let ks: Vec<str> = []
+        let vs: Vec<std.json.Value> = []
+        for i in 0..keys.len() {
+            if in_list(skip, keys[i]) { continue }
+            ks.push(keys[i].clone())
+            vs.push(values[i].clone())
+        }
+        return .Object { keys: ks.items, values: vs.items }
+    }
+    v.clone()
+}
+
+priv fn merge_objects(base: std.json.Value, over: std.json.Value) -> std.json.Value {
+    let out = base.clone()
+    if over is .Object { keys, values } {
+        for i in 0..keys.len() { set_json(mut out, keys[i], values[i].clone()) }
+    }
+    out
+}
+
+priv fn prepare_graph(graph: std.json.Value, controls: [ShaderControl], material_id: str) -> PreparedGraph fails { CrimsonError } {
+    scan_fields(graph, 0)?
+    check_keys(graph, ["version", "intent", "material", "controls", "ops"], "Shader graph")?
+    let .Some(version) = field_owned(graph, "version") else { fail shader_err("Shader graph needs version 1.") }
+    if version.as_u64() != .Some(1u64) { fail shader_err("Shader graph needs version 1.") }
+    if field_owned(graph, "intent") is .Some(raw) {
+        let .Some(intent) = raw.as_str() else { fail shader_err("Shader graph intent needs text.") }
+        if intent.len() > 4000 { fail shader_err("Shader graph intent must be at most 4000 characters.") }
+    }
+    let .Some(mat_raw) = field_owned(graph, "material") else { fail shader_err("Shader graph needs a material.") }
+    let (active, cv) = prepare_controls(graph, controls)?
+    let resolved_mat = resolve_material(mat_raw, cv, "material")?
+    let ops_val = if field_owned(graph, "ops") is .Some(o) { o } else { list_value([]) }
+    let .List { items: ops } = ops_val else { fail shader_err("Shader graph ops must be a list.") }
+    if ops.len() > 64 { fail shader_err("Shader graph has too many operations; use at most 64.") }
+    let resolved_ops: Vec<std.json.Value> = []
+    let operations: Vec<str> = []
+    let missing: Vec<str> = []
+    let approximations: Vec<str> = []
+    let seen_ops = Set.new<str>()
+    let layer_ids: Vec<str> = []
+    let spatial_ids = Set.new<str>()
+    let layer_count = 0u64
+    let mix_count = 0u64
+    let mix_started = false
+    let has_emission = false
+    for i in 0..ops.len() {
+        let label = "ops[$i]"
+        let opv = ops[i].clone()
+        let .Object { keys: op_keys, .. } = opv else { fail shader_err("${label} needs an object.") }
+        let dup = Set.new<str>()
+        for k in 0..op_keys.len() { if !dup.insert(op_keys[k].clone()) { fail shader_err("${label} repeats the field '${op_keys[k]}'.") } }
+        let id = text_req(opv, "id", label)?
+        if !shader_id(id) { fail shader_err("${label}.id needs a short, safe ID.") }
+        if !seen_ops.insert(id.clone()) { fail shader_err("Shader graph repeats the operation ID '$id'.") }
+        let kind = text_req(opv, "op", label)?
+        if kind.is_empty() || kind.len() > 40 { fail shader_err("${label}.op needs an operation name.") }
+        if !shader_known_op(kind) {
+            missing.push("Operation '$kind' (op '$id') is not supported by the Baku compiler.")
+            operations.push(kind.clone())
+            continue
+        }
+        if shader_layer_kind(kind) {
+            let mix = opv.get_view("material").is_some()
+            let allowed = if mix { mix_layer_allowed(kind) } else { layer_allowed(kind) }
+            check_keys(opv, allowed, label)?
+            layer_count += 1
+            if layer_count > 6 { fail shader_err("Shader material allows at most six layers, including material mixes.") }
+            if mix {
+                mix_count += 1
+                mix_started = true
+                if mix_count > 2 { fail shader_err("Shader material allows at most two material mixes.") }
+                let target = text_req(opv, "material", label)?
+                if !shader_material_id(target) { fail shader_err("${label}.material needs a declared material ID.") }
+                if target == material_id { fail shader_err("${label}.material cannot mix a material with itself.") }
+            } else if mix_started {
+                fail shader_err("${label} individual mask layers must come before material mix layers.")
+            }
+            let resolved = resolve_layer_op(opv, kind, cv, label)?
+            if !mix && !layer_writes(resolved) {
+                fail shader_err("${label} needs a colour, strength, surface weight, bump or displacement.")
+            }
+            resolved_ops.push(resolved)
+            operations.push(if kind == "bands" { "light" } else { kind.clone() })
+            layer_ids.push(id.clone())
+            if spatial_kind(kind) { let _ = spatial_ids.insert(id.clone()) }
+            continue
+        }
+        check_keys(opv, state_op_allowed(kind), label)?
+        if kind == "emission" || kind == "lamp_emission" {
+            let color = text_req(opv, "color", label)?
+            check_color_text(color, "${label}.color")?
+            let strength = num_opt(opv, "strength", cv, label)? ?? 1.0
+            check_num_range(strength, 0.0, 10000.0, "${label}.strength")?
+            let has_keys = opv.get_view("keys").is_some()
+            let has_ramp = opv.get_view("ramp").is_some()
+            if has_keys && has_ramp { fail shader_err("${label} needs either keys or ramp, not both.") }
+            let pairs: Vec<(str, std.json.Value)> = []
+            pairs.push(("id", jstr(id)))
+            pairs.push(("op", jstr(kind.clone())))
+            pairs.push(("color", jstr(color)))
+            pairs.push(("strength", num_value(strength)))
+            if has_keys || has_ramp {
+                let raw_keys = if has_keys { field_owned(opv, "keys") } else { field_owned(opv, "ramp") }
+                let .Some(rk) = raw_keys else { fail shader_err("${label} keys are missing.") }
+                let ks = resolve_number_keys(rk, cv, "${label}.keys", 10000.0)?
+                pairs.push(("keys", ramp_value(ks, strength)))
+            }
+            if kind == "lamp_emission" {
+                let lamp = text_opt(opv, "lamp", label)?
+                if lamp is .Some(name) {
+                    if !shader_material_id(name) { fail shader_err("${label}.lamp needs a lamp ID.") }
+                    pairs.push(("lamp", jstr(name)))
+                    approximations.push("Lamp emission is a timed approximation: the surface cannot be driven by lamp '$name'. It follows the shot or camera move with keyed emission strength instead.")
+                } else {
+                    approximations.push("Lamp emission is a timed approximation: the surface cannot be driven by that particular lamp. It follows the shot or camera move with keyed emission strength instead.")
+                }
+            }
+            has_emission = true
+            resolved_ops.push(shader_obj_vec(pairs))
+            operations.push(kind.clone())
+            continue
+        }
+        if kind == "grain" {
+            let grain = resolve_grain_value(without_keys(opv, ["id", "op"]), cv, label)?
+            let head = shader_obj([("id", jstr(id)), ("op", jstr("grain"))])
+            resolved_ops.push(merge_objects(head, grain))
+            operations.push("grain")
+            continue
+        }
+        if kind == "texture" {
+            let tex = resolve_texture_value(without_keys(opv, ["id", "op"]), cv, label)?
+            let head = shader_obj([("id", jstr(id)), ("op", jstr("texture"))])
+            resolved_ops.push(merge_objects(head, tex))
+            operations.push("texture")
+            continue
+        }
+        if kind == "absorption" || kind == "transmission" {
+            let color = text_req(opv, "color", label)?
+            check_color_text(color, "${label}.color")?
+            let distance = num_req(opv, "distance", cv, label)?
+            check_num_range(distance, 0.0001, 10000.0, "${label}.distance")?
+            if kind == "absorption" {
+                resolved_ops.push(shader_obj([("id", jstr(id)), ("op", jstr("absorption")), ("color", jstr(color)), ("distance", num_value(distance))]))
+            } else {
+                let w1 = num_opt(opv, "value", cv, label)?
+                let w2 = num_opt(opv, "weight", cv, label)?
+                let w3 = num_opt(opv, "transmission", cv, label)?
+                let weight = if w1 is .Some(w) { w } else if w2 is .Some(w) { w } else if w3 is .Some(w) { w } else { 1.0 }
+                check_num_range(weight, 0.0, 1.0, "${label}.transmission")?
+                resolved_ops.push(shader_obj([("id", jstr(id)), ("op", jstr("transmission")), ("color", jstr(color)), ("distance", num_value(distance)), ("transmission", num_value(weight))]))
+            }
+            operations.push(kind.clone())
+            continue
+        }
+        if kind == "anisotropy" {
+            let v1 = num_opt(opv, "value", cv, label)?
+            let v2 = num_opt(opv, "weight", cv, label)?
+            let v3 = num_opt(opv, "anisotropy", cv, label)?
+            let .Some(weight) = (if v1 is .Some(w) { .Some(w) } else if v2 is .Some(w) { .Some(w) } else if v3 is .Some(w) { .Some(w) } else { .None }) else {
+                fail shader_err("${label} needs value or weight.")
+            }
+            check_num_range(weight, 0.0, 1.0, "${label}.value")?
+            resolved_ops.push(shader_obj([("id", jstr(id)), ("op", jstr("anisotropy")), ("value", num_value(weight))]))
+            operations.push("anisotropy")
+            continue
+        }
+        if kind == "time_key" {
+            let channel = text_req(opv, "channel", label)?
+            if !in_list(SHADER_CHANNELS, channel) { fail shader_err("${label}.channel is not an animated material channel.") }
+            let .Some(keys_raw) = field_owned(opv, "keys") else { fail shader_err("${label} needs keys.") }
+            let keys = resolve_time_key_list(keys_raw, cv, channel, "${label}.keys")?
+            let pairs: Vec<(str, std.json.Value)> = []
+            pairs.push(("id", jstr(id)))
+            pairs.push(("op", jstr("time_key")))
+            pairs.push(("channel", jstr(channel)))
+            pairs.push(("keys", keys))
+            let ease = text_opt(opv, "ease", label)?
+            if ease is .Some(e) {
+                if !["smooth", "linear", "hold"].any(|k| k == e) { fail shader_err("${label}.ease must be smooth, linear or hold.") }
+                pairs.push(("ease", jstr(e)))
+            }
+            resolved_ops.push(shader_obj_vec(pairs))
+            operations.push("time_key")
+            continue
+        }
+        if kind == "flow" {
+            let layer_opt = text_opt(opv, "layer", label)?
+            let target_opt = text_opt(opv, "target", label)?
+            let target = if layer_opt is .Some(t) { t.clone() } else if target_opt is .Some(t) { t.clone() } else { fail shader_err("${label} needs layer.") }
+            if !spatial_ids.contains(target) { fail shader_err("${label}.layer must name an earlier spatial mask layer.") }
+            let flow_a = field_owned(opv, "flow")
+            let flow_b = field_owned(opv, "vector")
+            let flow_raw: Option<std.json.Value> = if flow_a is .Some(v) { flow_a } else if flow_b is .Some(v) { flow_b } else { .None }
+            let .Some(vec_raw) = flow_raw else { fail shader_err("${label} needs flow.") }
+            let flow = resolve_vec3(vec_raw, cv, "${label}.flow")?
+            resolved_ops.push(shader_obj([("id", jstr(id)), ("op", jstr("flow")), ("target", jstr(target)), ("flow", flow)]))
+            operations.push("flow")
+            continue
+        }
+    }
+    PreparedGraph { material: resolved_mat, ops: resolved_ops, controls: active, operations, missing, approximations, has_emission, op_total: ops.len() }
+}
+
+priv fn material_base(mat: std.json.Value) -> str fails { CrimsonError } {
+    let base = text_opt(mat, "base", "material")?
+    let kind = text_opt(mat, "type", "material")?
+    let value = if base is .Some(b) { b } else if kind is .Some(k) { k } else { "surface" }
+    if value != "surface" && value != "unlit" && value != "frame_glaze" { fail shader_err("material.base must be surface or unlit.") }
+    value
+}
+
+priv fn validate_compiled_layer(layer: std.json.Value, mat_type: str, label: str) fails { CrimsonError } {
+    let kind = text_opt(layer, "type", label)? ?? ""
+    let mix = layer.get_view("material").is_some()
+    if mat_type == "unlit" {
+        for w in SHADER_WEIGHTS { if layer.get_view(w).is_some() { fail shader_err("${label}.${w} needs a surface material base.") } }
+        if layer.get_view("bump").is_some() || layer.get_view("displace").is_some() {
+            fail shader_err("${label} unlit layers cannot set bump or displacement.")
+        }
+    }
+    if !mix {
+        if layer.get_view("bump").is_some() && (kind == "random" || kind == "cavity") {
+            fail shader_err("${label}.bump is not available on a ${kind} layer.")
+        }
+        if layer.get_view("displace").is_some() {
+            if mat_type != "surface" { fail shader_err("${label}.displace needs a surface material base.") }
+            if !spatial_kind(kind) { fail shader_err("${label}.displace needs a spatial noise, wave, cell, edge or gradient layer.") }
+        }
+    }
+}
+
+priv fn key_time(v: std.json.Value) -> f64 fails { CrimsonError } {
+    let .Some(t) = field_owned(v, "t") else { fail shader_err("A material key needs t.") }
+    let .Some(n) = t.as_f64() else { fail shader_err("A material key t needs a number.") }
+    n
+}
+
+priv fn add_key_entries(existing: std.json.Value, t: f64, channel: str, value: std.json.Value, label: str) -> std.json.Value fails { CrimsonError } {
+    let .List { items } = existing.clone() else { fail shader_err("${label} keys must be a list.") }
+    for i in 0..items.len() {
+        let ti = key_time(items[i])?
+        if ti == t {
+            if items[i].get_view(channel).is_some() { fail shader_err("${label} repeats the '${channel}' channel at t=$t.") }
+            set_json(mut items[i], channel, value.clone())
+            return .List { items }
+        }
+    }
+    let entry = shader_obj([("t", num_value(t)), (channel.clone(), value.clone())])
+    let out: Vec<std.json.Value> = []
+    let placed = false
+    for i in 0..items.len() {
+        let ti = key_time(items[i])?
+        if !placed && t < ti {
+            out.push(entry.clone())
+            placed = true
+        }
+        out.push(items[i].clone())
+    }
+    if !placed { out.push(entry) }
+    if out.len() > 32 { fail shader_err("${label} allows at most 32 material keys.") }
+    list_value(out)
+}
+
+priv fn compiled_texture_ok(tex: std.json.Value, mat_type: str, material: std.json.Value, label: str) fails { CrimsonError } {
+    let empty = Map.new<str, f64>()
+    let _ = resolve_texture_value(tex.clone(), empty, label)?
+    let source = text_req(tex, "source", label)?
+    if bool_opt(tex, "matchColor", label)? is .Some(flag) && flag {
+        let calibrated = source == "dark_rock" || shader_texture_scan(source)
+        if !calibrated { fail shader_err("${label}.matchColor needs a calibrated surface scan.") }
+        if material.get_view("color").is_none() { fail shader_err("${label}.matchColor needs a material tint to match.") }
+    }
+    if mat_type == "unlit" {
+        for key in ["relief", "height", "displace"] {
+            if tex.get_view(key).is_some() { fail shader_err("${label}.${key} needs a lit surface.") }
+        }
+    }
+}
+
+priv fn compile_baku_inner(graph: std.json.Value, controls: [ShaderControl], material_id: str) -> ShaderCompilation fails { CrimsonError } {
+    if !shader_material_id(material_id) { fail shader_err("Material ID '$material_id' needs 1 to 60 letters, digits, dots, underscores or hyphens.") }
+    let prep = prepare_graph(graph, controls, material_id)?
+    if !prep.missing.is_empty() {
+        return ShaderCompilation {
+            support: ShaderSupport { status: "missing", limitations: prep.missing, operations: prep.operations },
+            material: .Null,
+            controls: prep.controls,
+            material_id: material_id.clone(),
+        }
+    }
+    let mat = prep.material.clone()
+    let base = material_base(mat)?
+    if base == "frame_glaze" { fail shader_err("Baku materials need an unlit or surface base; 'frame_glaze' is for Bloodshot.") }
+    let mat_type = if base == "unlit" && (prep.has_emission || mat.get_view("emission").is_some()) { "surface" } else { base.clone() }
+    // Build the base material object: id, type, color, then the remaining base fields.
+    let keys: Vec<str> = []
+    let vals: Vec<std.json.Value> = []
+    keys.push("id")
+    vals.push(jstr(material_id))
+    keys.push("type")
+    vals.push(jstr(mat_type.clone()))
+    keys.push("color")
+    if field_owned(mat, "color") is .Some(c) { vals.push(c) } else { vals.push(jstr("#808080")) }
+    if mat is .Object { keys: mk, values: mv } {
+        for i in 0..mk.len() {
+            let key = mk[i]
+            if key == "base" || key == "type" || key == "color" || key == "keys" { continue }
+            keys.push(key.clone())
+            vals.push(mv[i].clone())
+        }
+    }
+    let compiled: std.json.Value = .Object { keys: keys.items, values: vals.items }
+    let layers: Vec<std.json.Value> = []
+    let layer_ids: Vec<str> = []
+    let keys_arr = list_value([])
+    let has_keys = false
+    let ease = ""
+    for op in prep.ops {
+        let kind = text_req(op, "op", "op")?
+        let op_id = text_req(op, "id", "op")?
+        if shader_layer_kind(kind) {
+            let lk: Vec<str> = []
+            let lv: Vec<std.json.Value> = []
+            lk.push("type")
+            lv.push(jstr(if kind == "bands" { "light" } else { kind.clone() }))
+            if op is .Object { keys: ok, values: ov } {
+                for j in 0..ok.len() {
+                    if ok[j] == "id" || ok[j] == "op" { continue }
+                    lk.push(ok[j].clone())
+                    lv.push(ov[j].clone())
+                }
+            }
+            let layer: std.json.Value = .Object { keys: lk.items, values: lv.items }
+            validate_compiled_layer(layer, mat_type, "layers[${layers.len()}]")?
+            layers.push(layer)
+            layer_ids.push(op_id)
+            continue
+        }
+        if kind == "flow" {
+            let target = text_req(op, "target", "flow op")?
+            let .Some(ix) = layer_ids.find_index(|x| x == target) else { fail shader_err("Flow op '$op_id' targets a layer that is not compiled.") }
+            let .Some(flow) = field_owned(op, "flow") else { fail shader_err("Flow op '$op_id' needs flow.") }
+            let layer = layers[ix].clone()
+            set_json(mut layer, "flow", flow)
+            layers[ix] = layer
+            continue
+        }
+        if kind == "emission" || kind == "lamp_emission" {
+            let color = text_req(op, "color", "emission op")?
+            let strength = plain_num_opt(op, "strength", "emission op")? ?? 1.0
+            let base_strength = strength
+            if field_owned(op, "keys") is .Some(kv) {
+                if kv is .List { items } {
+                    if items.len() > 0 {
+                        let first_t = key_time(items[0])?
+                        let .Some(first_v) = field_owned(items[0], "value") else { fail shader_err("Emission keys need value.") }
+                        let .Some(first_n) = first_v.as_f64() else { fail shader_err("Emission keys need a numeric value.") }
+                        if first_t == 0.0 { base_strength = first_n }
+                        for k in 0..items.len() {
+                            let t = key_time(items[k])?
+                            let .Some(v) = field_owned(items[k], "value") else { fail shader_err("Emission keys need value.") }
+                            let entry = add_key_entries(keys_arr, t, "strength", v, "material")?
+                            keys_arr = entry
+                            has_keys = true
+                        }
+                    }
+                }
+            }
+            set_json(mut compiled, "emission", jstr(color))
+            set_json(mut compiled, "strength", num_value(base_strength))
+            continue
+        }
+        if kind == "time_key" {
+            let channel = text_req(op, "channel", "time_key op")?
+            let .Some(kv) = field_owned(op, "keys") else { fail shader_err("time_key op needs keys.") }
+            if kv is .List { items } {
+                for k in 0..items.len() {
+                    let t = key_time(items[k])?
+                    let .Some(v) = field_owned(items[k], "value") else { fail shader_err("time_key keys need value.") }
+                    let entry = add_key_entries(keys_arr, t, channel, v, "material")?
+                    keys_arr = entry
+                    has_keys = true
+                }
+            }
+            if text_opt(op, "ease", "time_key op")? is .Some(e) { ease = e.clone() }
+            continue
+        }
+        if kind == "grain" {
+            let incoming = without_keys(op, ["id", "op"])
+            let merged = if field_owned(compiled, "grain") is .Some(base_grain) { merge_objects(base_grain, incoming) } else { incoming }
+            if mat_type == "unlit" { fail shader_err("Unlit materials do not support grain; use a surface base.") }
+            let empty = Map.new<str, f64>()
+            let _ = resolve_grain_value(merged.clone(), empty, "material.grain")?
+            set_json(mut compiled, "grain", merged)
+            continue
+        }
+        if kind == "texture" {
+            let incoming = without_keys(op, ["id", "op"])
+            let merged = if field_owned(compiled, "texture") is .Some(base_tex) { merge_objects(base_tex, incoming) } else { incoming }
+            set_json(mut compiled, "texture", merged)
+            continue
+        }
+        if kind == "absorption" {
+            if mat_type == "unlit" { fail shader_err("Unlit materials do not support absorption; use a surface base.") }
+            let color = text_req(op, "color", "absorption op")?
+            let distance = plain_num_opt(op, "distance", "absorption op")? ?? 0.0
+            set_json(mut compiled, "absorption", shader_obj([("color", jstr(color)), ("distance", num_value(distance))]))
+            continue
+        }
+        if kind == "transmission" {
+            if mat_type == "unlit" { fail shader_err("Unlit materials do not support transmission; use a surface base.") }
+            let color = text_req(op, "color", "transmission op")?
+            let distance = plain_num_opt(op, "distance", "transmission op")? ?? 0.0
+            let weight = plain_num_opt(op, "transmission", "transmission op")? ?? 1.0
+            set_json(mut compiled, "absorption", shader_obj([("color", jstr(color)), ("distance", num_value(distance))]))
+            set_json(mut compiled, "transmission", num_value(weight))
+            continue
+        }
+        if kind == "anisotropy" {
+            if mat_type == "unlit" { fail shader_err("Unlit materials do not support anisotropy; use a surface base.") }
+            let weight = plain_num_opt(op, "value", "anisotropy op")? ?? 1.0
+            set_json(mut compiled, "anisotropy", num_value(weight))
+            continue
+        }
+    }
+    if has_keys {
+        set_json(mut compiled, "keys", keys_arr)
+        if !ease.is_empty() { set_json(mut compiled, "ease", jstr(ease)) }
+    }
+    if !layers.is_empty() { set_json(mut compiled, "layers", list_value(layers)) }
+    // Final checks against the Baku scene contract.
+    if mat_type == "unlit" {
+        if compiled is .Object { keys: ck, .. } {
+            for i in 0..ck.len() {
+                let key = ck[i]
+                if key != "id" && key != "type" && key != "color" && key != "strength" && key != "texture" && key != "keys" && key != "ease" && key != "layers" {
+                    fail shader_err("Unlit materials support only color, strength and a colour texture; '$key' needs a surface base.")
+                }
+            }
+        }
+    }
+    if field_owned(compiled, "texture") is .Some(tex) {
+        compiled_texture_ok(tex, mat_type, compiled, "material.texture")?
+    }
+    if mat_type != "surface" && compiled.get_view("grain").is_some() { fail shader_err("Grain needs a surface material base.") }
+    if mat_type != "surface" && compiled.get_view("absorption").is_some() { fail shader_err("Absorption needs a surface material base.") }
+    let support = ShaderSupport {
+        status: if prep.approximations.is_empty() { "exact" } else { "approximation" },
+        limitations: prep.approximations,
+        operations: prep.operations,
+    }
+    ShaderCompilation { support, material: compiled, controls: prep.controls, material_id: material_id.clone() }
+}
+
+/// Validate and compile a shader graph to a Baku material JSON object.
+/// Unsupported operations return Ok with support.status "missing" and a null
+/// material so callers can block apply; hard graph errors fail.
+pub fn compile_baku(graph: std.json.Value, controls: [ShaderControl], material_id: str) -> Result<ShaderCompilation, CrimsonError> {
+    try { .Ok(compile_baku_inner(graph, controls, material_id)?) } catch { e => .Err(e) }
+}
+
+/// Whether a capability report permits applying the result.
+pub fn shader_support_allows(support: ShaderSupport, accept_approximation: bool) -> bool {
+    if support.status == "exact" { true }
+    else if support.status == "approximation" { accept_approximation }
+    else { false }
+}
+
+/// Compile for apply, refusing missing operations and approximations the
+/// caller has not explicitly accepted.
+pub fn compile_baku_for_apply(graph: std.json.Value, controls: [ShaderControl], material_id: str, accept_approximation: bool) -> Result<ShaderCompilation, CrimsonError> {
+    let compiled = compile_baku(graph, controls, material_id)?
+    if !shader_support_allows(compiled.support, accept_approximation) {
+        if compiled.support.status == "missing" {
+            let why = std.text.join(compiled.support.limitations, " ")
+            return .Err(shader_err("This shader needs an unsupported operation and cannot be applied. $why"))
+        }
+        let why = std.text.join(compiled.support.limitations, " ")
+        return .Err(shader_err("This shader is an approximation and needs explicit approval before applying. $why"))
+    }
+    .Ok(compiled)
+}
+
+priv fn compile_bloodshot_inner(graph: std.json.Value, controls: [ShaderControl], material_id: str) -> ShaderCompilation fails { CrimsonError } {
+    if !shader_material_id(material_id) { fail shader_err("Material ID '$material_id' needs 1 to 60 letters, digits, dots, underscores or hyphens.") }
+    let prep = prepare_graph(graph, controls, material_id)?
+    if !prep.missing.is_empty() {
+        return ShaderCompilation {
+            support: ShaderSupport { status: "missing", limitations: prep.missing, operations: prep.operations },
+            material: .Null,
+            controls: prep.controls,
+            material_id: material_id.clone(),
+        }
+    }
+    if prep.op_total > 0 {
+        let limits: Vec<str> = ["Bloodshot studio does not accept layered masks; keep Baku or convert explicitly."]
+        return ShaderCompilation {
+            support: ShaderSupport { status: "missing", limitations: limits, operations: prep.operations },
+            material: .Null,
+            controls: prep.controls,
+            material_id: material_id.clone(),
+        }
+    }
+    let mat = prep.material.clone()
+    let base = material_base(mat)?
+    if base == "unlit" {
+        let limits: Vec<str> = ["Bloodshot studio does not accept unlit materials; keep Baku or convert explicitly."]
+        return ShaderCompilation {
+            support: ShaderSupport { status: "missing", limitations: limits, operations: [] },
+            material: .Null,
+            controls: prep.controls,
+            material_id: material_id.clone(),
+        }
+    }
+    let supported: [str; 8] = ["base", "type", "color", "roughness", "coat", "metallic", "anisotropy", "transmission"]
+    let limits: Vec<str> = []
+    if mat is .Object { keys: mk, .. } {
+        for i in 0..mk.len() {
+            let key = mk[i]
+            if in_list(supported, key) { continue }
+            limits.push("Bloodshot studio does not support '${key}' controls from this graph; keep Baku or convert explicitly.".clone())
+        }
+    }
+    if !limits.is_empty() {
+        return ShaderCompilation {
+            support: ShaderSupport { status: "missing", limitations: limits, operations: [] },
+            material: .Null,
+            controls: prep.controls,
+            material_id: material_id.clone(),
+        }
+    }
+    let roughness_opt = plain_num_opt(mat, "roughness", "material")?
+    let patch_keys: Vec<str> = []
+    let patch_vals: Vec<std.json.Value> = []
+    if roughness_opt is .Some(r) {
+        let pct = std.num.clamp(std.f64.round(r * 100.0), 5.0, 95.0).to_u64()
+        patch_keys.push("roughness")
+        patch_vals.push(.Number { value: std.json.Number { text: "$pct" } })
+    }
+    let design_keys: Vec<str> = []
+    let design_vals: Vec<std.json.Value> = []
+    design_keys.push("body")
+    design_vals.push(field_owned(mat, "color") ?? jstr("#808080"))
+    if mat is .Object { keys: mk, values: mv } {
+        for i in 0..mk.len() {
+            let key = mk[i]
+            if key == "base" || key == "type" || key == "color" || key == "roughness" { continue }
+            design_keys.push(key.clone())
+            design_vals.push(mv[i].clone())
+        }
+    }
+    let design: std.json.Value = .Object { keys: design_keys.items, values: design_vals.items }
+    patch_keys.push("design")
+    patch_vals.push(design)
+    let patch: std.json.Value = .Object { keys: patch_keys.items, values: patch_vals.items }
+    ShaderCompilation {
+        support: ShaderSupport { status: "exact", limitations: [], operations: [] },
+        material: patch,
+        controls: prep.controls,
+        material_id: material_id.clone(),
+    }
+}
+
+/// Compile a base-only surface graph to documented Bloodshot studio controls.
+/// Layered masks, unlit bases, unsupported material fields and invalid graphs
+/// report "missing" with a limitation; use compile_bloodshot_checked for errors.
+pub fn compile_bloodshot(graph: std.json.Value, controls: [ShaderControl], material_id: str) -> ShaderCompilation {
+    try { compile_bloodshot_inner(graph, controls, material_id)? } catch { e => ShaderCompilation {
+        support: ShaderSupport { status: "missing", limitations: [e.message.clone()], operations: [] },
+        material: .Null,
+        controls: [],
+        material_id: material_id.clone(),
+    } }
+}
+
+pub fn compile_bloodshot_checked(graph: std.json.Value, controls: [ShaderControl], material_id: str) -> Result<ShaderCompilation, CrimsonError> {
+    try { .Ok(compile_bloodshot_inner(graph, controls, material_id)?) } catch { e => .Err(e) }
+}
+
+/// Return the graph with every control reference resolved to a number.
+priv fn resolve_controls(graph: std.json.Value, controls: [ShaderControl]) -> Result<std.json.Value, CrimsonError> {
+    try { .Ok(resolve_controls_inner(graph, controls)?) } catch { e => .Err(e) }
+}
+
+priv fn controls_value(controls: [ShaderControl]) -> std.json.Value {
+    let items: Vec<std.json.Value> = []
+    for c in controls {
+        items.push(shader_obj([("id", jstr(c.id.clone())), ("label", jstr(c.label.clone())), ("unit", jstr(c.unit.clone())),
+            ("min", num_value(c.min)), ("max", num_value(c.max)), ("default", num_value(c.default)),
+            ("value", num_value(c.value)), ("step", num_value(c.step))]))
+    }
+    list_value(items)
+}
+
+priv fn resolve_controls_inner(graph: std.json.Value, controls: [ShaderControl]) -> std.json.Value fails { CrimsonError } {
+    let prep = prepare_graph(graph, controls, "shader")?
+    if !prep.missing.is_empty() { fail shader_err(prep.missing[0]) }
+    let keys: Vec<str> = []
+    let vals: Vec<std.json.Value> = []
+    keys.push("version")
+    vals.push(.Number { value: std.json.Number { text: "1" } })
+    if text_opt(graph, "intent", "Shader graph")? is .Some(intent) {
+        keys.push("intent")
+        vals.push(jstr(intent))
+    }
+    keys.push("material")
+    vals.push(prep.material)
+    keys.push("controls")
+    vals.push(controls_value(prep.controls))
+    keys.push("ops")
+    vals.push(list_value(prep.ops))
+    .Object { keys: keys.items, values: vals.items }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic recipes
+
+pub fn ink_tide_controls() -> Vec<ShaderControl> {
+    [
+        ShaderControl { id: "tide_height", label: "Tide height", unit: "m", min: 0.0, max: 2.0, default: 0.18, value: 0.18, step: 0.01 },
+        ShaderControl { id: "tide_fade", label: "Tide fade", unit: "m", min: 0.001, max: 1.0, default: 0.06, value: 0.06, step: 0.01 },
+        ShaderControl { id: "ink_breakup", label: "Ink spread", unit: "0-1", min: 0.0, max: 1.0, default: 0.22, value: 0.22, step: 0.01 },
+        ShaderControl { id: "ink_scale", label: "Ink scale", unit: "", min: 1.0, max: 500.0, default: 52.0, value: 52.0, step: 1.0 },
+    ]
+}
+
+pub fn ink_tide_graph() -> std.json.Value {
+    std.json.Value.parse(r##"{
+        "version":1,
+        "intent":"Printed tide: charcoal and warm paper bands with persimmon below the high-water mark",
+        "material":{"base":"unlit","color":"#181713"},
+        "controls":[
+            {"id":"tide_height","label":"Tide height","unit":"m","min":0.0,"max":2.0,"default":0.18,"value":0.18,"step":0.01},
+            {"id":"tide_fade","label":"Tide fade","unit":"m","min":0.001,"max":1.0,"default":0.06,"value":0.06,"step":0.01},
+            {"id":"ink_breakup","label":"Ink spread","unit":"0-1","min":0.0,"max":1.0,"default":0.22,"value":0.22,"step":0.01},
+            {"id":"ink_scale","label":"Ink scale","unit":"","min":1.0,"max":500.0,"default":52.0,"value":52.0,"step":1.0}
+        ],
+        "ops":[
+            {"id":"bands","op":"bands","direction":[-0.4,-0.6,0.8],"range":[0.52,0.92],"bands":3,"color":"#E8D9BC"},
+            {"id":"grain","op":"noise","space":"object","scale":{"control":"ink_scale"},"detail":2,"range":[0.54,0.68],"opacity":{"control":"ink_breakup"},"color":"#181713"},
+            {"id":"tide","op":"gradient","space":"world","axis":"Z","range":[{"control":"tide_height","add":{"control":"tide_fade"}},{"control":"tide_height"}],"color":"#FA5025"}
+        ]
+    }"##) ?? .Null
+}
+
+pub fn porcelain_controls() -> Vec<ShaderControl> {
+    [
+        ShaderControl { id: "glaze_thickness", label: "Glaze thickness", unit: "m", min: 0.001, max: 0.2, default: 0.012, value: 0.012, step: 0.001 },
+        ShaderControl { id: "crack_darkness", label: "Crack darkness", unit: "0-1", min: 0.0, max: 0.95, default: 0.55, value: 0.55, step: 0.01 },
+        ShaderControl { id: "lamp_orange", label: "Lamp orange", unit: "0-1", min: 0.0, max: 1.0, default: 0.8, value: 0.8, step: 0.01 },
+    ]
+}
+
+pub fn porcelain_graph() -> std.json.Value {
+    std.json.Value.parse(r##"{
+        "version":1,
+        "intent":"Chipped porcelain: orange bleeds from dark cracks under the glaze when the lamp passes",
+        "material":{"base":"surface","color":"#f2eee4","roughness":0.18,
+            "coat":{"control":"glaze_thickness","multiply":50.0},
+            "texture":{"source":"scan:plaster","matchColor":true,"relief":0.55}},
+        "controls":[
+            {"id":"glaze_thickness","label":"Glaze thickness","unit":"m","min":0.001,"max":0.2,"default":0.012,"value":0.012,"step":0.001},
+            {"id":"crack_darkness","label":"Crack darkness","unit":"0-1","min":0.0,"max":0.95,"default":0.55,"value":0.55,"step":0.01},
+            {"id":"lamp_orange","label":"Lamp orange","unit":"0-1","min":0.0,"max":1.0,"default":0.8,"value":0.8,"step":0.01}
+        ],
+        "ops":[
+            {"id":"cracks","op":"cavity","range":[{"control":"crack_darkness"},1.0],"opacity":0.86,"color":"#2b2118","roughness":0.72},
+            {"id":"lamp","op":"lamp_emission","color":"#ff7a2a","lamp":"key","strength":{"control":"lamp_orange"},
+                "keys":[{"t":0,"value":0},{"t":0.5,"value":1.4},{"t":1,"value":0.15}]}
+        ]
+    }"##) ?? .Null
+}
+
+pub fn dyed_glass_controls() -> Vec<ShaderControl> {
+    [
+        ShaderControl { id: "glass_thickness", label: "Glass thickness", unit: "m", min: 0.001, max: 0.2, default: 0.012, value: 0.012, step: 0.001 },
+    ]
+}
+
+pub fn dyed_glass_graph() -> std.json.Value {
+    std.json.Value.parse(r##"{
+        "version":1,
+        "intent":"Dyed glass: amber absorption through a closed solid, thin lip and thick foot",
+        "material":{"base":"surface","color":"#f4f0e6","roughness":0.04,"transmission":1.0,"ior":1.5},
+        "controls":[
+            {"id":"glass_thickness","label":"Glass thickness","unit":"m","min":0.001,"max":0.2,"default":0.012,"value":0.012,"step":0.001}
+        ],
+        "ops":[
+            {"id":"tint","op":"absorption","color":"#ff9c3a","distance":{"control":"glass_thickness"}}
+        ]
+    }"##) ?? .Null
+}
+
+pub fn recipe_from_brief(brief: str) -> Option<ShaderRevision> {
+    let text = std.text.lower(brief)
+    let tide = text.contains("printed tide")
+        || (text.contains("three broad tones") && (text.contains("high-water") || text.contains("high water") || text.contains("persimmon") || text.contains("orange")))
+        || ((text.contains("screen-printed") || text.contains("screen printed")) && (text.contains("rock") || text.contains("tide") || text.contains("persimmon") || text.contains("orange") || text.contains("ink") || text.contains("charcoal")))
+    if tide {
+        return .Some(ShaderRevision {
+            id: "printed-tide", name: "Printed tide", version: 1, intent: brief.clone(),
+            graph: ink_tide_graph(), controls: ink_tide_controls(), material_id: "ink-tide",
+            base_material: "unlit", dependencies: [], created_ms: 0,
+        })
+    }
+    let porcelain = text.contains("porcelain") && (text.contains("chipped") || text.contains("crack") || text.contains("glaze") || text.contains("orange") || text.contains("lamp") || text.contains("bleed"))
+    if porcelain {
+        return .Some(ShaderRevision {
+            id: "chipped-porcelain", name: "Chipped porcelain", version: 1, intent: brief.clone(),
+            graph: porcelain_graph(), controls: porcelain_controls(), material_id: "chipped-porcelain",
+            base_material: "surface", dependencies: ["scan:plaster"], created_ms: 0,
+        })
+    }
+    let glass = text.contains("dyed glass") || (text.contains("glass") && (text.contains("dyed") || text.contains("tint") || text.contains("backlit") || text.contains("absorption")))
+    if glass {
+        return .Some(ShaderRevision {
+            id: "dyed-glass", name: "Dyed glass", version: 1, intent: brief.clone(),
+            graph: dyed_glass_graph(), controls: dyed_glass_controls(), material_id: "dyed-glass",
+            base_material: "surface", dependencies: [], created_ms: 0,
+        })
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Ordinary-language control edits
+
+/// Number words used by ordinary-language controls, including "half".
+pub fn number_words(word: str) -> Option<f64> {
+    let w = std.text.lower(word.trim())
+    match w {
+        "zero" | "none" => .Some(0.0),
+        "one" => .Some(1.0),
+        "two" | "couple" => .Some(2.0),
+        "three" => .Some(3.0),
+        "four" => .Some(4.0),
+        "five" => .Some(5.0),
+        "six" => .Some(6.0),
+        "seven" => .Some(7.0),
+        "eight" => .Some(8.0),
+        "nine" => .Some(9.0),
+        "ten" => .Some(10.0),
+        "eleven" => .Some(11.0),
+        "twelve" | "dozen" => .Some(12.0),
+        "thirteen" => .Some(13.0),
+        "fourteen" => .Some(14.0),
+        "fifteen" => .Some(15.0),
+        "sixteen" => .Some(16.0),
+        "seventeen" => .Some(17.0),
+        "eighteen" => .Some(18.0),
+        "nineteen" => .Some(19.0),
+        "twenty" => .Some(20.0),
+        "thirty" => .Some(30.0),
+        "forty" | "fourty" => .Some(40.0),
+        "fifty" => .Some(50.0),
+        "sixty" => .Some(60.0),
+        "seventy" => .Some(70.0),
+        "eighty" => .Some(80.0),
+        "ninety" => .Some(90.0),
+        "hundred" => .Some(100.0),
+        "thousand" => .Some(1000.0),
+        "half" => .Some(0.5),
+        "quarter" => .Some(0.25),
+        _ => .None,
+    }
+}
+
+priv fn byte_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+priv fn byte_word(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn shader_tokens(text: str) -> Vec<str> {
+    let low = std.text.lower(text)
+    let out: Vec<str> = []
+    let start = 0u64
+    let fresh = true
+    for i in 0..low.len() {
+        let b = low.byte(i)
+        let dot = b == 46u8 && !fresh && i + 1 < low.len() && byte_digit(low.byte(i - 1)) && byte_digit(low.byte(i + 1))
+        if byte_word(b) || dot {
+            if fresh {
+                start = i
+                fresh = false
+            }
+        } else if !fresh {
+            out.push(low[start..i].clone())
+            fresh = true
+        }
+    }
+    if !fresh { out.push(low[start..low.len()].clone()) }
+    out
+}
+
+priv fn adjust_clauses(brief: str) -> Vec<Vec<str>> {
+    let low = std.text.lower(brief)
+    let chunks: Vec<str> = []
+    let start = 0u64
+    for i in 0..low.len() {
+        let b = low.byte(i)
+        let dot = b == 46u8 && !(i > 0 && i + 1 < low.len() && byte_digit(low.byte(i - 1)) && byte_digit(low.byte(i + 1)))
+        if b == 44u8 || b == 59u8 || dot {
+            if i > start { chunks.push(low[start..i].clone()) }
+            start = i + 1
+        }
+    }
+    if start < low.len() { chunks.push(low[start..low.len()].clone()) }
+    let out: Vec<Vec<str>> = []
+    for chunk in chunks {
+        let toks = shader_tokens(chunk)
+        let cur: Vec<str> = []
+        for tok in toks {
+            if tok == "and" || tok == "but" {
+                if !cur.is_empty() {
+                    out.push(cur.clone())
+                    cur.clear()
+                }
+            } else {
+                cur.push(tok.clone())
+            }
+        }
+        if !cur.is_empty() { out.push(cur) }
+    }
+    out
+}
+
+priv fn try_parse_f64(tok: str) -> Option<f64> {
+    let parsed = try { std.num.parse_f64(tok)? } catch { std.Malformed { .. } => return .None }
+    if std.f64.is_finite(parsed) { .Some(parsed) } else { .None }
+}
+
+priv fn parse_amount_number(tokens: [str], start: u64) -> Option<(f64, u64)> {
+    if start >= tokens.len() { return .None }
+    let first = tokens[start]
+    let first_num = try_parse_f64(first)
+    if first_num is .Some(n) { return .Some((n, start + 1)) }
+    // A number glued to a unit: 10cm, 0.3, 5mm.
+    if first.len() > 0 && byte_digit(first.byte(0)) {
+        let digits_end = 0u64
+        for i in 0..first.len() {
+            let b = first.byte(i)
+            if byte_digit(b) || (b == 46u8 && i > 0) { digits_end = i + 1 } else { break }
+        }
+        if digits_end > 0 {
+            let glued = try_parse_f64(first[0..digits_end])
+            if glued is .Some(n) { return .Some((n, start + 1)) }
+        }
+    }
+    let .Some(first_value) = number_words(first) else { return .None }
+    let total = first_value
+    let i = start + 1
+    while i < tokens.len() {
+        let .Some(next_value) = number_words(tokens[i]) else { break }
+        if next_value == 100.0 || next_value == 1000.0 {
+            total = (if total == 0.0 { 1.0 } else { total }) * next_value
+            i += 1
+        } else if next_value < 10.0 && total >= 10.0 && total < 100.0 {
+            total += next_value
+            i += 1
+        } else { break }
+    }
+    .Some((total, i))
+}
+
+priv fn is_unit_word(tok: str) -> bool {
+    ["m", "metre", "metres", "meter", "meters", "cm", "centimetre", "centimetres", "centimeter", "centimeters",
+        "mm", "millimetre", "millimetres", "millimeter", "millimeters", "deg", "degree", "degrees", "percent", "%",
+        "s", "sec", "secs", "second", "seconds", "ms", "millisecond", "milliseconds", "nit", "nits"].any(|u| u == tok)
+}
+
+priv fn convert_amount(value: f64, amount_unit: str, control_unit: str) -> Option<f64> {
+    if control_unit == "0-1" {
+        if amount_unit == "percent" || amount_unit == "%" { return .Some(value / 100.0) }
+        return .Some(value)
+    }
+    if control_unit == "m" {
+        if amount_unit.is_empty() || ["m", "metre", "metres", "meter", "meters"].any(|u| u == amount_unit) { return .Some(value) }
+        if ["cm", "centimetre", "centimetres", "centimeter", "centimeters"].any(|u| u == amount_unit) { return .Some(value / 100.0) }
+        if ["mm", "millimetre", "millimetres", "millimeter", "millimeters"].any(|u| u == amount_unit) { return .Some(value / 1000.0) }
+        return .None
+    }
+    if control_unit == "cm" {
+        if amount_unit.is_empty() || ["cm", "centimetre", "centimetres", "centimeter", "centimeters"].any(|u| u == amount_unit) { return .Some(value) }
+        if ["m", "metre", "metres", "meter", "meters"].any(|u| u == amount_unit) { return .Some(value * 100.0) }
+        if ["mm", "millimetre", "millimetres", "millimeter", "millimeters"].any(|u| u == amount_unit) { return .Some(value / 10.0) }
+        return .None
+    }
+    if control_unit == "mm" {
+        if amount_unit.is_empty() || ["mm", "millimetre", "millimetres", "millimeter", "millimeters"].any(|u| u == amount_unit) { return .Some(value) }
+        if ["cm", "centimetre", "centimetres", "centimeter", "centimeters"].any(|u| u == amount_unit) { return .Some(value * 10.0) }
+        if ["m", "metre", "metres", "meter", "meters"].any(|u| u == amount_unit) { return .Some(value * 1000.0) }
+        return .None
+    }
+    if control_unit == "deg" {
+        if amount_unit.is_empty() || ["deg", "degree", "degrees"].any(|u| u == amount_unit) { return .Some(value) }
+        return .None
+    }
+    if control_unit == "s" {
+        if amount_unit.is_empty() || ["s", "sec", "secs", "second", "seconds"].any(|u| u == amount_unit) { return .Some(value) }
+        if ["ms", "millisecond", "milliseconds"].any(|u| u == amount_unit) { return .Some(value / 1000.0) }
+        return .None
+    }
+    if control_unit == "nits" {
+        if amount_unit.is_empty() || ["nit", "nits"].any(|u| u == amount_unit) { return .Some(value) }
+        return .None
+    }
+    if control_unit.is_empty() {
+        if amount_unit.is_empty() { return .Some(value) }
+        return .None
+    }
+    .None
+}
+
+priv fn clause_control(tokens: [str]) -> Option<str> {
+    let parts: Vec<str> = []
+    for tok in tokens { parts.push(tok.clone()) }
+    let text = std.text.join(parts, " ")
+    if text.contains("glaze thickness") || text.contains("glaze_thickness") || (text.contains("glaze") && (text.contains("thickness") || text.contains("thinner") || text.contains("thicker"))) { return .Some("glaze_thickness") }
+    if text.contains("glass thickness") || text.contains("glass_thickness") || (text.contains("glass") && (text.contains("thickness") || text.contains("thinner") || text.contains("thicker"))) { return .Some("glass_thickness") }
+    if text.contains("ink spread") || text.contains("ink breakup") || text.contains("ink_breakup") || (text.contains("broken") && text.contains("ink")) || (text.contains("breakup") && text.contains("ink")) {
+        return .Some("ink_breakup")
+    }
+    if text.contains("ink scale") || text.contains("ink_scale") || (text.contains("ink") && (text.contains("scale") || text.contains("size") || text.contains("frequency"))) {
+        return .Some("ink_scale")
+    }
+    if text.contains("tide fade") || text.contains("tide_fade") { return .Some("tide_fade") }
+    if text.contains("tide height") || text.contains("tide_height") || text.contains("orange line") || text.contains("orange_line") || text.contains("tide line") || text.contains("tide_line") || text.contains("high-water") || text.contains("high water") || text.contains("waterline") || text.contains("tide") || text.contains("orange") {
+        return .Some("tide_height")
+    }
+    if text.contains("crack darkness") || text.contains("crack_darkness") { return .Some("crack_darkness") }
+    if text.contains("lamp orange") || text.contains("lamp_orange") { return .Some("lamp_orange") }
+    .None
+}
+
+priv fn adjust_tokens(tokens: [str], controls: [ShaderControl]) -> Option<Vec<ShaderControl>> {
+    // Stop at a protection phrase: "and leave the ink alone" changes nothing.
+    let stop_words: [str; 13] = ["leave", "leaves", "leaving", "keep", "keeps", "keeping", "without", "ignore", "preserve", "never", "dont", "alone", "untouched"]
+    let cut = tokens.len()
+    for i in 0..tokens.len() {
+        if in_list(stop_words, tokens[i]) { cut = i; break }
+    }
+    if cut == 0 { return .None }
+    let active = tokens[0..cut]
+    let .Some(control_id) = clause_control(active) else { return .None }
+    let .Some(ix) = controls.find_index(|c| c.id == control_id) else { return .None }
+    let control = controls[ix].clone()
+    let direction = 0i64
+    for tok in active {
+        if ["raise", "lift", "increase", "more", "higher", "up", "grow", "thicken", "thicker", "add", "push"].any(|w| w == tok) { direction = 1; break }
+        if ["lower", "drop", "decrease", "reduce", "less", "down", "shrink", "sink", "thin", "thinner", "subtract"].any(|w| w == tok) { direction = -1; break }
+    }
+    let to_index = 0u64
+    let by_index = 0u64
+    let has_to = false
+    let has_by = false
+    for i in 0..active.len() {
+        if active[i] == "to" && !has_by { has_to = true; to_index = i + 1 }
+        else if active[i] == "by" && !has_to { has_by = true; by_index = i + 1 }
+    }
+    let has_number = false
+    let number_value = 0.0
+    let number_unit = ""
+    let absolute = false
+    if has_to || has_by {
+        let at = if has_to { to_index } else { by_index }
+        let start = at
+        while start < active.len() && ["the", "a", "an", "about", "around", "exactly"].any(|w| w == active[start]) { start += 1 }
+        if parse_amount_number(active, start) is .Some(pair) {
+            number_value = pair.0
+            has_number = true
+            absolute = has_to
+            if pair.1 < active.len() && is_unit_word(active[pair.1]) { number_unit = active[pair.1].clone() }
+        }
+    }
+    if !has_number {
+        // Find the first numeric token (also catches "raise the orange line ten centimetres").
+        for i in 0..active.len() {
+            if parse_amount_number(active, i) is .Some(pair) {
+                // Skip single-letter articles and unit words as numbers.
+                let tok = active[i]
+                let ok = byte_digit(tok.byte(0)) || number_words(tok).is_some()
+                if !ok { continue }
+                number_value = pair.0
+                has_number = true
+                if pair.1 < active.len() && is_unit_word(active[pair.1]) { number_unit = active[pair.1].clone() }
+                break
+            }
+        }
+    }
+    let amount = 0.0
+    if has_number {
+        let .Some(converted) = convert_amount(number_value, number_unit, control.unit) else { return .None }
+        amount = converted
+    } else {
+        // Comparative words without a number: "more broken ink", "less broken ink".
+        if direction == 0 { return .None }
+        if control.unit == "0-1" { amount = 0.05 }
+        else if control.step > 0.0 { amount = control.step }
+        else { amount = 0.01 }
+    }
+    if !absolute && direction == 0 { return .None }
+    let value = if absolute { amount } else { control.value + amount * direction.to_f64() }
+    value = std.num.clamp(value, control.min, control.max)
+    let out: Vec<ShaderControl> = []
+    for c in controls { out.push(c.clone()) }
+    let updated = out[ix].clone()
+    updated.value = value
+    out[ix] = updated
+    .Some(out)
+}
+
+/// Deterministically apply ordinary-language control edits. Recognizes
+/// movements of the orange line/tide, tide fade, ink spread/breakup, ink scale
+/// and glaze/glass thickness, with numbers, number words and units.
+pub fn adjust_controls(brief: str, controls: [ShaderControl], graph: std.json.Value) -> Option<Vec<ShaderControl>> {
+    if !graph.is_null() && !graph.is_object() { return .None }
+    let clauses = adjust_clauses(brief)
+    let current: Vec<ShaderControl> = []
+    for c in controls { current.push(c.clone()) }
+    let changed = false
+    for tokens in clauses {
+        if tokens.is_empty() { continue }
+        if adjust_tokens(tokens, current) is .Some(next) {
+            current.clear()
+            for c in next { current.push(c.clone()) }
+            changed = true
+        }
+    }
+    if changed { .Some(current) } else { .None }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+priv fn shader_item(v: std.json.Value, key: str) -> std.json.Value { scene_field(v, key) }
+
+test "ink tide graph compiles identically to the prepared tide material" {
+    let expected = std.json.Value.parse(r##"{
+      "id":"ink-tide","type":"unlit","color":"#181713","layers":[
+        {"type":"light","direction":[-0.4,-0.6,0.8],"range":[0.52,0.92],"bands":3,"color":"#E8D9BC"},
+        {"type":"noise","space":"object","scale":52,"detail":2,"range":[0.54,0.68],"opacity":0.22,"color":"#181713"},
+        {"type":"gradient","space":"world","axis":"Z","range":[0.24,0.18],"color":"#FA5025"}
+      ]
+    }"##)?
+    let graph = ink_tide_graph()
+    let compiled = compile_baku(graph, [], "ink-tide")?
+    assert compiled.support.status == "exact" && compiled.support.limitations.is_empty()
+    assert compiled.support.operations == ["light", "noise", "gradient"]
+    assert compiled.material.encode() == expected.encode()
+    let resolved = resolve_controls(graph, ink_tide_controls())?
+    let tide = shader_item(resolved, "ops")
+    assert tide is .List { .. }
+    let layers = scene_field(compiled.material, "layers")
+    let .List { items: layer_items } = layers else { assert false; return }
+    assert layer_items.len() == 3
+    assert scene_field(layer_items[2], "color").as_str() == .Some("#FA5025")
+}
+
+test "raising the orange line moves both gradient ends and leaves ink unchanged" {
+    let graph = ink_tide_graph()
+    let controls = ink_tide_controls()
+    let before = compile_baku(graph.clone(), controls.clone(), "ink-tide")?
+    let adjusted_opt = adjust_controls("Raise the orange line by ten centimetres and leave the ink alone.", controls, graph.clone())
+    assert adjusted_opt is .Some(_)
+    let .Some(adjusted) = adjusted_opt else { return }
+    let height = adjusted.find_index(|c| c.id == "tide_height") ?? 0
+    let breakup = adjusted.find_index(|c| c.id == "ink_breakup") ?? 0
+    let scale = adjusted.find_index(|c| c.id == "ink_scale") ?? 0
+    assert adjusted[height].value > 0.279 && adjusted[height].value < 0.281
+    assert adjusted[breakup].value == 0.22 && adjusted[scale].value == 52.0
+    let after = compile_baku(graph, adjusted, "ink-tide")?
+    let before_layers = scene_field(before.material, "layers")
+    let after_layers = scene_field(after.material, "layers")
+    assert before_layers is .List { .. } && after_layers is .List { .. }
+    let .List { items: bl } = before_layers else { return }
+    let .List { items: al } = after_layers else { return }
+    assert bl[1].encode() == al[1].encode()
+    assert scene_field(al[2], "range").encode() == "[0.34,0.28]"
+    assert scene_field(al[2], "color").as_str() == .Some("#FA5025")
+}
+
+test "controls clamp edits and reject invalid definitions" {
+    let graph = ink_tide_graph()
+    let controls = ink_tide_controls()
+    let .Some(high) = adjust_controls("raise the orange line by ten metres", controls.clone(), graph.clone()) else { assert false; return }
+    let hi = high.find_index(|c| c.id == "tide_height") ?? 0
+    assert high[hi].value == 2.0
+    let .Some(low) = adjust_controls("lower the tide by five metres", controls.clone(), graph.clone()) else { assert false; return }
+    let li = low.find_index(|c| c.id == "tide_height") ?? 0
+    assert low[li].value == 0.0
+    let .Some(spread) = adjust_controls("increase ink spread to 0.3", controls.clone(), graph.clone()) else { assert false; return }
+    let si = spread.find_index(|c| c.id == "ink_breakup") ?? 0
+    assert spread[si].value == 0.3
+    let .Some(more) = adjust_controls("more broken ink", controls.clone(), graph.clone()) else { assert false; return }
+    let mi = more.find_index(|c| c.id == "ink_breakup") ?? 0
+    assert more[mi].value > 0.269 && more[mi].value < 0.271
+    let .Some(less) = adjust_controls("less broken ink", controls.clone(), graph.clone()) else { assert false; return }
+    let li2 = less.find_index(|c| c.id == "ink_breakup") ?? 0
+    assert less[li2].value > 0.169 && less[li2].value < 0.171
+    assert adjust_controls("Make the sea photographic.", controls.clone(), graph.clone()).is_none()
+    assert number_words("ten") == .Some(10.0) && number_words("half") == .Some(0.5)
+    // Invalid definitions fail compilation.
+    let bad = controls.clone()
+    bad[0].value = 99.0
+    assert compile_baku(graph.clone(), bad, "ink-tide").is_err()
+    let bad2 = controls.clone()
+    bad2[0].unit = "cubits"
+    assert compile_baku(graph.clone(), bad2, "ink-tide").is_err()
+    let bad3 = controls.clone()
+    bad3.push(controls[0].clone())
+    assert compile_baku(graph.clone(), bad3, "ink-tide").is_err()
+    let bad4 = controls.clone()
+    bad4[0].default = 5.0
+    assert compile_baku(graph, bad4, "ink-tide").is_err()
+}
+
+test "invalid graph structure, links, layers and resources are rejected" {
+    let base = r##"{"version":1,"material":{"base":"surface","color":"#808080"},"ops":[%s]}"##
+    let cases: [str; 9] = [
+        r##"{"version":1,"material":{"base":"surface","color":"#808080"},"ops":[{"id":"a","op":"noise","color":"#fff","glsl":"void main(){}"}]}"##,
+        r##"{"version":1,"material":{"base":"surface","color":"#808080"},"ops":[{"id":"a","op":"noise","color":"#fff","path":"/tmp/x"}]}"##,
+        r##"{"version":1,"material":{"base":"surface","color":"#808080"},"ops":[{"id":"a","op":"noise","color":"#fff"},{"id":"a","op":"noise","color":"#111111"}]}"##,
+        r##"{"version":1,"material":{"base":"surface","color":"#808080"},"ops":[{"id":"a","op":"noise","color":"#ffffff","opacity":2.0}]}"##,
+        r##"{"version":1,"material":{"base":"surface","color":"#808080"},"ops":[{"id":"a","op":"noise","color":"#ffffff","scale":{"control":"missing"}}]}"##,
+        r##"{"version":1,"material":{"base":"surface","color":"#808080"},"ops":[{"id":"a","op":"noise","color":"#ffffff","input":"b"},{"id":"b","op":"noise","color":"#111111","input":"a"}]}"##,
+        r##"{"version":1,"material":{"base":"surface","color":"#808080"},"ops":[{"id":"a","op":"noise","color":"#ffffff"},{"id":"b","op":"noise"},{"id":"c","op":"noise"},{"id":"d","op":"noise"},{"id":"e","op":"noise"},{"id":"f","op":"noise"},{"id":"g","op":"noise"}]}"##,
+        r##"{"version":1,"material":{"base":"surface","color":"#808080"},"ops":[{"id":"a","op":"texture","source":"scan:unknown"}]}"##,
+        r##"{"version":1,"material":{"base":"surface","color":"#808080"},"ops":[{"id":"a","op":"light","direction":[0,0,1],"range":[0.2,0.8],"material":"other"},{"id":"b","op":"light","direction":[0,0,1],"range":[0.2,0.8],"material":"other2"},{"id":"c","op":"light","direction":[0,0,1],"range":[0.2,0.8],"material":"other3"}]}"##,
+    ]
+    for text in cases {
+        let graph = std.json.Value.parse(text)?
+        assert compile_baku(graph, [], "test-mat").is_err()
+    }
+    let _ = base
+    let sized = [
+        r##"{"version":1,"material":{"base":"surface","color":"#808080"},"ops":[
+            {"id":"a","op":"noise","color":"#ffffff"},{"id":"b","op":"wave","color":"#ffffff"},{"id":"c","op":"cell","color":"#ffffff"},
+            {"id":"d","op":"edge","color":"#ffffff"},{"id":"e","op":"facing","color":"#ffffff"},{"id":"f","op":"random","color":"#ffffff"},
+            {"id":"g","op":"cavity","color":"#ffffff"}
+        ]}"##,
+        r##"{"version":1,"material":{"base":"surface","color":"#808080"},"ops":[
+            {"id":"a","op":"noise","color":"#ffffff"},{"id":"b","op":"noise","color":"#ffffff"},{"id":"c","op":"noise","color":"#ffffff"},
+            {"id":"d","op":"noise","color":"#ffffff"},{"id":"e","op":"noise","color":"#ffffff"},{"id":"f","op":"noise","color":"#ffffff"},
+            {"id":"g","op":"light","direction":[0,0,1],"range":[0,0.5],"material":"other"}
+        ]}"##,
+    ]
+    for text in sized {
+        let graph = std.json.Value.parse(text)?
+        assert compile_baku(graph, [], "test-mat").is_err()
+    }
+}
+
+test "missing operations report missing and can be blocked while approximations need consent" {
+    let missing_graph = std.json.Value.parse(r##"{"version":1,"material":{"base":"surface","color":"#808080"},"ops":[{"id":"a","op":"fractal_weave","amount":1}]}"##)?
+    let missing = compile_baku(missing_graph.clone(), [], "test-mat")?
+    assert missing.support.status == "missing" && missing.material.is_null()
+    assert missing.support.limitations.len() == 1 && missing.support.limitations[0].contains("fractal_weave")
+    assert compile_baku_for_apply(missing_graph, [], "test-mat", true).is_err()
+
+    let porcelain = compile_baku(porcelain_graph(), porcelain_controls(), "chipped-porcelain")?
+    assert porcelain.support.status == "approximation" && !porcelain.material.is_null()
+    assert porcelain.support.limitations.len() >= 1
+    assert porcelain.support.limitations[0].contains("Lamp") && porcelain.support.limitations[0].contains("approximation")
+    assert scene_field(porcelain.material, "emission").as_str() == .Some("#ff7a2a")
+    assert scene_field(porcelain.material, "color").as_str() == .Some("#f2eee4")
+    assert scene_field(porcelain.material, "coat").as_f64() == .Some(0.6)
+    let keys = scene_field(porcelain.material, "keys")
+    let .List { items: key_items } = keys else { assert false; return }
+    assert key_items.len() == 3 && scene_field(key_items[0], "strength").as_f64() == .Some(0.0)
+    assert compile_baku_for_apply(porcelain_graph(), porcelain_controls(), "chipped-porcelain", false).is_err()
+    let accepted = compile_baku_for_apply(porcelain_graph(), porcelain_controls(), "chipped-porcelain", true)?
+    assert accepted.support.status == "approximation"
+    let .Some(adjusted) = adjust_controls("increase the glaze thickness by 2 millimetres", porcelain_controls(), porcelain_graph()) else { assert false; return }
+    let gi = adjusted.find_index(|c| c.id == "glaze_thickness") ?? 0
+    assert adjusted[gi].value > 0.0139 && adjusted[gi].value < 0.0141
+}
+
+test "recipes are deterministic and porcelain carries its lamp approximation" {
+    let .Some(tide) = recipe_from_brief("Make those two rocks screen-printed: three broad tones of charcoal, orange below the high-water mark.") else { assert false; return }
+    assert tide.name == "Printed tide" && tide.material_id == "ink-tide" && tide.version == 1
+    assert tide.graph.encode() == ink_tide_graph().encode()
+    let porcelain_brief = "Keep the chipped porcelain. Let the orange bleed from the cracks under the glaze when the lamp passes."
+    let .Some(porcelain) = recipe_from_brief(porcelain_brief) else { assert false; return }
+    assert porcelain.name == "Chipped porcelain" && porcelain.material_id == "chipped-porcelain"
+    assert porcelain.intent == porcelain_brief && porcelain.dependencies == ["scan:plaster"]
+    assert compile_baku(porcelain.graph, porcelain.controls, porcelain.material_id)?.support.status == "approximation"
+    assert recipe_from_brief("A quietly animated invoice spreadsheet").is_none()
+}
+
+test "bloodshot compiles base colour and coat but rejects layered masks" {
+    let base = std.json.Value.parse(r##"{"version":1,"material":{"base":"surface","color":"#f2eee4","roughness":0.18,"coat":0.6},"ops":[]}"##)?
+    let compiled = compile_bloodshot(base, [], "porcelain")
+    assert compiled.support.status == "exact" && compiled.material.is_null() == false
+    assert scene_field(compiled.material, "roughness").as_u64() == .Some(18u64)
+    assert scene_field(scene_field(compiled.material, "design"), "body").as_str() == .Some("#f2eee4")
+    assert scene_field(scene_field(compiled.material, "design"), "coat").as_f64() == .Some(0.6)
+    let layered = compile_bloodshot(ink_tide_graph(), [], "ink-tide")
+    assert layered.support.status == "missing" && layered.material.is_null()
+    assert layered.support.limitations.len() == 1 && layered.support.limitations[0].contains("Bloodshot studio does not accept layered masks")
+    let unlit = std.json.Value.parse(r##"{"version":1,"material":{"base":"unlit","color":"#181713"},"ops":[]}"##)?
+    assert compile_bloodshot(unlit, [], "ink-tide").support.status == "missing"
+    assert compile_bloodshot_checked(unlit, [], "ink-tide").is_ok()
+}

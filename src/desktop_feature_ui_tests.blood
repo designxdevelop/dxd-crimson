@@ -1,0 +1,183 @@
+namespace dxd_crimson
+
+priv fn feature_baku_fixture() -> Project {
+    let world = std.json.Value.parse(r##"{
+        "version":1,
+        "camera":{"position":[0,-6,1],"target":[0,0,1],"lens":40},
+        "objects":[{"id":"lip","type":"box","size":[1,1,1],"material":"rock"},{"id":"tooth","type":"box","size":[1,1,1],"material":"rock"}],
+        "materials":[{"id":"rock","color":"#884422","roughness":0.5}]
+    }"##) ?? .Null
+    Project { id: "feat", name: "Features", format: Format { fps: 24 },
+        worlds: [SceneWorld { id: "set", renderer: "baku_3d", scene: world }],
+        shots: [Shot { id: "shot-01", name: "Set", kind: "baku_3d", world: "set", duration_ms: 1000 }] }
+}
+
+test "surface rules preview and apply stay local until applied and undo through history" {
+    provide { std.sys.Host } {
+        let repo = resolve_repo_root()
+        let p = feature_baku_fixture()
+        let s = new_studio("/nowhere", repo, p.clone())
+        select(mut s, "shot-01")
+        set_field(mut s, .ShaderBrief, "dyed glass amber")
+        set_field(mut s, .ShaderObjects, "lip")
+        assert s.board.shader_brief == "dyed glass amber" && s.board.shader_objects == "lip" && s.p == p
+        let pool = Vec.new_linear<std.sys.IoChild>()
+        defer { pool.drain_with({ move c => c.abort() }) }
+        board_action(mut s, mut pool, .Shader)
+        assert s.board.shader_open
+        assert on_screen(s, [clip_id().child("surface_rules"), clip_id().child("shader_panel"), prompt_id(.ShaderBrief), clip_id().child("shader_panel").child("shader_objects")])
+        board_action(mut s, mut pool, .ShaderPreview)
+        assert s.p == p && s.board.shader_error.is_empty()
+        let .Some(preview) = s.board.shader_preview else { assert false; return }
+        assert !preview.changed && preview.revision == "dyed-glass"
+        assert s.p.shots[0].shader_bindings.is_empty() && s.p.shaders.is_empty()
+        if (try baku_checker(repo)).is_ok() {
+            board_action(mut s, mut pool, .ShaderApply)
+            assert s.p != p && s.p.shots[0].shader_bindings.len() == 1
+            assert s.p.shaders.len() == 1 && s.board.shader_error.is_empty()
+            assert s.board.shader_preview is .Some(applied) && applied.changed
+            board_action(mut s, mut pool, .ShaderUndo)
+            assert s.p == p
+            board_action(mut s, mut pool, .ShaderRedo)
+            assert s.p.shots[0].shader_bindings.len() == 1
+            board_action(mut s, mut pool, .ShaderUndo)
+            assert s.p == p
+        }
+        set_field(mut s, .ShaderBrief, "something impossible")
+        board_action(mut s, mut pool, .ShaderPreview)
+        assert !s.board.shader_error.is_empty() && s.board.shader_preview.is_none() && s.p == p
+        s.p.shots.push(Shot { id: "shot-02", name: "Other", kind: "title_card", duration_ms: 1000 })
+        select(mut s, "shot-02")
+        assert !s.board.shader_open && s.board.shader_brief.is_empty() && s.board.shader_objects.is_empty() && s.board.shader_preview.is_none() && s.board.shader_error.is_empty()
+    }
+}
+
+test "budget actions set clear reconcile and retry orders from the desktop" {
+    provide { std.sys.Host } {
+        let p = Project { id: "b", name: "B", shots: [Shot { id: "shot-01", name: "A", kind: "title_card", duration_ms: 1000 }],
+            ledger: SpendLedger { limit_cents: .Some(200) } }
+        let first = reserve_order(mut p.ledger, SpendRequest { kind: "image", target: "shot-01", amount_cents: 140, idempotency_key: "a" }, 10)
+        assert first.status == "reserved"
+        let second = reserve_order(mut p.ledger, SpendRequest { kind: "image", target: "shot-01", amount_cents: 70, idempotency_key: "b" }, 11)
+        assert second.status == "waiting"
+        let s = new_studio("/nowhere", "/nowhere", p.clone())
+        select(mut s, "shot-01")
+        let pool = Vec.new_linear<std.sys.IoChild>()
+        defer { pool.drain_with({ move c => c.abort() }) }
+        s.panel = .Ideas
+        s.board.pane = 0
+        board_action(mut s, mut pool, .Budget)
+        assert s.board.budget_open
+        assert on_screen(s, [fields_id().child("budget_toggle"), fields_id().child("budget_panel")])
+        set_field(mut s, .BudgetLimit, "abc")
+        board_action(mut s, mut pool, .BudgetApply)
+        assert !s.board.budget_error.is_empty() && s.p.ledger.limit_cents == .Some(200)
+        board_action(mut s, mut pool, .BudgetOrder(0, 2))
+        assert s.p.ledger.orders[0].state == "unresolved" && committed_cents(s.p.ledger) == 140
+        board_action(mut s, mut pool, .BudgetOrder(0, 4))
+        assert s.p.ledger.orders[0].state == "failed" && committed_cents(s.p.ledger) == 0 && s.p.ledger.receipts.is_empty()
+        board_action(mut s, mut pool, .BudgetOrder(1, 5))
+        assert s.p.ledger.orders[1].state == "reserved" && committed_cents(s.p.ledger) == 70
+        board_action(mut s, mut pool, .BudgetOrder(1, 3))
+        assert s.p.ledger.orders[1].state == "succeeded" && s.p.ledger.receipts.len() == 1 && s.p.ledger.receipts[0].amount_cents == 70
+        set_field(mut s, .BudgetLimit, "7.50")
+        board_action(mut s, mut pool, .BudgetApply)
+        assert s.p.ledger.limit_cents == .Some(750u64) && s.board.budget_error.is_empty()
+        board_action(mut s, mut pool, .BudgetClear)
+        assert s.p.ledger.limit_cents.is_none()
+        board_action(mut s, mut pool, .BudgetOrder(1, 4))
+        assert !s.board.budget_error.is_empty()
+    }
+}
+
+test "rules evidence actions preview pin edit and apply from the desktop" {
+    provide { std.sys.Host } {
+        let p = Project { id: "r", name: "R", shots: [
+            Shot { id: "shot-01", name: "A", kind: "title_card", duration_ms: 1000 },
+            Shot { id: "shot-02", name: "B", kind: "title_card", duration_ms: 1000 },
+        ] }
+        let s = new_studio("/nowhere", "/nowhere", p.clone())
+        select(mut s, "shot-01")
+        let pool = Vec.new_linear<std.sys.IoChild>()
+        defer { pool.drain_with({ move c => c.abort() }) }
+        s.panel = .Ideas
+        s.board.pane = 0
+        board_action(mut s, mut pool, .Rules)
+        assert s.board.rules_open
+        assert on_screen(s, [fields_id().child("rules_toggle"), fields_id().child("rules_panel"), prompt_id(.RuleText)])
+        set_field(mut s, .RuleText, "Keep the accent #ff2e4c")
+        set_field(mut s, .RuleScope, "shot-01, shot-02")
+        set_field(mut s, .RuleExcept, "shot-02")
+        assert s.p == p && s.board.rule_new == "Keep the accent #ff2e4c" && s.board.rule_scope == "shot-01, shot-02"
+        board_action(mut s, mut pool, .RulePinned)
+        assert s.board.rule_new_pinned
+        board_action(mut s, mut pool, .RulePropose)
+        assert s.p == p && s.board.rule_error.is_empty() && s.board.rule_changes.len() == 1
+        assert s.board.rule_changes[0].kind == "added" && s.board.rule_changes[0].affected_shots == ["shot-01"]
+        board_action(mut s, mut pool, .RuleApply)
+        assert s.p.rules.len() == 1 && s.p.rules[0].pinned && s.p.rules[0].text == "Keep the accent #ff2e4c"
+        assert s.board.rule_new.is_empty() && s.board.rule_edit.is_empty()
+        board_action(mut s, mut pool, .RuleEdit(0))
+        assert s.board.rule_edit == "rule-01" && s.board.rule_new == s.p.rules[0].text && s.board.rule_scope == "shot-01, shot-02" && s.board.rule_except == "shot-02"
+        set_field(mut s, .RuleText, "Keep the accent #00ff00")
+        let before = s.p.clone()
+        board_action(mut s, mut pool, .RuleApply)
+        assert s.p == before && !s.board.rule_error.is_empty() && s.board.rule_changes.is_empty()
+        set_field(mut s, .RuleReason, "Author changed the accent color")
+        board_action(mut s, mut pool, .RuleApply)
+        assert s.p.rules[0].text == "Keep the accent #00ff00" && s.p.rules.len() == 1
+        assert s.board.rule_error.is_empty() && s.board.rule_changes.len() == 1 && s.board.rule_changes[0].approved && s.board.rule_changes[0].reason == "Author changed the accent color"
+        board_action(mut s, mut pool, .RuleNew)
+        set_field(mut s, .RuleText, "Pace the cuts")
+        set_field(mut s, .RuleScope, "all")
+        board_action(mut s, mut pool, .RulePropose)
+        board_action(mut s, mut pool, .RuleApply)
+        assert s.p.rules.len() == 2 && !s.p.rules[1].pinned
+        board_action(mut s, mut pool, .RulePin(1))
+        assert s.p.rules[1].pinned
+        board_action(mut s, mut pool, .RuleUnpin(1))
+        assert !s.p.rules[1].pinned
+        board_action(mut s, mut pool, .RuleRemove(1))
+        assert s.p.rules.len() == 1
+        board_action(mut s, mut pool, .EvidenceKind(0))
+        assert s.board.evidence_kind == "brand_color"
+        set_field(mut s, .EvidenceValue, "#ff2e4c")
+        set_field(mut s, .EvidenceSource, "brand guide")
+        set_field(mut s, .EvidenceQuote, "Primary accent")
+        board_action(mut s, mut pool, .EvidenceAdd)
+        assert s.p.evidence.len() == 1 && s.p.evidence[0].kind == "brand_color" && s.p.evidence[0].value == "#ff2e4c" && s.p.evidence[0].source == "brand guide" && s.p.evidence[0].quote == "Primary accent"
+        assert s.board.evidence_value.is_empty() && s.board.rule_error.is_empty()
+        let had = s.p.evidence.len()
+        board_action(mut s, mut pool, .EvidenceAdd)
+        assert s.p.evidence.len() == had && !s.board.rule_error.is_empty()
+    }
+}
+
+test "sound anchor pronunciation and take controls update clips and render" {
+    provide { std.sys.Host } {
+        let p = Project { id: "sound", name: "Sound", format: Format { fps: 30 }, shots: [
+            Shot { id: "shot-01", name: "A", kind: "title_card", duration_ms: 2000 },
+            Shot { id: "shot-02", name: "B", kind: "title_card", duration_ms: 3000 },
+        ], audio_clips: [AudioClip { id: "audio-01", track: "voice", name: "Line", prompt: "Blood and crimson.", start_ms: 0, duration_ms: 1000, path: "/v.wav",
+            takes: [AudioClip { id: "audio-01", track: "voice", path: "/old.wav", duration_ms: 800 }] }] }
+        let s = new_studio("/nowhere", "/nowhere", p.clone())
+        select(mut s, "audio-01")
+        s.panel = .Clip
+        assert on_screen(s, [clip_id().child("takes"), clip_id().child("anchor"), clip_id().child("pronunciation")])
+        set_field(mut s, .CueAnchor, "end:shot-02")
+        assert s.p.audio_clips[0].anchor == .Some(CueAnchor { kind: "shot_end", shot_id: "shot-02" }) && s.p.audio_clips[0].start_ms == 5000
+        set_field(mut s, .CueAnchor, "not an anchor")
+        assert s.p.audio_clips[0].anchor == .Some(CueAnchor { kind: "shot_end", shot_id: "shot-02" })
+        set_field(mut s, .CueAnchor, "none")
+        assert s.p.audio_clips[0].anchor.is_none() && s.p.audio_clips[0].start_ms == 5000
+        set_field(mut s, .Pronunciation, "Blood=blud, crimson=Krim-sun, uh=")
+        let rules = s.p.audio_clips[0].pronunciation
+        assert rules.len() == 3 && rules[0] == Pronunciation { word: "Blood", say: "blud" } && rules[2].say.is_empty()
+        assert s.p.audio_clips[0].prompt == "Blood and crimson."
+        let was = s.p.clone()
+        set_field(mut s, .Pronunciation, "Blood=one, blood=two")
+        assert s.p == was
+        set_field(mut s, .Pronunciation, "missing equals")
+        assert s.p == was
+    }
+}

@@ -1,0 +1,145 @@
+namespace dxd_crimson
+
+/// The result of one typed timeline edit, shared by CLI/MCP/Web callers.
+@derive(std.Json)
+pub struct TimelineEditResult {
+    pub project: Project,
+    pub timeline: TimelineSummary,
+    pub created: str = "",
+    pub removed_frames: u64 = 0,
+    pub note: str = "",
+}
+
+fn tl_str(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) { .Some(x) => x.as_str() ?? "", .None => "" }
+}
+
+fn tl_u64(v: std.json.Value, key: str, fallback: u64) -> u64 {
+    match v.get_view(key) { .Some(x) => x.as_u64() ?? fallback, .None => fallback }
+}
+
+fn tl_has(v: std.json.Value, key: str) -> bool { v.get_view(key).is_some() }
+
+/// Trim, split, cut, move, set transitions/fades/volume, anchor or pronounce.
+/// Works on shots, sounds and overlays. Every operation uses the same edit
+/// functions as the editor, keeps cue anchors and fades consistent, and saves
+/// once at the end.
+pub fn edit_timeline(root: str, move p: Project, data: std.json.Value) -> TimelineEditResult needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    let action = tl_str(data, "action")
+    if action.is_empty() { fail crimson_err("bad_edit", "Give a timeline action: trim, split, cut, move, transition, fade, volume, anchor or pronounce.") }
+    let tl = compute_timeline(p)
+    let created = ""
+    let removed = 0u64
+    let note = ""
+    if action == "trim" {
+        let id = tl_str(data, "clip_id")
+        let .Some(ix) = find_shot_index(p, id) else { fail crimson_err("bad_shot", "Select a shot to trim.") }
+        if tl_has(data, "by_frames") {
+            let by = (tl_u64(data, "by_frames", 0)).to_i64()
+            let signed = if tl_str(data, "direction") == "end" { by } else if tl_str(data, "direction") == "front" { by } else { by }
+            if tl_str(data, "direction") == "duration" {
+                let n = if signed < MIN_CLIP_FRAMES.to_i64() { MIN_CLIP_FRAMES } else { signed.to_u64() }
+                set_shot_frames(mut p, ix, n, tl.fps)
+            } else { trim_shot_start(mut p, tl, ix, signed) }
+        } else if tl_has(data, "duration_ms") {
+            let ms = tl_u64(data, "duration_ms", 0)
+            if ms == 0 { fail crimson_err("bad_edit", "Choose a duration of at least one millisecond.") }
+            set_shot_frames(mut p, ix, ms_to_nearest_frame(ms, tl.fps), tl.fps)
+        } else { fail crimson_err("bad_edit", "Give by_frames or duration_ms to trim.") }
+        note = "Trimmed ‘$id’. Anchored cues followed, captions and layers outside the trim keep their clock."
+    } else if action == "split" {
+        let id = tl_str(data, "clip_id")
+        let ms = tl_u64(data, "at_ms", 0)
+        let at = ms_to_nearest_frame(ms, tl.fps)
+        let .Some(fresh) = split_clip(mut p, tl, id.clone(), at) else { fail crimson_err("bad_edit", "That cut is outside the clip or leaves fewer than two frames.") }
+        created = fresh.clone()
+        note = "Split ‘$id’ at ${ms} ms. New clip: $fresh."
+    } else if action == "cut" {
+        let from = ms_to_nearest_frame(tl_u64(data, "from_ms", 0), tl.fps)
+        let to = ms_to_nearest_frame(tl_u64(data, "to_ms", 0), tl.fps)
+        if to <= from { fail crimson_err("bad_edit", "Give an end after the start.") }
+        removed = cut_time(mut p, from, to)
+        if removed == 0 { fail crimson_err("bad_edit", "That range is empty or outside the video.") }
+        note = "Removed $removed frames. Anchored cues followed, captions and overlays were cut, and music stayed on its own clock."
+    } else if action == "move" {
+        let id = tl_str(data, "clip_id")
+        if find_shot_index(p, id) is .Some(ix) {
+            if tl_has(data, "position") {
+                let to = tl_u64(data, "position", 1)
+                if to < 1 || to > p.shots.len() { fail crimson_err("bad_edit", "Choose a shot position inside the timeline.") }
+                move_shot(mut p, ix, to - 1)
+                note = "Moved ‘$id’ to position $to."
+            } else { fail crimson_err("bad_edit", "Give a one-based position for a shot.") }
+        } else if find_audio_index(p, id) is .Some(ix) {
+            if !tl_has(data, "at_ms") { fail crimson_err("bad_edit", "Give at_ms for a sound.") }
+            let at = ms_to_nearest_frame(tl_u64(data, "at_ms", 0), tl.fps)
+            move_audio(mut p, ix, at, tl.fps)
+            note = "Moved sound ‘$id’ to ${tl_u64(data, "at_ms", 0)} ms. Its anchor was detached."
+        } else if find_layer_index(p, id) is .Some(ix) {
+            if !tl_has(data, "at_ms") { fail crimson_err("bad_edit", "Give at_ms for an overlay.") }
+            let at = ms_to_nearest_frame(tl_u64(data, "at_ms", 0), tl.fps)
+            move_layer(mut p, ix, at, tl.fps)
+            note = "Moved overlay ‘$id’ to ${tl_u64(data, "at_ms", 0)} ms."
+        } else { fail crimson_err("clip_not_found", "There is no clip '$id'.") }
+    } else if action == "transition" {
+        let id = tl_str(data, "clip_id")
+        let how = tl_str(data, "transition")
+        if !["cut", "fade", "punch", "flash", "through", "flow"].any(|t| t == how) { fail crimson_err("bad_edit", "Choose cut, fade, punch, flash, through or flow.") }
+        let .Some(ix) = find_shot_index(p, id) else { fail crimson_err("bad_shot", "Select a shot.") }
+        p.shots[ix].transition = how.clone()
+        if tl_has(data, "transition_ms") { p.shots[ix].transition_ms = tl_u64(data, "transition_ms", 0) }
+        else if how == "fade" && p.shots[ix].transition_ms == 0 { p.shots[ix].transition_ms = 500 }
+        if how != "fade" && !tl_has(data, "transition_ms") { p.shots[ix].transition_ms = 0 }
+        let _ = validate_setup_change(p, p)?
+        note = "Transition on ‘$id’ set to $how."
+    } else if action == "fade" {
+        let id = tl_str(data, "clip_id")
+        let .Some(ix) = find_audio_index(p, id) else { fail crimson_err("not_found", "Select a sound clip.") }
+        if tl_has(data, "fade_in_ms") {
+            if data.get_view("fade_in_ms").is_some() && data.get_view("fade_in_ms") is .Some(v) && v.is_null() { p.audio_clips[ix].fade_in_ms = .None }
+            else { p.audio_clips[ix].fade_in_ms = .Some(tl_u64(data, "fade_in_ms", 0)) }
+        }
+        if tl_has(data, "fade_out_ms") {
+            if data.get_view("fade_out_ms").is_some() && data.get_view("fade_out_ms") is .Some(v) && v.is_null() { p.audio_clips[ix].fade_out_ms = .None }
+            else { p.audio_clips[ix].fade_out_ms = .Some(tl_u64(data, "fade_out_ms", 0)) }
+        }
+        p.audio_clips[ix].planned_ms = .None
+        note = "Fades updated on ‘$id’."
+    } else if action == "volume" {
+        let id = tl_str(data, "clip_id")
+        let value = std.num.clamp(tl_u64(data, "volume", 100), 0u64, 150u64)
+        if find_shot_index(p, id) is .Some(ix) { p.shots[ix].volume = value }
+        else if find_audio_index(p, id) is .Some(ix) { p.audio_clips[ix].volume = value }
+        else if find_layer_index(p, id) is .Some(ix) { set_json_ms(mut p.layers[ix], "volume", value) }
+        else { fail crimson_err("not_found", "Select a shot, sound or overlay.") }
+        note = "Volume for ‘$id’ is $value%."
+    } else if action == "anchor" {
+        let id = tl_str(data, "clip_id")
+        let .Some(ix) = find_audio_index(p, id) else { fail crimson_err("not_found", "Select a sound clip.") }
+        let text = tl_str(data, "anchor")
+        if data.get_view("anchor").is_some() && text.trim().is_empty() { p.audio_clips[ix].anchor = .None }
+        else if text.trim() == "none" || text.trim() == "off" { p.audio_clips[ix].anchor = .None }
+        else {
+            let .Some(anchor) = parse_anchor(text) else { fail crimson_err("bad_anchor", "Use an anchor like end:shot-02, shot-02+150 or shot-02@1200.") }
+            p.audio_clips[ix].anchor = .Some(anchor)
+        }
+        let _ = retime_anchored_cues(mut p)
+        note = "Cue ‘$id’ anchor updated."
+    } else if action == "pronounce" {
+        let id = tl_str(data, "clip_id")
+        let .Some(ix) = find_audio_index(p, id) else { fail crimson_err("not_found", "Select a sound clip.") }
+        let raw = scene_field(data, "pronunciation")
+        let rules: Vec<Pronunciation> = if raw.is_null() { [] } else {
+            try { std.json.decode<Vec<Pronunciation>>(raw.encode())? } catch { std.json.Bad { .. } => fail crimson_err("bad_pronunciation", "Give a list of word/say pronunciation objects.") }
+        }
+        if !check_pronunciation(rules) { fail crimson_err("bad_pronunciation", "Each pronunciation needs one unique word and a short replacement.") }
+        p.audio_clips[ix].pronunciation = rules
+        note = "Pronunciation updated on ‘$id’. Printed captions stay unchanged."
+    } else {
+        fail crimson_err("bad_edit", "Unknown timeline action. Use trim, split, cut, move, transition, fade, volume, anchor or pronounce.")
+    }
+    let _ = retime_anchored_cues(mut p)
+    let saved = save_project(root, move p)?
+    let cut = compute_timeline(saved)
+    TimelineEditResult { project: saved, timeline: cut, created, removed_frames: removed, note }
+}

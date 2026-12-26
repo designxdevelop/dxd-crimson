@@ -1,0 +1,219 @@
+namespace dxd_crimson
+
+// Cutting behavior around transitions, layers, music and anchored sound cues.
+
+priv fn cutting_fixture() -> Project {
+    Project {
+        id: "cutting",
+        name: "Cutting",
+        format: Format { fps: 30 },
+        shots: [
+            Shot { id: "shot-01", name: "A", kind: "media", video_path: "/a.mp4", duration_ms: 2000, source_ms: 4000, trim_in_ms: 1000 },
+            Shot { id: "shot-02", name: "B", kind: "title_card", duration_ms: 1000 },
+            Shot { id: "shot-03", name: "C", kind: "title_card", duration_ms: 1500 },
+        ],
+    }
+}
+
+priv fn cutting_layer(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+
+priv fn cutting_number(v: std.json.Value, key: str) -> u64 {
+    if v.get_view(key) is .Some(n) {
+        if n.as_f64() is .Some(f) { return std.f64.round(f).to_u64() }
+    }
+    0
+}
+
+priv fn cutting_cut_fixture() -> Project {
+    let p = cutting_fixture()
+    p.shots[0].transition = "fade"
+    p.shots[0].transition_ms = 400
+    p.audio_clips = [
+        AudioClip { id: "audio-01", track: "music", name: "Score", path: "/m.mp3", start_ms: 500, trim_in_ms: 1000, duration_ms: 3000, source_ms: 6000, fade_in_ms: .Some(200), fade_out_ms: .Some(900) },
+        AudioClip { id: "audio-02", track: "effect", name: "Cross", path: "/cross.wav", start_ms: 0, duration_ms: 4000, source_ms: 4000, fade_in_ms: .Some(200), fade_out_ms: .Some(500) },
+        AudioClip { id: "audio-03", track: "effect", name: "Inside", path: "/in.wav", start_ms: 1200, duration_ms: 600, source_ms: 600 },
+        AudioClip { id: "audio-04", track: "effect", name: "After", path: "/after.wav", start_ms: 3000, duration_ms: 500, source_ms: 500 },
+        AudioClip { id: "audio-05", track: "effect", name: "Hit", path: "/hit.wav", start_ms: 3000, duration_ms: 400, source_ms: 400, anchor: .Some(CueAnchor { kind: "shot_start", shot_id: "shot-03" }) },
+    ]
+    p.layers = [
+        cutting_layer(r#"{"id":"cap-01","type":"caption","text":"Hello","start_ms":500,"duration_ms":3000}"#),
+        cutting_layer(r#"{"id":"over-01","type":"text","text":"Title","start_ms":3000,"duration_ms":900}"#),
+        cutting_layer(r#"{"id":"over-02","type":"text","text":"Gone","start_ms":1200,"duration_ms":400}"#),
+    ]
+    p.exports.subtitles = "/out.srt"
+    p
+}
+
+test "shot splits and trims preserve transition timing while fade and through become cut on the tail" {
+    let cases = [("fade", "cut"), ("through", "cut"), ("flow", "flow"), ("punch", "punch")]
+    for (before, tail_after) in cases {
+        let p = cutting_fixture()
+        p.shots[0].transition = before.clone()
+        p.shots[0].transition_ms = 350
+        let tl = compute_timeline(p)
+        assert split_clip(mut p, tl, "shot-01", 25) == .Some("shot-04")
+        assert p.shots.len() == 4
+        assert p.shots[0].transition == before && p.shots[0].transition_ms == 350
+        assert p.shots[1].transition == tail_after && p.shots[1].transition_ms == 350
+        let after = compute_timeline(p)
+        assert after.total_frames == tl.total_frames
+        assert after.shots[0].frames == 25 && after.shots[1].frames == 35
+        assert trim_ms_to_frame(p.shots[1].trim_in_ms, 30) == 55
+    }
+
+    let p = cutting_fixture()
+    p.shots[0].transition = "fade"
+    p.shots[0].transition_ms = 420
+    set_shot_frames(mut p, 0, 45, 30)
+    assert compute_timeline(p).shots[0].frames == 45
+    assert p.shots[0].transition == "fade" && p.shots[0].transition_ms == 420
+    // The media has four seconds with one trimmed off, so at most three seconds fit.
+    set_shot_frames(mut p, 0, 500, 30)
+    assert compute_timeline(p).shots[0].frames == 90
+    assert p.shots[0].transition == "fade" && p.shots[0].transition_ms == 420
+    let tl = compute_timeline(p)
+    trim_shot_start(mut p, tl, 0, 15)
+    assert compute_timeline(p).shots[0].frames == 75 && p.shots[0].trim_in_ms == 1500
+    assert p.shots[0].transition == "fade" && p.shots[0].transition_ms == 420
+}
+
+test "fade_ms clamps transition_ms to half the shot and returns zero for other transitions" {
+    let cases: [(str, u64, u64, u64)] = [
+        ("cut", 500, 2000, 0),
+        ("through", 500, 2000, 0),
+        ("flow", 500, 2000, 0),
+        ("fade", 0, 3000, 500),
+        ("fade", 0, 600, 300),
+        ("fade", 400, 3000, 400),
+        ("fade", 900, 1000, 500),
+        ("fade", 2000, 1000, 500),
+    ]
+    for (transition, ms, duration, expected) in cases {
+        let s = Shot { id: "x", name: "X", duration_ms: duration, transition: transition.clone(), transition_ms: ms }
+        assert fade_ms(s) == expected
+    }
+}
+
+test "cut_time removes a range from shots, audio, captions and overlays while music stays on its clock" {
+    let p = cutting_cut_fixture()
+    let before = compute_timeline(p)
+    assert before.total_frames == 135
+    assert audio_span(p, before, 0) == (15, 90)
+    assert cut_time(mut p, 30, 60) == 30
+
+    let tl = compute_timeline(p)
+    assert tl.total_frames == 105
+    assert p.shots.map(|s| s.id.clone()) == ["shot-01", "shot-02", "shot-03"]
+    assert tl.shots.map(|t| t.frames) == [30u64, 30, 45]
+    assert p.shots[0].duration_ms == 1000 && p.shots[0].transition == "fade" && p.shots[0].transition_ms == 400
+    assert p.exports.subtitles == ""
+
+    // Music keeps its start and length, and its fades.
+    let music = p.audio_clips[0]
+    assert music.id == "audio-01" && music.track == "music"
+    assert music.start_ms == 500 && music.duration_ms == 3000 && music.trim_in_ms == 1000
+    assert music.fade_in_ms == .Some(200) && music.fade_out_ms == .Some(900)
+    assert audio_span(p, tl, 0) == (15, 90)
+
+    // An effect crossing the cut becomes two clips with fades only at the outside edges.
+    let cross = find_audio_index(p, "audio-02") ?? 99
+    assert cross < p.audio_clips.len()
+    let head = p.audio_clips[cross]
+    assert head.start_ms == 0 && head.duration_ms == 1000 && head.trim_in_ms == 0
+    assert head.fade_in_ms == .Some(200) && head.fade_out_ms == .Some(0)
+    assert audio_span(p, tl, cross) == (0, 30)
+    let tail = find_audio_index(p, "audio-06") ?? 99
+    assert tail < p.audio_clips.len()
+    let tail_clip = p.audio_clips[tail]
+    assert tail_clip.track == "effect" && tail_clip.start_ms == 1000 && tail_clip.duration_ms == 2000
+    assert tail_clip.trim_in_ms == 2000
+    assert tail_clip.fade_in_ms == .Some(0) && tail_clip.fade_out_ms == .Some(500) && tail_clip.anchor.is_none()
+    assert audio_span(p, tl, tail) == (30, 60)
+
+    // An effect inside the range is removed; one after it moves up with the picture.
+    assert find_audio_index(p, "audio-03").is_none()
+    let after = find_audio_index(p, "audio-04") ?? 99
+    assert after < p.audio_clips.len()
+    assert p.audio_clips[after].start_ms == 2000 && audio_span(p, tl, after) == (60, 15)
+
+    // An anchored cue keeps its anchor and follows the shot it is pinned to.
+    let hit = find_audio_index(p, "audio-05") ?? 99
+    assert hit < p.audio_clips.len()
+    assert p.audio_clips[hit].start_ms == 2000
+    let .Some(anchor) = p.audio_clips[hit].anchor.clone() else { assert false; return }
+    assert anchor.kind == "shot_start" && anchor.shot_id == "shot-03"
+    assert anchor_milliseconds(anchor.clone(), p) == .Some(2000)
+    assert resolve_cue(3000, anchor, p) == .Some(CueResolution { start_ms: 2000, anchor_ms: 2000, shot_id: "shot-03", moved: true })
+
+    // Captions shorten without moving; overlays after the range shift, overlays inside it disappear.
+    assert p.layers.len() == 2
+    assert json_text(p.layers[0], "id") == "cap-01" && json_text(p.layers[0], "text") == "Hello"
+    assert cutting_number(p.layers[0], "start_ms") == 500 && cutting_number(p.layers[0], "duration_ms") == 2000
+    assert layer_span(p, tl, 0) == (15, 60)
+    assert json_text(p.layers[1], "id") == "over-01" && cutting_number(p.layers[1], "start_ms") == 2000
+    assert layer_span(p, tl, 1) == (60, 27)
+    assert find_layer_index(p, "over-02").is_none()
+}
+
+test "audio split keeps outer fades and anchor on the head and resets both at the cut" {
+    let p = Project {
+        id: "split-audio",
+        name: "Split audio",
+        format: Format { fps: 30 },
+        shots: [Shot { id: "shot-01", name: "A", duration_ms: 3000 }],
+        audio_clips: [
+            AudioClip {
+                id: "audio-01", track: "effect", name: "Hit", path: "/hit.wav",
+                start_ms: 500, duration_ms: 2000, source_ms: 4000, trim_in_ms: 500,
+                fade_in_ms: .Some(200), fade_out_ms: .Some(400),
+                anchor: .Some(CueAnchor { kind: "shot_start", shot_id: "shot-01", offset_ms: 100 }),
+            },
+        ],
+    }
+    let tl = compute_timeline(p)
+    assert audio_span(p, tl, 0) == (15, 60)
+    assert split_clip(mut p, tl, "audio-01", 45) == .Some("audio-02")
+    assert p.audio_clips.len() == 2
+    let head = p.audio_clips[0]
+    let tail = p.audio_clips[1]
+    assert head.id == "audio-01" && tail.id == "audio-02"
+    assert head.start_ms == 500 && head.duration_ms == 1000 && head.trim_in_ms == 500
+    assert head.fade_in_ms == .Some(200) && head.fade_out_ms == .Some(0)
+    assert head.anchor.is_some()
+    let .Some(anchor) = head.anchor.clone() else { assert false; return }
+    assert anchor.kind == "shot_start" && anchor.shot_id == "shot-01" && anchor.offset_ms == 100
+    assert tail.start_ms == 1500 && tail.duration_ms == 1000 && tail.trim_in_ms == 1500
+    assert tail.fade_in_ms == .Some(0) && tail.fade_out_ms == .Some(400) && tail.anchor.is_none()
+    assert audio_span(p, tl, 0) == (15, 30) && audio_span(p, tl, 1) == (45, 30)
+}
+
+test "manual audio moves detach anchors while structural edits keep and retime them" {
+    let p = Project {
+        id: "anchors",
+        name: "Anchors",
+        format: Format { fps: 30 },
+        shots: [
+            Shot { id: "shot-01", name: "A", duration_ms: 2000 },
+            Shot { id: "shot-02", name: "B", duration_ms: 3000 },
+        ],
+        audio_clips: [
+            AudioClip { id: "audio-01", track: "effect", name: "Impact", path: "/i.wav", start_ms: 2000, duration_ms: 500, source_ms: 500, anchor: .Some(CueAnchor { kind: "shot_end", shot_id: "shot-01" }) },
+            AudioClip { id: "audio-02", track: "effect", name: "Second", path: "/s.wav", start_ms: 2000, duration_ms: 500, source_ms: 500, anchor: .Some(CueAnchor { kind: "shot_start", shot_id: "shot-02" }) },
+        ],
+    }
+    // Shortening the first shot moves its end and the second shot's start.
+    set_shot_frames(mut p, 0, 45, 30)
+    assert p.audio_clips[0].start_ms == 1500 && p.audio_clips[1].start_ms == 1500
+    assert p.audio_clips[0].anchor.is_some() && p.audio_clips[1].anchor.is_some()
+
+    // A manual move detaches the cue, so later structural edits leave it alone.
+    move_audio(mut p, 1, 75, 30)
+    assert p.audio_clips[1].start_ms == 2500 && p.audio_clips[1].anchor.is_none()
+    assert p.audio_clips[0].start_ms == 1500 && p.audio_clips[0].anchor.is_some()
+
+    // Reordering picture carries the still-anchored cue with its shot.
+    move_shot(mut p, 0, 1)
+    assert p.shots.map(|s| s.id.clone()) == ["shot-02", "shot-01"]
+    assert p.audio_clips[0].start_ms == 4500 && p.audio_clips[0].anchor.is_some()
+    assert p.audio_clips[1].start_ms == 2500 && p.audio_clips[1].anchor.is_none()
+}

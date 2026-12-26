@@ -1,0 +1,113 @@
+namespace dxd_crimson
+
+test "budget ledger actions share one persisted project ledger" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("crimson-ledger-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = real_path(tmp.path())
+        let p = Project { id: "ledger", name: "Ledger" }
+        let saved = save_project(root, p.clone())?
+        assert saved.id == "ledger"
+        let limit = try { std.json.Value.parse(r#"{"action":"set_limit","limit_usd":2}"#)? } catch { std.json.Bad { .. } => fail crimson_err("bad", "json") }
+        let copy2 = p.clone()
+        let v2 = budget_action(mut copy2, limit, 1)?
+        assert v2.changed && v2.limit_cents == .Some(200u64)
+        assert save_project(root, move copy2)?.ledger.limit_cents == .Some(200u64)
+        // Reservation and unresolved hold survive reload; a $0.70 order waits without duplicating its key.
+        let work = load_project(root, "ledger")?
+        let first = SpendRequest { kind: "batch", target: "shot-01", amount_cents: 140, idempotency_key: "batch-a" }
+        let one = reserve_order(mut work.ledger, first.clone(), 10)
+        assert one.status == "reserved"
+        let .Some(order) = one.order else { fail crimson_err("bad", "order") }
+        assert mark_submitted(mut work.ledger, order.id, "job-a", 11)
+        assert mark_unresolved(mut work.ledger, order.id, "restart during submission", 12)
+        let again = reserve_order(mut work.ledger, first, 13)
+        assert again.status == "duplicate" && work.ledger.orders.len() == 1
+        let second = reserve_order(mut work.ledger, SpendRequest { kind: "image", target: "shot-02", amount_cents: 70, idempotency_key: "img-b" }, 14)
+        assert second.status == "waiting" && committed_cents(work.ledger) == 140
+        // Local progress is not blocked and persists.
+        let local = start_local(mut work.ledger, "shot-01", "key-a", "render", 8, 15)
+        advance_local(mut work.ledger, local, 4, 16)
+        let saved = save_project(root, move work)?
+        let reopened = load_project(root, "ledger")?
+        assert reopened.ledger.limit_cents == .Some(200u64) && committed_cents(reopened.ledger) == 140
+        assert reopened.ledger.local.len() == 1 && reopened.ledger.local[0].frames_done == 4
+        let waiting = waiting_orders(reopened.ledger)
+        assert waiting.len() == 1 && waiting[0].state == "waiting"
+        assert saved.ledger.orders.len() == reopened.ledger.orders.len()
+    }
+}
+
+test "rules actions pin proposals and evidence across edits" {
+    let p = Project { id: "rules", name: "Rules", shots: [
+        Shot { id: "shot-01", name: "Open", duration_ms: 1000 },
+        Shot { id: "shot-02", name: "Close", duration_ms: 1000 },
+        Shot { id: "shot-03", name: "End", duration_ms: 1000 },
+    ] }
+    let next = p
+    let (changed, add) = rules_action(mut next, std.json.Value.parse(r#"{"action":"add","text":"Keep the accent #ff2e4c","pinned":true,"scope":"all","exceptions":["shot-03"]}"#)?, 100)?
+    assert changed && add.rules.len() == 1 && add.rules[0].pinned && add.rules[0].exceptions == ["shot-03"]
+    assert rule_applies(add.rules[0], "shot-01") && !rule_applies(add.rules[0], "shot-03")
+    // Editing a pinned rule through the direct action is allowed as an author action.
+    let (changed2, edit) = rules_action(mut next, std.json.Value.parse(r#"{"action":"edit","id":"rule-01","text":"Keep the accent #ff2e4c exactly"}"#)?, 101)?
+    assert changed2 && edit.rules[0].text.contains("exactly")
+    // A planning proposal may not silently alter or drop a pinned rule.
+    let bad = try { std.json.Value.parse(r#"{"action":"apply","proposal":{"rules":[],"approved":[],"reason":""}}"#)? } catch { std.json.Bad { .. } => fail crimson_err("bad", "json") }
+    let before = next.clone()
+    let ok = try { let _ = rules_action(mut next, bad, 102)?; true } catch { CrimsonError { code, .. } => { assert code == "pinned_rule"; false } }
+    assert !ok && next == before
+    // With explicit approval and a reason the change is applied and reports affected shots.
+    let good = try { std.json.Value.parse(r#"{"action":"apply","proposal":{"rules":[{"id":"rule-01","text":"Keep the accent on shot-01","pinned":true,"scope":"shot-01","exceptions":[]}],"approved":["rule-01"],"reason":"The author moved the accent to the opening only."}}"#)? } catch { std.json.Bad { .. } => fail crimson_err("bad", "json") }
+    let (changed3, applied) = rules_action(mut next, good, 103)?
+    assert changed3 && applied.rules[0].text.contains("shot-01") && applied.changes.len() == 1
+    assert applied.changes[0].approved
+    // Before the change shot-03 was the exception; after it only shot-01 is in scope.
+    assert applied.changes[0].affected_shots.len() == 2
+    assert applied.changes[0].affected_shots[0] == "shot-01" && applied.changes[0].affected_shots[1] == "shot-02"
+    assert applied.changes[0].exceptions.contains("shot-03")
+    // Source evidence keeps colors and claims and is preserved idempotently.
+    let web = Site { url: "https://a.example", name: "A", description: "Handmade in small batches.", text: "Each lamp is blown by hand. The studio is open on Fridays.",
+        colors: ["#112233"], identity: std.json.Value.parse(r##"{"accent":"#ff5522"}"##)? }
+    let ev = site_evidence(web, 104)
+    assert ev.any(|e| e.kind == "brand_color" && e.value == "#ff5522")
+    assert ev.any(|e| e.kind == "claim" && e.value.contains("blown by hand"))
+    let kept = preserve_evidence(ev, ev.clone())
+    assert kept == ev && preserve_evidence([], ev.clone()) == ev
+    let prompt = rules_prompt(next.rules, ev)
+    assert prompt.contains("rule-01") && prompt.contains("locked") && prompt.contains("#ff5522")
+}
+
+test "anchored cues follow cuts while free cues and captions stay put and pronunciation changes only voice" {
+    let p = Project { id: "cues", name: "Cues", format: Format { fps: 30 }, shots: [
+        Shot { id: "shot-01", name: "A", duration_ms: 2000 },
+        Shot { id: "shot-02", name: "B", duration_ms: 3000 },
+    ], audio_clips: [
+        AudioClip { id: "audio-01", track: "effect", name: "Impact", start_ms: 2000, anchor: .Some(CueAnchor { kind: "shot_end", shot_id: "shot-01" }) },
+        AudioClip { id: "audio-02", track: "effect", name: "Free", start_ms: 2000 },
+        AudioClip { id: "audio-03", track: "voice", name: "Line", prompt: "Blood and crimson.", start_ms: 0, pronunciation: [Pronunciation { word: "Blood", say: "blud" }] },
+    ] }
+    set_shot_frames(mut p, 0, 60, 30)
+    assert p.shots[0].duration_ms == 2000
+    set_shot_frames(mut p, 0, 45, 30)
+    assert p.audio_clips[0].start_ms == 1500 && p.audio_clips[1].start_ms == 2000
+    assert p.audio_clips[2].start_ms == 0 && p.audio_clips[2].anchor.is_none()
+    // Manual move detaches an anchored cue.
+    move_audio(mut p, 0, 75, 30)
+    assert p.audio_clips[0].anchor.is_none() && p.audio_clips[0].start_ms == 2500
+    // Pronunciation changes the voice render fingerprint but not the printed prompt.
+    let c = p.audio_clips[2]
+    assert spoken_text(c.prompt, c.pronunciation) == "blud and crimson."
+    let renamed = AudioClip { pronunciation: [Pronunciation { word: "Blood", say: "bluud" }], ..c.clone() }
+    assert audio_render_key(renamed) != audio_render_key(c.clone())
+    assert c.prompt == renamed.prompt
+    // Earlier voice takes stay on the list.
+    let made = AudioClip { path: "/renders/v1.wav", duration_ms: 1000, source_ms: 1000, status: "ready", render_key: audio_render_key(c.clone()), ..c.clone() }
+    let second = AudioClip { path: "/renders/v2.wav", render_key: "different", ..made.clone() }
+    // Put the first take on the project before the second replaces it.
+    p.audio_clips[2] = made
+    assert apply_audio_media(mut p, second)
+    assert p.audio_clips[2].takes.len() == 1 && p.audio_clips[2].takes[0].path == "/renders/v1.wav"
+    assert choose_audio_take(mut p.audio_clips[2], 0) && p.audio_clips[2].path == "/renders/v1.wav"
+    assert p.audio_clips[2].takes[0].path == "/renders/v2.wav"
+    assert choose_audio_take(mut p.audio_clips[2], 0) && p.audio_clips[2].path == "/renders/v2.wav"
+}

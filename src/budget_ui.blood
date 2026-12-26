@@ -1,0 +1,152 @@
+namespace dxd_crimson
+
+priv fn budget_dollars(c: u64) -> str {
+    let whole = c / 100
+    let frac = c % 100
+    if frac == 0 { "$whole" } else { "${whole}.${pad2(frac)}" }
+}
+
+priv fn run_budget(mut s: Studio, data: std.json.Value, fallback: str) needs { std.sys.Clock } {
+    let next = s.p.clone()
+    let result: Result<SpendView, CrimsonError> = try { budget_action(mut next, data, now_ms())? }
+    match move result {
+        .Err(e) => {
+            s.board.budget_error = e.message.clone()
+            say(mut s, e.message, true)
+        },
+        .Ok(view) => {
+            if view.changed { take_board(mut s, move next) }
+            let bad = !view.changed && !view.message.is_empty()
+            s.board.budget_error = if bad { view.message.clone() } else { "" }
+            let text = if !view.message.is_empty() { view.message.clone() } else if !fallback.is_empty() { fallback.clone() } else if view.changed { "Budget updated." } else { "" }
+            if !text.is_empty() { say(mut s, text, bad) }
+        },
+    }
+}
+
+priv fn budget_apply_limit(mut s: Studio) needs { std.sys.Clock } {
+    if s.locked() { return }
+    let parsed: Result<u64, CrimsonError> = try { budget_cents(s.board.budget_limit)? }
+    match move parsed {
+        .Err(e) => {
+            s.board.budget_error = e.message.clone()
+            say(mut s, e.message, true)
+        },
+        .Ok(cents) => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("action", "set_limit")
+            w.field_u64("limit_cents", cents)
+            w.end_object()
+            let data = std.json.Value.parse(w.finish()) ?? .Null
+            run_budget(mut s, data, "Project limit saved.")
+            if s.board.budget_error.is_empty() { s.board.budget_limit = budget_dollars(cents) }
+        },
+    }
+}
+
+priv fn budget_clear_limit(mut s: Studio) needs { std.sys.Clock } {
+    if s.locked() { return }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("action", "set_limit")
+    w.field("limit_cents", std.json.Value.Null)
+    w.end_object()
+    let data = std.json.Value.parse(w.finish()) ?? .Null
+    run_budget(mut s, data, "Project limit cleared.")
+    if s.board.budget_error.is_empty() { s.board.budget_limit = "" }
+}
+
+priv fn budget_order(mut s: Studio, at: u64, code: u64) needs { std.sys.Clock } {
+    if s.locked() { return }
+    if at >= s.p.ledger.orders.len() { return }
+    let action = if code == 2 { "unresolved" } else if code == 3 || code == 4 { "reconcile" } else if code == 5 { "retry" } else if code == 6 { "submit" } else { "" }
+    if action.is_empty() { return }
+    let order = s.p.ledger.orders[at].clone()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("action", action)
+    w.field_str("order_id", order.id)
+    if code == 3 {
+        w.field_str("outcome", "succeeded")
+        w.field_u64("actual_cents", order.amount_cents)
+        w.field_str("job_id", order.job_id)
+    }
+    if code == 4 {
+        w.field_str("outcome", "confirmed_unbilled")
+        w.field_u64("actual_cents", 0u64)
+        w.field_str("job_id", order.job_id)
+    }
+    if code == 6 { w.field_str("job_id", order.job_id) }
+    w.end_object()
+    let data = std.json.Value.parse(w.finish()) ?? .Null
+    let done = if code == 3 || code == 4 { "Order reconciled." } else if code == 5 { "Waiting order retried." } else if code == 2 { "Order marked unresolved." } else { "Order updated." }
+    run_budget(mut s, data, done)
+}
+
+priv fn budget_panel(s: Studio, mut v: ui.View<StudioMsg>) {
+    let l = s.p.ledger
+    let committed = committed_cents(l)
+    let waiting = waiting_orders(l)
+    let limit_text = if s.board.budget_limit.is_empty() {
+        if l.limit_cents is .Some(limit) { budget_dollars(limit) } else { "" }
+    } else { s.board.budget_limit.clone() }
+    v.col("budget_panel", ui.Box { gap: 8.0 }) { mut v =>
+        label(mut v, "budget_heading", "Budget & work")
+        if l.limit_cents is .Some(limit) {
+            let left = remaining_cents(l) ?? 0
+            para(mut v, "budget_summary", "${cents_text(committed)} of ${cents_text(limit)} · ${cents_text(left)} remaining${if waiting.len() > 0 { " · ${waiting.len()} ${if waiting.len() == 1 { "order" } else { "orders" }} waiting" } else { "" }}", 12.5, ui.FACE_REGULAR, if waiting.len() > 0 { WARN } else { MUTED }, false)
+        } else {
+            para(mut v, "budget_summary", "No spending limit. ${cents_text(committed)} spent so far.", 12.5, ui.FACE_REGULAR, MUTED, false)
+        }
+        if !waiting.is_empty() { board_info(mut v, "budget_waiting", "Waiting orders hold no money. Local work is unaffected by the limit.", false) }
+        v.row("budget_limit_row", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            line_field(s, mut v, "budget_limit", "$2 or 7.50", .BudgetLimit, limit_text, .Fill)
+            btn(mut v, "budget_apply", "", "Set limit", Face { h: 34.0, off: s.locked() }, StudioMsg.Board(.BudgetApply))
+        }
+        btn(mut v, "budget_clear", "", "Clear limit", Face { tone: .Quiet, h: 28.0, off: s.locked() || l.limit_cents.is_none() }, StudioMsg.Board(.BudgetClear))
+        if !s.board.budget_error.is_empty() { board_info(mut v, "budget_error", s.board.budget_error, true) }
+        label(mut v, "orders_label", "Paid orders")
+        if l.orders.is_empty() { board_info(mut v, "orders_empty", "No paid orders yet. Local work is unaffected by the limit.", false) }
+        for i in 0..l.orders.len() {
+            let o = l.orders[i]
+            let target = if o.target.is_empty() { o.kind.clone() } else { "${o.kind} · ${o.target}" }
+            let job = if o.job_id.is_empty() { "" } else { " · job ${o.job_id}" }
+            let note = if o.note.is_empty() { "" } else { " · ${o.note}" }
+            v.col("budget_order_$i", ui.Box { gap: 3.0 }) { mut v =>
+                v.row("budget_order_head_$i", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                    txt(mut v, "budget_order_id", o.id, 12.0, ui.FACE_MEDIUM, MUTED)
+                    v.space()
+                    txt(mut v, "budget_order_state", o.state, 12.0, ui.FACE_SEMIBOLD, if o.state == "unresolved" || o.state == "waiting" { WARN } else { TEXT })
+                }
+                para(mut v, "budget_order_text_$i", "${cents_text(o.amount_cents)} · $target$job$note", 12.0, ui.FACE_REGULAR, MUTED, false)
+                if o.state == "waiting" {
+                    btn(mut v, "budget_retry", "", "Retry", Face { tone: .Quiet, h: 28.0, off: s.locked() }, StudioMsg.Board(.BudgetOrder(i, 5)))
+                } else if o.state == "unresolved" {
+                    v.row("budget_reconcile_$i", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                        btn(mut v, "budget_reconcile_billed", "", "Reconcile billed", Face { h: 28.0, off: s.locked() }, StudioMsg.Board(.BudgetOrder(i, 3)))
+                        btn(mut v, "budget_confirm_unbilled", "", "Confirm unbilled", Face { tone: .Quiet, h: 28.0, off: s.locked() }, StudioMsg.Board(.BudgetOrder(i, 4)))
+                    }
+                } else if o.state == "reserved" || o.state == "submitted" {
+                    btn(mut v, "budget_unresolved", "", "Mark unresolved", Face { tone: .Quiet, h: 28.0, off: s.locked() }, StudioMsg.Board(.BudgetOrder(i, 2)))
+                }
+            }
+        }
+        if !l.receipts.is_empty() {
+            label(mut v, "receipts_label", "Receipts")
+            for i in 0..l.receipts.len() {
+                let r = l.receipts[i]
+                let job = if r.job_id.is_empty() { "" } else { " · job ${r.job_id}" }
+                board_info(mut v, "receipt_$i", "${cents_text(r.amount_cents)} · ${r.kind} · ${r.target} · ${r.order_id}$job", false)
+            }
+        }
+        if !l.local.is_empty() {
+            label(mut v, "local_label", "Local work")
+            for i in 0..l.local.len() {
+                let work = l.local[i]
+                let frames = if work.frames_total > 0 { " · ${work.frames_done}/${work.frames_total} frames" } else { "" }
+                board_info(mut v, "local_$i", "${work.shot_id} · ${work.kind} · ${work.state}$frames", false)
+            }
+        }
+    }
+}

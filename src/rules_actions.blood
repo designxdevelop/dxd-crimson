@@ -1,0 +1,147 @@
+namespace dxd_crimson
+
+/// The shared view of pinned rules and preserved source evidence.
+@derive(std.Json)
+pub struct RulesView {
+    pub rules: Vec<CreativeRule> = [],
+    pub evidence: Vec<SourceEvidence> = [],
+    pub pinned: Vec<CreativeRule> = [],
+    pub changes: Vec<RuleChange> = [],
+    pub note: str = "",
+}
+
+pub fn rules_view(p: Project, changes: Vec<RuleChange>, note: str) -> RulesView {
+    RulesView { rules: p.rules.clone(), evidence: p.evidence.clone(), pinned: pinned_rules(p.rules), changes: changes.clone(), note: note.clone() }
+}
+
+fn rule_text(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) { .Some(x) => x.as_str() ?? "", .None => "" }
+}
+
+fn rule_strings(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(x) = v.get_view(key) else { return out }
+    if x.as_str() is .Some(text) {
+        for part in text.split(",") { let t = part.trim().clone(); if !t.is_empty() { out.push(t) } }
+        return out
+    }
+    for i in 0..x.len() {
+        if x.at_view(i) is .Some(item) && item.as_str() is .Some(t) && !t.trim().is_empty() { out.push(t.trim().clone()) }
+    }
+    out
+}
+
+fn rule_bool(v: std.json.Value, key: str, fallback: bool) -> bool {
+    match v.get_view(key) { .Some(x) => x.as_bool() ?? fallback, .None => fallback }
+}
+
+/// One transition function for CLI, Web Studio and MCP. Mutates `p` but never
+/// writes a file; callers save only when `changed` is true.
+pub fn rules_action(mut p: Project, data: std.json.Value, now: u64) -> (bool, RulesView) fails { CrimsonError } {
+    let action = if rule_text(data, "action").is_empty() { "read" } else { rule_text(data, "action") }
+    if action == "read" || action == "list" {
+        return (false, rules_view(p, [], ""))
+    }
+    if action == "add" {
+        let text = rule_text(data, "text")
+        let scope = if rule_text(data, "scope").is_empty() { "all" } else { rule_text(data, "scope") }
+        let created = add_rule(mut p.rules, text, rule_bool(data, "pinned", false), scope, rule_strings(data, "exceptions"),
+            rule_text(data, "source"), rule_text(data, "evidence"), now)?
+        return (true, rules_view(p, [], "Added ${created.id}."))
+    }
+    if action == "edit" {
+        let id = rule_text(data, "id")
+        if !edit_rule(mut p.rules, id, rule_text(data, "text"), now) { fail crimson_err("bad_rule", "No rule named '$id'.") }
+        return (true, rules_view(p, [], "Edited $id."))
+    }
+    if action == "pin" || action == "unpin" {
+        let id = rule_text(data, "id")
+        let pinned = action == "pin"
+        if !pin_rule(mut p.rules, id, pinned, now) { fail crimson_err("bad_rule", "No rule named '$id'.") }
+        return (true, rules_view(p, [], if pinned { "Pinned $id." } else { "Unpinned $id." }))
+    }
+    if action == "remove" {
+        let id = rule_text(data, "id")
+        if !remove_rule(mut p.rules, id) { fail crimson_err("bad_rule", "No rule named '$id'.") }
+        return (true, rules_view(p, [], "Removed $id."))
+    }
+    if action == "evidence" {
+        let created = add_evidence(mut p.evidence, rule_text(data, "kind"), rule_text(data, "value"), rule_text(data, "source"),
+            rule_text(data, "quote"), rule_text(data, "shot_id"), now)?
+        return (true, rules_view(p, [], "Saved ${created.id}."))
+    }
+    if action == "propose" || action == "apply" {
+        let raw = scene_field(data, "proposal")
+        let source = if raw.is_object() { raw } else { data.clone() }
+        let .Some(list) = source.get_view("rules") else { fail crimson_err("bad_rule", "A rule proposal needs a full rules list.") }
+        let after: Vec<CreativeRule> = try { std.json.decode<Vec<CreativeRule>>(list.encode())? } catch { std.json.Bad { .. } => fail crimson_err("bad_rule", "Check the proposed rules.") }
+        let approved = rule_strings(source, "approved")
+        let reason = rule_text(source, "reason")
+        let ids: Vec<str> = p.shots.map(|s| s.id.clone())
+        let proposal = RuleProposal { rules: after.clone(), approved, reason }
+        let next = p.rules.clone()
+        let changes = apply_rule_proposal(mut next, proposal, ids, now)?
+        let apply_now = action == "apply" || rule_bool(data, "apply", false)
+        if apply_now {
+            p.rules = next
+            p.evidence = preserve_evidence(p.evidence, p.evidence.clone())
+        }
+        let note = if apply_now { "Applied ${changes.len()} rule changes. Pinned rules changed only where approved." } else { "Preview only. ${changes.len()} rule changes; pass apply true to save." }
+        return (apply_now && changes.len() > 0, rules_view(p, changes, note))
+    }
+    fail crimson_err("bad_rule", "Unknown rule action. Use read, add, edit, pin, unpin, remove, evidence, propose or apply.")
+}
+
+/// CLI: `crimson rule <project> ...`.
+pub fn rules_cli(root: str, args: [str], p: Project) -> str needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    let action = if args.len() > 2 && !args[2].starts_with("--") { args[2].clone() } else { "read" }
+    // Positional text after add/edit must stay intact, including quotes removed by the shell.
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("action", action)
+    let i: u64 = if args.len() > 2 && !args[2].starts_with("--") { 3 } else { 2 }
+    if action == "add" || action == "edit" {
+        if i >= args.len() { fail crimson_err("bad_rule", "Give the rule text.") }
+        w.field_str("text", args[i])
+    }
+    if action == "pin" || action == "unpin" || action == "remove" {
+        if i >= args.len() { fail crimson_err("bad_rule", "Give the rule ID.") }
+        w.field_str("id", args[i])
+    }
+    let j = i
+    if action == "add" || action == "edit" || action == "evidence" {
+        // Skip positionals for evidence: kind value.
+        if action == "evidence" {
+            if i + 1 >= args.len() { fail crimson_err("bad_rule", "Use: rule <project> evidence <kind> <value> [--source ...] [--quote ...] [--shot ...]") }
+            w.field_str("kind", args[i])
+            w.field_str("value", args[i + 1])
+            j = i + 2
+        } else { j = i + 1 }
+    }
+    while j < args.len() {
+        let flag = args[j]
+        if flag == "--json" || flag == "--workspace" || flag == "--using" { j += 1; continue }
+        if flag == "--pinned" { w.field_bool("pinned", true); j += 1; continue }
+        if flag == "--apply" { w.field_bool("apply", true); j += 1; continue }
+        if j + 1 < args.len() && ["--scope", "--except", "--exceptions", "--source", "--evidence", "--quote", "--shot", "--reason", "--approved", "--approve", "--rules", "--proposal"].any(|f| f == flag) {
+            let val = args[j + 1].clone()
+            if flag == "--except" || flag == "--exceptions" { w.field_str("exceptions", val) }
+            else if flag == "--shot" { w.field_str("shot_id", val) }
+            else if flag == "--approve" || flag == "--approved" { w.field_str("approved", val) }
+            else if flag == "--rules" || flag == "--proposal" {
+                let text = read_scene(val)?
+                let .Ok(file) = (try std.json.Value.parse(text)) else { fail crimson_err("bad_rule", "The proposal is not valid JSON.") }
+                w.field("proposal", file)
+            } else { w.field_str(flag[2..flag.len()], val) }
+            j += 2
+            continue
+        }
+        j += 1
+    }
+    w.end_object()
+    let data = std.json.Value.parse(w.finish()) ?? .Null
+    let updated = p.clone()
+    let (changed, view) = rules_action(mut updated, data, now_ms())?
+    if changed { let _ = save_project(root, move updated)? }
+    std.json.encode(view)
+}

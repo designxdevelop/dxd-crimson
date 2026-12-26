@@ -1,0 +1,269 @@
+namespace dxd_crimson
+
+priv const EVIDENCE_KINDS: [str; 5] = ["brand_color", "claim", "fact", "font", "palette"]
+
+priv fn clear_rule_form(mut s: Studio) {
+    s.board.rule_edit = ""
+    s.board.rule_new = ""
+    s.board.rule_new_pinned = false
+    s.board.rule_scope = "all"
+    s.board.rule_except = ""
+    s.board.rule_reason = ""
+    s.board.rule_proposal = .None
+}
+
+priv fn new_rule_form(mut s: Studio) {
+    clear_rule_form(mut s)
+    s.board.rule_changes = []
+    s.board.rule_note = ""
+    s.board.rule_error = ""
+    s.writing = .None
+}
+
+priv fn load_rule_for_edit(mut s: Studio, at: u64) {
+    if at >= s.p.rules.len() { return }
+    let r = s.p.rules[at]
+    s.board.rule_edit = r.id.clone()
+    s.board.rule_new = r.text.clone()
+    s.board.rule_new_pinned = r.pinned
+    s.board.rule_scope = if r.scope.trim().is_empty() { "all" } else { r.scope.clone() }
+    s.board.rule_except = std.text.join(r.exceptions, ", ")
+    s.board.rule_reason = ""
+    s.board.rule_proposal = .None
+    s.board.rule_changes = []
+    s.board.rule_note = ""
+    s.board.rule_error = ""
+    s.writing = .None
+}
+
+priv fn rule_exceptions(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in text.split(",") {
+        let clean = part.trim().clone()
+        if !clean.is_empty() && !out.contains(clean) { out.push(clean) }
+    }
+    out
+}
+
+priv fn rule_proposal_from(s: Studio) -> RuleProposal fails { CrimsonError } {
+    let text = s.board.rule_new.trim().clone()
+    if text.is_empty() || text.len() > 2000 { fail crimson_err("bad_rule", "A creative rule needs nonempty text up to 2000 characters.") }
+    let raw_scope = s.board.rule_scope.trim().clone()
+    let scope = if raw_scope.is_empty() { "all" } else { raw_scope }
+    let exceptions = rule_exceptions(s.board.rule_except)
+    let editing = s.board.rule_edit.clone()
+    let rules: Vec<CreativeRule> = []
+    let approved: Vec<str> = []
+    let found = false
+    for r in s.p.rules {
+        let copy = r.clone()
+        if !editing.is_empty() && copy.id == editing {
+            let changed = copy.text != text || copy.scope != scope || copy.exceptions != exceptions || copy.pinned != s.board.rule_new_pinned
+            copy.text = text.clone()
+            copy.pinned = s.board.rule_new_pinned
+            copy.scope = scope.clone()
+            copy.exceptions = exceptions.clone()
+            if r.pinned && changed { approved.push(copy.id.clone()) }
+            found = true
+        }
+        rules.push(copy)
+    }
+    if !editing.is_empty() && !found {
+        fail crimson_err("bad_rule", "The rule being edited no longer exists.")
+    }
+    if !found {
+        rules.push(CreativeRule {
+            id: next_rule_id(s.p.rules), text: text.clone(), pinned: s.board.rule_new_pinned,
+            scope: scope.clone(), exceptions: exceptions.clone(), source: "studio", evidence: "", updated_ms: 0,
+        })
+    }
+    RuleProposal { rules, approved, reason: s.board.rule_reason.trim().clone() }
+}
+
+priv fn rule_change_data(action: str, proposal: RuleProposal) -> std.json.Value {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("action", action)
+    w.field("proposal", proposal.clone())
+    w.end_object()
+    std.json.Value.parse(w.finish()) ?? .Null
+}
+
+priv fn run_rules(mut s: Studio, data: std.json.Value, fallback: str) -> bool needs { std.sys.Clock } {
+    let next = s.p.clone()
+    let out: Result<(bool, RulesView), CrimsonError> = try { rules_action(mut next, data, now_ms())? }
+    match move out {
+        .Err(e) => {
+            s.board.rule_error = e.message.clone()
+            say(mut s, e.message, true)
+            false
+        },
+        .Ok(pair) => {
+            let (changed, view) = pair
+            if changed { take_board(mut s, move next) }
+            s.board.rule_error = ""
+            s.board.rule_changes = view.changes.clone()
+            s.board.rule_note = view.note.clone()
+            let text = if view.note.is_empty() { fallback } else { view.note.clone() }
+            if !text.is_empty() { say(mut s, text, false) }
+            changed
+        },
+    }
+}
+
+priv fn propose_rule(mut s: Studio, apply: bool) needs { std.sys.Clock } {
+    if apply && s.locked() { return }
+    let built: Result<RuleProposal, CrimsonError> = try { rule_proposal_from(s)? }
+    match move built {
+        .Err(e) => {
+            s.board.rule_error = e.message.clone()
+            s.board.rule_changes = []
+            say(mut s, e.message, true)
+        },
+        .Ok(proposal) => {
+            s.board.rule_proposal = .Some(proposal.clone())
+            let next = s.p.clone()
+            let data = rule_change_data(if apply { "apply" } else { "propose" }, proposal)
+            let out: Result<(bool, RulesView), CrimsonError> = try { rules_action(mut next, data, now_ms())? }
+            match move out {
+                .Err(e) => {
+                    s.board.rule_error = e.message.clone()
+                    s.board.rule_changes = []
+                    say(mut s, e.message, true)
+                },
+                .Ok(pair) => {
+                    let (changed, view) = pair
+                    if changed { take_board(mut s, move next) }
+                    s.board.rule_error = ""
+                    s.board.rule_changes = view.changes.clone()
+                    s.board.rule_note = view.note.clone()
+                    if apply && changed { clear_rule_form(mut s) }
+                    say(mut s, view.note, false)
+                },
+            }
+        },
+    }
+}
+
+priv fn rules_with_id(mut s: Studio, action: str, at: u64) needs { std.sys.Clock } {
+    if s.locked() { return }
+    if at >= s.p.rules.len() { return }
+    let id = s.p.rules[at].id.clone()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("action", action)
+    w.field_str("id", id)
+    w.end_object()
+    let data = std.json.Value.parse(w.finish()) ?? .Null
+    let _ = run_rules(mut s, data, "Rule updated.")
+}
+
+priv fn rules_remove(mut s: Studio, at: u64) needs { std.sys.Clock } {
+    if s.locked() { return }
+    if at >= s.p.rules.len() { return }
+    let id = s.p.rules[at].id.clone()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("action", "remove")
+    w.field_str("id", id)
+    w.end_object()
+    let data = std.json.Value.parse(w.finish()) ?? .Null
+    if run_rules(mut s, data, "Rule removed.") && s.board.rule_edit == id { new_rule_form(mut s) }
+}
+
+priv fn choose_evidence_kind(mut s: Studio, at: u64) {
+    if at >= EVIDENCE_KINDS.len() { return }
+    s.board.evidence_kind = EVIDENCE_KINDS[at].clone()
+    s.board.rule_error = ""
+}
+
+priv fn add_evidence_form(mut s: Studio) needs { std.sys.Clock } {
+    if s.locked() { return }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("action", "evidence")
+    w.field_str("kind", s.board.evidence_kind)
+    w.field_str("value", s.board.evidence_value.trim().clone())
+    w.field_str("source", s.board.evidence_source.trim().clone())
+    w.field_str("quote", s.board.evidence_quote.trim().clone())
+    w.end_object()
+    let data = std.json.Value.parse(w.finish()) ?? .Null
+    if run_rules(mut s, data, "Evidence saved.") {
+        s.board.evidence_value = ""
+        s.board.evidence_source = ""
+        s.board.evidence_quote = ""
+    }
+}
+
+priv fn rules_panel(s: Studio, mut v: ui.View<StudioMsg>) {
+    v.col("rules_panel", ui.Box { gap: 8.0 }) { mut v =>
+        label(mut v, "rules_heading", "Rules & evidence")
+        board_info(mut v, "rules_help", "Pinned rules are locked. Changes to them need a reason. Source evidence is preserved.", false)
+        label(mut v, "rules_list_label", "Creative rules")
+        if s.p.rules.is_empty() { board_info(mut v, "rules_empty", "No creative rules yet.", false) }
+        for i in 0..s.p.rules.len() {
+            let r = s.p.rules[i]
+            let scope = if r.scope.trim().is_empty() { "all" } else { r.scope.clone() }
+            let exceptions = if r.exceptions.is_empty() { "none" } else { std.text.join(r.exceptions, ", ") }
+            v.col("rule_$i", ui.Box { gap: 3.0 }) { mut v =>
+                v.row("rule_head_$i", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                    txt(mut v, "rule_id", r.id, 12.0, ui.FACE_MEDIUM, MUTED)
+                    if r.pinned { txt(mut v, "rule_pin", "Pinned", 11.5, ui.FACE_SEMIBOLD, CRIMSON) }
+                    v.space()
+                    if r.pinned {
+                        btn(mut v, "unpin", "", "Unpin", Face { tone: .Quiet, h: 26.0 }, StudioMsg.Board(.RuleUnpin(i)))
+                    } else {
+                        btn(mut v, "pin", "", "Pin", Face { tone: .Quiet, h: 26.0 }, StudioMsg.Board(.RulePin(i)))
+                    }
+                    btn(mut v, "edit", "", "Edit", Face { tone: .Quiet, h: 26.0 }, StudioMsg.Board(.RuleEdit(i)))
+                    btn(mut v, "remove", "", "Remove", Face { tone: .Quiet, h: 26.0 }, StudioMsg.Board(.RuleRemove(i)))
+                }
+                para(mut v, "rule_text_$i", r.text, 12.5, ui.FACE_REGULAR, TEXT, false)
+                para(mut v, "rule_meta_$i", "Scope: $scope · Exceptions: $exceptions", 11.5, ui.FACE_REGULAR, MUTED, false)
+            }
+        }
+        let form_title = if s.board.rule_edit.is_empty() { "Add a rule" } else { "Edit ${s.board.rule_edit}" }
+        label(mut v, "rule_form_label", form_title)
+        prompt_box(s, mut v, .RuleText, 80.0)
+        line_field(s, mut v, "rule_scope", "all or shot-01, shot-02", .RuleScope, s.board.rule_scope, .Fill)
+        line_field(s, mut v, "rule_except", "shot-02, shot-04", .RuleExcept, s.board.rule_except, .Fill)
+        board_toggle(mut v, "rule_pinned", "Pinned rule", s.board.rule_new_pinned, StudioMsg.Board(.RulePinned))
+        line_field(s, mut v, "rule_reason", "Reason for changing a pinned rule", .RuleReason, s.board.rule_reason, .Fill)
+        v.row("rule_actions", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            btn(mut v, "rule_propose", "", "Preview rule change", Face { h: 32.0 }, StudioMsg.Board(.RulePropose))
+            btn(mut v, "rule_apply", "", "Apply rule change", Face { tone: .Main, h: 32.0, off: s.locked() }, StudioMsg.Board(.RuleApply))
+            btn(mut v, "rule_new", "", "New", Face { tone: .Quiet, h: 32.0 }, StudioMsg.Board(.RuleNew))
+        }
+        if !s.board.rule_error.is_empty() { board_info(mut v, "rule_error", s.board.rule_error, true) }
+        if !s.board.rule_note.is_empty() { board_info(mut v, "rule_note", s.board.rule_note, false) }
+        if !s.board.rule_changes.is_empty() {
+            label(mut v, "rule_changes_label", "Proposed changes")
+            for i in 0..s.board.rule_changes.len() {
+                let c = s.board.rule_changes[i]
+                let shots = if c.affected_shots.is_empty() { "none" } else { std.text.join(c.affected_shots, ", ") }
+                let excepts = if c.exceptions.is_empty() { "none" } else { std.text.join(c.exceptions, ", ") }
+                let change = if c.kind == "added" { "Add: ${c.after}" } else if c.kind == "removed" { "Remove: ${c.before}" } else { "${c.before} → ${c.after}" }
+                let tag = if c.pinned { if c.approved { " · pinned · approved" } else { " · pinned" } } else { "" }
+                let why = if c.reason.is_empty() { "" } else { " · ${c.reason}" }
+                board_info(mut v, "rule_change_$i", "${c.kind} ${c.id}$tag · $change · Shots: $shots · Exceptions: $excepts$why", false)
+            }
+        }
+        label(mut v, "evidence_label", "Source evidence")
+        if s.p.evidence.is_empty() { board_info(mut v, "evidence_empty", "No source evidence kept yet.", false) }
+        for i in 0..s.p.evidence.len() {
+            let e = s.p.evidence[i]
+            let quote = if e.quote.is_empty() { "" } else { " · “${e.quote}”" }
+            board_info(mut v, "evidence_$i", "${e.id} · ${e.kind} · ${e.value} · ${e.source}$quote", false)
+        }
+        v.grid("evidence_kinds", ui.Box { gap: 5.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+            for i in 0..EVIDENCE_KINDS.len() {
+                let k = EVIDENCE_KINDS[i]
+                chip(mut v, k, k, s.board.evidence_kind == k, StudioMsg.Board(.EvidenceKind(i)))
+            }
+        }
+        line_field(s, mut v, "evidence_value", "Value, e.g. #ff2e4c", .EvidenceValue, s.board.evidence_value, .Fill)
+        line_field(s, mut v, "evidence_source", "Source, e.g. brand guide", .EvidenceSource, s.board.evidence_source, .Fill)
+        line_field(s, mut v, "evidence_quote", "Quote (optional)", .EvidenceQuote, s.board.evidence_quote, .Fill)
+        btn(mut v, "evidence_add", "", "Add evidence", Face { wide: true, off: s.locked() }, StudioMsg.Board(.EvidenceAdd))
+    }
+}

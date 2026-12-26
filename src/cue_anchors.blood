@@ -1,0 +1,503 @@
+namespace dxd_crimson
+
+// Sound cues can be pinned to a shot edge or a contact inside a shot, so trimming
+// earlier picture carries the cue with it. Pronunciation rules only change the
+// words sent to the voice; their fingerprint belongs only in the audio render key.
+
+/// Where a sound clip sits. `kind` is "shot_start", "shot_end", "cut" or "contact".
+@derive(std.Json, std.Eq)
+pub struct CueAnchor {
+    pub kind: str,
+    pub shot_id: str = "",
+    /// For "contact": milliseconds from the start of `shot_id`.
+    pub at_ms: i64 = 0,
+    /// Extra signed shift applied after the anchor time is resolved.
+    pub offset_ms: i64 = 0,
+}
+
+/// Say `word` as `say` in generated speech only. A blank `say` omits the word from speech.
+@derive(std.Json, std.Eq)
+pub struct Pronunciation {
+    pub word: str,
+    pub say: str = "",
+}
+
+/// The resolved timeline start of an anchored cue.
+@derive(std.Json, std.Eq)
+pub struct CueResolution {
+    pub start_ms: u64,
+    pub anchor_ms: i64,
+    pub shot_id: str,
+    pub moved: bool,
+}
+
+pub const ANCHOR_KINDS: str = "shot_start shot_end cut contact"
+pub const MAX_PRONUNCIATION_RULES: u64 = 200
+pub const MAX_PRONUNCIATION_SAY_CHARS: u64 = 120
+
+priv const MAX_I64_AS_U64: u64 = 9223372036854775807
+
+priv fn anchor_kind_valid(kind: str) -> bool {
+    kind == "shot_start" || kind == "shot_end" || kind == "cut" || kind == "contact"
+}
+
+/// Time before clamping, relative to the timeline start. None for a missing shot or unknown kind.
+priv fn anchor_time(tl: TimelineSummary, anchor: CueAnchor) -> Option<i64> {
+    if !anchor_kind_valid(anchor.kind) { return .None }
+    for t in tl.shots {
+        if t.id == anchor.shot_id {
+            let base = if anchor.kind == "shot_start" {
+                t.start_ms.to_i64()
+            } else if anchor.kind == "shot_end" || anchor.kind == "cut" {
+                t.end_ms.to_i64()
+            } else {
+                t.start_ms.to_i64() + anchor.at_ms
+            }
+            return .Some(base + anchor.offset_ms)
+        }
+    }
+    .None
+}
+
+/// Resolves an anchor against the current timeline. Missing shots and unknown kinds return None.
+/// A "cut" with an empty `shot_id` leaves the stored start where it is.
+pub fn resolve_cue(start_ms: u64, anchor: CueAnchor, p: Project) -> Option<CueResolution> {
+    if anchor.shot_id.is_empty() && anchor.kind == "cut" {
+        return .Some(CueResolution { start_ms, anchor_ms: start_ms.to_i64(), shot_id: "", moved: false })
+    }
+    let .Some(at) = anchor_milliseconds(anchor.clone(), p) else { return .None }
+    let ms = at.to_i64()
+    .Some(CueResolution { start_ms: at, anchor_ms: ms, shot_id: anchor.shot_id.clone(), moved: at != start_ms })
+}
+
+/// The resolved timeline start in milliseconds, without comparing it to a stored start.
+pub fn anchor_milliseconds(anchor: CueAnchor, p: Project) -> Option<u64> {
+    if anchor.shot_id.is_empty() && anchor.kind == "cut" { return .Some(0) }
+    let raw = anchor_time(compute_timeline(p), anchor)?
+    let ms = if raw < 0 { 0i64 } else { raw }
+    .Some(ms.to_u64())
+}
+
+/// The start a clip should have: its anchor's resolved start, or its stored start when there is
+/// no anchor or the anchored shot has gone.
+pub fn resolved_start(start_ms: u64, anchor: Option<CueAnchor>, p: Project) -> u64 {
+    if anchor is .Some(a) && resolve_cue(start_ms, a, p) is .Some(r) { return r.start_ms }
+    start_ms
+}
+
+/// Indices of anchored clips whose resolved start differs from their stored start.
+pub fn moved_indices(anchors: [Option<CueAnchor>], starts: [u64], p: Project) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let n = std.num.min(anchors.len(), starts.len())
+    for i in 0..n {
+        if anchors[i] is .Some(a) && resolve_cue(starts[i], a, p) is .Some(r) && r.moved { out.push(i) }
+    }
+    out
+}
+
+/// Canonical text for an anchor, accepted back by `parse_anchor`.
+pub fn describe_anchor(a: CueAnchor) -> str {
+    let id = a.shot_id.trim()
+    let base = if a.kind == "shot_end" {
+        "end:$id"
+    } else if a.kind == "cut" {
+        "cut:$id"
+    } else if a.kind == "contact" {
+        if id.is_empty() { "" } else { "$id@${a.at_ms}" }
+    } else {
+        id.clone()
+    }
+    if a.offset_ms > 0 {
+        "$base+${a.offset_ms}"
+    } else if a.offset_ms < 0 {
+        "$base${a.offset_ms}"
+    } else {
+        base
+    }
+}
+
+priv fn digit_byte(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+priv fn only_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if !digit_byte(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    if !only_digits(s) { return .None }
+    try { .Some(std.num.parse_u64(s)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+priv fn signed_i64(s: str) -> Option<i64> {
+    if s.is_empty() { return .None }
+    let neg = s.byte(0) == 45u8
+    let plus = s.byte(0) == 43u8
+    let body = if neg || plus { s[1..s.len()].clone() } else { s.clone() }
+    let .Some(n) = parse_u64_opt(body) else { return .None }
+    if n > MAX_I64_AS_U64 { return .None }
+    if neg {
+        if n == 0 { .Some(0) } else { .Some(-(n.to_i64())) }
+    } else {
+        .Some(n.to_i64())
+    }
+}
+
+priv fn shot_id_ok(id: str) -> bool {
+    if id.is_empty() { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let alpha = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        if !(alpha || digit_byte(b) || b == 45u8 || b == 95u8 || b == 46u8) { return false }
+    }
+    true
+}
+
+/// Splits a trailing offset from a shot id. `+N` always ends an offset; `-N` ends an offset
+/// only when the id before it already ends in a digit, so "shot-02" stays an id.
+priv fn split_offset(s: str) -> (str, i64) {
+    let plus: Option<u64> = .None
+    for i in 0..s.len() {
+        if s.byte(i) == 43u8 { plus = .Some(i) }
+    }
+    if plus is .Some(pos) {
+        let tail = s[pos + 1..s.len()].clone()
+        if only_digits(tail) {
+            if parse_u64_opt(tail) is .Some(n) && n <= MAX_I64_AS_U64 {
+                return (s[0..pos].clone(), n.to_i64())
+            }
+            return (s.clone(), 0)
+        }
+    }
+    let minus: Option<u64> = .None
+    for i in 1..s.len() {
+        if s.byte(i) == 45u8 && digit_byte(s.byte(i - 1)) { minus = .Some(i) }
+    }
+    if minus is .Some(pos) {
+        let tail = s[pos + 1..s.len()].clone()
+        if only_digits(tail) {
+            if parse_u64_opt(tail) is .Some(n) && n <= MAX_I64_AS_U64 {
+                let off = if n == 0 { 0 } else { -(n.to_i64()) }
+                return (s[0..pos].clone(), off)
+            }
+        }
+    }
+    (s.clone(), 0)
+}
+
+/// Parses the text after `@`: a signed contact time with an optional signed offset suffix.
+priv fn parse_contact_tail(tail: str) -> Option<(i64, i64)> {
+    if tail.is_empty() { return .None }
+    let neg = tail.byte(0) == 45u8
+    let plus = tail.byte(0) == 43u8
+    let i: u64 = if neg || plus { 1 } else { 0 }
+    let start = i
+    while i < tail.len() && digit_byte(tail.byte(i)) { i += 1 }
+    if i == start { return .None }
+    let .Some(mag) = parse_u64_opt(tail[start..i].clone()) else { return .None }
+    if mag > MAX_I64_AS_U64 { return .None }
+    let at_ms = if neg {
+        if mag == 0 { 0 } else { -(mag.to_i64()) }
+    } else {
+        mag.to_i64()
+    }
+    let rest = tail[i..tail.len()].clone()
+    let offset = if rest.is_empty() {
+        0
+    } else if rest.byte(0) == 43u8 {
+        let .Some(n) = signed_i64(rest) else { return .None }
+        if n < 0 { return .None }
+        n
+    } else if rest.byte(0) == 45u8 {
+        let .Some(n) = signed_i64(rest) else { return .None }
+        if n > 0 { return .None }
+        n
+    } else {
+        return .None
+    }
+    .Some((at_ms, offset))
+}
+
+/// Reads an anchor written as "shot-02", "start:shot-02", "end:shot-02", "cut:shot-02",
+/// "shot-02+150", "shot-02-200" or "shot-02@1200" (contact), with an optional offset suffix.
+pub fn parse_anchor(text: str) -> Option<CueAnchor> {
+    let raw = text.trim().clone()
+    if raw.is_empty() { return .None }
+    let kind = "shot_start"
+    let rest = raw.clone()
+    let explicit_start = raw.starts_with("start:")
+    if explicit_start {
+        kind = "shot_start"
+        rest = raw[6..raw.len()].clone()
+    } else if raw.starts_with("end:") {
+        kind = "shot_end"
+        rest = raw[4..raw.len()].clone()
+    } else if raw.starts_with("cut:") {
+        kind = "cut"
+        rest = raw[4..raw.len()].clone()
+    } else if raw.starts_with("contact:") {
+        kind = "contact"
+        rest = raw[8..raw.len()].clone()
+    }
+    if rest.is_empty() { return .None }
+    let at: Option<u64> = try { .Some(rest.find("@")?) } catch { std.NotFound { .. } => .None }
+    if at is .Some(pos) {
+        if explicit_start || (kind != "shot_start" && kind != "contact") { return .None }
+        let id = rest[0..pos].trim().clone()
+        if !shot_id_ok(id) { return .None }
+        let tail = rest[pos + 1..rest.len()].trim().clone()
+        let .Some((at_ms, offset_ms)) = parse_contact_tail(tail) else { return .None }
+        return .Some(CueAnchor { kind: "contact", shot_id: id.clone(), at_ms, offset_ms })
+    }
+    if kind == "contact" { return .None }
+    let (id_raw, offset_ms) = split_offset(rest)
+    let id = id_raw.trim().clone()
+    if !shot_id_ok(id) { return .None }
+    .Some(CueAnchor { kind: kind.clone(), shot_id: id.clone(), at_ms: 0, offset_ms })
+}
+
+priv fn word_byte(b: u8) -> bool {
+    digit_byte(b) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b >= 128u8
+}
+
+priv fn rule_for(low: str, rules: [Pronunciation]) -> Option<Pronunciation> {
+    for r in rules {
+        let w = std.text.lower(r.word.trim())
+        if !w.is_empty() && w == low { return .Some(r.clone()) }
+    }
+    .None
+}
+
+priv fn tidy_spoken(mut text: str) -> str {
+    while text.contains("  ") { text = text.replace("  ", " ") }
+    for mark in [",", ".", ";", ":", "!", "?"] {
+        let spaced = " $mark"
+        while text.contains(spaced) { text = text.replace(spaced, mark) }
+    }
+    text.trim().clone()
+}
+
+/// The words sent to the voice. Whole words are matched case-insensitively; a rule with a blank
+/// `say` removes the word from speech. Punctuation and all other words are kept as written.
+pub fn spoken_text(text: str, rules: [Pronunciation]) -> str {
+    if text.is_empty() || rules.is_empty() { return text.clone() }
+    let out = ""
+    let omitted = false
+    let i: u64 = 0
+    while i < text.len() {
+        if word_byte(text.byte(i)) {
+            let start = i
+            while i < text.len() && word_byte(text.byte(i)) { i += 1 }
+            let word = text[start..i].clone()
+            if rule_for(std.text.lower(word.clone()), rules) is .Some(rule) {
+                let say = rule.say.trim()
+                if say.is_empty() { omitted = true } else { out.push(say) }
+            } else {
+                out.push(word)
+            }
+        } else {
+            out.push(text[i..i + 1].clone())
+            i += 1
+        }
+    }
+    if omitted { tidy_spoken(mut out) } else { out }
+}
+
+priv fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+/// Whether a pronunciation list is safe to use: at most 200 rules, nonblank words, unique words
+/// ignoring case, and replacements no longer than 120 characters.
+pub fn check_pronunciation(rules: [Pronunciation]) -> bool {
+    if rules.len() > MAX_PRONUNCIATION_RULES { return false }
+    let seen = Set.new<str>()
+    for r in rules {
+        let word = std.text.lower(r.word.trim())
+        if word.is_empty() { return false }
+        if char_count(r.say.trim()) > MAX_PRONUNCIATION_SAY_CHARS { return false }
+        if !seen.insert(word) { return false }
+    }
+    true
+}
+
+/// Fingerprint of the pronunciation rules for the audio render key. Empty without rules;
+/// sorted by lowercase word so reordering the rules changes nothing.
+pub fn pronunciation_key(rules: [Pronunciation]) -> str {
+    if rules.is_empty() { return "" }
+    let parts: Vec<str> = []
+    for r in rules {
+        let w = std.text.lower(r.word.trim())
+        if !w.is_empty() { parts.push("${w}=${r.say.trim()}") }
+    }
+    if parts.is_empty() { return "" }
+    parts.sort()
+    let joined = std.text.join(parts, "\n")
+    "pron-${std.hash.xxh64(std.bytes.of_str(joined), 0u64)}"
+}
+
+/// Resolve every anchored sound against the current picture. Returns how many starts
+/// moved. Call after any edit that changes cuts or shot durations, and on save.
+pub fn retime_anchored_cues(mut p: Project) -> u64 {
+    let anchors: Vec<Option<CueAnchor>> = []
+    let starts: Vec<u64> = []
+    for c in p.audio_clips { anchors.push(c.anchor.clone()); starts.push(c.start_ms) }
+    let moved = moved_indices(anchors.clone(), starts.clone(), p)
+    for i in moved.clone() {
+        if i < p.audio_clips.len() {
+            p.audio_clips[i].start_ms = resolved_start(starts[i], anchors[i].clone(), p)
+        }
+    }
+    moved.len()
+}
+
+/// Keep the current take before a new voice generation replaces it.
+pub fn keep_audio_take(mut c: AudioClip) {
+    if c.track != "voice" || c.path.is_empty() { return }
+    if c.takes.any(|t| t.path == c.path) { return }
+    let old = AudioClip { takes: [], ..c.clone() }
+    c.takes.push(move old)
+}
+
+/// Switch to an earlier voice take, keeping the one that played.
+pub fn choose_audio_take(mut c: AudioClip, at: u64) -> bool {
+    if at >= c.takes.len() { return false }
+    if c.path == c.takes[at].path { return false }
+    let now = AudioClip { takes: [], ..c.clone() }
+    let chosen = c.takes[at].clone()
+    if !c.takes.any(|t| t.path == now.path) {
+        if at < c.takes.len() { let _ = try std.Vec.replace(mut c.takes, at, move now) } else { c.takes.push(move now) }
+    }
+    c.path = chosen.path
+    c.source_ms = chosen.source_ms
+    c.duration_ms = chosen.duration_ms
+    c.trim_in_ms = chosen.trim_in_ms
+    c.render_key = chosen.render_key
+    c.status = chosen.status
+    c.last_error = chosen.last_error
+    true
+}
+
+priv fn anchor_fixture() -> Project {
+    Project { id: "anchors", name: "Anchors", shots: [
+        Shot { id: "shot-01", name: "A", duration_ms: 2000 },
+        Shot { id: "shot-02", name: "B", duration_ms: 3000 },
+        Shot { id: "shot-03", name: "C", duration_ms: 1500 },
+    ] }
+}
+
+test "an end anchor moves when earlier picture is trimmed or extended" {
+    let p = anchor_fixture()
+    let anchor = CueAnchor { kind: "shot_end", shot_id: "shot-02" }
+    assert anchor_milliseconds(anchor, p) == .Some(5000)
+    assert resolve_cue(5000, anchor, p) == .Some(CueResolution { start_ms: 5000, anchor_ms: 5000, shot_id: "shot-02", moved: false })
+    // Trim the first shot by half a second: shot-02 ends half a second earlier.
+    p.shots[0].duration_ms = 1500
+    assert resolve_cue(5000, anchor, p) == .Some(CueResolution { start_ms: 4500, anchor_ms: 4500, shot_id: "shot-02", moved: true })
+    // Extend it by a second: the cue follows to the new cut.
+    p.shots[0].duration_ms = 3000
+    assert resolved_start(5000, .Some(anchor.clone()), p) == 6000
+    let starts = [5000u64, 6000, 4500]
+    let anchors: Vec<Option<CueAnchor>> = [.None, .Some(anchor.clone()), .Some(anchor.clone())]
+    assert moved_indices(anchors, starts, p) == [2u64]
+}
+
+test "a contact anchor lands at shot start plus contact time plus offset and clamps at zero" {
+    let p = anchor_fixture()
+    let anchor = CueAnchor { kind: "contact", shot_id: "shot-02", at_ms: 1200, offset_ms: -150 }
+    assert resolve_cue(3050, anchor.clone(), p) == .Some(CueResolution { start_ms: 3050, anchor_ms: 3050, shot_id: "shot-02", moved: false })
+    p.shots[0].duration_ms = 1500
+    // shot-02 now starts at 1500: 1500 + 1200 - 150.
+    assert anchor_milliseconds(anchor.clone(), p) == .Some(2550)
+    assert resolve_cue(3050, anchor, p) == .Some(CueResolution { start_ms: 2550, anchor_ms: 2550, shot_id: "shot-02", moved: true })
+    // Shot start keeps its own offset.
+    let a = CueAnchor { kind: "shot_start", shot_id: "shot-03", offset_ms: 90 }
+    assert anchor_milliseconds(a, p) == .Some(4590)
+    // A negative result is clamped to the start of the timeline.
+    let low = CueAnchor { kind: "contact", shot_id: "shot-01", at_ms: 0, offset_ms: -9999 }
+    assert resolve_cue(3050, low, p) == .Some(CueResolution { start_ms: 0, anchor_ms: 0, shot_id: "shot-01", moved: true })
+}
+
+test "missing shots and empty cuts resolve as documented" {
+    let p = anchor_fixture()
+    assert resolve_cue(100, CueAnchor { kind: "shot_end", shot_id: "shot-99" }, p).is_none()
+    assert anchor_milliseconds(CueAnchor { kind: "contact", shot_id: "shot-99", at_ms: 50 }, p).is_none()
+    assert resolve_cue(100, CueAnchor { kind: "sideways", shot_id: "shot-01" }, p).is_none()
+    // A bare cut without a shot keeps the stored start.
+    let bare = CueAnchor { kind: "cut", shot_id: "" }
+    assert resolve_cue(900, bare.clone(), p) == .Some(CueResolution { start_ms: 900, anchor_ms: 900, shot_id: "", moved: false })
+    assert resolved_start(900, .Some(bare), p) == 900
+    // A missing anchored shot falls back to the stored start in retiming helpers.
+    assert resolved_start(900, .Some(CueAnchor { kind: "shot_start", shot_id: "gone" }), p) == 900
+}
+
+test "anchors parse and describe round-trip" {
+    assert parse_anchor("shot-02") == .Some(CueAnchor { kind: "shot_start", shot_id: "shot-02" })
+    assert parse_anchor("start:shot-02") == .Some(CueAnchor { kind: "shot_start", shot_id: "shot-02" })
+    assert parse_anchor("end:shot-02") == .Some(CueAnchor { kind: "shot_end", shot_id: "shot-02" })
+    assert parse_anchor("cut:shot-02") == .Some(CueAnchor { kind: "cut", shot_id: "shot-02" })
+    assert parse_anchor("shot-02+150") == .Some(CueAnchor { kind: "shot_start", shot_id: "shot-02", offset_ms: 150 })
+    assert parse_anchor("shot-02-200") == .Some(CueAnchor { kind: "shot_start", shot_id: "shot-02", offset_ms: -200 })
+    assert parse_anchor("shot-02@1200") == .Some(CueAnchor { kind: "contact", shot_id: "shot-02", at_ms: 1200 })
+    assert parse_anchor("shot-02@1200+50") == .Some(CueAnchor { kind: "contact", shot_id: "shot-02", at_ms: 1200, offset_ms: 50 })
+    for text in ["shot-02", "end:shot-02", "cut:shot-02", "shot-02+150", "shot-02-200", "shot-02@1200", "shot-02@1200-50"] {
+        let .Some(a) = parse_anchor(text.clone()) else { fail crimson_err("test", "did not parse $text") }
+        assert describe_anchor(a) == text
+        assert parse_anchor(describe_anchor(a.clone())) == .Some(a)
+    }
+    for bad in ["", "  ", "shot-02@", "shot-02+", "end:", "shot 02", "shot-02@x", "contact:shot-02"] {
+        assert parse_anchor(bad).is_none()
+    }
+}
+
+test "spoken text replaces only matched voice words and keeps everything else" {
+    let rules = [
+        Pronunciation { word: "Blood", say: "blud" },
+        Pronunciation { word: "crimson", say: "Krim-sun" },
+        Pronunciation { word: "uh", say: "" },
+    ]
+    assert spoken_text("Blood and Crimson, blood.", rules) == "blud and Krim-sun, blud."
+    // Whole words only, and other words are untouched.
+    assert spoken_text("Bloody blood pressure is normal.", [Pronunciation { word: "blood", say: "blud" }]) == "Bloody blud pressure is normal."
+    // A blank say removes the word from speech.
+    assert spoken_text("Well uh, yes.", rules) == "Well, yes."
+    assert spoken_text("Well uh yes", rules) == "Well yes"
+    assert spoken_text("Nothing to change.", [Pronunciation { word: "x", say: "y" }]) == "Nothing to change."
+}
+
+test "pronunciation validation rejects bad rules" {
+    assert check_pronunciation([])
+    assert check_pronunciation([Pronunciation { word: "Blood", say: "blud" }, Pronunciation { word: "Crimson", say: "" }])
+    assert check_pronunciation([Pronunciation { word: "word", say: "a".repeat(120) }])
+    // Blank words and duplicate words regardless of case are rejected.
+    assert !check_pronunciation([Pronunciation { word: "", say: "x" }])
+    assert !check_pronunciation([Pronunciation { word: "   ", say: "x" }])
+    assert !check_pronunciation([Pronunciation { word: "Blood", say: "blud" }, Pronunciation { word: "blood", say: "blud" }])
+    // Replacement text is capped at 120 characters.
+    assert !check_pronunciation([Pronunciation { word: "word", say: "a".repeat(121) }])
+    // At most 200 rules.
+    let many: Vec<Pronunciation> = []
+    for i in 0..200u64 { many.push(Pronunciation { word: "w$i", say: "s$i" }) }
+    assert check_pronunciation(many)
+    many.push(Pronunciation { word: "w200", say: "s200" })
+    assert !check_pronunciation(many)
+}
+
+test "pronunciation key changes with the rules" {
+    assert pronunciation_key([]) == ""
+    let a = [Pronunciation { word: "Blood", say: "blud" }, Pronunciation { word: "Crimson", say: "Krim-sun" }]
+    let reordered = [Pronunciation { word: "Crimson", say: "Krim-sun" }, Pronunciation { word: "blood", say: "blud" }]
+    let changed = [Pronunciation { word: "Blood", say: "bluud" }, Pronunciation { word: "Crimson", say: "Krim-sun" }]
+    let extra = [Pronunciation { word: "Blood", say: "blud" }, Pronunciation { word: "Crimson", say: "Krim-sun" }, Pronunciation { word: "uh", say: "" }]
+    let base = pronunciation_key(a)
+    assert !base.is_empty() && base.starts_with("pron-")
+    // Rule order and word case do not change the fingerprint.
+    assert pronunciation_key(reordered) == base
+    // Changing or adding a rule does.
+    assert pronunciation_key(changed) != base
+    assert pronunciation_key(extra) != base
+}

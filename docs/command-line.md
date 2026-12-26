@@ -75,3 +75,59 @@ sudo ln -s /Applications/Crimson.app/Contents/MacOS/Crimson /usr/local/bin/crims
 The installed app keeps its workspace in `Crimson` inside Movies on Mac and Videos on Windows and Linux. Linux follows the desktop's configured videos folder. A source build uses `.crimson` by default. Set `CRIMSON_HOME` or pass `--workspace DIR` to change it. See `crimson --help` for the full command list.
 
 `crimson mcp` is the local stdio server that [your agent](../README.md#ask-your-agent-for-a-video) starts. It can also apply [motion data](motion.md), change model choices, export a batch and hand the timeline to DaVinci Resolve. `crimson studio --open` runs a local web editor.
+
+
+## Budget, shared rules and anchored cues
+
+The project keeps one ledger shared by the desktop editor, Web Studio, the CLI and MCP. Reserve known cost before a provider request, record the submission job ID, and reconcile unresolved work before retrying. Cancellation alone never refunds a reservation.
+
+```sh
+crimson budget film set_limit --limit 2
+crimson budget film reserve --kind batch --target shot-01 --amount 1.40 --key batch-a
+crimson budget film submit --order order-1 --job job-a
+crimson budget film unresolved --order order-1 --note "restart during submission"
+crimson budget film reserve --kind image --target shot-02 --amount 0.70 --key img-b
+crimson budget film reconcile --order order-1 --outcome confirmed_unbilled --note "provider confirms"
+crimson budget film retry --order order-2
+crimson budget film local_start --shot shot-01 --key render-key --frames 48
+```
+
+`crimson budget film --json` lists the limit, committed and remaining cents, orders, waiting orders, receipts and local progress. Unknown prices are refused without creating an order. Local work continues when the paid limit is full.
+
+Pin creative rules and keep website/brand evidence:
+
+```sh
+crimson rule film add "Keep the accent on the opening only" --pinned --scope shot-01,shot-02 --except shot-02
+crimson rule film evidence brand_color "#ff2e4c" --source https://example.com --quote "theme accent"
+crimson rule film propose changes.json          # preview rule changes, affected shots and exceptions
+crimson rule film propose changes.json --apply  # save; pinned changes need approved IDs and a reason
+```
+
+`changes.json` is a `RuleProposal`: a full `rules` list, optional `approved` rule IDs and a `reason`. Pinned rules cannot be changed or dropped without explicit approval. Planning prompts include the pinned rules, scope, exceptions and source evidence.
+
+Anchor sound cues to shot edges or contacts. Trimming or moving earlier picture carries the cue with it; a manual move detaches it. Pronunciation rules change only the generated voice, never printed captions, and earlier voice takes stay available.
+
+```sh
+crimson audio import film hit --file hit.wav --track effect --anchor end:shot-02+150
+crimson audio voice film --text "The tide turns." --anchor shot-02@1200 --pronounce "tide=tyde"
+crimson audio anchor film audio-01 cut:shot-02
+crimson audio pronounce film audio-02 "Blood=blud,crimson=Krim-sun"
+crimson audio take film audio-02
+crimson audio take film audio-02 1
+```
+
+
+## Edit the timeline from the command line
+
+Timeline edits use the same typed operations as the desktop editor and MCP. Anchored cues follow cuts, manual sound moves detach, captions and overlays are cut with `cut`, and music keeps its own start clock.
+
+```sh
+crimson edit trim film shot-02 --duration-ms 2500
+crimson edit split film shot-01 --at-ms 1000
+crimson edit cut film --from-ms 500 --to-ms 1000
+crimson edit transition film shot-01 fade --ms 400
+crimson edit fade film audio-01 --in 120 --out 300
+crimson edit volume film shot-01 --value 80
+```
+
+`edit transition` accepts `cut`, `fade`, `punch`, `flash`, `through` and `flow`. `edit fade` clears a value with `none`. Splitting audio gives the head the existing anchor and fade-in, and the tail a fresh fade-in of zero and no anchor. The matching MCP tool is `crimson_edit_timeline`.

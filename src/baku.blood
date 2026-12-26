@@ -137,6 +137,42 @@ priv fn baku_workspace(project: str, clip: str) -> str {
     if main == project { clip.clone() } else { "$clip${project[main.len()..project.len()]}" }
 }
 
+/// Only directed Baku shots on a named shared set reuse one warm session.
+/// Legacy template worlds and every other shot keep their original per-shot
+/// session name and behavior.
+pub fn baku_warm_set(shot: Shot) -> bool { shot.kind == "baku_3d" && !shot.world.is_empty() }
+
+/// Lock and marker workspace. Warm set shots share one workspace per project
+/// and set, so two angles of the same set cannot race. Legacy shots stay
+/// keyed by their clip ID exactly as before.
+pub fn baku_session_workspace(project: str, shot: Shot) -> str {
+    if baku_warm_set(shot) { baku_workspace(project, "baku-set:${shot.world}") } else { baku_workspace(project, shot.id) }
+}
+
+/// Baku session name for one job and shot. Warm set shots use one session per
+/// project and set across camera angles; everything else keeps the original
+/// per-clip session name. The process ID still separates unrelated jobs so a
+/// delayed cancellation cannot stop a successor.
+pub fn baku_session_for(root: str, project: str, shot: Shot, pid: u64) -> str {
+    if baku_warm_set(shot) {
+        bench_for_pid(root, "${project}|${shot.world}", "baku-set", pid)
+    } else {
+        bench_for_pid(root, project, shot.id, pid)
+    }
+}
+
+/// The last visit to a set in this project can close its warm worker. Earlier
+/// visits leave the session and owner marker warm for the next camera angle.
+priv fn closes_warm_set(p: Project, shot: Shot) -> bool {
+    if !baku_warm_set(shot) { return false }
+    let ix = find_shot_index(p, shot.id) ?? p.shots.len()
+    for i in ix + 1..p.shots.len() {
+        let next = p.shots[i]
+        if baku_warm_set(next) && next.world == shot.world { return false }
+    }
+    true
+}
+
 priv fn baku_lock(dir: str, who: str) -> str {
     std.path.join(dir, ".baku-${std.hash.xxh64(std.bytes.of_str(who), 0u64)}.lock")
 }
@@ -162,7 +198,8 @@ priv fn Bench.claim(b: Bench, root: str, project: Project, clip: Shot, marker: s
     if size_of(marker) > 20 { fail crimson_err("fs_error", "Unexpected Baku owner file in ${b.dir}.") }
     let previous = std.num.parse_u64(std.sys.Fs.read_text(marker) ?? "") ?? 0
     if previous != pid {
-        let prior = Bench { session: bench_for_pid(root, project.id, clip.id, previous), ..b.clone() }
+        // Warm set sessions are named by project and set, not by shot ID.
+        let prior = Bench { session: baku_session_for(root, project.id, clip, previous), ..b.clone() }
         prior.check_idle()?
     }
     b.check_idle()?
@@ -340,9 +377,74 @@ pub fn read_scene(path: str) -> str needs { std.sys.Fs } fails { CrimsonError } 
     }
 }
 
-/// So many pictures at a time. The first of them takes hardly longer than the others, and everybody else who needs the
-/// graphics card gets it in between.
-priv const CHUNK: u64 = 4
+/// How many pictures Baku renders per checkpoint. The first of them takes
+/// hardly longer than the others, and everybody else who needs the graphics
+/// card gets it in between. Default four; tests and measurements can set
+/// CRIMSON_BAKU_CHECKPOINT. Values are clamped to 1..64.
+pub const DEFAULT_CHECKPOINT_INTERVAL: u64 = 4
+
+pub fn checkpoint_interval_from(raw: str) -> u64 {
+    let n = std.num.parse_u64(raw.trim()) ?? DEFAULT_CHECKPOINT_INTERVAL
+    std.num.clamp(n, 1u64, 64u64)
+}
+
+/// Pictures per checkpoint for this render, from CRIMSON_BAKU_CHECKPOINT or
+/// the default of four. Invalid values fall back safely.
+pub fn checkpoint_interval() -> u64 needs { std.sys.Env } {
+    checkpoint_interval_from(std.sys.Env.var("CRIMSON_BAKU_CHECKPOINT") ?? "")
+}
+
+/// Bottleneck timings for one Baku render, in milliseconds. Zero omits a
+/// measurement that the renderer did not report.
+@derive(std.Json, std.Eq)
+pub struct BakuTimings {
+    /// Time spent building and preparing the scene before frames.
+    pub setup_ms: u64 = 0,
+    /// Time from a ready scene to the first confirmed frame of this render.
+    pub first_frame_ms: u64 = 0,
+    /// Baku's steady warm frame time, when reported.
+    pub warm_frame_ms: u64 = 0,
+    /// Time from render start to the first resumed frame when resuming.
+    pub resume_ms: u64 = 0,
+    /// Peak memory in MB only when Baku already reported it.
+    pub memory_mb: u64 = 0,
+}
+
+priv fn metric_seconds(ms: u64) -> str {
+    let hundredths = (ms + 5) / 10
+    let whole = hundredths / 100
+    let frac = hundredths % 100
+    if frac == 0 { "${whole}s" }
+    else if frac % 10 == 0 { "$whole.${frac / 10}s" }
+    else if frac < 10 { "$whole.0${frac}s" }
+    else { "$whole.${frac}s" }
+}
+
+/// One compact log line for the timings that are known. Empty when nothing
+/// was measured, so old log shapes stay unchanged without data.
+pub fn baku_metrics_line(t: BakuTimings) -> str {
+    let parts: Vec<str> = []
+    if t.setup_ms > 0 { parts.push("setup ${metric_seconds(t.setup_ms)}") }
+    if t.first_frame_ms > 0 { parts.push("first frame ${metric_seconds(t.first_frame_ms)}") }
+    if t.warm_frame_ms > 0 { parts.push("warm ${metric_seconds(t.warm_frame_ms)}/frame") }
+    if t.resume_ms > 0 { parts.push("resume ${metric_seconds(t.resume_ms)}") }
+    if t.memory_mb > 0 { parts.push("memory ${t.memory_mb}MB") }
+    if parts.is_empty() { return "" }
+    "\nBaku timings · ${std.text.join(parts, " · ")}."
+}
+
+/// Read peak memory only when Baku already returned it in this reply or its
+/// stats. Never makes another renderer call.
+pub fn baku_reply_memory_mb(v: std.json.Value) -> u64 {
+    let stats = scene_field(v, "stats")
+    for key in ["peak_memory_mb", "memory_mb"] {
+        let direct = mcp_arg_u64(v, key, 0)
+        if direct > 0 { return direct }
+        let nested = mcp_arg_u64(stats, key, 0)
+        if nested > 0 { return nested }
+    }
+    0
+}
 
 /// Where the pictures of a clip wait until all of them are there. The name says what they show, so a render that was
 /// interrupted goes on where it stopped, and one that shows something else starts over.
@@ -407,7 +509,9 @@ pub fn baku_render_shot(
     let source = read_scene(select_baku_template_file(root, repo_root, p, shot)?)?
     let renders = project_subdir(root, p.id, "renders")?
     let pid = baku_job_pid()
-    let bench = open_bench(bench_for_pid(root, p.id, shot.id, pid), renders)?
+    // Directed shots on one shared set share a session so changing camera
+    // angles stays warm. Legacy and non-directed shots keep per-shot names.
+    let bench = open_bench(baku_session_for(root, p.id, shot, pid), renders)?
     let world = is_world(shot)
     let size = directed_size(p, shot, preview)
     let (w, h, fps, samples) = size
@@ -426,7 +530,10 @@ pub fn baku_render_shot(
     }
     let behind = if next is .Some(n) { "${n.video_path}+${n.trim_in_ms}" } else { "" }
     let who = baku_workspace(p.id, shot.id)
-    let lock = baku_lock(renders, who)
+    // The lock and owner marker are scoped to the session workspace. Two
+    // angles of the same set therefore cannot reset each other, while their
+    // frame checkpoints remain per clip so one visit does not erase another.
+    let lock = baku_lock(renders, baku_session_workspace(p.id, shot))
     let ownership = try { take_turn(lock)? } catch {
         std.sys.IoError { .. } => fail crimson_err("fs_error", "Could not lock this clip in $renders."),
     }
@@ -435,7 +542,12 @@ pub fn baku_render_shot(
     let marker = "$lock.pid"
     bench.claim(root, p, shot, marker, pid)?
     // On a transport failure leave the marker for the next owner's ping.
-    defer { if bench.shutdown() { remove_if_exists(marker) } }
+    // Warm set visits keep their worker alive until the last visit of the set.
+    defer {
+        if !baku_warm_set(shot) || closes_warm_set(p, shot) {
+            if bench.shutdown() { remove_if_exists(marker) }
+        }
+    }
     let library = if is_directed(shot) {
         let version = read_scene(std.path.join(repo_root, "bridges/baku/scene_spec.js"))?
         version.push(read_scene(std.path.join(repo_root, "bridges/baku/surfaces.js"))?)
@@ -463,12 +575,18 @@ pub fn baku_render_shot(
     checkpoint(dir, first, empty_world)?
     let device = BakuDevice {}
     let diagnostics = ""
+    let chunk = checkpoint_interval()
+    let timings = BakuTimings {}
+    let first_frame_seen = false
     // If encoding failed last time all frames may be present, but a fresh
     // editable .blend still has to be saved before delivery.
     loop {
         let over: Result<(), CrimsonError> = try {
             say(if stuck == 0 { "Building the scene" } else { "Restarting Baku" })
+            let build_start = now_ms()
             let (built, cold) = build_baku_scene(bench, repo_root, params, source, std.path.join(dir, "scene"))?
+            let memory = baku_reply_memory_mb(built)
+            if memory > 0 { timings.memory_mb = memory }
             if built.get_view("result") is .Some(result) {
                 let review = json_text(result, "review")
                 if !review.is_empty() { say(review); diagnostics.push("\n$review") }
@@ -491,6 +609,7 @@ pub fn baku_render_shot(
                 say("Preparing the saved scene for Baku’s graphics worker")
                 let _ = bench.ask(120, ["session.open", "--path", blend.clone()])?
             }
+            timings.setup_ms += now_ms() - build_start
             let start = now_ms()
             let begin = at
             let shown = 0u64
@@ -506,8 +625,14 @@ pub fn baku_render_shot(
                 // Show a long finish early in a live viewer. Don't split
                 // a restarted range or create extra work on headless jobs.
                 let to = if request.monitor && at == 1 && !params.draft && samples >= 32 { at }
-                    else { std.num.min(frames, at + CHUNK - 1) }
+                    else { std.num.min(frames, at + chunk - 1) }
                 let flat = render_chunk(bench, dir, at, to, world, blend, mut device, "Frame $at of $frames$left", |t| say(t))?
+                if !first_frame_seen {
+                    timings.first_frame_ms = now_ms() - start
+                    if first > 1 { timings.resume_ms = now_ms() - from }
+                    first_frame_seen = true
+                }
+                if device.frame_ms > 0 { timings.warm_frame_ms = device.frame_ms }
                 if flat < to - at + 1 { empty_world = false }
                 if empty_world && to == frames { fail scene_error("Nothing can be seen in this world. Check the camera and lighting.") }
                 if world && flat > 0 {
@@ -537,6 +662,8 @@ pub fn baku_render_shot(
     ffmpeg_from_frames(dir, fps, frames, words, w, h, next, "${base}.mp4")?
     try { std.sys.Fs.rename(blend, "${base}.blend")? } catch { e => fail crimson_err("fs_error", "Could not keep the editable Baku scene: $e") }
     diagnostics.push(device.summary())
+    let timing = baku_metrics_line(timings)
+    if !timing.is_empty() { diagnostics.push(timing) }
     let _ = try std.sys.Fs.remove_tree(dir)
     let made = if first > frames { "Reused all $frames verified frames" } else if first == 1 { "Rendered $frames frames" } else { "Rendered the last ${frames + 1 - first} of $frames frames" }
     ("${base}.mp4", "${base}.blend", "Baku · $made in ${w}x$h with $samples samples, in ${about(now_ms() - from)}.$diagnostics")
@@ -630,6 +757,33 @@ test "an interrupted render goes on where it stopped" {
         let left: Vec<str> = std.sys.Fs.list(dir)?.map(|e| e.name.clone())
         for name in ["shot-01-12-frames", "shot-01-end-77-frames", "shot-011-77-frames", "shot-01-frames"] { assert left.contains(name) }
         assert left.len() == 4
+    }
+}
+
+test "Baku checkpoints recover at every configured interval" {
+    provide { std.sys.Host } {
+        let dir = "${temp_dir()}/crimson-chunk-test-${std.sys.Process.pid()}"
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        std.sys.Fs.make_dir_all(dir)?
+        for interval in [1u64, 2, 4, 8] {
+            let clip = "$dir/interval-$interval"
+            std.sys.Fs.make_dir_all(clip)?
+            let frames = 10u64
+            checkpoint(clip, 1, false)?
+            assert first_missing(clip, frames) == 1
+            let at = 1u64
+            while at <= frames {
+                let to = std.num.min(frames, at + interval - 1)
+                for n in at..to + 1 { std.sys.write_text(frame_path(clip, n), "x")? }
+                checkpoint(clip, to + 1, false)?
+                assert first_missing(clip, frames) == to + 1
+                // A missing frame moves the restart point back inside the group.
+                std.sys.Fs.remove(frame_path(clip, to))?
+                assert first_missing(clip, frames) <= to
+                std.sys.write_text(frame_path(clip, to), "x")?
+                at = to + 1
+            }
+        }
     }
 }
 

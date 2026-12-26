@@ -62,12 +62,42 @@ async function studio(t, prepare = () => {}) {
     { id: 'intro', start_frame: 0, end_frame: 120, frames: 120, start_ms: 0, end_ms: 4000 },
   ] };
   prepare(project);
+  project.ledger ||= { limit_cents: null, orders: [], receipts: [], local: [], seq: 0 };
   const path = '/api/projects/sample';
   const config = {
     tools: {},
     models: [{ id: 'gemini', models: ['gemini-synthetic'], error: '' }],
     estimate: { cents: 125, unmade: 2, silent: 1, variable: false },
   };
+  const ledgerCommitted = () => {
+    const l = project.ledger;
+    let total = (l.receipts || []).reduce((n, r) => n + (Number(r.amount_cents) || 0), 0);
+    for (const o of l.orders || []) if (['reserved', 'submitted', 'unresolved'].includes(o.state)) total += Number(o.amount_cents) || 0;
+    return total;
+  };
+  const spendView = (extra = {}) => {
+    const l = project.ledger;
+    const committed = ledgerCommitted();
+    const limit = l.limit_cents ?? null;
+    return {
+      limit_cents: limit, committed_cents: committed,
+      remaining_cents: limit == null ? null : Math.max(0, limit - committed),
+      orders: object(l.orders || []), receipts: object(l.receipts || []), local: object(l.local || []),
+      waiting: object((l.orders || []).filter(o => o.state === 'waiting')),
+      active: object((l.orders || []).filter(o => ['reserved', 'submitted'].includes(o.state))),
+      status: '', order: null, message: '', changed: false, ...extra,
+    };
+  };
+  const rulesView = (changes = [], note = '') => ({
+    rules: object(project.rules || []), evidence: object(project.evidence || []),
+    pinned: object((project.rules || []).filter(r => r.pinned)),
+    changes: object(changes), note,
+  });
+  const shaderRevisions = () => object(project.shaders || config.shaderRevisions || []);
+  const shaderControls = (values = {}) => [
+    { id: 'roughness', label: 'Roughness', unit: '0-1', min: 0, max: 1, default: 0.45, value: values.roughness ?? 0.45, step: 0.01 },
+    { id: 'grain', label: 'Grain', unit: '0-1', min: 0, max: 1, default: 0.3, value: values.grain ?? 0.3, step: 0.01 },
+  ];
   w.fetch = async (url, { method, body, headers }) => {
     const data = body ? JSON.parse(body) : null;
     calls.push({ url, method, data });
@@ -168,6 +198,190 @@ async function studio(t, prepare = () => {}) {
     }
     if (url === path + '/preview') return reply({ sourceWidth: 1920, sourceHeight: 1080, dataURL: 'data:image/jpeg;base64,/9j/4AAQ' });
     if (url === path + '/opencode') return reply({ ok: true, output: 'Synthetic response' });
+    if (url === path + '/budget') {
+      const l = project.ledger;
+      if (method === 'GET') return reply(spendView());
+      if (config.budgetError) return { ok: false, status: 400, text: async () => JSON.stringify({ error: config.budgetError }) };
+      if (data.action === 'set_limit') {
+        if (data.limit_cents === null) l.limit_cents = null;
+        else if (data.limit_cents != null) l.limit_cents = Number(data.limit_cents);
+        else if (data.limit_usd != null) l.limit_cents = Math.round(Number(data.limit_usd) * 100);
+        project.updated_at_ms++;
+        return reply(spendView({ status: 'limit', message: 'Project limit saved.', changed: true }));
+      }
+      if (data.action === 'reserve') {
+        const cents = Math.round(Number(data.amount_usd) * 100);
+        const waiting = l.limit_cents != null && ledgerCommitted() + cents > l.limit_cents;
+        const order = {
+          id: `order-0${l.orders.length + 1}`, kind: data.kind, target: data.target || '',
+          amount_cents: cents, known: data.known !== false, state: waiting ? 'waiting' : 'reserved',
+          job_id: '', idempotency_key: data.key || '', actual_cents: 0, receipt_id: '', note: '',
+        };
+        l.orders.push(order);
+        project.updated_at_ms++;
+        return reply(spendView({ status: order.state, order: object(order), message: waiting ? 'The new order waits for budget.' : 'Order reserved.', changed: true }));
+      }
+      const order = l.orders.find(o => o.id === data.order_id);
+      if (data.action === 'submit') {
+        if (order && order.state === 'reserved') { order.state = 'submitted'; if (data.job_id) order.job_id = data.job_id; }
+        project.updated_at_ms++;
+        return reply(spendView({ status: 'submitted', changed: true }));
+      }
+      if (data.action === 'unresolved') {
+        if (order && ['reserved', 'submitted'].includes(order.state)) {
+          order.state = 'unresolved';
+          if (data.note) order.note = data.note;
+        }
+        project.updated_at_ms++;
+        return reply(spendView({ status: 'unresolved', changed: true, message: 'The full amount stays held until reconciled.' }));
+      }
+      if (data.action === 'reconcile') {
+        if (order) {
+          if (data.outcome === 'succeeded') {
+            order.state = 'succeeded'; order.actual_cents = order.amount_cents;
+            order.receipt_id = `receipt-0${l.receipts.length + 1}`;
+            l.receipts.push({
+              id: order.receipt_id, order_id: order.id, job_id: order.job_id || '',
+              amount_cents: order.amount_cents, kind: order.kind, target: order.target, at_ms: 1, note: data.note || '',
+            });
+          } else if (['confirmed_unbilled', 'failed_unbilled'].includes(data.outcome)) {
+            order.state = 'failed'; order.actual_cents = 0; order.receipt_id = '';
+          } else order.state = 'unresolved';
+        }
+        project.updated_at_ms++;
+        return reply(spendView({ status: 'succeeded', changed: true }));
+      }
+      if (data.action === 'retry') {
+        if (order && order.state === 'waiting') {
+          if (l.limit_cents == null || ledgerCommitted() + order.amount_cents <= l.limit_cents) order.state = 'reserved';
+          else return reply(spendView({ status: 'waiting', order: object(order), message: 'The budget is still full.', changed: true }));
+        }
+        project.updated_at_ms++;
+        return reply(spendView({ status: 'reserved', order: order ? object(order) : null, message: 'Order reserved.', changed: true }));
+      }
+      return reply(spendView());
+    }
+    if (url === path + '/rules') {
+      const rules = (project.rules ||= []);
+      const evidence = (project.evidence ||= []);
+      if (method === 'GET') return reply(rulesView());
+      if (config.rulesError) return { ok: false, status: 400, text: async () => JSON.stringify({ error: config.rulesError }) };
+      const changes = typeof config.ruleChanges === 'function' ? config.ruleChanges(data) : object(config.ruleChanges || []);
+      if (data.action === 'add') {
+        const id = `rule-0${rules.length + 1}`;
+        rules.push({
+          id, text: data.text, pinned: Boolean(data.pinned), scope: data.scope || 'all',
+          exceptions: data.exceptions || [], source: data.source || '', evidence: data.evidence || '', updated_ms: project.updated_at_ms,
+        });
+        project.updated_at_ms++;
+        return reply(rulesView([], `Added ${id}.`));
+      }
+      if (data.action === 'edit') {
+        const rule = rules.find(x => x.id === data.id);
+        if (rule) rule.text = data.text;
+        project.updated_at_ms++;
+        return reply(rulesView([], `Edited ${data.id}.`));
+      }
+      if (data.action === 'pin' || data.action === 'unpin') {
+        const rule = rules.find(x => x.id === data.id);
+        if (rule) rule.pinned = data.action === 'pin';
+        project.updated_at_ms++;
+        return reply(rulesView([], data.action === 'pin' ? `Pinned ${data.id}.` : `Unpinned ${data.id}.`));
+      }
+      if (data.action === 'remove') {
+        const at = rules.findIndex(x => x.id === data.id);
+        if (at >= 0) rules.splice(at, 1);
+        project.updated_at_ms++;
+        return reply(rulesView([], `Removed ${data.id}.`));
+      }
+      if (data.action === 'evidence') {
+        const id = `evidence-0${evidence.length + 1}`;
+        evidence.push({
+          id, kind: data.kind, value: data.value, source: data.source || '', quote: data.quote || '',
+          shot_id: data.shot_id || '', updated_ms: project.updated_at_ms,
+        });
+        project.updated_at_ms++;
+        return reply(rulesView([], `Saved ${id}.`));
+      }
+      if (data.action === 'propose' || data.action === 'apply') {
+        const proposal = data.proposal || {};
+        if (data.action === 'apply' && Array.isArray(proposal.rules)) {
+          project.rules = object(proposal.rules);
+          project.updated_at_ms++;
+          return reply(rulesView(changes, `Applied ${changes.length} rule changes.`));
+        }
+        return reply(rulesView(changes, `Preview only. ${changes.length} rule changes; pass apply true to save.`));
+      }
+      return reply(rulesView());
+    }
+    const shaderMatch = url.match(/^\/api\/projects\/sample\/shots\/([^/]+)\/shader$/);
+    if (shaderMatch) {
+      const id = decodeURIComponent(shaderMatch[1]);
+      const shot = project.shots.find(s => s.id === id) || {};
+      if (method === 'GET') {
+        return reply({ action: 'read', shot: id, bindings: object(shot.shader_bindings || []), revisions: shaderRevisions(), changed: false, ...config.shaderRead });
+      }
+      if (config.shaderRefuse) return { ok: false, status: 400, text: async () => JSON.stringify({ error: config.shaderRefuse }) };
+      if (data.action === 'undo' || data.action === 'redo') {
+        const changed = Boolean(data.action === 'undo' ? config.shaderUndo : config.shaderRedo);
+        return reply({
+          result: {
+            action: data.action, shot: id, changed,
+            message: changed ? (data.action === 'undo' ? 'Undid the last surface-rule change.' : 'Redid the surface-rule change.') : `Nothing to ${data.action}.`,
+            revisions: shaderRevisions(),
+          }, project, timeline,
+        });
+      }
+      const supportStatus = config.shaderSupport || 'exact';
+      const values = Object.fromEntries((data.controls || []).map(c => [c.id, c.value]));
+      const bindings = data.action === 'apply'
+        ? [{
+            revision: data.use_revision || 'rev-wood', material: data.material || 'wood',
+            targets: data.objects?.length ? data.objects.slice(0, 1) : ['lantern'],
+            scope: data.scope || 'here', shots: [id],
+          }]
+        : object(shot.shader_bindings || []);
+      const result = {
+        action: data.action, shot: id, revision: data.use_revision || 'rev-wood',
+        material: data.material || 'wood', name: 'Oiled walnut', version: 1, intent: 'oiled walnut',
+        targets: data.objects?.length ? data.objects : (data.material ? ['lantern'] : ['lantern', 'lantern#2']),
+        affected_shots: data.action === 'apply' ? [id, 'end'] : [],
+        controls: shaderControls(values),
+        support: {
+          status: supportStatus,
+          limitations: supportStatus === 'approximation' ? ['Coat approximated'] : [],
+          operations: ['finish'],
+        },
+        limitations: supportStatus === 'approximation' ? ['Coat approximated'] : [],
+        bindings, revisions: shaderRevisions(), patch: { material: { roughness: values.roughness ?? 0.3 } },
+        preview: {
+          before_key: 'before', after_key: 'after', affected_shots: [id, 'end'], unchanged_shots: ['other'],
+          targets: data.objects || [], patch: { material: { roughness: 0.3 } },
+        },
+        changed: data.action === 'apply',
+        message: data.action === 'preview' ? 'Preview only. Nothing was saved.' : 'Applied Oiled walnut.',
+      };
+      if (data.action === 'apply') {
+        const saved = project.shots.find(s => s.id === id);
+        if (saved) saved.shader_bindings = bindings;
+        project.updated_at_ms++;
+      }
+      return reply({ result, project, timeline });
+    }
+    if (url === path + '/shader' && method === 'POST') {
+      return reply({
+        result: { action: data.action || 'read', shot: data.clip_id || '', bindings: [], revisions: shaderRevisions(), changed: false, message: '' },
+        project, timeline,
+      });
+    }
+    if (url === path + '/timeline' && method === 'POST') {
+      if (config.timelineError) return { ok: false, status: 400, text: async () => JSON.stringify({ error: config.timelineError }) };
+      project.updated_at_ms++;
+      const created = data.action === 'split' ? 'shot-split' : '';
+      const removed_frames = data.action === 'cut' ? 15 : 0;
+      const note = config.timelineNote || `${data.action} applied.`;
+      return reply({ project, timeline, created, removed_frames, note });
+    }
     errors.push(Error('Unexpected ' + method + ' ' + url));
     return { ok: false, text: async () => '{"message":"Unexpected request"}' };
   };
@@ -2148,4 +2362,356 @@ test('missing text provider and failed local setup never fall back to a differen
   assert.equal(app.last('/provider-preview').approval.provider, 'opencode');
   assert.equal(app.last('/provider-preview').via, 'opencode');
   assert.ok(app.calls.filter(c => c.method === 'POST').every(c => c.url.endsWith('/provider-preview')));
+});
+
+test('Budget opens the ledger, sets limits and reconciles or retries orders', { skip }, async t => {
+  const app = await studio(t, p => {
+    p.ledger = {
+      limit_cents: 200,
+      orders: [
+        { id: 'order-01', kind: 'image', target: 'intro', amount_cents: 50, known: true, state: 'waiting', job_id: '', idempotency_key: 'k1', actual_cents: 0, receipt_id: '', note: '' },
+        { id: 'order-02', kind: 'video', target: 'intro', amount_cents: 100, known: true, state: 'unresolved', job_id: 'job-1', idempotency_key: 'k2', actual_cents: 0, receipt_id: '', note: 'network failed' },
+        { id: 'order-03', kind: 'voice', target: 'intro', amount_cents: 25, known: true, state: 'reserved', job_id: '', idempotency_key: 'k3', actual_cents: 0, receipt_id: '', note: '' },
+      ],
+      receipts: [], local: [{ id: 'local-01', shot_id: 'intro', kind: 'render', state: 'running', frames_done: 3, frames_total: 10, key: 'r1' }], seq: 3,
+    };
+  });
+  const { click, el, change } = app;
+  assert.equal(el('#budget-pill').hidden, false);
+  assert.equal(el('#budget-pill').textContent, 'Budget $1.25 of $2.00');
+  click('#btn-budget');
+  await app.flush();
+  assert.ok(app.calls.some(c => c.method === 'GET' && c.url === '/api/projects/sample/budget'));
+  assert.ok(el('#dlg-budget').open);
+  assert.match(el('#budget-summary').textContent, /Budget \$1\.25 of \$2\.00 · \$0\.75 left/);
+  assert.equal(el('#budget-orders').querySelectorAll('.order-card').length, 3);
+  assert.ok(el('#budget-orders [data-order-id=order-01] [data-order-act=retry]'));
+  assert.ok(el('#budget-orders [data-order-id=order-02] [data-order-act=reconcile][data-outcome=succeeded]'));
+  assert.ok(el('#budget-orders [data-order-id=order-02] [data-order-act=reconcile][data-outcome=confirmed_unbilled]'));
+  assert.ok(el('#budget-orders [data-order-id=order-03] [data-order-act=submit]'));
+  assert.match(el('#budget-local').textContent, /3\/10 frames/);
+
+  change('#budget-form [name=limit_usd]', '5');
+  click('#budget-set-limit');
+  await app.flush();
+  assert.deepEqual(app.last('/budget'), { action: 'set_limit', limit_usd: '5' });
+  assert.match(el('#budget-summary').textContent, /Budget \$1\.25 of \$5\.00 · \$3\.75 left/);
+  assert.equal(el('#budget-pill').textContent, 'Budget $1.25 of $5.00');
+  assert.equal(el('#budget-status').textContent, 'Project limit saved.');
+
+  click('#budget-orders [data-order-id=order-01] [data-order-act=retry]');
+  await app.flush();
+  assert.deepEqual(app.last('/budget'), { action: 'retry', order_id: 'order-01' });
+  assert.equal(el('#budget-orders [data-order-id=order-01]').dataset.orderState, 'reserved');
+  assert.match(el('#budget-summary').textContent, /Budget \$1\.75 of \$5\.00/);
+
+  click('#budget-orders [data-order-id=order-02] [data-order-act=reconcile][data-outcome=succeeded]');
+  await app.flush();
+  assert.deepEqual(app.last('/budget'), { action: 'reconcile', order_id: 'order-02', outcome: 'succeeded' });
+  assert.equal(el('#budget-orders [data-order-id=order-02]').dataset.orderState, 'succeeded');
+  assert.match(el('#budget-receipts').textContent, /receipt-01/);
+  assert.equal(app.project.ledger.orders.find(o => o.id === 'order-02').state, 'succeeded');
+
+  change('#budget-form [name=limit_usd]', '3');
+  click('#budget-set-limit');
+  await app.flush();
+  click('#budget-clear-limit');
+  await app.flush();
+  assert.deepEqual(app.last('/budget'), { action: 'set_limit', limit_cents: null });
+  assert.equal(el('#budget-pill').hidden, true);
+  assert.match(el('#budget-summary').textContent, /No limit/);
+
+  app.config.budgetError = 'Use a limit in dollars, like 2 or 7.50.';
+  click('#budget-clear-limit');
+  await app.flush();
+  assert.equal(el('#budget-error').hidden, false);
+  assert.match(el('#budget-error').textContent, /limit in dollars/);
+});
+
+test('Rules & evidence lists rules, saves mutations and previews and applies proposals', { skip }, async t => {
+  const app = await studio(t, p => {
+    p.rules = [{ id: 'rule-01', text: 'Keep the palette warm.', pinned: false, scope: 'all', exceptions: ['intro'], source: 'brief', evidence: '', updated_ms: 1 }];
+    p.evidence = [{ id: 'evidence-01', kind: 'brand_color', value: '#ff2e4c', source: 'brand guide', quote: 'Crimson red', shot_id: '' }];
+  });
+  const { click, el, change } = app;
+  const changes = [{
+    id: 'rule-01', kind: 'modify', before: 'Keep the palette warm.', after: 'Keep the palette warm and red.',
+    affected_shots: ['intro', 'end'], exceptions: ['intro'], pinned: true, approved: true, reason: 'Brand update',
+  }];
+  app.config.ruleChanges = changes;
+  click('#btn-rules');
+  await app.flush();
+  assert.ok(app.calls.some(c => c.method === 'GET' && c.url === '/api/projects/sample/rules'));
+  assert.ok(el('#dlg-rules').open);
+  assert.equal(el('#rules-list [data-rule-id=rule-01] [data-rule-text]').value, 'Keep the palette warm.');
+  assert.match(el('#rules-list').textContent, /rule-01/);
+  assert.match(el('#evidence-list').textContent, /#ff2e4c/);
+  assert.match(el('#evidence-list').textContent, /Crimson red/);
+
+  change('#rule-new-text', 'Use crisp serif headlines.');
+  change('#rule-new-scope', 'all');
+  change('#rule-new-exceptions', 'end, intro');
+  change('#rule-new-source', 'brand guide');
+  click('#rule-new-pinned');
+  click('#rule-add');
+  await app.flush();
+  assert.deepEqual(app.last('/rules'), {
+    action: 'add', text: 'Use crisp serif headlines.', pinned: true, scope: 'all',
+    exceptions: ['end', 'intro'], source: 'brand guide', evidence: '',
+  });
+  assert.ok(app.project.rules.some(r => r.id === 'rule-02'));
+  assert.equal(el('#rules-list [data-rule-id=rule-02] [data-rule-text]').value, 'Use crisp serif headlines.');
+  assert.equal(el('#rule-new-text').value, '');
+
+  click('#rules-list [data-rule-id=rule-01] [data-rule-pin]');
+  await app.flush();
+  assert.deepEqual(app.last('/rules'), { action: 'pin', id: 'rule-01' });
+  assert.equal(app.project.rules.find(r => r.id === 'rule-01').pinned, true);
+
+  change('#rules-list [data-rule-id=rule-01] [data-rule-text]', 'Keep the palette warm and red.');
+  click('#rules-list [data-rule-id=rule-01] [data-rule-save]');
+  await app.flush();
+  assert.deepEqual(app.last('/rules'), { action: 'edit', id: 'rule-01', text: 'Keep the palette warm and red.' });
+  assert.equal(app.project.rules.find(r => r.id === 'rule-01').text, 'Keep the palette warm and red.');
+
+  change('#evidence-kind', 'claim');
+  change('#evidence-value', 'Ships worldwide');
+  change('#evidence-source', 'website');
+  change('#evidence-quote', 'We ship everywhere');
+  click('#evidence-add');
+  await app.flush();
+  assert.deepEqual(app.last('/rules'), {
+    action: 'evidence', kind: 'claim', value: 'Ships worldwide', source: 'website',
+    quote: 'We ship everywhere', shot_id: 'intro',
+  });
+  assert.ok(app.project.evidence.some(e => e.value === 'Ships worldwide'));
+  assert.match(el('#evidence-list').textContent, /We ship everywhere/);
+
+  const proposal = {
+    rules: [{ id: 'rule-01', text: 'Keep the palette warm and red.', pinned: true, scope: 'all', exceptions: ['intro'] }],
+    approved: ['rule-01'], reason: 'Brand update',
+  };
+  change('#rule-proposal-json', '{not json');
+  click('#rule-propose');
+  await app.flush();
+  assert.equal(el('#rules-error').hidden, false);
+  assert.match(el('#rules-error').textContent, /not valid JSON/);
+  assert.equal(app.last('/rules').action, 'evidence');
+
+  change('#rule-proposal-json', JSON.stringify(proposal));
+  click('#rule-propose');
+  await app.flush();
+  assert.deepEqual(app.last('/rules'), { action: 'propose', proposal, apply: false });
+  const changesText = el('#rule-changes').textContent;
+  assert.match(changesText, /rule-01/);
+  assert.match(changesText, /modify/);
+  assert.match(changesText, /Keep the palette warm and red/);
+  assert.match(changesText, /Affected shots: intro, end/);
+  assert.match(changesText, /Exceptions: intro/);
+  assert.match(changesText, /Approved/);
+  assert.match(changesText, /Pinned/);
+  assert.equal(app.project.rules.find(r => r.id === 'rule-01').text, 'Keep the palette warm and red.');
+
+  click('#rule-apply');
+  await app.flush();
+  assert.deepEqual(app.last('/rules'), { action: 'apply', proposal });
+  assert.deepEqual(app.project.rules, proposal.rules);
+  assert.ok(app.calls.filter(c => c.method === 'GET' && c.url === '/api/projects/sample').length >= 2);
+
+  app.config.rulesError = 'Pinned rule rule-01 needs approval.';
+  click('#rule-apply');
+  await app.flush();
+  assert.equal(el('#rules-error').hidden, false);
+  assert.match(el('#rules-error').textContent, /Pinned rule rule-01 needs approval/);
+});
+
+test('Surfaces in words previews without saving, applies, edits controls and uses revisions', { skip }, async t => {
+  const app = await studio(t, p => {
+    Object.assign(p.shots[0], { kind: 'baku_3d', template: 'directed', world: 'hall', scene: { version: 1, objects: [{ id: 'lantern', material: 'wood' }] } });
+    p.shaders = [{
+      id: 'rev-wood', name: 'Oiled walnut', version: 1, intent: 'oiled walnut', material_id: 'wood', base_material: 'wood',
+      graph: { ops: [{ op: 'finish' }] },
+      controls: [
+        { id: 'roughness', label: 'Roughness', unit: '0-1', min: 0, max: 1, default: 0.45, value: 0.45, step: 0.01 },
+        { id: 'grain', label: 'Grain', unit: '0-1', min: 0, max: 1, default: 0.3, value: 0.3, step: 0.01 },
+      ],
+    }];
+    p.shots[0].shader_bindings = [{ revision: 'rev-wood', material: 'wood', targets: ['lantern'], scope: 'here', shots: ['intro'] }];
+  });
+  const { click, el, change } = app;
+  const lastPost = suffix => app.calls.findLast(c => c.method === 'POST' && c.url.endsWith(suffix))?.data;
+  app.config.shaderSupport = 'approximation';
+  assert.equal(el('#btn-shader').hidden, false);
+  click('#btn-shader');
+  await app.flush();
+  assert.ok(app.calls.some(c => c.method === 'GET' && c.url === '/api/projects/sample/shots/intro/shader'));
+  assert.ok(el('#dlg-shader').open);
+  assert.match(el('#shader-context').textContent, /Intro/);
+  assert.ok([...el('#shader-revisions').options].some(o => o.value === 'rev-wood'));
+  assert.match(el('#shader-bindings').textContent, /wood/);
+  assert.equal(el('#shader-bindings input[data-control-id=roughness]').value, '0.45');
+
+  const beforePreview = app.project.updated_at_ms;
+  change('#shader-form [name=brief]', 'weathered copper with teal patina');
+  change('#shader-form [name=objects]', 'lantern#2, glass');
+  change('#shader-form [name=material]', 'copper');
+  change('#shader-form [name=scope]', 'all', 'change');
+  click('#shader-form [name=only_here]');
+  click('#shader-form [name=accept_approximation]');
+  click('#shader-form [name=fork]');
+  click('#shader-preview');
+  await app.flush();
+  assert.deepEqual(lastPost('/shader'), {
+    action: 'preview', brief: 'weathered copper with teal patina', objects: ['lantern#2', 'glass'],
+    material: 'copper', scope: 'all', only_here: true, accept_approximation: true, fork: true,
+  });
+  assert.equal(app.project.updated_at_ms, beforePreview, 'preview must not accept or save the project');
+  assert.ok(!el('#shader-review').hidden);
+  assert.equal(el('#shader-review .shader-badge').dataset.status, 'approximation');
+  assert.match(el('#shader-review').textContent, /Coat approximated/);
+  assert.match(el('#shader-review').textContent, /Targets: lantern#2, glass/);
+  assert.match(el('#shader-review').textContent, /Affected shots: intro, end/);
+  assert.match(el('#shader-review').textContent, /Unchanged shots: other/);
+  assert.match(el('#shader-review').textContent, /Roughness=0\.45 0-1/);
+  assert.ok(el('#shader-review #shader-patch-wrap'));
+  assert.match(el('#shader-review #shader-patch').textContent, /roughness/);
+
+  change('#shader-form [name=brief]', 'oiled walnut');
+  click('#shader-apply');
+  await app.flush();
+  assert.deepEqual(lastPost('/shader'), {
+    action: 'apply', brief: 'oiled walnut', objects: ['lantern#2', 'glass'], material: 'copper',
+    scope: 'all', only_here: true, accept_approximation: true, fork: true,
+  });
+  assert.ok(app.project.updated_at_ms > beforePreview, 'apply accepts the saved project');
+  assert.equal(app.project.shots[0].shader_bindings[0].material, 'copper');
+  assert.match(el('#shader-review').textContent, /Applied Oiled walnut/);
+
+  const roughness = el('#shader-bindings [data-binding-material=copper] input[data-control-id=roughness]');
+  const grain = el('#shader-bindings [data-binding-material=copper] input[data-control-id=grain]');
+  roughness.value = '0.8';
+  roughness.dispatchEvent(new app.w.Event('input', { bubbles: true }));
+  grain.value = '0.6';
+  grain.dispatchEvent(new app.w.Event('input', { bubbles: true }));
+  click('#shader-bindings [data-apply-controls][data-binding-material=copper]');
+  await app.flush();
+  assert.deepEqual(lastPost('/shader'), {
+    action: 'apply', material: 'copper',
+    controls: [{ id: 'roughness', value: 0.8 }, { id: 'grain', value: 0.6 }], fork: true,
+  });
+  assert.match(el('#shader-review').textContent, /Roughness=0\.8 0-1/);
+  assert.match(el('#shader-review').textContent, /Grain=0\.6 0-1/);
+
+  el('#shader-revisions').value = 'rev-wood';
+  click('#shader-use');
+  await app.flush();
+  assert.equal(lastPost('/shader').action, 'preview');
+  assert.equal(lastPost('/shader').use_revision, 'rev-wood');
+  assert.deepEqual(lastPost('/shader').objects, ['lantern#2', 'glass']);
+  assert.equal(lastPost('/shader').material, 'copper');
+  assert.equal(lastPost('/shader').scope, 'all');
+  assert.equal(lastPost('/shader').only_here, true);
+  assert.equal(lastPost('/shader').fork, true);
+
+  app.config.shaderUndo = true;
+  click('#shader-undo');
+  await app.flush();
+  assert.deepEqual(lastPost('/shader'), { action: 'undo' });
+  assert.match(el('#shader-review').textContent, /Undid the last surface-rule change/);
+  app.config.shaderRedo = true;
+  click('#shader-redo');
+  await app.flush();
+  assert.deepEqual(lastPost('/shader'), { action: 'redo' });
+  assert.match(el('#shader-review').textContent, /Redid the surface-rule change/);
+
+  app.config.shaderRefuse = 'A missing operation cannot be applied.';
+  click('#shader-preview');
+  await app.flush();
+  assert.equal(el('#shader-error').hidden, false);
+  assert.match(el('#shader-error').textContent, /missing operation/);
+});
+
+test('Edit timeline sends trim, cut, fade, transition, anchor and pronounce edits and keeps the dialog open', { skip }, async t => {
+  const app = await studio(t, p => {
+    p.shots.push({ id: 'end', name: 'End', kind: 'title_card', duration_ms: 2000 });
+    p.audio_clips = [{
+      id: 'audio-01', name: 'Hit', kind: 'effect', duration_ms: 1000, start_ms: 0,
+      volume: 100, fade_in_ms: 0, fade_out_ms: 0, anchor: null, pronunciation: [],
+    }];
+  });
+  const { click, el, change } = app;
+  click('#btn-timeline');
+  assert.ok(el('#dlg-timeline').open);
+  assert.deepEqual(Array.from(el('#timeline-clip').options, o => o.textContent),
+    ['intro · Intro (shot)', 'end · End (shot)', 'audio-01 · Hit (effect)']);
+  assert.equal(el('#timeline-action').value, 'trim');
+  assert.equal(el('#timeline-form [data-tl-action=trim]').hidden, false);
+  assert.equal(el('#timeline-form [data-tl-action=cut]').hidden, true);
+  assert.match(el('#timeline-sounds').textContent, /anchor none/);
+
+  const submit = async () => {
+    el('#timeline-form').requestSubmit();
+    await app.flush();
+  };
+
+  change('#timeline-clip', 'intro', 'change');
+  change('#timeline-action', 'trim', 'change');
+  change('#timeline-form [name=by_frames]', '6');
+  await submit();
+  assert.deepEqual(app.last('/timeline'), { action: 'trim', clip_id: 'intro', by_frames: 6 });
+  assert.equal(el('#timeline-result').textContent, 'trim applied.');
+  assert.ok(el('#dlg-timeline').open);
+  assert.equal(el('#timeline-form [name=by_frames]').value, '');
+  assert.equal(app.project.updated_at_ms, 2);
+
+  change('#timeline-action', 'cut', 'change');
+  assert.equal(el('#timeline-form [data-tl-action=cut]').hidden, false);
+  change('#timeline-form [name=from_ms]', '1000');
+  change('#timeline-form [name=to_ms]', '1500');
+  await submit();
+  assert.deepEqual(app.last('/timeline'), { action: 'cut', clip_id: 'intro', from_ms: 1000, to_ms: 1500 });
+  assert.equal(el('#timeline-result').textContent, 'cut applied.');
+
+  change('#timeline-clip', 'audio-01', 'change');
+  change('#timeline-action', 'fade', 'change');
+  change('#timeline-form [name=fade_in_ms]', '120');
+  change('#timeline-form [name=fade_out_ms]', '300');
+  await submit();
+  assert.deepEqual(app.last('/timeline'), { action: 'fade', clip_id: 'audio-01', fade_in_ms: 120, fade_out_ms: 300 });
+
+  change('#timeline-clip', 'intro', 'change');
+  change('#timeline-action', 'transition', 'change');
+  change('#timeline-form [name=transition]', 'fade', 'change');
+  change('#timeline-form [name=transition_ms]', '500');
+  await submit();
+  assert.deepEqual(app.last('/timeline'), { action: 'transition', clip_id: 'intro', transition: 'fade', transition_ms: 500 });
+
+  change('#timeline-clip', 'audio-01', 'change');
+  change('#timeline-action', 'anchor', 'change');
+  change('#timeline-form [name=anchor]', 'end:shot-02+150');
+  await submit();
+  assert.deepEqual(app.last('/timeline'), { action: 'anchor', clip_id: 'audio-01', anchor: 'end:shot-02+150' });
+  await submit();
+  assert.deepEqual(app.last('/timeline'), { action: 'anchor', clip_id: 'audio-01', anchor: '' });
+
+  change('#timeline-action', 'pronounce', 'change');
+  change('#timeline-form [name=pronunciation]', 'Crimson=KRIM-zun\nDXD=dee-ex-dee');
+  await submit();
+  assert.deepEqual(app.last('/timeline'), {
+    action: 'pronounce', clip_id: 'audio-01',
+    pronunciation: [{ word: 'Crimson', say: 'KRIM-zun' }, { word: 'DXD', say: 'dee-ex-dee' }],
+  });
+  await submit();
+  assert.deepEqual(app.last('/timeline'), { action: 'pronounce', clip_id: 'audio-01', pronunciation: [] });
+
+  change('#timeline-action', 'cut', 'change');
+  change('#timeline-form [name=from_ms]', '0');
+  change('#timeline-form [name=to_ms]', '100');
+  app.config.timelineError = 'That range is empty or outside the video.';
+  const beforeError = app.project.updated_at_ms;
+  await submit();
+  assert.equal(el('#timeline-error').hidden, false);
+  assert.match(el('#timeline-error').textContent, /range is empty/);
+  assert.equal(app.project.updated_at_ms, beforeError);
+  assert.ok(el('#dlg-timeline').open);
 });

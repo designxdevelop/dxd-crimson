@@ -110,3 +110,25 @@ Bloodshot uses a studio object instead of a shared set. Use `bloodshot` when add
 Check `blocked` on the shot in `crimson_direction`. A blocked local shot stops at `crimson_make_clip` even with a budget. Resolve its limitation or obtain explicit consent to keep the existing method. Unrelated provider tools and audio remain separate.
 
 Use `crimson_make_clip` with `preview: true` for a quick check, then `crimson_look` to inspect frames. Choose `render_3d.quality` in `crimson_direction` from `auto`, `draft`, `preview`, `final` and `custom`. For a full-quality pass, choose `final` and omit the clip preview flag. Custom settings permit `long_edge` of 64–8192, `fps` of 1–120 and `samples` of 1–1024. Zero restores automatic values. Bloodshot caps sampling at 64. The independent `review` setting selects off (0), inspection (1) or bounded refinement (2).
+
+
+## Shared budget ledger
+
+`crimson_budget` reads or changes the same project ledger used by the desktop editor, Web Studio and `crimson budget`. Send `action` `set_limit` with `limit_usd` or `limit_cents` to save a project cap. Reserve known costs with `reserve` and a stable `key`; the result is `reserved`, `waiting`, `duplicate` or `unknown_price`. Record `job_id` with `submit` before polling. A failure after submission becomes `unresolved` and keeps the full amount held. Use `reconcile` with `succeeded`, `confirmed_unbilled`, `failed_billed`, `cancelled` or `still_pending`; only confirmed unbilled outcomes release the hold. `retry` promotes a waiting order once funds are free. `local_start`, `local_advance` and `local_finish` track local progress independently of the paid limit.
+
+## Pinned rules and evidence
+
+`crimson_rule` lists or edits the project's pinned creative rules and preserved source evidence. `add`, `edit`, `pin`, `unpin` and `remove` change rules; `evidence` stores a brand color, font or website claim with source and quote. `propose` previews a full `proposal` rules list and returns every changed rule with its affected shots and exceptions. `apply` saves it. A pinned rule change or removal requires its ID in `approved` and a nonempty `reason`; otherwise the proposal is refused and the project stays unchanged.
+
+Sound clips can carry a structured `anchor` (`shot_start`, `shot_end`, `cut`, or `contact` with `at_ms`) and `pronunciation` rules through `crimson_edit_clip`. The Web Studio API exposes the same ledger at `GET/POST /api/projects/{id}/budget` and rules at `GET/POST /api/projects/{id}/rules`.
+
+
+## Surface rules
+
+`crimson_shader` applies or previews a material rule on an editable local shot. Read with `action: "read"` or `list`; `preview` returns the compiled patch, targets, controls, exact/approximation/missing report, limitations and render-key changes without saving; `apply` saves a named revision and binding. `undo` and `redo` restore bindings after reopening. Pass `graph` for a versioned typed rule graph or `brief` for a supported recipe such as the printed tide, chipped porcelain or dyed glass. Target `objects` (including `object#slot` for an imported finish) or an existing `material`. A shared material used outside the targets is forked automatically so siblings, printed artwork and geometry stay untouched. `scope: "here"` keeps later visits identical; `use_revision` shares a named revision and `fork: true` creates a one-shot derivative. An approximation such as the porcelain lamp tie requires `accept_approximation: true` before it can apply; a missing operation is refused with its reason. The tool never converts renderers or starts paid work.
+
+## Timeline edits from an agent
+
+`crimson_edit_timeline` performs one typed edit and saves once. Use `trim`, `split`, `cut`, `move`, `transition`, `fade`, `volume`, `anchor` or `pronounce` with clip IDs and times in milliseconds. It returns the updated project, timeline, any created clip ID, removed frame count and a note. Fades and transitions use the same fields as the editor and `crimson_edit_clip`. Prose reminders, captions and printed titles do not change when pronunciation changes; only the generated voice does.
+
+The 1.5 proposal for a full AI-native storytelling, video, motion-graphics and editing studio is in [docs/1.5.md](1.5.md).

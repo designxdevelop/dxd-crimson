@@ -1,0 +1,302 @@
+namespace dxd_crimson
+
+/// One JSON shape shared by the CLI, Web Studio and MCP for the project ledger.
+@derive(std.Json)
+pub struct SpendView {
+    pub limit_cents: Option<u64> = .None,
+    pub committed_cents: u64 = 0,
+    pub remaining_cents: Option<u64> = .None,
+    pub orders: Vec<SpendOrder> = [],
+    pub receipts: Vec<SpendReceipt> = [],
+    pub local: Vec<LocalProgress> = [],
+    pub waiting: Vec<SpendOrder> = [],
+    pub active: Vec<SpendOrder> = [],
+    pub seq: u64 = 0,
+    pub status: str = "",
+    pub order: Option<SpendOrder> = .None,
+    pub message: str = "",
+    pub local_id: str = "",
+    pub changed: bool = false,
+}
+
+pub fn spend_view(p: Project, status: str, order: Option<SpendOrder>, message: str, changed: bool) -> SpendView {
+    SpendView {
+        limit_cents: p.ledger.limit_cents,
+        committed_cents: committed_cents(p.ledger),
+        remaining_cents: remaining_cents(p.ledger),
+        orders: p.ledger.orders.clone(),
+        receipts: p.ledger.receipts.clone(),
+        local: p.ledger.local.clone(),
+        waiting: waiting_orders(p.ledger),
+        active: active_orders(p.ledger),
+        seq: p.ledger.seq,
+        status: status.clone(),
+        order: order.clone(),
+        message: message.clone(),
+        local_id: "",
+        changed,
+    }
+}
+
+fn spend_u64(v: std.json.Value, key: str) -> Option<u64> {
+    match v.get_view(key) { .Some(x) => x.as_u64(), .None => .None }
+}
+
+fn spend_bool(v: std.json.Value, key: str, fallback: bool) -> bool {
+    match v.get_view(key) { .Some(x) => x.as_bool() ?? fallback, .None => fallback }
+}
+
+fn spend_str(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) { .Some(x) => x.as_str() ?? "", .None => "" }
+}
+
+fn spend_null(v: std.json.Value, key: str) -> bool {
+    match v.get_view(key) { .Some(x) => x.is_null(), .None => false }
+}
+
+/// Dollars from a JSON number or string, in cents.
+fn spend_cents(v: std.json.Value, key: str) -> Option<u64> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    if x.is_null() { return .None }
+    if x.as_f64() is .Some(dollars) {
+        if dollars < 0.0 || dollars > 10_000.0 { return .None }
+        return .Some(std.f64.round(dollars * 100.0).to_u64())
+    }
+    if x.as_str() is .Some(text) {
+        let dollars = std.num.parse_f64(text.trim().replace("$", "")) ?? -1.0
+        if dollars >= 0.0 && dollars <= 10_000.0 { return .Some(std.f64.round(dollars * 100.0).to_u64()) }
+    }
+    .None
+}
+
+@derive(std.Json, Copy)
+priv struct LimitChange { pub given: bool = false, pub value: Option<u64> = .None }
+
+/// Optional whole cents from `limit_cents`/`limit_usd`, with null clearing.
+fn spend_limit(v: std.json.Value) -> LimitChange fails { CrimsonError } {
+    if spend_null(v, "limit_cents") || spend_null(v, "limit_usd") || spend_null(v, "limit") {
+        return LimitChange { given: true, value: .None }
+    }
+    if v.get_view("limit_cents") is .Some(_) {
+        let .Some(n) = spend_u64(v, "limit_cents") else { fail crimson_err("bad_budget", "Use a whole number of cents for limit_cents.") }
+        if n > 1_000_000 { fail crimson_err("bad_budget", "Keep the project limit under $10,000.") }
+        return LimitChange { given: true, value: .Some(n) }
+    }
+    for key in ["limit_usd", "limit"] {
+        if v.get_view(key) is .Some(_) {
+            let .Some(n) = spend_cents(v, key) else { fail crimson_err("bad_budget", "Use a limit in dollars, like 2 or 7.50.") }
+            return LimitChange { given: true, value: .Some(n) }
+        }
+    }
+    LimitChange {}
+}
+
+fn spend_req(v: std.json.Value) -> SpendRequest fails { CrimsonError } {
+    let amount = if v.get_view("amount_cents") is .Some(_) {
+        let .Some(n) = spend_u64(v, "amount_cents") else { fail crimson_err("bad_budget", "Use whole cents for amount_cents.") }
+        n
+    } else {
+        spend_cents(v, "amount_usd") ?? spend_cents(v, "amount") ?? 0
+    }
+    let kind = spend_str(v, "kind")
+    if kind.trim().is_empty() { fail crimson_err("bad_budget", "Give the order a kind, such as image, video, writing, voice or music.") }
+    SpendRequest {
+        kind: kind.trim(),
+        target: spend_str(v, "target"),
+        amount_cents: amount,
+        known: spend_bool(v, "known", true),
+        job_id: spend_str(v, "job_id"),
+        idempotency_key: spend_str(v, "key"),
+        note: spend_str(v, "note"),
+    }
+}
+
+/// Apply one ledger action to a loaded project without saving it. Every
+/// client uses this same transition table, so the ledger is identical on
+/// desktop, Web Studio, CLI and MCP.
+pub fn budget_action(mut p: Project, data: std.json.Value, now: u64) -> SpendView fails { CrimsonError } {
+    if !data.is_object() { return spend_view(p, "", .None, "", false) }
+    let action = spend_str(data, "action")
+    if action.is_empty() || action == "read" {
+        return spend_view(p, "", .None, "", false)
+    }
+    if action == "set_limit" {
+        let change = spend_limit(data)?
+        if !change.given { fail crimson_err("bad_budget", "Give limit_cents, limit_usd or null to clear the limit.") }
+        set_limit(mut p.ledger, change.value)
+        return spend_view(p, "limit", .None, "Project limit saved.", true)
+    }
+    if action == "reserve" {
+        let req = spend_req(data)?
+        let res = reserve_order(mut p.ledger, req, now)
+        return spend_view(p, res.status, res.order, res.message, true)
+    }
+    if action == "submit" {
+        let id = spend_str(data, "order_id")
+        let job = spend_str(data, "job_id")
+        if id.is_empty() { fail crimson_err("bad_budget", "Give the order_id to mark submitted.") }
+        let ok = mark_submitted(mut p.ledger, id, job, now)
+        return spend_view(p, if ok { "submitted" } else { "unchanged" }, .None, if ok { "" } else { "Only a reserved order can be submitted." }, ok)
+    }
+    if action == "unresolved" {
+        let id = spend_str(data, "order_id")
+        if id.is_empty() { fail crimson_err("bad_budget", "Give the order_id that is unresolved.") }
+        let ok = mark_unresolved(mut p.ledger, id, spend_str(data, "note"), now)
+        return spend_view(p, if ok { "unresolved" } else { "unchanged" }, .None, if ok { "The full amount stays held until reconciled." } else { "Only a reserved or submitted order can become unresolved." }, ok)
+    }
+    if action == "reconcile" || action == "receipt" {
+        let id = spend_str(data, "order_id")
+        if id.is_empty() { fail crimson_err("bad_budget", "Give the order_id to reconcile.") }
+        let outcome = if action == "receipt" { "succeeded" } else { spend_str(data, "outcome") }
+        let job = spend_str(data, "job_id")
+        let actual = if data.get_view("actual_cents").is_some() {
+            spend_u64(data, "actual_cents") ?? 0
+        } else { spend_cents(data, "actual_usd") ?? spend_cents(data, "amount_usd") ?? spend_cents(data, "amount") ?? 0 }
+        let ok = reconcile_order(mut p.ledger, id, outcome, job, actual, now, spend_str(data, "note"))
+        let state = if !ok { "unchanged" } else if outcome == "succeeded" || outcome == "failed_billed" { "succeeded" } else if outcome == "confirmed_unbilled" || outcome == "failed_unbilled" { "failed" } else { "unresolved" }
+        let note = if ok { "" } else { "The order could not be reconciled with that outcome. Cancellation alone never infers a refund." }
+        return spend_view(p, state, .None, note, ok)
+    }
+    if action == "retry" {
+        let id = spend_str(data, "order_id")
+        if id.is_empty() { fail crimson_err("bad_budget", "Give the waiting order_id to retry.") }
+        let res = retry_waiting(mut p.ledger, id, now)
+        return spend_view(p, res.status, res.order, res.message, true)
+    }
+    if action == "local_start" {
+        let shot = spend_str(data, "shot_id")
+        if shot.is_empty() { fail crimson_err("bad_budget", "Give the shot_id for local progress.") }
+        let frames = spend_u64(data, "frames_total") ?? 0
+        let id = start_local(mut p.ledger, shot, spend_str(data, "key"), if spend_str(data, "kind").is_empty() { "render" } else { spend_str(data, "kind") }, frames, now)
+        let out = spend_view(p, "local_started", .None, "Local work continues regardless of the paid limit.", true)
+        out.local_id = id
+        return out
+    }
+    if action == "local_advance" {
+        let id = spend_str(data, "id")
+        if id.is_empty() { fail crimson_err("bad_budget", "Give the local id to advance.") }
+        advance_local(mut p.ledger, id, spend_u64(data, "frames_done") ?? 0, now)
+        return spend_view(p, "local", .None, "", true)
+    }
+    if action == "local_finish" {
+        let id = spend_str(data, "id")
+        if id.is_empty() { fail crimson_err("bad_budget", "Give the local id to finish.") }
+        let ok = spend_bool(data, "ok", true)
+        finish_local(mut p.ledger, id, ok, now)
+        return spend_view(p, if ok { "local_done" } else { "local_failed" }, .None, "", true)
+    }
+    fail crimson_err("bad_budget", "Unknown budget action. Use read, set_limit, reserve, submit, unresolved, reconcile, retry, local_start, local_advance or local_finish.")
+}
+
+
+/// Persist the reservation before any provider work starts. The returned
+/// project includes the submitted order and job ID, so a restart cannot send
+/// the same logical order again. Waiting or unknown-price orders return an
+/// error before any request is made.
+pub fn begin_paid_order(root: str, move p: Project, kind: str, target: str, cents: u64, now: u64) -> (Project, str, str) needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    if cents == 0 { return (p, "", "") }
+    let key = "order-${p.id}-${target}-${p.updated_at_ms}-${cents}"
+    let req = SpendRequest { kind: kind.clone(), target: target.clone(), amount_cents: cents, known: true, idempotency_key: key, note: "" }
+    let res = reserve_order(mut p.ledger, req, now)
+    if res.status == "waiting" {
+        let remaining = remaining_cents(p.ledger) ?? 0
+        let _ = save_project(root, move p)?
+        fail crimson_err("budget_wait", "The new order waits: the project limit leaves ${remaining} cents. No provider request was sent.")
+    }
+    if res.status == "unknown_price" {
+        fail crimson_err("unknown_price", "The price is unknown. No order was reserved or sent.")
+    }
+    if res.status == "duplicate" {
+        let id = "unknown"
+        let state = "in flight"
+        if res.order is .Some(o) { id = o.id.clone(); state = o.state.clone() }
+        fail crimson_err("order_in_flight", "Nothing was made. Order $id for this work is already $state. Reconcile it before sending another.")
+    }
+    let .Some(order) = res.order else { fail crimson_err("bad_budget", "The order was not reserved. Nothing was sent.") }
+    let job_id = "job-${now}-${order.id}"
+    let _ = mark_submitted(mut p.ledger, order.id, job_id, now)
+    let saved = save_project(root, move p)?
+    (saved, order.id, job_id)
+}
+
+/// Record the outcome. Success writes one receipt. Failure or interruption
+/// leaves the full amount unresolved until an explicit reconciliation;
+/// cancellation alone never infers a refund.
+pub fn finish_paid_order(root: str, move p: Project, order_id: str, job_id: str, cents: u64, ok: bool, now: u64) -> Project needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    if order_id.is_empty() { return p.clone() }
+    if ok {
+        let _ = record_receipt(mut p.ledger, order_id, job_id, cents, now, "")
+    } else {
+        let _ = mark_unresolved(mut p.ledger, order_id, "Provider outcome is unknown. Reconcile before retrying.", now)
+    }
+    let saved = save_project(root, move p)?
+    saved
+}
+
+/// CLI entry: `crimson budget <project> ...`. Reads save nothing.
+pub fn budget_cli(root: str, args: [str], p: Project) -> str needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    let flags: [(str, str); 11] = [
+        ("--id", "id"), ("--kind", "kind"), ("--target", "target"), ("--key", "key"),
+        ("--job", "job_id"), ("--order", "order_id"), ("--outcome", "outcome"), ("--note", "note"),
+        ("--amount", "amount_usd"), ("--actual", "actual_usd"), ("--shot", "shot_id"),
+    ]
+    // Build a small JSON object from known flags. Use the shared action schema.
+    let action = if args.len() > 2 && !args[2].starts_with("--") { args[2].clone() } else {
+        let found = "read"
+        for j in 2..args.len() {
+            if args[j] == "--action" && j + 1 < args.len() { found = args[j + 1].clone() }
+        }
+        found
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("action", action)
+    let i = 2u64
+    while i < args.len() {
+        let flag = args[i]
+        if flag == "--json" || flag == "--workspace" || flag == "--using" || flag == "--action" { i += if flag == "--action" { 2 } else { 1 }; continue }
+        if flag == "--limit" {
+            let text = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+            if text.trim() == "none" || text.trim().is_empty() { w.field("limit_cents", std.json.Value.Null) }
+            else { w.field_str("limit_usd", text) }
+            i += 2
+            continue
+        }
+        if flag == "--clear-limit" { w.field("limit_cents", std.json.Value.Null); i += 1; continue }
+        if flag == "--known" || flag == "--ok" {
+            let text = if i + 1 < args.len() { args[i + 1].clone() } else { "true" }
+            w.field_bool(if flag == "--known" { "known" } else { "ok" }, !(text == "false" || text == "no" || text == "0"))
+            i += 2
+            continue
+        }
+        if flag == "--frames" {
+            let n = if i + 1 < args.len() { std.num.parse_u64(args[i + 1]) ?? 0 } else { 0 }
+            w.field_u64("frames_total", n)
+            i += 2
+            continue
+        }
+        if flag == "--done" {
+            let n = if i + 1 < args.len() { std.num.parse_u64(args[i + 1]) ?? 0 } else { 0 }
+            w.field_u64("frames_done", n)
+            i += 2
+            continue
+        }
+        let matched = false
+        for (name, key) in flags {
+            if flag == name {
+                let val = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+                w.field_str(key, val)
+                matched = true
+                i += 2
+                break
+            }
+        }
+        if !matched { i += 1 }
+    }
+    w.end_object()
+    let data = try { std.json.Value.parse(w.finish())? } catch { std.json.Bad { .. } => fail crimson_err("bad_budget", "Check the budget options.") }
+    let updated = p.clone()
+    let view = budget_action(mut updated, data, now_ms())?
+    if view.changed { let _ = save_project(root, move updated)? }
+    std.json.encode(view)
+}

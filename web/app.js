@@ -135,7 +135,7 @@ async function api(method, path, body, signal) {
     init.body = JSON.stringify(body ?? {});
   }
   const changed = method === 'PUT' || method === 'DELETE' ||
-    (method === 'POST' && /\/(shots|plan|make-local-preview|provider-preview|render|render-all|assemble|convert|preview-film)$/.test(path));
+    (method === 'POST' && /\/(shots|plan|make-local-preview|provider-preview|render|render-all|assemble|convert|preview-film|timeline|shader|budget|rules)$/.test(path));
   if (method === 'POST' && path.endsWith('/plan') && body && body.via !== 'template') {
     // Stop before billing if a newer server would split this brief differently.
     init.headers['x-crimson-writing-requests'] = String(writerParts(body.story_length, body.shot_count, body.prefer_local_3d));
@@ -338,6 +338,30 @@ function paintControls() {
   select.disabled = busy || !store.projects.length;
   $('btn-new').disabled = busy;
   select.value = store.project?.id || '';
+  paintBudgetPill();
+}
+
+const usd = (cents) => '$' + ((Number(cents) || 0) / 100).toFixed(2);
+const ledgerCommitted = (ledger) => {
+  if (!ledger) return 0;
+  let total = (ledger.receipts || []).reduce((sum, r) => sum + (Number(r.amount_cents) || 0), 0);
+  for (const order of ledger.orders || []) {
+    if (['reserved', 'submitted', 'unresolved'].includes(order.state)) total += Number(order.amount_cents) || 0;
+  }
+  return total;
+};
+
+function paintBudgetPill() {
+  const pill = $('budget-pill');
+  if (!pill) return;
+  const ledger = store.project?.ledger;
+  const limit = ledger?.limit_cents;
+  if (!ledger || limit === null || limit === undefined) { pill.hidden = true; pill.textContent = ''; return; }
+  const used = ledgerCommitted(ledger);
+  pill.hidden = false;
+  pill.className = 'pill ' + (used > limit ? 'warn' : 'ok');
+  pill.textContent = `Budget ${usd(used)} of ${usd(limit)}`;
+  pill.title = `Committed ${usd(used)} of ${usd(limit)} · ${usd(Math.max(0, limit - used))} left`;
 }
 
 function fill(form, valueOf) {
@@ -470,8 +494,11 @@ function paintShotDirection(shot) {
   const local = wantsLocal(shot, store.project.prefer_local_3d);
   const studioLens = shot.kind === 'bloodshot_3d' && shot.bloodshot?.design;
   $('btn-optics').hidden = !studioLens && (!['baku_3d', 'blender_3d'].includes(shot.kind) || !(shot.world || shot.scene));
-  $('scene-controls').hidden = $('btn-optics').hidden;
   $('btn-materials').hidden = $('btn-optics').hidden || shot.kind !== 'baku_3d' || !(shot.world || shot.scene?.materials?.length || shot.scene?.objects?.some(obj => obj.type === "model"));
+  const shaderReady = (shot.kind === 'baku_3d' && Boolean(shot.world || shot.scene)) ||
+    (shot.kind === 'bloodshot_3d' && Boolean(shot.bloodshot?.design || shot.world || shot.scene));
+  $('btn-shader').hidden = !shaderReady;
+  $('scene-controls').hidden = $('btn-optics').hidden && $('btn-materials').hidden && $('btn-shader').hidden;
   $('shot-scene-hint').hidden = !shot.world && !shot.scene && !shot.bloodshot;
   $('rejoin-set').hidden = !shot.world_pose;
   const issue = $('shot-local-issue');
@@ -1921,6 +1948,706 @@ function wireOptics() {
   };
 }
 
+const parseCsvList = (text) => String(text || '').split(',').map(s => s.trim()).filter(Boolean);
+
+function wireShader() {
+  const dialog = $('dlg-shader');
+  const form = $('shader-form');
+  const f = form.elements;
+  const error = $('shader-error');
+  const review = $('shader-review');
+  const bindingsBox = $('shader-bindings');
+  const revisionsSelect = $('shader-revisions');
+  const graphNote = $('shader-graph-note');
+  let shotId = '', state = null, graph = null;
+
+  const fail = (msg) => { error.textContent = msg; error.hidden = false; };
+  const clearError = () => { error.hidden = true; error.textContent = ''; };
+  const revisionFor = (id) => (state?.revisions || []).find(r => r.id === id);
+
+  function paintRevisions(selected = '') {
+    const revisions = state?.revisions || [];
+    revisionsSelect.replaceChildren(
+      new Option('New from brief or graph', ''),
+      ...revisions.map(r => new Option([r.name || r.id, 'v' + (r.version ?? 1), r.intent].filter(Boolean).join(' · '), r.id)));
+    revisionsSelect.value = revisions.some(r => r.id === selected) ? selected : '';
+    $('shader-use').disabled = !revisions.length;
+  }
+
+  function controlRow(control) {
+    const value = control.value ?? control.default ?? 0;
+    const step = control.step ?? 'any';
+    const range = h('input', { type: 'range', min: control.min, max: control.max, step, value, 'aria-label': `${control.label || control.id} slider` });
+    const number = h('input', { type: 'number', min: control.min, max: control.max, step, value, 'data-control-id': control.id, 'aria-label': control.label || control.id });
+    range.addEventListener('input', () => { number.value = range.value; });
+    number.addEventListener('input', () => { if (number.value !== '') range.value = number.value; });
+    return h('div', { className: 'control-row' },
+      h('label', { title: control.id }, (control.label || control.id) + (control.unit ? ` (${control.unit})` : '')),
+      range, number);
+  }
+
+  function paintBindings(bindings) {
+    bindingsBox.replaceChildren(...(bindings || []).map(binding => {
+      const revision = revisionFor(binding.revision);
+      const controls = revision?.controls || [];
+      const card = h('article', { className: 'shader-binding', 'data-binding-material': binding.material || '' },
+        h('div', { className: 'card-head' },
+          h('strong', { className: 'mono' }, binding.material || binding.revision || 'Surface'),
+          h('span', { className: 'meta' }, [revision?.name || binding.revision, ...(binding.targets || [])].filter(Boolean).join(' · '))),
+        h('p', { className: 'hint' }, [`Shots: ${(binding.shots || []).join(', ') || '—'}`, `Scope: ${binding.scope || 'here'}`].join(' · ')));
+      if (!controls.length) {
+        card.append(h('p', { className: 'hint' }, revision ? 'No adjustable controls on this revision.' : 'Saved revision is missing its controls.'));
+      } else {
+        for (const control of controls) card.append(controlRow(control));
+        const apply = h('button', { type: 'button', 'data-apply-controls': '', 'data-binding-material': binding.material || '' }, 'Apply controls');
+        apply.onclick = () => {
+          if (store.busy || !dialog.open) return;
+          const values = [...card.querySelectorAll('input[type=number][data-control-id]')]
+            .map(el => ({ id: el.dataset.controlId, value: Number(el.value) }));
+          runShader('apply', { material: binding.material, controls: values, fork: f.fork.checked }, 'Apply controls');
+        };
+        card.append(h('div', { className: 'order-actions' }, apply));
+      }
+      return card;
+    }));
+  }
+
+  function renderShader(result) {
+    if (!result) return;
+    const support = result.support || {};
+    const status = support.status || 'exact';
+    const limitations = [...new Set([...(support.limitations || []), ...(result.limitations || [])].filter(Boolean))];
+    const affected = result.preview?.affected_shots || result.affected_shots || [];
+    const unchanged = result.preview?.unchanged_shots || [];
+    const targets = result.targets?.length ? result.targets : (result.preview?.targets || []);
+    const controls = result.controls || [];
+    const patch = result.patch ?? result.preview?.patch ?? null;
+    const badge = h('span', { className: 'shader-badge', 'data-status': status },
+      status === 'exact' ? 'Exact' : status === 'approximation' ? 'Approximation' : status === 'missing' ? 'Missing' : status);
+    const nodes = [
+      h('div', { className: 'badge-row' }, badge,
+        result.name ? h('strong', {}, result.name + (result.version ? ` v${result.version}` : '')) : null,
+        result.revision ? h('span', { className: 'mono dim' }, result.revision) : null),
+      result.message ? h('p', { className: 'shader-message' }, result.message) : null,
+      h('p', { className: 'review-line' }, h('b', {}, 'Targets: '), targets.length ? targets.join(', ') : '—'),
+      h('p', { className: 'review-line' }, h('b', {}, 'Affected shots: '), affected.length ? affected.join(', ') : 'None'),
+      h('p', { className: 'review-line' }, h('b', {}, 'Unchanged shots: '), unchanged.length ? unchanged.join(', ') : 'None'),
+      h('p', { className: 'review-line' }, h('b', {}, 'Controls: '), controls.length
+        ? controls.map(c => `${c.label || c.id}=${c.value}${c.unit ? ' ' + c.unit : ''}`).join(' · ')
+        : 'None'),
+    ];
+    if (support.operations?.length) nodes.push(h('p', { className: 'review-line' }, h('b', {}, 'Operations: '), support.operations.join(', ')));
+    if (limitations.length) {
+      nodes.push(h('div', {}, h('p', { className: 'review-line' }, h('b', {}, 'Limitations:')),
+        h('ul', {}, ...limitations.map(item => h('li', {}, item)))));
+    }
+    const hasPatch = patch !== null && patch !== undefined && !(typeof patch === 'object' && !Object.keys(patch).length);
+    if (hasPatch) {
+      nodes.push(h('details', { className: 'more', id: 'shader-patch-wrap' },
+        h('summary', {}, 'Typed patch'),
+        h('pre', { id: 'shader-patch', className: 'mono' }, pretty(patch))));
+    }
+    review.replaceChildren(...nodes.filter(n => n !== null));
+    review.hidden = false;
+  }
+
+  function shaderBody(action, extra = {}) {
+    const body = {
+      action,
+      brief: f.brief.value.trim(),
+      objects: parseCsvList(f.objects.value),
+      material: f.material.value.trim(),
+      scope: f.scope.value || 'here',
+      only_here: f.only_here.checked,
+      accept_approximation: f.accept_approximation.checked,
+      fork: f.fork.checked,
+    };
+    if (graph !== null) body.graph = graph;
+    for (const [key, val] of Object.entries(extra)) if (val !== undefined) body[key] = val;
+    return body;
+  }
+
+  async function runShader(action, extra = {}, label = 'Surfaces') {
+    if (!shotId || store.busy) return;
+    clearError();
+    const body = extra.controls
+      ? { action, material: extra.material, controls: extra.controls, fork: Boolean(extra.fork) }
+      : shaderBody(action, extra);
+    let envelope = null;
+    const ok = await job(label, async pid => {
+      const res = await api('POST', shotPath(pid, shotId, '/shader'), body);
+      if (action !== 'preview' && res.result?.changed) accept(pid, res);
+      envelope = res;
+    });
+    if (!ok) { fail($('status-text').textContent); return; }
+    if (!envelope || !envelope.result || store.shotId !== shotId) return;
+    const result = envelope.result;
+    state = {
+      ...(state || {}),
+      ...result,
+      bindings: result.bindings || state?.bindings || [],
+      revisions: result.revisions || state?.revisions || [],
+    };
+    if (result.action !== 'preview') {
+      paintRevisions(revisionsSelect.value);
+      paintBindings(state.bindings);
+    }
+    renderShader(result);
+  }
+
+  async function historyShader(action) {
+    if (!shotId || store.busy) return;
+    clearError();
+    let result = null, fresh = null;
+    const ok = await job(action === 'undo' ? 'Undo surface' : 'Redo surface', async pid => {
+      const res = await api('POST', shotPath(pid, shotId, '/shader'), { action });
+      if (res.result?.changed) accept(pid, res);
+      result = res.result;
+      fresh = await api('GET', shotPath(pid, shotId, '/shader'));
+    });
+    if (!ok) { fail($('status-text').textContent); return; }
+    if (store.shotId !== shotId) return;
+    if (fresh) {
+      state = { ...(state || {}), ...fresh, revisions: fresh.revisions || result?.revisions || state?.revisions || [] };
+      paintRevisions(revisionsSelect.value);
+      paintBindings(state.bindings || []);
+    }
+    if (result) renderShader(result);
+  }
+
+  $('btn-shader').onclick = async () => {
+    const id = store.shotId;
+    if (!id || store.busy) return;
+    let result = null;
+    const ok = await job('Read surfaces', async pid => {
+      await flush(pid);
+      result = await api('GET', shotPath(pid, id, '/shader'));
+    });
+    if (!ok || !result || store.shotId !== id) return;
+    shotId = id;
+    state = result;
+    graph = null;
+    clearError();
+    form.reset();
+    $('shader-graph-file').value = '';
+    graphNote.textContent = '';
+    f.scope.value = 'here';
+    const shot = savedShot(id);
+    $('shader-context').textContent = [shot?.name, result.message || 'Describe a surface change in words or load a typed graph, then preview.'].filter(Boolean).join(' · ');
+    paintRevisions();
+    paintBindings(result.bindings || []);
+    review.hidden = true;
+    review.replaceChildren();
+    dialog.showModal();
+  };
+
+  $('shader-preview').onclick = () => {
+    if (!dialog.open || store.busy) return;
+    runShader('preview', {}, 'Preview surface');
+  };
+  form.onsubmit = (e) => {
+    e.preventDefault();
+    if (!dialog.open || store.busy) return;
+    runShader('apply', {}, 'Apply surface');
+  };
+  $('shader-undo').onclick = () => { if (dialog.open && !store.busy) historyShader('undo'); };
+  $('shader-redo').onclick = () => { if (dialog.open && !store.busy) historyShader('redo'); };
+
+  const useRevision = async () => {
+    if (!dialog.open || store.busy) return;
+    const id = revisionsSelect.value;
+    if (!id) { fail('Choose a saved revision first.'); return; }
+    await runShader('preview', { use_revision: id }, 'Preview revision');
+  };
+  $('shader-use').onclick = useRevision;
+  revisionsSelect.onchange = () => { if (revisionsSelect.value) useRevision(); };
+
+  $('shader-graph-file').onchange = async (e) => {
+    const file = e.target.files?.[0];
+    graph = null;
+    graphNote.textContent = '';
+    if (!file) return;
+    clearError();
+    try {
+      const text = typeof file.text === 'function' ? await file.text() : await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(reader.error || Error('Could not read the graph file.'));
+        reader.readAsText(file);
+      });
+      const parsed = JSON.parse(text);
+      if (!parsed || typeof parsed !== 'object') throw Error('Graph JSON must be an object or array.');
+      graph = parsed;
+      graphNote.textContent = `Loaded graph from ${file.name}.`;
+    } catch (err) {
+      e.target.value = '';
+      fail('Graph file is not valid JSON. ' + err.message);
+    }
+  };
+  dialog.addEventListener('cancel', e => { if (store.busy) e.preventDefault(); });
+}
+
+function wireBudget() {
+  const dialog = $('dlg-budget');
+  const form = $('budget-form');
+  const error = $('budget-error');
+  const status = $('budget-status');
+  let view = null;
+
+  const fail = (msg) => { error.textContent = msg; error.hidden = false; };
+  const clearError = () => { error.hidden = true; error.textContent = ''; };
+  const note = (msg) => { status.textContent = msg || ''; };
+
+  function orderCard(order) {
+    const state = order.state || 'reserved';
+    const card = h('li', { className: 'order-card', 'data-order-id': order.id, 'data-order-state': state },
+      h('div', { className: 'order-line' },
+        h('strong', { className: 'mono' }, order.id || 'order'),
+        h('span', { className: 'order-state', 'data-state': state }, state),
+        h('span', {}, [order.kind, order.target].filter(Boolean).join(' · ')),
+        h('span', { className: 'mono' }, usd(order.amount_cents))),
+      order.known === false ? h('span', { className: 'hint' }, 'Unknown price') : null,
+      order.job_id ? h('span', { className: 'mono dim' }, 'job ' + order.job_id) : null,
+      order.idempotency_key ? h('span', { className: 'mono dim' }, 'key ' + order.idempotency_key) : null,
+      order.note ? h('span', { className: 'hint' }, order.note) : null);
+    const actions = h('div', { className: 'order-actions' });
+    const act = (label, action, body) => {
+      const button = h('button', { type: 'button', 'data-order-act': action }, label);
+      button.onclick = () => send(body, label + ' order');
+      return button;
+    };
+    if (state === 'waiting') actions.append(act('Retry', 'retry', { action: 'retry', order_id: order.id }));
+    if (state === 'unresolved') {
+      for (const [label, outcome] of [['Reconcile succeeded', 'succeeded'], ['Confirm unbilled', 'confirmed_unbilled']]) {
+        const button = h('button', { type: 'button', 'data-order-act': 'reconcile', 'data-outcome': outcome }, label);
+        button.onclick = () => send({ action: 'reconcile', order_id: order.id, outcome }, label + ' order');
+        actions.append(button);
+      }
+      const keep = h('button', { type: 'button', className: 'quiet', 'data-order-act': 'keep' }, 'Keep unresolved');
+      keep.onclick = () => note(`Order ${order.id} stays unresolved; its full amount remains held.`);
+      actions.append(keep);
+    }
+    if (state === 'reserved') {
+      const submit = h('button', { type: 'button', 'data-order-act': 'submit' }, 'Mark submitted');
+      submit.onclick = () => send({ action: 'submit', order_id: order.id, job_id: order.job_id || `job-${order.id}` }, 'Mark order submitted');
+      actions.append(submit);
+    }
+    if (state === 'reserved' || state === 'submitted') {
+      const unresolved = h('button', { type: 'button', 'data-order-act': 'unresolved' }, 'Mark unresolved');
+      unresolved.onclick = () => send({ action: 'unresolved', order_id: order.id }, 'Mark order unresolved');
+      actions.append(unresolved);
+    }
+    if (actions.childElementCount) card.append(actions);
+    return card;
+  }
+
+  function render(v) {
+    view = v;
+    const limit = v.limit_cents;
+    const committed = v.committed_cents ?? ledgerCommitted({ orders: v.orders, receipts: v.receipts });
+    const parts = [limit == null
+      ? `No limit · ${usd(committed)} committed`
+      : `Budget ${usd(committed)} of ${usd(limit)} · ${usd(v.remaining_cents ?? Math.max(0, limit - committed))} left`];
+    if (v.waiting?.length) parts.push(`${v.waiting.length} waiting`);
+    if (v.active?.length) parts.push(`${v.active.length} active`);
+    $('budget-summary').textContent = parts.join(' · ');
+    if (document.activeElement !== form.elements.limit_usd) {
+      form.elements.limit_usd.value = limit == null ? '' : String(limit / 100);
+    }
+    form.elements.limit_usd.placeholder = limit == null ? 'No limit' : '';
+    if (v.message) note(v.message);
+
+    const orders = $('budget-orders');
+    orders.replaceChildren(...(v.orders || []).map(orderCard));
+    if (!orders.childElementCount) orders.append(h('li', { className: 'hint' }, 'No paid orders yet.'));
+
+    const receipts = $('budget-receipts');
+    receipts.replaceChildren(...(v.receipts || []).map(receipt => h('li', { className: 'receipt-card', 'data-receipt-id': receipt.id },
+      h('div', { className: 'order-line' },
+        h('strong', { className: 'mono' }, receipt.id || 'receipt'),
+        h('span', {}, [receipt.kind, receipt.target].filter(Boolean).join(' · ')),
+        h('span', { className: 'mono' }, usd(receipt.amount_cents))),
+      receipt.order_id ? h('span', { className: 'mono dim' }, `order ${receipt.order_id}${receipt.job_id ? ' · job ' + receipt.job_id : ''}`) : null,
+      receipt.note ? h('span', { className: 'hint' }, receipt.note) : null)));
+    if (!receipts.childElementCount) receipts.append(h('li', { className: 'hint' }, 'No receipts yet.'));
+
+    const local = $('budget-local');
+    local.replaceChildren(...(v.local || []).map(item => h('li', { className: 'local-card', 'data-local-id': item.id },
+      h('div', { className: 'order-line' },
+        h('strong', { className: 'mono' }, item.id || 'local'),
+        h('span', {}, [item.shot_id, item.kind, item.state].filter(Boolean).join(' · ')),
+        h('span', { className: 'mono' }, `${item.frames_done ?? 0}/${item.frames_total ?? 0} frames`)),
+      item.key ? h('span', { className: 'mono dim' }, 'key ' + item.key) : null)));
+    if (!local.childElementCount) local.append(h('li', { className: 'hint' }, 'No local renders tracked yet.'));
+  }
+
+  async function send(body, label) {
+    if (store.busy) return false;
+    clearError();
+    note('');
+    let res = null;
+    const ok = await job(label, async pid => {
+      res = await api('POST', projectPath(pid, '/budget'), body);
+      if (store.project?.id !== pid) return;
+      render(res);
+      await refetch(pid);
+    });
+    if (!ok) { fail($('status-text').textContent); return false; }
+    if (res) {
+      render(res);
+      if (res.message) note(res.message);
+    }
+    return true;
+  }
+
+  $('btn-budget').onclick = async () => {
+    if (store.busy || !store.project) return;
+    let fresh = null;
+    const ok = await job('Read budget', async pid => {
+      await flush(pid);
+      fresh = await api('GET', projectPath(pid, '/budget'));
+    });
+    if (!ok || !fresh) return;
+    clearError();
+    note('');
+    render(fresh);
+    dialog.showModal();
+  };
+  $('budget-set-limit').onclick = () => {
+    const raw = form.elements.limit_usd.value.trim();
+    if (!raw) { fail('Enter a limit in dollars, like 2 or 7.50.'); return; }
+    send({ action: 'set_limit', limit_usd: raw }, 'Set budget limit');
+  };
+  $('budget-clear-limit').onclick = () => send({ action: 'set_limit', limit_cents: null }, 'Clear budget limit');
+  $('budget-reserve').onclick = () => {
+    const kind = $('reserve-kind').value.trim();
+    const target = $('reserve-target').value.trim();
+    const amount = $('reserve-amount').value.trim();
+    const key = $('reserve-key').value.trim();
+    if (!kind) { fail('Give the order a kind, such as image, video, writing, voice or music.'); return; }
+    if (!amount) { fail('Give the order amount in dollars.'); return; }
+    send({ action: 'reserve', kind, target, amount_usd: amount, known: true, key }, 'Reserve order');
+  };
+  dialog.addEventListener('cancel', e => { if (store.busy) e.preventDefault(); });
+}
+
+function wireRules() {
+  const dialog = $('dlg-rules');
+  const error = $('rules-error');
+  let view = { rules: [], evidence: [], changes: [], note: '' };
+
+  const fail = (msg) => { error.textContent = msg; error.hidden = false; };
+  const clearError = () => { error.hidden = true; error.textContent = ''; };
+
+  function render(v) {
+    view = v || { rules: [], evidence: [], changes: [], note: '' };
+    $('rules-note').textContent = view.note || '';
+    const list = $('rules-list');
+    const rules = view.rules || [];
+    list.replaceChildren(...rules.map(rule => h('article', { className: 'rule-card', 'data-rule-id': rule.id },
+      h('div', { className: 'card-head' },
+        h('label', { className: 'check' }, h('input', { type: 'checkbox', checked: Boolean(rule.pinned), 'data-rule-pin': '' }), 'Pinned'),
+        h('strong', { className: 'mono' }, rule.id || 'rule'),
+        rule.source ? h('span', { className: 'meta' }, rule.source) : null),
+      h('textarea', { rows: 3, 'data-rule-text': '', value: rule.text || '', 'aria-label': `Rule ${rule.id} text` }),
+      h('div', { className: 'rule-fields' },
+        h('label', {}, 'Scope', h('input', { value: rule.scope || 'all', 'data-rule-scope': '', 'aria-label': `Rule ${rule.id} scope` })),
+        h('label', {}, 'Exceptions', h('input', { value: (rule.exceptions || []).join(', '), 'data-rule-exceptions': '', 'aria-label': `Rule ${rule.id} exceptions` }))),
+      h('div', { className: 'card-actions' },
+        h('button', { type: 'button', 'data-rule-remove': '' }, 'Remove'),
+        h('button', { type: 'button', 'data-rule-save': '' }, 'Save')))));
+    if (!rules.length) list.append(h('p', { className: 'hint' }, 'No rules yet. Add one below or propose a full list.'));
+
+    const evidenceList = $('evidence-list');
+    const evidence = view.evidence || [];
+    evidenceList.replaceChildren(...evidence.map(item => h('li', { className: 'evidence-card', 'data-evidence-id': item.id },
+      h('div', { className: 'card-head' },
+        h('span', { className: 'evidence-kind' }, item.kind || 'fact'),
+        h('strong', {}, item.value || ''),
+        item.shot_id ? h('span', { className: 'meta' }, item.shot_id) : null),
+      item.source ? h('p', { className: 'hint' }, 'Source: ' + item.source) : null,
+      item.quote ? h('p', { className: 'quote' }, item.quote) : null)));
+    if (!evidence.length) evidenceList.append(h('li', { className: 'hint' }, 'No source evidence saved yet.'));
+
+    const changeList = $('rule-changes');
+    const changes = view.changes || [];
+    changeList.replaceChildren(...changes.map(change => h('li', { className: 'change-card', 'data-change-id': change.id || '', 'data-change-kind': change.kind || '' },
+      h('div', { className: 'card-head' },
+        h('span', { className: 'change-kind' }, change.kind || 'change'),
+        h('strong', { className: 'mono' }, change.id || '')),
+      h('p', { className: 'change-text' }, h('del', {}, change.before || '(new)'), ' → ', h('ins', {}, change.after || '(removed)')),
+      h('div', { className: 'change-flags' },
+        h('span', { className: change.approved ? 'on' : '' }, change.approved ? 'Approved' : 'Not approved'),
+        h('span', { className: change.pinned ? 'on' : '' }, change.pinned ? 'Pinned' : 'Unpinned'),
+        h('span', {}, 'Affected shots: ' + ((change.affected_shots || []).join(', ') || 'None')),
+        h('span', {}, 'Exceptions: ' + ((change.exceptions || []).join(', ') || 'None'))),
+      change.reason ? h('p', { className: 'hint' }, 'Reason: ' + change.reason) : null)));
+    if (!changes.length) changeList.append(h('li', { className: 'hint' }, 'Preview or apply a proposal to see its changes here.'));
+  }
+
+  async function post(body, label) {
+    if (store.busy) return null;
+    clearError();
+    let result = null;
+    const ok = await job(label, async pid => {
+      result = await api('POST', projectPath(pid, '/rules'), body);
+      if (store.project?.id !== pid) return;
+      render(result);
+      await refetch(pid);
+    });
+    if (!ok) { fail($('status-text').textContent); return null; }
+    if (result) render(result);
+    return result;
+  }
+
+  $('btn-rules').onclick = async () => {
+    if (store.busy || !store.project) return;
+    let fresh = null;
+    const ok = await job('Read rules', async pid => {
+      fresh = await api('GET', projectPath(pid, '/rules'));
+    });
+    if (!ok || !fresh) return;
+    clearError();
+    render(fresh);
+    dialog.showModal();
+  };
+
+  $('rule-add').onclick = async () => {
+    const text = $('rule-new-text').value.trim();
+    if (!text) { fail('Give the rule text.'); return; }
+    const result = await post({
+      action: 'add', text,
+      pinned: $('rule-new-pinned').checked,
+      scope: $('rule-new-scope').value.trim() || 'all',
+      exceptions: parseCsvList($('rule-new-exceptions').value),
+      source: $('rule-new-source').value.trim(),
+      evidence: '',
+    }, 'Add rule');
+    if (result) {
+      $('rule-new-text').value = '';
+      $('rule-new-pinned').checked = false;
+      $('rule-new-scope').value = '';
+      $('rule-new-exceptions').value = '';
+      $('rule-new-source').value = '';
+    }
+  };
+
+  $('rules-list').onclick = async ({ target }) => {
+    const button = target.closest('button[data-rule-save], button[data-rule-remove]');
+    if (!button) return;
+    const card = button.closest('[data-rule-id]');
+    if (!card) return;
+    const id = card.dataset.ruleId;
+    if (button.hasAttribute('data-rule-save')) {
+      const text = card.querySelector('[data-rule-text]').value.trim();
+      if (!text) { fail('Rule text cannot be empty.'); return; }
+      await post({ action: 'edit', id, text }, 'Edit rule');
+    } else {
+      await post({ action: 'remove', id }, 'Remove rule');
+    }
+  };
+  $('rules-list').onchange = async ({ target }) => {
+    if (!target.matches?.('[data-rule-pin]')) return;
+    const card = target.closest('[data-rule-id]');
+    if (!card) return;
+    const result = await post({ action: target.checked ? 'pin' : 'unpin', id: card.dataset.ruleId }, target.checked ? 'Pin rule' : 'Unpin rule');
+    if (!result) render(view);
+  };
+
+  $('evidence-add').onclick = async () => {
+    const value = $('evidence-value').value.trim();
+    if (!value) { fail('Give the evidence value, such as a brand color or a claim.'); return; }
+    const result = await post({
+      action: 'evidence',
+      kind: $('evidence-kind').value,
+      value,
+      source: $('evidence-source').value.trim(),
+      quote: $('evidence-quote').value.trim(),
+      shot_id: store.shotId || '',
+    }, 'Add evidence');
+    if (result) {
+      $('evidence-value').value = '';
+      $('evidence-source').value = '';
+      $('evidence-quote').value = '';
+    }
+  };
+
+  function readProposal() {
+    const raw = $('rule-proposal-json').value.trim();
+    if (!raw) throw Error('Paste a RuleProposal JSON object first.');
+    let proposal;
+    try { proposal = JSON.parse(raw); } catch (err) { throw Error('Proposal is not valid JSON. ' + err.message); }
+    if (!proposal || typeof proposal !== 'object' || Array.isArray(proposal) || !Array.isArray(proposal.rules)) {
+      throw Error('A RuleProposal needs a rules array.');
+    }
+    return proposal;
+  }
+  $('rule-propose').onclick = async () => {
+    clearError();
+    let proposal;
+    try { proposal = readProposal(); } catch (err) { fail(err.message); return; }
+    await post({ action: 'propose', proposal, apply: false }, 'Preview rule proposal');
+  };
+  $('rule-apply').onclick = async () => {
+    clearError();
+    let proposal;
+    try { proposal = readProposal(); } catch (err) { fail(err.message); return; }
+    await post({ action: 'apply', proposal }, 'Apply rule proposal');
+  };
+  dialog.addEventListener('cancel', e => { if (store.busy) e.preventDefault(); });
+}
+
+function wireTimeline() {
+  const dialog = $('dlg-timeline');
+  const form = $('timeline-form');
+  const error = $('timeline-error');
+  const resultNote = $('timeline-result');
+  const actionSelect = $('timeline-action');
+  const clipSelect = $('timeline-clip');
+
+  const fail = (msg) => { error.textContent = msg; error.hidden = false; };
+  const clearError = () => { error.hidden = true; error.textContent = ''; };
+
+  function syncFields() {
+    const active = new Set((actionSelect.value || 'trim').split(/\s+/));
+    for (const el of form.querySelectorAll('[data-tl-action]')) {
+      el.hidden = !el.dataset.tlAction.split(/\s+/).some(action => active.has(action));
+    }
+  }
+
+  function paintClips(selected = '') {
+    const p = store.project;
+    if (!p) return;
+    const options = [
+      ...(p.shots || []).map(s => new Option(`${s.id} · ${s.name || s.id} (shot)`, s.id)),
+      ...(p.audio_clips || []).map(a => new Option(`${a.id} · ${a.name || a.id} (${a.kind || 'sound'})`, a.id)),
+    ];
+    clipSelect.replaceChildren(...options);
+    if (selected && options.some(o => o.value === selected)) clipSelect.value = selected;
+    else if (store.shotId && options.some(o => o.value === store.shotId)) clipSelect.value = store.shotId;
+    else if (clipSelect.options.length) clipSelect.selectedIndex = 0;
+  }
+
+  function paintSounds() {
+    const box = $('timeline-sounds');
+    const clips = store.project?.audio_clips || [];
+    if (!clips.length) { box.replaceChildren(h('p', { className: 'hint' }, 'No sound clips in this project yet.')); return; }
+    box.replaceChildren(...clips.map(clip => {
+      const anchor = clip.anchor ? (typeof clip.anchor === 'string' ? clip.anchor : JSON.stringify(clip.anchor)) : 'none';
+      const parts = [
+        clip.duration_ms != null ? `${clip.duration_ms} ms` : '',
+        clip.start_ms != null ? `at ${clip.start_ms} ms` : '',
+        `anchor ${anchor}`,
+        `fade in ${clip.fade_in_ms ?? 0} ms`,
+        `fade out ${clip.fade_out_ms ?? 0} ms`,
+        `volume ${clip.volume ?? 100}%`,
+      ];
+      if (clip.pronunciation?.length) parts.push('pronounce ' + clip.pronunciation.map(p => `${p.word}=${p.say}`).join(', '));
+      return h('div', { className: 'sound-row', 'data-sound-id': clip.id },
+        h('strong', {}, `${clip.id} · ${clip.name || clip.id}`),
+        h('span', {}, `(${clip.kind || 'sound'})`),
+        h('span', { className: 'mono' }, parts.filter(Boolean).join(' · ')));
+    }));
+  }
+
+  function parsePronunciation(text) {
+    return String(text || '')
+      .split(/[\n,]+/).map(part => part.trim()).filter(Boolean).map(part => {
+        const at = part.indexOf('=');
+        if (at < 1 || at === part.length - 1) throw Error('Write each pronunciation as word=say.');
+        return { word: part.slice(0, at).trim(), say: part.slice(at + 1).trim() };
+      }).filter(rule => rule.word && rule.say);
+  }
+
+  function timelineBody() {
+    const action = actionSelect.value;
+    const clipId = clipSelect.value;
+    if (!clipId) throw Error('Choose a clip first.');
+    const body = { action, clip_id: clipId };
+    const text = (name) => form.elements[name].value.trim();
+    const num = (name) => {
+      const raw = text(name);
+      if (raw === '') return undefined;
+      const n = Number(raw);
+      if (!Number.isFinite(n)) throw Error(`Enter a number for ${name.replaceAll('_', ' ')}.`);
+      return n;
+    };
+    if (action === 'trim') {
+      const by = num('by_frames'), duration = num('duration_ms');
+      if (by === undefined && duration === undefined) throw Error('Give by_frames or duration_ms to trim.');
+      if (by !== undefined) body.by_frames = Math.round(by);
+      if (duration !== undefined) body.duration_ms = Math.round(duration);
+    } else if (action === 'split') {
+      const at = num('at_ms'); if (at === undefined) throw Error('Give at_ms to split.');
+      body.at_ms = Math.round(at);
+    } else if (action === 'cut') {
+      const from = num('from_ms'), to = num('to_ms');
+      if (from === undefined || to === undefined) throw Error('Give from_ms and to_ms to cut a range.');
+      body.from_ms = Math.round(from); body.to_ms = Math.round(to);
+    } else if (action === 'move') {
+      const position = num('position'), at = num('at_ms');
+      if (position === undefined && at === undefined) throw Error('Give position for a shot or at_ms for a sound.');
+      if (position !== undefined) body.position = Math.round(position);
+      if (at !== undefined) body.at_ms = Math.round(at);
+    } else if (action === 'transition') {
+      const transition = text('transition');
+      if (!transition) throw Error('Choose a transition.');
+      body.transition = transition;
+      const ms = num('transition_ms'); if (ms !== undefined) body.transition_ms = Math.round(ms);
+    } else if (action === 'fade') {
+      const fadeIn = num('fade_in_ms'), fadeOut = num('fade_out_ms');
+      if (fadeIn === undefined && fadeOut === undefined) throw Error('Give fade_in_ms or fade_out_ms (use 0 to remove a fade).');
+      if (fadeIn !== undefined) body.fade_in_ms = Math.round(fadeIn);
+      if (fadeOut !== undefined) body.fade_out_ms = Math.round(fadeOut);
+    } else if (action === 'volume') {
+      const volume = num('volume'); if (volume === undefined) throw Error('Give a volume (0–150).');
+      body.volume = Math.round(volume);
+    } else if (action === 'anchor') {
+      body.anchor = text('anchor'); // blank clears the anchor
+    } else if (action === 'pronounce') {
+      body.pronunciation = parsePronunciation(text('pronunciation')); // blank clears pronunciation rules
+    }
+    return body;
+  }
+
+  $('btn-timeline').onclick = async () => {
+    if (store.busy || !store.project) return;
+    if (hasDrafts() && !(await job('Save edits', flush))) return;
+    clearError();
+    resultNote.textContent = '';
+    paintClips();
+    actionSelect.value = 'trim';
+    syncFields();
+    paintSounds();
+    dialog.showModal();
+  };
+
+  actionSelect.onchange = syncFields;
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    if (!dialog.open || store.busy) return;
+    clearError();
+    resultNote.textContent = '';
+    let body;
+    try { body = timelineBody(); } catch (err) { fail(err.message); return; }
+    let res = null;
+    const ok = await job('Edit timeline', async pid => {
+      res = await api('POST', projectPath(pid, '/timeline'), body);
+      if (store.project?.id !== pid) return;
+      accept(pid, res);
+    });
+    if (!ok) { fail($('status-text').textContent); return; }
+    if (!res) return;
+    paintClips(res.created || clipSelect.value);
+    paintSounds();
+    resultNote.textContent = res.note || (res.created ? `Created ${res.created}.` : 'Timeline updated.');
+    for (const name of ['by_frames', 'duration_ms', 'at_ms', 'from_ms', 'to_ms', 'position', 'transition_ms', 'fade_in_ms', 'fade_out_ms', 'volume', 'anchor', 'pronunciation']) {
+      if (form.elements[name]) form.elements[name].value = '';
+    }
+  };
+  dialog.addEventListener('cancel', e => { if (store.busy) e.preventDefault(); });
+}
+
 function wireDirection() {
   $('btn-direction').onclick = () => openDirection();
   $('btn-shot-direction').onclick = () => openDirection(store.shotId);
@@ -2232,6 +2959,10 @@ function wire() {
   wireDirection();
   wireOptics();
   wireMaterials();
+  wireShader();
+  wireBudget();
+  wireRules();
+  wireTimeline();
   $('btn-resolve').onclick = () => $('dlg-resolve').showModal();
   $('btn-render-shot').onclick = renderShot;
   $('btn-convert').onclick = () => {

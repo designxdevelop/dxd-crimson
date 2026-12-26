@@ -1,0 +1,117 @@
+namespace dxd_crimson
+
+/// One room, three camera visits, a cutaway and a deliberate reset.
+priv fn warm_room() -> Project {
+    let set = std.json.Value.parse(r##"{"version":1,"camera":{"position":[0,-6,2],"target":[0,0,1],"lens":35},"objects":[{"id":"cup","type":"cylinder","size":[0.2,0.2,0.3],"position":[0,0,0],"material":"porcelain"},{"id":"table","type":"box","size":[2,1,0.1],"position":[0,0,-0.05]}],"materials":[{"id":"porcelain","color":"#f4efe6","roughness":0.3}],"lights":[{"id":"practical","type":"point","position":[0,0,2],"power":80}]}"##) ?? .Null
+    let move_cup = std.json.Value.parse(r#"{"objects":[{"id":"cup","ease":"linear","keys":[{"t":1,"position":[0.8,0,0]}]}],"lights":[{"id":"practical","keys":[{"t":1,"power":20}]}]}"#) ?? .Null
+    let close = std.json.Value.parse(r#"{"camera":{"position":[1.5,-2,1],"target":[0.8,0,0.15],"lens":70}}"#) ?? .Null
+    let return_wide = std.json.Value.parse(r#"{"camera":{"position":[-1,-5,1.8],"target":[0,0,0.2],"lens":40}}"#) ?? .Null
+    Project { id: "room", name: "Room", format: Format { width: 1920, height: 1080, fps: 24 },
+        worlds: [SceneWorld { id: "hall", renderer: "baku_3d", scene: set }],
+        shots: [
+            Shot { id: "wide", name: "Wide", kind: "baku_3d", world: "hall", scene: move_cup, duration_ms: 1000 },
+            Shot { id: "away", name: "Cutaway", kind: "title_card", headline: "Elsewhere", duration_ms: 600 },
+            Shot { id: "close", name: "Close", kind: "baku_3d", world: "hall", scene: close, duration_ms: 1500 },
+            Shot { id: "return", name: "Return", kind: "baku_3d", world: "hall", scene: return_wide, duration_ms: 500 },
+            Shot { id: "reset", name: "Reset", kind: "baku_3d", world: "hall", reset_world: true, duration_ms: 1000 },
+        ] }
+}
+
+priv fn room_item(scene: std.json.Value, id: str) -> std.json.Value {
+    for group in ["objects", "materials", "lights"] {
+        let items = scene_field(scene, group)
+        for i in 0..items.len() {
+            if items.at_view(i) is .Some(item) && json_text(item, "id") == id { return item.to_owned() }
+        }
+    }
+    .Null
+}
+
+test "warm sets keep clock assets and end pose across cuts and reset cleanly" {
+    let p = warm_room()
+    check_direction_data(p)?
+    // The first visit starts the set clock; its source delta stays authored.
+    assert elapsed_in_set(p, p.shots[0]) == 0
+    assert resolve_scene(p, p.shots[0])?.encode().contains("keys")
+    // A cutaway neither advances the set clock nor changes its state.
+    assert elapsed_in_set(p, p.shots[1]) == 0
+    // The close angle inherits the moved cup and dimmed practical with its own camera.
+    let close = resolve_scene(p, p.shots[2])?
+    assert elapsed_in_set(p, p.shots[2]) == 1000
+    let cup = room_item(close, "cup")
+    let lamp = room_item(close, "practical")
+    assert json_text(cup, "type") == "cylinder" && json_text(cup, "material") == "porcelain" && scene_text(scene_field(cup, "position")) == "[0.8,0,0]"
+    assert scene_text(scene_field(lamp, "power")) == "20"
+    assert scene_text(scene_field(scene_field(close, "camera"), "lens")) == "70"
+    assert !close.encode().contains("keys")
+    // Returning after the cutaway keeps the same asset identity, end pose and set clock.
+    let back = resolve_scene(p, p.shots[3])?
+    assert elapsed_in_set(p, p.shots[3]) == 2500
+    let back_cup = room_item(back, "cup")
+    let back_lamp = room_item(back, "practical")
+    assert json_text(back_cup, "type") == "cylinder" && json_text(back_cup, "material") == "porcelain" && scene_text(scene_field(back_cup, "position")) == "[0.8,0,0]"
+    assert scene_text(scene_field(back_lamp, "power")) == "20"
+    assert scene_text(scene_field(scene_field(back, "camera"), "lens")) == "40"
+    assert scene_identity(p, p.shots[3]) != scene_identity(p, p.shots[2])
+    // A deliberate reset breaks continuity: base pose, base light and zero clock.
+    let reset = resolve_scene(p, p.shots[4])?
+    assert reset == p.worlds[0].scene
+    assert elapsed_in_set(p, p.shots[4]) == 0
+    assert scene_text(scene_field(room_item(reset, "cup"), "position")) == "[0,0,0]"
+    assert scene_text(scene_field(room_item(reset, "practical"), "power")) == "80"
+    assert scene_identity(p, p.shots[4]) != scene_identity(p, p.shots[3])
+}
+
+test "Baku warm set session keys stay stable and isolated" {
+    let wide = Shot { id: "wide", name: "Wide", kind: "baku_3d", world: "hall" }
+    let close = Shot { id: "close", name: "Close", kind: "baku_3d", world: "hall" }
+    let other = Shot { id: "wide", name: "Wide", kind: "baku_3d", world: "kitchen" }
+    let reset = Shot { id: "reset", name: "Reset", kind: "baku_3d", world: "hall", reset_world: true }
+    let legacy = Shot { id: "wide", name: "Wide", kind: "baku_3d", template: "world" }
+    assert baku_warm_set(wide) && baku_warm_set(close) && baku_warm_set(reset) && !baku_warm_set(legacy)
+    assert !baku_warm_set(Shot { id: "x", name: "X", kind: "blender_3d", world: "hall" })
+    // Lock and marker workspace is shared by angles of one set and isolated by project, world and timeline.
+    let shared = baku_session_workspace("reel", wide)
+    assert shared == baku_session_workspace("reel", close) && shared == baku_session_workspace("reel", reset)
+    assert shared != baku_session_workspace("reel", other)
+    assert shared != baku_session_workspace("reel~2", wide)
+    assert baku_session_workspace("reel~2", reset) != baku_session_workspace("reel", reset)
+    // Legacy shots keep the old per-clip workspace names.
+    assert baku_session_workspace("reel", legacy) == "wide"
+    assert baku_session_workspace("reel~2", legacy) == "wide~2"
+    // Session names are deterministic, change with root, project or world, and separate timelines.
+    let sid = baku_session_for("/root", "reel", wide, 0)
+    assert sid == baku_session_for("/root", "reel", wide, 0)
+    assert sid == baku_session_for("/root", "reel", close, 0)
+    assert sid != baku_session_for("/other", "reel", wide, 0)
+    assert sid != baku_session_for("/root", "reel~2", wide, 0)
+    assert sid != baku_session_for("/root", "reel", other, 0)
+    assert sid != baku_session_for("/root", "reel", wide, 123)
+    assert baku_session_for("/root", "reel", reset, 0) == sid
+    assert baku_session_for("/root", "reel~2", reset, 0) != sid
+    // Non-directed and legacy shots keep the original per-shot session names.
+    assert baku_session_for("/root", "reel", legacy, 0) == bench_for_pid("/root", "reel", "wide", 0)
+}
+
+test "Baku checkpoint interval parses and clamps safely" {
+    assert checkpoint_interval_from("") == 4 && checkpoint_interval_from("abc") == 4 && checkpoint_interval_from("-3") == 4
+    assert checkpoint_interval_from("0") == 1 && checkpoint_interval_from("1") == 1
+    assert checkpoint_interval_from("2") == 2 && checkpoint_interval_from("4") == 4 && checkpoint_interval_from("8") == 8
+    assert checkpoint_interval_from(" 8 ") == 8 && checkpoint_interval_from("64") == 64 && checkpoint_interval_from("1000") == 64
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()) } { assert checkpoint_interval() == 4 }
+    let env = std.sys.EnvMap.empty().set("CRIMSON_BAKU_CHECKPOINT", "8")?
+    provide { std.sys.Env.Fixed(move env) } { assert checkpoint_interval() == 8 }
+    let high = std.sys.EnvMap.empty().set("CRIMSON_BAKU_CHECKPOINT", "99")?
+    provide { std.sys.Env.Fixed(move high) } { assert checkpoint_interval() == 64 }
+}
+
+test "Baku bottleneck metrics format compactly and omit unknown fields" {
+    let all = BakuTimings { setup_ms: 1200, first_frame_ms: 425, warm_frame_ms: 180, resume_ms: 2800, memory_mb: 512 }
+    assert baku_metrics_line(all) == "\nBaku timings · setup 1.2s · first frame 0.43s · warm 0.18s/frame · resume 2.8s · memory 512MB."
+    assert baku_metrics_line(BakuTimings {}) == ""
+    assert baku_metrics_line(BakuTimings { warm_frame_ms: 425 }) == "\nBaku timings · warm 0.43s/frame."
+    assert baku_metrics_line(BakuTimings { setup_ms: 50, resume_ms: 1005 }) == "\nBaku timings · setup 0.05s · resume 1.01s."
+    assert baku_reply_memory_mb(std.json.Value.parse(r#"{"stats":{"peak_memory_mb":640}}"#)?) == 640
+    assert baku_reply_memory_mb(std.json.Value.parse(r#"{"memory_mb":256}"#)?) == 256
+    assert baku_reply_memory_mb(std.json.Value.parse(r#"{"result":{"arrival":3}}"#)?) == 0
+}
