@@ -74,6 +74,10 @@ The checks live in [the build workflow](../.github/workflows/build.yml), [the Ma
 
 ## Before publication
 
-The Windows owner applies Authenticode to `Crimson.exe` and `bin/crimson.exe` after icon and version stamping, rebuilds the ZIP and the installer from those signed files, then signs `Crimson-Windows-x86_64-Setup.exe`. The release owner signs the final Windows ZIP and both Linux tarballs with [the update signer](../scripts/sign-release.blood) and distributes each matching `.sig`. The Mac app follows the existing Developer ID and notarization process.
+Once a release is authorized, **publish the verified Mac build immediately**. Use the [Mac checks and notarization process](native-port.md#release-builds-on-trusted-machines). Publish the Mac ZIP, its matching FFmpeg and x264 sources, [license and build notes](../bridges/ffmpeg/README.md) and checksums on the release commit. Verify the GitHub and CDN downloads and test the live update on a disposable copy of the previous Mac app.
 
-Regenerate `SHA256SUMS.txt` from the final archives and installer after signing. Keep signing material outside the repository. Include `Crimson-FFmpeg-sources.tar.gz` and the [FFmpeg license and build notes](../bridges/ffmpeg/README.md) with the release. Verify the final signed files, test an upgrade and get approval before publishing.
+While Windows or Linux builds are pending, link to their last stable release and point the corresponding installer scripts at that version. Existing in-app updaters follow the shared Latest tag and may have to retry once their downloads are available. Never label an older binary as the new version.
+
+The Windows owner applies Authenticode to `Crimson.exe` and `bin/crimson.exe` after icon and version stamping, rebuilds the ZIP and the installer from those signed files, then signs `Crimson-Windows-x86_64-Setup.exe`. The release owner signs the final Windows ZIP and both Linux tarballs with [the update signer](../scripts/sign-release.blood) and distributes each matching `.sig`.
+
+Verify the signed packages and test upgrades. Add them to the same release with `Crimson-FFmpeg-sources.tar.gz`, restore the matching install scripts, update the release notes and regenerate `SHA256SUMS.txt` for all files. Run **Publish** again to refresh the CDN and verify the downloads. Leave the verified Mac ZIP in place. Keep signing material outside the repository.
