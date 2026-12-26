@@ -15,6 +15,12 @@
 
 Every picture is a frame of the 90-second reel. It was made in Crimson, voices and music included, for about $6.50.
 
+## New in 1.5
+
+Crimson is now a fully native Blood desktop app with a **Workshop** for 1.5: a story workspace (acts, scenes, beats, cast, dialogue, Fountain import/export and offline animatics), typed edit plans with dry-run, preview and undo, a persistent background job ledger, a motion-graphics template and preset library, text-based cuts, transitions and audio tools, continuity checks and shot lists, reusable shorts and verticals, named checkpoints with compare/restore, content-hash relinking, checksum export manifests, local publish staging and a render cache. Everything is also on the command line and MCP. See the [1.5 scope](docs/1.5.md) and [story workspace](docs/1.5-story.md).
+
+The old Web Studio and WebKit views are gone. The Windows, Mac and Linux desktop UI is native Blood only. Older project folders migrate automatically to `.crimson` packages when Home opens; `crimson migrate` does the same from the terminal.
+
 ## New in 1.1
 
 The Apple silicon app includes [Bloodshot](bridges/bloodshot/README.md) for local 3D shots. Set a running time before planning, compare two takes side by side, and jump to moments flagged during export. See [storyboard and rendering controls](#storyboard-and-rendering-controls).

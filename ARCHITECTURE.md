@@ -31,7 +31,11 @@ One [Blood](https://blood-lang.org/) 0.0.21 program runs the native desktop edit
 | `src/gemini.blood`, `src/openai.blood`, `src/zen_video.blood`, `src/zen_voice.blood` | Generated media |
 | `src/documents.blood`, `native/crimson_documents.m` | Home, recent projects, menus, Finder and package access |
 | `native/crimson_capture.m` | Window and display recording with optional sound |
-| `src/panels.blood`, `src/tool_ui.blood`, `src/motion_ui.blood`, `src/export_ui.blood`, `src/canvas_ui.blood`, `src/providers_ui.blood`, `src/compare_ui.blood` | Native Motion, canvas, export, model and Compare takes sheets |
+| `src/panels.blood`, `src/tool_ui.blood`, `src/motion_ui.blood`, `src/export_ui.blood`, `src/canvas_ui.blood`, `src/providers_ui.blood`, `src/compare_ui.blood`, `src/workshop_ui.blood` | Native Motion, canvas, export, model, Compare takes and 1.5 Workshop sheets |
+| `src/story.blood`, `src/edit_plan.blood`, `src/job_ledger.blood`, `src/text_edit.blood` | 1.5 story workspace, typed edit plans, persistent job ledger and text-based edits/transitions |
+| `src/graphics.blood`, `src/continuity.blood`, `src/shorts.blood` | 1.5 graphics templates/presets, continuity and shot lists, highlights and vertical shorts |
+| `src/checkpoints.blood`, `src/project_portability.blood`, `src/render_cache.blood` | 1.5 checkpoints, content-hash media/manifests/publish staging and the verified render cache |
+| `src/commands15.blood`, `src/mcp15.blood` | 1.5 CLI and MCP dispatchers |
 | `src/captions.blood`, `src/transcribe.blood` | Local subtitle files and optional Zen transcription |
 | `src/delivery.blood`, `native/crimson_motion.m`, `native/crimson_render.m` | Output validation, layers, color conversion and rendering |
 | `src/baku.blood`, `src/blender.blood`, `src/resolve.blood`, `src/opencode.blood` | The other apps |
@@ -69,7 +73,7 @@ The model keeps the tempo exactly but not always the lengths. `src/audio.blood` 
 
 The editor, the command line and the agents' tools are the same program on all three. What `native/*.m` does with Apple's frameworks, `native/port/*.c` does on Linux and Windows, behind the same functions: `media.c`, `player.c`, `sound.c` and `strip.c` play and show the footage, `render.c`, `motion.c`, `type.c` and `color.c` put pictures together with the numbers of Core Image, `card.c` draws title cards. Footage is read and written by the `ffmpeg` program, type is set by HarfBuzz and FreeType. `desk.c` has the dialogs: the desktop portal or zenity on Linux, the system's own on Windows. `ask.c` keeps API keys in the desktop's keyring, or in a file that only its owner can read where there is none, and in the Credential Manager on Windows.
 
-`panel.c` opens Motion, Export, Canvas and AI providers in a window of the browser that is there, and serves these pages on `127.0.0.1`, only to who has the key of this start. A page never names a file, and API keys are typed in Crimson's own window. On Linux the class of these windows has `crimson` in it, so a desktop's rule for `.*crimson.*` fits them all. `capture.c` records the screen through the desktop portal and PipeWire under Wayland, else with ffmpeg. `src/realtime.blood` has OpenAI speak.
+All desktop sheets, including Motion, Export, Canvas, AI providers, Compare takes and the 1.5 Workshop, are native Blood UI. `panel.c` is only the capture bridge for Linux and Windows; there is no browser UI or WebKit view in the desktop app. `capture.c` records the screen through the desktop portal and PipeWire under Wayland, else with ffmpeg. `src/realtime.blood` has OpenAI speak.
 
 `.github/workflows/build.yml` builds and tests both. Linux is built on AlmaLinux 9, so the program runs wherever glibc is 2.34 or newer, and `tests/test_linux.sh` makes a video with the package on six systems. On Windows `tests/test_window.ps1` uses the window with the keyboard and the mouse, from a new project to closing it. `scripts/linux-build-deps.sh` and `scripts/windows-build-deps.ps1` get what a build needs, `scripts/package-linux.sh` makes the archive that `scripts/install.sh` installs, `scripts/package-windows.ps1` the one for `scripts/install.ps1`. `THIRD-PARTY-NOTICES.txt` lists the works of others in them. [docs/native-port.md](docs/native-port.md) explains how to build and test it all, and the rules by which its pictures equal the Mac's.
 

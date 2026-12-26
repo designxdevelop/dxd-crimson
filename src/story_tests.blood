@@ -1,0 +1,371 @@
+namespace dxd_crimson
+
+priv const STORY_TEST_SCRIPT: str = r#"Title: Harbor Light
+Logline: A keeper keeps the lamp burning.
+Tone: warm and quiet
+
+# Act: Night
+## Scene: Harbor - Night
+### Beat: The lamp
+> Purpose: Show the harbor at night.
+> Summary: Mara climbs to the lamp.
+The keeper climbs the stair.
+MARA
+I see it.
+@Keeper
+Not again.
+
+### Beat: The storm
+> Purpose: Raise the stakes.
+Rain hits the glass.
+
+# Act: Dawn
+## Scene: Harbor - Dawn
+### Beat: Morning
+The fog lifts and the lamp goes dark.
+"#
+
+priv const STORY_TEST_FOUR_BEATS: str = r#"Title: Four Lights
+Tone: calm
+
+# Act: One
+## Scene: Harbor - Night
+### Beat: First
+One.
+### Beat: Second
+Two.
+### Beat: Third
+Three.
+### Beat: Fourth
+Four.
+"#
+
+priv fn story_test_wav(path: str, ms: u64) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = 16u64 * ms
+    let wav = std.bytes.Bytes.new()
+    wav.push_str("RIFF")
+    wav.push_u32_le((36u64 + bytes).to_u32())
+    wav.push_str("WAVEfmt ")
+    wav.push_u32_le(16)
+    wav.push_u16_le(1)
+    wav.push_u16_le(1)
+    wav.push_u32_le(8000)
+    wav.push_u32_le(16000)
+    wav.push_u16_le(2)
+    wav.push_u16_le(16)
+    wav.push_str("data")
+    wav.push_u32_le(bytes.to_u32())
+    for s in 0..(bytes / 2) { if s >= 0 { wav.push_u16_le(0) } }
+    let _ = std.sys.Fs.write(path, wav.into_vec())?
+}
+
+priv fn story_test_project(root: str, name: str) -> Project needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    create_project(root, "", name, "", "9:16", 30, "", "", false)?
+}
+
+priv fn story_test_import(p: Project, root: str, raw: str, format: str) -> (Project, Story) needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    let next = p.clone()
+    let parsed = story_parse(raw, format)?
+    story_apply_import(mut next, mut parsed, "test.$format", 1000)
+    let saved = save_project(root, next)?
+    (saved.clone(), saved.story)
+}
+
+priv fn story_test_cli(root: str, repo: str, args: [str]) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let result = story_cli(root, repo, args)?
+    match result {
+        .Ok(text) => text,
+        .Err(e) => fail e,
+    }
+}
+
+test "fountain roundtrip preserves acts scenes beats dialogue lines and IDs" {
+    let parsed = story_parse(STORY_TEST_SCRIPT, "fountain")?
+    assert parsed.acts.len() == 2 && parsed.scenes.len() == 2 && parsed.beats.len() == 3
+    assert parsed.acts[0].title == "Night" && parsed.acts[1].title == "Dawn"
+    assert parsed.scenes[0].setting == "Night" && parsed.scenes[1].setting == "Dawn"
+    assert parsed.title == "Harbor Light" && parsed.logline == "A keeper keeps the lamp burning." && parsed.bible.tone == "warm and quiet"
+    assert parsed.beats[0].title == "The lamp" && parsed.beats[0].purpose == "Show the harbor at night." && parsed.beats[0].summary == "Mara climbs to the lamp."
+    assert parsed.beats[0].text == "The keeper climbs the stair."
+    assert parsed.beats[0].lines.len() == 2 && parsed.beats[0].lines[0].speaker == "MARA" && parsed.beats[0].lines[0].text == "I see it."
+    assert parsed.beats[0].lines[1].speaker == "Keeper" && parsed.beats[0].lines[1].text == "Not again."
+    assert parsed.beats[1].lines.is_empty() && parsed.beats[2].lines.is_empty()
+    let ids = parsed.beats.map(|b| b.id.clone())
+    let line_ids = parsed.beats.map(|b| b.lines.map(|l| l.id.clone()))
+    let fountain = story_export_text(parsed, "fountain")?
+    assert fountain.contains("<!-- id:${ids[0]} -->") && fountain.contains("<!-- id:${line_ids[0][0]} -->")
+    let again = story_parse(fountain, "fountain")?
+    assert again.acts.len() == 2 && again.scenes.len() == 2 && again.beats.len() == 3
+    assert again.beats.map(|b| b.id.clone()) == ids
+    assert again.beats.map(|b| b.title.clone()) == ["The lamp", "The storm", "Morning"]
+    assert again.beats[0].lines[0].speaker == "MARA" && again.beats[0].lines[0].text == "I see it." && again.beats[0].lines[0].id == line_ids[0][0]
+    assert again.beats[0].lines[1].speaker == "Keeper" && again.beats[0].lines[1].id == line_ids[0][1]
+    assert again.beats[1].lines.is_empty() && again.beats[2].lines.is_empty()
+    assert again.acts.map(|a| a.title.clone()) == ["Night", "Dawn"] && again.scenes.map(|s| s.setting.clone()) == ["Night", "Dawn"]
+    let text = story_export_text(parsed, "text")?
+    let from_text = story_parse(text, "text")?
+    assert from_text.beats.map(|b| b.id.clone()) == ids && from_text.beats[0].lines[0].id == line_ids[0][0]
+    let json = story_export_text(parsed, "json")?
+    let from_json = story_parse(json, "json")?
+    assert from_json.beats.map(|b| b.id.clone()) == ids && from_json.beats[0].lines[0].text == "I see it."
+}
+
+test "import edit export keeps IDs and marks the edited beat revised" {
+    provide { std.sys.Host } {
+        let scratch = std.r#test.TempDir.with_prefix("crimson-story-import-")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let root = std.path.join(real_path(scratch.path()), "ws")
+        std.sys.Fs.make_dir_all(root)?
+        let p = story_test_project(root, "Harbor Light")?
+        let (saved, _) = story_test_import(p, root, STORY_TEST_SCRIPT, "fountain")?
+        assert saved.story.revision == 1 && saved.story.format == "fountain" && saved.story.source_text == STORY_TEST_SCRIPT
+        assert saved.cast.len() == 2
+        assert saved.cast[0].voice != saved.cast[1].voice
+        let beat_id = saved.story.beats[0].id.clone()
+        let line_id = saved.story.beats[0].lines[0].id.clone()
+        let changed = story_edit_beat(mut saved, beat_id.clone(), .None, .None, .Some("Mara reaches the lamp.".clone()), .None, .None, .None, .Some(true))?
+        assert changed && saved.story.revision == 2 && saved.story.beats[0].status == "revised" && saved.story.beats[0].pinned
+        let saved = save_project(root, saved)?
+        let exported = story_export_text(saved.story, "fountain")?
+        let reimported = story_parse(exported, "fountain")?
+        assert reimported.beats[0].id == beat_id && reimported.beats[0].lines[0].id == line_id && reimported.beats[0].summary == "Mara reaches the lamp."
+        let again = saved.clone()
+        story_apply_import(mut again, mut reimported, "roundtrip.fountain", 2000)
+        assert again.story.beats[0].id == beat_id && again.story.beats[0].lines[0].id == line_id && again.story.beats[0].pinned
+        assert again.story.beats[0].status == "revised" && again.story.revision == 3
+        // Plain text paragraphs without headings become beats.
+        let plain = story_parse("Night falls over the harbor.\n\nA lamp turns once in the tower.\n", "text")?
+        assert plain.beats.len() == 2 && plain.beats[0].text.contains("Night falls") && plain.beats[1].text.contains("lamp turns")
+    }
+}
+
+test "plan apply creates local shots and regenerate protects approved pinned and hand-edited shots" {
+    provide { std.sys.Host } {
+        let scratch = std.r#test.TempDir.with_prefix("crimson-story-plan-")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let root = std.path.join(real_path(scratch.path()), "ws")
+        std.sys.Fs.make_dir_all(root)?
+        let p = story_test_project(root, "Four Lights")?
+        let (saved, _) = story_test_import(p, root, STORY_TEST_FOUR_BEATS, "fountain")?
+        let plan = story_build_plan(saved, true, true)
+        assert plan.local && plan.cost_cents == 0 && plan.review
+        assert plan.shots.len() == 4 && plan.steps.len() >= 4
+        assert plan.affected_beats.len() == 4 && plan.affected_shots.len() == 4
+        let applied = story_apply_plan(mut saved, plan)?
+        assert applied.created_shots.len() == 4 && saved.shots.len() == 4
+        for i in 0..4 {
+            assert saved.shots[i].kind == "title_card" && saved.shots[i].beat_id == saved.story.beats[i].id
+            assert saved.story.beats[i].shot_ids == [saved.shots[i].id.clone()]
+            assert saved.shots[i].prompt.len() > 0 && saved.shots[i].treatment.len() > 0
+        }
+        let before_revision = saved.story.revision
+        let plan2 = story_build_plan(saved, true, false)
+        assert plan2.shots.is_empty()
+        let applied2 = story_apply_plan(mut saved, plan2)?
+        assert applied2.created_shots.is_empty() && saved.shots.len() == 4 && saved.story.revision == before_revision
+        // Protect one shot each way, then change every beat.
+        let old_ids = saved.story.beats.map(|b| b.shot_ids[0].clone())
+        saved.shots[0].approved = true
+        saved.story.beats[1].pinned = true
+        saved.shots[2].setup_key = "manual-setup"
+        saved.audio_clips.push(AudioClip { id: "audio-keep".clone(), track: "voice".clone(), name: "Earlier take".clone(), path: "/earlier.wav".clone(), duration_ms: 1200 })
+        let cast_before = saved.cast.clone()
+        let worlds_before = saved.worlds.clone()
+        for bi in 0..4 {
+            let bid = saved.story.beats[bi].id.clone()
+            let _ = story_edit_beat(mut saved, bid, .None, .Some("Changed beat ${bi + 1}".clone()), .None, .None, .None, .None, .None)?
+            assert saved.story.beats[bi].status == "revised"
+        }
+        let regen = story_regenerate_plan(saved.clone(), [])?
+        assert regen.local && regen.cost_cents == 0 && regen.shots.len() == 1
+        assert regen.skipped_beats.len() == 1 && regen.skipped_shots.len() == 2
+        assert regen.removed_shots.len() == 1 && regen.affected_beats == [saved.story.beats[3].id.clone()]
+        assert regen.shots[0].beat_id == saved.story.beats[3].id
+        let result = story_apply_regenerate(mut saved, regen)?
+        assert result.created_shots.len() == 1 && result.replaced_shots.len() == 1 && result.preserved_shots.len() == 3
+        assert saved.shots.len() == 4
+        assert find_shot_index(saved, old_ids[0].clone()).is_some() && find_shot_index(saved, old_ids[1].clone()).is_some() && find_shot_index(saved, old_ids[2].clone()).is_some()
+        assert find_shot_index(saved, old_ids[3].clone()).is_none()
+        let new_id = result.created_shots[0].clone()
+        let .Some(new_ix) = find_shot_index(saved, new_id.clone()) else { assert false; return }
+        assert saved.shots[new_ix].beat_id == saved.story.beats[3].id && saved.shots[new_ix].prompt.contains("Four")
+        assert saved.shots[0].approved && saved.story.beats[1].pinned && saved.shots[2].setup_key == "manual-setup"
+        assert saved.audio_clips.any(|c| c.id == "audio-keep" && c.path == "/earlier.wav")
+        assert saved.cast == cast_before && saved.worlds == worlds_before
+        assert saved.story.beats[3].status == "draft"
+        // An explicitly approved beat plan is skipped before any shot changes.
+        saved.story.beats[0].status = "revised".clone()
+        let skip_plan = story_regenerate_plan(saved.clone(), [saved.story.beats[0].id.clone()])?
+        assert skip_plan.shots.is_empty() && skip_plan.skipped_shots.contains(old_ids[0].clone())
+    }
+}
+
+test "dialogue line creates audio and captions with measured duration and separate printed text" {
+    provide { std.sys.Host } {
+        let scratch = std.r#test.TempDir.with_prefix("crimson-story-line-")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let root = std.path.join(real_path(scratch.path()), "ws")
+        std.sys.Fs.make_dir_all(root)?
+        let p = story_test_project(root, "Harbor Light")?
+        let (saved, _) = story_test_import(p, root, STORY_TEST_SCRIPT, "fountain")?
+        let plan = story_build_plan(saved, true, false)
+        let _ = story_apply_plan(mut saved, plan)?
+        let shot2 = saved.shots[1].id.clone()
+        let beat0 = saved.story.beats[0].id.clone()
+        let line_id = saved.story.beats[0].lines[0].id.clone()
+        let wav_path = std.path.join(scratch.path(), "take.wav")
+        story_test_wav(wav_path.clone(), 1250)?
+        let edit = StoryLineEdit {
+            text: .Some("We keep the light.\nIt burns.".clone()),
+            caption_text: .Some("We keep the light.".clone()),
+            speaker: .None, voice: .Some("Aoede".clone()),
+            pronunciation: .Some([Pronunciation { word: "light".clone(), say: "lyte".clone() }]),
+            anchor: .Some(CueAnchor { kind: "shot_start".clone(), shot_id: shot2.clone(), at_ms: 0, offset_ms: 150 }),
+            clear_anchor: false, audio_path: wav_path.clone(), duration_ms: .Some(1250), audio_clip_id: "".clone(),
+        }
+        let changed = story_edit_line(root, mut saved, line_id.clone(), edit, 3000)?
+        assert changed && saved.story.beats[0].status == "revised"
+        let .Some((bi, li)) = story_find_line(saved.story, line_id.clone()) else { assert false; return }
+        assert saved.story.beats[bi].id == beat0
+        let line = saved.story.beats[bi].lines[li].clone()
+        assert line.voice == "Aoede" && line.pronunciation.len() == 1 && line.pronunciation[0].say == "lyte"
+        assert line.caption_text == "We keep the light." && line.text.contains("It burns.")
+        assert line.duration_ms == 1250 && !line.audio_clip_id.is_empty() && line.anchor.is_some()
+        assert line.speaker == "MARA"
+        let .Some(ci) = find_audio_index(saved, line.audio_clip_id.clone()) else { assert false; return }
+        let clip = saved.audio_clips[ci].clone()
+        assert clip.track == "voice" && clip.prompt == line.text && clip.voice == "Aoede" && clip.duration_ms == 1250
+        assert clip.pronunciation.len() == 1 && clip.anchor.is_some() && clip.planned_ms.is_some()
+        assert clip.path != wav_path && std.sys.Fs.exists(clip.path.clone())?
+        assert clip.start_ms == compute_timeline(saved).shots[1].start_ms + 150
+        let cues = visible_captions(saved)
+        assert cues.any(|c| c.text == "We keep the light." && c.start_ms == clip.start_ms && c.end_ms == clip.start_ms + 1250)
+        assert !cues.any(|c| c.text.contains("lyte") || c.text.contains("It burns."))
+        // Editing spoken words keeps the printed caption and an earlier voice take.
+        let edit_text = StoryLineEdit { text: .Some("Another spoken line.".clone()), ..StoryLineEdit {} }
+        let changed2 = story_edit_line(root, mut saved, line_id.clone(), edit_text, 4000)?
+        assert changed2
+        let .Some((bi2, li2)) = story_find_line(saved.story, line_id.clone()) else { assert false; return }
+        assert saved.story.beats[bi2].lines[li2].caption_text == "We keep the light."
+        assert saved.story.beats[bi2].lines[li2].text == "Another spoken line."
+        let clip2 = saved.audio_clips[ci].clone()
+        assert clip2.takes.len() == 1 && clip2.takes[0].path == clip.path && clip2.path.is_empty()
+        assert clip2.duration_ms > 0
+    }
+}
+
+test "offline animatic writes a separate editable timeline with measured line pauses and captions" {
+    provide { std.sys.Host } {
+        let scratch = std.r#test.TempDir.with_prefix("crimson-story-animatic-")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let root = std.path.join(real_path(scratch.path()), "ws")
+        std.sys.Fs.make_dir_all(root)?
+        let p = story_test_project(root, "Harbor Light")?
+        let (saved, _) = story_test_import(p, root, STORY_TEST_SCRIPT, "fountain")?
+        let plan = story_build_plan(saved, true, false)
+        let _ = story_apply_plan(mut saved, plan)?
+        let line0 = saved.story.beats[0].lines[0].id.clone()
+        let line1 = saved.story.beats[0].lines[1].id.clone()
+        let edit0 = StoryLineEdit { duration_ms: .Some(1250), caption_text: .Some("I see it.".clone()), ..StoryLineEdit {} }
+        let edit1 = StoryLineEdit { duration_ms: .Some(800), ..StoryLineEdit {} }
+        let _ = story_edit_line(root, mut saved, line0.clone(), edit0, 3000)?
+        let _ = story_edit_line(root, mut saved, line1.clone(), edit1, 4000)?
+        let saved = save_project(root, saved)?
+        let source_before = load_project(root, saved.id.clone())?
+        let out = story_test_cli(root, scratch.path().clone(), ["story", saved.id.clone(), "animatic", "--voices", "temp", "--score", "draft"])?
+        let summary = std.json.decode<StoryAnimatic>(out)?
+        assert summary.source_id == saved.id && summary.timeline_id != saved.id && summary.cost_cents == 0 && summary.local
+        assert summary.total_ms > 0 && summary.total_frames > 0 && summary.shots.len() == saved.shots.len()
+        assert summary.lines.len() == 2
+        let l0 = summary.lines[0].clone()
+        let l1 = summary.lines[1].clone()
+        assert l0.line_id == line0 && l0.duration_ms == 1250 && l0.start_ms < l1.start_ms
+        assert l1.duration_ms == 800 && l1.start_ms == l0.end_ms + 250
+        assert l1.start_ms == l0.start_ms + l0.duration_ms + 250
+        assert summary.captions.len() == 2 && summary.captions[0].text == "I see it."
+        assert summary.captions[0].start_ms == l0.start_ms && summary.captions[0].end_ms == l0.end_ms
+        assert summary.score_status == "placeholder" || summary.score_status == "draft_local"
+        assert summary.score_clip_id == "story-score"
+        // The source timeline is untouched.
+        let source_after = load_project(root, saved.id.clone())?
+        assert source_after == source_before
+        let target = load_project(root, summary.timeline_id.clone())?
+        let tl = compute_timeline(target)
+        assert tl.total_ms == summary.total_ms
+        let cues = visible_captions(target)
+        assert cues.len() == 2 && cues[0].text == "I see it." && cues[0].start_ms == l0.start_ms && cues[0].end_ms == l0.end_ms
+        assert target.audio_clips.any(|c| c.id == l0.audio_clip_id && c.duration_ms == 1250 && c.start_ms == l0.start_ms)
+        assert target.audio_clips.any(|c| c.id == "story-score" && c.track == "music")
+        // Running again updates the same animatic timeline instead of piling up copies.
+        let out2 = story_test_cli(root, scratch.path().clone(), ["story", saved.id.clone(), "animatic", "--voices", "existing", "--score", "none"])?
+        let summary2 = std.json.decode<StoryAnimatic>(out2)?
+        assert summary2.timeline_id == summary.timeline_id && summary2.score == "none" && summary2.score_clip_id.is_empty()
+        let target2 = load_project(root, summary2.timeline_id.clone())?
+        assert !target2.audio_clips.any(|c| c.id == "story-score") && timelines(root, saved.id.clone()).len() == 2
+        assert load_project(root, saved.id.clone())? == source_before
+    }
+}
+
+test "CLI and MCP story dispatch share import edit export plan and animatic records" {
+    provide { std.sys.Host } {
+        let scratch = std.r#test.TempDir.with_prefix("crimson-story-cli-")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let root = std.path.join(real_path(scratch.path()), "ws")
+        std.sys.Fs.make_dir_all(root)?
+        let p = story_test_project(root, "Harbor Light")?
+        let script_path = std.path.join(scratch.path(), "script.fountain")
+        std.sys.write_text(script_path.clone(), STORY_TEST_SCRIPT)?
+        let imported_raw = story_test_cli(root, scratch.path().clone(), ["story", p.id.clone(), "import", script_path.clone(), "--format", "fountain", "--json"])?
+        let imported = std.json.decode<Story>(imported_raw)?
+        assert imported.beats.len() == 3 && imported.format == "fountain" && imported.revision == 1 && imported.title == "Harbor Light"
+        let beat_id = imported.beats[0].id.clone()
+        let line_id = imported.beats[0].lines[0].id.clone()
+        let beat_raw = story_test_cli(root, scratch.path().clone(), ["story", p.id.clone(), "beat", beat_id.clone(), "--summary", "Edited from CLI", "--json"])?
+        let beat = std.json.decode<Beat>(beat_raw)?
+        assert beat.summary == "Edited from CLI" && beat.status == "revised"
+        let line_raw = story_test_cli(root, scratch.path().clone(), ["story", p.id.clone(), "line", line_id.clone(), "--caption", "Printed only", "--duration", "900", "--json"])?
+        let line = std.json.decode<DialogueLine>(line_raw)?
+        assert line.caption_text == "Printed only" && line.duration_ms == 900
+        let after = load_project(root, p.id.clone())?
+        assert after.story.revision == 3
+        let exported = story_test_cli(root, scratch.path().clone(), ["story", p.id.clone(), "export", "--format", "fountain"])?
+        assert exported.contains("Title: Harbor Light") && exported.contains("<!-- id:${beat_id} -->") && exported.contains("Edited from CLI")
+        let plan_raw = story_test_cli(root, scratch.path().clone(), ["story", p.id.clone(), "plan", "--local", "--review"])?
+        let plan = std.json.decode<StoryPlan>(plan_raw)?
+        assert plan.local && plan.cost_cents == 0 && plan.shots.len() == 3 && plan.review
+        let plan_file = std.path.join(scratch.path(), "board.json")
+        std.sys.write_text(plan_file.clone(), plan_raw)?
+        let applied_raw = story_test_cli(root, scratch.path().clone(), ["story", p.id.clone(), "apply", plan_file])?
+        let applied = std.json.decode<StoryApplyResult>(applied_raw)?
+        assert applied.created_shots.len() == 3 && applied.cost_cents == 0
+        let saved = load_project(root, p.id.clone())?
+        assert saved.shots.len() == 3 && saved.shots[0].beat_id == beat_id
+        // MCP returns the same records.
+        let schemas = story_tool_schemas()
+        assert schemas.len() == 1 && schemas[0].contains("crimson_story") && schemas[0].contains("animatic") && schemas[0].contains("regenerate")
+        let args_beats = std.json.Value.parse(std.json.encode(StoryTestArgs { project_id: p.id.clone(), action: "beats".clone() }))?
+        let mcp_beats_opt = story_mcp(root, scratch.path().clone(), "crimson_story", args_beats)?
+        let .Some(mcp_beats) = mcp_beats_opt else { assert false; return }
+        let beats_back = std.json.decode<Vec<Beat>>(mcp_beats)?
+        assert beats_back.len() == 3 && beats_back[0].summary == "Edited from CLI"
+        let args_plan = std.json.Value.parse("{\"project_id\":\"${p.id}\",\"action\":\"plan\",\"local\":true}")?
+        let mcp_plan_opt = story_mcp(root, scratch.path().clone(), "crimson_story", args_plan)?
+        let .Some(mcp_plan) = mcp_plan_opt else { assert false; return }
+        let plan_back = std.json.decode<StoryPlan>(mcp_plan)?
+        assert plan_back.local && plan_back.shots.is_empty()
+        let args_anim = std.json.Value.parse("{\"project_id\":\"${p.id}\",\"action\":\"animatic\",\"voices\":\"temp\",\"score\":\"none\"}")?
+        let mcp_anim_opt = story_mcp(root, scratch.path().clone(), "crimson_story", args_anim)?
+        let .Some(mcp_anim) = mcp_anim_opt else { assert false; return }
+        let anim = std.json.decode<StoryAnimatic>(mcp_anim)?
+        assert anim.source_id == p.id && anim.timeline_id != p.id && anim.total_ms > 0 && anim.score == "none"
+        let args_other = std.json.Value.parse("{\"project_id\":\"${p.id}\",\"action\":\"beats\"}")?
+        let other = story_mcp(root, scratch.path().clone(), "crimson_other", args_other)?
+        assert other.is_none()
+    }
+}
+
+@derive(std.Json)
+priv struct StoryTestArgs {
+    pub project_id: str = "",
+    pub action: str = "",
+}

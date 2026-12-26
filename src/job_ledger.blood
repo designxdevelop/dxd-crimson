@@ -1,0 +1,1164 @@
+namespace dxd_crimson
+
+// 1.5 unified job ledger: persistent records, event logs, pause/resume/retry.
+
+@derive(std.Json, std.Eq)
+pub struct LedgerEvent {
+    pub at_ms: u64 = 0,
+    pub kind: str = "",
+    pub text: str = "",
+}
+
+@derive(std.Json, std.Eq)
+pub struct LedgerJob {
+    pub id: str = "",
+    pub key: str = "",
+    pub project_id: str = "",
+    pub kind: str = "",
+    pub target: str = "",
+    pub state: str = "queued",
+    pub inputs: str = "",
+    pub steps_done: u64 = 0,
+    pub steps_total: u64 = 0,
+    pub cost_cents: u64 = 0,
+    pub spent_cents: u64 = 0,
+    pub reserved_cents: u64 = 0,
+    pub events: Vec<LedgerEvent> = [],
+    pub error: str = "",
+    pub result: str = "",
+    pub webhook: str = "",
+    pub created_ms: u64 = 0,
+    pub updated_ms: u64 = 0,
+    pub input_hash: str = "",
+    pub input_revision: str = "",
+    pub error_code: str = "",
+    pub error_target: str = "",
+    pub next_action: str = "",
+    pub stale: bool = false,
+    pub paused_from: str = "",
+    pub started_ms: u64 = 0,
+    pub finished_ms: u64 = 0,
+}
+
+@derive(std.Json, std.Eq)
+pub struct JobLedgerFile {
+    pub schema: u64 = 1,
+    pub project_id: str = "",
+    pub seq: u64 = 0,
+    pub jobs: Vec<LedgerJob> = [],
+}
+
+@derive(std.Json)
+priv struct JobWebhook {
+    pub id: str = "",
+    pub key: str = "",
+    pub project_id: str = "",
+    pub kind: str = "",
+    pub target: str = "",
+    pub state: str = "",
+    pub steps_done: u64 = 0,
+    pub steps_total: u64 = 0,
+    pub cost_cents: u64 = 0,
+    pub spent_cents: u64 = 0,
+    pub reserved_cents: u64 = 0,
+    pub error: str = "",
+    pub error_code: str = "",
+    pub result: str = "",
+    pub updated_ms: u64 = 0,
+}
+
+priv const JL_STATES: str = "queued running waiting_budget waiting_decision paused cancelling cancelled failed done unresolved"
+
+priv fn jl_pretty(raw: str) -> str {
+    try { std.json.format_pretty(raw)? } catch { std.json.Bad { .. } => raw.clone() }
+}
+
+priv fn jl_str(v: std.json.Value, key: str, fallback: str) -> str {
+    if v.get_view(key) is .Some(x) {
+        if x.as_str() is .Some(s) { return s.clone() }
+        if x.is_null() { return fallback.clone() }
+        return x.encode()
+    }
+    fallback.clone()
+}
+
+priv fn jl_u64(v: std.json.Value, key: str, fallback: u64) -> u64 {
+    if v.get_view(key) is .Some(x) {
+        if x.as_u64() is .Some(n) { return n }
+        if x.as_f64() is .Some(f) { return if f < 0.0 { fallback } else { std.f64.round(f).to_u64() } }
+        if x.as_str() is .Some(s) { if jl_parse_u64(s) is .Some(n) { return n } }
+    }
+    fallback
+}
+
+priv fn jl_bool(v: std.json.Value, key: str, fallback: bool) -> bool {
+    if v.get_view(key) is .Some(x) { if x.as_bool() is .Some(b) { return b } }
+    fallback
+}
+
+priv fn jl_has(v: std.json.Value, key: str) -> bool { v.get_view(key).is_some() }
+
+priv fn jl_parse_u64(s: str) -> Option<u64> {
+    let t = s.trim().clone()
+    if t.is_empty() { return .None }
+    try { .Some(std.num.parse_u64(t)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+priv fn jl_path(root: str, project_id: str) -> str fails { CrimsonError } {
+    if !is_safe_segment(project_id) { fail crimson_err("invalid_id", "project id contains invalid path characters: $project_id") }
+    let home = project_dir(root, project_id)?
+    std.path.join(home, "jobs.json")
+}
+
+pub fn load_job_ledger(root: str, project_id: str) -> JobLedgerFile needs { std.sys.Fs } fails { CrimsonError } {
+    let path = jl_path(root, project_id)?
+    if !(std.sys.Fs.exists(path.clone()) ?? false) {
+        return JobLedgerFile { schema: 1, project_id: project_id.clone() }
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail crimson_err("fs_error", "Could not read the job ledger for '$project_id'."),
+        std.Malformed { .. } => fail crimson_err("ledger_corrupt", "The job ledger for '$project_id' is not UTF-8."),
+    }
+    let file = try {
+        std.json.decode<JobLedgerFile>(text)?
+    } catch {
+        std.json.Bad { .. } => fail crimson_err("ledger_corrupt", "The job ledger for '$project_id' is damaged."),
+    }
+    if !file.project_id.is_empty() && file.project_id != project_id {
+        fail crimson_err("ledger_project_mismatch", "The job ledger belongs to '${file.project_id}', not '$project_id'.")
+    }
+    let out = file.clone()
+    out.project_id = project_id.clone()
+    out
+}
+
+pub fn save_job_ledger(root: str, project_id: str, ledger: JobLedgerFile) needs { std.sys.Fs } fails { CrimsonError } {
+    let path = jl_path(root, project_id)?
+    let home = std.path.join(std.path.parent(path.clone()) ?? "", "")
+    if home.is_empty() == false && !(std.sys.Fs.exists(home.clone()) ?? false) {
+        try { std.sys.Fs.make_dir_all(home)? } catch { e => fail crimson_err("fs_error", "Could not create the project folder for jobs: $e") }
+    }
+    let write = ledger.clone()
+    write.project_id = project_id.clone()
+    write.schema = 1
+    let pretty = jl_pretty(std.json.encode(write))
+    try {
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(pretty))?
+    } catch {
+        e => fail crimson_err("fs_error", "Could not save the job ledger for '$project_id': $e"),
+    }
+}
+
+priv fn jl_find(ledger: JobLedgerFile, id_or_key: str) -> Option<u64> {
+    for i in 0..ledger.jobs.len() {
+        if ledger.jobs[i].id == id_or_key { return .Some(i) }
+    }
+    if !id_or_key.is_empty() {
+        for i in 0..ledger.jobs.len() {
+            if !ledger.jobs[i].key.is_empty() && ledger.jobs[i].key == id_or_key { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn jl_event(mut job: LedgerJob, kind: str, text: str, at: u64) {
+    job.events.push(LedgerEvent { at_ms: at, kind: kind.clone(), text: text.clone() })
+    job.updated_ms = at
+}
+
+priv fn jl_state_valid(s: str) -> bool { JL_STATES.split(" ").contains(s.clone()) }
+
+priv fn jl_can_transition(from: str, to: str) -> bool {
+    if from == to { return false }
+    if from == "queued" { return JL_STATES.split(" ").contains(to.clone()) }
+    if from == "running" { return "waiting_budget waiting_decision paused cancelling cancelled failed unresolved done".split(" ").contains(to.clone()) }
+    if from == "waiting_budget" { return "queued running waiting_decision paused cancelling cancelled failed unresolved done".split(" ").contains(to.clone()) }
+    if from == "waiting_decision" { return "queued running waiting_budget paused cancelling cancelled failed unresolved done".split(" ").contains(to.clone()) }
+    if from == "paused" { return "queued running waiting_budget waiting_decision cancelling cancelled failed unresolved done".split(" ").contains(to.clone()) }
+    if from == "cancelling" { return "cancelled failed unresolved done".split(" ").contains(to.clone()) }
+    if from == "failed" { return "queued running waiting_budget waiting_decision unresolved done".split(" ").contains(to.clone()) }
+    if from == "cancelled" { return "queued running waiting_budget unresolved failed done".split(" ").contains(to.clone()) }
+    if from == "unresolved" { return "queued running waiting_budget waiting_decision failed cancelled done".split(" ").contains(to.clone()) }
+    false
+}
+
+priv fn jl_validate_webhook(url: str) fails { CrimsonError } {
+    if url.is_empty() { return }
+    if url.len() > 2048 { fail crimson_err("bad_webhook", "Webhook URLs can be up to 2048 characters.") }
+    let low = std.text.lower(url.clone())
+    if !low.starts_with("http://") && !low.starts_with("https://") {
+        fail crimson_err("bad_webhook", "Webhook URLs must use http:// or https://.")
+    }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= 32u8 || b == 127u8 { fail crimson_err("bad_webhook", "Webhook URLs cannot contain spaces or control characters.") }
+    }
+}
+
+priv fn jl_current_revision(root: str, project_id: str) -> str needs { std.sys.Fs } {
+    let p: Result<Project, CrimsonError> = try { load_project(root, project_id)? }
+    match p {
+        .Ok(proj) => project_revision(proj),
+        .Err(_) => "",
+    }
+}
+
+priv fn jl_input_revision_from(inputs: str) -> str {
+    let t = inputs.trim().clone()
+    if !t.starts_with("{") { return "" }
+    let v = try { std.json.Value.parse(t)? } catch { std.json.Bad { .. } => return "" }
+    let r = jl_str(v.clone(), "revision", "")
+    if r.is_empty() { jl_str(v, "input_revision", "") } else { r }
+}
+
+pub fn job_stale_reason(root: str, project_id: str, job: LedgerJob) -> Option<str> needs { std.sys.Fs } {
+    if !job.input_hash.is_empty() && direction_hash(job.inputs) != job.input_hash {
+        return .Some("Inputs hash changed.".clone())
+    }
+    if !job.input_revision.is_empty() {
+        let current = jl_current_revision(root, project_id)
+        if current.is_empty() { return .Some("The project revision can no longer be read.".clone()) }
+        if current != job.input_revision {
+            return .Some("Project revision changed from '${job.input_revision}' to '$current'.".clone())
+        }
+    }
+    .None
+}
+
+priv fn jl_error_fields(data: std.json.Value) -> (str, str, str, str) {
+    let text = jl_str(data, "error", "")
+    let code = jl_str(data, "code", "")
+    let target = jl_str(data, "error_target", jl_str(data, "target", ""))
+    let next = jl_str(data, "next_action", "")
+    if data.get_view("error") is .Some(ev) {
+        if ev.is_object() {
+            let obj = ev.to_owned()
+            let et = jl_str(obj.clone(), "message", jl_str(obj.clone(), "text", ""))
+            if !et.is_empty() { text = et }
+            if code.is_empty() { code = jl_str(obj.clone(), "code", "") }
+            if target.is_empty() { target = jl_str(obj.clone(), "target", "") }
+            if next.is_empty() { next = jl_str(obj.clone(), "next_action", jl_str(obj, "next", "")) }
+        }
+    }
+    if text.is_empty() { text = jl_str(data, "message", "") }
+    (text, code, target, next)
+}
+
+priv fn jl_result_value(data: std.json.Value) -> str {
+    if data.get_view("result") is .Some(v) {
+        if v.as_str() is .Some(s) { return s.clone() }
+        return v.encode()
+    }
+    ""
+}
+
+priv fn jl_paid(job: LedgerJob) -> bool { job.cost_cents > 0 || job.reserved_cents > 0 || job.spent_cents > 0 }
+
+priv fn jl_short(s: str, most: u64) -> str {
+    if s.len() <= most { return s.clone() }
+    let cut = s.floor_char_boundary(most)
+    "${s[0..cut]}…".clone()
+}
+
+priv fn jl_post_webhook(job: LedgerJob) -> (bool, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let url = job.webhook.trim().clone()
+    if url.is_empty() { return (false, "".clone()) }
+    let payload = std.json.encode(JobWebhook {
+        id: job.id.clone(), key: job.key.clone(), project_id: job.project_id.clone(), kind: job.kind.clone(), target: job.target.clone(),
+        state: job.state.clone(), steps_done: job.steps_done, steps_total: job.steps_total,
+        cost_cents: job.cost_cents, spent_cents: job.spent_cents, reserved_cents: job.reserved_cents,
+        error: jl_short(job.error.clone(), 1000), error_code: job.error_code.clone(), result: jl_short(job.result.clone(), 2000), updated_ms: job.updated_ms,
+    })
+    let null_out = if std.os.target() is .Windows { "NUL".clone() } else { "/dev/null".clone() }
+    let args: Vec<str> = [
+        "-q".clone(), "--silent".clone(), "--globoff".clone(), "--proto".clone(), "=http,https".clone(),
+        "--proto-redir".clone(), "=http,https".clone(), "--connect-timeout".clone(), "3".clone(), "--max-time".clone(), "6".clone(),
+        "-X".clone(), "POST".clone(), "-H".clone(), "Content-Type: application/json".clone(),
+        "--data-raw".clone(), payload, "--output".clone(), null_out,
+        "--write-out".clone(), "\n%{http_code}".clone(), url,
+    ]
+    let got = try { run_cmd(curl_bin(), args, "", 8)? } catch { CrimsonError { .. } => return (false, "curl could not run".clone()) }
+    let ec = exit_code_of(got.status)
+    if ec != 0 { return (false, "curl exit $ec".clone()) }
+    let lines = got.stdout.lines()
+    let last = if lines.len() > 0 { lines[lines.len() - 1].trim().clone() } else { "".clone() }
+    let http = jl_parse_u64(last) ?? 0
+    if http >= 200 && http < 300 { return (true, "HTTP $http".clone()) }
+    (false, if http > 0 { "HTTP $http".clone() } else { "no HTTP status".clone() })
+}
+
+priv fn jl_commit(root: str, project_id: str, mut ledger: JobLedgerFile, job: LedgerJob, notify: bool) -> LedgerJob needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let .Some(ix) = jl_find(ledger, job.id.clone()) else { fail crimson_err("job_not_found", "Job '${job.id}' is not in the ledger.") }
+    ledger.jobs[ix] = job.clone()
+    if notify && !job.webhook.trim().is_empty() {
+        let (ok, detail) = jl_post_webhook(job.clone())
+        let text = if ok { "Webhook delivered ($detail)." } else { "Webhook delivery failed ($detail)." }
+        let updated = ledger.jobs[ix].clone()
+        jl_event(mut updated, if ok { "webhook" } else { "webhook_failed" }, text, job.updated_ms)
+        ledger.jobs[ix] = updated
+    }
+    let out = ledger.jobs[ix].clone()
+    save_job_ledger(root, project_id, ledger)?
+    out
+}
+
+priv fn jl_mark_stale(root: str, project_id: str, mut ledger: JobLedgerFile, ix: u64, reason: str, now: u64) -> LedgerJob needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let job = ledger.jobs[ix].clone()
+    jl_event(mut job, "stale", reason.clone(), now)
+    job.state = "failed".clone()
+    job.stale = true
+    job.error = "Inputs changed: $reason".clone()
+    job.error_code = "stale_inputs".clone()
+    job.error_target = job.target.clone()
+    job.next_action = "Start a new job from the current project revision or pass force=true.".clone()
+    job.finished_ms = now
+    return jl_commit(root, project_id, mut ledger, job, true)?
+}
+
+// ---- Public operations ----------------------------------------------------------------------
+
+pub fn create_job(root: str, project_id: str, data: std.json.Value) -> LedgerJob needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    let _ = jl_path(root, project_id)?
+    let ledger = load_job_ledger(root, project_id)?
+    let key = jl_str(data, "key", "").trim().clone()
+    if !key.is_empty() {
+        for j in ledger.jobs { if j.key == key { return j.clone() } }
+    }
+    let kind = jl_str(data, "kind", "").trim().clone()
+    if kind.is_empty() { kind = "local".clone() }
+    let target = jl_str(data, "target", "").trim().clone()
+    let webhook = jl_str(data, "webhook", "").trim().clone()
+    jl_validate_webhook(webhook.clone())?
+    let state = jl_str(data, "state", "queued").trim().clone()
+    if state.is_empty() { state = "queued".clone() }
+    if !jl_state_valid(state.clone()) { fail crimson_err("bad_state", "Unknown job state '$state'.") }
+    let inputs = if data.get_view("inputs") is .Some(v) {
+        if v.as_str() is .Some(s) { s.clone() } else { v.encode() }
+    } else { "".clone() }
+    let input_rev = jl_str(data, "input_revision", jl_str(data, "revision", "")).trim().clone()
+    if input_rev.is_empty() { input_rev = jl_input_revision_from(inputs.clone()) }
+    if input_rev.is_empty() { input_rev = jl_current_revision(root, project_id) }
+    let now = now_ms()
+    ledger.seq += 1
+    let id = "job-${ledger.seq}"
+    let job = LedgerJob {
+        id: id.clone(), key: key.clone(), project_id: project_id.clone(), kind: kind.clone(), target: target.clone(),
+        state: state.clone(), inputs: inputs.clone(), steps_done: 0, steps_total: jl_u64(data, "steps_total", 0),
+        cost_cents: jl_u64(data, "cost_cents", 0), spent_cents: jl_u64(data, "spent_cents", 0), reserved_cents: jl_u64(data, "reserved_cents", 0),
+        events: [], error: "", result: jl_result_value(data), webhook: webhook.clone(),
+        created_ms: now, updated_ms: now, input_hash: direction_hash(inputs.clone()), input_revision: input_rev.clone(),
+        error_code: "", error_target: "", next_action: "", stale: false, paused_from: "", started_ms: 0, finished_ms: 0,
+    }
+    let (etext, ecode, etarget, enext) = jl_error_fields(data)
+    if !etext.is_empty() || !ecode.is_empty() { job.error = etext; job.error_code = ecode; job.error_target = etarget; job.next_action = enext }
+    if state == "running" { job.started_ms = now }
+    if state == "done" || state == "failed" || state == "cancelled" { job.finished_ms = now }
+    jl_event(mut job, "created", "Job created (${kind}${if target.is_empty() { "" } else { " · $target" }}).", now)
+    ledger.jobs.push(job.clone())
+    save_job_ledger(root, project_id, ledger)?
+    job
+}
+
+pub fn list_jobs(root: str, project_id: str) -> Vec<LedgerJob> needs { std.sys.Fs } fails { CrimsonError } {
+    let ledger = load_job_ledger(root, project_id)?
+    ledger.jobs.clone()
+}
+
+pub fn list_all_jobs(root: str) -> Vec<LedgerJob> needs { std.sys.Fs } fails { CrimsonError } {
+    let out: Vec<LedgerJob> = []
+    let rows: Vec<ProjectSummary> = try { list_projects(root)? } catch { CrimsonError { .. } => [] }
+    for row in rows {
+        let jobs: Vec<LedgerJob> = try { list_jobs(root, row.id)? } catch { CrimsonError { .. } => [] }
+        for j in jobs { out.push(j.clone()) }
+    }
+    out
+}
+
+pub fn get_job(root: str, project_id: str, id_or_key: str) -> Option<LedgerJob> needs { std.sys.Fs } fails { CrimsonError } {
+    let ledger = load_job_ledger(root, project_id)?
+    let .Some(ix) = jl_find(ledger, id_or_key) else { return .None }
+    .Some(ledger.jobs[ix].clone())
+}
+
+pub fn job_events(root: str, project_id: str, id_or_key: str) -> Vec<LedgerEvent> needs { std.sys.Fs } fails { CrimsonError } {
+    let .Some(job) = get_job(root, project_id, id_or_key)? else { fail crimson_err("job_not_found", "There is no job '$id_or_key'.") }
+    job.events.clone()
+}
+
+pub fn update_job(root: str, project_id: str, id_or_key: str, data: std.json.Value) -> LedgerJob needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let ledger = load_job_ledger(root, project_id)?
+    let .Some(ix) = jl_find(ledger, id_or_key) else { fail crimson_err("job_not_found", "There is no job '$id_or_key'.") }
+    let job = ledger.jobs[ix].clone()
+    let before_state = job.state.clone()
+    let notes: Vec<str> = []
+    if jl_has(data, "target") { job.target = jl_str(data, "target", "") }
+    if jl_has(data, "kind") { let k = jl_str(data, "kind", "").trim().clone(); if !k.is_empty() { job.kind = k; notes.push("kind".clone()) } }
+    if jl_has(data, "key") {
+        let k = jl_str(data, "key", "").trim().clone()
+        if !k.is_empty() && k != job.key {
+            for j in ledger.jobs { if j.id != job.id && j.key == k { fail crimson_err("duplicate_key", "Another job already uses key '$k'.") } }
+            job.key = k; notes.push("key".clone())
+        }
+    }
+    if jl_has(data, "inputs") {
+        let inputs = if data.get_view("inputs") is .Some(v) { if v.as_str() is .Some(s) { s.clone() } else { v.encode() } } else { "".clone() }
+        job.inputs = inputs.clone()
+        job.input_hash = direction_hash(inputs.clone())
+        notes.push("inputs".clone())
+    }
+    if jl_has(data, "revision") || jl_has(data, "input_revision") {
+        job.input_revision = jl_str(data, "input_revision", jl_str(data, "revision", "")).trim().clone()
+        notes.push("input_revision".clone())
+    } else if jl_has(data, "inputs") {
+        let rev = jl_input_revision_from(job.inputs.clone())
+        if !rev.is_empty() { job.input_revision = rev; notes.push("input_revision".clone()) }
+    }
+    if jl_has(data, "steps_total") { job.steps_total = jl_u64(data, "steps_total", job.steps_total); notes.push("steps_total".clone()) }
+    if jl_has(data, "steps_done") { job.steps_done = jl_u64(data, "steps_done", job.steps_done); notes.push("steps_done".clone()) }
+    if jl_has(data, "cost_cents") { job.cost_cents = jl_u64(data, "cost_cents", job.cost_cents); notes.push("cost_cents".clone()) }
+    if jl_has(data, "reserved_cents") { job.reserved_cents = jl_u64(data, "reserved_cents", job.reserved_cents); notes.push("reserved_cents".clone()) }
+    if jl_has(data, "spent_cents") { job.spent_cents = jl_u64(data, "spent_cents", job.spent_cents); notes.push("spent_cents".clone()) }
+    if jl_has(data, "webhook") {
+        let webhook = jl_str(data, "webhook", "").trim().clone()
+        jl_validate_webhook(webhook.clone())?
+        job.webhook = webhook; notes.push("webhook".clone())
+    }
+    if jl_has(data, "result") { job.result = jl_result_value(data); notes.push("result".clone()) }
+    if jl_has(data, "error") || jl_has(data, "code") || jl_has(data, "message") || jl_has(data, "next_action") {
+        let (etext, ecode, etarget, enext) = jl_error_fields(data)
+        if !etext.is_empty() { job.error = etext }
+        if !ecode.is_empty() { job.error_code = ecode }
+        if !etarget.is_empty() { job.error_target = etarget }
+        if !enext.is_empty() { job.next_action = enext }
+        notes.push("error".clone())
+    }
+    let now = now_ms()
+    let state_changed = false
+    if jl_has(data, "state") {
+        let next = jl_str(data, "state", "").trim().clone()
+        if !next.is_empty() && !jl_state_valid(next.clone()) { fail crimson_err("bad_state", "Unknown job state '$next'.") }
+        if !next.is_empty() && next != job.state {
+            if !jl_can_transition(job.state.clone(), next.clone()) {
+                fail crimson_err("invalid_state", "Cannot move job '${job.id}' from '${job.state}' to '$next'.")
+            }
+            if jl_paid(job.clone()) && "unresolved failed cancelled".split(" ").contains(job.state.clone()) && "queued running".split(" ").contains(next.clone()) {
+                let ok_paid = jl_bool(data, "confirm_paid", false) || jl_bool(data, "retry_paid", false) || jl_bool(data, "paid_ok", false) || jl_bool(data, "allow_paid", false) || jl_bool(data, "force_paid", false) || jl_bool(data, "force", false)
+                if !ok_paid { fail crimson_err("retry_requires_confirmation", "Paid work cannot re-enter '$next' without confirm_paid=true or reconciliation.") }
+            }
+            job.state = next.clone()
+            state_changed = true
+            if next == "running" && job.started_ms == 0 { job.started_ms = now }
+            if next == "paused" { job.paused_from = before_state.clone() }
+            if next == "done" || next == "failed" || next == "cancelled" { job.finished_ms = now }
+        }
+    }
+    let text = {
+        let note = jl_str(data, "note", "")
+        if !note.is_empty() { note }
+        else if state_changed { "State changed to ${job.state}${if notes.is_empty() { "" } else { " (${std.text.join(notes.clone(), ", ")})" }}." }
+        else if notes.is_empty() { "Job updated." }
+        else { "Updated: ${std.text.join(notes.clone(), ", ")}." }
+    }
+    jl_event(mut job, if state_changed { "state" } else { "updated" }, text, now)
+    return jl_commit(root, project_id, mut ledger, job, true)?
+}
+
+priv fn jl_guard_fresh(root: str, project_id: str, mut ledger: JobLedgerFile, ix: u64, data: std.json.Value, now: u64) -> Option<LedgerJob> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    if jl_bool(data, "force", false) { return .None }
+    let job = ledger.jobs[ix].clone()
+    if job_stale_reason(root, project_id, job.clone()) is .Some(reason) {
+        return .Some(jl_mark_stale(root, project_id, mut ledger, ix, reason, now)?)
+    }
+    .None
+}
+
+pub fn progress_job(root: str, project_id: str, id_or_key: str, data: std.json.Value) -> LedgerJob needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let ledger = load_job_ledger(root, project_id)?
+    let .Some(ix) = jl_find(ledger, id_or_key) else { fail crimson_err("job_not_found", "There is no job '$id_or_key'.") }
+    let now = now_ms()
+    if jl_guard_fresh(root, project_id, mut ledger, ix, data.clone(), now)? is .Some(stale) { return stale }
+    let job = ledger.jobs[ix].clone()
+    let allowed = job.state == "queued" || job.state == "running"
+    if !allowed { fail crimson_err("invalid_state", "Cannot report progress for job '${job.id}' in state '${job.state}'.") }
+    if job.state == "queued" {
+        job.state = "running".clone()
+        job.started_ms = now
+        jl_event(mut job, "running", "Job started.", now)
+    }
+    if jl_has(data, "state") {
+        let next = jl_str(data, "state", "").trim().clone()
+        if !next.is_empty() && next != job.state {
+            if !jl_state_valid(next.clone()) { fail crimson_err("bad_state", "Unknown job state '$next'.") }
+            if !jl_can_transition(job.state.clone(), next.clone()) { fail crimson_err("invalid_state", "Cannot move job '${job.id}' from '${job.state}' to '$next'.") }
+            jl_event(mut job, "state", "State ${job.state} -> $next.", now)
+            job.state = next
+        }
+    }
+    if jl_has(data, "steps_total") { job.steps_total = jl_u64(data, "steps_total", job.steps_total) }
+    if jl_has(data, "steps_done") { job.steps_done = jl_u64(data, "steps_done", job.steps_done) }
+    else if jl_bool(data, "increment", false) { job.steps_done += 1 }
+    if job.steps_total > 0 && job.steps_done > job.steps_total { job.steps_done = job.steps_total }
+    let text = {
+        let t = jl_str(data, "text", jl_str(data, "message", ""))
+        if !t.is_empty() { t } else if job.steps_total > 0 { "Progress ${job.steps_done}/${job.steps_total}." } else { "Progress ${job.steps_done}." }
+    }
+    jl_event(mut job, "progress", text, now)
+    return jl_commit(root, project_id, mut ledger, job, true)?
+}
+
+pub fn job_step(root: str, project_id: str, id_or_key: str, data: std.json.Value) -> LedgerJob needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let ledger = load_job_ledger(root, project_id)?
+    let .Some(ix) = jl_find(ledger, id_or_key) else { fail crimson_err("job_not_found", "There is no job '$id_or_key'.") }
+    let now = now_ms()
+    if jl_guard_fresh(root, project_id, mut ledger, ix, data.clone(), now)? is .Some(stale) { return stale }
+    let job = ledger.jobs[ix].clone()
+    if job.state != "queued" && job.state != "running" {
+        fail crimson_err("invalid_state", "Cannot record a step for job '${job.id}' in state '${job.state}'.")
+    }
+    if job.state == "queued" {
+        job.state = "running".clone()
+        job.started_ms = now
+        jl_event(mut job, "running", "Job started.", now)
+    }
+    if jl_has(data, "steps_total") { job.steps_total = jl_u64(data, "steps_total", job.steps_total) }
+    if jl_has(data, "steps_done") { job.steps_done = jl_u64(data, "steps_done", job.steps_done) }
+    else { job.steps_done += 1 }
+    if job.steps_total > 0 && job.steps_done > job.steps_total { job.steps_done = job.steps_total }
+    if jl_has(data, "result") { job.result = jl_result_value(data) }
+    let text = {
+        let t = jl_str(data, "text", jl_str(data, "message", ""))
+        if !t.is_empty() { t } else if job.steps_total > 0 { "Step ${job.steps_done}/${job.steps_total}." } else { "Step ${job.steps_done}." }
+    }
+    jl_event(mut job, "step", text, now)
+    return jl_commit(root, project_id, mut ledger, job, true)?
+}
+
+pub fn job_event(root: str, project_id: str, id_or_key: str, data: std.json.Value) -> LedgerJob needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let ledger = load_job_ledger(root, project_id)?
+    let .Some(ix) = jl_find(ledger, id_or_key) else { fail crimson_err("job_not_found", "There is no job '$id_or_key'.") }
+    let job = ledger.jobs[ix].clone()
+    let now = now_ms()
+    let kind = {
+        let k = jl_str(data, "kind", "event").trim().clone()
+        if k.is_empty() { "event".clone() } else { k }
+    }
+    let text = jl_str(data, "text", jl_str(data, "message", jl_str(data, "note", "")))
+    jl_event(mut job, kind, text, now)
+    return jl_commit(root, project_id, mut ledger, job, false)?
+}
+
+pub fn pause_job(root: str, project_id: str, id_or_key: str, data: std.json.Value) -> LedgerJob needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let ledger = load_job_ledger(root, project_id)?
+    let .Some(ix) = jl_find(ledger, id_or_key) else { fail crimson_err("job_not_found", "There is no job '$id_or_key'.") }
+    let job = ledger.jobs[ix].clone()
+    if !"queued running waiting_budget waiting_decision".split(" ").contains(job.state.clone()) {
+        fail crimson_err("invalid_state", "Cannot pause job '${job.id}' in state '${job.state}'.")
+    }
+    let now = now_ms()
+    let text = jl_str(data, "note", jl_str(data, "text", "Job paused."))
+    job.paused_from = job.state.clone()
+    job.state = "paused".clone()
+    jl_event(mut job, "paused", text, now)
+    return jl_commit(root, project_id, mut ledger, job, true)?
+}
+
+pub fn resume_job(root: str, project_id: str, id_or_key: str, data: std.json.Value) -> LedgerJob needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let ledger = load_job_ledger(root, project_id)?
+    let .Some(ix) = jl_find(ledger, id_or_key) else { fail crimson_err("job_not_found", "There is no job '$id_or_key'.") }
+    let now = now_ms()
+    if jl_guard_fresh(root, project_id, mut ledger, ix, data.clone(), now)? is .Some(stale) { return stale }
+    let job = ledger.jobs[ix].clone()
+    if job.state != "paused" { fail crimson_err("invalid_state", "Cannot resume job '${job.id}' in state '${job.state}'.") }
+    let target = if job.paused_from == "waiting_budget" || job.paused_from == "waiting_decision" { job.paused_from.clone() } else { "running".clone() }
+    job.state = target.clone()
+    job.paused_from = "".clone()
+    if job.started_ms == 0 && target == "running" { job.started_ms = now }
+    let text = jl_str(data, "note", jl_str(data, "text", "Resumed to $target."))
+    jl_event(mut job, "resumed", text, now)
+    return jl_commit(root, project_id, mut ledger, job, true)?
+}
+
+pub fn cancel_job(root: str, project_id: str, id_or_key: str, data: std.json.Value) -> LedgerJob needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let ledger = load_job_ledger(root, project_id)?
+    let .Some(ix) = jl_find(ledger, id_or_key) else { fail crimson_err("job_not_found", "There is no job '$id_or_key'.") }
+    let job = ledger.jobs[ix].clone()
+    if "done failed cancelled".split(" ").contains(job.state.clone()) {
+        fail crimson_err("invalid_state", "Cannot cancel job '${job.id}' in state '${job.state}'.")
+    }
+    let now = now_ms()
+    let immediate = jl_bool(data, "immediate", false)
+    let note = jl_str(data, "note", jl_str(data, "text", ""))
+    if job.state == "running" && !immediate {
+        job.state = "cancelling".clone()
+        jl_event(mut job, "cancelling", if note.is_empty() { "Cancellation requested; stopping at the next checkpoint." } else { note }, now)
+    } else if job.state == "cancelling" && !immediate {
+        job.state = "cancelled".clone()
+        job.finished_ms = now
+        jl_event(mut job, "cancelled", if note.is_empty() { "Job cancelled at a checkpoint." } else { note }, now)
+    } else {
+        job.state = "cancelled".clone()
+        job.finished_ms = now
+        let held = jl_paid(job.clone()) && (job.reserved_cents > 0 || job.cost_cents > 0)
+        let text = if !note.is_empty() { note } else if held { "Job cancelled. Paid reservation stays held until reconciled." } else { "Job cancelled." }
+        jl_event(mut job, "cancelled", text, now)
+    }
+    return jl_commit(root, project_id, mut ledger, job, true)?
+}
+
+pub fn retry_job(root: str, project_id: str, id_or_key: str, data: std.json.Value) -> LedgerJob needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let ledger = load_job_ledger(root, project_id)?
+    let .Some(ix) = jl_find(ledger, id_or_key) else { fail crimson_err("job_not_found", "There is no job '$id_or_key'.") }
+    let now = now_ms()
+    if jl_bool(data, "force", false) == false {
+        if jl_guard_fresh(root, project_id, mut ledger, ix, data.clone(), now)? is .Some(stale) { return stale }
+    }
+    let job = ledger.jobs[ix].clone()
+    if !"failed cancelled unresolved waiting_budget waiting_decision".split(" ").contains(job.state.clone()) {
+        fail crimson_err("invalid_state", "Cannot retry job '${job.id}' in state '${job.state}'.")
+    }
+    let paid = jl_paid(job.clone())
+    let explicit = jl_bool(data, "confirm_paid", false) || jl_bool(data, "retry_paid", false) || jl_bool(data, "paid_ok", false) || jl_bool(data, "allow_paid", false) || jl_bool(data, "force_paid", false) || jl_bool(data, "force", false) || jl_bool(data, "confirm", false) || jl_bool(data, "explicit", false) || jl_bool(data, "approve_paid", false)
+    if paid && (job.state == "unresolved" || job.state == "failed" || job.state == "cancelled") && !explicit {
+        if jl_bool(data, "waiting_budget", false) {
+            if job.state != "waiting_budget" && !jl_can_transition(job.state.clone(), "waiting_budget".clone()) {
+                fail crimson_err("invalid_state", "Cannot move job '${job.id}' from '${job.state}' to 'waiting_budget'.")
+            }
+            job.state = "waiting_budget".clone()
+            job.error_code = "waiting_budget".clone()
+            job.error = "Paid work waits for budget rather than re-ordering.".clone()
+            job.error_target = job.target.clone()
+            job.next_action = "Reconcile the paid order or retry with confirm_paid=true.".clone()
+            jl_event(mut job, "waiting_budget", "Paid work held as waiting_budget; it will not silently re-order.", now)
+            return jl_commit(root, project_id, mut ledger, job, true)?
+        }
+        if job.state == "failed" {
+            job.state = "unresolved".clone()
+        } else if job.state == "cancelled" {
+            job.state = "unresolved".clone()
+        }
+        if job.reserved_cents == 0 && job.spent_cents == 0 && job.cost_cents > 0 { job.reserved_cents = job.cost_cents }
+        job.error_code = "paid_retry_requires_confirmation".clone()
+        job.error = "Paid work cannot silently retry; it is unresolved and the full amount is held.".clone()
+        job.error_target = job.target.clone()
+        job.next_action = "Reconcile the paid order or pass confirm_paid=true.".clone()
+        job.finished_ms = 0
+        jl_event(mut job, "retry_blocked", "Retry refused without reconciliation or explicit confirm_paid=true; job held unresolved.", now)
+        return jl_commit(root, project_id, mut ledger, job, true)?
+    }
+    job.state = "queued".clone()
+    job.paused_from = "".clone()
+    job.error = "".clone()
+    job.error_code = "".clone()
+    job.error_target = "".clone()
+    job.next_action = "".clone()
+    job.stale = false
+    job.finished_ms = 0
+    let text = if paid && explicit { "Paid work retried with explicit confirmation; completed steps stay done." } else { "Job queued for retry; completed steps stay done." }
+    jl_event(mut job, "retried", jl_str(data, "note", text), now)
+    return jl_commit(root, project_id, mut ledger, job, true)?
+}
+
+pub fn finish_job(root: str, project_id: str, id_or_key: str, data: std.json.Value) -> LedgerJob needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let ledger = load_job_ledger(root, project_id)?
+    let .Some(ix) = jl_find(ledger, id_or_key) else { fail crimson_err("job_not_found", "There is no job '$id_or_key'.") }
+    let now = now_ms()
+    if jl_guard_fresh(root, project_id, mut ledger, ix, data.clone(), now)? is .Some(stale) { return stale }
+    let job = ledger.jobs[ix].clone()
+    if !"queued running waiting_budget waiting_decision paused".split(" ").contains(job.state.clone()) || !jl_can_transition(job.state.clone(), "done".clone()) {
+        fail crimson_err("invalid_state", "Cannot finish job '${job.id}' from state '${job.state}'.")
+    }
+    job.state = "done".clone()
+    if jl_has(data, "result") { job.result = jl_result_value(data) }
+    if jl_has(data, "spent_cents") { job.spent_cents = jl_u64(data, "spent_cents", job.spent_cents) }
+    if jl_has(data, "reserved_cents") { job.reserved_cents = jl_u64(data, "reserved_cents", job.reserved_cents) }
+    if job.steps_total > 0 && jl_bool(data, "complete_steps", true) { job.steps_done = job.steps_total }
+    job.error = "".clone()
+    job.error_code = "".clone()
+    job.error_target = "".clone()
+    job.next_action = "".clone()
+    job.finished_ms = now
+    jl_event(mut job, "done", jl_str(data, "note", jl_str(data, "text", "Job finished.")), now)
+    return jl_commit(root, project_id, mut ledger, job, true)?
+}
+
+pub fn fail_job(root: str, project_id: str, id_or_key: str, data: std.json.Value) -> LedgerJob needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let ledger = load_job_ledger(root, project_id)?
+    let .Some(ix) = jl_find(ledger, id_or_key) else { fail crimson_err("job_not_found", "There is no job '$id_or_key'.") }
+    let job = ledger.jobs[ix].clone()
+    if "done cancelled".split(" ").contains(job.state.clone()) {
+        fail crimson_err("invalid_state", "Cannot fail job '${job.id}' from state '${job.state}'.")
+    }
+    let now = now_ms()
+    let paid = jl_paid(job.clone())
+    let (etext, ecode, etarget, enext) = jl_error_fields(data)
+    let target_state = if paid && !jl_bool(data, "confirmed_unbilled", false) && !jl_bool(data, "known_unbilled", false) { "unresolved".clone() } else { "failed".clone() }
+    let explicit_state = jl_str(data, "state", "").trim().clone()
+    if explicit_state == "failed" || explicit_state == "unresolved" { target_state = explicit_state }
+    if target_state != job.state {
+        if !jl_can_transition(job.state.clone(), target_state.clone()) {
+            fail crimson_err("invalid_state", "Cannot move job '${job.id}' from '${job.state}' to '$target_state'.")
+        }
+    }
+    job.state = target_state.clone()
+    job.stale = false
+    job.error = if etext.is_empty() { if target_state == "unresolved" { "Paid work failed; outcome is unresolved." } else { "Job failed." } } else { etext }
+    job.error_code = if ecode.is_empty() { if target_state == "unresolved" { "unresolved".clone() } else { "failed".clone() } } else { ecode }
+    job.error_target = if etarget.is_empty() { job.target.clone() } else { etarget }
+    if target_state == "unresolved" {
+        job.next_action = if enext.is_empty() { "Reconcile the paid order before retrying.".clone() } else { enext }
+        if job.cost_cents > 0 && job.reserved_cents == 0 && job.spent_cents == 0 { job.reserved_cents = job.cost_cents }
+        job.finished_ms = 0
+        jl_event(mut job, "unresolved", job.error.clone(), now)
+    } else {
+        job.next_action = enext
+        if jl_bool(data, "confirmed_unbilled", false) || jl_bool(data, "known_unbilled", false) { job.reserved_cents = 0 }
+        job.finished_ms = now
+        jl_event(mut job, "failed", job.error.clone(), now)
+    }
+    return jl_commit(root, project_id, mut ledger, job, true)?
+}
+
+pub fn unresolved_job(root: str, project_id: str, id_or_key: str, data: std.json.Value) -> LedgerJob needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let ledger = load_job_ledger(root, project_id)?
+    let .Some(ix) = jl_find(ledger, id_or_key) else { fail crimson_err("job_not_found", "There is no job '$id_or_key'.") }
+    let job = ledger.jobs[ix].clone()
+    if job.state == "done" || job.state == "cancelled" {
+        fail crimson_err("invalid_state", "Cannot mark job '${job.id}' unresolved from state '${job.state}'.")
+    }
+    let now = now_ms()
+    if job.state != "unresolved" && !jl_can_transition(job.state.clone(), "unresolved".clone()) {
+        fail crimson_err("invalid_state", "Cannot move job '${job.id}' from '${job.state}' to 'unresolved'.")
+    }
+    let (etext, ecode, etarget, enext) = jl_error_fields(data)
+    job.state = "unresolved".clone()
+    job.error = if etext.is_empty() { "Outcome is unresolved. Reconcile before retrying." } else { etext }
+    job.error_code = if ecode.is_empty() { "unresolved".clone() } else { ecode }
+    job.error_target = if etarget.is_empty() { job.target.clone() } else { etarget }
+    job.next_action = if enext.is_empty() { "Reconcile the paid order before retrying.".clone() } else { enext }
+    if job.cost_cents > 0 && job.reserved_cents == 0 && job.spent_cents == 0 { job.reserved_cents = job.cost_cents }
+    job.finished_ms = 0
+    jl_event(mut job, "unresolved", jl_str(data, "note", job.error.clone()), now)
+    return jl_commit(root, project_id, mut ledger, job, true)?
+}
+
+pub fn reconcile_job(root: str, project_id: str, id_or_key: str, data: std.json.Value) -> LedgerJob needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let ledger = load_job_ledger(root, project_id)?
+    let .Some(ix) = jl_find(ledger, id_or_key) else { fail crimson_err("job_not_found", "There is no job '$id_or_key'.") }
+    let now = now_ms()
+    if !jl_bool(data, "force", false) {
+        if jl_guard_fresh(root, project_id, mut ledger, ix, data.clone(), now)? is .Some(stale) { return stale }
+    }
+    let job = ledger.jobs[ix].clone()
+    let outcome = jl_str(data, "outcome", "").trim().clone()
+    if outcome.is_empty() {
+        let text = {
+            let note = jl_str(data, "note", "")
+            if !note.is_empty() { note } else if job.state == "unresolved" && jl_paid(job.clone()) { "Inputs match; paid work remains held until an outcome is confirmed." } else { "Inputs match the current project revision." }
+        }
+        jl_event(mut job, "reconciled", text, now)
+        return jl_commit(root, project_id, mut ledger, job, true)?
+    }
+    if !"succeeded done failed_billed confirmed_unbilled failed_unbilled cancelled still_pending unresolved retry".split(" ").contains(outcome.clone()) {
+        fail crimson_err("bad_outcome", "Unknown reconcile outcome '$outcome'. Use succeeded, failed_billed, confirmed_unbilled, failed_unbilled, cancelled, still_pending or retry.")
+    }
+    let paid = jl_paid(job.clone())
+    let note = jl_str(data, "note", "")
+    if outcome == "succeeded" || outcome == "done" {
+        if job.state != "done" && !jl_can_transition(job.state.clone(), "done".clone()) {
+            fail crimson_err("invalid_state", "Cannot reconcile job '${job.id}' as done from '${job.state}'.")
+        }
+        job.state = "done".clone()
+        job.spent_cents = if jl_has(data, "actual_cents") { jl_u64(data, "actual_cents", 0) } else if job.spent_cents > 0 { job.spent_cents } else { job.cost_cents }
+        job.reserved_cents = 0
+        job.error = "".clone()
+        job.error_code = "".clone()
+        job.error_target = "".clone()
+        job.next_action = "".clone()
+        job.finished_ms = now
+        jl_event(mut job, "reconciled", if note.is_empty() { "Paid outcome reconciled as succeeded; spent ${job.spent_cents} cents." } else { note }, now)
+    } else if outcome == "failed_billed" {
+        if job.state != "failed" && !jl_can_transition(job.state.clone(), "failed".clone()) {
+            fail crimson_err("invalid_state", "Cannot reconcile job '${job.id}' as failed from '${job.state}'.")
+        }
+        job.state = "failed".clone()
+        job.spent_cents = if jl_has(data, "actual_cents") { jl_u64(data, "actual_cents", 0) } else if job.spent_cents > 0 { job.spent_cents } else { job.cost_cents }
+        job.reserved_cents = 0
+        job.error = if note.is_empty() { "Paid work failed and was billed." } else { note }
+        job.error_code = "failed_billed".clone()
+        job.next_action = "Inspect the billed outcome; retrying paid work needs confirm_paid=true.".clone()
+        job.finished_ms = now
+        jl_event(mut job, "reconciled", job.error.clone(), now)
+    } else if outcome == "confirmed_unbilled" || outcome == "failed_unbilled" {
+        let target = "failed".clone()
+        if outcome == "confirmed_unbilled" && (job.state == "cancelled" || job.state == "cancelling") { target = "cancelled".clone() }
+        if job.state != target && !jl_can_transition(job.state.clone(), target.clone()) {
+            fail crimson_err("invalid_state", "Cannot reconcile job '${job.id}' from '${job.state}' to '$target'.")
+        }
+        job.state = target.clone()
+        job.reserved_cents = 0
+        job.spent_cents = 0
+        job.error = if note.is_empty() { "Provider confirmed no charge; reservation released." } else { note }
+        job.error_code = if target == "cancelled" { "cancelled".clone() } else { "failed_unbilled".clone() }
+        job.error_target = job.target.clone()
+        job.next_action = "".clone()
+        job.finished_ms = now
+        jl_event(mut job, "reconciled", job.error.clone(), now)
+    } else if outcome == "cancelled" || outcome == "still_pending" || outcome == "unresolved" {
+        if paid {
+            if job.state != "unresolved" && !jl_can_transition(job.state.clone(), "unresolved".clone()) {
+                fail crimson_err("invalid_state", "Cannot hold job '${job.id}' unresolved from '${job.state}'.")
+            }
+            job.state = "unresolved".clone()
+            if job.reserved_cents == 0 && job.spent_cents == 0 && job.cost_cents > 0 { job.reserved_cents = job.cost_cents }
+            job.error = if note.is_empty() { "Outcome is still unresolved; paid amount remains held." } else { note }
+            job.error_code = "unresolved".clone()
+            job.error_target = job.target.clone()
+            job.next_action = "Reconcile with a confirmed outcome before retrying.".clone()
+            job.finished_ms = 0
+            jl_event(mut job, "unresolved", job.error.clone(), now)
+        } else {
+            if job.state != "cancelled" && !jl_can_transition(job.state.clone(), "cancelled".clone()) {
+                fail crimson_err("invalid_state", "Cannot reconcile job '${job.id}' as cancelled from '${job.state}'.")
+            }
+            job.state = "cancelled".clone()
+            job.error = if note.is_empty() { "Job cancelled." } else { note }
+            job.error_code = "cancelled".clone()
+            job.error_target = job.target.clone()
+            job.next_action = "".clone()
+            job.finished_ms = now
+            jl_event(mut job, "cancelled", job.error.clone(), now)
+        }
+    } else if outcome == "retry" {
+        if paid && job.state == "unresolved" && !jl_bool(data, "confirm_paid", false) {
+            job.error_code = "paid_retry_requires_confirmation".clone()
+            job.next_action = "Pass confirm_paid=true after reconciling the paid outcome.".clone()
+            jl_event(mut job, "retry_blocked", "Paid retry refused without confirm_paid=true.", now)
+        } else {
+            if job.state != "queued" && !jl_can_transition(job.state.clone(), "queued".clone()) {
+                fail crimson_err("invalid_state", "Cannot retry job '${job.id}' from '${job.state}'.")
+            }
+            job.state = "queued".clone()
+            job.error = "".clone()
+            job.error_code = "".clone()
+            job.error_target = "".clone()
+            job.next_action = "".clone()
+            job.finished_ms = 0
+            jl_event(mut job, "reconciled", "Retry promoted to queued.", now)
+        }
+    }
+    if jl_has(data, "result") { job.result = jl_result_value(data) }
+    return jl_commit(root, project_id, mut ledger, job, true)?
+}
+
+pub fn check_job_inputs(root: str, project_id: str, id_or_key: str) -> LedgerJob needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let ledger = load_job_ledger(root, project_id)?
+    let .Some(ix) = jl_find(ledger, id_or_key) else { fail crimson_err("job_not_found", "There is no job '$id_or_key'.") }
+    let job = ledger.jobs[ix].clone()
+    let now = now_ms()
+    if job_stale_reason(root, project_id, job.clone()) is .Some(reason) {
+        return jl_mark_stale(root, project_id, mut ledger, ix, reason, now)?
+    }
+    job
+}
+
+pub fn wait_job(root: str, project_id: str, id_or_key: str, timeout_ms: u64, poll_ms: u64) -> LedgerJob needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    let start = now_ms()
+    let poll = if poll_ms < 10 { 10 } else { poll_ms }
+    while true {
+        let .Some(job) = get_job(root, project_id, id_or_key.clone())? else { fail crimson_err("job_not_found", "There is no job '$id_or_key'.") }
+        if "done failed cancelled unresolved".split(" ").contains(job.state.clone()) { return job }
+        let elapsed = now_ms() - start
+        if elapsed >= timeout_ms { return job }
+        let left = timeout_ms - elapsed
+        let wait = if poll < left { poll } else { left }
+        std.sys.Clock.sleep(std.time.millis(wait.to_i64()))
+    }
+    fail crimson_err("job_not_found", "There is no job '$id_or_key'.")
+}
+
+// ---- CLI and MCP ----------------------------------------------------------------------------
+
+priv fn jl_resolve_project(root: str, project_ref: str) -> (str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    if !project_ref.trim().is_empty() { return find_video(root, project_ref)? }
+    let got: Result<(str, str), CrimsonError> = try { find_video(root, "")? }
+    match got {
+        .Ok(pair) => pair,
+        .Err(first) => {
+            let rows = list_projects(root)?
+            if rows.len() == 1 { return (root.clone(), rows[0].id.clone()) }
+            fail first
+        },
+    }
+}
+
+priv fn jl_value_flag(name: str) -> bool {
+    "--key --kind --target --inputs --revision --input-revision --state --steps-done --steps-total --cost-cents --reserved-cents --spent-cents --webhook --error --code --message --next-action --error-target --result --outcome --note --text --actual-cents --timeout-ms --poll-ms".split(" ").contains(name.clone())
+}
+
+priv fn jl_cli_data(args: [str], base: u64) -> std.json.Value {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let i: u64 = base
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--workspace" { i += 2; continue }
+        if a == "--confirm-paid" || a == "--confirm_paid" || a == "--retry-paid" { w.field_bool("confirm_paid", true); i += 1; continue }
+        if a == "--force" { w.field_bool("force", true); i += 1; continue }
+        if a == "--force-paid" { w.field_bool("force_paid", true); w.field_bool("force", true); i += 1; continue }
+        if a == "--immediate" { w.field_bool("immediate", true); i += 1; continue }
+        if a == "--waiting-budget" { w.field_bool("waiting_budget", true); i += 1; continue }
+        if a == "--confirmed-unbilled" { w.field_bool("confirmed_unbilled", true); i += 1; continue }
+        if a == "--increment" { w.field_bool("increment", true); i += 1; continue }
+        if a == "--complete-steps" { w.field_bool("complete_steps", true); i += 1; continue }
+        if a == "--unresolved" { w.field_bool("unresolved", true); i += 1; continue }
+        if a.starts_with("--") {
+            let flag = a.clone()
+            if jl_value_flag(flag.clone()) {
+                let val = if i + 1 < args.len() { args[i + 1].clone() } else { "".clone() }
+                if flag == "--key" { w.field_str("key", val) }
+                else if flag == "--kind" { w.field_str("kind", val) }
+                else if flag == "--target" { w.field_str("target", val) }
+                else if flag == "--inputs" { w.field_str("inputs", val) }
+                else if flag == "--revision" || flag == "--input-revision" { w.field_str("revision", val) }
+                else if flag == "--state" { w.field_str("state", val) }
+                else if flag == "--steps-done" { w.field_u64("steps_done", jl_parse_u64(val) ?? 0) }
+                else if flag == "--steps-total" { w.field_u64("steps_total", jl_parse_u64(val) ?? 0) }
+                else if flag == "--cost-cents" { w.field_u64("cost_cents", jl_parse_u64(val) ?? 0) }
+                else if flag == "--reserved-cents" { w.field_u64("reserved_cents", jl_parse_u64(val) ?? 0) }
+                else if flag == "--spent-cents" { w.field_u64("spent_cents", jl_parse_u64(val) ?? 0) }
+                else if flag == "--actual-cents" { w.field_u64("actual_cents", jl_parse_u64(val) ?? 0) }
+                else if flag == "--webhook" { w.field_str("webhook", val) }
+                else if flag == "--error" { w.field_str("error", val) }
+                else if flag == "--code" { w.field_str("code", val) }
+                else if flag == "--message" { w.field_str("message", val) }
+                else if flag == "--next-action" { w.field_str("next_action", val) }
+                else if flag == "--error-target" { w.field_str("error_target", val) }
+                else if flag == "--result" { w.field_str("result", val) }
+                else if flag == "--outcome" { w.field_str("outcome", val) }
+                else if flag == "--note" { w.field_str("note", val) }
+                else if flag == "--text" { w.field_str("text", val) }
+                i += 2
+                continue
+            }
+            i += 1
+            continue
+        }
+        i += 1
+    }
+    w.end_object()
+    std.json.Value.parse(w.finish()) ?? .Null
+}
+
+priv fn jl_cli_u64(args: [str], name: str, fallback: u64) -> u64 {
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == name && i + 1 < args.len() { return jl_parse_u64(args[i + 1].clone()) ?? fallback }
+        i += 1
+    }
+    fallback
+}
+
+priv fn jl_job_text(job: LedgerJob) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("${job.id}  ${job.state}  ${job.kind}${if job.target.is_empty() { "" } else { " · ${job.target}" }}  steps ${job.steps_done}/${job.steps_total}\n")
+    if !job.error.is_empty() { buf.push_str("error [${job.error_code}]: ${job.error}\n") }
+    if !job.next_action.is_empty() { buf.push_str("next: ${job.next_action}\n") }
+    for e in job.events { buf.push_str("  ${e.at_ms}  ${e.kind}  ${e.text}\n") }
+    bytes_to_str_lossy(move buf)
+}
+
+priv fn jl_list_text(jobs: Vec<LedgerJob>) -> str {
+    if jobs.is_empty() { return "No jobs yet." }
+    let lines: Vec<str> = []
+    for j in jobs { lines.push("${j.id}  ${j.state}  ${j.project_id}  ${j.kind}${if j.target.is_empty() { "" } else { " · ${j.target}" }}") }
+    std.text.join(lines, "\n")
+}
+
+pub fn jobs_cli(root: str, repo_root: str, args: [str]) -> Result<str, CrimsonError> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let _ = repo_root
+    let tokens: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--workspace" { i += 2; continue }
+        tokens.push(a)
+        i += 1
+    }
+    let base: u64 = if tokens.len() > 0 && (tokens[0] == "jobs" || tokens[0] == "job") { 1 } else { 0 }
+    let as_json = tokens.any(|t| t == "--json")
+    let all_flag = tokens.any(|t| t == "--all")
+    let follow = tokens.any(|t| t == "--follow")
+    let pos: Vec<str> = []
+    let k: u64 = base
+    while k < tokens.len() {
+        let a = tokens[k].clone()
+        if a == "--json" || a == "--follow" || a == "--all" { k += 1; continue }
+        if a.starts_with("--") {
+            if jl_value_flag(a.clone()) { k += 2; continue }
+            k += 1; continue
+        }
+        pos.push(a)
+        k += 1
+    }
+    let actions: Vec<str> = "list ls get create update progress step event events pause resume cancel retry finish fail unresolved reconcile check wait".split(" ").map(|a| a.clone())
+    let project_ref: str = ""
+    let action: str = "list".clone()
+    let rest: Vec<str> = []
+    if pos.len() >= 2 && actions.contains(pos[1].clone()) {
+        project_ref = pos[0].clone()
+        action = pos[1].clone()
+        if pos.len() > 2 { for n in 2..pos.len() { rest.push(pos[n].clone()) } }
+    } else if pos.len() >= 1 && actions.contains(pos[0].clone()) {
+        action = pos[0].clone()
+        if pos.len() > 1 { for n in 1..pos.len() { rest.push(pos[n].clone()) } }
+    } else if pos.len() >= 1 {
+        project_ref = pos[0].clone()
+        action = "list".clone()
+        if pos.len() > 1 { for n in 1..pos.len() { rest.push(pos[n].clone()) } }
+    }
+    let data = jl_cli_data(tokens, base)
+    let out = ""
+    if action == "list" || action == "ls" {
+        if all_flag || project_ref.trim().is_empty() {
+            let jobs = list_all_jobs(root)?
+            out = if as_json { jl_pretty(std.json.encode(jobs)) } else { jl_list_text(jobs) }
+        } else {
+            let (at, pid) = find_video(root, project_ref)?
+            let jobs = list_jobs(at, pid)?
+            out = if as_json { jl_pretty(std.json.encode(jobs)) } else { jl_list_text(jobs) }
+        }
+        return .Ok(out)
+    }
+    let (at, pid) = jl_resolve_project(root, project_ref)?
+    if action == "create" {
+        let job = create_job(at, pid, data)?
+        out = if as_json { jl_pretty(std.json.encode(job)) } else { jl_job_text(job) }
+        return .Ok(out)
+    }
+    let id = if rest.len() > 0 { rest[0].clone() } else { "" }
+    if id.is_empty() { fail crimson_err("usage", "Give a job ID or key for '$action'.") }
+    if action == "get" {
+        let .Some(job) = get_job(at, pid, id.clone())? else { fail crimson_err("job_not_found", "There is no job '$id'.") }
+        out = if as_json { jl_pretty(std.json.encode(job)) } else { jl_job_text(job) }
+    } else if action == "events" {
+        let events = job_events(at, pid, id.clone())?
+        if as_json { out = jl_pretty(std.json.encode(events)) } else {
+            let lines: Vec<str> = []
+            for e in events { lines.push("${e.at_ms}  ${e.kind}  ${e.text}") }
+            out = std.text.join(lines, "\n")
+        }
+    } else if action == "wait" {
+        let timeout = jl_cli_u64(tokens, "--timeout-ms", 30_000)
+        let poll = jl_cli_u64(tokens, "--poll-ms", 100)
+        let job = wait_job(at, pid, id.clone(), timeout, poll)?
+        out = if as_json { jl_pretty(std.json.encode(job)) } else { jl_job_text(job) }
+    } else {
+        let job = if action == "update" { update_job(at, pid, id.clone(), data)? }
+            else if action == "progress" { progress_job(at, pid, id.clone(), data)? }
+            else if action == "step" { job_step(at, pid, id.clone(), data)? }
+            else if action == "event" { job_event(at, pid, id.clone(), data)? }
+            else if action == "pause" { pause_job(at, pid, id.clone(), data)? }
+            else if action == "resume" { resume_job(at, pid, id.clone(), data)? }
+            else if action == "cancel" { cancel_job(at, pid, id.clone(), data)? }
+            else if action == "retry" { retry_job(at, pid, id.clone(), data)? }
+            else if action == "finish" { finish_job(at, pid, id.clone(), data)? }
+            else if action == "fail" { fail_job(at, pid, id.clone(), data)? }
+            else if action == "unresolved" { unresolved_job(at, pid, id.clone(), data)? }
+            else if action == "reconcile" { reconcile_job(at, pid, id.clone(), data)? }
+            else if action == "check" { check_job_inputs(at, pid, id.clone())? }
+            else { fail crimson_err("usage", "Unknown jobs action '$action'.") }
+        out = if as_json { jl_pretty(std.json.encode(job)) } else { jl_job_text(job) }
+    }
+    let _ = follow
+    .Ok(out)
+}
+
+pub fn jobs_tool_schemas() -> Vec<str> {
+    [
+        r#"{"name":"crimson_jobs","description":"Unified persistent background job ledger per project. create is idempotent by non-empty key and records project revision/input hash; get/list/events read; update/progress/step/event record changes and append-only events; pause/resume/cancel/retry/finish/fail/unresolved/reconcile enforce valid state transitions. A failed paid job moves to unresolved with the full amount held; retry on unresolved/failed/cancelled paid work requires confirm_paid true or waiting_budget true and never silently re-orders. If the project revision or inputs hash changes, work operations mark the job failed with error_code stale_inputs rather than rendering stale work. If webhook is an http(s) URL, state changes attempt a best-effort POST and log webhook/webhook_failed without failing the job or logging secrets in the URL.","inputSchema":{"type":"object","additionalProperties":false,"properties":{"project_id":{"type":"string"},"action":{"enum":["list","get","create","update","progress","step","event","events","pause","resume","cancel","retry","finish","fail","unresolved","reconcile","check","wait"]},"id":{"type":"string"},"key":{"type":"string"},"kind":{"type":"string"},"target":{"type":"string"},"inputs":{"type":["string","object"]},"revision":{"type":"string"},"input_revision":{"type":"string"},"state":{"type":"string"},"steps_done":{"type":"integer"},"steps_total":{"type":"integer"},"cost_cents":{"type":"integer"},"reserved_cents":{"type":"integer"},"spent_cents":{"type":"integer"},"actual_cents":{"type":"integer"},"webhook":{"type":"string"},"error":{"type":["string","object"]},"code":{"type":"string"},"message":{"type":"string"},"next_action":{"type":"string"},"result":{"type":["string","object"]},"outcome":{"type":"string"},"note":{"type":"string"},"text":{"type":"string"},"confirm_paid":{"type":"boolean"},"waiting_budget":{"type":"boolean"},"confirmed_unbilled":{"type":"boolean"},"immediate":{"type":"boolean"},"force":{"type":"boolean"},"increment":{"type":"boolean"},"complete_steps":{"type":"boolean"},"timeout_ms":{"type":"integer"},"poll_ms":{"type":"integer"},"json":{"type":"boolean"}}}}"#,
+        r#"{"name":"crimson_job_log","description":"Read the append-only event log of one job by id/key, or every job and its events in a project when id is omitted. Free read-only.","inputSchema":{"type":"object","additionalProperties":false,"properties":{"project_id":{"type":"string"},"id":{"type":"string"},"key":{"type":"string"},"json":{"type":"boolean"}}}}"#,
+    ]
+}
+
+priv fn jl_mcp_str(args: std.json.Value, key: str, fallback: str) -> str {
+    if args.get_view(key) is .Some(v) { if v.as_str() is .Some(s) { return s.clone() } }
+    fallback.clone()
+}
+
+priv fn jl_mcp_bool(args: std.json.Value, key: str, fallback: bool) -> bool {
+    if args.get_view(key) is .Some(v) { if v.as_bool() is .Some(b) { return b } }
+    fallback
+}
+
+priv fn jl_mcp_u64(args: std.json.Value, key: str, fallback: u64) -> u64 {
+    if args.get_view(key) is .Some(v) { if v.as_u64() is .Some(n) { return n } }
+    fallback
+}
+
+pub fn jobs_mcp(root: str, repo_root: str, tool: str, args: std.json.Value) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    if tool != "crimson_jobs" && tool != "crimson_job_log" { return .None }
+    let _ = repo_root
+    let project_ref = jl_mcp_str(args, "project_id", "")
+    let has_project = !project_ref.trim().is_empty()
+    if tool == "crimson_job_log" {
+        let id = jl_mcp_str(args, "id", jl_mcp_str(args, "key", ""))
+        if !has_project {
+            let jobs = list_all_jobs(root)?
+            return .Some(jl_pretty(std.json.encode(jobs)))
+        }
+        let (at, pid) = find_video(root, project_ref)?
+        if !id.trim().is_empty() {
+            let events = job_events(at, pid, id)?
+            return .Some(jl_pretty(std.json.encode(events)))
+        }
+        let jobs = list_jobs(at, pid)?
+        return .Some(jl_pretty(std.json.encode(jobs)))
+    }
+    let action = jl_mcp_str(args, "action", "").trim().clone()
+    if action.is_empty() { action = "list".clone() }
+    if action == "list" || action == "ls" {
+        let out = if !has_project {
+            let jobs = list_all_jobs(root)?
+            jl_pretty(std.json.encode(jobs))
+        } else {
+            let (at, pid) = find_video(root, project_ref)?
+            let jobs = list_jobs(at, pid)?
+            jl_pretty(std.json.encode(jobs))
+        }
+        return .Some(out)
+    }
+    if !has_project { fail crimson_err("usage", "Give project_id.") }
+    let (at, pid) = jl_resolve_project(root, project_ref)?
+    if action == "create" {
+        let job = create_job(at, pid, args)?
+        return .Some(jl_pretty(std.json.encode(job)))
+    }
+    let id = jl_mcp_str(args, "id", jl_mcp_str(args, "job_id", ""))
+    if id.trim().is_empty() && action == "get" { id = jl_mcp_str(args, "key", "") }
+    if id.trim().is_empty() { fail crimson_err("usage", "Give the job id or key.") }
+    let job = if action == "get" {
+        let .Some(found) = get_job(at, pid, id.clone())? else { fail crimson_err("job_not_found", "There is no job '$id'.") }
+        found
+    } else if action == "events" {
+        let events = job_events(at, pid, id.clone())?
+        return .Some(jl_pretty(std.json.encode(events)))
+    } else if action == "wait" {
+        wait_job(at, pid, id.clone(), jl_mcp_u64(args, "timeout_ms", 30_000), jl_mcp_u64(args, "poll_ms", 100))?
+    } else if action == "update" { update_job(at, pid, id.clone(), args)? }
+    else if action == "progress" { progress_job(at, pid, id.clone(), args)? }
+    else if action == "step" { job_step(at, pid, id.clone(), args)? }
+    else if action == "event" { job_event(at, pid, id.clone(), args)? }
+    else if action == "pause" { pause_job(at, pid, id.clone(), args)? }
+    else if action == "resume" { resume_job(at, pid, id.clone(), args)? }
+    else if action == "cancel" { cancel_job(at, pid, id.clone(), args)? }
+    else if action == "retry" { retry_job(at, pid, id.clone(), args)? }
+    else if action == "finish" { finish_job(at, pid, id.clone(), args)? }
+    else if action == "fail" { fail_job(at, pid, id.clone(), args)? }
+    else if action == "unresolved" { unresolved_job(at, pid, id.clone(), args)? }
+    else if action == "reconcile" { reconcile_job(at, pid, id.clone(), args)? }
+    else if action == "check" { check_job_inputs(at, pid, id.clone())? }
+    else { fail crimson_err("usage", "Unknown jobs action '$action'.") }
+    .Some(jl_pretty(std.json.encode(job)))
+}

@@ -79,6 +79,42 @@ The installed app keeps its workspace in `Crimson` inside Movies on Mac and Vide
 `crimson mcp` is the local stdio server that [your agent](../README.md#ask-your-agent-for-a-video) starts. It can also apply [motion data](motion.md), change model choices, export a batch and hand the timeline to DaVinci Resolve.
 
 
+## Story, plans, graphics and delivery
+
+The 1.5 workflow is available from the CLI and MCP as well as the native Workshop in the desktop app:
+
+```sh
+crimson story light import beats.md --url https://example.com/lamp --assets logo.png
+crimson story light plan --local --review > board.json
+crimson story light apply board.json
+crimson story light animatic --voices temp --score draft
+crimson edit light plan "Give beat four a close-up and cut the second line" > edit.json
+crimson edit light apply edit.json --dry-run
+crimson edit light apply edit.json --key beat4-cut
+crimson jobs light --follow
+```
+
+Story commands edit beats and lines (`story <project> beat <id>` / `story <project> line <id|add>`), regenerate only changed unapproved beats and export Fountain, plain text or JSON. `crimson edit <project> ripple|roll|slip|cut-text|replace-line|jl|marker|crossfade|auto-level ...` covers text-based edits, and `crimson transitions` manages saved fades and transitions.
+
+```sh
+crimson graphics templates
+crimson graphics preview lower-third --data '{"title":"Harbor Light"}'
+crimson graphics apply light lower-third --data '{"title":"Harbor Light"}'
+crimson continuity light check --json
+crimson continuity light shotlist
+crimson shorts light highlights --count 3
+crimson shorts light make --from 0 --aspect 9:16 --captions
+crimson checkpoint light save "Rough cut"
+crimson checkpoint light compare "Rough cut" "current"
+crimson manifest light
+crimson verify light
+crimson relink light --from /old/media --to /new/media --apply
+crimson publish light --target /Volumes/Publish
+crimson cache light stats
+```
+
+Every command prints human text by default and structured JSON with `--json`. `crimson jobs <project>` lists the persistent job ledger, while `--follow` waits for jobs to finish. Export writes `exports/<project>-manifest.json` with SHA-256 checksums, which `crimson verify <project>` checks again.
+
 ## Budget, shared rules and anchored cues
 
 The project keeps one ledger shared by the desktop editor, the CLI and MCP. Reserve known cost before a provider request, record the submission job ID, and reconcile unresolved work before retrying. Cancellation alone never refunds a reservation.

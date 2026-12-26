@@ -1,0 +1,322 @@
+namespace dxd_crimson
+
+// Tests for the 1.5 Motion graphics studio backend.
+
+priv fn gfx_test_jv(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+
+priv fn gfx_test_layer(layers: Vec<std.json.Value>, name: str) -> Option<std.json.Value> {
+    for l in layers {
+        if gfx_text(l, "name") == name { return .Some(l.clone()) }
+        if layer_kind(l) == "group" {
+            let kids = gfx_list_of(l, "layers")
+            if gfx_test_layer(kids, name) is .Some(found) { return .Some(found) }
+        }
+    }
+    .None
+}
+
+priv fn gfx_test_layer_id(layers: Vec<std.json.Value>, id: str) -> Option<std.json.Value> {
+    for l in layers {
+        if gfx_text(l, "id") == id { return .Some(l.clone()) }
+        if layer_kind(l) == "group" {
+            let kids = gfx_list_of(l, "layers")
+            if gfx_test_layer_id(kids, id) is .Some(found) { return .Some(found) }
+        }
+    }
+    .None
+}
+
+priv fn gfx_test_template(id: str) -> GraphicPreset {
+    for p in built_in_presets() { if p.id == id { return p.clone() } }
+    GraphicPreset { id: "missing", name: "missing" }
+}
+
+priv fn gfx_test_ids(layers: Vec<std.json.Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in layers {
+        out.push(gfx_text(l, "id"))
+        if layer_kind(l) == "group" {
+            let kids = gfx_test_ids(gfx_list_of(l, "layers"))
+            for k in kids { out.push(k.clone()) }
+        }
+    }
+    out
+}
+
+test "built-in graphics templates are valid native motion layers inside safe areas" {
+    let templates = built_in_presets()
+    assert templates.len() >= 8
+    for p in templates {
+        validate_graphic_layers(p.layers.clone())?
+        let prev = preview_graphic(p.clone(), p.aspect.clone(), GraphicOptions {})?
+        assert prev.inside_safe && prev.warnings.is_empty()
+        assert prev.layer_count == p.layers.len()
+        assert !prev.texts.is_empty()
+        // Every preview layer has fresh ids and provenance while still using native fields only.
+        for l in prev.layers { assert !gfx_text(l, "id").is_empty() && gfx_text(l, "preset_id") == p.id }
+    }
+    assert templates.any(|p| p.id == "title-card" && p.name == "Title card" && p.built_in)
+    assert templates.any(|p| p.id == "lower-third" && p.category == "Lower thirds")
+    assert templates.any(|p| p.id == "bar-chart")
+    assert templates.any(|p| p.id == "stat-card")
+    assert templates.any(|p| p.id == "social-frame" && p.aspect == "9:16")
+    assert templates.any(|p| p.id == "audio-pulse")
+    // Unsupported custom fields are rejected before they can reach the compositor.
+    let bad = gfx_test_jv(r##"{"foo":1}"##)
+    let layer = gfx_test_jv(r##"{"id":"x","type":"text","text":"Hi","start_ms":0,"duration_ms":1000}"##)
+    set_json(mut layer, "mystery", bad)
+    let refused = try { validate_graphic_layers([layer])?; false } catch { CrimsonError { .. } => true }
+    assert refused
+}
+
+test "lower third has a null parent rig and fresh parent references in applied layers" {
+    let lt = gfx_test_template("lower-third")
+    let rig = gfx_test_layer_id(lt.layers, "lt-rig") ?? .Null
+    assert layer_kind(rig) == "null"
+    let children = lt.layers.filter(|l| gfx_text(l, "parent") == "lt-rig")
+    assert children.len() >= 3
+    assert children.any(|l| gfx_text(l, "id") == "lt-name") && children.any(|l| gfx_text(l, "id") == "lt-accent")
+    // Every parented child follows the same rig after fresh ids are assigned.
+    let prev = preview_graphic(lt.clone(), "16:9", GraphicOptions {})?
+    assert prev.inside_safe
+    let new_rig = ""
+    for l in prev.layers { if layer_kind(l) == "null" { new_rig = gfx_text(l, "id") } }
+    assert !new_rig.is_empty()
+    let linked = prev.layers.filter(|l| gfx_text(l, "parent") == new_rig)
+    assert linked.len() >= 3
+    assert !prev.layers.any(|l| gfx_text(l, "parent") == "lt-rig")
+    // Applying at 9:16 keeps the parent rig and children inside the safe area.
+    let p916 = preview_graphic(lt.clone(), "9:16", GraphicOptions {})?
+    assert p916.inside_safe && p916.warnings.is_empty()
+    assert p916.layers.len() == prev.layers.len()
+    // The rig's lower-third group moved with the aspect ratio.
+    let rig916 = gfx_test_layer_id(p916.layers, new_rig) ?? .Null
+    assert layer_kind(rig916) == "null" && gfx_num(rig916, "y", 0.0) != gfx_num(rig, "y", 0.0)
+}
+
+test "bar chart data override sets values, bar heights, labels and hides unused slots" {
+    let chart = gfx_test_template("bar-chart")
+    let opts = GraphicOptions {}
+    opts.aspect = "16:9".clone()
+    opts.data = gfx_test_jv(r##"{"title":"Sales","subtitle":"By region","labels":["A","B","C"],"values":[10,20,30],"unit":"k"}"##)
+    let prev = preview_graphic(chart.clone(), "16:9", opts)?
+    assert prev.inside_safe && prev.warnings.is_empty()
+    assert prev.texts.contains("Sales") && prev.texts.contains("By region")
+    assert prev.texts.contains("10k") && prev.texts.contains("20k") && prev.texts.contains("30k")
+    assert prev.texts.contains("A") && prev.texts.contains("C")
+    let b1 = gfx_test_layer(prev.layers, "Bar 1") ?? .Null
+    let b3 = gfx_test_layer(prev.layers, "Bar 3") ?? .Null
+    let b4 = gfx_test_layer(prev.layers, "Bar 4") ?? .Null
+    let b5 = gfx_test_layer(prev.layers, "Bar 5") ?? .Null
+    assert layer_kind(b1) == "shape" && layer_kind(b3) == "shape"
+    assert gfx_num(b3, "height", 0.0) > gfx_num(b1, "height", 0.0) && gfx_bool(b4, "hidden", false)
+    assert gfx_bool(b5, "hidden", false)
+    let v3 = gfx_test_layer(prev.layers, "Value 3") ?? .Null
+    let l3 = gfx_test_layer(prev.layers, "Label 3") ?? .Null
+    assert gfx_text(v3, "text") == "30k" && gfx_text(l3, "text") == "C"
+    // Bar boxes do not overlap each other inside the chart group.
+    let prev2 = preview_graphic(chart, "9:16", opts)?
+    assert prev2.inside_safe
+    let x1 = gfx_num(b1, "x", 0.0)
+    let w1 = gfx_num(b1, "width", 0.0)
+    let x2 = gfx_num(gfx_test_layer(prev.layers, "Bar 2") ?? .Null, "x", 0.0)
+    assert x2 - x1 > w1
+}
+
+test "saved presets apply independently at another aspect and preserve existing layers" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let root = "/mem/gfx-presets"
+        let one = create_project(root, "", "One", "", "16:9", 30, "", "", false)?
+        let existing = gfx_test_jv(r##"{"id":"keep","type":"shape","shape":"rect","x":50,"y":50,"width":10,"height":10,"start_ms":0,"duration_ms":1000}"##)
+        one.layers.push(existing.clone())
+        let one = save_project(root, one)?
+        let opts = GraphicOptions {}
+        let made = apply_graphic(root, mut one, "lower-third", opts)?
+        assert made.len() >= 4
+        one = save_project(root, one)?
+        let saved = save_preset_from_layers(root, "My Lower Third", "Custom", "Saved from layers", "16:9", made)?
+        assert !saved.built_in && saved.id == "my-lower-third"
+        // Instance-only provenance fields are stripped from saved preset layers.
+        assert saved.layers.any(|l| l.get_view("preset_id").is_none() && l.get_view("parent").is_some())
+        let two = create_project(root, "", "Two", "", "9:16", 30, "", "", false)?
+        let two = save_project(root, two)?
+        let fresh_one = apply_graphic(root, mut one, "my-lower-third", GraphicOptions {})?
+        let fresh_two = apply_graphic(root, mut two, "my-lower-third", GraphicOptions {})?
+        two = save_project(root, two)?
+        assert fresh_one.any(|l| gfx_text(l, "preset_id") == saved.id && !gfx_text(l, "preset_revision").is_empty())
+        assert fresh_two.any(|l| gfx_text(l, "preset_source") == "library")
+        assert one.layers[0].get_view("id").is_some() && gfx_text(one.layers[0], "id") == "keep"
+        // Second application yields independent fresh ids without modifying the saved snapshot.
+        let first_ids = gfx_test_ids(fresh_one.clone())
+        let fresh_again = apply_graphic(root, mut one, "my-lower-third", GraphicOptions {})?
+        let again_ids = gfx_test_ids(fresh_again.clone())
+        assert !first_ids.any(|id| again_ids.contains(id.clone()))
+        assert gfx_text(fresh_again[0], "preset_id") == saved.id
+        // 9:16 project lays out layers for its own aspect and stays inside safe area.
+        let prev916 = preview_graphic(show_preset(root, saved.id.clone())?, "9:16", GraphicOptions {})?
+        assert prev916.inside_safe
+        // A fresh storyboard never receives saved graphics.
+        let fresh_project = create_project(root, "fresh", "Fresh", "", "16:9", 30, "", "", true)?
+        assert fresh_project.layers.is_empty() && fresh_project.shots.len() > 0
+        let fresh_empty = create_project(root, "fresh-empty", "Fresh Empty", "", "16:9", 30, "", "", false)?
+        assert fresh_empty.layers.is_empty()
+    }
+}
+
+test "editing a preset never mutates layers already applied to projects" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let root = "/mem/gfx-edit"
+        let p = create_project(root, "", "Film", "", "16:9", 30, "", "", false)?
+        let p = save_project(root, p)?
+        let opts = GraphicOptions {}
+        let layers = apply_graphic(root, mut p, "title-card", opts)?
+        p = save_project(root, p)?
+        let saved = save_preset_from_layers(root, "My Title", "Custom", "First version", "16:9", layers)?
+        let before = load_project(root, p.id)?
+        let old_rev = gfx_text(before.layers[0], "preset_revision")
+        let changes = PresetChanges { name: "My Title V2".clone(), description: "Second version".clone(), layers: .Some(gfx_test_template("title-card").layers) }
+        let updated = update_preset(root, saved.id.clone(), changes)?
+        assert updated.updated_ms > saved.updated_ms && updated.name == "My Title V2" && updated.created_ms == saved.created_ms
+        let after = load_project(root, p.id)?
+        assert std.json.encode(before.layers) == std.json.encode(after.layers)
+        let applied_again = apply_graphic(root, mut p, saved.id.clone(), GraphicOptions {})?
+        let new_rev = gfx_text(applied_again[0], "preset_revision")
+        assert !new_rev.is_empty() && new_rev != old_rev
+        // Built-in presets are read-only; deleting saved presets removes only the library entry.
+        let builtin_refused = try { let _ = update_preset(root, "title-card", PresetChanges { name: "Nope".clone() })?; false } catch { CrimsonError { .. } => true }
+        assert builtin_refused
+        assert delete_preset(root, saved.id.clone())?
+        let gone = try { let _ = show_preset(root, saved.id.clone())?; false } catch { CrimsonError { .. } => true }
+        assert gone
+    }
+}
+
+test "audio pulse template carries beat and wiggle fields and bpm override applies" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let pulse = gfx_test_template("audio-pulse")
+        assert pulse.layers.any(|l| l.get_view("beat").is_some()) && pulse.layers.any(|l| l.get_view("wiggle").is_some())
+        let root = "/mem/gfx-pulse"
+        let p = create_project(root, "", "Music", "", "16:9", 30, "", "", false)?
+        let p = save_project(root, p)?
+        let opts = GraphicOptions {}
+        opts.bpm = 90
+        let prev = preview_graphic(pulse, "16:9", opts)?
+        let ring = gfx_test_layer(prev.layers, "Pulse ring") ?? .Null
+        let core = gfx_test_layer(prev.layers, "Pulse core") ?? .Null
+        assert ring.get_view("beat").is_some()
+        if ring.get_view("beat") is .Some(bv) {
+            assert gfx_text(bv, "property") == "scale" && gfx_num(bv, "bpm", 0.0) == 90.0 && gfx_num(bv, "amount", 0.0) > 0.0
+        }
+        if core.get_view("wiggle") is .Some(wv) {
+            assert gfx_text(wv, "property") == "rotation" && gfx_num(wv, "perSecond", 0.0) > 0.0
+        } else { assert false }
+        let o2 = GraphicOptions {}
+        o2.bpm = 132
+        let made = apply_graphic(root, mut p, "audio-pulse", o2)?
+        let applied_ring = gfx_test_layer(made, "Pulse ring") ?? .Null
+        if applied_ring.get_view("beat") is .Some(bv) { assert gfx_num(bv, "bpm", 0.0) == 132.0 } else { assert false }
+    }
+}
+
+test "preset export and import round trip through JSON" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let root = "/mem/gfx-export"
+        let list: Vec<std.json.Value> = []
+        for l in gfx_list_of(gfx_test_jv(r##"{"layers":[{"id":"t","type":"text","name":"Title","text":"Portable","x":50,"y":50,"width":60,"height":14,"fontSize":8,"align":"center","color":"#ffffff","start_ms":0,"duration_ms":2500}]}"##), "layers") { list.push(l.clone()) }
+        let saved = save_preset_from_layers(root, "Portable Preset", "Custom", "Round trip", "16:9", list)?
+        let file = "$root/portable.json"
+        let exported = export_preset(root, saved.id.clone(), file.clone())?
+        assert exported.id == saved.id && std.sys.Fs.exists(file.clone())?
+        assert delete_preset(root, saved.id.clone())?
+        let imported = import_presets(root, file)?
+        assert imported.len() == 1 && imported[0].id == saved.id && imported[0].name == saved.name
+        let back = show_preset(root, saved.id.clone())?
+        assert back.aspect == saved.aspect && std.json.encode(back.layers) == std.json.encode(saved.layers)
+        // A fresh app can see it in the merged library beside built-ins.
+        let all = list_presets(root)?
+        assert all.any(|p| p.id == saved.id) && all.any(|p| p.id == "lower-third" && p.built_in)
+    }
+}
+
+test "graphics CLI and MCP dispatch use the same library and project actions" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let root = "/mem/gfx-cli"
+        let p = create_project(root, "", "Demo", "", "16:9", 30, "", "", false)?
+        let _ = save_project(root, p)?
+        let templates = graphics_cli(root, root, ["graphics", "templates"])?
+        assert templates.contains("title-card") && templates.contains("Lower third")
+        let shown = graphics_cli(root, root, ["graphics", "show", "lower-third"])?
+        assert shown.contains("\"id\":\"lower-third\"")
+        let previewed = graphics_cli(root, root, ["graphics", "preview", "lower-third", "--aspect", "9:16", "--bpm", "120", "--data", "{\"name\":\"Sam\",\"role\":\"Host\"}"])?
+        assert previewed.contains("\"inside_safe\":true") && previewed.contains("Sam") && previewed.contains("Host")
+        // Save through a layers file.
+        let layer_file = "$root/layers.json"
+        std.sys.write_text(layer_file.clone(), r##"[{"id":"cli-title","type":"text","name":"Title","text":"From CLI","x":50,"y":50,"width":60,"height":14,"fontSize":8,"align":"center","color":"#ffffff","start_ms":0,"duration_ms":2000}]"##)?
+        let saved_text = graphics_cli(root, root, ["graphics", "save", "CLI Preset", "--file", layer_file.clone(), "--category", "Custom", "--aspect", "16:9"])?
+        assert saved_text.contains("\"id\":\"cli-preset\"")
+        let listed = graphics_cli(root, root, ["graphics", "list", "--json"])?
+        assert listed.contains("cli-preset") && listed.contains("title-card")
+        let edited = graphics_cli(root, root, ["graphics", "edit", "cli-preset", "--name", "CLI Edited"])?
+        assert edited.contains("CLI Edited")
+        // Apply with aspect, duration, data and bpm. The project is saved once and reloads with layers.
+        let applied = graphics_cli(root, root, ["graphics", "apply", "demo", "title-card", "--aspect", "9:16", "--duration-ms", "3000", "--data", "{\"title\":\"Hello CLI\",\"subtitle\":\"Sub\"}", "--bpm", "110"])?
+        assert applied.contains("\"saved\":true") && applied.contains("\"aspect\":\"9:16\"")
+        let reloaded = load_project(root, "demo")?
+        assert reloaded.layers.len() == 4
+        let title = gfx_test_layer(reloaded.layers, "Title") ?? .Null
+        assert gfx_text(title, "text") == "Hello CLI" && gfx_u64v(title, "duration_ms", 0) == 3000
+        let sub = gfx_test_layer(reloaded.layers, "Subtitle") ?? .Null
+        assert gfx_text(sub, "text") == "Sub"
+        // MCP schemas and dispatch.
+        let schemas = graphics_tool_schemas()
+        assert schemas.len() >= 1 && schemas[0].contains("crimson_graphics") && schemas[0].contains("preview")
+        let json_schema = std.json.Value.parse(schemas[0]) ?? .Null
+        assert gfx_text(json_schema, "name") == "crimson_graphics"
+        let mcp_list = graphics_mcp(root, root, "crimson_graphics", gfx_test_jv(r##"{"action":"list"}"##))?
+        assert (mcp_list ?? "").contains("cli-preset")
+        let mcp_prev = graphics_mcp(root, root, "crimson_graphics_presets", gfx_test_jv(r##"{"action":"preview","preset_id":"bar-chart","aspect":"9:16","data":{"values":[5,10,15]}}"##))?
+        assert (mcp_prev ?? "").contains("\"inside_safe\":true")
+        let mcp_save = graphics_mcp(root, root, "crimson_graphics", gfx_test_jv(r##"{"action":"save","name":"MCP Preset","category":"Custom","aspect":"16:9","layers":[{"id":"mcp-title","type":"text","name":"Title","text":"From MCP","x":50,"y":50,"width":60,"height":14,"fontSize":8,"align":"center","color":"#ffffff","start_ms":0,"duration_ms":2000}]}"##))?
+        assert (mcp_save ?? "").contains("\"id\":\"mcp-preset\"")
+        let mcp_apply = graphics_mcp(root, root, "crimson_graphics", gfx_test_jv(r##"{"action":"apply","project_id":"demo","preset_id":"stat-card","aspect":"9:16","data":{"label":"Users","value":"12k","delta":"+2%","unit":""},"duration_ms":2500}"##))?
+        assert (mcp_apply ?? "").contains("\"saved\":true")
+        let after = load_project(root, "demo")?
+        assert after.layers.len() > reloaded.layers.len()
+        let label = gfx_test_layer(after.layers, "Label") ?? .Null
+        let value = gfx_test_layer(after.layers, "Value") ?? .Null
+        let delta = gfx_test_layer(after.layers, "Delta") ?? .Null
+        assert gfx_text(label, "text") == "Users" && gfx_text(value, "text") == "12k" && gfx_text(delta, "text") == "+2%"
+        let unknown = graphics_mcp(root, root, "unknown_tool", gfx_test_jv("{}"))?
+        assert unknown.is_none()
+        // Export, delete and import through CLI remain wired.
+        let exported = graphics_cli(root, root, ["graphics", "export", "mcp-preset", "$root/mcp.json"])?
+        assert exported.contains("exported")
+        let _ = graphics_cli(root, root, ["graphics", "delete", "mcp-preset"])?
+        let imported = graphics_cli(root, root, ["graphics", "import", "$root/mcp.json"])?
+        assert imported.contains("mcp-preset")
+    }
+}
+
+test "corrupt graphics library fails clearly and is not overwritten" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let root = "/mem/gfx-corrupt"
+        std.sys.Fs.make_dir_all(root.clone())?
+        let path = graphics_library_path(root.clone())
+        std.sys.write_text(path.clone(), "{this is not json")?
+        let listed: Result<Vec<GraphicPreset>, CrimsonError> = try { .Ok(list_presets(root.clone())?) } catch { e => .Err(e) }
+        let .Err(err) = listed else { assert false; return }
+        assert err.code == "corrupt_graphics" && err.message.contains("not valid JSON")
+        // Built-ins still instantiate without reading the broken saved library.
+        let prev = preview_graphic(gfx_test_template("title-card"), "16:9", GraphicOptions {})?
+        assert prev.inside_safe
+        // Saving refuses rather than replacing the unreadable file.
+        let layers = gfx_list_of(gfx_test_jv(r##"{"layers":[{"id":"a","type":"text","text":"Hi","start_ms":0,"duration_ms":1000}]}"##), "layers")
+        let save_refused = try { let _ = save_preset_from_layers(root.clone(), "Bad", "Custom", "", "16:9", layers)?; false } catch { CrimsonError { .. } => true }
+        assert save_refused
+        assert std.sys.Fs.read_text(path)? == "{this is not json"
+        // A malformed saved preset inside valid JSON is also reported, not silently dropped.
+        std.sys.write_text(path.clone(), r##"{"schema":1,"presets":[{"id":"oops","name":"Oops","category":"Custom","description":"","aspect":"16:9","layers":[{"id":"x","type":"text","text":"Hi","start_ms":0,"duration_ms":1000,"mystery":1}],"created_ms":1,"updated_ms":1,"built_in":false}]}"##)?
+        let listed2 = try { let _ = list_presets(root)?; false } catch { CrimsonError { .. } => true }
+        assert listed2
+    }
+}

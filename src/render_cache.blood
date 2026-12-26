@@ -1,0 +1,663 @@
+namespace dxd_crimson
+
+// 1.5 asset-hash render cache and resumable render accounting.
+//
+// Entries live in `<project>/cache/cache.json`; artifacts are copied into
+// `<project>/cache/artifacts/`. Every hit is checked against the stored
+// sha256 before it is returned, so a tampered or missing artifact is a miss
+// and is removed from the index. Nothing here calls a provider or renderer.
+
+@derive(std.Json, std.Eq)
+pub struct CacheEntry {
+    pub key: str = "",
+    pub kind: str = "",
+    pub target: str = "",
+    pub path: str = "",
+    pub sha256: str = "",
+    pub bytes: u64 = 0,
+    pub created_ms: u64 = 0,
+    pub last_used_ms: u64 = 0,
+    pub hits: u64 = 0,
+}
+
+@derive(std.Json)
+priv struct CacheIndex {
+    pub version: u64 = 1,
+    pub entries: Vec<CacheEntry> = [],
+}
+
+@derive(std.Json, std.Eq)
+pub struct CacheHit {
+    pub entry: CacheEntry = CacheEntry {},
+    pub path: str = "",
+    pub sha256: str = "",
+    pub bytes: u64 = 0,
+}
+
+@derive(std.Json, std.Eq)
+pub struct CacheStats {
+    pub entries: u64 = 0,
+    pub total_bytes: u64 = 0,
+    pub total_hits: u64 = 0,
+    pub kinds: Vec<str> = [],
+    pub index_path: str = "",
+}
+
+@derive(std.Json, std.Eq)
+pub struct CacheVerifyReport {
+    pub ok: bool = true,
+    pub checked: u64 = 0,
+    pub removed: u64 = 0,
+    pub missing: Vec<str> = [],
+    pub corrupted: Vec<str> = [],
+}
+
+@derive(std.Json, std.Eq)
+pub struct CacheClearReport {
+    pub removed_entries: u64 = 0,
+    pub removed_files: u64 = 0,
+    pub index_path: str = "",
+}
+
+@derive(std.Json)
+pub struct CacheTrimReport {
+    pub removed: u64 = 0,
+    pub remaining: u64 = 0,
+}
+
+@derive(std.Json)
+priv struct CacheGetResult {
+    pub hit: bool = false,
+    pub restored: bool = false,
+    pub path: str = "",
+    pub sha256: str = "",
+}
+
+pub const MAX_CACHE_ENTRIES: u64 = 200
+
+// ---- Paths and index ------------------------------------------------------------------------
+
+priv fn cache_trim_slash(path: str) -> str {
+    let s = path.clone()
+    while s.len() > 1 && s.ends_with("/") { s = s[0..s.len() - 1].clone() }
+    s
+}
+
+priv fn cache_under_dir(path: str, base: str) -> Option<str> {
+    let b = cache_trim_slash(base)
+    if b.is_empty() || path.len() <= b.len() + 1 { return .None }
+    if path.starts_with("$b/") { return .Some(path[b.len() + 1..path.len()].clone()) }
+    .None
+}
+
+priv fn cache_safe_rel_path(rel: str) -> bool {
+    if rel.is_empty() || rel.starts_with("/") || rel.starts_with("~") || rel.contains("\\") { return false }
+    if rel.contains("..") || rel.contains("\n") || rel.contains("\r") { return false }
+    for part in rel.split("/") {
+        if part.is_empty() || part == "." || part == ".." { return false }
+    }
+    true
+}
+
+priv fn cache_safe_ext(path: str) -> str {
+    let ext = std.path.extension(path) ?? ""
+    if ext.is_empty() || ext.len() > 12 { return "" }
+    for i in 0..ext.len() {
+        let b = ext.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8)
+        if !ok { return "" }
+    }
+    ext
+}
+
+priv fn hash_text(text: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text)))
+}
+
+priv fn is_file_lstat(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.lstat(path)) {
+        .Ok(info) => info.kind == .File,
+        .Err(_) => false,
+    }
+}
+
+priv fn is_dir_lstat(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.lstat(path)) {
+        .Ok(info) => info.kind == .Dir,
+        .Err(_) => false,
+    }
+}
+
+priv fn stat_len(path: str) -> u64 needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(info) => info.len,
+        .Err(_) => 0,
+    }
+}
+
+priv fn cache_paths(root: str, p: Project) -> (str, str, str) needs { std.sys.Fs } fails { CrimsonError } {
+    ensure_project_dirs(root, p.id)?
+    let base = project_dir(root, p.id)?
+    let abs = cache_trim_slash(real_path(base))
+    if abs.is_empty() { fail crimson_err("bad_cache", "Cannot resolve the project folder for the render cache.") }
+    if !is_dir_lstat(abs) { fail crimson_err("bad_cache", "The project folder for the render cache is not a real directory.") }
+    let cache = "$abs/cache"
+    let artifacts = "$cache/artifacts"
+    let index = "$cache/cache.json"
+    (cache, artifacts, index)
+}
+
+priv fn ensure_cache_dirs(root: str, p: Project) -> (str, str, str) needs { std.sys.Fs } fails { CrimsonError } {
+    let (cache, artifacts, index) = cache_paths(root, p)?
+    if (try std.sys.Fs.lstat(cache)) is .Ok(info) && info.kind != .Dir {
+        fail crimson_err("bad_cache", "The render cache folder is not a real directory.")
+    }
+    try { std.sys.Fs.make_dir_all(artifacts)? } catch { e => fail crimson_err("fs_error", "Could not create the render cache: $e") }
+    if !is_dir_lstat(cache) || !is_dir_lstat(artifacts) {
+        fail crimson_err("bad_cache", "The render cache folder is a link or not a directory.")
+    }
+    let base = cache_trim_slash(real_path(project_dir(root, p.id)?))
+    let real_cache = cache_trim_slash(real_path(cache))
+    let real_art = cache_trim_slash(real_path(artifacts))
+    if base.is_empty() || real_cache.is_empty() || real_art.is_empty() || cache_under_dir(real_cache, base).is_none() || cache_under_dir(real_art, base).is_none() {
+        fail crimson_err("bad_cache", "The render cache must stay inside the project folder.")
+    }
+    if (try std.sys.Fs.lstat(index)) is .Ok(info) && info.kind != .File {
+        fail crimson_err("bad_cache", "The render cache index must be a regular file.")
+    }
+    (cache, artifacts, index)
+}
+
+priv fn load_cache_index(root: str, p: Project) -> CacheIndex needs { std.sys.Fs } fails { CrimsonError } {
+    let (_, _, index_path) = cache_paths(root, p)?
+    if (try std.sys.Fs.lstat(index_path)) is .Ok(info) && info.kind != .File {
+        fail crimson_err("bad_cache", "The render cache index must be a regular file.")
+    }
+    let text = try {
+        std.sys.Fs.read_text(index_path)?
+    } catch {
+        std.sys.IoError { .. } => return CacheIndex {},
+        std.Malformed { .. } => return CacheIndex {},
+    }
+    let decoded: Option<CacheIndex> = try { .Some(std.json.decode<CacheIndex>(text)?) } catch { std.json.Bad { .. } => .None }
+    if decoded is .Some(index) { index } else { CacheIndex {} }
+}
+
+priv fn save_cache_index(root: str, p: Project, index: CacheIndex) needs { std.sys.Fs } fails { CrimsonError } {
+    let (_, _, index_path) = ensure_cache_dirs(root, p)?
+    let raw = std.json.encode(index)
+    let text = try { std.json.format_pretty(raw)? } catch { std.json.Bad { .. } => raw.clone() }
+    try { std.sys.Fs.write_atomic(index_path, std.bytes.of_str(text))? } catch {
+        e => fail crimson_err("fs_error", "Could not save the render cache index: $e"),
+    }
+}
+
+priv fn next_stamp(index: CacheIndex, now: u64) -> u64 {
+    let best = now
+    for e in index.entries {
+        if e.last_used_ms >= best { best = if e.last_used_ms == 18446744073709551615u64 { e.last_used_ms } else { e.last_used_ms + 1 } }
+    }
+    best
+}
+
+/// A cached artifact must be a regular file inside this project's own cache.
+priv fn cache_managed(root: str, p: Project, path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() || !is_full_path(path) { return false }
+    let paths = try { cache_paths(root, p)? } catch { CrimsonError { .. } => return false }
+    let artifacts = paths.1
+    if cache_under_dir(path, artifacts).is_none() { return false }
+    let .Some(rel) = cache_under_dir(path, artifacts) else { return false }
+    if !cache_safe_rel_path(rel) { return false }
+    if !is_file_lstat(path) { return false }
+    let real_art = cache_trim_slash(real_path(artifacts))
+    if real_art.is_empty() { return false }
+    let real_file = cache_trim_slash(real_path(path))
+    cache_under_dir(real_file, real_art).is_some()
+}
+
+priv fn delete_managed(root: str, p: Project, path: str) needs { std.sys.Fs } {
+    if !cache_managed(root, p, path) { return }
+    remove_if_exists(path)
+}
+
+priv fn entry_valid(root: str, p: Project, e: CacheEntry) -> bool needs { std.sys.Fs } {
+    if !cache_managed(root, p, e.path) { return false }
+    let info_len = stat_len(e.path)
+    if info_len != e.bytes { return false }
+    let digest = try { file_sha256_hex(e.path)? } catch { CrimsonError { .. } => return false }
+    digest == e.sha256
+}
+
+priv fn evict_to(mut entries: Vec<CacheEntry>, max: u64, mut removed_paths: Vec<str>) -> Vec<CacheEntry> {
+    while entries.len() > max {
+        let min_ix = 0u64
+        for i in 1..entries.len() {
+            if entries[i].last_used_ms < entries[min_ix].last_used_ms { min_ix = i }
+        }
+        let gone = entries[min_ix].clone()
+        let _ = entries.try_remove(min_ix)
+        if !entries.any(|e| e.path == gone.path) && !removed_paths.any(|p| p == gone.path) {
+            removed_paths.push(gone.path.clone())
+        }
+    }
+    entries.clone()
+}
+
+priv fn cached_filename(kind: str, target: str, key: str, ext: str) -> str {
+    let id = hash_text("$kind|$target|$key")
+    if ext.is_empty() { id } else { "$id.$ext" }
+}
+
+// ---- Keys -----------------------------------------------------------------------------------
+
+priv fn input_hash(path: str) -> str needs { std.sys.Fs } {
+    if path.is_empty() { return "" }
+    if !is_file_lstat(path) { return "missing" }
+    try { file_sha256_hex(path)? } catch { CrimsonError { .. } => "unreadable" }
+}
+
+/// Stable digest of a shot's recipe and the content of its input files.
+pub fn render_cache_key_shot(p: Project, s: Shot) -> str needs { std.sys.Fs } {
+    let parts: Vec<str> = []
+    parts.push("shot-cache-v1".clone())
+    parts.push(s.kind.clone())
+    parts.push(s.id.clone())
+    parts.push(s.render_key.clone())
+    parts.push(shot_render_key(p, s))
+    parts.push(input_hash(s.image_path.clone()))
+    // An imported media shot's movie is an input. A rendered shot's video_path
+    // is the output being cached, so deleting it must not change the key.
+    if s.kind == "media" { parts.push(input_hash(s.video_path.clone())) }
+    parts.push(input_hash(s.blend_path.clone()))
+    parts.push(input_hash(s.script_path.clone()))
+    parts.push(input_hash(s.after.clone()))
+    parts.push(std.json.encode(p.format))
+    parts.push(std.json.encode(p.brand))
+    "shot-${hash_text(std.text.join(parts, "|"))}"
+}
+
+/// Stable digest of an audio clip's recipe and the content of its file.
+pub fn render_cache_key_audio(c: AudioClip) -> str needs { std.sys.Fs } {
+    let parts: Vec<str> = []
+    parts.push("audio-cache-v1".clone())
+    parts.push(c.id.clone())
+    parts.push(c.track.clone())
+    parts.push(c.name.clone())
+    parts.push(audio_render_key(c))
+    parts.push(input_hash(c.path.clone()))
+    "audio-${hash_text(std.text.join(parts, "|"))}"
+}
+
+/// Key for a shot id, an audio clip id, or a generic target.
+pub fn render_cache_key(p: Project, target: str) -> str needs { std.sys.Fs } {
+    if find_shot_index(p, target) is .Some(ix) { return render_cache_key_shot(p, p.shots[ix]) }
+    for c in p.audio_clips {
+        if c.id == target { return render_cache_key_audio(c) }
+    }
+    let parts: Vec<str> = []
+    parts.push("artifact-cache-v1".clone())
+    parts.push(p.id.clone())
+    parts.push(target.clone())
+    parts.push(std.json.encode(p.format))
+    parts.push(std.json.encode(p.brand))
+    "artifact-${hash_text(std.text.join(parts, "|"))}"
+}
+
+// ---- Public cache API -----------------------------------------------------------------------
+
+pub fn cache_list(root: str, p: Project) -> Vec<CacheEntry> needs { std.sys.Fs } fails { CrimsonError } {
+    load_cache_index(root, p)?.entries
+}
+
+pub fn cache_lookup(root: str, p: Project, kind: str, target: str, key: str) -> Option<CacheHit> needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    if key.is_empty() { return .None }
+    let index = load_cache_index(root, p)?
+    let found = index.entries.find_index(|e| e.key == key && (kind.is_empty() || e.kind == kind) && (target.is_empty() || e.target == target))
+    let .Some(ix) = found else { return .None }
+    let old = index.entries[ix].clone()
+    if !entry_valid(root, p, old) {
+        let _ = index.entries.try_remove(ix)
+        delete_managed(root, p, old.path)
+        save_cache_index(root, p, index)?
+        return .None
+    }
+    let now = now_ms()
+    let stamp = next_stamp(index.clone(), now)
+    index.entries[ix].hits = index.entries[ix].hits + 1
+    index.entries[ix].last_used_ms = stamp
+    save_cache_index(root, p, index)?
+    let updated = index.entries[ix].clone()
+    .Some(CacheHit { entry: updated, path: old.path, sha256: old.sha256, bytes: old.bytes })
+}
+
+/// Copies a finished artifact into managed cache and returns its entry.
+pub fn cache_store(root: str, p: Project, kind: str, target: str, key: str, source_path: str) -> CacheEntry needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    if key.is_empty() { fail crimson_err("usage", "A cache entry needs a key.") }
+    if !is_file_lstat(source_path) { fail crimson_err("missing_file", "Cache source is missing or not a regular file: $source_path") }
+    let digest = file_sha256_hex(source_path)?
+    let bytes = stat_len(source_path)
+    let ext = cache_safe_ext(source_path)
+    let (cache, artifacts, index_path) = ensure_cache_dirs(root, p)?
+    let artifact = std.path.join(artifacts, cached_filename(kind, target, key, ext))
+    let tmp = "$artifact.part"
+    remove_if_exists(tmp)
+    errdefer remove_if_exists(tmp)
+    try { let _ = std.sys.Fs.copy_file_with(source_path, tmp, std.sys.CopyOptions {})? } catch { e => fail crimson_err("fs_error", "Could not cache ${std.path.file_name(source_path) ?? source_path}: $e") }
+    if !is_file_lstat(tmp) || stat_len(tmp) != bytes || file_sha256_hex(tmp)? != digest {
+        fail crimson_err("cache_verify_failed", "The cached copy did not match the source checksum.")
+    }
+    remove_if_exists(artifact)
+    try { std.sys.Fs.rename(tmp, artifact)? } catch { e => fail crimson_err("fs_error", "Could not place the cached artifact: $e") }
+    let index = load_cache_index(root, p)?
+    let now = now_ms()
+    let stamp = next_stamp(index.clone(), now)
+    let old_paths: Vec<str> = index.entries.filter(|e| e.key == key).map(|e| e.path.clone())
+    let entries: Vec<CacheEntry> = index.entries.filter(|e| e.key != key)
+    let entry = CacheEntry {
+        key: key.clone(), kind: kind.clone(), target: target.clone(), path: artifact.clone(),
+        sha256: digest.clone(), bytes, created_ms: now, last_used_ms: stamp, hits: 0,
+    }
+    entries.push(entry.clone())
+    let evicted: Vec<str> = []
+    let kept = evict_to(mut entries, MAX_CACHE_ENTRIES, mut evicted)
+    for path in old_paths {
+        if path != artifact && !kept.any(|e| e.path == path) && !evicted.any(|p| p == path) { evicted.push(path.clone()) }
+    }
+    for path in evicted {
+        if path != artifact { delete_managed(root, p, path) }
+    }
+    save_cache_index(root, p, CacheIndex { version: 1, entries: kept })?
+    let _ = cache
+    let _ = index_path
+    entry
+}
+
+pub fn cache_trim(root: str, p: Project, max_entries: u64) -> CacheTrimReport needs { std.sys.Fs } fails { CrimsonError } {
+    let index = load_cache_index(root, p)?
+    let original = index.entries.len()
+    let evicted: Vec<str> = []
+    let entries = index.entries.clone()
+    let kept = evict_to(mut entries, max_entries, mut evicted)
+    for path in evicted { delete_managed(root, p, path) }
+    let removed = original - kept.len()
+    if removed > 0 { save_cache_index(root, p, CacheIndex { version: 1, entries: kept })? }
+    CacheTrimReport { removed, remaining: original - removed }
+}
+
+/// Checks every entry and removes missing or corrupted ones.
+pub fn cache_verify(root: str, p: Project) -> CacheVerifyReport needs { std.sys.Fs } fails { CrimsonError } {
+    let index = load_cache_index(root, p)?
+    let report = CacheVerifyReport { checked: index.entries.len() }
+    let kept: Vec<CacheEntry> = []
+    let changed = false
+    for e in index.entries {
+        let e = e.clone()
+        let bad_missing = e.path.is_empty() || !is_file_lstat(e.path)
+        let bad_managed = !cache_managed(root, p, e.path)
+        if bad_missing || bad_managed {
+            if e.path.is_empty() || !is_file_lstat(e.path) { report.missing.push(e.path.clone()) }
+            else { report.corrupted.push(e.path.clone()) }
+            delete_managed(root, p, e.path)
+            report.removed += 1
+            changed = true
+            continue
+        }
+        let bytes = stat_len(e.path)
+        let digest = try { file_sha256_hex(e.path)? } catch { CrimsonError { .. } => "" }
+        if bytes != e.bytes || digest != e.sha256 {
+            report.corrupted.push(e.path.clone())
+            delete_managed(root, p, e.path)
+            report.removed += 1
+            changed = true
+            continue
+        }
+        kept.push(e.clone())
+    }
+    if changed { save_cache_index(root, p, CacheIndex { version: 1, entries: kept })? }
+    report.ok = report.missing.is_empty() && report.corrupted.is_empty()
+    report
+}
+
+pub fn cache_clear(root: str, p: Project) -> CacheClearReport needs { std.sys.Fs } fails { CrimsonError } {
+    let index = load_cache_index(root, p)?
+    let (cache, artifacts, index_path) = ensure_cache_dirs(root, p)?
+    let removed_entries = index.entries.len()
+    let removed_files = 0u64
+    let seen = Set.new<str>()
+    for e in index.entries {
+        if seen.insert(e.path.clone()) && is_file_lstat(e.path) && cache_managed(root, p, e.path) {
+            if (try std.sys.Fs.remove(e.path)) is .Ok(_) { removed_files += 1 }
+        }
+    }
+    // Remove any orphaned artifacts too (regular files only; never follow links).
+    for entry in std.sys.Fs.list(artifacts) ?? [] {
+        let path = std.path.join(artifacts, entry.name)
+        if entry.kind == .File && cache_managed(root, p, path) {
+            if (try std.sys.Fs.remove(path)) is .Ok(_) { removed_files += 1 }
+        }
+    }
+    save_cache_index(root, p, CacheIndex { version: 1, entries: [] })?
+    let _ = cache
+    CacheClearReport { removed_entries, removed_files, index_path }
+}
+
+pub fn cache_stats(root: str, p: Project) -> CacheStats needs { std.sys.Fs } fails { CrimsonError } {
+    let index = load_cache_index(root, p)?
+    let (_, _, index_path) = cache_paths(root, p)?
+    let stats = CacheStats { entries: index.entries.len(), index_path }
+    let kinds = Set.new<str>()
+    for e in index.entries {
+        stats.total_bytes += e.bytes
+        stats.total_hits += e.hits
+        let _ = kinds.insert(e.kind.clone())
+    }
+    let list: Vec<str> = []
+    for k in kinds.items_view() { list.push(k.clone()) }
+    list.sort()
+    stats.kinds = list
+    stats
+}
+
+// ---- Restore and pipeline helpers -----------------------------------------------------------
+
+priv fn restore_checked(root: str, p: Project, hit: CacheHit, dest: str) -> bool needs { std.sys.Fs } fails { CrimsonError } {
+    if hit.path.is_empty() || dest.is_empty() { return false }
+    if !is_full_path(dest) || dest.contains("..") || dest.contains("\\") { return false }
+    let home = cache_trim_slash(real_path(project_dir(root, p.id)?))
+    if home.is_empty() { return false }
+    if cache_under_dir(dest, home).is_none() { return false }
+    if !cache_managed(root, p, hit.path) { return false }
+    if stat_len(hit.path) != hit.bytes { return false }
+    if file_sha256_hex(hit.path)? != hit.sha256 { return false }
+    let parent = std.path.parent(dest) ?? ""
+    if parent.is_empty() { return false }
+    if !is_dir_lstat(parent) {
+        if cache_under_dir(parent, home).is_none() { return false }
+        let _ = try std.sys.Fs.make_dir_all(parent)
+    }
+    if !is_dir_lstat(parent) { return false }
+    let real_parent = cache_trim_slash(real_path(parent))
+    if cache_under_dir(real_parent, home).is_none() && real_parent != home { return false }
+    if (try std.sys.Fs.lstat(dest)) is .Ok(info) && info.kind != .File { return false }
+    let tmp = "$dest.crimson-cache-part"
+    remove_if_exists(tmp)
+    errdefer remove_if_exists(tmp)
+    try { let _ = std.sys.Fs.copy_file_with(hit.path, tmp, std.sys.CopyOptions {})? } catch { std.sys.IoError { .. } => return false }
+    if stat_len(tmp) != hit.bytes || file_sha256_hex(tmp)? != hit.sha256 {
+        remove_if_exists(tmp)
+        return false
+    }
+    remove_if_exists(dest)
+    try { std.sys.Fs.rename(tmp, dest)? } catch { std.sys.IoError { .. } => return false }
+    stat_len(dest) == hit.bytes && file_sha256_hex(dest)? == hit.sha256
+}
+
+/// Copies a verified cache artifact back to a path inside the project.
+pub fn cache_restore(root: str, p: Project, hit: CacheHit, dest: str) -> bool needs { std.sys.Fs } {
+    try { restore_checked(root, p, hit, dest)? } catch { CrimsonError { .. } => false }
+}
+
+pub fn cache_restore_entry(root: str, p: Project, kind: str, target: str, key: str, dest: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    let .Some(hit) = cache_lookup(root, p, kind, target, key)? else { return false }
+    cache_restore(root, p, hit, dest)
+}
+
+pub fn cache_put_shot(root: str, p: Project, shot_id: str) -> Option<CacheEntry> needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(ix) = find_shot_index(p, shot_id) else { return .None }
+    let s = p.shots[ix]
+    let source = if !s.video_path.is_empty() && is_file_lstat(s.video_path) { s.video_path.clone() }
+        else if !s.image_path.is_empty() && is_file_lstat(s.image_path) { s.image_path.clone() }
+        else { return .None }
+    let key = render_cache_key_shot(p, s)
+    try { .Some(cache_store(root, p, "shot", shot_id, key, source)?) } catch { CrimsonError { .. } => .None }
+}
+
+/// Restores a cached shot movie or still back to the shot's media path.
+pub fn cache_get_shot(root: str, p: Project, shot_id: str) -> Option<CacheHit> needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(ix) = find_shot_index(p, shot_id) else { return .None }
+    let s = p.shots[ix]
+    let key = render_cache_key_shot(p, s)
+    let looked: Option<CacheHit> = try { cache_lookup(root, p, "shot", shot_id, key)? } catch { CrimsonError { .. } => .None }
+    let .Some(hit) = looked else { return .None }
+    let dest = if !s.video_path.is_empty() { s.video_path.clone() } else { s.image_path.clone() }
+    if dest.is_empty() { return .Some(hit) }
+    if cache_restore(root, p, hit.clone(), dest) { return .Some(hit) }
+    if is_file_lstat(dest) && stat_len(dest) == hit.bytes {
+        let digest = try { file_sha256_hex(dest)? } catch { CrimsonError { .. } => "" }
+        if digest == hit.sha256 { return .Some(hit) }
+    }
+    .None
+}
+
+// ---- CLI and MCP ----------------------------------------------------------------------------
+
+priv fn cache_tokens(args: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--workspace" { i += 2; continue }
+        if i == 0 && (a == "crimson" || a == "cache") { i += 1; continue }
+        out.push(a.clone())
+        i += 1
+    }
+    out
+}
+
+priv fn cache_flag_val(args: [str], name: str, fallback: str) -> str {
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == name && i + 1 < args.len() { return args[i + 1].clone() }
+        i += 1
+    }
+    fallback.clone()
+}
+
+priv fn cache_get_result(hit: bool, restored: bool, path: str, sha256: str) -> str {
+    std.json.encode(CacheGetResult { hit, restored, path: path.clone(), sha256: sha256.clone() })
+}
+
+pub fn cache_cli(root: str, repo_root: str, args: [str]) -> Result<str, CrimsonError> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let _ = repo_root
+    let tokens = cache_tokens(args)
+    if tokens.len() < 2 { fail crimson_err("usage", "usage: crimson cache <project> list|stats|verify|clear|put|get ...") }
+    let project_ref = tokens[0].clone()
+    let action = tokens[1].clone()
+    let rest = tokens[2..tokens.len()]
+    let (at, id) = find_video(root, project_ref)?
+    let p = load_project(at, id)?
+    if action == "list" { return .Ok(std.json.encode(cache_list(at, p)?)) }
+    if action == "stats" { return .Ok(std.json.encode(cache_stats(at, p)?)) }
+    if action == "verify" { return .Ok(std.json.encode(cache_verify(at, p)?)) }
+    if action == "clear" { return .Ok(std.json.encode(cache_clear(at, p)?)) }
+    if action == "put" || action == "get" {
+        let positional: Vec<str> = []
+        let i: u64 = 0
+        while i < rest.len() {
+            if rest[i].starts_with("--") { i += 2; continue }
+            positional.push(rest[i].clone())
+            i += 1
+        }
+        let kind_flag = cache_flag_val(rest, "--kind", "")
+        let target_flag = cache_flag_val(rest, "--target", "")
+        let key_flag = cache_flag_val(rest, "--key", "")
+        let source_flag = cache_flag_val(rest, "--source", cache_flag_val(rest, "--file", ""))
+        let dest_flag = cache_flag_val(rest, "--dest", cache_flag_val(rest, "--out", ""))
+        if action == "put" {
+            let kind = if !kind_flag.is_empty() { kind_flag.clone() } else if positional.len() >= 4 { positional[0].clone() } else { "artifact".clone() }
+            let target0 = if !target_flag.is_empty() { target_flag.clone() } else if positional.len() >= 4 { positional[1].clone() } else { "" }
+            let key0 = if !key_flag.is_empty() { key_flag.clone() } else if positional.len() >= 4 { positional[2].clone() } else { "" }
+            let source = if !source_flag.is_empty() { source_flag.clone() } else if positional.len() >= 4 { positional[3].clone() } else if !positional.is_empty() { positional[0].clone() } else { "" }
+            if source.is_empty() { fail crimson_err("usage", "usage: crimson cache <project> put <source> [--kind K] [--target T] [--key K]") }
+            let target = if target0.is_empty() { std.path.file_name(source) ?? "artifact" } else { target0 }
+            let key = if key0.is_empty() { "artifact-${file_sha256_hex(source)?}" } else { key0 }
+            return .Ok(std.json.encode(cache_store(at, p, kind, target, key, source)?))
+        }
+        let kind = if !kind_flag.is_empty() { kind_flag.clone() } else if positional.len() >= 4 { positional[0].clone() } else { "artifact".clone() }
+        let target = if !target_flag.is_empty() { target_flag.clone() } else if positional.len() >= 4 { positional[1].clone() } else if positional.len() >= 1 { positional[0].clone() } else { "" }
+        let key = if !key_flag.is_empty() { key_flag.clone() } else if positional.len() >= 4 { positional[2].clone() } else if positional.len() >= 2 { positional[1].clone() } else { "" }
+        let dest = if !dest_flag.is_empty() { dest_flag.clone() } else if positional.len() >= 4 { positional[3].clone() } else if positional.len() >= 3 { positional[2].clone() } else { "" }
+        if key.is_empty() || dest.is_empty() { fail crimson_err("usage", "usage: crimson cache <project> get <target> <key> <dest> [--kind K]") }
+        let hit = cache_lookup(at, p, kind.clone(), target.clone(), key.clone())?
+        if hit is .Some(h) {
+            let restored = cache_restore(at, p, h.clone(), dest)
+            return .Ok(cache_get_result(true, restored, h.path.clone(), h.sha256.clone()))
+        }
+        return .Ok(cache_get_result(false, false, "", ""))
+    }
+    fail crimson_err("usage", "Cache actions are list, stats, verify, clear, put and get.")
+}
+
+pub fn cache_tool_schemas() -> Vec<str> {
+    [
+        r#"{"name":"crimson_cache","description":"Inspect or maintain the asset-hash render cache. list returns entries, stats reports entries/bytes/hits, verify removes missing or corrupted artifacts, clear removes all cached files, put stores an existing local artifact by content hash, and get restores a verified artifact into a project path. Cache hits never call a paid provider.","inputSchema":{"type":"object","additionalProperties":false,"required":["project_id"],"properties":{"project_id":{"type":"string"},"action":{"enum":["list","stats","verify","clear","put","get"],"default":"list"},"kind":{"type":"string"},"target":{"type":"string"},"key":{"type":"string"},"source":{"type":"string"},"dest":{"type":"string"},"path":{"type":"string"}}}}"#,
+    ]
+}
+
+priv fn cache_arg_str(args: std.json.Value, key: str, fallback: str) -> str {
+    if args.get_view(key) is .Some(v) {
+        if v.as_str() is .Some(s) { return s }
+    }
+    fallback.clone()
+}
+
+pub fn cache_mcp(root: str, repo_root: str, tool: str, args: std.json.Value) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    if tool != "crimson_cache" { return .None }
+    let _ = repo_root
+    let project_ref = cache_arg_str(args, "project_id", "")
+    let action0 = cache_arg_str(args, "action", "list")
+    let action = if action0.is_empty() { "list".clone() } else { action0 }
+    let (at, id) = find_video(root, project_ref)?
+    let p = load_project(at, id)?
+    let out = if action == "list" {
+        std.json.encode(cache_list(at, p)?)
+    } else if action == "stats" {
+        std.json.encode(cache_stats(at, p)?)
+    } else if action == "verify" {
+        std.json.encode(cache_verify(at, p)?)
+    } else if action == "clear" {
+        std.json.encode(cache_clear(at, p)?)
+    } else if action == "put" {
+        let source = cache_arg_str(args, "source", cache_arg_str(args, "path", ""))
+        if source.is_empty() { fail crimson_err("usage", "Give source to cache an artifact.") }
+        let kind = cache_arg_str(args, "kind", "artifact")
+        let target = cache_arg_str(args, "target", std.path.file_name(source) ?? "artifact")
+        let key0 = cache_arg_str(args, "key", "")
+        let key = if key0.is_empty() { "artifact-${file_sha256_hex(source)?}" } else { key0 }
+        std.json.encode(cache_store(at, p, kind, target, key, source)?)
+    } else if action == "get" {
+        let kind = cache_arg_str(args, "kind", "artifact")
+        let target = cache_arg_str(args, "target", "")
+        let key = cache_arg_str(args, "key", "")
+        let dest = cache_arg_str(args, "dest", "")
+        if key.is_empty() || dest.is_empty() { fail crimson_err("usage", "Give key and dest to restore a cached artifact.") }
+        let hit = cache_lookup(at, p, kind, target, key)?
+        if hit is .Some(h) {
+            let restored = cache_restore(at, p, h.clone(), dest)
+            cache_get_result(true, restored, h.path.clone(), h.sha256.clone())
+        } else { cache_get_result(false, false, "", "") }
+    } else {
+        fail crimson_err("usage", "Cache actions are list, stats, verify, clear, put and get.")
+    }
+    .Some(out)
+}

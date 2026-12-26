@@ -1,0 +1,387 @@
+namespace dxd_crimson
+
+priv fn ep_test_val(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+
+priv fn ep_test_cli(root: str, args: [str]) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let result = edit_plan_cli(root, ".", args)?
+    match result {
+        .Ok(text) => text,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn jl_test_cli(root: str, args: [str]) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let result = jobs_cli(root, ".", args)?
+    match result {
+        .Ok(text) => text,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn ep_fixture(root: str) -> Project needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    let p = Project {
+        id: "film",
+        name: "Harbor",
+        format: Format { fps: 24 },
+        shots: [
+            Shot { id: "shot-01", name: "Open", kind: "title_card", duration_ms: 2000, headline: "Open", beat_id: "beat-1" },
+            Shot { id: "shot-02", name: "Wide", kind: "title_card", duration_ms: 3000, prompt: "A harbor wide", headline: "Wide", beat_id: "beat-2" },
+            Shot { id: "shot-03", name: "Reveal", kind: "title_card", duration_ms: 2500, prompt: "The lamp", beat_id: "beat-3" },
+            Shot { id: "shot-04", name: "Lamp", kind: "title_card", duration_ms: 2000, prompt: "Close on the lamp", beat_id: "beat-4" },
+            Shot { id: "shot-05", name: "End", kind: "title_card", duration_ms: 1500, headline: "End" },
+        ],
+        audio_clips: [
+            AudioClip { id: "audio-01", track: "voice", name: "Second line", prompt: "Second line.", path: "/takes/second.wav", start_ms: 2500, duration_ms: 1200, source_ms: 1200, anchor: .Some(CueAnchor { kind: "shot_start", shot_id: "shot-03" }) },
+            AudioClip { id: "audio-02", track: "music", name: "Score", prompt: "Warm piano", start_ms: 0, duration_ms: 3000, source_ms: 3000 },
+        ],
+        layers: [ep_test_val(r#"{"id":"layer-01","type":"text","text":"Title","start_ms":0,"duration_ms":1000}"#)],
+    }
+    p.story.beats = [
+        Beat { id: "beat-1", order: 1, title: "Open", shot_ids: ["shot-01"] },
+        Beat { id: "beat-2", order: 2, title: "Setup", shot_ids: ["shot-02"], lines: [DialogueLine { id: "line-1", beat_id: "beat-2", speaker: "Rosa", text: "First line." }] },
+        Beat { id: "beat-3", order: 3, title: "Turn", shot_ids: ["shot-03"], lines: [DialogueLine { id: "line-2", beat_id: "beat-3", speaker: "Rosa", text: "Second line.", caption_text: "Second line.", audio_clip_id: "audio-01" }] },
+        Beat { id: "beat-4", order: 4, title: "Lamp", shot_ids: ["shot-04"] },
+    ]
+    save_project(root, move p)?
+}
+
+test "edit plan natural language beat close-up and cut line previews applies idempotently and undoes" {
+    provide { std.sys.Host } {
+        let scratch = "${temp_dir()}/crimson-edit-plan-basic-${std.sys.Process.pid()}-${now_ms()}"
+        std.sys.Fs.create_dir(scratch)?
+        defer { let _ = try std.sys.Fs.remove_tree(scratch) }
+        let root = "$scratch/Crimson"
+        let p = ep_fixture(root)?
+        let before_text = std.sys.Fs.read_text(project_json_path(root, "film")?)?;
+
+        let plan = plan_from_instruction(p.clone(), "Give beat four a close-up and cut the second line")?
+        assert plan.steps.len() == 2
+        assert plan.steps[0].action == "set_motion" && plan.steps[0].target == "shot-04"
+        assert plan.steps[1].action == "cut_line" && plan.steps[1].target == "line-2"
+        assert !plan.revision.is_empty() && plan.revision == project_revision(p)
+
+        let built = build_edit_plan(root, p.clone(), plan.clone())?
+        assert built.effects.shots.contains("shot-04") && built.effects.lines.contains("line-2") && built.effects.audio.contains("audio-01")
+        assert built.cost.cost_cents == 0 && built.cost.local_only && built.cost.estimate_cents == 0
+        assert built.checks.pinned_rules.is_empty() && built.checks.budget_limit_cents.is_none()
+        assert built.reversal.reversible && built.reversal.snapshot.ends_with("/versions/plans/beat4-cut.json") == false
+        assert !built.steps[0].before.is_empty() && built.steps[0].before != built.steps[0].after
+
+        let dry = apply_edit_plan(root, p.clone(), plan.clone(), "dry-key", true)?
+        assert dry.dry_run && !dry.applied && dry.effects.shots.contains("shot-04")
+        assert std.sys.Fs.read_text(project_json_path(root, "film")?)? == before_text
+        assert load_project(root, "film")?.applied_plans.is_empty()
+        assert !(std.sys.Fs.exists("${project_dir(root, "film")?}/versions/plans/dry-key.json")?)
+
+        let res = apply_edit_plan(root, p.clone(), plan.clone(), "beat4-cut", false)?
+        assert res.applied && !res.dry_run && res.key == "beat4-cut"
+        let .Some(receipt) = res.receipt.clone() else { assert false; return }
+        assert receipt.key == "beat4-cut" && receipt.steps == 2 && receipt.snapshot.ends_with("/versions/plans/beat4-cut.json")
+        assert res.after_revision == project_revision(load_project(root, "film")?)
+        let saved = load_project(root, "film")?
+        assert saved.applied_plans.len() == 1 && saved.applied_plans[0].key == "beat4-cut"
+        let shot4 = saved.shots[find_shot_index(saved, "shot-04") ?? 0]
+        assert scene_field(shot4.motion, "scale").as_u64() == .Some(140u64)
+        assert saved.story.beats[2].lines.is_empty() && find_audio_index(saved, "audio-01").is_none()
+        assert saved.shots[0].duration_ms == 2000 && saved.story.beats[0].lines.is_empty()
+
+        let after_first = load_project(root, "film")?
+        let first_file = std.sys.Fs.read_text(project_json_path(root, "film")?)?;
+        let again = apply_edit_plan(root, after_first.clone(), plan.clone(), "beat4-cut", false)?
+        assert again == res
+        assert std.sys.Fs.read_text(project_json_path(root, "film")?)? == first_file
+        assert load_project(root, "film")?.applied_plans.len() == 1
+
+        let undone = undo_edit_plan(root, load_project(root, "film")?, "beat4-cut")?
+        assert undone.undone && undone.removed_receipt
+        let restored = load_project(root, "film")?
+        assert restored.shots[find_shot_index(restored, "shot-04") ?? 0].motion.is_null()
+        assert restored.story.beats[2].lines.len() == 1 && find_audio_index(restored, "audio-01").is_some()
+        assert restored.applied_plans.is_empty()
+        assert restored.shots[0].duration_ms == 2000
+        let .Err(missing) = (try undo_edit_plan(root, load_project(root, "film")?, "beat4-cut")) else { assert false; return }
+        assert missing.code == "snapshot_not_found"
+    }
+}
+
+test "edit plan refuses stale revisions, bad steps and unsafe paths atomically" {
+    provide { std.sys.Host } {
+        let scratch = "${temp_dir()}/crimson-edit-plan-atomic-${std.sys.Process.pid()}-${now_ms()}"
+        std.sys.Fs.create_dir(scratch)?
+        defer { let _ = try std.sys.Fs.remove_tree(scratch) }
+        let root = "$scratch/Crimson"
+        let p = ep_fixture(root)?
+        let plan = plan_from_instruction(p.clone(), "trim shot-02 by 15 frames")?
+        let built = build_edit_plan(root, p.clone(), plan.clone())?
+        assert built.steps[0].action == "trim" && scene_field(built.steps[0].data, "by_frames").as_u64() == .Some(15u64)
+
+        // A stale revision is refused with affected fields and targets.
+        let changed = p.clone()
+        changed.name = "Harbor v2".clone()
+        let _ = save_project(root, move changed)?
+        let .Err(stale) = (try apply_edit_plan(root, load_project(root, "film")?, plan.clone(), "stale-key", false)) else { assert false; return }
+        assert stale.code == "stale_revision" && stale.message.contains("shot-02") && stale.message.contains("duration_ms")
+
+        let root2 = "$scratch/Crimson2"
+        let p2 = ep_fixture(root2)?
+        let before = std.sys.Fs.read_text(project_json_path(root2, "film")?)?;
+        let bad = EditPlan {
+            project_id: "film".clone(),
+            revision: project_revision(p2),
+            steps: [
+                EditPlanStep { action: "trim".clone(), target: "shot-01".clone(), milliseconds: 1000 },
+                EditPlanStep { action: "trim".clone(), target: "shot-99".clone(), milliseconds: 1000 },
+            ],
+        }
+        let .Err(atomic) = (try apply_edit_plan(root2, p2.clone(), bad, "bad-key", false)) else { assert false; return }
+        assert atomic.code == "bad_step"
+        assert std.sys.Fs.read_text(project_json_path(root2, "film")?)? == before
+        assert load_project(root2, "film")?.applied_plans.is_empty()
+        assert !(std.sys.Fs.exists("${project_dir(root2, "film")?}/versions/plans/bad-key.json")?)
+
+        let unknown = EditPlan { project_id: "film".clone(), revision: project_revision(p2), steps: [EditPlanStep { action: "teleport".clone(), target: "shot-01".clone() }] }
+        let .Err(unknown_err) = (try apply_edit_plan(root2, p2.clone(), unknown, "unknown-key", true)) else { assert false; return }
+        assert unknown_err.code == "bad_step"
+
+        let unsafe_layer = EditPlan {
+            project_id: "film".clone(),
+            revision: project_revision(p2),
+            steps: [EditPlanStep { action: "add_layer".clone(), data: ep_test_val(r#"{"type":"image","path":"../../etc/passwd"}"#) }],
+        }
+        let .Err(unsafe) = (try apply_edit_plan(root2, p2.clone(), unsafe_layer, "unsafe-key", true)) else { assert false; return }
+        assert unsafe.code == "bad_step"
+
+        let paid = EditPlan {
+            project_id: "film".clone(),
+            revision: project_revision(p2),
+            steps: [EditPlanStep { action: "add_shot".clone(), data: ep_test_val(r#"{"name":"Paid","kind":"gemini_veo","prompt":"Waves"}"#) }],
+        }
+        let .Err(paid_err) = (try apply_edit_plan(root2, p2.clone(), paid, "paid-key", true)) else { assert false; return }
+        assert paid_err.code == "bad_step"
+
+        let free = EditPlan {
+            project_id: "film".clone(),
+            revision: project_revision(p2),
+            steps: [EditPlanStep { action: "add_shot".clone(), data: ep_test_val(r#"{"name":"Card","kind":"title_card","duration_ms":1200}"#) }],
+        }
+        let free_built = build_edit_plan(root2, p2.clone(), free)?
+        assert free_built.effects.shots_added.len() == 1 && free_built.effects.shots_added[0] == "shot-06"
+        assert free_built.cost.cost_cents == 0 && free_built.cost.local_only
+    }
+}
+
+test "edit plan typed actions cover trim transition fade volume cues layers lines and markers" {
+    provide { std.sys.Host } {
+        let scratch = "${temp_dir()}/crimson-edit-plan-typed-${std.sys.Process.pid()}-${now_ms()}"
+        std.sys.Fs.create_dir(scratch)?
+        defer { let _ = try std.sys.Fs.remove_tree(scratch) }
+        let root = "$scratch/Crimson"
+        let p = ep_fixture(root)?
+        let plan = EditPlan {
+            project_id: "film".clone(),
+            revision: project_revision(p),
+            steps: [
+                EditPlanStep { action: "trim".clone(), target: "shot-01".clone(), milliseconds: 1500 },
+                EditPlanStep { action: "transition".clone(), target: "shot-02".clone(), value: "fade".clone(), milliseconds: 400 },
+                EditPlanStep { action: "fade".clone(), target: "audio-02".clone(), data: ep_test_val(r#"{"fade_in_ms":100,"fade_out_ms":500}"#) },
+                EditPlanStep { action: "volume".clone(), target: "shot-02".clone(), amount: 80 },
+                EditPlanStep { action: "move_cue".clone(), target: "audio-01".clone(), milliseconds: 3000 },
+                EditPlanStep { action: "anchor".clone(), target: "audio-01".clone(), value: "end:shot-02".clone() },
+                EditPlanStep { action: "set_motion".clone(), target: "shot-01".clone(), data: ep_test_val(r#"{"scale":125,"x":40}"#) },
+                EditPlanStep { action: "edit_layer".clone(), target: "layer-01".clone(), data: ep_test_val(r#"{"text":"Changed","duration_ms":1500}"#) },
+                EditPlanStep { action: "add_layer".clone(), data: ep_test_val(r#"{"type":"text","text":"Lower third","start_ms":100,"duration_ms":800}"#) },
+                EditPlanStep { action: "rename".clone(), target: "shot-01".clone(), value: "Opening".clone() },
+                EditPlanStep { action: "set_headline".clone(), target: "shot-01".clone(), value: "Hello".clone() },
+                EditPlanStep { action: "replace_line".clone(), target: "audio-01".clone(), value: "Take two.".clone() },
+                EditPlanStep { action: "split".clone(), target: "shot-03".clone(), milliseconds: 5000 },
+                EditPlanStep { action: "marker".clone(), data: ep_test_val(r#"{"op":"add","at_ms":500,"name":"Beat"}"#) },
+                EditPlanStep { action: "ripple".clone(), target: "shot-04".clone(), data: ep_test_val(r#"{"edge":"end","frames":5}"#) },
+            ],
+        }
+        let built = build_edit_plan(root, p.clone(), plan.clone())?
+        assert built.effects.shots.contains("shot-01") && built.effects.audio.contains("audio-01") && built.effects.layers.contains("layer-01")
+        assert built.effects.markers.len() == 1 && built.effects.lines.contains("line-2")
+        let res = apply_edit_plan(root, p, plan, "typed-key", false)?
+        assert res.applied && res.plan.steps.len() == 15
+        let saved = load_project(root, "film")?
+        assert saved.shots[0].duration_ms == 1500 && saved.shots[0].name == "Opening" && saved.shots[0].headline == "Hello"
+        assert saved.shots[1].transition == "fade" && saved.shots[1].transition_ms == 400 && saved.shots[1].volume == 80
+        assert saved.audio_clips[1].fade_in_ms == .Some(100u64) && saved.audio_clips[1].fade_out_ms == .Some(500u64)
+        assert saved.audio_clips[0].anchor is .Some(a) && a.kind == "shot_end" && a.shot_id == "shot-02"
+        assert saved.audio_clips[0].takes.len() == 1 && saved.audio_clips[0].prompt == "Take two."
+        // Printed captions stay as written when a line is replaced.
+        assert saved.story.beats[2].lines[0].text == "Take two." && saved.story.beats[2].lines[0].caption_text == "Second line."
+        assert scene_field(saved.shots[0].motion, "scale").as_u64() == .Some(125u64)
+        assert saved.layers.len() == 2 && scene_field(saved.layers[1], "text").as_str() == .Some("Lower third")
+        assert saved.markers.len() == 1 && saved.markers[0].at_ms == 500
+    }
+}
+
+test "edit plan CLI and MCP preview apply list and undo share receipts" {
+    provide { std.sys.Host } {
+        let scratch = "${temp_dir()}/crimson-edit-plan-cli-${std.sys.Process.pid()}-${now_ms()}"
+        std.sys.Fs.create_dir(scratch)?
+        defer { let _ = try std.sys.Fs.remove_tree(scratch) }
+        let root = "$scratch/Crimson"
+        let p = ep_fixture(root)?
+        let plan_text = ep_test_cli(root, ["edit", "film", "plan", "trim shot-02 by 10 frames"])?
+        let plan = std.json.decode<EditPlan>(plan_text.clone())?
+        assert plan.steps.len() == 1 && plan.steps[0].action == "trim" && plan.steps[0].target == "shot-02"
+        let plan_path = "$scratch/plan.json"
+        std.sys.write_text(plan_path.clone(), plan_text)?
+        let dry_text = ep_test_cli(root, ["edit", "film", "apply", plan_path.clone(), "--dry-run", "--key", "cli-plan"])?
+        let dry = std.json.decode<EditPlanResult>(dry_text)?
+        assert dry.dry_run && !dry.applied && dry.effects.shots.contains("shot-02")
+        assert load_project(root, "film")?.applied_plans.is_empty()
+        let applied_text = ep_test_cli(root, ["edit", "film", "apply", plan_path, "--key", "cli-plan"])?
+        let applied = std.json.decode<EditPlanResult>(applied_text)?
+        assert applied.applied && applied.key == "cli-plan"
+        let listed = std.json.decode<Vec<PlanReceipt>>(ep_test_cli(root, ["edit", "film", "plans"])?)?
+        assert listed.len() == 1 && listed[0].key == "cli-plan"
+        let undone = std.json.decode<PlanUndoResult>(ep_test_cli(root, ["edit", "film", "undo", "cli-plan"])?)?
+        assert undone.undone
+
+        let args = ep_test_val(r#"{"project_id":"film","action":"preview","instruction":"volume shot-02 80"}"#)
+        let .Some(mcp_text) = edit_plan_mcp(root, ".", "crimson_edit_plan", args)? else { assert false; return }
+        let mcp_plan = std.json.decode<EditPlan>(mcp_text)?
+        assert mcp_plan.steps.len() == 1 && mcp_plan.steps[0].action == "volume" && mcp_plan.steps[0].target == "shot-02"
+        let bad_tool = edit_plan_mcp(root, ".", "crimson_not_edit", ep_test_val("{}"))?
+        assert bad_tool.is_none()
+        let _ = p
+    }
+}
+
+test "job ledger key idempotency persistence events and transitions" {
+    provide { std.sys.Host } {
+        let scratch = "${temp_dir()}/crimson-jobs-basic-${std.sys.Process.pid()}-${now_ms()}"
+        std.sys.Fs.create_dir(scratch)?
+        defer { let _ = try std.sys.Fs.remove_tree(scratch) }
+        let root = "$scratch/Crimson"
+        let _ = create_project(root, "reel", "Reel", "", "16:9", 24, "", "", false)?
+        let spec = ep_test_val(r#"{"key":"render-1","kind":"render","target":"shot-01","steps_total":4}"#)
+        let job1 = create_job(root, "reel", spec.clone())?
+        let job2 = create_job(root, "reel", spec)?
+        assert job1.id == job2.id && job1.key == "render-1" && job1.state == "queued"
+        assert list_jobs(root, "reel")?.len() == 1
+        let .Some(loaded) = get_job(root, "reel", "render-1")? else { assert false; return }
+        assert loaded.id == job1.id && loaded.events.len() == 1 && loaded.events[0].kind == "created"
+
+        let prog = progress_job(root, "reel", "render-1", ep_test_val(r#"{"steps_done":1,"text":"halfway"}"#))?
+        assert prog.state == "running" && prog.steps_done == 1 && prog.events.any(|e| e.kind == "progress")
+        let paused = pause_job(root, "reel", "render-1", ep_test_val("{}"))?
+        assert paused.state == "paused" && paused.paused_from == "running"
+        let resumed = resume_job(root, "reel", "render-1", ep_test_val("{}"))?
+        assert resumed.state == "running"
+        let stepped = job_step(root, "reel", "render-1", ep_test_val(r#"{"text":"frame 2"}"#))?
+        assert stepped.steps_done == 2 && stepped.events.any(|e| e.kind == "step")
+        let custom = job_event(root, "reel", "render-1", ep_test_val(r#"{"kind":"note","text":"operator saw it"}"#))?
+        assert custom.events.any(|e| e.kind == "note")
+        let done = finish_job(root, "reel", "render-1", ep_test_val(r#"{"result":{"path":"out.mp4"}}"#))?
+        assert done.state == "done" && done.steps_done == 4 && done.result.contains("out.mp4") && done.finished_ms > 0
+        let .Err(err) = (try pause_job(root, "reel", "render-1", ep_test_val("{}"))) else { assert false; return }
+        assert err.code == "invalid_state"
+        let .Some(reopened) = get_job(root, "reel", job1.id.clone())? else { assert false; return }
+        assert reopened.state == "done" && reopened.events.len() == done.events.len()
+    }
+}
+
+test "job ledger cancels retries and holds unresolved paid work" {
+    provide { std.sys.Host } {
+        let scratch = "${temp_dir()}/crimson-jobs-retry-${std.sys.Process.pid()}-${now_ms()}"
+        std.sys.Fs.create_dir(scratch)?
+        defer { let _ = try std.sys.Fs.remove_tree(scratch) }
+        let root = "$scratch/Crimson"
+        let _ = create_project(root, "reel", "Reel", "", "16:9", 24, "", "", false)?
+        let local = create_job(root, "reel", ep_test_val(r#"{"key":"local-1","kind":"export"}"#))?
+        let started = progress_job(root, "reel", "local-1", ep_test_val("{}"))?
+        assert started.state == "running"
+        let cancelling = cancel_job(root, "reel", "local-1", ep_test_val("{}"))?
+        assert cancelling.state == "cancelling"
+        let cancelled = cancel_job(root, "reel", "local-1", ep_test_val("{}"))?
+        assert cancelled.state == "cancelled"
+        let retried = retry_job(root, "reel", "local-1", ep_test_val("{}"))?
+        assert retried.state == "queued"
+        let done = finish_job(root, "reel", "local-1", ep_test_val("{}"))?
+        assert done.state == "done"
+        let .Err(no_retry) = (try retry_job(root, "reel", "local-1", ep_test_val("{}"))) else { assert false; return }
+        assert no_retry.code == "invalid_state"
+
+        let paid = create_job(root, "reel", ep_test_val(r#"{"key":"paid-1","kind":"video","target":"shot-01","cost_cents":700,"steps_total":3}"#))?
+        let running = progress_job(root, "reel", "paid-1", ep_test_val("{}"))?
+        assert running.state == "running"
+        let failed = fail_job(root, "reel", "paid-1", ep_test_val(r#"{"error":{"code":"provider_failed","message":"network failed","target":"shot-01"},"next_action":"retry later"}"#))?
+        assert failed.state == "unresolved" && failed.reserved_cents == 700 && failed.spent_cents == 0
+        assert failed.error_code == "provider_failed" && failed.next_action == "retry later"
+        let held = retry_job(root, "reel", "paid-1", ep_test_val("{}"))?
+        assert held.state == "unresolved" && held.reserved_cents == 700 && held.events.any(|e| e.kind == "retry_blocked")
+        let waiting = retry_job(root, "reel", "paid-1", ep_test_val(r#"{"waiting_budget":true}"#))?
+        assert waiting.state == "waiting_budget" && waiting.reserved_cents == 700
+
+        let paid2 = create_job(root, "reel", ep_test_val(r#"{"key":"paid-2","kind":"video","target":"shot-02","cost_cents":300}"#))?
+        let started2 = progress_job(root, "reel", "paid-2", ep_test_val("{}"))?
+        assert started2.state == "running"
+        let unresolved = unresolved_job(root, "reel", "paid-2", ep_test_val(r#"{"note":"worker died"}"#))?
+        assert unresolved.state == "unresolved" && unresolved.reserved_cents == 300
+        let explicitly = retry_job(root, "reel", "paid-2", ep_test_val(r#"{"confirm_paid":true}"#))?
+        assert explicitly.state == "queued" && explicitly.reserved_cents == 300
+        let _ = paid
+    }
+}
+
+test "job ledger marks stale inputs and logs webhook failure without failing the job" {
+    provide { std.sys.Host } {
+        let scratch = "${temp_dir()}/crimson-jobs-stale-${std.sys.Process.pid()}-${now_ms()}"
+        std.sys.Fs.create_dir(scratch)?
+        defer { let _ = try std.sys.Fs.remove_tree(scratch) }
+        let root = "$scratch/Crimson"
+        let _ = create_project(root, "reel", "Reel", "", "16:9", 24, "", "", false)?
+        let _ = create_job(root, "reel", ep_test_val(r#"{"key":"stale-1","kind":"render","target":"shot-01","steps_total":2}"#))?
+        let changed = load_project(root, "reel")?
+        changed.name = "Changed".clone()
+        let _ = save_project(root, move changed)?
+        let stale = progress_job(root, "reel", "stale-1", ep_test_val("{}"))?
+        assert stale.state == "failed" && stale.error_code == "stale_inputs" && stale.stale && stale.events.any(|e| e.kind == "stale")
+
+        let _ = create_job(root, "reel", ep_test_val(r#"{"key":"stale-2","kind":"render"}"#))?
+        let changed2 = load_project(root, "reel")?
+        changed2.brief = "Different brief".clone()
+        let _ = save_project(root, move changed2)?
+        let reconciled = reconcile_job(root, "reel", "stale-2", ep_test_val("{}"))?
+        assert reconciled.state == "failed" && reconciled.error_code == "stale_inputs"
+
+        let web = create_job(root, "reel", ep_test_val(r#"{"key":"web-1","kind":"render","webhook":"http://127.0.0.1:1/hook"}"#))?
+        assert web.webhook == "http://127.0.0.1:1/hook"
+        let moved = progress_job(root, "reel", "web-1", ep_test_val(r#"{"text":"started"}"#))?
+        assert moved.state == "running" && moved.events.any(|e| e.kind == "webhook_failed")
+        assert moved.webhook == "http://127.0.0.1:1/hook"
+        let .Err(bad) = (try create_job(root, "reel", ep_test_val(r#"{"key":"bad-hook","webhook":"ftp://example.com/x"}"#))) else { assert false; return }
+        assert bad.code == "bad_webhook"
+        let dead = load_job_ledger(root, "reel")?
+        assert dead.jobs.len() == 3 && dead.jobs.any(|j| j.key == "web-1" && j.state == "running")
+        let .Err(badid) = (try load_job_ledger(root, "../escape")) else { assert false; return }
+        assert badid.code == "invalid_id"
+    }
+}
+
+test "job ledger CLI and MCP read and write the same persistent records" {
+    provide { std.sys.Host } {
+        let scratch = "${temp_dir()}/crimson-jobs-cli-${std.sys.Process.pid()}-${now_ms()}"
+        std.sys.Fs.create_dir(scratch)?
+        defer { let _ = try std.sys.Fs.remove_tree(scratch) }
+        let root = "$scratch/Crimson"
+        let _ = create_project(root, "reel", "Reel", "", "16:9", 24, "", "", false)?
+        let created = std.json.decode<LedgerJob>(jl_test_cli(root, ["jobs", "reel", "create", "--key", "cli-1", "--kind", "render", "--json"])?)?
+        assert created.key == "cli-1" && created.state == "queued"
+        let listed = std.json.decode<Vec<LedgerJob>>(jl_test_cli(root, ["jobs", "reel", "list", "--json"])?)?
+        assert listed.len() == 1 && listed[0].id == created.id
+        let args = ep_test_val(r#"{"project_id":"reel","action":"get","id":"cli-1"}"#)
+        let .Some(mcp_text) = jobs_mcp(root, ".", "crimson_jobs", args)? else { assert false; return }
+        let got = std.json.decode<LedgerJob>(mcp_text)?
+        assert got.id == created.id && got.key == "cli-1"
+        let log_args = ep_test_val(r#"{"project_id":"reel","id":"cli-1"}"#)
+        let .Some(log_text) = jobs_mcp(root, ".", "crimson_job_log", log_args)? else { assert false; return }
+        assert log_text.contains("created")
+        let no_tool = jobs_mcp(root, ".", "crimson_other", ep_test_val("{}"))?
+        assert no_tool.is_none()
+    }
+}

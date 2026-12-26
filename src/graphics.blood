@@ -1,0 +1,2498 @@
+namespace dxd_crimson
+
+// 1.5 Motion graphics studio: reusable templates/presets, application to projects, preview,
+// CLI and MCP. Saved presets live in <workspace>/.graphics.json and never feed storyboards.
+
+@derive(std.Json, std.Eq)
+pub struct GraphicPreset {
+    pub id: str = "",
+    pub name: str = "",
+    pub category: str = "",
+    pub description: str = "",
+    pub aspect: str = "",
+    pub layers: Vec<std.json.Value> = [],
+    pub created_ms: u64 = 0,
+    pub updated_ms: u64 = 0,
+    pub built_in: bool = false,
+}
+
+@derive(std.Json)
+pub struct GraphicOptions {
+    pub aspect: str = "",
+    pub start_ms: u64 = 0,
+    pub duration_ms: u64 = 0,
+    pub data: std.json.Value = .Null,
+    pub bpm: u64 = 0,
+    pub primary_color: str = "",
+    pub accent_color: str = "",
+    pub bg_color: str = "",
+    pub font: str = "",
+    pub safe_margin: f64 = 5.0,
+}
+
+@derive(std.Json, std.Eq)
+pub struct PresetChanges {
+    pub name: str = "",
+    pub category: str = "",
+    pub description: str = "",
+    pub aspect: str = "",
+    pub layers: Option<Vec<std.json.Value>> = .None,
+}
+
+@derive(std.Json)
+pub struct GraphicPresetSummary {
+    pub id: str,
+    pub name: str,
+    pub category: str,
+    pub description: str,
+    pub aspect: str,
+    pub built_in: bool,
+    pub layer_count: u64,
+    pub created_ms: u64,
+    pub updated_ms: u64,
+}
+
+@derive(std.Json)
+pub struct GraphicBounds {
+    pub id: str,
+    pub kind: str,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub left: f64,
+    pub top: f64,
+    pub right: f64,
+    pub bottom: f64,
+    pub inside_safe: bool,
+}
+
+@derive(std.Json)
+pub struct GraphicPreview {
+    pub preset_id: str,
+    pub name: str,
+    pub aspect: str,
+    pub safe_margin: f64,
+    pub duration_ms: u64,
+    pub layer_count: u64,
+    pub layers: Vec<std.json.Value>,
+    pub bounds: Vec<GraphicBounds>,
+    pub texts: Vec<str>,
+    pub inside_safe: bool,
+    pub warnings: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct GraphicApplyResult {
+    pub project_id: str,
+    pub preset_id: str,
+    pub aspect: str,
+    pub duration_ms: u64,
+    pub layer_ids: Vec<str>,
+    pub layers: Vec<std.json.Value>,
+    pub saved: bool,
+}
+
+priv const GFX_MAX_PRESETS: u64 = 200
+priv const GFX_MAX_LAYERS: u64 = 200
+priv const GFX_MAX_DEPTH: u64 = 12
+priv const GFX_MAX_KEYS: u64 = 500
+priv const GFX_MAX_LIB_BYTES: u64 = 4_000_000
+priv const GFX_MAX_FILE_BYTES: u64 = 2_000_000
+priv const GFX_MAX_PRESET_BYTES: u64 = 1_000_000
+priv const GFX_DEFAULT_PRIMARY: str = "#ff2e4c"
+priv const GFX_DEFAULT_ACCENT: str = "#f4f4f8"
+priv const GFX_DEFAULT_BG: str = "#0b0b10"
+priv const GFX_LAYER_KEYS: str = "id type name start_ms duration_ms hidden parent matte keyframes loop beat wiggle overrides motionBlur shutter blend mask maskX maskY maskWidth maskHeight maskRadius maskFeather maskInvert x y width height anchorX anchorY scale rotation opacity text font fontSize weight align tracking color background padding radius hug highlight wordTimes activeWord reveal shape stroke strokeWidth points closed trim fit path cropLeft cropRight cropTop cropBottom trim_in_ms source_ms volume pulse layers exposure contrast saturation brightness blur vignette glow grain animator speed endSpeed"
+priv const GFX_NUMERIC_PROPS: str = "x y width height anchorX anchorY scale rotation opacity fontSize weight radius strokeWidth tracking reveal trim pulse activeWord trim_in_ms source_ms volume maskX maskY maskWidth maskHeight maskRadius maskFeather blur brightness contrast saturation exposure vignette glow grain speed endSpeed"
+priv const GFX_PROVENANCE: str = "preset_id preset_name preset_revision preset_source instance_id locked provenance"
+
+priv fn gfx_jv(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+priv fn gfx_copy(v: std.json.Value) -> std.json.Value { std.json.Value.parse(v.encode()) ?? .Null }
+
+priv fn gfx_list_of(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v.get_view(key) is .Some(found) {
+        if found is .List { items } {
+            for i in 0..items.len() { out.push(items[i].clone()) }
+        }
+    }
+    out
+}
+
+priv fn gfx_jlist(items: Vec<std.json.Value>) -> std.json.Value {
+    let parts = items.map(|i| i.encode())
+    std.json.Value.parse("[${std.text.join(parts, ",")}]") ?? .Null
+}
+
+priv fn gfx_jobj(keys: Vec<str>, values: Vec<std.json.Value>) -> std.json.Value {
+    let parts: Vec<str> = []
+    for i in 0..keys.len() {
+        if i < values.len() { parts.push("${std.json.encode(keys[i])}:${values[i].encode()}") }
+    }
+    std.json.Value.parse("{${std.text.join(parts, ",")}}") ?? .Null
+}
+
+priv fn gfx_text(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(f) {
+        if f.as_str() is .Some(s) { return s.clone() }
+    }
+    ""
+}
+
+priv fn gfx_bool(v: std.json.Value, key: str, fallback: bool) -> bool {
+    if v.get_view(key) is .Some(f) {
+        if f.as_bool() is .Some(b) { return b }
+    }
+    fallback
+}
+
+priv fn gfx_num(v: std.json.Value, key: str, fallback: f64) -> f64 {
+    if v.get_view(key) is .Some(f) {
+        if f.as_f64() is .Some(x) { if std.f64.is_finite(x) { return x } }
+    }
+    fallback
+}
+
+priv fn gfx_u64v(v: std.json.Value, key: str, fallback: u64) -> u64 {
+    if v.get_view(key) is .Some(f) {
+        if f.as_u64() is .Some(n) { return n }
+        if f.as_f64() is .Some(x) { if std.f64.is_finite(x) && x >= 0.0 { return std.f64.round(x).to_u64() } }
+    }
+    fallback
+}
+
+priv fn gfx_set_num(mut v: std.json.Value, key: str, x: f64) { set_json(mut v, key, std.json.Value.from_f64(x)) }
+priv fn gfx_set_u64(mut v: std.json.Value, key: str, x: u64) { set_json(mut v, key, std.json.Value.from_u64(x)) }
+priv fn gfx_set_str(mut v: std.json.Value, key: str, x: str) { set_json(mut v, key, .Str { value: x.clone() }) }
+priv fn gfx_set_bool(mut v: std.json.Value, key: str, x: bool) { set_json(mut v, key, .Bool { value: x }) }
+
+priv fn gfx_parse_u64(s: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(s.trim())?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+priv fn gfx_parse_f64(s: str) -> Option<f64> {
+    try { .Some(std.num.parse_f64(s.trim())?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn gfx_valid_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let a = b >= 97u8 && b <= 122u8
+        let d = b >= 48u8 && b <= 57u8
+        if !a && !d && b != 45u8 { return false }
+    }
+    let first = id.byte(0)
+    let last = id.byte(id.len() - 1)
+    if first == 45u8 || last == 45u8 { return false }
+    true
+}
+
+priv fn gfx_norm_aspect(aspect: str) -> Option<str> {
+    let a = aspect.trim()
+    if a.is_empty() { return .None }
+    if a == "4k" || a == "4K" { return .Some("16:9".clone()) }
+    for good in ["16:9", "9:16", "1:1", "4:5", "3:2", "21:9"] {
+        if a == good { return .Some(a.clone()) }
+    }
+    .None
+}
+
+priv fn gfx_require_aspect(aspect: str) -> str fails { CrimsonError } {
+    if gfx_norm_aspect(aspect) is .Some(a) { return a }
+    fail crimson_err("bad_aspect", "Choose an aspect ratio: 16:9, 9:16, 1:1, 4:5, 3:2 or 21:9.")
+}
+
+priv fn gfx_fmt_num(v: f64) -> str {
+    if !std.f64.is_finite(v) { return "0" }
+    let r = std.f64.round(v * 100.0) / 100.0
+    let a = std.f64.abs(r)
+    let whole = std.f64.floor(a).to_i64()
+    let cents = std.f64.round((a - std.f64.floor(a)) * 100.0).to_i64()
+    let sign = if r < 0.0 && (whole != 0 || cents != 0) { "-" } else { "" }
+    if cents == 0 { "$sign$whole" }
+    else if cents % 10 == 0 { "$sign$whole.${cents / 10}" }
+    else {
+        let z = if cents < 10 { "0" } else { "" }
+        "$sign$whole.$z$cents"
+    }
+}
+
+priv fn gfx_clean_color(c: str, fallback: str) -> str {
+    let s = c.trim()
+    if s.is_empty() || !s.starts_with("#") { fallback.clone() } else if s.len() == 4 || s.len() == 7 || s.len() == 9 { s.clone() } else { fallback.clone() }
+}
+
+priv fn gfx_in(x: str, items: [str]) -> bool {
+    for s in items { if s == x { return true } }
+    false
+}
+
+priv fn gfx_strs(items: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in items { out.push(s.clone()) }
+    out
+}
+
+priv fn gfx_has_num(v: std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(x) { return x.as_f64().is_some() }
+    false
+}
+
+priv fn gfx_read_text(path: str, label: str, code: str) -> str needs { std.sys.Fs } fails { CrimsonError } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail crimson_err(code, "Could not read $label at $path."),
+        std.Malformed { .. } => fail crimson_err(code, "$label at $path is not valid UTF-8."),
+    }
+}
+
+// ---- Built-in templates --------------------------------------------------------------------
+
+priv fn gfx_parse_layers(text: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let v = gfx_jv(text)
+    if v is .List { items } { for i in 0..items.len() { out.push(items[i].clone()) } }
+    out
+}
+
+priv fn gfx_preset(id: str, name: str, category: str, description: str, aspect: str, layers: Vec<std.json.Value>) -> GraphicPreset {
+    GraphicPreset { id: id.clone(), name: name.clone(), category: category.clone(), description: description.clone(), aspect: aspect.clone(), layers: layers.clone(), created_ms: 1, updated_ms: 1, built_in: true }
+}
+
+const GFX_TITLE_CARD: str = r##"[
+ {"id":"title-kicker","type":"text","name":"Kicker","text":"NEW · 2026","x":50,"y":24,"width":40,"height":5,"fontSize":2.4,"weight":600,"tracking":12,"align":"center","color":"#ff2e4c","start_ms":0,"duration_ms":4000,
+  "keyframes":[{"property":"opacity","time":0,"value":0,"easing":"easeOut"},{"property":"opacity","time":500,"value":100},{"property":"opacity","time":3500,"value":100},{"property":"opacity","time":3950,"value":0}]},
+ {"id":"title-main","type":"text","name":"Title","text":"Your title here","x":50,"y":40,"width":82,"height":20,"fontSize":10,"weight":800,"tracking":-1,"align":"center","color":"#f4f4f8","start_ms":0,"duration_ms":4000,
+  "animator":{"by":"word","clip":true,"in":{"y":110,"opacity":0,"duration":800,"stagger":70,"easing":"bezier","curve":[0.16,1,0.3,1]},"out":{"opacity":0,"duration":300,"stagger":20}}},
+ {"id":"title-subtitle","type":"text","name":"Subtitle","text":"A short supporting line","x":50,"y":54.5,"width":70,"height":7,"fontSize":3.6,"weight":500,"align":"center","color":"#f4f4f8","start_ms":0,"duration_ms":4000,
+  "keyframes":[{"property":"opacity","time":0,"value":0,"easing":"easeOut"},{"property":"opacity","time":450,"value":0,"easing":"easeOut"},{"property":"opacity","time":1150,"value":80},{"property":"opacity","time":3500,"value":80},{"property":"opacity","time":3950,"value":0}]},
+ {"id":"title-rule","type":"shape","name":"Rule","shape":"rect","x":50,"y":63,"width":16,"height":1.2,"radius":50,"color":"#ff2e4c","start_ms":0,"duration_ms":4000,
+  "keyframes":[{"property":"trim","time":0,"value":0},{"property":"trim","time":150,"value":0,"easing":"easeOut"},{"property":"trim","time":900,"value":100},{"property":"opacity","time":3500,"value":100},{"property":"opacity","time":3950,"value":0}]}
+]"##
+
+const GFX_LOWER_THIRD: str = r##"[
+ {"id":"lt-rig","type":"null","name":"Lower third rig","x":50,"y":82,"width":8,"height":8,"start_ms":0,"duration_ms":3600},
+ {"id":"lt-panel","type":"shape","name":"Panel","shape":"rect","parent":"lt-rig","x":50,"y":50,"width":78,"height":17.5,"radius":4,"color":"#0b0b10","start_ms":0,"duration_ms":3600,
+  "keyframes":[{"property":"opacity","time":0,"value":0,"easing":"easeOut"},{"property":"opacity","time":350,"value":95},{"property":"opacity","time":3200,"value":95},{"property":"opacity","time":3550,"value":0}]},
+ {"id":"lt-accent","type":"shape","name":"Accent bar","shape":"rect","parent":"lt-rig","x":15,"y":50,"width":1.4,"height":12,"radius":50,"color":"#ff2e4c","start_ms":0,"duration_ms":3600,
+  "keyframes":[{"property":"opacity","time":0,"value":0,"easing":"easeOut"},{"property":"opacity","time":200,"value":100},{"property":"opacity","time":3200,"value":100},{"property":"opacity","time":3550,"value":0}]},
+ {"id":"lt-name","type":"text","name":"Name","parent":"lt-rig","text":"Alex Morgan","x":55,"y":47.5,"width":42,"height":6.5,"fontSize":4.6,"weight":700,"align":"left","color":"#f4f4f8","start_ms":0,"duration_ms":3600,
+  "animator":{"by":"word","in":{"y":40,"opacity":0,"duration":420,"stagger":60,"easing":"easeOut"},"out":{"opacity":0,"duration":240,"stagger":20}}},
+ {"id":"lt-role","type":"text","name":"Role","parent":"lt-rig","text":"Host · Crimson Stories","x":55,"y":53.3,"width":42,"height":5,"fontSize":2.8,"weight":500,"align":"left","color":"#f4f4f8","opacity":85,"start_ms":0,"duration_ms":3600,
+  "keyframes":[{"property":"opacity","time":0,"value":0,"easing":"easeOut"},{"property":"opacity","time":250,"value":0,"easing":"easeOut"},{"property":"opacity","time":750,"value":85},{"property":"opacity","time":3200,"value":85},{"property":"opacity","time":3550,"value":0}]}
+]"##
+
+const GFX_CALLOUT: str = r##"[
+ {"id":"callout-pin","type":"shape","name":"Pin","shape":"ellipse","x":18,"y":34,"width":3,"height":5.33,"color":"#ff2e4c","start_ms":0,"duration_ms":3400,
+  "keyframes":[{"property":"scale","time":0,"value":70,"easing":"spring"},{"property":"scale","time":500,"value":100},{"property":"opacity","time":0,"value":0,"easing":"easeOut"},{"property":"opacity","time":250,"value":100},{"property":"opacity","time":3000,"value":100},{"property":"opacity","time":3350,"value":0}]},
+ {"id":"callout-line","type":"shape","name":"Connector","shape":"line","x":27,"y":34,"width":4,"height":4,"stroke":"#ff2e4c","strokeWidth":6,"color":"#ff2e4c","start_ms":0,"duration_ms":3400,
+  "keyframes":[{"property":"trim","time":0,"value":0},{"property":"trim","time":150,"value":0,"easing":"easeOut"},{"property":"trim","time":550,"value":100},{"property":"opacity","time":3000,"value":100},{"property":"opacity","time":3350,"value":0}]},
+ {"id":"callout-label","type":"callout","name":"Label","text":"Key feature","x":54,"y":34,"width":26,"height":12,"fontSize":4.2,"weight":700,"align":"center","color":"#f4f4f8","background":"#0b0b10","padding":5,"radius":8,"start_ms":0,"duration_ms":3400,
+  "animator":{"by":"word","in":{"y":50,"opacity":0,"duration":420,"stagger":60,"easing":"easeOut"},"out":{"opacity":0,"duration":240,"stagger":20}}},
+ {"id":"callout-note","type":"text","name":"Note","text":"Explain what matters here","x":48,"y":44,"width":42,"height":6,"fontSize":2.6,"weight":500,"align":"center","color":"#f4f4f8","start_ms":0,"duration_ms":3400,
+  "keyframes":[{"property":"opacity","time":0,"value":0,"easing":"easeOut"},{"property":"opacity","time":250,"value":0,"easing":"easeOut"},{"property":"opacity","time":750,"value":80},{"property":"opacity","time":3000,"value":80},{"property":"opacity","time":3350,"value":0}]}
+]"##
+
+const GFX_BAR_CHART: str = r##"[
+ {"id":"chart-root","type":"group","name":"Bar chart","x":50,"y":50,"width":88,"height":78,"start_ms":0,"duration_ms":4000,"layers":[
+  {"id":"chart-title","type":"text","name":"Chart title","text":"Quarterly growth","x":50,"y":8,"width":88,"height":8,"fontSize":5.2,"weight":700,"align":"left","color":"#f4f4f8","start_ms":0,"duration_ms":4000,
+   "animator":{"by":"word","in":{"y":60,"opacity":0,"duration":420,"stagger":50,"easing":"easeOut"}}},
+  {"id":"chart-subtitle","type":"text","name":"Chart subtitle","text":"Revenue by quarter","x":50,"y":16,"width":88,"height":5,"fontSize":2.9,"weight":500,"align":"left","color":"#f4f4f8","opacity":75,"start_ms":0,"duration_ms":4000,
+   "keyframes":[{"property":"opacity","time":0,"value":0,"easing":"easeOut"},{"property":"opacity","time":300,"value":0,"easing":"easeOut"},{"property":"opacity","time":800,"value":75}]},
+  {"id":"chart-axis","type":"shape","name":"Axis","shape":"line","x":50,"y":80,"width":90,"height":3,"stroke":"#f4f4f8","strokeWidth":4,"color":"#f4f4f8","opacity":50,"start_ms":150,"duration_ms":3850,
+   "keyframes":[{"property":"trim","time":0,"value":0,"easing":"easeOut"},{"property":"trim","time":500,"value":100}]},
+  {"id":"chart-bar-1","type":"shape","name":"Bar 1","shape":"rect","x":15,"y":69.6,"width":11,"height":16.8,"radius":6,"color":"#ff2e4c","start_ms":120,"duration_ms":3880,
+   "keyframes":[{"property":"opacity","time":0,"value":0,"easing":"easeOut"},{"property":"opacity","time":350,"value":100}]},
+  {"id":"chart-bar-2","type":"shape","name":"Bar 2","shape":"rect","x":32.5,"y":66.4,"width":11,"height":23.2,"radius":6,"color":"#ff2e4c","start_ms":190,"duration_ms":3810,
+   "keyframes":[{"property":"opacity","time":0,"value":0,"easing":"easeOut"},{"property":"opacity","time":350,"value":100}]},
+  {"id":"chart-bar-3","type":"shape","name":"Bar 3","shape":"rect","x":50,"y":63.8,"width":11,"height":28.4,"radius":6,"color":"#ff2e4c","start_ms":260,"duration_ms":3740,
+   "keyframes":[{"property":"opacity","time":0,"value":0,"easing":"easeOut"},{"property":"opacity","time":350,"value":100}]},
+  {"id":"chart-bar-4","type":"shape","name":"Bar 4","shape":"rect","x":67.5,"y":64.8,"width":11,"height":26.4,"radius":6,"color":"#ff2e4c","start_ms":330,"duration_ms":3670,
+   "keyframes":[{"property":"opacity","time":0,"value":0,"easing":"easeOut"},{"property":"opacity","time":350,"value":100}]},
+  {"id":"chart-bar-5","type":"shape","name":"Bar 5","shape":"rect","x":85,"y":60.4,"width":11,"height":35.2,"radius":6,"color":"#ff2e4c","start_ms":400,"duration_ms":3600,
+   "keyframes":[{"property":"opacity","time":0,"value":0,"easing":"easeOut"},{"property":"opacity","time":350,"value":100}]},
+  {"id":"chart-value-1","type":"text","name":"Value 1","text":"42","x":15,"y":58.2,"width":13,"height":5,"fontSize":3.3,"weight":700,"align":"center","color":"#f4f4f8","start_ms":180,"duration_ms":3820,
+   "keyframes":[{"property":"opacity","time":0,"value":0,"easing":"easeOut"},{"property":"opacity","time":300,"value":100}]},
+  {"id":"chart-value-2","type":"text","name":"Value 2","text":"58","x":32.5,"y":51.8,"width":13,"height":5,"fontSize":3.3,"weight":700,"align":"center","color":"#f4f4f8","start_ms":250,"duration_ms":3750,
+   "keyframes":[{"property":"opacity","time":0,"value":0,"easing":"easeOut"},{"property":"opacity","time":300,"value":100}]},
+  {"id":"chart-value-3","type":"text","name":"Value 3","text":"71","x":50,"y":47.6,"width":13,"height":5,"fontSize":3.3,"weight":700,"align":"center","color":"#f4f4f8","start_ms":320,"duration_ms":3680,
+   "keyframes":[{"property":"opacity","time":0,"value":0,"easing":"easeOut"},{"property":"opacity","time":300,"value":100}]},
+  {"id":"chart-value-4","type":"text","name":"Value 4","text":"66","x":67.5,"y":48.6,"width":13,"height":5,"fontSize":3.3,"weight":700,"align":"center","color":"#f4f4f8","start_ms":390,"duration_ms":3610,
+   "keyframes":[{"property":"opacity","time":0,"value":0,"easing":"easeOut"},{"property":"opacity","time":300,"value":100}]},
+  {"id":"chart-value-5","type":"text","name":"Value 5","text":"88","x":85,"y":39.8,"width":13,"height":5,"fontSize":3.3,"weight":700,"align":"center","color":"#f4f4f8","start_ms":460,"duration_ms":3540,
+   "keyframes":[{"property":"opacity","time":0,"value":0,"easing":"easeOut"},{"property":"opacity","time":300,"value":100}]},
+  {"id":"chart-label-1","type":"text","name":"Label 1","text":"Q1","x":15,"y":89,"width":13,"height":5,"fontSize":2.8,"weight":500,"align":"center","color":"#f4f4f8","opacity":75,"start_ms":180,"duration_ms":3820},
+  {"id":"chart-label-2","type":"text","name":"Label 2","text":"Q2","x":32.5,"y":89,"width":13,"height":5,"fontSize":2.8,"weight":500,"align":"center","color":"#f4f4f8","opacity":75,"start_ms":250,"duration_ms":3750},
+  {"id":"chart-label-3","type":"text","name":"Label 3","text":"Q3","x":50,"y":89,"width":13,"height":5,"fontSize":2.8,"weight":500,"align":"center","color":"#f4f4f8","opacity":75,"start_ms":320,"duration_ms":3680},
+  {"id":"chart-label-4","type":"text","name":"Label 4","text":"Q4","x":67.5,"y":89,"width":13,"height":5,"fontSize":2.8,"weight":500,"align":"center","color":"#f4f4f8","opacity":75,"start_ms":390,"duration_ms":3610},
+  {"id":"chart-label-5","type":"text","name":"Label 5","text":"Q5","x":85,"y":89,"width":13,"height":5,"fontSize":2.8,"weight":500,"align":"center","color":"#f4f4f8","opacity":75,"start_ms":460,"duration_ms":3540}
+ ]}
+]"##
+
+const GFX_STAT_CARD: str = r##"[
+ {"id":"stat-bg","type":"shape","name":"Card","shape":"rect","x":50,"y":50,"width":56,"height":52,"radius":6,"color":"#0b0b10","start_ms":0,"duration_ms":3400,
+  "keyframes":[{"property":"opacity","time":0,"value":0,"easing":"easeOut"},{"property":"opacity","time":300,"value":96},{"property":"opacity","time":3000,"value":96},{"property":"opacity","time":3350,"value":0}]},
+ {"id":"stat-accent","type":"shape","name":"Accent bar","shape":"rect","x":24.5,"y":50,"width":1.4,"height":40,"radius":50,"color":"#ff2e4c","start_ms":0,"duration_ms":3400,
+  "keyframes":[{"property":"opacity","time":0,"value":0,"easing":"easeOut"},{"property":"opacity","time":300,"value":100},{"property":"opacity","time":3000,"value":100},{"property":"opacity","time":3350,"value":0}]},
+ {"id":"stat-label","type":"text","name":"Label","text":"MONTHLY GROWTH","x":53,"y":34,"width":42,"height":5,"fontSize":2.4,"weight":600,"tracking":10,"align":"left","color":"#f4f4f8","opacity":70,"start_ms":0,"duration_ms":3400,
+  "keyframes":[{"property":"opacity","time":0,"value":0,"easing":"easeOut"},{"property":"opacity","time":350,"value":70}]},
+ {"id":"stat-value","type":"text","name":"Value","text":"128%","x":53,"y":48,"width":42,"height":14,"fontSize":12,"weight":800,"tracking":-1,"align":"left","color":"#f4f4f8","start_ms":0,"duration_ms":3400,
+  "keyframes":[{"property":"opacity","time":0,"value":0,"easing":"easeOut"},{"property":"opacity","time":250,"value":0,"easing":"easeOut"},{"property":"opacity","time":650,"value":100},{"property":"opacity","time":3000,"value":100},{"property":"opacity","time":3350,"value":0},{"property":"scale","time":150,"value":86,"easing":"spring"},{"property":"scale","time":700,"value":100}]},
+ {"id":"stat-delta","type":"text","name":"Delta","text":"+24% vs last quarter","x":53,"y":60.5,"width":42,"height":5,"fontSize":2.6,"weight":600,"align":"left","color":"#ff2e4c","start_ms":0,"duration_ms":3400,
+  "keyframes":[{"property":"opacity","time":0,"value":0,"easing":"easeOut"},{"property":"opacity","time":400,"value":0,"easing":"easeOut"},{"property":"opacity","time":850,"value":100},{"property":"opacity","time":3000,"value":100},{"property":"opacity","time":3350,"value":0}]}
+]"##
+
+const GFX_SOCIAL_FRAME: str = r##"[
+ {"id":"social-frame","type":"shape","name":"Safe frame","shape":"rect","x":50,"y":50,"width":90,"height":90,"radius":5,"color":"#00000000","stroke":"#f4f4f8","strokeWidth":1.2,"opacity":60,"start_ms":0,"duration_ms":4000},
+ {"id":"social-account-bg","type":"shape","name":"Account pill","shape":"rect","x":33.5,"y":11,"width":51,"height":7.5,"radius":50,"color":"#0b0b10","opacity":85,"start_ms":0,"duration_ms":4000,
+  "keyframes":[{"property":"opacity","time":0,"value":0,"easing":"easeOut"},{"property":"opacity","time":300,"value":85}]},
+ {"id":"social-dot","type":"shape","name":"Account dot","shape":"ellipse","x":12,"y":11,"width":3.2,"height":1.8,"color":"#ff2e4c","start_ms":0,"duration_ms":4000,
+  "keyframes":[{"property":"opacity","time":0,"value":0,"easing":"easeOut"},{"property":"opacity","time":300,"value":100}]},
+ {"id":"social-account","type":"text","name":"Account","text":"@yourbrand","x":37,"y":11,"width":42,"height":5,"fontSize":2.4,"weight":600,"align":"left","color":"#f4f4f8","start_ms":0,"duration_ms":4000,
+  "keyframes":[{"property":"opacity","time":0,"value":0,"easing":"easeOut"},{"property":"opacity","time":350,"value":100}]},
+ {"id":"social-rule","type":"shape","name":"Rule","shape":"rect","x":50,"y":56,"width":18,"height":0.7,"radius":50,"color":"#ff2e4c","start_ms":0,"duration_ms":4000,
+  "keyframes":[{"property":"trim","time":0,"value":0},{"property":"trim","time":150,"value":0,"easing":"easeOut"},{"property":"trim","time":800,"value":100}]},
+ {"id":"social-title","type":"text","name":"Title","text":"Make the moment\nworth sharing.","x":50,"y":69,"width":86,"height":18,"fontSize":6.8,"weight":800,"tracking":-1,"align":"left","color":"#f4f4f8","start_ms":0,"duration_ms":4000,
+  "animator":{"by":"word","clip":true,"in":{"y":90,"opacity":0,"duration":650,"stagger":60,"easing":"bezier","curve":[0.16,1,0.3,1]},"out":{"opacity":0,"duration":260,"stagger":20}}},
+ {"id":"social-tag","type":"text","name":"Tag","text":"Tap to watch","x":50,"y":86,"width":86,"height":5,"fontSize":2.6,"weight":600,"align":"left","color":"#ff2e4c","start_ms":0,"duration_ms":4000,
+  "keyframes":[{"property":"opacity","time":0,"value":0,"easing":"easeOut"},{"property":"opacity","time":500,"value":0,"easing":"easeOut"},{"property":"opacity","time":1000,"value":100}]}
+]"##
+
+const GFX_CAPTION_STYLE: str = r##"[
+ {"id":"caption-main","type":"caption","name":"Caption","text":"Your captions appear here","x":50,"y":84,"width":72,"height":12,"fontSize":4.2,"weight":700,"align":"center","color":"#f4f4f8","background":"#0b0b10","highlight":"#ff2e4c","hug":true,"padding":5,"radius":22,"start_ms":0,"duration_ms":3200,
+  "wordTimes":[0,320,640,960],
+  "keyframes":[{"property":"opacity","time":0,"value":0,"easing":"easeOut"},{"property":"opacity","time":250,"value":100},{"property":"opacity","time":2900,"value":100},{"property":"opacity","time":3150,"value":0}]}
+]"##
+
+const GFX_QUOTE: str = r##"[
+ {"id":"quote-mark","type":"text","name":"Quote mark","text":"“","x":20,"y":26,"width":10,"height":14,"fontSize":11,"weight":800,"align":"center","color":"#ff2e4c","start_ms":0,"duration_ms":4000,
+  "keyframes":[{"property":"opacity","time":0,"value":0,"easing":"easeOut"},{"property":"opacity","time":300,"value":100},{"property":"opacity","time":3600,"value":100},{"property":"opacity","time":3950,"value":0}]},
+ {"id":"quote-main","type":"text","name":"Quote","text":"The best way to predict\nthe future is to create it.","x":50,"y":48,"width":80,"height":26,"fontSize":6.2,"weight":600,"tracking":-0.5,"align":"center","color":"#f4f4f8","start_ms":0,"duration_ms":4000,
+  "animator":{"by":"word","clip":true,"in":{"y":80,"opacity":0,"duration":650,"stagger":55,"easing":"easeOut"},"out":{"opacity":0,"duration":280,"stagger":20}}},
+ {"id":"quote-line","type":"shape","name":"Rule","shape":"rect","x":50,"y":63.5,"width":10,"height":0.6,"radius":50,"color":"#ff2e4c","start_ms":0,"duration_ms":4000,
+  "keyframes":[{"property":"trim","time":0,"value":0},{"property":"trim","time":200,"value":0,"easing":"easeOut"},{"property":"trim","time":850,"value":100},{"property":"opacity","time":3600,"value":100},{"property":"opacity","time":3950,"value":0}]},
+ {"id":"quote-by","type":"text","name":"Attribution","text":"— Peter Drucker","x":50,"y":68,"width":50,"height":6,"fontSize":2.8,"weight":600,"align":"center","color":"#f4f4f8","opacity":75,"start_ms":0,"duration_ms":4000,
+  "keyframes":[{"property":"opacity","time":0,"value":0,"easing":"easeOut"},{"property":"opacity","time":400,"value":0,"easing":"easeOut"},{"property":"opacity","time":1000,"value":75},{"property":"opacity","time":3600,"value":75},{"property":"opacity","time":3950,"value":0}]}
+]"##
+
+const GFX_AUDIO_PULSE: str = r##"[
+ {"id":"pulse-ring","type":"shape","name":"Pulse ring","shape":"ellipse","x":50,"y":50,"width":22,"height":39.1,"color":"#00000000","stroke":"#ff2e4c","strokeWidth":2.5,"start_ms":0,"duration_ms":4000,
+  "beat":{"property":"scale","bpm":120,"offset":0,"amount":10},
+  "keyframes":[{"property":"opacity","time":0,"value":0,"easing":"easeOut"},{"property":"opacity","time":300,"value":100},{"property":"opacity","time":3500,"value":100},{"property":"opacity","time":3950,"value":0}]},
+ {"id":"pulse-core","type":"shape","name":"Pulse core","shape":"star","x":50,"y":50,"width":10,"height":17.78,"color":"#ff2e4c","start_ms":0,"duration_ms":4000,
+  "beat":{"property":"scale","bpm":120,"offset":0,"amount":5},
+  "wiggle":{"property":"rotation","amount":8,"perSecond":1.5,"seed":7},
+  "keyframes":[{"property":"opacity","time":0,"value":0,"easing":"easeOut"},{"property":"opacity","time":250,"value":100},{"property":"opacity","time":3500,"value":100},{"property":"opacity","time":3950,"value":0}]},
+ {"id":"pulse-label","type":"text","name":"Label","text":"Pulse to the beat","x":50,"y":76,"width":60,"height":7,"fontSize":3.4,"weight":700,"align":"center","color":"#f4f4f8","start_ms":0,"duration_ms":4000,
+  "animator":{"by":"word","in":{"y":50,"opacity":0,"duration":420,"stagger":55,"easing":"easeOut"},"out":{"opacity":0,"duration":240,"stagger":20}}}
+]"##
+
+pub fn built_in_presets() -> Vec<GraphicPreset> {
+    [
+        gfx_preset("title-card", "Title card", "Titles", "Animated title, kicker, subtitle and accent rule.", "16:9", gfx_parse_layers(GFX_TITLE_CARD)),
+        gfx_preset("lower-third", "Lower third", "Lower thirds", "Name and role on a null parent rig that moves its children.", "16:9", gfx_parse_layers(GFX_LOWER_THIRD)),
+        gfx_preset("callout", "Callout label", "Callouts", "Pin, connector and compact label for a feature or detail.", "16:9", gfx_parse_layers(GFX_CALLOUT)),
+        gfx_preset("bar-chart", "Bar chart", "Charts", "Five animated bars with labels and values; override with data.", "16:9", gfx_parse_layers(GFX_BAR_CHART)),
+        gfx_preset("stat-card", "Stat card", "Data display", "Large metric with label and delta; override with data.", "16:9", gfx_parse_layers(GFX_STAT_CARD)),
+        gfx_preset("social-frame", "Social frame", "Social", "9:16 safe frame with account pill, headline and call to action.", "9:16", gfx_parse_layers(GFX_SOCIAL_FRAME)),
+        gfx_preset("caption-style", "Caption style", "Captions", "Word-highlighted caption pill with timed punch-in.", "16:9", gfx_parse_layers(GFX_CAPTION_STYLE)),
+        gfx_preset("quote", "Quote", "Titles", "Animated quote with attribution and accent rule.", "16:9", gfx_parse_layers(GFX_QUOTE)),
+        gfx_preset("audio-pulse", "Audio pulse", "Audio", "Beat-synced ring and wiggling star pulse with a label.", "16:9", gfx_parse_layers(GFX_AUDIO_PULSE)),
+    ]
+}
+
+// ---- Validation ----------------------------------------------------------------------------
+
+priv fn gfx_numeric_prop(p: str) -> bool {
+    GFX_NUMERIC_PROPS.split(" ").contains(p)
+}
+
+priv fn gfx_valid_ease(e: str) -> bool {
+    gfx_in(e, ["linear", "hold", "easeIn", "easeOut", "easeInOut", "spring", "bounce", "bezier"])
+}
+
+priv fn gfx_valid_color_key(k: str) -> bool {
+    k == "color" || k == "background" || k == "stroke" || k == "highlight"
+}
+
+priv fn gfx_check_keys(v: std.json.Value, allowed: str, label: str) fails { CrimsonError } {
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !allowed.split(" ").contains(keys[i]) {
+                fail crimson_err("bad_layer", "Unsupported $label field '${keys[i]}'.")
+            }
+        }
+    }
+}
+
+priv fn gfx_check_curve(v: std.json.Value) fails { CrimsonError } {
+    if !(v is .List { .. }) { fail crimson_err("bad_layer", "An easing curve must be a list of four numbers.") }
+    if v is .List { items } {
+        if items.len() != 4 { fail crimson_err("bad_layer", "An easing curve must be a list of four numbers.") }
+        for i in 0..items.len() {
+            if items[i].as_f64() is .None { fail crimson_err("bad_layer", "An easing curve must be a list of four numbers.") }
+        }
+    }
+}
+
+priv fn gfx_check_keyframes(keys: Vec<std.json.Value>) fails { CrimsonError } {
+    if keys.len() > GFX_MAX_KEYS { fail crimson_err("bad_layer", "Too many keyframes on one layer.") }
+    for k in keys {
+        if !(k is .Object { .. }) { fail crimson_err("bad_layer", "Each keyframe must be an object.") }
+        gfx_check_keys(k, "property time value easing curve", "keyframe")?
+        let prop = gfx_text(k, "property")
+        if prop.is_empty() || !gfx_numeric_prop(prop) {
+            fail crimson_err("bad_layer", "A keyframe names an unknown numeric property '$prop'.")
+        }
+        if !gfx_has_num(k, "time") || gfx_num(k, "time", -1.0) < 0.0 {
+            fail crimson_err("bad_layer", "Each keyframe needs a nonnegative time.")
+        }
+        if !gfx_has_num(k, "value") {
+            fail crimson_err("bad_layer", "Each keyframe needs a numeric value.")
+        }
+        let easing = gfx_text(k, "easing")
+        if !easing.is_empty() && !gfx_valid_ease(easing) { fail crimson_err("bad_layer", "Unknown keyframe easing '$easing'.") }
+        if k.get_view("curve") is .Some(cv) { gfx_check_curve(cv)? }
+    }
+}
+
+priv fn gfx_check_beat(b: std.json.Value) fails { CrimsonError } {
+    if !(b is .Object { .. }) { fail crimson_err("bad_layer", "beat must be an object.") }
+    gfx_check_keys(b, "property bpm offset amount", "beat")?
+    let prop = gfx_text(b, "property")
+    if prop.is_empty() || !gfx_numeric_prop(prop) { fail crimson_err("bad_layer", "beat needs a numeric property.") }
+    if gfx_num(b, "bpm", 0.0) <= 0.0 { fail crimson_err("bad_layer", "beat needs a positive bpm.") }
+    if gfx_num(b, "offset", 0.0) < 0.0 { fail crimson_err("bad_layer", "beat offset cannot be negative.") }
+    if !gfx_has_num(b, "amount") {
+        fail crimson_err("bad_layer", "beat needs a numeric amount.")
+    }
+}
+
+priv fn gfx_check_wiggle_one(w: std.json.Value) fails { CrimsonError } {
+    if !(w is .Object { .. }) { fail crimson_err("bad_layer", "Each wiggle entry must be an object.") }
+    gfx_check_keys(w, "property amount perSecond seed offset", "wiggle")?
+    let prop = gfx_text(w, "property")
+    if prop.is_empty() || !gfx_numeric_prop(prop) { fail crimson_err("bad_layer", "wiggle needs a numeric property.") }
+    if !gfx_has_num(w, "amount") {
+        fail crimson_err("bad_layer", "wiggle needs a numeric amount.")
+    }
+    if gfx_num(w, "perSecond", 0.0) <= 0.0 { fail crimson_err("bad_layer", "wiggle needs a positive perSecond.") }
+}
+
+priv fn gfx_check_wiggle(w: std.json.Value) fails { CrimsonError } {
+    if w is .List { items } {
+        if items.len() > 16 { fail crimson_err("bad_layer", "At most 16 wiggle entries are supported.") }
+        for i in 0..items.len() { gfx_check_wiggle_one(items[i].clone())? }
+    } else {
+        gfx_check_wiggle_one(w)?
+    }
+}
+
+priv fn gfx_check_animator_phase(p: std.json.Value) fails { CrimsonError } {
+    if !(p is .Object { .. }) { fail crimson_err("bad_layer", "An animator phase must be an object.") }
+    gfx_check_keys(p, "x y blur scale rotation opacity duration stagger easing curve order scatter seed", "animator phase")?
+    for key in ["x", "y", "blur", "scale", "rotation", "opacity", "duration", "stagger", "seed"] {
+        if p.get_view(key) is .Some(vv) {
+            if vv.as_f64() is .None { fail crimson_err("bad_layer", "animator $key must be numeric.") }
+        }
+    }
+    for key in ["duration", "stagger"] {
+        if gfx_num(p, key, 0.0) < 0.0 { fail crimson_err("bad_layer", "animator $key cannot be negative.") }
+    }
+    let easing = gfx_text(p, "easing")
+    if !easing.is_empty() && !gfx_valid_ease(easing) { fail crimson_err("bad_layer", "Unknown animator easing '$easing'.") }
+    let order = gfx_text(p, "order")
+    if !order.is_empty() && !gfx_in(order, ["forward", "backward", "center", "random"]) { fail crimson_err("bad_layer", "Unknown animator order '$order'.") }
+    if p.get_view("curve") is .Some(cv) { gfx_check_curve(cv)? }
+}
+
+priv fn gfx_check_animator(a: std.json.Value) fails { CrimsonError } {
+    if !(a is .Object { .. }) { fail crimson_err("bad_layer", "animator must be an object.") }
+    gfx_check_keys(a, "by clip in out", "animator")?
+    let by = gfx_text(a, "by")
+    if !by.is_empty() && !gfx_in(by, ["character", "word", "line"]) { fail crimson_err("bad_layer", "animator by must be character, word or line.") }
+    if a.get_view("in") is .Some(p) { gfx_check_animator_phase(p)? }
+    if a.get_view("out") is .Some(p) { gfx_check_animator_phase(p)? }
+}
+
+priv fn gfx_check_matte(m: std.json.Value) fails { CrimsonError } {
+    if !(m is .Object { .. }) { fail crimson_err("bad_layer", "matte must be an object.") }
+    gfx_check_keys(m, "layer mode", "matte")?
+    if gfx_text(m, "layer").is_empty() { fail crimson_err("bad_layer", "matte needs a layer id.") }
+    let mode = gfx_text(m, "mode")
+    if !mode.is_empty() && !gfx_in(mode, ["alpha", "alphaInverted", "luma", "lumaInverted"]) {
+        fail crimson_err("bad_layer", "matte mode must be alpha, alphaInverted, luma or lumaInverted.")
+    }
+}
+
+priv fn gfx_check_overrides(ov: std.json.Value) fails { CrimsonError } {
+    if !(ov is .Object { .. }) { fail crimson_err("bad_layer", "overrides must be an object keyed by aspect ratio.") }
+    if ov is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let patch = values[i].clone()
+            if !(patch is .Object { .. }) { fail crimson_err("bad_layer", "An override for ${keys[i]} must be an object.") }
+            gfx_check_keys(patch, GFX_LAYER_KEYS, "layer override")?
+            if patch.get_view("keyframes") is .Some(kf) {
+                let ks = gfx_list_of(patch, "keyframes")
+                gfx_check_keyframes(ks)?
+            }
+            if patch.get_view("beat") is .Some(b) { gfx_check_beat(b)? }
+            if patch.get_view("wiggle") is .Some(w) { gfx_check_wiggle(w)? }
+            if patch.get_view("animator") is .Some(a) { gfx_check_animator(a)? }
+        }
+    }
+}
+
+priv fn gfx_check_layer(l: std.json.Value, mut count: u64, depth: u64, mut all_ids: Vec<str>) fails { CrimsonError } {
+    if depth > GFX_MAX_DEPTH { fail crimson_err("bad_layer", "Graphics layers are nested too deeply.") }
+    if !(l is .Object { .. }) { fail crimson_err("bad_layer", "Each layer must be an object.") }
+    count += 1
+    if count > GFX_MAX_LAYERS { fail crimson_err("bad_layer", "A graphic may contain at most $GFX_MAX_LAYERS layers.") }
+    if l is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            if !GFX_LAYER_KEYS.split(" ").contains(keys[i]) {
+                fail crimson_err("bad_layer", "Unsupported layer field '${keys[i]}'. Use native Motion layer fields only, such as type, x, y, width, height, keyframes, beat, wiggle, animator, parent and matte.")
+            }
+        }
+    }
+    let id = gfx_text(l, "id")
+    if id.is_empty() || !is_safe_segment(id) || id.len() > 80 { fail crimson_err("bad_layer", "Each layer needs a safe id of 1 to 80 characters.") }
+    if all_ids.contains(id) { fail crimson_err("bad_layer", "Layer id '$id' is repeated in this graphic.") }
+    all_ids.push(id.clone())
+    let kind = gfx_text(l, "type")
+    if !gfx_in(kind, ["text", "caption", "callout", "shape", "image", "video", "cursor", "group", "null", "camera", "adjustment", "mask"]) {
+        fail crimson_err("bad_layer", "Unsupported layer type '$kind'.")
+    }
+    for key in ["x", "y", "width", "height", "anchorX", "anchorY", "scale", "rotation", "opacity", "fontSize", "weight", "radius", "padding", "tracking", "strokeWidth", "trim", "reveal", "pulse", "maskX", "maskY", "maskWidth", "maskHeight", "maskRadius", "maskFeather", "blur", "brightness", "contrast", "saturation", "exposure", "vignette", "glow", "grain", "speed", "endSpeed", "shutter"] {
+        if l.get_view(key) is .Some(vv) {
+            if vv.as_f64() is .None { fail crimson_err("bad_layer", "Layer field '$key' must be numeric.") }
+        }
+    }
+    if l.get_view("width") is .Some(vv) && gfx_num(l, "width", 0.0) <= 0.0 { fail crimson_err("bad_layer", "Layer width must be positive.") }
+    if l.get_view("height") is .Some(vv) && gfx_num(l, "height", 0.0) <= 0.0 { fail crimson_err("bad_layer", "Layer height must be positive.") }
+    if l.get_view("fontSize") is .Some(vv) && gfx_num(l, "fontSize", 0.0) <= 0.0 { fail crimson_err("bad_layer", "fontSize must be positive.") }
+    for key in ["start_ms", "duration_ms"] {
+        if l.get_view(key) is .Some(vv) {
+            if vv.as_f64() is .Some(x) { if x < 0.0 { fail crimson_err("bad_layer", "$key cannot be negative.") } }
+            else { fail crimson_err("bad_layer", "$key must be numeric.") }
+        }
+    }
+    if l.get_view("hidden") is .Some(vv) && vv.as_bool() is .None { fail crimson_err("bad_layer", "hidden must be true or false.") }
+    if l.get_view("parent") is .Some(pv) {
+        if pv.as_str() is .None { fail crimson_err("bad_layer", "parent must be a layer id.") }
+    }
+    if l.get_view("matte") is .Some(mv) { gfx_check_matte(mv)? }
+    if l.get_view("blend") is .Some(bv) {
+        let blend = bv.as_str() ?? ""
+        if !blend.is_empty() && !gfx_in(blend, ["normal", "screen", "multiply", "overlay", "difference", "add"]) {
+            fail crimson_err("bad_layer", "Unknown blend mode '$blend'.")
+        }
+    }
+    if l.get_view("mask") is .Some(mv) {
+        let m = mv.as_str() ?? ""
+        if !m.is_empty() && m != "rect" && m != "ellipse" { fail crimson_err("bad_layer", "mask must be rect or ellipse.") }
+    }
+    if l.get_view("keyframes") is .Some(_) { gfx_check_keyframes(gfx_list_of(l, "keyframes"))? }
+    if l.get_view("beat") is .Some(b) { gfx_check_beat(b)? }
+    if l.get_view("wiggle") is .Some(w) { gfx_check_wiggle(w)? }
+    if l.get_view("animator") is .Some(a) { gfx_check_animator(a)? }
+    if l.get_view("overrides") is .Some(o) { gfx_check_overrides(o)? }
+    if l.get_view("color") is .Some(cv) {
+        if cv.as_str() is .Some(cs) {
+            if !cs.is_empty() && !cs.starts_with("#") { fail crimson_err("bad_layer", "Colors must be hex values such as #ff2e4c.") }
+        } else { fail crimson_err("bad_layer", "color must be a hex string.") }
+    }
+    if l.get_view("background") is .Some(cv) {
+        if cv.as_str() is .Some(cs) {
+            if !cs.is_empty() && !cs.starts_with("#") { fail crimson_err("bad_layer", "background must be a hex color.") }
+        } else { fail crimson_err("bad_layer", "background must be a hex string.") }
+    }
+    if kind == "text" || kind == "caption" || kind == "callout" {
+        if l.get_view("text") is .None { fail crimson_err("bad_layer", "A $kind layer needs text.") }
+        if l.get_view("text") is .Some(tv) && tv.as_str() is .None { fail crimson_err("bad_layer", "Layer text must be a string.") }
+        let align = gfx_text(l, "align")
+        if !align.is_empty() && !gfx_in(align, ["left", "center", "right"]) { fail crimson_err("bad_layer", "align must be left, center or right.") }
+        if l.get_view("wordTimes") is .Some(wt) {
+            if !(wt is .List { .. }) { fail crimson_err("bad_layer", "wordTimes must be a list of millisecond times.") }
+            if wt is .List { items } {
+                for i in 0..items.len() { if items[i].as_f64() is .None || (items[i].as_f64() ?? -1.0) < 0.0 { fail crimson_err("bad_layer", "wordTimes must be nonnegative numbers.") } }
+            }
+        }
+    }
+    if kind == "shape" {
+        let s = gfx_text(l, "shape")
+        if !s.is_empty() && !gfx_in(s, ["rect", "ellipse", "line", "arrow", "star", "path"]) {
+            fail crimson_err("bad_layer", "Unknown shape '$s'.")
+        }
+        if s == "path" && l.get_view("points") is .None { fail crimson_err("bad_layer", "A path shape needs points.") }
+    }
+    if kind == "image" || kind == "video" {
+        if l.get_view("path") is .Some(pv) && pv.as_str() is .None { fail crimson_err("bad_layer", "Layer path must be a string.") }
+        let fit = gfx_text(l, "fit")
+        if !fit.is_empty() && !gfx_in(fit, ["fit", "fill", "stretch"]) { fail crimson_err("bad_layer", "fit must be fit, fill or stretch.") }
+    }
+    if kind == "group" {
+        let kids = gfx_list_of(l, "layers")
+        if l.get_view("layers") is .None { fail crimson_err("bad_layer", "A group layer needs a layers list.") }
+        if kids.len() > 0 {
+            for c in kids { gfx_check_layer(c, mut count, depth + 1, mut all_ids)? }
+        }
+    }
+}
+
+priv fn gfx_check_list_refs(layers: Vec<std.json.Value>) fails { CrimsonError } {
+    let ids: Vec<str> = []
+    for l in layers { ids.push(gfx_text(l, "id")) }
+    for l in layers {
+        let id = gfx_text(l, "id")
+        let parent = gfx_text(l, "parent")
+        if !parent.is_empty() {
+            if !ids.contains(parent) { fail crimson_err("bad_layer", "Layer '$id' names missing parent '$parent'.") }
+            // Walk up to reject cycles.
+            let cur = parent.clone()
+            let steps = 0u64
+            while !cur.is_empty() && steps <= ids.len() {
+                if cur == id { fail crimson_err("bad_layer", "Layer '$id' cannot be its own ancestor.") }
+                let next = ""
+                let found = false
+                for other in layers {
+                    if gfx_text(other, "id") == cur {
+                        next = gfx_text(other, "parent")
+                        found = true
+                        break
+                    }
+                }
+                if !found { break }
+                cur = next
+                steps += 1
+            }
+        }
+        if l.get_view("matte") is .Some(mv) {
+            let target = gfx_text(mv, "layer")
+            if target == id { fail crimson_err("bad_layer", "Layer '$id' cannot be its own matte.") }
+            if !ids.contains(target) { fail crimson_err("bad_layer", "Layer '$id' names missing matte layer '$target'.") }
+        }
+        if layer_kind(l) == "group" {
+            let kids = gfx_list_of(l, "layers")
+            if kids.len() > 0 { gfx_check_list_refs(kids)? }
+        }
+    }
+}
+
+pub fn validate_graphic_layers(layers: Vec<std.json.Value>) fails { CrimsonError } {
+    if layers.is_empty() { fail crimson_err("bad_layer", "A graphic needs at least one layer.") }
+    let count = 0u64
+    let ids: Vec<str> = []
+    for l in layers { gfx_check_layer(l, mut count, 0, mut ids)? }
+    gfx_check_list_refs(layers)?
+}
+
+priv fn gfx_validate_preset(p: GraphicPreset, built_in: bool) fails { CrimsonError } {
+    if p.id.is_empty() || !gfx_valid_id(p.id) { fail crimson_err("invalid_preset", "Preset id must be lowercase letters, digits and hyphens, up to 64 characters.") }
+    if p.name.trim().is_empty() || p.name.len() > 120 { fail crimson_err("invalid_preset", "A preset needs a name of 1 to 120 characters.") }
+    if p.category.len() > 60 { fail crimson_err("invalid_preset", "Preset category is longer than 60 characters.") }
+    if p.description.len() > 1000 { fail crimson_err("invalid_preset", "Preset description is longer than 1000 characters.") }
+    if gfx_norm_aspect(p.aspect) is .None { fail crimson_err("invalid_preset", "Preset aspect must be 16:9, 9:16, 1:1, 4:5, 3:2 or 21:9.") }
+    if p.layers.len() > GFX_MAX_LAYERS { fail crimson_err("invalid_preset", "Preset has too many layers.") }
+    validate_graphic_layers(p.layers.clone())?
+    let bytes = 0u64
+    for l in p.layers { bytes += l.encode().len() }
+    if bytes > GFX_MAX_PRESET_BYTES { fail crimson_err("invalid_preset", "Preset layers are too large.") }
+    if built_in && p.created_ms == 0 { fail crimson_err("invalid_preset", "Built-in preset is missing its timestamp.") }
+}
+
+// ---- Library storage -----------------------------------------------------------------------
+
+pub fn graphics_library_path(root: str) -> str { std.path.join(root, ".graphics.json") }
+
+@derive(std.Json)
+priv struct GfxLibrary {
+    pub schema: u64 = 1,
+    pub presets: Vec<GraphicPreset> = [],
+}
+
+priv fn gfx_load_saved(root: str) -> Vec<GraphicPreset> needs { std.sys.Fs } fails { CrimsonError } {
+    let path = graphics_library_path(root)
+    let has = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !has { return [] }
+    let text = gfx_read_text(path, "the graphics library", "corrupt_graphics")?
+    if text.len() > GFX_MAX_LIB_BYTES { fail crimson_err("corrupt_graphics", "The graphics library at $path is too large.") }
+    let lib = try { std.json.decode<GfxLibrary>(text)? } catch {
+        e => fail crimson_err("corrupt_graphics", "The graphics library at $path is not valid JSON: $e")
+    }
+    if lib.schema != 0 && lib.schema != 1 { fail crimson_err("corrupt_graphics", "The graphics library at $path uses an unknown schema.") }
+    if lib.presets.len() > GFX_MAX_PRESETS { fail crimson_err("corrupt_graphics", "The graphics library has more than $GFX_MAX_PRESETS presets.") }
+    let built_ins = built_in_presets()
+    let seen: Vec<str> = []
+    let out: Vec<GraphicPreset> = []
+    for p in lib.presets {
+        let q = p.clone()
+        q.built_in = false
+        if built_ins.any(|b| b.id == q.id) { fail crimson_err("corrupt_graphics", "The graphics library repeats built-in preset id '${q.id}'.") }
+        if seen.contains(q.id) { fail crimson_err("corrupt_graphics", "The graphics library repeats preset id '${q.id}'.") }
+        seen.push(q.id.clone())
+        let valid: Result<(), CrimsonError> = try { .Ok(gfx_validate_preset(q, false)?) } catch { e => .Err(e) }
+        if valid is .Err(e) { fail crimson_err("corrupt_graphics", "The graphics library at $path has an invalid preset: ${e.message}") }
+        out.push(q)
+    }
+    out
+}
+
+priv fn gfx_write_library(root: str, presets: Vec<GraphicPreset>) needs { std.sys.Fs } fails { CrimsonError } {
+    if presets.len() > GFX_MAX_PRESETS { fail crimson_err("too_many_presets", "A workspace can hold at most $GFX_MAX_PRESETS saved graphics.") }
+    let seen: Vec<str> = []
+    for p in presets {
+        if !seen.contains(p.id) { seen.push(p.id.clone()) } else { fail crimson_err("invalid_preset", "Preset id '${p.id}' is repeated.") }
+        gfx_validate_preset(p, false)?
+    }
+    let path = graphics_library_path(root)
+    try { std.sys.Fs.make_dir_all(root)? } catch { e => fail crimson_err("fs_error", "Could not prepare the workspace for $path: $e") }
+    let raw = std.json.encode(GfxLibrary { schema: 1, presets: presets.clone() })
+    let pretty = try { std.json.format_pretty(raw)? } catch { std.json.Bad { .. } => raw.clone() }
+    try { std.sys.Fs.write_atomic(path, std.bytes.of_str(pretty))? } catch { e => fail crimson_err("fs_error", "Could not save the graphics library $path: $e") }
+}
+
+pub fn list_presets(root: str) -> Vec<GraphicPreset> needs { std.sys.Fs } fails { CrimsonError } {
+    let out = built_in_presets()
+    for p in gfx_load_saved(root)? { out.push(p.clone()) }
+    out
+}
+
+priv fn gfx_find_preset_in(list: Vec<GraphicPreset>, key: str) -> Option<GraphicPreset> {
+    let k = key.trim()
+    if k.is_empty() { return .None }
+    for p in list { if p.id == k { return .Some(p.clone()) } }
+    let low = std.text.lower(k)
+    for p in list { if std.text.lower(p.name.trim()) == low { return .Some(p.clone()) } }
+    .None
+}
+
+pub fn find_preset(root: str, key: str) -> GraphicPreset needs { std.sys.Fs } fails { CrimsonError } {
+    let built = built_in_presets()
+    if gfx_find_preset_in(built, key) is .Some(p) { return p }
+    let saved = gfx_load_saved(root)?
+    match gfx_find_preset_in(saved, key) {
+        .Some(p) => p,
+        .None => fail crimson_err("preset_not_found", "No graphic preset named or identified by '$key'."),
+    }
+}
+
+pub fn show_preset(root: str, key: str) -> GraphicPreset needs { std.sys.Fs } fails { CrimsonError } {
+    let p = find_preset(root, key)?
+    let out = p.clone()
+    out.layers = p.layers.map(|l| gfx_copy(l))
+    out
+}
+
+// ---- Snapshot cleanup, saving, editing and export -----------------------------------------
+
+priv fn gfx_strip_keys(move v: std.json.Value) -> std.json.Value {
+    if v is .Object { keys, values } {
+        let nk: Vec<str> = []
+        let nv: Vec<std.json.Value> = []
+        for i in 0..keys.len() {
+            if GFX_PROVENANCE.split(" ").contains(keys[i]) { continue }
+            let child = values[i].clone()
+            let item = gfx_strip_keys(move child)
+            nk.push(keys[i].clone())
+            nv.push(item)
+        }
+        return gfx_jobj(nk, nv)
+    }
+    if v is .List { items } {
+        let out: Vec<std.json.Value> = []
+        for i in 0..items.len() {
+            let child = items[i].clone()
+            let item = gfx_strip_keys(move child)
+            out.push(item)
+        }
+        return gfx_jlist(out)
+    }
+    v.clone()
+}
+
+priv fn gfx_deep_strip_layers(mut layers: Vec<std.json.Value>) {
+    for i in 0..layers.len() {
+        let l = gfx_copy(layers[i])
+        let clean = gfx_strip_keys(move l)
+        if layer_kind(clean) == "group" {
+            let kids = gfx_list_of(clean, "layers")
+            gfx_deep_strip_layers(mut kids)
+            set_json(mut clean, "layers", gfx_jlist(kids))
+        }
+        layers[i] = clean
+    }
+}
+
+priv fn gfx_normalize_children(mut kids: Vec<std.json.Value>, parent_dur: u64) {
+    for j in 0..kids.len() {
+        let c = kids[j].clone()
+        let s = gfx_u64v(c, "start_ms", 0)
+        let d0 = gfx_u64v(c, "duration_ms", 0)
+        let d = if d0 > 0 { d0 } else if parent_dur > s { parent_dur - s } else { 1u64 }
+        gfx_set_u64(mut c, "start_ms", s)
+        gfx_set_u64(mut c, "duration_ms", d)
+        if layer_kind(c) == "group" {
+            let sub = gfx_list_of(c, "layers")
+            gfx_normalize_children(mut sub, d)
+            set_json(mut c, "layers", gfx_jlist(sub))
+        }
+        kids[j] = c
+    }
+}
+
+priv fn gfx_normalize_layers(mut layers: Vec<std.json.Value>) {
+    let total: u64 = 0
+    let min_start: u64 = 0xffffffffffffffffu64
+    for l in layers {
+        let s = gfx_u64v(l, "start_ms", 0)
+        let d = gfx_u64v(l, "duration_ms", 0)
+        if s < min_start { min_start = s }
+        if d > 0 && s + d > total { total = s + d }
+    }
+    let start0 = if min_start == 0xffffffffffffffffu64 { 0u64 } else { min_start }
+    if total == 0 { total = start0 + 3000 } else if total <= start0 { total = start0 + 3000 }
+    for i in 0..layers.len() {
+        let l = layers[i].clone()
+        let s = gfx_u64v(l, "start_ms", 0)
+        let d0 = gfx_u64v(l, "duration_ms", 0)
+        let ns = if s >= start0 { s - start0 } else { 0u64 }
+        let nd = if d0 > 0 { d0 } else if total > s { total - s } else { 1u64 }
+        gfx_set_u64(mut l, "start_ms", ns)
+        gfx_set_u64(mut l, "duration_ms", nd)
+        if layer_kind(l) == "group" {
+            let kids = gfx_list_of(l, "layers")
+            gfx_normalize_children(mut kids, nd)
+            set_json(mut l, "layers", gfx_jlist(kids))
+        }
+        layers[i] = l
+    }
+}
+
+priv fn gfx_snapshot_layers(layers: Vec<std.json.Value>) -> Vec<std.json.Value> fails { CrimsonError } {
+    let copied = layers.map(|l| gfx_copy(l))
+    let out = copied.clone()
+    gfx_deep_strip_layers(mut out)
+    gfx_normalize_layers(mut out)
+    validate_graphic_layers(out.clone())?
+    out
+}
+
+priv fn gfx_saved_index(saved: Vec<GraphicPreset>, id: str) -> Option<u64> {
+    for i in 0..saved.len() { if saved[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn gfx_built_in_id(id: str) -> bool {
+    for b in built_in_presets() { if b.id == id { return true } }
+    false
+}
+
+priv fn gfx_free_preset_id(root: str, name: str) -> str needs { std.sys.Fs } fails { CrimsonError } {
+    let base = slugify(name)
+    let saved = gfx_load_saved(root)?
+    let n = 1u64
+    let candidate = base.clone()
+    while gfx_built_in_id(candidate) || gfx_saved_index(saved, candidate).is_some() {
+        n += 1
+        candidate = "$base-$n"
+    }
+    candidate
+}
+
+pub fn save_preset_from_layers(root: str, name: str, category: str, description: str, aspect: str, layers: Vec<std.json.Value>) -> GraphicPreset needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    let clean_name = name.trim()
+    if clean_name.is_empty() || clean_name.len() > 120 { fail crimson_err("invalid_preset", "Give the preset a name of 1 to 120 characters.") }
+    let saved = gfx_load_saved(root)?
+    if saved.len() >= GFX_MAX_PRESETS { fail crimson_err("too_many_presets", "A workspace can hold at most $GFX_MAX_PRESETS saved graphics.") }
+    let layers_out = gfx_snapshot_layers(layers)?
+    let cat = if category.trim().is_empty() { "Custom".clone() } else { category.trim().clone() }
+    if cat.len() > 60 { fail crimson_err("invalid_preset", "Preset category is longer than 60 characters.") }
+    if description.trim().len() > 1000 { fail crimson_err("invalid_preset", "Preset description is longer than 1000 characters.") }
+    let a = if aspect.trim().is_empty() { "16:9".clone() } else { gfx_require_aspect(aspect)? }
+    let id = gfx_free_preset_id(root, clean_name)?
+    let now = now_ms()
+    let p = GraphicPreset { id: id.clone(), name: clean_name.clone(), category: cat, description: description.trim().clone(), aspect: a, layers: layers_out, created_ms: if now == 0 { 1 } else { now }, updated_ms: if now == 0 { 1 } else { now }, built_in: false }
+    saved.push(p.clone())
+    gfx_write_library(root, saved)?
+    p
+}
+
+pub fn update_preset(root: str, id: str, changes: PresetChanges) -> GraphicPreset needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    let saved = gfx_load_saved(root)?
+    let .Some(ix) = gfx_saved_index(saved, id) else {
+        if gfx_built_in_id(id) { fail crimson_err("built_in", "Built-in presets are read-only. Save a copy from your layers to change them.") }
+        fail crimson_err("preset_not_found", "No saved graphic preset with id '$id'.")
+    }
+    let old = saved[ix].clone()
+    let p = old.clone()
+    let has_change = !changes.name.trim().is_empty() || !changes.category.trim().is_empty() || !changes.description.trim().is_empty() || !changes.aspect.trim().is_empty() || changes.layers is .Some(_)
+    if !has_change { fail crimson_err("no_changes", "Give at least one field to edit.") }
+    if !changes.name.trim().is_empty() {
+        if changes.name.trim().len() > 120 { fail crimson_err("invalid_preset", "Preset name is longer than 120 characters.") }
+        p.name = changes.name.trim().clone()
+    }
+    if !changes.category.trim().is_empty() {
+        if changes.category.trim().len() > 60 { fail crimson_err("invalid_preset", "Preset category is longer than 60 characters.") }
+        p.category = changes.category.trim().clone()
+    }
+    if !changes.description.trim().is_empty() {
+        if changes.description.trim().len() > 1000 { fail crimson_err("invalid_preset", "Preset description is longer than 1000 characters.") }
+        p.description = changes.description.trim().clone()
+    }
+    if !changes.aspect.trim().is_empty() { p.aspect = gfx_require_aspect(changes.aspect)? }
+    if changes.layers is .Some(layers) { p.layers = gfx_snapshot_layers(layers)? }
+    let now = now_ms()
+    p.created_ms = old.created_ms
+    p.updated_ms = std.num.max(now, old.updated_ms + 1)
+    if p.updated_ms == 0 { p.updated_ms = 1 }
+    p.built_in = false
+    gfx_validate_preset(p, false)?
+    saved[ix] = p.clone()
+    gfx_write_library(root, saved)?
+    p
+}
+
+pub fn delete_preset(root: str, id: str) -> bool needs { std.sys.Fs } fails { CrimsonError } {
+    let saved = gfx_load_saved(root)?
+    let .Some(ix) = gfx_saved_index(saved, id) else {
+        if gfx_built_in_id(id) { fail crimson_err("built_in", "Built-in presets stay in Crimson and cannot be deleted.") }
+        fail crimson_err("preset_not_found", "No saved graphic preset with id '$id'.")
+    }
+    let _ = saved.try_remove(ix)
+    gfx_write_library(root, saved)?
+    true
+}
+
+pub fn export_preset(root: str, key: str, file: str) -> GraphicPreset needs { std.sys.Fs } fails { CrimsonError } {
+    if file.trim().is_empty() { fail crimson_err("bad_path", "Choose a file path for the exported preset.") }
+    let p = show_preset(root, key)?
+    let raw = std.json.encode(p)
+    let pretty = try { std.json.format_pretty(raw)? } catch { std.json.Bad { .. } => raw.clone() }
+    try { std.sys.Fs.write_atomic(file, std.bytes.of_str(pretty))? } catch { e => fail crimson_err("fs_error", "Could not write preset file $file: $e") }
+    p
+}
+
+priv fn gfx_parse_preset_value(v: std.json.Value) -> GraphicPreset fails { CrimsonError } {
+    if !(v is .Object { .. }) { fail crimson_err("bad_preset", "Each imported preset must be a JSON object.") }
+    try { std.json.decode<GraphicPreset>(v.encode())? } catch { e => fail crimson_err("bad_preset", "Invalid preset JSON: $e") }
+}
+
+priv fn gfx_import_entries(v: std.json.Value) -> Vec<std.json.Value> fails { CrimsonError } {
+    if v is .List { items } {
+        let out: Vec<std.json.Value> = []
+        for i in 0..items.len() { out.push(items[i].clone()) }
+        return out
+    }
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == "presets" {
+                let inner = values[i].clone()
+                if inner is .List { items } {
+                    let out: Vec<std.json.Value> = []
+                    for j in 0..items.len() { out.push(items[j].clone()) }
+                    return out
+                }
+                fail crimson_err("bad_preset", "The presets field in the import file must be a list.")
+            }
+        }
+        return [v.clone()]
+    }
+    fail crimson_err("bad_preset", "Import a preset object, a list of presets or an object with a presets list.")
+}
+
+pub fn import_presets(root: str, file: str) -> Vec<GraphicPreset> needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    if file.trim().is_empty() { fail crimson_err("bad_path", "Choose a preset JSON file to import.") }
+    let text = gfx_read_text(file, "preset file", "file_error")?
+    if text.len() > GFX_MAX_FILE_BYTES { fail crimson_err("too_large", "Preset import file is larger than 2 MB.") }
+    let rootv = try { std.json.Value.parse(text)? } catch { e => fail crimson_err("bad_preset", "Invalid preset JSON: $e") }
+    let entries = gfx_import_entries(rootv)?
+    if entries.is_empty() { fail crimson_err("bad_preset", "The import file has no presets.") }
+    if entries.len() > GFX_MAX_PRESETS { fail crimson_err("too_many_presets", "Too many presets in one import file.") }
+    let saved = gfx_load_saved(root)?
+    let imported: Vec<GraphicPreset> = []
+    let now = now_ms()
+    for entry in entries {
+        let p = gfx_parse_preset_value(entry)?
+        if gfx_built_in_id(p.id) { fail crimson_err("reserved_id", "Import file uses reserved built-in preset id '${p.id}'. Change its id first.") }
+        p.built_in = false
+        p.layers = gfx_snapshot_layers(p.layers)?
+        gfx_validate_preset(p, false)?
+        if gfx_saved_index(saved, p.id) is .Some(ix) {
+            let old = saved[ix].clone()
+            p.created_ms = old.created_ms
+            p.updated_ms = std.num.max(now, old.updated_ms + 1)
+            if p.updated_ms == 0 { p.updated_ms = 1 }
+            saved[ix] = p.clone()
+        } else {
+            if saved.len() >= GFX_MAX_PRESETS { fail crimson_err("too_many_presets", "A workspace can hold at most $GFX_MAX_PRESETS saved graphics.") }
+            p.created_ms = if now == 0 { 1 } else { now }
+            p.updated_ms = p.created_ms
+            saved.push(p.clone())
+        }
+        imported.push(p)
+    }
+    gfx_write_library(root, saved)?
+    imported
+}
+
+// ---- Instantiation, brand, data, timing and geometry ---------------------------------------
+
+priv fn gfx_mapped_color(value: str, primary: str, accent: str, bg: str) -> str {
+    if value == GFX_DEFAULT_PRIMARY { primary.clone() }
+    else if value == GFX_DEFAULT_ACCENT { accent.clone() }
+    else if value == GFX_DEFAULT_BG { bg.clone() }
+    else { value.clone() }
+}
+
+priv fn gfx_recolor_value(move v: std.json.Value, primary: str, accent: str, bg: str) -> std.json.Value {
+    if v is .List { items } {
+        let out: Vec<std.json.Value> = []
+        for i in 0..items.len() {
+            let child = items[i].clone()
+            out.push(gfx_recolor_value(move child, primary, accent, bg))
+        }
+        return gfx_jlist(out)
+    }
+    if v is .Object { keys, values } {
+        let nk: Vec<str> = []
+        let nv: Vec<std.json.Value> = []
+        for i in 0..keys.len() {
+            let k = keys[i].clone()
+            let child = values[i].clone()
+            nk.push(k.clone())
+            let colored = gfx_valid_color_key(k)
+            if colored && child.as_str() is .Some(cs) {
+                nv.push(.Str { value: gfx_mapped_color(cs, primary, accent, bg) })
+            } else {
+                nv.push(gfx_recolor_value(move child, primary, accent, bg))
+            }
+        }
+        return gfx_jobj(nk, nv)
+    }
+    v.clone()
+}
+
+priv fn gfx_recolor_layer(mut l: std.json.Value, primary: str, accent: str, bg: str) {
+    if l is .Object { keys, values } {
+        let nk: Vec<str> = []
+        let nv: Vec<std.json.Value> = []
+        for i in 0..keys.len() {
+            let k = keys[i].clone()
+            let child = values[i].clone()
+            nk.push(k.clone())
+            if gfx_valid_color_key(k) {
+                if child.as_str() is .Some(cs) {
+                    nv.push(.Str { value: gfx_mapped_color(cs, primary, accent, bg) })
+                } else if child is .Str { value } {
+                    nv.push(.Str { value: gfx_mapped_color(value, primary, accent, bg) })
+                } else {
+                    nv.push(child)
+                }
+            } else {
+                nv.push(gfx_recolor_value(move child, primary, accent, bg))
+            }
+        }
+        l = gfx_jobj(nk, nv)
+    }
+    if layer_kind(l) == "group" {
+        let kids = gfx_list_of(l, "layers")
+        for i in 0..kids.len() {
+            let c = kids[i].clone()
+            let cm = c
+            gfx_recolor_layer(mut cm, primary, accent, bg)
+            kids[i] = cm
+        }
+        set_json(mut l, "layers", gfx_jlist(kids))
+    }
+}
+
+priv fn gfx_recolor_layers(mut layers: Vec<std.json.Value>, primary: str, accent: str, bg: str) {
+    for i in 0..layers.len() {
+        let c = layers[i].clone()
+        let m = c
+        gfx_recolor_layer(mut m, primary, accent, bg)
+        layers[i] = m
+    }
+}
+
+priv fn gfx_apply_font_layer(mut l: std.json.Value, font: str) {
+    if font.is_empty() { return }
+    let k = layer_kind(l)
+    if k == "text" || k == "caption" || k == "callout" {
+        if gfx_text(l, "font").is_empty() { gfx_set_str(mut l, "font", font) }
+    }
+    if k == "group" {
+        let kids = gfx_list_of(l, "layers")
+        for i in 0..kids.len() { gfx_apply_font_layer(mut kids[i], font) }
+        set_json(mut l, "layers", gfx_jlist(kids))
+    }
+}
+
+priv fn gfx_apply_font(mut layers: Vec<std.json.Value>, font: str) {
+    if font.is_empty() { return }
+    for i in 0..layers.len() {
+        let l = layers[i].clone()
+        let m = l
+        gfx_apply_font_layer(mut m, font)
+        layers[i] = m
+    }
+}
+
+priv fn gfx_bpm_layer(mut l: std.json.Value, bpm: u64) {
+    if l.get_view("beat") is .Some(_) {
+        let b = l
+        if b.get_view("beat") is .Some(bv) {
+            let beat = bv.to_owned()
+            gfx_set_u64(mut beat, "bpm", bpm)
+            set_json(mut b, "beat", beat)
+        }
+        l = b
+    }
+    if layer_kind(l) == "group" {
+        let kids = gfx_list_of(l, "layers")
+        for i in 0..kids.len() { gfx_bpm_layer(mut kids[i], bpm) }
+        set_json(mut l, "layers", gfx_jlist(kids))
+    }
+}
+
+priv fn gfx_apply_bpm(mut layers: Vec<std.json.Value>, bpm: u64) fails { CrimsonError } {
+    if bpm == 0 { return }
+    if bpm > 1000 { fail crimson_err("bad_bpm", "bpm must be between 1 and 1000.") }
+    for i in 0..layers.len() {
+        let l = layers[i].clone()
+        let m = l
+        gfx_bpm_layer(mut m, bpm)
+        layers[i] = m
+    }
+}
+
+priv fn gfx_has_layer(layers: [std.json.Value], id: str) -> bool {
+    for l in layers {
+        if gfx_text(l, "id") == id { return true }
+        if layer_kind(l) == "group" {
+            let kids = gfx_list_of(l, "layers")
+            if gfx_has_layer(kids, id) { return true }
+        }
+    }
+    false
+}
+
+priv fn gfx_has_named(layers: [std.json.Value], name: str) -> bool {
+    for l in layers {
+        if gfx_text(l, "name") == name { return true }
+        if layer_kind(l) == "group" {
+            let kids = gfx_list_of(l, "layers")
+            if gfx_has_named(kids, name) { return true }
+        }
+    }
+    false
+}
+
+priv fn gfx_role_name(id: str) -> str {
+    if id == "chart-title" { return "Chart title".clone() }
+    if id == "chart-subtitle" { return "Chart subtitle".clone() }
+    if id == "chart-root" { return "Bar chart".clone() }
+    if id == "chart-axis" { return "Axis".clone() }
+    if id.starts_with("chart-bar-") { return "Bar ${id[10..id.len()]}".clone() }
+    if id.starts_with("chart-value-") { return "Value ${id[12..id.len()]}".clone() }
+    if id.starts_with("chart-label-") { return "Label ${id[12..id.len()]}".clone() }
+    if id == "stat-bg" { return "Card".clone() }
+    if id == "stat-accent" { return "Accent bar".clone() }
+    if id == "stat-label" { return "Label".clone() }
+    if id == "stat-value" { return "Value".clone() }
+    if id == "stat-delta" { return "Delta".clone() }
+    if id == "title-kicker" { return "Kicker".clone() }
+    if id == "title-main" { return "Title".clone() }
+    if id == "title-subtitle" { return "Subtitle".clone() }
+    if id == "title-rule" { return "Rule".clone() }
+    if id == "lt-name" { return "Name".clone() }
+    if id == "lt-role" { return "Role".clone() }
+    if id == "callout-pin" { return "Pin".clone() }
+    if id == "callout-line" { return "Connector".clone() }
+    if id == "callout-label" { return "Label".clone() }
+    if id == "callout-note" { return "Note".clone() }
+    if id == "social-frame" { return "Safe frame".clone() }
+    if id == "social-account" { return "Account".clone() }
+    if id == "social-title" { return "Title".clone() }
+    if id == "social-tag" { return "Tag".clone() }
+    if id == "caption-main" { return "Caption".clone() }
+    if id == "quote-mark" { return "Quote mark".clone() }
+    if id == "quote-main" { return "Quote".clone() }
+    if id == "quote-line" { return "Rule".clone() }
+    if id == "quote-by" { return "Attribution".clone() }
+    if id == "pulse-ring" { return "Pulse ring".clone() }
+    if id == "pulse-core" { return "Pulse core".clone() }
+    if id == "pulse-label" { return "Label".clone() }
+    ""
+}
+
+priv fn gfx_resolve_target(layers: [std.json.Value], id: str) -> str {
+    if gfx_has_layer(layers, id) { return id.clone() }
+    let alt = gfx_role_name(id)
+    if !alt.is_empty() && gfx_has_named(layers, alt) { return alt }
+    id.clone()
+}
+
+priv fn gfx_find_layer(layers: [std.json.Value], id: str) -> Option<std.json.Value> {
+    let target = gfx_resolve_target(layers, id)
+    for l in layers {
+        if gfx_text(l, "id") == target || gfx_text(l, "name") == target { return .Some(l.clone()) }
+        if layer_kind(l) == "group" {
+            let kids = gfx_list_of(l, "layers")
+            if gfx_find_layer(kids, target) is .Some(found) { return .Some(found) }
+        }
+    }
+    .None
+}
+
+priv fn gfx_set_field(mut layers: Vec<std.json.Value>, id: str, key: str, val: std.json.Value) -> bool {
+    let target = gfx_resolve_target(layers, id)
+    for i in 0..layers.len() {
+        let l = layers[i].clone()
+        if gfx_text(l, "id") == target || gfx_text(l, "name") == target {
+            let m = l.clone()
+            set_json(mut m, key, val.clone())
+            layers[i] = m
+            return true
+        }
+        if layer_kind(l) == "group" {
+            let kids = gfx_list_of(l, "layers")
+            if gfx_set_field(mut kids, target, key, val.clone()) {
+                let g = l.clone()
+                set_json(mut g, "layers", gfx_jlist(kids))
+                layers[i] = g
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn gfx_set_text(mut layers: Vec<std.json.Value>, id: str, text: str) -> bool {
+    gfx_set_field(mut layers, id, "text", .Str { value: text.clone() })
+}
+
+priv fn gfx_hide(mut layers: Vec<std.json.Value>, id: str, hidden: bool) -> bool {
+    gfx_set_field(mut layers, id, "hidden", .Bool { value: hidden })
+}
+
+priv fn gfx_data_number(v: std.json.Value) -> Option<f64> {
+    if v.as_f64() is .Some(x) { return .Some(x) }
+    if v.as_str() is .Some(s) {
+        if gfx_parse_f64(s) is .Some(x) { return .Some(x) }
+    }
+    .None
+}
+
+priv fn gfx_first_str(v: std.json.Value, names: [str]) -> Option<str> {
+    for n in names {
+        if v.get_view(n) is .Some(x) {
+            if x.as_str() is .Some(s) { return .Some(s.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn gfx_first_num(v: std.json.Value, names: [str]) -> Option<f64> {
+    for n in names {
+        if v.get_view(n) is .Some(x) {
+            if gfx_data_number(x.to_owned()) is .Some(f) { return .Some(f) }
+        }
+    }
+    .None
+}
+
+priv struct GfxChartData {
+    labels: Vec<str> = [],
+    values: Vec<f64> = [],
+    colors: Vec<str> = [],
+    title: str = "",
+    subtitle: str = "",
+    unit: str = "",
+    max: f64 = 0.0,
+    has_title: bool = false,
+    has_subtitle: bool = false,
+    has_values: bool = false,
+}
+
+priv fn gfx_parse_items(items: Vec<std.json.Value>, outer_labels: Vec<str>) -> (Vec<f64>, Vec<str>, Vec<str>) {
+    let values: Vec<f64> = []
+    let labels: Vec<str> = []
+    let colors: Vec<str> = []
+    for i in 0..items.len() {
+        let it = items[i].clone()
+        let val = 0.0
+        let lab = ""
+        let col = ""
+        if it is .Object { .. } {
+            if gfx_first_num(it, ["value", "number", "amount", "count", "metric"]) is .Some(x) { val = x }
+            if gfx_first_str(it, ["label", "name", "title"]) is .Some(s) { lab = s }
+            if gfx_first_str(it, ["color"]) is .Some(s) { col = s }
+        } else if gfx_data_number(it) is .Some(x) {
+            val = x
+        }
+        if lab.is_empty() && i < outer_labels.len() { lab = outer_labels[i].clone() }
+        values.push(val)
+        labels.push(lab)
+        colors.push(col)
+    }
+    (values, labels, colors)
+}
+
+priv fn gfx_parse_chart_data(data: std.json.Value) -> GfxChartData {
+    let out = GfxChartData {}
+    let d = data.clone()
+    if d is .List { items } {
+        let owned: Vec<std.json.Value> = []
+        for i in 0..items.len() { owned.push(items[i].clone()) }
+        let (v, l, c) = gfx_parse_items(owned, [])
+        out.values = v
+        out.labels = l
+        out.colors = c
+        out.has_values = out.values.len() > 0
+        return out
+    }
+    if !(d is .Object { .. }) { return out }
+    let outer: Vec<str> = []
+    if d.get_view("labels") is .Some(found) && found is .List { items } {
+        for i in 0..items.len() {
+            let it = items[i].clone()
+            if it.as_str() is .Some(s) { outer.push(s.clone()) } else { outer.push(gfx_fmt_num(gfx_data_number(it) ?? 0.0)) }
+        }
+    }
+    if gfx_first_str(d, ["title", "headline"]) is .Some(s) { out.title = s; out.has_title = true }
+    if gfx_first_str(d, ["subtitle", "sub", "subheadline"]) is .Some(s) { out.subtitle = s; out.has_subtitle = true }
+    if gfx_first_str(d, ["unit"]) is .Some(s) { out.unit = s }
+    if gfx_first_num(d, ["max"]) is .Some(x) { out.max = x }
+    let got = false
+    let arr: Vec<std.json.Value> = []
+    for key in ["values", "items", "bars", "data"] {
+        if got { continue }
+        if d.get_view(key) is .Some(found) {
+            if found is .List { items } {
+                for i in 0..items.len() { arr.push(items[i].clone()) }
+                got = true
+            } else if found is .Object { keys, values } {
+                let fv = found.to_owned()
+                if fv is .Object { keys: okeys, values: ovalues } {
+                    for i in 0..okeys.len() {
+                        out.labels.push(okeys[i].clone())
+                        out.values.push(gfx_data_number(ovalues[i].clone()) ?? 0.0)
+                        out.colors.push("".clone())
+                    }
+                    out.has_values = out.values.len() > 0
+                    got = true
+                }
+            }
+        }
+    }
+    if got && !arr.is_empty() {
+        let (v, l, c) = gfx_parse_items(arr, outer)
+        out.values = v
+        out.labels = l
+        out.colors = c
+        out.has_values = out.values.len() > 0
+    } else if !out.has_values && d.get_view("value") is .Some(vv) && gfx_data_number(vv.to_owned()) is .Some(x) {
+        out.values.push(x)
+        let lab = gfx_first_str(d, ["label", "name"]).unwrap_or("")
+        out.labels.push(lab)
+        out.colors.push("".clone())
+        out.has_values = true
+    }
+    out
+}
+
+priv fn gfx_apply_chart_data(mut layers: Vec<std.json.Value>, data: std.json.Value) fails { CrimsonError } {
+    let cd = gfx_parse_chart_data(data.clone())
+    if cd.has_title { let _ = gfx_set_text(mut layers, "chart-title", cd.title.clone()); let _ = gfx_set_text(mut layers, "title-main", cd.title.clone()) }
+    if cd.has_subtitle { let _ = gfx_set_text(mut layers, "chart-subtitle", cd.subtitle.clone()); let _ = gfx_set_text(mut layers, "title-subtitle", cd.subtitle.clone()) }
+    if !cd.has_values { return }
+    let slots = 5u64
+    let maxv = cd.max
+    if maxv <= 0.0 {
+        let m = 0.0
+        for v in cd.values { if v > m { m = v } }
+        maxv = if m > 0.0 { m } else { 1.0 }
+    }
+    for s in 0..slots {
+        let n = s + 1
+        let bar_id = "chart-bar-${n}"
+        let val_id = "chart-value-${n}"
+        let lab_id = "chart-label-${n}"
+        if s >= cd.values.len() {
+            let _ = gfx_hide(mut layers, bar_id, true)
+            let _ = gfx_hide(mut layers, val_id, true)
+            let _ = gfx_hide(mut layers, lab_id, true)
+            continue
+        }
+        let value = cd.values[s]
+        let share = if value > 0.0 { std.f64.min(1.0, value / maxv) } else { 0.0 }
+        let h = std.f64.max(0.6, share * 40.0)
+        let bar_y = 78.0 - h / 2.0
+        let val_y = 78.0 - h - 3.0
+        let _ = gfx_hide(mut layers, bar_id, false)
+        let _ = gfx_set_field(mut layers, bar_id, "height", std.json.Value.from_f64(h))
+        let _ = gfx_set_field(mut layers, bar_id, "y", std.json.Value.from_f64(bar_y))
+        if s < cd.colors.len() && !cd.colors[s].is_empty() {
+            let _ = gfx_set_field(mut layers, bar_id, "color", .Str { value: cd.colors[s].clone() })
+        }
+        let vtext = "${gfx_fmt_num(value)}${cd.unit}"
+        let _ = gfx_hide(mut layers, val_id, false)
+        let _ = gfx_set_text(mut layers, val_id, vtext)
+        let _ = gfx_set_field(mut layers, val_id, "y", std.json.Value.from_f64(val_y))
+        let _ = gfx_hide(mut layers, lab_id, false)
+        if s < cd.labels.len() && !cd.labels[s].is_empty() {
+            let _ = gfx_set_text(mut layers, lab_id, cd.labels[s].clone())
+        }
+    }
+}
+
+priv fn gfx_apply_stat_data(mut layers: Vec<std.json.Value>, data: std.json.Value) fails { CrimsonError } {
+    if data.as_str() is .Some(s) {
+        let _ = gfx_set_text(mut layers, "stat-value", s.clone())
+        return
+    }
+    if data.as_f64() is .Some(n) {
+        let _ = gfx_set_text(mut layers, "stat-value", gfx_fmt_num(n))
+        return
+    }
+    if !(data is .Object { .. }) { return }
+    let d = data.clone()
+    let unit = gfx_first_str(d, ["unit"]).unwrap_or("")
+    let set_value = false
+    if gfx_first_str(d, ["label", "title", "heading"]) is .Some(s) {
+        let _ = gfx_set_text(mut layers, "stat-label", s)
+        let _ = gfx_set_text(mut layers, "stat-title", gfx_first_str(d, ["label", "title", "heading"]).unwrap_or(""))
+    }
+    if gfx_first_num(d, ["value", "metric", "number"]) is .Some(n) {
+        let _ = gfx_set_text(mut layers, "stat-value", "${gfx_fmt_num(n)}$unit")
+        set_value = true
+    } else if gfx_first_str(d, ["value", "metric", "number", "text"]) is .Some(s) {
+        let _ = gfx_set_text(mut layers, "stat-value", "${s}$unit")
+        set_value = true
+    } else if !unit.is_empty() {
+        if gfx_find_layer(layers, "stat-value") is .Some(l) {
+            let _ = gfx_set_text(mut layers, "stat-value", "${gfx_text(l, "text")}$unit")
+        }
+        set_value = true
+    }
+    if gfx_first_str(d, ["delta", "change", "note", "caption", "subtitle"]) is .Some(s) {
+        let _ = gfx_set_text(mut layers, "stat-delta", s)
+    }
+}
+
+priv fn gfx_text_targets(key: str) -> Vec<str> {
+    if key == "title" || key == "headline" { return gfx_strs(["title-main", "title", "chart-title", "social-title", "quote-main", "caption-main", "callout-label", "stat-label", "stat-title", "label", "pulse-label"]) }
+    if key == "subtitle" || key == "sub" || key == "subheadline" { return gfx_strs(["title-subtitle", "subtitle", "chart-subtitle", "social-tag", "stat-delta"]) }
+    if key == "text" { return gfx_strs(["title-main", "title", "callout-label", "quote-main", "caption-main", "social-title", "stat-value", "label", "pulse-label"]) }
+    if key == "label" { return gfx_strs(["stat-label", "callout-label", "label", "title-main"]) }
+    if key == "name" { return gfx_strs(["lt-name", "name"]) }
+    if key == "role" { return gfx_strs(["lt-role", "role"]) }
+    if key == "account" || key == "handle" { return gfx_strs(["social-account", "account"]) }
+    if key == "tag" || key == "cta" { return gfx_strs(["social-tag", "tag", "cta"]) }
+    if key == "quote" { return gfx_strs(["quote-main", "quote"]) }
+    if key == "author" || key == "by" || key == "attribution" { return gfx_strs(["quote-by", "author", "by", "attribution"]) }
+    if key == "caption" { return gfx_strs(["caption-main", "caption"]) }
+    if key == "value" { return gfx_strs(["stat-value", "value"]) }
+    if key == "delta" || key == "change" { return gfx_strs(["stat-delta", "delta"]) }
+    []
+}
+
+priv fn gfx_apply_text_data(mut layers: Vec<std.json.Value>, data: std.json.Value) {
+    if data.as_str() is .Some(s) {
+        for id in ["title-main", "title", "callout-label", "quote-main", "caption-main", "social-title", "label"] {
+            if gfx_set_text(mut layers, id, s.clone()) { return }
+        }
+        return
+    }
+    if data.as_f64() is .Some(n) {
+        let s = gfx_fmt_num(n)
+        for id in ["stat-value", "value", "title-main", "title"] {
+            if gfx_set_text(mut layers, id, s.clone()) { return }
+        }
+        return
+    }
+    if !(data is .Object { .. }) { return }
+    let d = data.clone()
+    if d is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let key = keys[i].clone()
+            let val = values[i].clone()
+            if key == "wordTimes" {
+                if val is .List { .. } {
+                    let _ = gfx_set_field(mut layers, "caption-main", "wordTimes", val)
+                }
+                continue
+            }
+            let targets = gfx_text_targets(key)
+            if targets.is_empty() { continue }
+            let text = if val.as_str() is .Some(s) { s.clone() } else if val.as_f64() is .Some(n) { gfx_fmt_num(n) } else { continue }
+            if key == "value" && (d.get_view("unit") is .Some(u) && u.as_str() is .Some(us)) {
+                text = "$text$us"
+            }
+            for id in targets {
+                if gfx_set_text(mut layers, id, text.clone()) { break }
+            }
+        }
+    }
+}
+
+priv fn gfx_apply_data(mut layers: Vec<std.json.Value>, data: std.json.Value) fails { CrimsonError } {
+    if data.is_null() { return }
+    if gfx_has_layer(layers, "chart-root") || gfx_has_layer(layers, "chart-bar-1") || gfx_has_named(layers, "Bar chart") || gfx_has_named(layers, "Bar 1") {
+        gfx_apply_chart_data(mut layers, data)?
+        return
+    }
+    if gfx_has_layer(layers, "stat-value") || gfx_has_layer(layers, "stat-label") || gfx_has_named(layers, "Card") || gfx_has_named(layers, "Delta") {
+        gfx_apply_stat_data(mut layers, data)?
+        return
+    }
+    gfx_apply_text_data(mut layers, data)
+}
+
+priv fn gfx_scale_animator_phase(mut p: std.json.Value, factor: f64) {
+    for key in ["duration", "stagger"] {
+        if p.get_view(key) is .Some(_) {
+            let x = gfx_num(p, key, 0.0) * factor
+            let r = if key == "duration" { std.f64.max(1.0, std.f64.round(x)) } else { std.f64.max(0.0, std.f64.round(x)) }
+            gfx_set_num(mut p, key, r)
+        }
+    }
+}
+
+priv fn gfx_scale_layer_times(mut l: std.json.Value, factor: f64) {
+    let s = gfx_u64v(l, "start_ms", 0)
+    let d = gfx_u64v(l, "duration_ms", 0)
+    gfx_set_u64(mut l, "start_ms", std.f64.round(s.to_f64() * factor).to_u64())
+    if d > 0 {
+        let nd = std.f64.round(d.to_f64() * factor).to_u64()
+        gfx_set_u64(mut l, "duration_ms", if nd < 1 { 1u64 } else { nd })
+    }
+    if l.get_view("keyframes") is .Some(_) {
+        let keys = gfx_list_of(l, "keyframes")
+        for i in 0..keys.len() {
+            let k = keys[i].clone()
+            let t = gfx_num(k, "time", 0.0) * factor
+            let m = k.clone()
+            gfx_set_num(mut m, "time", std.f64.round(t))
+            keys[i] = m
+        }
+        set_json(mut l, "keyframes", gfx_jlist(keys))
+    }
+    if l.get_view("wordTimes") is .Some(wt) && wt is .List { items } {
+        let out: Vec<std.json.Value> = []
+        for i in 0..items.len() {
+            let t = (items[i].as_f64() ?? 0.0) * factor
+            out.push(std.json.Value.from_f64(std.f64.round(t)))
+        }
+        set_json(mut l, "wordTimes", gfx_jlist(out))
+    }
+    if l.get_view("beat") is .Some(_) {
+        let b = l.clone()
+        if b.get_view("beat") is .Some(bv) {
+            let beat = bv.to_owned()
+            gfx_set_num(mut beat, "offset", std.f64.round(gfx_num(beat, "offset", 0.0) * factor))
+            let m = l.clone()
+            set_json(mut m, "beat", beat)
+            l = m
+        }
+    }
+    if l.get_view("animator") is .Some(a) {
+        let an = a.to_owned()
+        if an.get_view("in") is .Some(p) {
+            let pv = p.to_owned()
+            let ph = pv
+            gfx_scale_animator_phase(mut ph, factor)
+            set_json(mut an, "in", ph)
+        }
+        if an.get_view("out") is .Some(p) {
+            let pv = p.to_owned()
+            let ph = pv
+            gfx_scale_animator_phase(mut ph, factor)
+            set_json(mut an, "out", ph)
+        }
+        let m = l.clone()
+        set_json(mut m, "animator", an)
+        l = m
+    }
+    if layer_kind(l) == "group" {
+        let kids = gfx_list_of(l, "layers")
+        for i in 0..kids.len() {
+            let c = kids[i].clone()
+            let cm = c
+            gfx_scale_layer_times(mut cm, factor)
+            kids[i] = cm
+        }
+        let m = l.clone()
+        set_json(mut m, "layers", gfx_jlist(kids))
+        l = m
+    }
+}
+
+priv fn gfx_scale_layers_times(mut layers: Vec<std.json.Value>, factor: f64) {
+    if factor == 1.0 { return }
+    for i in 0..layers.len() {
+        let l = layers[i].clone()
+        let m = l
+        gfx_scale_layer_times(mut m, factor)
+        layers[i] = m
+    }
+}
+
+priv fn gfx_scale_animator_durations_only(mut l: std.json.Value, factor: f64) {
+    if l.get_view("animator") is .Some(a) {
+        let an = a.to_owned()
+        if an.get_view("in") is .Some(p) {
+            let pv = p.to_owned()
+            let ph = pv
+            gfx_scale_animator_phase(mut ph, factor)
+            set_json(mut an, "in", ph)
+        }
+        if an.get_view("out") is .Some(p) {
+            let pv = p.to_owned()
+            let ph = pv
+            gfx_scale_animator_phase(mut ph, factor)
+            set_json(mut an, "out", ph)
+        }
+        set_json(mut l, "animator", an)
+    }
+    if layer_kind(l) == "group" {
+        let kids = gfx_list_of(l, "layers")
+        for i in 0..kids.len() {
+            let c = kids[i].clone()
+            let cm = c
+            gfx_scale_animator_durations_only(mut cm, factor)
+            kids[i] = cm
+        }
+        set_json(mut l, "layers", gfx_jlist(kids))
+    }
+}
+
+priv fn gfx_total_ms(layers: [std.json.Value]) -> u64 {
+    let total = 0u64
+    for l in layers {
+        let s = gfx_u64v(l, "start_ms", 0)
+        let d = gfx_u64v(l, "duration_ms", 0)
+        let e = if d > 0 { s + d } else { s }
+        if e > total { total = e }
+    }
+    total
+}
+
+priv fn gfx_ensure_timing(mut layers: Vec<std.json.Value>, fallback: u64) {
+    let total = gfx_total_ms(layers)
+    let base = if total > 0 { total } else { fallback }
+    for i in 0..layers.len() {
+        let l = layers[i].clone()
+        let s = gfx_u64v(l, "start_ms", 0)
+        let d = gfx_u64v(l, "duration_ms", 0)
+        let nd = if d > 0 { d } else if base > s { base - s } else { fallback }
+        let m = l
+        gfx_set_u64(mut m, "start_ms", s)
+        gfx_set_u64(mut m, "duration_ms", if nd > 0 { nd } else { 1u64 })
+        if layer_kind(m) == "group" {
+            let kids = gfx_list_of(m, "layers")
+            gfx_normalize_children(mut kids, nd)
+            set_json(mut m, "layers", gfx_jlist(kids))
+        }
+        layers[i] = m
+    }
+}
+
+priv fn gfx_default_w(kind: str) -> f64 {
+    if kind == "text" || kind == "caption" || kind == "callout" { 60.0 }
+    else if kind == "shape" || kind == "image" || kind == "video" { 25.0 }
+    else if kind == "cursor" { 5.0 }
+    else if kind == "null" { 4.5 }
+    else if kind == "group" { 100.0 }
+    else { 100.0 }
+}
+
+priv fn gfx_default_h(kind: str) -> f64 {
+    if kind == "text" || kind == "caption" || kind == "callout" { 16.0 }
+    else if kind == "shape" || kind == "image" || kind == "video" { 20.0 }
+    else if kind == "cursor" { 8.0 }
+    else if kind == "null" { 8.0 }
+    else if kind == "group" { 100.0 }
+    else { 100.0 }
+}
+
+priv fn gfx_eff_w(l: std.json.Value) -> f64 {
+    if l.get_view("width") is .Some(_) { return gfx_num(l, "width", gfx_default_w(layer_kind(l))) }
+    gfx_default_w(layer_kind(l))
+}
+
+priv fn gfx_eff_h(l: std.json.Value) -> f64 {
+    if l.get_view("height") is .Some(_) { return gfx_num(l, "height", gfx_default_h(layer_kind(l))) }
+    gfx_default_h(layer_kind(l))
+}
+
+priv fn gfx_clamp_box(x: f64, y: f64, w: f64, h: f64, ax: f64, ay: f64, margin: f64) -> (f64, f64, f64, f64) {
+    let low = margin
+    let high = 100.0 - margin
+    let maxw = std.f64.max(0.0, high - low)
+    let ww = w
+    let hh = h
+    if ww > maxw { ww = maxw }
+    if hh > maxw { hh = maxw }
+    let xx = x
+    let yy = y
+    let lx = xx - ax / 100.0 * ww
+    let rx = lx + ww
+    if lx < low { xx += low - lx } else if rx > high { xx -= rx - high }
+    let ty = yy - ay / 100.0 * hh
+    let by = ty + hh
+    if ty < low { yy += low - ty } else if by > high { yy -= by - high }
+    (xx, yy, ww, hh)
+}
+
+priv fn gfx_scale_geometry(mut l: std.json.Value, wf: f64, hf: f64) {
+    let kind = layer_kind(l)
+    if kind == "camera" || kind == "adjustment" || kind == "mask" { return }
+    let w = gfx_eff_w(l)
+    let h = gfx_eff_h(l)
+    let x = gfx_num(l, "x", 50.0)
+    let y = gfx_num(l, "y", 50.0)
+    gfx_set_num(mut l, "x", 50.0 + (x - 50.0) * wf)
+    gfx_set_num(mut l, "y", 50.0 + (y - 50.0) * hf)
+    gfx_set_num(mut l, "width", w * wf)
+    gfx_set_num(mut l, "height", h * hf)
+    if kind == "text" || kind == "caption" || kind == "callout" {
+        let fs = if l.get_view("fontSize") is .Some(_) { gfx_num(l, "fontSize", 6.0) } else { 6.0 }
+        gfx_set_num(mut l, "fontSize", fs * hf)
+    }
+}
+
+priv fn gfx_ancestor_offset(layers: [std.json.Value], parent: str) -> (f64, f64) {
+    let ax = 0.0
+    let ay = 0.0
+    let cur = parent.clone()
+    let steps = 0u64
+    while !cur.is_empty() && steps <= layers.len() {
+        let found = false
+        for l in layers {
+            if gfx_text(l, "id") == cur {
+                ax += gfx_num(l, "x", 50.0) - 50.0
+                ay += gfx_num(l, "y", 50.0) - 50.0
+                cur = gfx_text(l, "parent")
+                found = true
+                break
+            }
+        }
+        if !found { break }
+        steps += 1
+    }
+    (ax, ay)
+}
+
+priv fn gfx_transform_layers(mut layers: Vec<std.json.Value>, wf: f64, hf: f64, margin: f64) {
+    for i in 0..layers.len() {
+        let l = layers[i].clone()
+        let m = l
+        gfx_scale_geometry(mut m, wf, hf)
+        layers[i] = m
+    }
+    // Unparented drawn layers clamp their own boxes first.
+    for i in 0..layers.len() {
+        let l = layers[i].clone()
+        let kind = layer_kind(l)
+        let parent = gfx_text(l, "parent")
+        if parent.is_empty() && kind != "null" && kind != "camera" && kind != "adjustment" && kind != "mask" {
+            let x = gfx_num(l, "x", 50.0)
+            let y = gfx_num(l, "y", 50.0)
+            let w = gfx_eff_w(l)
+            let h = gfx_eff_h(l)
+            let ax = gfx_num(l, "anchorX", 50.0)
+            let ay = gfx_num(l, "anchorY", 50.0)
+            let (nx, ny, nw, nh) = gfx_clamp_box(x, y, w, h, ax, ay, margin)
+            let m = l
+            gfx_set_num(mut m, "x", nx)
+            gfx_set_num(mut m, "y", ny)
+            gfx_set_num(mut m, "width", nw)
+            gfx_set_num(mut m, "height", nh)
+            layers[i] = m
+        }
+    }
+    // Children of parent rigs clamp their final canvas bounds by shifting their local offset.
+    for i in 0..layers.len() {
+        let l = layers[i].clone()
+        let kind = layer_kind(l)
+        let parent = gfx_text(l, "parent")
+        if !parent.is_empty() && kind != "null" && kind != "camera" && kind != "adjustment" && kind != "mask" {
+            let (ax, ay) = gfx_ancestor_offset(layers, parent)
+            let x = gfx_num(l, "x", 50.0)
+            let y = gfx_num(l, "y", 50.0)
+            let w = gfx_eff_w(l)
+            let h = gfx_eff_h(l)
+            let anX = gfx_num(l, "anchorX", 50.0)
+            let anY = gfx_num(l, "anchorY", 50.0)
+            let ex = x + ax
+            let ey = y + ay
+            let (cx, cy, nw, nh) = gfx_clamp_box(ex, ey, w, h, anX, anY, margin)
+            let m = l
+            gfx_set_num(mut m, "x", x + (cx - ex))
+            gfx_set_num(mut m, "y", y + (cy - ey))
+            gfx_set_num(mut m, "width", nw)
+            gfx_set_num(mut m, "height", nh)
+            layers[i] = m
+        }
+    }
+}
+
+// ---- Fresh ids, provenance and bounds ------------------------------------------------------
+
+priv fn gfx_collect_ids(layers: [std.json.Value], mut out: Vec<str>, depth: u64) {
+    if depth > GFX_MAX_DEPTH { return }
+    for l in layers {
+        let id = gfx_text(l, "id")
+        if !id.is_empty() && !out.contains(id) { out.push(id.clone()) }
+        if layer_kind(l) == "group" { gfx_collect_ids(gfx_list_of(l, "layers"), mut out, depth + 1) }
+    }
+}
+
+priv fn gfx_collect_old_ids(layers: [std.json.Value], mut out: Vec<str>, depth: u64) {
+    if depth > GFX_MAX_DEPTH { return }
+    for l in layers {
+        let id = gfx_text(l, "id")
+        if !id.is_empty() { out.push(id.clone()) }
+        if layer_kind(l) == "group" { gfx_collect_old_ids(gfx_list_of(l, "layers"), mut out, depth + 1) }
+    }
+}
+
+priv fn gfx_make_id(mut used: Vec<str>) -> str {
+    let n = used.len() + 1
+    let candidate = "layer-${pad2(n)}"
+    while used.contains(candidate) {
+        n += 1
+        candidate = "layer-${pad2(n)}"
+    }
+    used.push(candidate.clone())
+    "${used[used.len() - 1]}"
+}
+
+priv fn gfx_map_lookup(map: Vec<(str, str)>, old: str) -> Option<str> {
+    for pair in map { if pair.0 == old { return .Some(pair.1.clone()) } }
+    .None
+}
+
+priv fn gfx_remap_layer(mut l: std.json.Value, map: Vec<(str, str)>, depth: u64) {
+    if depth > GFX_MAX_DEPTH { return }
+    let old = gfx_text(l, "id")
+    if gfx_map_lookup(map, old) is .Some(id) { gfx_set_str(mut l, "id", id) }
+    let parent = gfx_text(l, "parent")
+    if !parent.is_empty() {
+        if gfx_map_lookup(map, parent) is .Some(id) { gfx_set_str(mut l, "parent", id) }
+    }
+    if l.get_view("matte") is .Some(mv) {
+        let target = gfx_text(mv, "layer")
+        if gfx_map_lookup(map, target) is .Some(id) {
+            let matte = mv.to_owned()
+            gfx_set_str(mut matte, "layer", id)
+            set_json(mut l, "matte", matte)
+        }
+    }
+    if layer_kind(l) == "group" {
+        let kids = gfx_list_of(l, "layers")
+        for i in 0..kids.len() {
+            let c = kids[i].clone()
+            let cm = c
+            gfx_remap_layer(mut cm, map, depth + 1)
+            kids[i] = cm
+        }
+        set_json(mut l, "layers", gfx_jlist(kids))
+    }
+}
+
+priv fn gfx_fresh_ids(move layers: Vec<std.json.Value>, existing: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let used: Vec<str> = []
+    gfx_collect_ids(existing, mut used, 0)
+    let old: Vec<str> = []
+    gfx_collect_old_ids(layers, mut old, 0)
+    let map: Vec<(str, str)> = []
+    for id in old {
+        let fresh = gfx_make_id(mut used)
+        map.push((id.clone(), fresh.clone()))
+    }
+    for i in 0..layers.len() {
+        let l = layers[i].clone()
+        let m = l
+        gfx_remap_layer(mut m, map, 0)
+        layers[i] = m
+    }
+    layers
+}
+
+priv fn gfx_provenance_layer(mut l: std.json.Value, preset_id: str, preset_name: str, revision: str, source: str, depth: u64) {
+    if depth > GFX_MAX_DEPTH { return }
+    gfx_set_str(mut l, "preset_id", preset_id)
+    gfx_set_str(mut l, "preset_name", preset_name)
+    gfx_set_str(mut l, "preset_revision", revision)
+    gfx_set_str(mut l, "preset_source", source)
+    if layer_kind(l) == "group" {
+        let kids = gfx_list_of(l, "layers")
+        for i in 0..kids.len() {
+            let c = kids[i].clone()
+            let cm = c
+            gfx_provenance_layer(mut cm, preset_id, preset_name, revision, source, depth + 1)
+            kids[i] = cm
+        }
+        set_json(mut l, "layers", gfx_jlist(kids))
+    }
+}
+
+priv fn gfx_add_provenance(mut layers: Vec<std.json.Value>, preset: GraphicPreset) {
+    let rev = if preset.built_in { "1".clone() } else if preset.updated_ms > 0 { "${preset.updated_ms}" } else { "1".clone() }
+    let source = if preset.built_in { "built-in".clone() } else { "library".clone() }
+    for i in 0..layers.len() {
+        let l = layers[i].clone()
+        let m = l
+        gfx_provenance_layer(mut m, preset.id, preset.name, rev, source, 0)
+        layers[i] = m
+    }
+}
+
+priv fn gfx_bounds_for(layers: [std.json.Value], margin: f64) -> (Vec<GraphicBounds>, Vec<str>, bool, Vec<str>) {
+    let bounds: Vec<GraphicBounds> = []
+    let texts: Vec<str> = []
+    let warnings: Vec<str> = []
+    let inside = true
+    // Top-level positions first (parents before or after is resolved by ancestor lookup).
+    let top_eff: Vec<(f64, f64)> = []
+    for l in layers {
+        let id = gfx_text(l, "id")
+        let x = gfx_num(l, "x", 50.0)
+        let y = gfx_num(l, "y", 50.0)
+        let parent = gfx_text(l, "parent")
+        let (ax, ay): (f64, f64) = if parent.is_empty() { (0.0, 0.0) } else { gfx_ancestor_offset(layers, parent) }
+        top_eff.push((x + ax, y + ay))
+        let _ = id
+    }
+    for i in 0..layers.len() {
+        let l = layers[i].clone()
+        let kind = layer_kind(l)
+        if gfx_bool(l, "hidden", false) { continue }
+        let id = gfx_text(l, "id")
+        if kind == "text" || kind == "caption" || kind == "callout" {
+            let t = gfx_text(l, "text")
+            if !t.is_empty() { texts.push(t) }
+        }
+        if kind == "null" || kind == "camera" || kind == "adjustment" || kind == "mask" { continue }
+        let w = gfx_eff_w(l)
+        let h = gfx_eff_h(l)
+        let ax = gfx_num(l, "anchorX", 50.0)
+        let ay = gfx_num(l, "anchorY", 50.0)
+        let (ex, ey) = top_eff[i]
+        let left = ex - ax / 100.0 * w
+        let top = ey - ay / 100.0 * h
+        let right = left + w
+        let bottom = top + h
+        let ok = left >= margin - 0.02 && top >= margin - 0.02 && right <= 100.0 - margin + 0.02 && bottom <= 100.0 - margin + 0.02
+        if !ok { warnings.push("Layer '$id' extends outside the ${gfx_fmt_num(margin)}% safe area.") }
+        bounds.push(GraphicBounds { id: id.clone(), kind: kind.clone(), x: ex, y: ey, width: w, height: h, left, top, right, bottom, inside_safe: ok })
+        if kind == "group" {
+            let kids = gfx_list_of(l, "layers")
+            gfx_group_bounds(kids, left, top, w, h, margin, mut bounds, mut texts, mut warnings)
+        }
+    }
+    for b in bounds { if !b.inside_safe { inside = false } }
+    (bounds, texts, inside, warnings)
+}
+
+priv fn gfx_group_bounds(kids: Vec<std.json.Value>, gx: f64, gy: f64, gw: f64, gh: f64, margin: f64, mut bounds: Vec<GraphicBounds>, mut texts: Vec<str>, mut warnings: Vec<str>) {
+    for l in kids {
+        let kind = layer_kind(l)
+        if gfx_bool(l, "hidden", false) { continue }
+        let id = gfx_text(l, "id")
+        if kind == "text" || kind == "caption" || kind == "callout" {
+            let t = gfx_text(l, "text")
+            if !t.is_empty() { texts.push(t) }
+        }
+        if kind == "null" || kind == "camera" || kind == "adjustment" || kind == "mask" { continue }
+        let w = gfx_eff_w(l)
+        let h = gfx_eff_h(l)
+        let ax = gfx_num(l, "anchorX", 50.0)
+        let ay = gfx_num(l, "anchorY", 50.0)
+        let cx = gfx_num(l, "x", 50.0)
+        let cy = gfx_num(l, "y", 50.0)
+        let left = gx + (cx / 100.0 - ax / 100.0 * w / 100.0) * gw
+        let top = gy + (cy / 100.0 - ay / 100.0 * h / 100.0) * gh
+        let right = left + w / 100.0 * gw
+        let bottom = top + h / 100.0 * gh
+        let ok = left >= margin - 0.02 && top >= margin - 0.02 && right <= 100.0 - margin + 0.02 && bottom <= 100.0 - margin + 0.02
+        if !ok { warnings.push("Layer '$id' extends outside the ${gfx_fmt_num(margin)}% safe area.") }
+        let ex = (left + right) / 2.0
+        let ey = (top + bottom) / 2.0
+        bounds.push(GraphicBounds { id: id.clone(), kind: kind.clone(), x: ex, y: ey, width: right - left, height: bottom - top, left, top, right, bottom, inside_safe: ok })
+        if kind == "group" {
+            let sub = gfx_list_of(l, "layers")
+            gfx_group_bounds(sub, left, top, right - left, bottom - top, margin, mut bounds, mut texts, mut warnings)
+        }
+    }
+}
+
+priv fn gfx_resolved_brand(options: GraphicOptions, p: Option<Project>) -> (str, str, str, str) {
+    let primary = GFX_DEFAULT_PRIMARY
+    let accent = GFX_DEFAULT_ACCENT
+    let bg = GFX_DEFAULT_BG
+    let font = ""
+    if p is .Some(proj) {
+        if !proj.brand.primary_color.trim().is_empty() { primary = proj.brand.primary_color.clone() }
+        if !proj.brand.accent_color.trim().is_empty() { accent = proj.brand.accent_color.clone() }
+        if !proj.brand.bg_color.trim().is_empty() { bg = proj.brand.bg_color.clone() }
+        if !proj.brand.font.trim().is_empty() { font = proj.brand.font.clone() }
+    }
+    if !options.primary_color.trim().is_empty() { primary = options.primary_color.clone() }
+    if !options.accent_color.trim().is_empty() { accent = options.accent_color.clone() }
+    if !options.bg_color.trim().is_empty() { bg = options.bg_color.clone() }
+    if !options.font.trim().is_empty() { font = options.font.clone() }
+    (gfx_clean_color(primary, GFX_DEFAULT_PRIMARY), gfx_clean_color(accent, GFX_DEFAULT_ACCENT), gfx_clean_color(bg, GFX_DEFAULT_BG), font.trim().clone())
+}
+
+priv fn gfx_instantiate(preset: GraphicPreset, options: GraphicOptions, p: Option<Project>, existing: Vec<std.json.Value>) -> (Vec<std.json.Value>, str, f64) fails { CrimsonError } {
+    gfx_validate_preset(preset, preset.built_in)?
+    let target = if !options.aspect.trim().is_empty() { gfx_require_aspect(options.aspect)? } else if p is .Some(proj) && !proj.format.aspect.trim().is_empty() { gfx_require_aspect(proj.format.aspect)? } else if !preset.aspect.trim().is_empty() { gfx_require_aspect(preset.aspect)? } else { "16:9".clone() }
+    let base = gfx_require_aspect(preset.aspect)?
+    let margin = if options.safe_margin >= 0.0 && options.safe_margin <= 40.0 { options.safe_margin } else { 5.0 }
+    let (primary, accent, bg, font) = gfx_resolved_brand(options, p)
+    let layers = preset.layers.map(|l| gfx_copy(l))
+    gfx_recolor_layers(mut layers, primary, accent, bg)
+    gfx_apply_font(mut layers, font)
+    gfx_apply_bpm(mut layers, options.bpm)?
+    gfx_ensure_timing(mut layers, 3000)
+    let base_total = gfx_total_ms(layers)
+    if options.duration_ms > 0 {
+        if options.duration_ms < 100 { fail crimson_err("bad_duration", "A graphic should last at least 100 ms.") }
+        if base_total == 0 { fail crimson_err("bad_layer", "The preset has no timed layers.") }
+        let factor = options.duration_ms.to_f64() / base_total.to_f64()
+        gfx_scale_layers_times(mut layers, factor)
+    }
+    if options.start_ms > 0 {
+        for i in 0..layers.len() {
+            let l = layers[i].clone()
+            let s = gfx_u64v(l, "start_ms", 0)
+            let m = l
+            gfx_set_u64(mut m, "start_ms", s + options.start_ms)
+            layers[i] = m
+        }
+    }
+    if !options.data.is_null() { gfx_apply_data(mut layers, options.data.clone())? }
+    let (fb, ft) = (format_for_aspect(base, 30), format_for_aspect(target, 30))
+    let wf = fb.width.to_f64() / ft.width.to_f64()
+    let hf = fb.height.to_f64() / ft.height.to_f64()
+    if !(wf == 1.0 && hf == 1.0) { gfx_transform_layers(mut layers, wf, hf, margin) }
+    // Native-only validation before adding provenance metadata.
+    validate_graphic_layers(layers.clone())?
+    let fresh_layers = gfx_fresh_ids(move layers, existing)
+    gfx_add_provenance(mut fresh_layers, preset)
+    (fresh_layers, target, margin)
+}
+
+// ---- Public apply and preview --------------------------------------------------------------
+
+pub fn preview_graphic(preset: GraphicPreset, aspect: str, options: GraphicOptions) -> GraphicPreview fails { CrimsonError } {
+    let opts = options.clone()
+    if !aspect.trim().is_empty() { opts.aspect = aspect.clone() }
+    let (layers, target, margin) = gfx_instantiate(preset.clone(), opts, .None, [])?
+    let (bounds, texts, inside, warnings) = gfx_bounds_for(layers, margin)
+    let duration = gfx_total_ms(layers)
+    GraphicPreview {
+        preset_id: preset.id.clone(), name: preset.name.clone(), aspect: target, safe_margin: margin,
+        duration_ms: duration, layer_count: layers.len(), layers: layers.clone(), bounds, texts,
+        inside_safe: inside, warnings,
+    }
+}
+
+pub fn apply_graphic(root: str, mut p: Project, preset_key: str, options: GraphicOptions) -> Result<Vec<std.json.Value>, CrimsonError> needs { std.sys.Fs } {
+    let res: Result<Vec<std.json.Value>, CrimsonError> = try {
+        let preset = find_preset(root, preset_key)?
+        .Ok(apply_graphic_preset(root, mut p, preset, options)?)
+    } catch { e => .Err(e) }
+    res
+}
+
+pub fn apply_graphic_preset(root: str, mut p: Project, preset: GraphicPreset, options: GraphicOptions) -> Vec<std.json.Value> needs { std.sys.Fs } fails { CrimsonError } {
+    let existing = p.layers.clone()
+    let (fresh, target, _margin) = gfx_instantiate(preset.clone(), options, .Some(p.clone()), existing.clone())?
+    let combined: Vec<std.json.Value> = []
+    for l in existing { combined.push(l.clone()) }
+    for l in fresh { combined.push(l.clone()) }
+    let trial = p.clone()
+    trial.layers = combined.clone()
+    validate_project(trial, trial.id)?
+    let assets = project_subdir(root, p.id, "assets")?
+    for l in fresh { check_layers(l, assets, 0)? }
+    for l in combined { check_layers(l, assets, 0)? }
+    p.layers = combined
+    fresh
+}
+
+// ---- Summaries and CLI/MCP -----------------------------------------------------------------
+
+pub fn preset_summaries(presets: Vec<GraphicPreset>) -> Vec<GraphicPresetSummary> {
+    presets.map(|p| GraphicPresetSummary { id: p.id.clone(), name: p.name.clone(), category: p.category.clone(), description: p.description.clone(), aspect: p.aspect.clone(), built_in: p.built_in, layer_count: p.layers.len(), created_ms: p.created_ms, updated_ms: p.updated_ms })
+}
+
+priv fn gfx_usage() -> str {
+    "usage: crimson graphics templates | list [--json] | show ID | preview ID [--aspect R] [--bpm N] [--data JSON]\n       save NAME --file LAYERS.json [--category C] [--description D] [--aspect R]\n       edit ID [--name N] [--category C] [--description D] [--aspect R] [--file LAYERS.json]\n       delete ID | apply PROJECT ID [--aspect R] [--duration-ms N] [--start-ms N] [--data JSON] [--bpm N]\n       export ID FILE | import FILE"
+}
+
+priv fn gfx_flag_val(args: [str], name: str, fallback: str) -> str {
+    let i = 0u64
+    while i < args.len() {
+        if args[i] == name && i + 1 < args.len() { return args[i + 1].clone() }
+        i += 1
+    }
+    fallback.clone()
+}
+
+priv fn gfx_has_flag(args: [str], name: str) -> bool {
+    for a in args { if a == name { return true } }
+    false
+}
+
+priv fn gfx_pos(args: [str], from: u64, value_flags: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = from
+    while i < args.len() {
+        let a = args[i]
+        if a.starts_with("--") {
+            if gfx_in(a, value_flags) { i += 2; } else { i += 1; }
+        } else {
+            out.push(a.clone())
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn gfx_parse_data_flag(text: str) -> std.json.Value fails { CrimsonError } {
+    if text.trim().is_empty() { return .Null }
+    try { std.json.Value.parse(text)? } catch { e => fail crimson_err("bad_data", "Invalid --data JSON: $e") }
+}
+
+priv fn gfx_options_from_args(args: [str]) -> GraphicOptions fails { CrimsonError } {
+    let opts = GraphicOptions {}
+    opts.aspect = gfx_flag_val(args, "--aspect", "")
+    if !opts.aspect.is_empty() { let _ = gfx_require_aspect(opts.aspect)? }
+    let dur = gfx_flag_val(args, "--duration-ms", "")
+    if !dur.is_empty() {
+        if gfx_parse_u64(dur) is .Some(n) { opts.duration_ms = n } else { fail crimson_err("usage", "--duration-ms needs a whole number.") }
+    }
+    let st = gfx_flag_val(args, "--start-ms", "")
+    if !st.is_empty() {
+        if gfx_parse_u64(st) is .Some(n) { opts.start_ms = n } else { fail crimson_err("usage", "--start-ms needs a whole number.") }
+    }
+    let bpm = gfx_flag_val(args, "--bpm", "")
+    if !bpm.is_empty() {
+        if gfx_parse_u64(bpm) is .Some(n) { opts.bpm = n } else { fail crimson_err("bad_bpm", "--bpm needs a whole number.") }
+        if opts.bpm == 0 || opts.bpm > 1000 { fail crimson_err("bad_bpm", "--bpm must be between 1 and 1000.") }
+    }
+    let data = gfx_flag_val(args, "--data", "")
+    if gfx_has_flag(args, "--data") {
+        if data.is_empty() { fail crimson_err("bad_data", "--data needs JSON.") }
+        opts.data = gfx_parse_data_flag(data)?
+    }
+    opts.primary_color = gfx_flag_val(args, "--primary-color", gfx_flag_val(args, "--color", ""))
+    opts.accent_color = gfx_flag_val(args, "--accent-color", "")
+    opts.bg_color = gfx_flag_val(args, "--bg-color", "")
+    opts.font = gfx_flag_val(args, "--font", "")
+    opts
+}
+
+priv fn gfx_read_layers_file(path: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { CrimsonError } {
+    if path.trim().is_empty() { fail crimson_err("usage", "Give --file with a JSON file of layers.") }
+    let text = gfx_read_text(path, "layers file", "file_error")?
+    if text.len() > GFX_MAX_FILE_BYTES { fail crimson_err("too_large", "Layers file is larger than 2 MB.") }
+    let v = try { std.json.Value.parse(text)? } catch { e => fail crimson_err("bad_json", "Invalid layers JSON: $e") }
+    if v is .List { items } {
+        let out: Vec<std.json.Value> = []
+        for i in 0..items.len() { out.push(items[i].clone()) }
+        return out
+    }
+    if v is .Object { .. } {
+        if v.get_view("layers") is .Some(found) {
+            if found is .List { items } {
+                let out: Vec<std.json.Value> = []
+                for i in 0..items.len() { out.push(items[i].clone()) }
+                return out
+            }
+            fail crimson_err("bad_layers", "The layers field must be a JSON array.")
+        }
+    }
+    fail crimson_err("bad_layers", "Give a JSON array of layers or an object with a layers list.")
+}
+
+priv fn gfx_cli_inner(root: str, repo_root: str, args: [str]) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let _ = repo_root
+    let a: Vec<str> = []
+    for arg in args { a.push(arg.clone()) }
+    if a.len() > 0 && a[0] == "graphics" {
+        let trimmed: Vec<str> = []
+        for i in 1..a.len() { trimmed.push(a[i].clone()) }
+        a = trimmed
+    }
+    if a.is_empty() || a[0] == "--help" || a[0] == "-h" || a[0] == "help" { return gfx_usage() }
+    let cmd = a[0].clone()
+    let value_flags = ["--aspect", "--bpm", "--data", "--duration-ms", "--start-ms", "--file", "--category", "--description", "--name", "--primary-color", "--accent-color", "--bg-color", "--font", "--color", "--project-id"]
+    if cmd == "templates" {
+        return std.json.encode(built_in_presets())
+    }
+    if cmd == "list" {
+        let all = list_presets(root)?
+        if gfx_has_flag(a, "--json") { return std.json.encode(all) }
+        let lines: Vec<str> = []
+        for p in all { lines.push("${p.id}  ${p.name}  ${p.category}${if p.built_in { "  built-in" } else { "" }}") }
+        return std.text.join(lines, "\n")
+    }
+    if cmd == "show" {
+        let pos = gfx_pos(a, 1, value_flags)
+        if pos.is_empty() { fail crimson_err("usage", "usage: crimson graphics show ID") }
+        let p = show_preset(root, pos[0])?
+        return std.json.encode(p)
+    }
+    if cmd == "preview" {
+        let pos = gfx_pos(a, 1, value_flags)
+        if pos.is_empty() { fail crimson_err("usage", "usage: crimson graphics preview ID [--aspect R] [--data JSON]") }
+        let preset = find_preset(root, pos[0])?
+        let opts = gfx_options_from_args(a)?
+        let prev = preview_graphic(preset, opts.aspect.clone(), opts)?
+        return std.json.encode(prev)
+    }
+    if cmd == "save" {
+        let pos = gfx_pos(a, 1, value_flags)
+        if pos.is_empty() { fail crimson_err("usage", "usage: crimson graphics save NAME --file LAYERS.json") }
+        let file = gfx_flag_val(a, "--file", "")
+        if file.is_empty() { fail crimson_err("usage", "save needs --file LAYERS.json.") }
+        let layers = gfx_read_layers_file(file)?
+        let p = save_preset_from_layers(root, pos[0], gfx_flag_val(a, "--category", ""), gfx_flag_val(a, "--description", ""), gfx_flag_val(a, "--aspect", "16:9"), layers)?
+        return std.json.encode(p)
+    }
+    if cmd == "edit" {
+        let pos = gfx_pos(a, 1, value_flags)
+        if pos.is_empty() { fail crimson_err("usage", "usage: crimson graphics edit ID [--name N] [--file LAYERS.json]") }
+        let changes = PresetChanges {
+            name: gfx_flag_val(a, "--name", ""), category: gfx_flag_val(a, "--category", ""),
+            description: gfx_flag_val(a, "--description", ""), aspect: gfx_flag_val(a, "--aspect", ""), layers: .None,
+        }
+        let file = gfx_flag_val(a, "--file", "")
+        if !file.is_empty() { changes.layers = .Some(gfx_read_layers_file(file)?) }
+        let p = update_preset(root, pos[0], changes)?
+        return std.json.encode(p)
+    }
+    if cmd == "delete" {
+        let pos = gfx_pos(a, 1, value_flags)
+        if pos.is_empty() { fail crimson_err("usage", "usage: crimson graphics delete ID") }
+        let _ = delete_preset(root, pos[0])?
+        return std.json.encode(PresetDeleteOut { id: pos[0].clone(), deleted: true })
+    }
+    if cmd == "apply" {
+        let pos = gfx_pos(a, 1, value_flags)
+        if pos.len() < 2 { fail crimson_err("usage", "usage: crimson graphics apply PROJECT ID [--aspect R] [--data JSON] [--bpm N]") }
+        let (at, pid) = find_video(root, pos[0])?
+        let p = load_project(at, pid)?
+        let preset = find_preset(root, pos[1])?
+        let opts = gfx_options_from_args(a)?
+        let requested_aspect = opts.aspect.clone()
+        let fresh = apply_graphic_preset(at, mut p, preset.clone(), opts)?
+        let layer_ids: Vec<str> = fresh.map(|l| gfx_text(l, "id"))
+        let saved_p = save_project(at, p)?
+        let shown_aspect = if requested_aspect.is_empty() { saved_p.format.aspect.clone() } else { requested_aspect.clone() }
+        let result = GraphicApplyResult { project_id: video_id(at, saved_p.id), preset_id: preset.id.clone(), aspect: shown_aspect, duration_ms: gfx_total_ms(fresh), layer_ids, layers: fresh, saved: true }
+        return std.json.encode(result)
+    }
+    if cmd == "export" {
+        let pos = gfx_pos(a, 1, value_flags)
+        if pos.len() < 2 { fail crimson_err("usage", "usage: crimson graphics export ID FILE") }
+        let p = export_preset(root, pos[0], pos[1])?
+        return std.json.encode(PresetExportOut { id: p.id.clone(), file: pos[1].clone(), exported: true })
+    }
+    if cmd == "import" {
+        let pos = gfx_pos(a, 1, value_flags)
+        if pos.is_empty() { fail crimson_err("usage", "usage: crimson graphics import FILE") }
+        let imported = import_presets(root, pos[0])?
+        return std.json.encode(imported)
+    }
+    fail crimson_err("usage", "Unknown graphics command '$cmd'. ${gfx_usage()}")
+}
+
+@derive(std.Json)
+priv struct PresetDeleteOut { pub id: str, pub deleted: bool }
+
+@derive(std.Json)
+priv struct PresetExportOut { pub id: str, pub file: str, pub exported: bool }
+
+pub fn graphics_cli(root: str, repo_root: str, args: [str]) -> Result<str, CrimsonError> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let res: Result<str, CrimsonError> = try {
+        .Ok(gfx_cli_inner(root, repo_root, args)?)
+    } catch { e => .Err(e) }
+    res
+}
+
+// ---- MCP -----------------------------------------------------------------------------------
+
+priv const GFX_TOOL_GRAPHICS: str = r##"{"name":"crimson_graphics","description":"Motion graphics studio: reusable title, lower-third, callout, chart, stat-card, social-frame, caption, quote and audio-pulse templates plus saved presets. Use templates or list to discover ids, show to read one, preview to inspect instantiated layers and safe bounds, save/edit/delete/export/import to manage presets in the workspace, and apply to add fresh ordinary Motion layers to a project. Applying changes only a project's layers and preserves existing layers and takes. Saved graphics never feed new storyboards.","inputSchema":{"type":"object","additionalProperties":false,"required":["action"],"properties":{"action":{"type":"string","enum":["list","templates","show","preview","save","edit","delete","apply","export","import"]},"preset_id":{"type":"string"},"id":{"type":"string"},"name":{"type":"string"},"project_id":{"type":"string"},"aspect":{"type":"string","enum":["16:9","9:16","1:1","4:5","3:2","21:9"]},"data":{},"bpm":{"type":"integer","minimum":1,"maximum":1000},"duration_ms":{"type":"integer","minimum":100},"start_ms":{"type":"integer","minimum":0},"layers":{"type":"array","items":{"type":"object"}},"category":{"type":"string"},"description":{"type":"string"},"file":{"type":"string"},"primary_color":{"type":"string"},"accent_color":{"type":"string"},"bg_color":{"type":"string"},"font":{"type":"string"}}}}"##
+
+priv const GFX_TOOL_PRESETS: str = r##"{"name":"crimson_graphics_presets","description":"Read the workspace Motion graphics preset library and built-in templates: templates lists built-ins, list merges built-ins with saved presets, show returns one preset, preview instantiates a preset with optional aspect, data, bpm and duration and reports safe bounds without rendering.","inputSchema":{"type":"object","additionalProperties":false,"required":["action"],"properties":{"action":{"type":"string","enum":["templates","list","show","preview"]},"preset_id":{"type":"string"},"id":{"type":"string"},"aspect":{"type":"string","enum":["16:9","9:16","1:1","4:5","3:2","21:9"]},"data":{},"bpm":{"type":"integer","minimum":1,"maximum":1000},"duration_ms":{"type":"integer","minimum":100},"start_ms":{"type":"integer","minimum":0}}}}"##
+
+pub fn graphics_tool_schemas() -> Vec<str> { [GFX_TOOL_GRAPHICS.clone(), GFX_TOOL_PRESETS.clone()] }
+
+priv fn gfx_arg_str(args: std.json.Value, key: str, fallback: str) -> str {
+    if args.get_view(key) is .Some(v) {
+        if v.as_str() is .Some(s) { return s.clone() }
+    }
+    fallback.clone()
+}
+
+priv fn gfx_arg_u64(args: std.json.Value, key: str, fallback: u64) -> u64 {
+    if args.get_view(key) is .Some(v) {
+        if v.as_u64() is .Some(n) { return n }
+        if v.as_f64() is .Some(x) && x >= 0.0 && std.f64.is_finite(x) { return std.f64.round(x).to_u64() }
+    }
+    fallback
+}
+
+priv fn gfx_arg_data(args: std.json.Value) -> std.json.Value fails { CrimsonError } {
+    let .Some(v) = args.get_view("data") else { return .Null }
+    if v.as_str() is .Some(s) {
+        let trimmed = s.trim()
+        if trimmed.starts_with("{") || trimmed.starts_with("[") {
+            try { return std.json.Value.parse(trimmed)? } catch { e => fail crimson_err("bad_data", "Invalid data JSON: $e") }
+        }
+        return .Str { value: s.clone() }
+    }
+    v.to_owned()
+}
+
+priv fn gfx_arg_layers(args: std.json.Value) -> Vec<std.json.Value> needs { std.sys.Fs } fails { CrimsonError } {
+    if args.get_view("layers") is .Some(v) {
+        if v is .List { items } {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(items[i].clone()) }
+            return out
+        }
+        fail crimson_err("bad_layers", "layers must be an array of Motion layer objects.")
+    }
+    let file = gfx_arg_str(args, "file", "")
+    if !file.is_empty() { return gfx_read_layers_file(file)? }
+    fail crimson_err("bad_layers", "Give layers as an array, or a file path.")
+}
+
+priv fn gfx_mcp_options(args: std.json.Value) -> GraphicOptions fails { CrimsonError } {
+    let opts = GraphicOptions {}
+    opts.aspect = gfx_arg_str(args, "aspect", "")
+    if !opts.aspect.is_empty() { let _ = gfx_require_aspect(opts.aspect)? }
+    opts.bpm = gfx_arg_u64(args, "bpm", 0)
+    if opts.bpm > 1000 { fail crimson_err("bad_bpm", "bpm must be between 1 and 1000.") }
+    opts.duration_ms = gfx_arg_u64(args, "duration_ms", 0)
+    if gfx_has_view(args, "duration_ms") && opts.duration_ms < 100 { fail crimson_err("bad_duration", "duration_ms must be at least 100.") }
+    opts.start_ms = gfx_arg_u64(args, "start_ms", 0)
+    opts.data = gfx_arg_data(args)?
+    opts.primary_color = gfx_arg_str(args, "primary_color", "")
+    opts.accent_color = gfx_arg_str(args, "accent_color", "")
+    opts.bg_color = gfx_arg_str(args, "bg_color", "")
+    opts.font = gfx_arg_str(args, "font", "")
+    opts
+}
+
+priv fn gfx_has_view(args: std.json.Value, key: str) -> bool { args.get_view(key).is_some() }
+
+priv fn gfx_mcp_inner(root: str, repo_root: str, tool: str, args: std.json.Value) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let _ = repo_root
+    if tool != "crimson_graphics" && tool != "crimson_graphics_presets" { return .None }
+    let action = gfx_arg_str(args, "action", "")
+    if action.is_empty() { fail crimson_err("usage", "Give an action for $tool.") }
+    if action == "templates" {
+        return .Some(std.json.encode(built_in_presets()))
+    }
+    if action == "list" {
+        let all = list_presets(root)?
+        return .Some(std.json.encode(all))
+    }
+    if action == "show" {
+        let id = gfx_arg_str(args, "preset_id", gfx_arg_str(args, "id", gfx_arg_str(args, "name", "")))
+        if id.is_empty() { fail crimson_err("usage", "show needs preset_id.") }
+        let p = show_preset(root, id)?
+        return .Some(std.json.encode(p))
+    }
+    if action == "preview" {
+        let id = gfx_arg_str(args, "preset_id", gfx_arg_str(args, "id", gfx_arg_str(args, "name", "")))
+        if id.is_empty() { fail crimson_err("usage", "preview needs preset_id.") }
+        let preset = find_preset(root, id)?
+        let opts = gfx_mcp_options(args)?
+        let prev = preview_graphic(preset, opts.aspect.clone(), opts)?
+        return .Some(std.json.encode(prev))
+    }
+    if action == "save" {
+        if tool != "crimson_graphics" { fail crimson_err("usage", "Use crimson_graphics to save presets.") }
+        let name = gfx_arg_str(args, "name", "")
+        if name.trim().is_empty() { fail crimson_err("usage", "save needs name.") }
+        let layers = gfx_arg_layers(args)?
+        let p = save_preset_from_layers(root, name, gfx_arg_str(args, "category", ""), gfx_arg_str(args, "description", ""), gfx_arg_str(args, "aspect", "16:9"), layers)?
+        return .Some(std.json.encode(p))
+    }
+    if action == "edit" {
+        if tool != "crimson_graphics" { fail crimson_err("usage", "Use crimson_graphics to edit presets.") }
+        let id = gfx_arg_str(args, "preset_id", gfx_arg_str(args, "id", ""))
+        if id.is_empty() { fail crimson_err("usage", "edit needs preset_id.") }
+        let changes = PresetChanges {
+            name: gfx_arg_str(args, "name", ""), category: gfx_arg_str(args, "category", ""),
+            description: gfx_arg_str(args, "description", ""), aspect: gfx_arg_str(args, "aspect", ""), layers: .None,
+        }
+        if gfx_has_view(args, "layers") || !gfx_arg_str(args, "file", "").is_empty() {
+            changes.layers = .Some(gfx_arg_layers(args)?)
+        }
+        let p = update_preset(root, id, changes)?
+        return .Some(std.json.encode(p))
+    }
+    if action == "delete" {
+        if tool != "crimson_graphics" { fail crimson_err("usage", "Use crimson_graphics to delete presets.") }
+        let id = gfx_arg_str(args, "preset_id", gfx_arg_str(args, "id", ""))
+        if id.is_empty() { fail crimson_err("usage", "delete needs preset_id.") }
+        let _ = delete_preset(root, id)?
+        return .Some(std.json.encode(PresetDeleteOut { id: id.clone(), deleted: true }))
+    }
+    if action == "apply" {
+        if tool != "crimson_graphics" { fail crimson_err("usage", "Use crimson_graphics to apply presets.") }
+        let project = gfx_arg_str(args, "project_id", "")
+        if project.is_empty() { fail crimson_err("usage", "apply needs project_id.") }
+        let id = gfx_arg_str(args, "preset_id", gfx_arg_str(args, "id", gfx_arg_str(args, "name", "")))
+        if id.is_empty() { fail crimson_err("usage", "apply needs preset_id.") }
+        let (at, pid) = find_video(root, project)?
+        let p = load_project(at, pid)?
+        let preset = find_preset(root, id)?
+        let opts = gfx_mcp_options(args)?
+        let requested_aspect = opts.aspect.clone()
+        let fresh = apply_graphic_preset(at, mut p, preset.clone(), opts)?
+        let layer_ids: Vec<str> = fresh.map(|l| gfx_text(l, "id"))
+        let saved_p = save_project(at, p)?
+        let duration = gfx_total_ms(fresh)
+        let shown_aspect = if requested_aspect.is_empty() { saved_p.format.aspect.clone() } else { requested_aspect.clone() }
+        let result = GraphicApplyResult { project_id: video_id(at, saved_p.id), preset_id: preset.id.clone(), aspect: shown_aspect, duration_ms: duration, layer_ids, layers: fresh, saved: true }
+        return .Some(std.json.encode(result))
+    }
+    if action == "export" {
+        if tool != "crimson_graphics" { fail crimson_err("usage", "Use crimson_graphics to export presets.") }
+        let id = gfx_arg_str(args, "preset_id", gfx_arg_str(args, "id", ""))
+        let file = gfx_arg_str(args, "file", gfx_arg_str(args, "path", ""))
+        if id.is_empty() || file.is_empty() { fail crimson_err("usage", "export needs preset_id and file.") }
+        let p = export_preset(root, id, file)?
+        return .Some(std.json.encode(PresetExportOut { id: p.id.clone(), file: file.clone(), exported: true }))
+    }
+    if action == "import" {
+        if tool != "crimson_graphics" { fail crimson_err("usage", "Use crimson_graphics to import presets.") }
+        let file = gfx_arg_str(args, "file", gfx_arg_str(args, "path", ""))
+        if file.is_empty() { fail crimson_err("usage", "import needs file.") }
+        let imported = import_presets(root, file)?
+        return .Some(std.json.encode(imported))
+    }
+    fail crimson_err("usage", "Unknown graphics action '$action'.")
+}
+
+pub fn graphics_mcp(root: str, repo_root: str, tool: str, args: std.json.Value) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let res: Result<Option<str>, CrimsonError> = try {
+        .Ok(gfx_mcp_inner(root, repo_root, tool, args)?)
+    } catch { e => .Err(e) }
+    res?
+}

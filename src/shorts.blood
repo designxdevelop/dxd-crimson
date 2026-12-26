@@ -1,0 +1,1336 @@
+namespace dxd_crimson
+
+// 1.5 shorts and verticals: highlights, shared-media timelines, reframing.
+
+@derive(std.Json, std.Eq)
+pub struct ShortOrigin {
+    pub source_id: str = "",
+    pub source_timeline: str = "",
+    pub source_start_ms: u64 = 0,
+    pub source_end_ms: u64 = 0,
+    pub reason: str = "",
+    pub revision: u64 = 0,
+}
+
+@derive(std.Json, std.Eq)
+pub struct SafeArea {
+    pub aspect: str = "",
+    pub margin_percent: u64 = 5,
+    pub top_percent: u64 = 5,
+    pub bottom_percent: u64 = 5,
+    pub enabled: bool = false,
+}
+
+@derive(std.Json, std.Eq)
+pub struct Highlight {
+    pub start_ms: u64 = 0,
+    pub end_ms: u64 = 0,
+    pub reason: str = "",
+    pub score: u64 = 0,
+    pub title: str = "",
+    pub start_tc: str = "",
+    pub end_tc: str = "",
+}
+
+/// What making a short gives back: the new timeline, its shared media and where it came from.
+@derive(std.Json, std.Eq)
+pub struct ShortResult {
+    pub project: str = "",
+    pub project_id: str = "",
+    pub id: str = "",
+    pub timeline: str = "",
+    pub timeline_id: str = "",
+    pub title: str = "",
+    pub name: str = "",
+    pub start_ms: u64 = 0,
+    pub end_ms: u64 = 0,
+    pub duration_ms: u64 = 0,
+    pub aspect: str = "",
+    pub format: Format = Format {},
+    pub source_id: str = "",
+    pub source_timeline: str = "",
+    pub source_start_ms: u64 = 0,
+    pub source_end_ms: u64 = 0,
+    pub reason: str = "",
+    pub source: ShortOrigin = ShortOrigin {},
+    pub origin: ShortOrigin = ShortOrigin {},
+    pub media: Vec<str> = [],
+    pub media_paths: Vec<str> = [],
+    pub media_reused: Vec<str> = [],
+    pub paths: Vec<str> = [],
+    pub captions: u64 = 0,
+    pub translated: u64 = 0,
+    pub revision: u64 = 0,
+    pub saved_path: str = "",
+}
+
+@derive(std.Json, std.Eq)
+pub struct SafeReport {
+    pub safe_area: SafeArea = SafeArea {},
+    pub issues: Vec<str> = [],
+    pub ok: bool = true,
+}
+
+@derive(std.Json, std.Eq)
+pub struct TranslateReport {
+    pub project: str = "",
+    pub timeline: str = "",
+    pub updated: u64 = 0,
+    pub captions: u64 = 0,
+    pub revision: u64 = 0,
+    pub saved_path: str = "",
+}
+
+// ---- Small helpers -------------------------------------------------------------------------
+
+priv fn sh_s(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(f) { f.as_str() ?? "" } else { "" }
+}
+
+priv fn sh_u64(v: std.json.Value, key: str, fallback: u64) -> u64 {
+    if v.get_view(key) is .Some(n) {
+        if n.as_f64() is .Some(f) {
+            if f < 0.0 { return 0 }
+            return std.f64.round(f).to_u64()
+        }
+    }
+    fallback
+}
+
+priv fn sh_bool(v: std.json.Value, key: str, fallback: bool) -> bool {
+    if v.get_view(key) is .Some(b) { b.as_bool() ?? fallback } else { fallback }
+}
+
+priv fn sh_f(v: std.json.Value, key: str, fallback: f64) -> f64 {
+    if v.get_view(key) is .Some(n) { n.as_f64() ?? fallback } else { fallback }
+}
+
+priv fn sh_obj(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+
+priv fn sh_list(items: Vec<std.json.Value>) -> std.json.Value {
+    let parts: Vec<str> = []
+    for item in items { parts.push(item.encode()) }
+    std.json.Value.parse("[${std.text.join(parts, ",")}]") ?? .Null
+}
+
+priv fn sh_set_num(mut v: std.json.Value, key: str, n: f64) {
+    set_json(mut v, key.clone(), std.json.Value.from_f64(n))
+}
+
+priv fn sh_set_str(mut v: std.json.Value, key: str, text: str) {
+    set_json(mut v, key.clone(), .Str { value: text.clone() })
+}
+
+priv fn sh_02(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+priv fn sh_03(n: u64) -> str { if n < 10 { "00$n" } else if n < 100 { "0$n" } else { "$n" } }
+
+pub fn shorts_timecode(ms: u64) -> str {
+    "${sh_02(ms / 3600000)}:${sh_02((ms / 60000) % 60)}:${sh_02((ms / 1000) % 60)}.${sh_03(ms % 1000)}"
+}
+
+priv fn sh_seconds(ms: u64) -> u64 { (ms + 500) / 1000 }
+
+priv fn sh_has_any(list: [str], s: str) -> bool {
+    for item in list { if item == s { return true } }
+    false
+}
+
+priv fn sh_fmt(n: f64) -> str {
+    let r = std.f64.round(n * 10.0) / 10.0
+    "$r"
+}
+
+priv fn sh_cli_has(args: [str], name: str) -> bool {
+    for a in args { if a == name { return true } }
+    false
+}
+
+priv fn sh_cli_val(args: [str], name: str, fallback: str) -> str {
+    let i: u64 = 0;
+    while i < args.len() {
+        if args[i] == name && i + 1 < args.len() { return args[i + 1].clone() }
+        i += 1;
+    }
+    fallback.clone()
+}
+
+priv fn sh_cli_num(args: [str], name: str, fallback: u64) -> u64 fails { CrimsonError } {
+    if !sh_cli_has(args, name) { return fallback }
+    let raw = sh_cli_val(args, name, "")
+    if raw.is_empty() || raw.starts_with("--") { fail crimson_err("usage", "Give $name a whole number.") }
+    let parsed: Option<u64> = try std.num.parse_u64(raw)
+    let .Some(n) = parsed else { fail crimson_err("usage", "Give $name a whole number.") }
+    n
+}
+
+priv fn sh_arg_str(args: std.json.Value, key: str, fallback: str) -> str {
+    if args.get_view(key) is .Some(v) {
+        if v.as_str() is .Some(s) { return s.clone() }
+    }
+    fallback.clone()
+}
+
+priv fn sh_arg_u64(args: std.json.Value, key: str, fallback: u64) -> u64 {
+    if args.get_view(key) is .Some(v) {
+        if v.as_f64() is .Some(f) {
+            if f < 0.0 { return 0 }
+            return std.f64.round(f).to_u64()
+        }
+    }
+    fallback
+}
+
+priv fn sh_arg_bool(args: std.json.Value, key: str, fallback: bool) -> bool {
+    if args.get_view(key) is .Some(v) { v.as_bool() ?? fallback } else { fallback }
+}
+
+// ---- Offline highlights --------------------------------------------------------------------
+
+priv struct ShUnit {
+    pub start_ms: u64 = 0,
+    pub end_ms: u64 = 0,
+    pub text: str = "",
+    pub sentences: u64 = 0,
+    pub tag: str = "",
+}
+
+priv fn sh_ends_sentence(text: str) -> bool {
+    let t = text.trim()
+    if t.is_empty() { return false }
+    for mark in [".", "!", "?", "…", "。", "！", "？"] { if t.ends_with(mark) { return true } }
+    for q in ["\"", "'", "”", "’", "»", ")"] {
+        if t.ends_with(q) && t.len() > q.len() {
+            return sh_ends_sentence(t[0..t.len() - q.len()].clone())
+        }
+    }
+    false
+}
+
+priv fn sh_plain(text: str) -> str {
+    std.text.lower(text).replace("\n", " ").replace("\r", " ").replace("\t", " ").replace(".", " ").replace(",", " ").replace("!", " ").replace("?", " ").replace(";", " ").replace(":", " ").replace("\"", " ").replace("'", " ").replace("—", " ").replace("–", " ").replace("(", " ").replace(")", " ")
+}
+
+priv fn sh_hook_count(text: str) -> u64 {
+    let hooks = ["how", "why", "what", "secret", "never", "best", "worst", "mistake", "truth", "should", "biggest", "surprising", "actually", "stop", "wait", "listen", "imagine", "question", "answer", "revealed"]
+    let count = 0u64
+    for tok in sh_plain(text).split(" ") {
+        let clean = tok.trim()
+        if !clean.is_empty() && sh_has_any(hooks, clean.clone()) { count += 1 }
+    }
+    if text.contains("?") { count += 1 }
+    count
+}
+
+priv fn sh_word_count(text: str) -> u64 { text.split_whitespace().len() }
+
+priv fn sh_score(start_ms: u64, end_ms: u64, text: str, sentences: u64) -> u64 {
+    if end_ms <= start_ms { return 0 }
+    let dur = end_ms - start_ms
+    let score = 40u64
+    if dur >= 15_000 && dur <= 60_000 { score += 20 }
+    else if dur < 15_000 { score += dur * 20 / 15_000 }
+    else { score += 5 }
+    if sentences > 0 { score += std.num.min(12u64, sentences * 4) }
+    if sh_ends_sentence(text) { score += 8 }
+    let hooks = sh_hook_count(text)
+    score += std.num.min(25u64, hooks * 6)
+    let words = sh_word_count(text)
+    let tenths = words * 10000 / dur
+    if tenths >= 18 && tenths <= 45 { score += 10 }
+    else if tenths >= 8 && tenths <= 65 { score += 6 }
+    else if tenths > 0 { score += 2 }
+    score
+}
+
+priv fn sh_title(text: str, fallback: str) -> str {
+    let clean = text.trim().replace("\n", " ").replace("\r", " ")
+    if clean.is_empty() { return if fallback.trim().is_empty() { "Highlight" } else { fallback.trim().clone() } }
+    let words = clean.split_whitespace()
+    let out = ""
+    let n: u64 = 0
+    for w in words {
+        if n >= 9 { break }
+        if !out.is_empty() { out.push(" ") }
+        out.push(w)
+        n += 1
+    }
+    if words.len() > 9 { out.push("…") }
+    if out.is_empty() { fallback.trim().clone() } else { out }
+}
+
+priv fn sh_reason(start_ms: u64, end_ms: u64, text: str, sentences: u64, mode: str, units: u64) -> str {
+    let dur = end_ms - start_ms
+    let words = sh_word_count(text)
+    let hooks = sh_hook_count(text)
+    let tenths = if dur > 0 { words * 10000 / dur } else { 0 }
+    let parts: Vec<str> = []
+    if mode == "captions" {
+        if sh_ends_sentence(text) { parts.push("complete passage".clone()) } else if sentences > 0 { parts.push("sentence grouping".clone()) } else { parts.push("caption passage".clone()) }
+        parts.push("${sentences} ${if sentences == 1 { "sentence" } else { "sentences" }}".clone())
+    } else {
+        parts.push("passage across ${units} ${if units == 1 { "shot" } else { "shots" }}".clone())
+    }
+    let secs = sh_seconds(dur)
+    if dur >= 15_000 && dur <= 60_000 { parts.push("${secs}s fits short length".clone()) }
+    else if dur < 15_000 { parts.push("${secs}s brief clip".clone()) }
+    else { parts.push("${secs}s long clip".clone()) }
+    if hooks >= 2 { parts.push("strong hook/question words".clone()) } else if hooks == 1 { parts.push("hook/question word".clone()) }
+    if tenths >= 18 && tenths <= 45 { parts.push("dense speech".clone()) }
+    if words > 0 { parts.push("${words} words".clone()) }
+    std.text.join(parts, "; ")
+}
+
+priv fn sh_make_highlight(start_ms: u64, end_ms: u64, text: str, sentences: u64, mode: str, units: u64, fallback: str) -> Highlight {
+    Highlight {
+        start_ms,
+        end_ms,
+        reason: sh_reason(start_ms, end_ms, text, sentences, mode, units),
+        score: sh_score(start_ms, end_ms, text, sentences),
+        title: sh_title(text, fallback),
+        start_tc: shorts_timecode(start_ms),
+        end_tc: shorts_timecode(end_ms),
+    }
+}
+
+priv fn sh_units_from_captions(cues: Vec<Caption>) -> Vec<ShUnit> {
+    let units: Vec<ShUnit> = []
+    let i: u64 = 0
+    while i < cues.len() {
+        let first = cues[i].clone()
+        if first.end_ms <= first.start_ms { i += 1; continue }
+        let span = first.end_ms - first.start_ms
+        if span > 60_000 {
+            let parts = (span + 29_999) / 30_000
+            let chunk = span / parts
+            for k in 0..parts {
+                let a = first.start_ms + k * chunk
+                let b = if k + 1 == parts { first.end_ms } else { first.start_ms + (k + 1) * chunk }
+                if b > a { units.push(ShUnit { start_ms: a, end_ms: b, text: first.text.trim().clone(), sentences: if sh_ends_sentence(first.text) { 1 } else { 0 }, tag: "" }) }
+            }
+            i += 1
+            continue
+        }
+        let start = first.start_ms
+        let end = first.end_ms
+        let text = first.text.trim().clone()
+        let sentences = if sh_ends_sentence(first.text) { 1u64 } else { 0u64 }
+        let j = i
+        while j + 1 < cues.len() {
+            let cur = cues[j].clone()
+            let next = cues[j + 1].clone()
+            if sh_ends_sentence(cur.text) { break }
+            let gap = if next.start_ms > end { next.start_ms - end } else { 0 }
+            if gap > 1200 { break }
+            let would = std.num.max(end, next.end_ms) - start
+            if would > 30_000 { break }
+            if next.end_ms <= next.start_ms { j += 1; continue }
+            if !text.is_empty() { text.push(" ") }
+            text.push(next.text.trim())
+            if next.end_ms > end { end = next.end_ms }
+            if sh_ends_sentence(next.text) { sentences += 1; j += 1; break }
+            j += 1
+        }
+        units.push(ShUnit { start_ms: start, end_ms: end, text, sentences, tag: "" })
+        i = j + 1
+    }
+    units
+}
+
+priv fn sh_pick_from_units(units: Vec<ShUnit>, count: u64, mode: str, fallback: str) -> Vec<Highlight> {
+    if units.is_empty() || count == 0 { return [] }
+    let cands: Vec<Highlight> = []
+    for s in 0..units.len() {
+        let st = units[s].start_ms
+        let en = st
+        let text = ""
+        let sentences = 0u64
+        let e = s
+        while e < units.len() {
+            let u = units[e].clone()
+            if u.end_ms > en { en = u.end_ms }
+            if !u.text.trim().is_empty() {
+                if !text.is_empty() { text.push(" ") }
+                text.push(u.text.trim())
+            }
+            sentences += u.sentences
+            let dur = if en > st { en - st } else { 0 }
+            if dur > 60_000 { break }
+            let gap_after = 0u64
+            if e + 1 < units.len() {
+                gap_after = if units[e + 1].start_ms > en { units[e + 1].start_ms - en } else { 0 }
+            }
+            let last = e + 1 >= units.len()
+            let isolated = last || gap_after > 4000
+            let emit = dur >= 15_000 || isolated
+            if emit && dur >= 3_000 {
+                let units_used = e - s + 1
+                cands.push(sh_make_highlight(st, en, text.clone(), sentences, mode, units_used, fallback.clone()))
+            }
+            if gap_after > 4000 { break }
+            e += 1
+        }
+    }
+    if cands.is_empty() { return [] }
+    cands.sort_by(|a, b| {
+        if a.score != b.score { b.score.cmp(a.score) }
+        else if a.start_ms != b.start_ms { a.start_ms.cmp(b.start_ms) }
+        else { a.end_ms.cmp(b.end_ms) }
+    })
+    let picked: Vec<Highlight> = []
+    for c in cands {
+        if picked.len() >= count { break }
+        let overlap = picked.any(|h| c.start_ms < h.end_ms && h.start_ms < c.end_ms)
+        if !overlap { picked.push(c.clone()) }
+    }
+    picked.sort_by(|a, b| a.start_ms.cmp(b.start_ms))
+    picked
+}
+
+priv fn sh_from_captions(p: Project, cues: Vec<Caption>, count: u64) -> Vec<Highlight> {
+    let units = sh_units_from_captions(cues)
+    let picked = sh_pick_from_units(units, count, "captions", p.name.clone())
+    if !picked.is_empty() { return picked }
+    let total = compute_timeline(p).total_ms
+    if total == 0 { return [] }
+    [Highlight {
+        start_ms: 0,
+        end_ms: total,
+        reason: "Entire recording; speech cues are too short to split further".clone(),
+        score: 50,
+        title: sh_title("", p.name.clone()),
+        start_tc: shorts_timecode(0),
+        end_tc: shorts_timecode(total),
+    }]
+}
+
+priv fn sh_single_shot_highlights(p: Project, total: u64, count: u64) -> Vec<Highlight> {
+    if total == 0 { return [] }
+    let parts = if total > 60_000 {
+        (total + 29_999) / 30_000
+    } else if count > 1 && total >= 30_000 {
+        std.num.min(count, total / 15_000)
+    } else { 1 }
+    let n = if parts < 1 { 1 } else { parts }
+    let base = if p.shots.len() > 0 && !p.shots[0].name.trim().is_empty() { p.shots[0].name.trim().clone() } else if p.name.trim().is_empty() { "Recording".clone() } else { p.name.trim().clone() }
+    let cands: Vec<Highlight> = []
+    let chunk = total / n
+    for i in 0..n {
+        let start = i * chunk
+        let end = if i + 1 == n { total } else { (i + 1) * chunk }
+        if end <= start { continue }
+        let secs = sh_seconds(end - start)
+        let reason = if n == 1 {
+            "Only recording segment: ${secs}s single shot with no captions or cut points".clone()
+        } else {
+            "Recording segment ${i + 1} of $n: ${secs}s chunk of a ${sh_seconds(total)}s single shot; no captions available".clone()
+        }
+        let score = if end - start >= 15_000 && end - start <= 60_000 { 68 } else { 58 }
+        let title = if n == 1 { base.clone() } else { "${base} — Part ${i + 1}" }
+        cands.push(Highlight { start_ms: start, end_ms: end, reason, score, title, start_tc: shorts_timecode(start), end_tc: shorts_timecode(end) })
+    }
+    if cands.len() <= count {
+        cands.sort_by(|a, b| a.start_ms.cmp(b.start_ms))
+        return cands
+    }
+    let picked: Vec<Highlight> = []
+    for c in cands {
+        if picked.len() >= count { break }
+        let overlap = picked.any(|h| c.start_ms < h.end_ms && h.start_ms < c.end_ms)
+        if !overlap { picked.push(c.clone()) }
+    }
+    picked.sort_by(|a, b| a.start_ms.cmp(b.start_ms))
+    picked
+}
+
+/// Offline highlight suggestions: no provider, network, or paid work. Uses visible captions,
+/// voice clip timing and shot boundaries, always returning non-overlapping ranges in timeline order.
+pub fn highlights(p: Project, count: u64) -> Vec<Highlight> {
+    let want = if count == 0 { 3 } else if count > 20 { 20 } else { count }
+    let tl = compute_timeline(p)
+    let total = tl.total_ms
+    if total == 0 { return [] }
+    let cues = visible_captions(p)
+    if !cues.is_empty() { return sh_from_captions(p, cues, want) }
+    // Voice clips have timing and words even when no caption layers were added.
+    let said: Vec<Caption> = []
+    for c in p.audio_clips {
+        if c.track != "voice" || c.prompt.trim().is_empty() { continue }
+        let start = c.start_ms
+        if start >= total { continue }
+        let words = sh_word_count(c.prompt)
+        let length = if c.duration_ms > 0 { c.duration_ms } else { std.num.max(1500u64, words * 400) }
+        let end = std.num.min(total, start + length)
+        if end > start { said.push(Caption { start_ms: start, end_ms: end, text: c.prompt.trim().clone(), words: [] }) }
+    }
+    if !said.is_empty() {
+        said.sort_by(|a, b| a.start_ms.cmp(b.start_ms))
+        return sh_from_captions(p, said, want)
+    }
+    // A single recording, or repeated parts of one long shot, become duration chunks.
+    if p.shots.len() <= 1 { return sh_single_shot_highlights(p, total, want) }
+    let units: Vec<ShUnit> = []
+    let shot_count = std.num.min(p.shots.len(), tl.shots.len())
+    for i in 0..shot_count {
+        let t = tl.shots[i].clone()
+        let s = p.shots[i].clone()
+        let text = if !s.dialogue.trim().is_empty() { s.dialogue.trim().clone() } else if !s.name.trim().is_empty() { s.name.trim().clone() } else { "Shot ${i + 1}" }
+        if text.is_empty() { text = "Shot ${i + 1}" }
+        let dur = if t.end_ms > t.start_ms { t.end_ms - t.start_ms } else { 0 }
+        if dur == 0 { continue }
+        if dur > 60_000 {
+            let parts = (dur + 29_999) / 30_000
+            let chunk = dur / parts
+            for k in 0..parts {
+                let a = t.start_ms + k * chunk
+                let b = if k + 1 == parts { t.end_ms } else { t.start_ms + (k + 1) * chunk }
+                if b > a { units.push(ShUnit { start_ms: a, end_ms: b, text: text.clone(), sentences: 0, tag: s.id.clone() }) }
+            }
+        } else {
+            units.push(ShUnit { start_ms: t.start_ms, end_ms: t.end_ms, text, sentences: 0, tag: s.id.clone() })
+        }
+    }
+    let picked = sh_pick_from_units(units, want, "shots", p.name.clone())
+    if !picked.is_empty() { return picked }
+    [Highlight {
+        start_ms: 0,
+        end_ms: total,
+        reason: "Entire recording: shot timings did not produce a shorter passage".clone(),
+        score: 50,
+        title: sh_title("", p.name.clone()),
+        start_tc: shorts_timecode(0),
+        end_tc: shorts_timecode(total),
+    }]
+}
+
+// ---- Caption translation -------------------------------------------------------------------
+
+priv fn sh_bad_map(message: str) -> CrimsonError { crimson_err("bad_translation", message.clone()) }
+
+priv fn sh_add_pair(mut map: Map<str, str>, source: str, translated: str) fails { CrimsonError } {
+    let src = source.trim().clone()
+    let dst = translated.trim().clone()
+    if src.is_empty() { fail sh_bad_map("Each translation needs source text before the arrow or =.") }
+    if dst.is_empty() { fail sh_bad_map("Each translation needs translated text for '$src'.") }
+    map.insert(move src, move dst);
+}
+
+priv fn sh_collect_map(v: std.json.Value, mut map: Map<str, str>, depth: u64, mut pairs: u64) fails { CrimsonError } {
+    if depth > 8 { fail sh_bad_map("Translation map is nested too deeply.") }
+    match v {
+        .Object { keys, values } => {
+            let has_pair = v.get_view("source").is_some() && v.get_view("translated").is_some()
+            if has_pair {
+                let .Some(s) = v.get_view("source") else { fail sh_bad_map("Malformed translation pair.") }
+                let .Some(t) = v.get_view("translated") else { fail sh_bad_map("Malformed translation pair.") }
+                let .Some(src) = s.as_str() else { fail sh_bad_map("A translation source must be text.") }
+                let .Some(dst) = t.as_str() else { fail sh_bad_map("A translation value must be text.") }
+                sh_add_pair(mut map, src.clone(), dst.clone())?
+                pairs += 1
+                return
+            }
+            for i in 0..keys.len() {
+                let key = keys[i].clone()
+                let value = values[i].clone()
+                if value.as_str() is .Some(text) {
+                    let clean = text.clone()
+                    if sh_has_any(["language", "source_language", "target_language", "lang", "to_lang"], key.clone()) { continue }
+                    sh_add_pair(mut map, key, clean)?
+                    pairs += 1
+                } else if value.is_object() {
+                    let before = pairs
+                    sh_collect_map(value, mut map, depth + 1, mut pairs)?
+                    if pairs == before { fail sh_bad_map("A translation group for '$key' has no pairs.") }
+                } else if value is .List { .. } {
+                    let before = pairs
+                    sh_collect_map(value, mut map, depth + 1, mut pairs)?
+                    if pairs == before { fail sh_bad_map("A translation group for '$key' has no pairs.") }
+                } else {
+                    fail sh_bad_map("Translation values must be text, objects or pairs.")
+                }
+            }
+        },
+        .List { items } => {
+            for i in 0..items.len() {
+                let item = items[i].clone()
+                if item is .List { items: pair_items } {
+                    if pair_items.len() != 2 { fail sh_bad_map("Each translation pair needs two strings.") }
+                    let a = pair_items[0].clone()
+                    let b = pair_items[1].clone()
+                    let .Some(src) = a.as_str() else { fail sh_bad_map("A translation source must be text.") }
+                    let .Some(dst) = b.as_str() else { fail sh_bad_map("A translation value must be text.") }
+                    sh_add_pair(mut map, src.clone(), dst.clone())?
+                    pairs += 1
+                } else if item.is_object() {
+                    let before = pairs
+                    sh_collect_map(item, mut map, depth + 1, mut pairs)?
+                    if pairs == before { fail sh_bad_map("A translation pair object needs source and translated text.") }
+                } else {
+                    fail sh_bad_map("Each translation pair must be two strings or a source/translated object.")
+                }
+            }
+        },
+        _ => fail sh_bad_map("Use a JSON object, a list of pairs, or a=b;c=d."),
+    }
+}
+
+/// Parse `{"source":"translated"}` or an array of pairs, or simple `a=b;...`. Returns None on bad input.
+pub fn parse_translation_map(map_text: str) -> Option<Map<str, str>> fails { CrimsonError } {
+    let raw = map_text.trim()
+    if raw.is_empty() { fail sh_bad_map("Give a translation map as JSON or a=b;c=d.") }
+    let map = Map.new<str, str>()
+    let pairs = 0u64
+    if raw.starts_with("{") || raw.starts_with("[") {
+        let parsed = try {
+            std.json.Value.parse(raw)?
+        } catch { std.json.Bad { .. } => fail sh_bad_map("Malformed translation map JSON.") }
+        sh_collect_map(parsed, mut map, 0, mut pairs)?
+    } else {
+        let parts = raw.replace("\r", "\n").replace("\n", ";").split(";")
+        for part in parts {
+            let clean = part.trim().clone()
+            if clean.is_empty() { continue }
+            let pair = try {
+                std.text.split_once(clean, "=")?
+            } catch { std.NotFound { .. } => fail sh_bad_map("Write simple translation pairs as source=translated; another=word.") }
+            sh_add_pair(mut map, pair.before.clone(), pair.after.clone())?
+            pairs += 1
+        }
+    }
+    if pairs == 0 || map.len() == 0 { fail sh_bad_map("The translation map has no pairs.") }
+    .Some(map)
+}
+
+priv fn sh_translate_node(mut node: std.json.Value, map: Map<str, str>, mut updated: u64) -> u64 {
+    if !node.is_object() { return updated }
+    let kind = sh_s(node, "type")
+    if kind == "group" {
+        let children = sh_layer_children(node)
+        if !children.is_empty() {
+            let next: Vec<std.json.Value> = []
+            for i in 0..children.len() {
+                let child = children[i].clone()
+                updated = sh_translate_node(mut child, map, mut updated)
+                next.push(move child)
+            }
+            set_json(mut node, "layers", sh_list(next))
+        }
+    }
+    if kind == "caption" {
+        let text = sh_s(node, "text")
+        if !text.trim().is_empty() {
+            let found: Option<str> = match map.lookup(text.clone()) {
+                .Some(v) => .Some(v.clone()),
+                .None => match map.lookup(text.trim().clone()) {
+                    .Some(v) => .Some(v.clone()),
+                    .None => .None,
+                },
+            }
+            if found is .Some(translated) {
+                if translated != text {
+                    if node.get_view("source_text").is_none() { sh_set_str(mut node, "source_text", text.clone()) }
+                    sh_set_str(mut node, "text", translated)
+                    updated += 1
+                }
+            }
+        }
+    }
+    updated
+}
+
+/// Translate visible caption layers (including nested group children) and story dialogue caption text.
+/// Offline only: text changes while ids, times, wordTimes and word highlighting remain intact.
+/// Returns how many caption layers or dialogue caption texts changed.
+pub fn translate_captions(mut p: Project, map_text: str) -> u64 fails { CrimsonError } {
+    let .Some(map) = parse_translation_map(map_text)? else { fail sh_bad_map("The translation map has no pairs.") }
+    let updated = 0u64
+    for i in 0..p.layers.len() {
+        let layer = p.layers[i].clone()
+        updated = sh_translate_node(mut layer, map, mut updated)
+        p.layers[i] = move layer
+    }
+    for bi in 0..p.story.beats.len() {
+        for li in 0..p.story.beats[bi].lines.len() {
+            let line = p.story.beats[bi].lines[li].clone()
+            let current = if !line.caption_text.trim().is_empty() { line.caption_text.trim().clone() } else { line.text.trim().clone() }
+            if current.is_empty() { continue }
+            let found: Option<str> = match map.lookup(current.clone()) {
+                .Some(v) => .Some(v.clone()),
+                .None => match map.lookup(current.trim().clone()) {
+                    .Some(v) => .Some(v.clone()),
+                    .None => .None,
+                },
+            }
+            if found is .Some(translated) {
+                if line.caption_text != translated && !translated.is_empty() {
+                    p.story.beats[bi].lines[li].caption_text = translated
+                    updated += 1
+                }
+            }
+        }
+    }
+    updated
+}
+
+// ---- Safe areas and reframing --------------------------------------------------------------
+
+pub fn set_safe_area(mut p: Project, aspect: str, margin_percent: u64) -> SafeArea {
+    let m = std.num.clamp(margin_percent, 0u64, 40u64)
+    let asp = if aspect.trim().is_empty() { p.format.aspect.clone() } else { aspect.trim().clone() }
+    p.safe_area = SafeArea { aspect: asp.clone(), margin_percent: m, top_percent: m, bottom_percent: m, enabled: true }
+    p.safe_area.clone()
+}
+
+priv fn sh_eff_f(layer: std.json.Value, aspect: str, key: str, fallback: f64) -> f64 {
+    let base = sh_f(layer, key, fallback)
+    if layer.get_view("overrides") is .Some(overrides) && overrides.is_object() {
+        if overrides.get_view(aspect) is .Some(patch) && patch.is_object() {
+            if patch.get_view(key) is .Some(v) {
+                if v.as_f64() is .Some(n) { return n }
+            }
+        }
+    }
+    base
+}
+
+priv fn sh_default_w(kind: str) -> f64 {
+    if kind == "group" { 100.0 } else if kind == "text" || kind == "caption" || kind == "callout" { 60.0 } else if kind == "cursor" { 5.0 } else if kind == "null" { 4.5 } else { 25.0 }
+}
+
+priv fn sh_default_h(kind: str) -> f64 {
+    if kind == "group" { 100.0 } else if kind == "text" || kind == "caption" || kind == "callout" { 16.0 } else if kind == "cursor" { 8.0 } else if kind == "null" { 8.0 } else { 20.0 }
+}
+
+priv fn sh_layer_children(l: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if l.get_view("layers") is .Some(v) {
+        match v {
+            .List { items } => {
+                for i in 0..items.len() { out.push(items[i].clone()) }
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+priv fn sh_fit_layer(l: std.json.Value, aspect: str, margin: f64, top: f64, bottom: f64) -> std.json.Value {
+    let kind = sh_s(l, "type")
+    let out = l.clone()
+    if kind == "group" {
+        let children = sh_layer_children(l)
+        if !children.is_empty() {
+            let next: Vec<std.json.Value> = []
+            for child in children { next.push(sh_fit_layer(child, aspect.clone(), margin, top, bottom)) }
+            set_json(mut out, "layers", sh_list(next))
+        }
+        return out
+    }
+    if !(kind == "text" || kind == "caption" || kind == "callout") { return out }
+    let safe_w = std.num.max(5.0, 100.0 - margin * 2.0)
+    let safe_h = std.num.max(5.0, 100.0 - top - bottom)
+    let bx = sh_eff_f(l, aspect, "x", 50.0)
+    let by = sh_eff_f(l, aspect, "y", 50.0)
+    let bw = sh_eff_f(l, aspect, "width", sh_default_w(kind.clone()))
+    let bh = sh_eff_f(l, aspect, "height", sh_default_h(kind.clone()))
+    let ax = sh_eff_f(l, aspect, "anchorX", 50.0)
+    let ay = sh_eff_f(l, aspect, "anchorY", 50.0)
+    let w = std.num.min(bw, safe_w)
+    let h = std.num.min(bh, safe_h)
+    if w < 1.0 { w = 1.0 }
+    if h < 1.0 { h = 1.0 }
+    let axf = std.num.clamp(ax, 0.0, 100.0) / 100.0
+    let ayf = std.num.clamp(ay, 0.0, 100.0) / 100.0
+    let min_x = margin + w * axf
+    let max_x = 100.0 - margin - w * (1.0 - axf)
+    let min_y = top + h * ayf
+    let max_y = 100.0 - bottom - h * (1.0 - ayf)
+    let x = if max_x < min_x { 50.0 } else { std.num.clamp(bx, min_x, max_x) }
+    let y = if max_y < min_y { top + h * ayf } else { std.num.clamp(by, min_y, max_y) }
+    let overrides = if out.get_view("overrides") is .Some(v) && v.is_object() { v.to_owned() } else { sh_obj("{}") }
+    let patch = if overrides.get_view(aspect) is .Some(v) && v.is_object() { v.to_owned() } else { sh_obj("{}") }
+    sh_set_num(mut patch, "x", x)
+    sh_set_num(mut patch, "y", y)
+    sh_set_num(mut patch, "width", w)
+    sh_set_num(mut patch, "height", h)
+    set_json(mut overrides, aspect.clone(), patch)
+    set_json(mut out, "overrides", overrides)
+    out
+}
+
+priv fn sh_shot_motion(m: std.json.Value, aspect: str) -> std.json.Value {
+    let out = if m.is_object() { m.clone() } else { sh_obj("{}") }
+    sh_set_str(mut out, "fit", "fill")
+    let overrides = if out.get_view("overrides") is .Some(v) && v.is_object() { v.to_owned() } else { sh_obj("{}") }
+    let patch = if overrides.get_view(aspect) is .Some(v) && v.is_object() { v.to_owned() } else { sh_obj("{}") }
+    sh_set_str(mut patch, "fit", "fill")
+    sh_set_num(mut patch, "x", 50.0)
+    sh_set_num(mut patch, "y", 50.0)
+    sh_set_num(mut patch, "anchorX", 50.0)
+    sh_set_num(mut patch, "anchorY", 50.0)
+    set_json(mut overrides, aspect.clone(), patch)
+    set_json(mut out, "overrides", overrides)
+    out
+}
+
+priv fn sh_listen_dialogue(line: str) -> str {
+    let clean = line.trim().clone()
+    if clean.is_empty() { return "" }
+    let cut = try { std.text.split_once(clean.clone(), ": ")? } catch { std.NotFound { .. } => return clean }
+    if cut.before.len() <= 24 && !cut.before.contains(".") && !cut.before.contains("?") && !cut.before.contains("!") {
+        return cut.after.trim().clone()
+    }
+    clean
+}
+
+priv fn sh_cues_for_captions(p: Project) -> Vec<Caption> {
+    let cues: Vec<Caption> = []
+    let total = compute_timeline(p).total_ms
+    if total == 0 { return cues }
+    let used = Set.new<str>()
+    let cursor = 0u64
+    // Story dialogue that has an audio take keeps its recording timing; others run in order from the start.
+    for beat in p.story.beats {
+        for line in beat.lines {
+            let text = if !line.caption_text.trim().is_empty() { line.caption_text.trim().clone() } else { line.text.trim().clone() }
+            if text.is_empty() { continue }
+            let words = sh_word_count(text)
+            let placed = false
+            if !line.audio_clip_id.is_empty() {
+                if find_audio_index(p, line.audio_clip_id) is .Some(ix) {
+                    let c = p.audio_clips[ix].clone()
+                    let start = c.start_ms
+                    let len = if c.duration_ms > 0 { c.duration_ms } else if line.duration_ms > 0 { line.duration_ms } else { std.num.max(1200u64, words * 400) }
+                    let end = std.num.min(total, start + len)
+                    if end > start {
+                        cues.push(Caption { start_ms: start, end_ms: end, text: text.clone(), words: [] })
+                        let _ = used.insert(c.id.clone())
+                        cursor = std.num.max(cursor, end)
+                        placed = true
+                    }
+                }
+            }
+            if !placed && cursor < total {
+                let len = if line.duration_ms > 0 { line.duration_ms } else { std.num.max(1200u64, words * 400) }
+                let end = std.num.min(total, cursor + len)
+                if end > cursor {
+                    cues.push(Caption { start_ms: cursor, end_ms: end, text, words: [] })
+                    cursor = end
+                }
+            }
+        }
+    }
+    for c in p.audio_clips {
+        if c.track != "voice" || c.prompt.trim().is_empty() || used.contains(c.id) { continue }
+        let start = c.start_ms
+        if start >= total { continue }
+        let words = sh_word_count(c.prompt)
+        let len = if c.duration_ms > 0 { c.duration_ms } else { std.num.max(1200u64, words * 400) }
+        let end = std.num.min(total, start + len)
+        if end > start { cues.push(Caption { start_ms: start, end_ms: end, text: c.prompt.trim().clone(), words: [] }) }
+    }
+    // Online dialogue in shots is shared across the clip.
+    let tl = compute_timeline(p)
+    let n = std.num.min(p.shots.len(), tl.shots.len())
+    for i in 0..n {
+        let s = p.shots[i].clone()
+        if s.dialogue.trim().is_empty() { continue }
+        let lines: Vec<str> = []
+        for raw in s.dialogue.split("\n") {
+            let text = sh_listen_dialogue(raw)
+            if !text.is_empty() { lines.push(text) }
+        }
+        if lines.is_empty() { continue }
+        let t = tl.shots[i].clone()
+        let dur = if t.end_ms > t.start_ms { t.end_ms - t.start_ms } else { 0 }
+        if dur == 0 { continue }
+        let share = dur / lines.len()
+        for k in 0..lines.len() {
+            let start = t.start_ms + k * share
+            let end = if k + 1 == lines.len() { t.end_ms } else { start + share }
+            if end > start { cues.push(Caption { start_ms: start, end_ms: end, text: lines[k].clone(), words: [] }) }
+        }
+    }
+    cues.sort_by(|a, b| a.start_ms.cmp(b.start_ms))
+    cues
+}
+
+priv fn sh_ensure_captions(mut p: Project) needs { std.sys.Clock } fails { CrimsonError } {
+    if !visible_captions(p).is_empty() { return }
+    let cues = sh_cues_for_captions(p)
+    if cues.is_empty() { return }
+    add_generated_captions(mut p, cues)?
+}
+
+priv fn sh_valid_aspect(aspect: str) -> bool {
+    return sh_has_any(["16:9", "9:16", "1:1", "4:5", "3:2", "21:9", "4k", "4K"], aspect)
+}
+
+priv fn sh_known_type(kind: str) -> bool {
+    sh_has_any(["text", "caption", "callout", "shape", "image", "video", "cursor", "group", "null", "camera", "adjustment", "mask"], kind)
+}
+
+priv fn sh_validate_layer(l: std.json.Value, depth: u64) fails { CrimsonError } {
+    if depth > 24 { fail crimson_err("bad_layer", "A graphics group is nested too deeply.") }
+    if !l.is_object() { fail crimson_err("bad_layer", "Each layer must be a JSON object.") }
+    let kind = sh_s(l, "type")
+    if kind.is_empty() || !sh_known_type(kind.clone()) { fail crimson_err("bad_layer", "A layer needs a known type such as text, caption, callout, image, video, shape or group.") }
+    for key in ["x", "y", "width", "height", "fontSize", "scale", "rotation", "opacity", "anchorX", "anchorY", "start_ms", "duration_ms"] {
+        if l.get_view(key) is .Some(v) && v.as_f64().is_none() { fail crimson_err("bad_layer", "Layer field '$key' must be a number.") }
+    }
+    for key in ["id", "name", "text", "fit", "path"] {
+        if l.get_view(key) is .Some(v) && v.as_str().is_none() { fail crimson_err("bad_layer", "Layer field '$key' must be text.") }
+    }
+    if l.get_view("overrides") is .Some(v) {
+        if !v.is_object() { fail crimson_err("bad_layer", "Layer overrides must map aspect ratios to objects.") }
+        if v is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let ratio = keys[i].clone()
+                if ratio.split(":").len() != 2 && ratio != "4k" && ratio != "4K" { fail crimson_err("bad_layer", "Override key '$ratio' must be an aspect ratio like 9:16.") }
+                if !values[i].is_object() { fail crimson_err("bad_layer", "Overrides for '$ratio' must be an object.") }
+            }
+        }
+    }
+    if kind == "group" {
+        if l.get_view("layers") is .Some(children) {
+            match children {
+                .List { items } => { for i in 0..items.len() { sh_validate_layer(items[i], depth + 1)? } },
+                _ => fail crimson_err("bad_layer", "A group's layers must be a list."),
+            }
+        }
+    }
+}
+
+priv fn sh_validate_layers(p: Project) fails { CrimsonError } {
+    for l in p.layers { sh_validate_layer(l, 0)? }
+}
+
+priv fn sh_reframe(mut p: Project, aspect: str, safe_margins: Option<u64>, captions: Option<bool>) needs { std.sys.Clock } fails { CrimsonError } {
+    let asp = aspect.trim().clone()
+    if asp.is_empty() || !sh_valid_aspect(asp.clone()) { fail crimson_err("bad_aspect", "Use an aspect like 16:9, 9:16, 1:1, 4:5, 3:2, 21:9 or 4k.") }
+    let margin = match safe_margins { .Some(v) => std.num.clamp(v, 0u64, 40u64), .None => 5u64 }
+    let want_caps = match captions { .Some(v) => v, .None => false }
+    p.format = reshape(p.format, asp)
+    let key = p.format.aspect.clone()
+    let _ = set_safe_area(mut p, key.clone(), margin)
+    if want_caps { sh_ensure_captions(mut p)? }
+    let m = margin.to_f64()
+    let next_layers: Vec<std.json.Value> = []
+    for l in p.layers { next_layers.push(sh_fit_layer(l, key.clone(), m, m, m)) }
+    p.layers = next_layers
+    for i in 0..p.shots.len() {
+        let motion = p.shots[i].motion.clone()
+        p.shots[i].motion = sh_shot_motion(motion, key.clone())
+    }
+    sh_validate_layers(p)?
+}
+
+/// Change the canvas to another aspect (preserving the short edge), fit shots, add per-aspect
+/// layer overrides inside the safe area, optionally add captions, validate and save once.
+pub fn reframe(root: str, repo_root: str, mut p: Project, aspect: str, safe_margins: Option<u64>, captions: Option<bool>) -> Project needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let _ = repo_root
+    sh_reframe(mut p, aspect, safe_margins, captions)?
+    let saved = save_project(root, p.clone())?
+    p = saved.clone()
+    saved
+}
+
+priv fn sh_safe_layer(l: std.json.Value, aspect: str, margin: f64, top: f64, bottom: f64, parent_x: f64, parent_y: f64, parent_w: f64, parent_h: f64, depth: u64, mut out: Vec<str>) {
+    if depth > 24 || sh_bool(l, "hidden", false) { return }
+    let kind = sh_s(l, "type")
+    if kind.is_empty() { return }
+    let x = sh_eff_f(l, aspect.clone(), "x", 50.0)
+    let y = sh_eff_f(l, aspect.clone(), "y", 50.0)
+    let w = sh_eff_f(l, aspect.clone(), "width", sh_default_w(kind.clone()))
+    let h = sh_eff_f(l, aspect.clone(), "height", sh_default_h(kind.clone()))
+    let ax = sh_eff_f(l, aspect.clone(), "anchorX", 50.0)
+    let ay = sh_eff_f(l, aspect.clone(), "anchorY", 50.0)
+    let left = x - w * ax / 100.0
+    let top_local = y - h * ay / 100.0
+    let gx = parent_x + left / 100.0 * parent_w
+    let gy = parent_y + top_local / 100.0 * parent_h
+    let gw = w / 100.0 * parent_w
+    let gh = h / 100.0 * parent_h
+    if kind == "text" || kind == "caption" || kind == "callout" {
+        let eps = 0.05
+        if gx < margin - eps || gy < top - eps || gx + gw > 100.0 - margin + eps || gy + gh > 100.0 - bottom + eps {
+            let id = sh_s(l, "id")
+            let name = if id.is_empty() { sh_s(l, "name") } else { id }
+            let label = if name.is_empty() { kind.clone() } else { "$name ($kind)" }
+            out.push("$label is outside the $aspect safe area: x ${sh_fmt(gx)}%-${sh_fmt(gx + gw)}%, y ${sh_fmt(gy)}%-${sh_fmt(gy + gh)}%; safe x ${sh_fmt(margin)}%-${sh_fmt(100.0 - margin)}%, y ${sh_fmt(top)}%-${sh_fmt(100.0 - bottom)}%".clone())
+        }
+    }
+    if kind == "group" {
+        for child in sh_layer_children(l) {
+            sh_safe_layer(child, aspect.clone(), margin, top, bottom, gx, gy, gw, gh, depth + 1, mut out)
+        }
+    }
+}
+
+/// Layers and captions that stick out of the configured safe margins.
+pub fn safe_area_issues(p: Project) -> Vec<str> {
+    let out: Vec<str> = []
+    if !p.safe_area.enabled { return out }
+    let area = p.safe_area.clone()
+    let aspect = if area.aspect.trim().is_empty() { p.format.aspect.clone() } else { area.aspect.clone() }
+    let margin = area.margin_percent.to_f64()
+    let top = std.num.max(area.top_percent.to_f64(), margin)
+    let bottom = std.num.max(area.bottom_percent.to_f64(), margin)
+    for l in p.layers {
+        sh_safe_layer(l, aspect.clone(), margin, top, bottom, 0.0, 0.0, 100.0, 100.0, 0, mut out)
+    }
+    out
+}
+
+// ---- Shared-media short timelines ----------------------------------------------------------
+
+priv fn sh_media_paths(p: Project) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in p.shots {
+        for path in [s.video_path.clone(), s.image_path.clone(), s.script_path.clone(), s.blend_path.clone()] {
+            if !path.trim().is_empty() && !out.contains(path.clone()) { out.push(path.clone()) }
+        }
+    }
+    for c in p.audio_clips {
+        if !c.path.trim().is_empty() && !out.contains(c.path) { out.push(c.path.clone()) }
+    }
+    out
+}
+
+priv fn sh_count_captions(p: Project) -> u64 {
+    let cues = visible_captions(p)
+    cues.len()
+}
+
+priv fn sh_map_source(raw: str) -> str needs { std.sys.Fs } fails { CrimsonError } {
+    let text = raw.trim().clone()
+    if text.is_empty() { return "" }
+    if !text.starts_with("{") && !text.starts_with("[") && (std.sys.Fs.exists(text.clone()) ?? false) {
+        return try {
+            std.sys.Fs.read_text(text)?
+        } catch { _ => fail sh_bad_map("Could not read the translation map file.") }
+    }
+    text
+}
+
+priv fn sh_fix_music(mut q: Project, start_ms: u64, end_ms: u64) {
+    let kept: Vec<AudioClip> = []
+    for i in 0..q.audio_clips.len() {
+        let c = q.audio_clips[i].clone()
+        if c.track != "music" { kept.push(c.clone()); continue }
+        let c_start = c.start_ms
+        let c_end = if c.duration_ms > 0 { c.start_ms + c.duration_ms } else if c.source_ms > c.trim_in_ms && c.source_ms > 0 { c.start_ms + (c.source_ms - c.trim_in_ms) } else { end_ms }
+        if c_start >= end_ms { continue }
+        if c.duration_ms > 0 && c_end <= start_ms { continue }
+        let a = std.num.max(c_start, start_ms)
+        let b = std.num.min(c_end, end_ms)
+        if b <= a { continue }
+        let copy = c.clone()
+        copy.trim_in_ms = c.trim_in_ms + (a - c_start)
+        copy.duration_ms = b - a
+        copy.start_ms = a - start_ms
+        copy.planned_ms = .None
+        copy.anchor = .None
+        kept.push(move copy)
+    }
+    q.audio_clips = kept
+}
+
+/// Make a new timeline in the same project folder, cut to [start_ms,end_ms), set its aspect and
+/// safe area, ensure/translate captions, and leave the source timeline and original media untouched.
+pub fn make_short(root: str, repo_root: str, mut p: Project, start_ms: u64, end_ms: u64, name: str, aspect: str, add_captions: bool, translate_map: str) -> ShortResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let tl = compute_timeline(p)
+    let total = tl.total_ms
+    if total == 0 { fail crimson_err("empty", "Add a video clip before making a short.") }
+    if start_ms >= total { fail crimson_err("bad_range", "The short must start inside the source timeline.") }
+    let end = if end_ms == 0 || end_ms > total { total } else { end_ms }
+    if end <= start_ms { fail crimson_err("bad_range", "Give an end after the start.") }
+    let fps = tl.fps
+    let start_frame = ms_to_nearest_frame(start_ms, fps)
+    let end_frame = ms_to_nearest_frame(end, fps)
+    if end_frame > tl.total_frames { end_frame = tl.total_frames }
+    if start_frame >= end_frame { start_frame = if start_frame > 0 { start_frame - 1 } else { 0 }; if start_frame >= end_frame { fail crimson_err("bad_range", "That range is shorter than a frame.") } }
+    let start_actual = frames_to_ms(start_frame, fps)
+    let end_actual = frames_to_ms(end_frame, fps)
+    let title = if name.trim().is_empty() { "Short".clone() } else { name.trim().clone() }
+    let raw_map = sh_map_source(translate_map)?
+    if !raw_map.is_empty() { let _ = parse_translation_map(raw_map.clone())? }
+    let source_id = p.id.clone()
+    let source_main = main_id(p.id)
+    let q = add_timeline(root, p.clone(), true, title.clone())?
+    // Cut the tail first, then the head, so the kept range starts at 0.
+    let all_frames = compute_timeline(q).total_frames
+    if end_frame < all_frames { let _ = cut_time(mut q, end_frame, all_frames) }
+    if start_frame > 0 { let _ = cut_time(mut q, 0, start_frame) }
+    sh_fix_music(mut q, start_actual, end_actual)
+    let origin_reason = "Range ${shorts_timecode(start_ms)}–${shorts_timecode(end)} (${sh_seconds(end - start_ms)}s) of '$source_id'".clone()
+    let revision = p.story.revision + 1
+    let origin = ShortOrigin { source_id: source_main.clone(), source_timeline: source_id.clone(), source_start_ms: start_ms, source_end_ms: end, reason: origin_reason.clone(), revision }
+    q.short_origin = origin.clone()
+    q.story.revision = revision
+    q.safe_area = SafeArea {}
+    q.timeline = title.clone()
+    if !aspect.trim().is_empty() {
+        sh_reframe(mut q, aspect.clone(), .None, .Some(add_captions))?
+    } else if add_captions {
+        sh_ensure_captions(mut q)?
+    }
+    let translated = 0u64
+    if !raw_map.is_empty() { translated = translate_captions(mut q, raw_map)? }
+    sh_validate_layers(q)?
+    let saved = save_project(root, move q)?
+    let cut = compute_timeline(saved)
+    let media = sh_media_paths(saved)
+    let saved_path = project_json_path(root, saved.id) ?? ""
+    let new_id = saved.id.clone()
+    ShortResult {
+        project: source_main.clone(),
+        project_id: source_main.clone(),
+        id: new_id.clone(),
+        timeline: new_id.clone(),
+        timeline_id: new_id.clone(),
+        title: title.clone(),
+        name: title,
+        start_ms: start_actual,
+        end_ms: end_actual,
+        duration_ms: cut.total_ms,
+        aspect: saved.format.aspect.clone(),
+        format: saved.format.clone(),
+        source_id: source_main,
+        source_timeline: source_id,
+        source_start_ms: start_ms,
+        source_end_ms: end,
+        reason: origin_reason,
+        source: origin.clone(),
+        origin,
+        media: media.clone(),
+        media_paths: media.clone(),
+        media_reused: media.clone(),
+        paths: media,
+        captions: sh_count_captions(saved),
+        translated,
+        revision: saved.story.revision,
+        saved_path,
+    }
+}
+
+// ---- CLI and MCP ---------------------------------------------------------------------------
+
+priv fn sh_highlight_text(list: Vec<Highlight>) -> str {
+    if list.is_empty() { return "No highlights found." }
+    let lines: Vec<str> = []
+    for i in 0..list.len() {
+        let h = list[i].clone()
+        let secs = sh_seconds(h.end_ms - h.start_ms)
+        lines.push("${i + 1}. ${h.start_tc} – ${h.end_tc}  (${secs}s)  score ${h.score}  ${h.title}\n   ${h.reason}")
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn sh_safe_text(report: SafeReport) -> str {
+    let area = report.safe_area.clone()
+    if !area.enabled { return "No safe area is set." }
+    let head = "Safe area ${area.aspect} · margin ${area.margin_percent}% · ${if report.ok { "all titles and captions inside" } else { "${report.issues.len()} issue(s)" }}"
+    if report.issues.is_empty() { return head }
+    let rows: Vec<str> = [head]
+    for issue in report.issues { rows.push("  - $issue") }
+    std.text.join(rows, "\n")
+}
+
+priv fn sh_short_text(r: ShortResult) -> str {
+    let rows: Vec<str> = [
+        "Made short '${r.title}' (${r.timeline}) from ${r.source_timeline} ${r.source_start_ms}–${r.source_end_ms} ms",
+        "Format: ${r.format.width}x${r.format.height} (${r.aspect}) · ${r.duration_ms} ms · ${r.captions} caption cue(s)",
+        "Shared media (${r.media.len()}): ${std.text.join(r.media, ", ")}",
+    ]
+    std.text.join(rows, "\n")
+}
+
+pub fn shorts_cli(root: str, repo_root: str, args: [str]) -> Result<str, CrimsonError> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let base: u64 = if args.len() > 0 && args[0] == "shorts" { 1 } else { 0 }
+    if args.len() < base + 2 {
+        fail crimson_err("usage", "usage: crimson shorts <project_id> <highlights|make|reframe|translate|safe> ...")
+    }
+    let project_ref = args[base].clone()
+    let action = args[base + 1].clone()
+    let as_json = sh_cli_has(args, "--json")
+    let (at, id) = find_video(root, project_ref)?
+    let p = load_project(at, id)?
+    if action == "highlights" {
+        let count = sh_cli_num(args, "--count", 3)?
+        let list = highlights(p, count)
+        let out = if as_json { std.json.encode(list) } else { sh_highlight_text(list) }
+        return .Ok(out)
+    }
+    if action == "make" {
+        let start_ms = 0u64
+        let end_ms = 0u64
+        let reason = ""
+        let title = sh_cli_val(args, "--name", "")
+        if sh_cli_has(args, "--from-ms") || sh_cli_has(args, "--to-ms") {
+            if !sh_cli_has(args, "--from-ms") || !sh_cli_has(args, "--to-ms") {
+                fail crimson_err("usage", "Give both --from-ms and --to-ms for a short, or --highlight N.")
+            }
+            start_ms = sh_cli_num(args, "--from-ms", 0)?
+            end_ms = sh_cli_num(args, "--to-ms", 0)?
+        } else if sh_cli_has(args, "--highlight") {
+            let n = sh_cli_num(args, "--highlight", 0)?
+            if n == 0 { fail crimson_err("usage", "Highlight numbers start at 1.") }
+            let count = sh_cli_num(args, "--count", std.num.max(n, 3))?
+            let list = highlights(p, count)
+            if n > list.len() { fail crimson_err("highlight_not_found", "There are only ${list.len()} highlight suggestion(s).") }
+            let h = list[n - 1].clone()
+            start_ms = h.start_ms
+            end_ms = h.end_ms
+            reason = h.reason.clone()
+            if title.is_empty() { title = h.title.clone() }
+        } else {
+            fail crimson_err("usage", "Give --from-ms and --to-ms, or --highlight N, with shorts make.")
+        }
+        let aspect = sh_cli_val(args, "--aspect", "")
+        let add_captions = sh_cli_has(args, "--captions")
+        let translate = sh_cli_val(args, "--translate", "")
+        let res = make_short(at, repo_root, mut p, start_ms, end_ms, title, aspect, add_captions, translate)?
+        let out = if as_json { std.json.encode(res) } else { sh_short_text(res.clone()) }
+        return .Ok(out)
+    }
+    if action == "reframe" {
+        let aspect = sh_cli_val(args, "--aspect", "")
+        if aspect.is_empty() { fail crimson_err("usage", "Give --aspect 9:16 with shorts reframe.") }
+        let margin: Option<u64> = if sh_cli_has(args, "--margin") { .Some(sh_cli_num(args, "--margin", 5)?) } else { .None }
+        let caps: Option<bool> = if sh_cli_has(args, "--captions") { .Some(true) } else if sh_cli_has(args, "--no-captions") { .Some(false) } else { .None }
+        let saved = reframe(at, repo_root, mut p, aspect, margin, caps)?
+        let issues = safe_area_issues(saved)
+        if as_json {
+            return .Ok(std.json.encode(SafeReport { safe_area: saved.safe_area.clone(), issues, ok: issues.is_empty() }))
+        }
+        return .Ok("Reframed to ${saved.format.aspect} (${saved.format.width}x${saved.format.height}) with ${saved.safe_area.margin_percent}% safe margins; ${if issues.is_empty() { "all titles and captions inside" } else { "${issues.len()} issue(s)" }}.")
+    }
+    if action == "translate" {
+        let map_path = sh_cli_val(args, "--map", "")
+        if map_path.is_empty() { fail crimson_err("usage", "Give --map FILE with shorts translate.") }
+        let raw = try {
+            std.sys.Fs.read_text(map_path.clone())?
+        } catch { _ => fail sh_bad_map("Could not read the translation map file $map_path") }
+        let next = p.clone()
+        let updated = translate_captions(mut next, raw)?
+        let saved = save_project(at, move next)?
+        let report = TranslateReport { project: main_id(saved.id), timeline: saved.id.clone(), updated, captions: sh_count_captions(saved), revision: saved.story.revision, saved_path: project_json_path(at, saved.id) ?? "" }
+        let out = if as_json { std.json.encode(report) } else { "Translated $updated caption(s) in ${saved.id}." }
+        return .Ok(out)
+    }
+    if action == "safe" {
+        let current = p.clone()
+        let modified = sh_cli_has(args, "--margin") || sh_cli_has(args, "--aspect")
+        if modified {
+            let asp = sh_cli_val(args, "--aspect", if current.safe_area.aspect.is_empty() { current.format.aspect.clone() } else { current.safe_area.aspect.clone() })
+            let m = sh_cli_num(args, "--margin", current.safe_area.margin_percent)?
+            let _ = set_safe_area(mut current, asp, m)
+            sh_validate_layers(current)?
+            current = save_project(at, move current)?
+        }
+        let issues = safe_area_issues(current)
+        let report = SafeReport { safe_area: current.safe_area.clone(), issues, ok: safe_area_issues(current).is_empty() }
+        let out = if as_json { std.json.encode(report) } else { sh_safe_text(report) }
+        return .Ok(out)
+    }
+    fail crimson_err("usage", "Shorts actions are highlights, make, reframe, translate and safe.")
+}
+
+pub fn shorts_tool_schemas() -> Vec<str> {
+    [
+        r#"{"name":"crimson_shorts","description":"Turn a recording into captioned shorts that reuse the source media without copying it. actions: highlights returns offline highlight suggestions with timecodes and reasons (no provider); make creates a new timeline in the same project folder cut to start_ms/end_ms or highlight index, optionally reframed and captioned/translated; reframe changes aspect, adds per-aspect safe-area layer overrides and optionally captions; translate updates visible caption text from an offline map preserving ids/timings/wordTimes; safe reports layers outside the safe area. Source timeline and original media stay unchanged.","inputSchema":{"type":"object","additionalProperties":false,"required":["project_id","action"],"properties":{"project_id":{"type":"string"},"action":{"enum":["highlights","make","reframe","translate","safe"]},"count":{"type":"integer","minimum":1,"maximum":20},"start_ms":{"type":"integer","minimum":0},"end_ms":{"type":"integer","minimum":0},"highlight":{"type":"integer","minimum":1},"highlight_index":{"type":"integer","minimum":1},"name":{"type":"string"},"aspect":{"type":"string","enum":["16:9","9:16","1:1","4:5","3:2","21:9","4k"]},"captions":{"type":"boolean"},"map":{"type":["string","object","array"]},"margin":{"type":"integer","minimum":0,"maximum":40},"json":{"type":"boolean","description":"Return JSON (default true)"}}}}"#,
+        r#"{"name":"crimson_highlights","description":"Offline highlight suggestions for a long recording or timeline: non-overlapping passages scored from visible captions, voice timing and shot boundaries, with start/end timecodes and reasons. No provider, network or paid work.","inputSchema":{"type":"object","additionalProperties":false,"required":["project_id"],"properties":{"project_id":{"type":"string"},"count":{"type":"integer","minimum":1,"maximum":20},"json":{"type":"boolean","description":"Return JSON (default true)"}}}}"#,
+    ]
+}
+
+priv fn sh_arg_map(args: std.json.Value, key: str) -> str {
+    if args.get_view(key) is .Some(v) {
+        if v.as_str() is .Some(s) { return s.clone() }
+        if v.is_object() { return v.encode() }
+        match v {
+            .List { .. } => return v.encode(),
+            _ => {},
+        }
+    }
+    ""
+}
+
+priv fn sh_report_project(p: Project, updated: u64, root: str) -> str {
+    let report = TranslateReport { project: main_id(p.id), timeline: p.id.clone(), updated, captions: sh_count_captions(p), revision: p.story.revision, saved_path: project_json_path(root, p.id) ?? "" }
+    std.json.encode(report)
+}
+
+pub fn shorts_mcp(root: str, repo_root: str, tool: str, args: std.json.Value) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    if tool != "crimson_shorts" && tool != "crimson_highlights" { return .None }
+    let project_ref = sh_arg_str(args, "project_id", "")
+    let action = sh_arg_str(args, "action", "")
+    if action.is_empty() && tool == "crimson_highlights" { action = "highlights".clone() }
+    if project_ref.trim().is_empty() { fail crimson_err("bad_field", "Give project_id.") }
+    let (at, id) = find_video(root, project_ref)?
+    let p = load_project(at, id)?
+    let out = if action == "highlights" {
+        let count = sh_arg_u64(args, "count", 3)
+        std.json.encode(highlights(p, count))
+    } else if action == "make" {
+        let start_ms = 0u64
+        let end_ms = 0u64
+        let title = sh_arg_str(args, "name", "")
+        let has_range = args.get_view("start_ms").is_some() || args.get_view("end_ms").is_some()
+        if has_range {
+            if args.get_view("start_ms").is_none() || args.get_view("end_ms").is_none() {
+                fail crimson_err("bad_field", "Give both start_ms and end_ms for a short, or highlight.")
+            }
+            start_ms = sh_arg_u64(args, "start_ms", 0)
+            end_ms = sh_arg_u64(args, "end_ms", 0)
+        } else {
+            let has_h = args.get_view("highlight").is_some() || args.get_view("highlight_index").is_some()
+            if !has_h { fail crimson_err("bad_field", "Give start_ms and end_ms, or highlight (1-based).") }
+            let n = if args.get_view("highlight").is_some() { sh_arg_u64(args, "highlight", 0) } else { sh_arg_u64(args, "highlight_index", 0) }
+            if n == 0 { fail crimson_err("bad_field", "Highlight numbers start at 1.") }
+            let count = sh_arg_u64(args, "count", std.num.max(n, 3))
+            let list = highlights(p, count)
+            if n > list.len() { fail crimson_err("highlight_not_found", "There are only ${list.len()} highlight suggestion(s).") }
+            let h = list[n - 1].clone()
+            start_ms = h.start_ms
+            end_ms = h.end_ms
+            if title.is_empty() { title = h.title.clone() }
+        }
+        let aspect = sh_arg_str(args, "aspect", "")
+        let add_caps = sh_arg_bool(args, "captions", false)
+        let map = sh_arg_map(args, "map")
+        let res = make_short(at, repo_root, mut p, start_ms, end_ms, title, aspect, add_caps, map)?
+        std.json.encode(res)
+    } else if action == "reframe" {
+        let aspect = sh_arg_str(args, "aspect", "")
+        if aspect.trim().is_empty() { fail crimson_err("bad_field", "Give aspect, like 9:16.") }
+        let margin: Option<u64> = if args.get_view("margin").is_some() { .Some(sh_arg_u64(args, "margin", 5)) } else { .None }
+        let caps: Option<bool> = if args.get_view("captions").is_some() { .Some(sh_arg_bool(args, "captions", false)) } else { .None }
+        let next = p.clone()
+        let saved = reframe(at, repo_root, mut next, aspect, margin, caps)?
+        std.json.encode(saved)
+    } else if action == "translate" {
+        let raw = sh_arg_map(args, "map")
+        if raw.trim().is_empty() { fail crimson_err("bad_field", "Give map as JSON, an array of pairs, or a=b;c=d.") }
+        let source = sh_map_source(raw)?
+        let next = p.clone()
+        let updated = translate_captions(mut next, source)?
+        let saved = save_project(at, move next)?
+        sh_report_project(saved, updated, at)
+    } else if action == "safe" {
+        let current = p.clone()
+        let modified = args.get_view("margin").is_some() || args.get_view("aspect").is_some()
+        if modified {
+            let asp = if args.get_view("aspect").is_some() { sh_arg_str(args, "aspect", current.format.aspect.clone()) } else if current.safe_area.aspect.is_empty() { current.format.aspect.clone() } else { current.safe_area.aspect.clone() }
+            let m = sh_arg_u64(args, "margin", current.safe_area.margin_percent)
+            let _ = set_safe_area(mut current, asp, m)
+            sh_validate_layers(current)?
+            current = save_project(at, move current)?
+        }
+        let issues = safe_area_issues(current)
+        let report = SafeReport { safe_area: current.safe_area.clone(), issues, ok: safe_area_issues(current).is_empty() }
+        std.json.encode(report)
+    } else {
+        fail crimson_err("usage", "Shorts actions are highlights, make, reframe, translate and safe.")
+    }
+    .Some(out)
+}

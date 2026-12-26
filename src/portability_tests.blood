@@ -1,0 +1,462 @@
+namespace dxd_crimson
+
+// 1.5 portability, manifests, publish staging and asset-hash render cache tests.
+
+priv fn pt_port_cli(root: str, args: [str]) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let result = portability_cli(root, ".", args)?
+    match result {
+        .Ok(text) => text,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn pt_cache_cli(root: str, args: [str]) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let result = cache_cli(root, ".", args)?
+    match result {
+        .Ok(text) => text,
+        .Err(e) => fail e,
+    }
+}
+
+test "portability hashes files as a stream" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("crimson-port-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let work = real_path(tmp.path())
+        let dir = "$work/hash"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/abc.txt", "abc")?
+        assert file_sha256_hex("$dir/abc.txt")? == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        std.sys.write_text("$dir/empty.txt", "")?
+        assert file_sha256_hex("$dir/empty.txt")? == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        let big = "a".repeat(200000)
+        std.sys.write_text("$dir/big.txt", big)?
+        let streamed = file_sha256_hex("$dir/big.txt")?
+        assert streamed.len() == 64 && streamed != file_sha256_hex("$dir/abc.txt")?
+        assert streamed == std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(big)))
+        assert (try file_sha256_hex("$dir/missing.txt")).is_err()
+    }
+}
+
+test "relink moves media by hash and updates nested references once" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("crimson-relink-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let work = real_path(tmp.path())
+        let old = "$work/old"
+        let fresh = "$work/new"
+        let root = "$work/ws"
+        std.sys.Fs.make_dir_all(old)?
+        for (name, text) in [("a.mov", "film-a"), ("b.wav", "sound-b"), ("nested.png", "nested-png"),
+            ("layer.png", "layer-png"), ("take.mp4", "take-one"), ("alt.mp4", "alt-one"), ("cast.png", "cast-png")] {
+            std.sys.write_text("$old/$name", text)?
+        }
+        let motion_json = "{\"layers\":[{\"type\":\"group\",\"layers\":[{\"type\":\"image\",\"path\":${std.json.encode("$old/nested.png")}}]}]}"
+        let layer_json = "{\"type\":\"group\",\"layers\":[{\"type\":\"image\",\"path\":${std.json.encode("$old/layer.png")}}]}"
+        let p0 = Project {
+            id: "reel", name: "Reel",
+            shots: [Shot {
+                id: "shot-01", name: "A", kind: "media", video_path: "$old/a.mov", image_path: "$old/nested.png",
+                motion: std.json.Value.parse(motion_json)?,
+                takes: [Shot { id: "shot-01", name: "Take", kind: "media", video_path: "$old/take.mp4" }],
+                alternatives: [Shot { id: "shot-01", name: "Alt", kind: "media", video_path: "$old/alt.mp4" }],
+            }],
+            layers: [std.json.Value.parse(layer_json)?],
+            cast: [CastMember { name: "Rosa", picture: "$old/cast.png" }],
+            audio_clips: [AudioClip { id: "audio-01", path: "$old/b.wav", track: "voice" }],
+        }
+        p0.shots[0].render_key = shot_render_key(p0, p0.shots[0])
+        let p0 = save_project(root, move p0)?
+        let hashed = project_media_hashes(root, p0)?
+        assert hashed.any(|m| m.path == "$old/a.mov" && m.hash == file_sha256_hex("$old/a.mov")?)
+        assert hashed.any(|m| m.path == "$old/b.wav" && !m.hash.is_empty())
+        pt_move_project_files(old, fresh, ["a.mov", "b.wav", "nested.png", "layer.png", "take.mp4", "alt.mp4", "cast.png"])?
+
+        let before = load_project(root, "reel")?
+        let preview = pt_port_cli(root, ["relink", "reel", "--from", old.clone(), "--to", fresh.clone()])?
+        assert preview.contains("\"applied\":false") && preview.contains("\"moved\"")
+        let report = relink_media(root, before.clone(), old, fresh, true)?
+        assert report.applied && report.changed && report.moved.len() == 7
+        assert report.missing.is_empty() && report.refused.is_empty() && report.changed_files.is_empty()
+        let after = load_project(root, "reel")?
+        assert after.shots[0].video_path == "$fresh/a.mov"
+        assert after.shots[0].image_path == "$fresh/nested.png"
+        assert after.shots[0].motion.encode().contains("$fresh/nested.png")
+        assert after.layers[0].encode().contains("$fresh/layer.png")
+        assert after.shots[0].takes.len() == 1 && after.shots[0].takes[0].video_path == "$fresh/take.mp4"
+        assert after.shots[0].alternatives.len() == 1 && after.shots[0].alternatives[0].video_path == "$fresh/alt.mp4"
+        assert after.cast[0].picture == "$fresh/cast.png"
+        assert after.audio_clips[0].path == "$fresh/b.wav"
+        assert after.shots[0].render_key == shot_render_key(after, after.shots[0])
+        assert after.shots[0].render_key != before.shots[0].render_key
+        let media = load_media(root, "reel")
+        assert media.any(|m| m.path == "$fresh/a.mov" && m.hash == file_sha256_hex("$fresh/a.mov")?)
+        assert verify_media(root, after)?.ok
+
+        // A same-length, same-name candidate with a different digest is refused.
+        let old2 = "$work/old2"
+        let fresh2 = "$work/new2"
+        std.sys.Fs.make_dir_all(old2)?
+        std.sys.write_text("$old2/clip.mov", "AAAA")?
+        let trap0 = Project { id: "trap", name: "Trap", shots: [Shot { id: "shot-01", name: "Clip", kind: "media", video_path: "$old2/clip.mov" }] }
+        let trap0 = save_project(root, move trap0)?
+        let _ = project_media_hashes(root, trap0)?
+        remove_if_exists("$old2/clip.mov")
+        std.sys.Fs.make_dir_all(fresh2)?
+        std.sys.write_text("$fresh2/clip.mov", "BBBB")?
+        let trap_before = load_project(root, "trap")?
+        let trap_report = relink_media(root, trap_before.clone(), old2, fresh2, true)?
+        assert trap_report.moved.is_empty() && trap_report.refused.len() == 1
+        assert trap_report.refused[0].kind == "impostor" && trap_report.refused[0].expected_hash != trap_report.refused[0].candidate_hash
+        assert load_project(root, "trap")? == trap_before
+        assert load_project(root, "trap")?.shots[0].video_path == "$old2/clip.mov"
+    }
+}
+
+priv fn pt_move_project_files(old: str, fresh: str, names: [str]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(fresh)?
+    for name in names { std.sys.Fs.rename("$old/$name", "$fresh/$name")? }
+}
+
+test "export manifests hash batches and detect tampering" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("crimson-manifest-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let work = real_path(tmp.path())
+        let root = "$work/ws"
+        let p0 = create_project(root, "reel", "Reel", "", "16:9", 30, "", "", false)?
+        let exports = project_subdir(root, "reel", "exports")?
+        std.sys.write_text("$exports/wide.mp4", "wide-video")?
+        std.sys.write_text("$exports/tall.mp4", "tall-video")?
+        std.sys.write_text("$exports/square.mp4", "square-video")?
+        std.sys.write_text("$exports/reel.srt", "1\n00:00:00,000 --> 00:00:01,000\nHi\n")?
+        std.sys.write_text("$exports/sheet.png", "sheet-png")?
+        let p = load_project(root, "reel")?
+        p.exports = Exports {
+            master_mp4: "$exports/wide.mp4",
+            files: ["$exports/wide.mp4", "$exports/tall.mp4", "$exports/square.mp4"],
+            subtitles: "$exports/reel.srt",
+            contact_sheet: "$exports/sheet.png",
+        }
+        let p = save_project(root, move p)?
+        let manifest = write_export_manifest(root, ".", p.clone())?
+        assert manifest.files.len() == 5 && manifest.schema == 1 && manifest.master == "wide.mp4"
+        for i in 0..manifest.files.len() {
+            let f = manifest.files[i]
+            let path = "$exports/${f.path}"
+            assert f.sha256 == file_sha256_hex(path)?
+            assert f.bytes == std.sys.Fs.stat(path)?.len
+            assert !f.kind.is_empty()
+        }
+        assert (std.sys.Fs.exists(manifest.manifest_path)?)
+        assert verify_export_manifest(root, manifest.manifest_path)?.ok
+
+        std.sys.write_text("$exports/wide.mp4", "WIDE-VIDEO")?
+        let bad = verify_export_manifest(root, manifest.manifest_path)?
+        assert !bad.ok && bad.mismatched.any(|x| x == "wide.mp4")
+        remove_if_exists("$exports/reel.srt")
+        let gone = verify_export_manifest(root, manifest.manifest_path)?
+        assert gone.missing.any(|x| x == "reel.srt")
+        // The manifest hook writes the same file for an export pipeline.
+        let again = write_manifest_for_delivery(root, ".", p.clone())?
+        assert again.manifest_path == manifest.manifest_path
+    }
+}
+
+test "publish stages exports manifest metadata and refuses unsafe targets" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("crimson-publish-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let work = real_path(tmp.path())
+        let root = "$work/ws"
+        let p0 = create_project(root, "publishme", "Publish Me", "", "16:9", 30, "", "", false)?
+        let home = project_dir(root, "publishme")?
+        let exports = project_subdir(root, "publishme", "exports")?
+        std.sys.write_text("$exports/master.mp4", "master-bytes")?
+        std.sys.write_text("$exports/vertical.mp4", "vertical-bytes")?
+        std.sys.write_text("$exports/publishme.srt", "1\n00:00:00,000 --> 00:00:01,000\nHi\n")?
+        let p = load_project(root, "publishme")?
+        p.exports = Exports {
+            master_mp4: "$exports/master.mp4",
+            files: ["$exports/master.mp4", "$exports/vertical.mp4"],
+            subtitles: "$exports/publishme.srt",
+        }
+        let p = save_project(root, move p)?
+        let target = "$work/target"
+        let receipt = publish_project(root, ".", p.clone(), target)?
+        assert receipt.verified && receipt.log_path.contains("/logs/publish-")
+        assert (std.sys.Fs.exists(receipt.log_path)?)
+        assert (std.sys.Fs.exists("${receipt.destination}/master.mp4")?)
+        assert std.sys.Fs.read_text("${receipt.destination}/master.mp4")? == "master-bytes"
+        assert (std.sys.Fs.exists("${receipt.destination}/vertical.mp4")?)
+        assert (std.sys.Fs.exists("${receipt.destination}/publishme-manifest.json")?)
+        assert (std.sys.Fs.exists("${receipt.destination}/publish-receipt.json")?)
+        assert (std.sys.Fs.exists("${receipt.destination}/project.json")?)
+        assert (std.sys.Fs.exists("${receipt.destination}/shotlist.json")?)
+        assert verify_export_manifest(root, receipt.manifest_path)?.ok
+        assert receipt.files.len() == 3
+
+        // Workspace config names the folder and includes extra source files.
+        std.sys.write_text("$home/extra.txt", "extra-include")?
+        let cfg = PublishConfig { target_dir: "$work/configured".clone(), name: "staged".clone(), include: ["extra.txt".clone()] }
+        std.sys.write_text("$root/.publish.json", std.json.encode(cfg))?
+        let configured = publish_project(root, ".", p.clone(), "")?
+        assert configured.destination.ends_with("/staged")
+        assert std.sys.Fs.read_text("${configured.destination}/extra.txt")? == "extra-include"
+
+        assert (try publish_project(root, ".", p.clone(), "relative/folder")).is_err()
+        assert (try publish_project(root, ".", p.clone(), "$work/../escape")).is_err()
+        assert (try publish_project(root, ".", p.clone(), "$home/published")).is_err()
+        std.sys.Fs.make_dir_all("$work/real-dest")?
+        std.sys.Fs.symlink("$work/real-dest", "$work/link-dest")?
+        assert (try publish_project(root, ".", p.clone(), "$work/link-dest")).is_err()
+    }
+}
+
+test "a moved package relinks from recorded hashes and verifies" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("crimson-move-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let work = real_path(tmp.path())
+        let old_root = "$work/one"
+        let new_root = "$work/two"
+        let p0 = create_project(old_root, "reel", "Reel", "", "16:9", 30, "", "", false)?
+        let home = project_dir(old_root, "reel")?
+        std.sys.write_text("$home/assets/logo.png", "logo-bytes")?
+        let p = load_project(old_root, "reel")?
+        p.shots = [Shot { id: "shot-01", name: "Logo", kind: "title_card", image_path: "$home/assets/logo.png", duration_ms: 1000 }]
+        let p = save_project(old_root, move p)?
+        let items = project_media_hashes(old_root, p.clone())?
+        assert items.any(|m| m.path == "$home/assets/logo.png" && !m.hash.is_empty())
+        assert verify_media(old_root, load_project(old_root, "reel")?)?.ok
+
+        std.sys.Fs.make_dir_all("$new_root/projects")?
+        std.sys.Fs.rename("$old_root/projects/reel", "$new_root/projects/reel")?
+        let moved = load_project(new_root, "reel")?
+        assert moved.shots[0].image_path == "$old_root/projects/reel/assets/logo.png"
+        assert !verify_media(new_root, moved.clone())?.ok
+        let report = relink_media(new_root, moved.clone(), old_root, new_root, true)?
+        assert report.applied && report.moved.len() >= 1 && report.refused.is_empty()
+        let after = load_project(new_root, "reel")?
+        assert after.shots[0].image_path == "$new_root/projects/reel/assets/logo.png"
+        let after_media = load_media(new_root, "reel")
+        assert after_media.any(|m| m.path == "$new_root/projects/reel/assets/logo.png" && !m.hash.is_empty())
+        assert verify_media(new_root, after)?.ok
+    }
+}
+
+test "portability CLI and MCP dispatch share the same actions" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("crimson-portclie-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let work = real_path(tmp.path())
+        let root = "$work/ws"
+        let p0 = create_project(root, "cli", "CLI Film", "", "16:9", 30, "", "", false)?
+        let exports = project_subdir(root, "cli", "exports")?
+        std.sys.write_text("$exports/master.mp4", "cli-master")?
+        let p = load_project(root, "cli")?
+        p.exports = Exports { master_mp4: "$exports/master.mp4", files: ["$exports/master.mp4"] }
+        let _ = save_project(root, move p)?
+        let hashed = pt_port_cli(root, ["hash", "cli"])?
+        assert hashed.contains("\"hash\":") && hashed.contains("master.mp4")
+        let manifest = pt_port_cli(root, ["manifest", "cli"])?
+        assert manifest.contains("\"files\"") && manifest.contains("master.mp4")
+        let verified = pt_port_cli(root, ["manifest", "cli", "--verify"])?
+        assert verified.contains("\"ok\":true")
+        let media_ok = pt_port_cli(root, ["verify", "cli"])?
+        assert media_ok.contains("\"ok\":true")
+        let published = pt_port_cli(root, ["publish", "cli", "--target", "$work/cli-out"])?
+        assert published.contains("\"destination\"") && published.contains("cli-out")
+
+        let schemas = portability_tool_schemas()
+        assert schemas.len() == 4
+        assert schemas.any(|s| s.contains("crimson_manifest")) && schemas.any(|s| s.contains("crimson_relink"))
+        assert schemas.any(|s| s.contains("crimson_publish")) && schemas.any(|s| s.contains("crimson_verify_media"))
+        let args = std.json.Value.parse("{\"project_id\":\"cli\"}")?
+        let .Some(man) = portability_mcp(root, ".", "crimson_manifest", args.clone())? else { fail crimson_err("test", "manifest mcp") }
+        assert man.contains("\"schema\":1")
+        let .Some(ver) = portability_mcp(root, ".", "crimson_verify_media", args.clone())? else { fail crimson_err("test", "verify mcp") }
+        assert ver.contains("\"ok\":true")
+        assert portability_mcp(root, ".", "crimson_unknown", args)?.is_none()
+    }
+}
+
+// ---- Render cache ---------------------------------------------------------------------------
+
+test "render cache stores hits persists and detects tampering" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("crimson-cache-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let work = real_path(tmp.path())
+        let root = "$work/ws"
+        let p0 = create_project(root, "cache", "Cache", "", "16:9", 30, "", "", false)?
+        let home = project_dir(root, "cache")?
+        let source = "$home/renders/shot-01.mp4"
+        std.sys.write_text(source, "rendered-bytes")?
+        let entry = cache_store(root, p0, "shot", "shot-01", "key-1", source.clone())?
+        assert entry.hits == 0 && entry.bytes == 14 && entry.sha256 == file_sha256_hex(source)?
+        assert (std.sys.Fs.exists(entry.path)?) && entry.path.contains("/cache/artifacts/")
+        let hit1 = cache_lookup(root, p0, "shot", "shot-01", "key-1")?
+        let .Some(h1) = hit1 else { fail crimson_err("test", "expected first hit") }
+        assert h1.entry.hits == 1 && h1.path == entry.path && h1.sha256 == entry.sha256
+        assert std.sys.Fs.read_text(h1.path)? == "rendered-bytes"
+        let .Some(h2) = cache_lookup(root, p0, "shot", "shot-01", "key-1")? else { fail crimson_err("test", "expected second hit") }
+        assert h2.entry.hits == 2
+        let reloaded = load_project(root, "cache")?
+        let .Some(h3) = cache_lookup(root, reloaded, "shot", "shot-01", "key-1")? else { fail crimson_err("test", "expected reloaded hit") }
+        assert h3.entry.hits == 3
+        let stats = cache_stats(root, reloaded)?
+        assert stats.entries == 1 && stats.total_bytes == entry.bytes && stats.total_hits == 3
+        assert stats.kinds.len() == 1 && stats.kinds[0] == "shot"
+
+        std.sys.write_text(entry.path, "TAMPERED-bytes")?
+        assert cache_lookup(root, reloaded, "shot", "shot-01", "key-1")?.is_none()
+        assert cache_list(root, reloaded)?.is_empty()
+
+        std.sys.write_text("$home/renders/shot-02.mp4", "again")?
+        let e2 = cache_store(root, reloaded, "shot", "shot-02", "key-2", "$home/renders/shot-02.mp4")?
+        remove_if_exists(e2.path)
+        assert cache_lookup(root, reloaded, "shot", "shot-02", "key-2")?.is_none()
+        assert cache_stats(root, reloaded)?.entries == 0
+    }
+}
+
+test "render cache keys follow input hashes and recipes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("crimson-cache-key-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let work = real_path(tmp.path())
+        let root = "$work/ws"
+        let p0 = create_project(root, "keys", "Keys", "", "16:9", 30, "", "", false)?
+        let home = project_dir(root, "keys")?
+        let picture = "$home/renders/input.png"
+        let sound = "$home/renders/voice.wav"
+        std.sys.write_text(picture, "one")?
+        std.sys.write_text(sound, "aud1")?
+        let p = load_project(root, "keys")?
+        p.shots = [Shot { id: "shot-01", name: "A", kind: "media", image_path: picture.clone(), video_path: "" }]
+        p.audio_clips = [AudioClip { id: "audio-01", path: sound.clone(), prompt: "Hello" }]
+        let changed = p.clone()
+        changed.shots[0].headline = "New words"
+        assert render_cache_key(p, "shot-01") == render_cache_key_shot(p, p.shots[0])
+        assert render_cache_key(changed, "shot-01") != render_cache_key(p, "shot-01")
+        let before = render_cache_key(p, "shot-01")
+        std.sys.write_text(picture, "two")?
+        assert render_cache_key(p, "shot-01") != before
+        let audio_before = render_cache_key(p, "audio-01")
+        assert audio_before == render_cache_key_audio(p.audio_clips[0])
+        std.sys.write_text(sound, "aud2")?
+        assert render_cache_key(p, "audio-01") != audio_before
+        let audio_after_file = render_cache_key(p, "audio-01")
+        p.audio_clips[0].prompt = "Changed"
+        assert render_cache_key(p, "audio-01") != audio_after_file
+        let _ = p0
+    }
+}
+
+test "render cache verifies clears trims and rejects unsafe paths" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("crimson-cache-safe-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let work = real_path(tmp.path())
+        let root = "$work/ws"
+        let p0 = create_project(root, "safe", "Safe", "", "16:9", 30, "", "", false)?
+        let home = project_dir(root, "safe")?
+        std.sys.write_text("$work/a.bin", "aaa")?
+        std.sys.write_text("$work/b.bin", "bbb")?
+        let e1 = cache_store(root, p0, "artifact", "a", "k1", "$work/a.bin")?
+        let e2 = cache_store(root, p0, "artifact", "b", "k2", "$work/b.bin")?
+        std.sys.write_text(e1.path, "AAA")?
+        let report = cache_verify(root, p0)?
+        assert !report.ok && report.checked == 2 && report.removed == 1
+        assert report.corrupted.any(|x| x == e1.path) && report.missing.is_empty()
+        assert cache_stats(root, p0)?.entries == 1
+        let cleared = cache_clear(root, p0)?
+        assert cleared.removed_entries == 1 && cleared.removed_files >= 1 && cache_list(root, p0)?.is_empty()
+        let _ = e2
+
+        std.sys.write_text("$work/miss.bin", "miss")?
+        let e3 = cache_store(root, p0, "artifact", "m", "k3", "$work/miss.bin")?
+        remove_if_exists(e3.path)
+        let missing = cache_verify(root, p0)?
+        assert !missing.ok && missing.missing.any(|x| x == e3.path) && cache_stats(root, p0)?.entries == 0
+
+        // Symlink sources and destinations outside the project are refused.
+        std.sys.Fs.symlink("$work/a.bin", "$work/link.bin")?
+        assert (try cache_store(root, p0, "shot", "s", "sym", "$work/link.bin")).is_err()
+        std.sys.write_text("$work/safe.bin", "safe-bytes")?
+        let safe = cache_store(root, p0, "shot", "s", "ksafe", "$work/safe.bin")?
+        let .Some(hit) = cache_lookup(root, p0, "shot", "s", "ksafe")? else { fail crimson_err("test", "safe hit") }
+        let outside = "$work/restored.mp4"
+        assert !cache_restore(root, p0, hit.clone(), outside) && !(std.sys.Fs.exists(outside)?)
+        let inside = "$home/renders/restored.mp4"
+        assert cache_restore(root, p0, hit.clone(), inside.clone())
+        assert std.sys.Fs.read_text(inside)? == "safe-bytes"
+
+        // An index entry pointing outside the managed cache is rejected and removed.
+        let evil = CacheEntry {
+            key: "evil-key", kind: "shot", target: "evil", path: "$work/a.bin",
+            sha256: file_sha256_hex("$work/a.bin")?, bytes: 3, created_ms: 1, last_used_ms: 1, hits: 0,
+        }
+        std.sys.write_text("$home/cache/cache.json", "{\"version\":1,\"entries\":[${std.json.encode(evil)}]}")?
+        assert cache_lookup(root, p0, "shot", "evil", "evil-key")?.is_none()
+        assert cache_list(root, p0)?.is_empty() && (std.sys.Fs.exists("$work/a.bin")?)
+        let _ = safe
+
+        // LRU eviction at the limit and trimming to a smaller bound.
+        std.sys.write_text("$work/src.bin", "v0")?
+        for i in 0..MAX_CACHE_ENTRIES {
+            std.sys.write_text("$work/src.bin", "file-$i")?
+            let _ = cache_store(root, p0, "artifact", "t", "k-$i", "$work/src.bin")?
+        }
+        assert cache_list(root, p0)?.len() == MAX_CACHE_ENTRIES
+        let .Some(_) = cache_lookup(root, p0, "artifact", "t", "k-0")? else { fail crimson_err("test", "touch k-0") }
+        std.sys.write_text("$work/src.bin", "extra")?
+        let _ = cache_store(root, p0, "artifact", "t", "k-extra", "$work/src.bin")?
+        let rows = cache_list(root, p0)?
+        assert rows.len() == MAX_CACHE_ENTRIES
+        assert rows.any(|e| e.key == "k-0") && rows.any(|e| e.key == "k-extra") && !rows.any(|e| e.key == "k-1")
+        let trimmed = cache_trim(root, p0, 10)?
+        assert trimmed.removed == MAX_CACHE_ENTRIES - 10 && trimmed.remaining == 10 && cache_list(root, p0)?.len() == 10
+    }
+}
+
+test "render cache restores a shot and dispatches CLI and MCP" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("crimson-cache-cli-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let work = real_path(tmp.path())
+        let root = "$work/ws"
+        let p0 = create_project(root, "cachecli", "Cache CLI", "", "16:9", 30, "", "", false)?
+        let home = project_dir(root, "cachecli")?
+        let movie = "$home/renders/shot-01.mp4"
+        std.sys.write_text(movie, "shot-bytes")?
+        let p = load_project(root, "cachecli")?
+        p.shots = [Shot { id: "shot-01", name: "Shot", kind: "title_card", video_path: movie.clone(), duration_ms: 1000 }]
+        let p = save_project(root, move p)?
+        let .Some(entry) = cache_put_shot(root, p, "shot-01") else { fail crimson_err("test", "put shot cache") }
+        assert entry.kind == "shot" && entry.target == "shot-01"
+        remove_if_exists(movie)
+        let .Some(hit) = cache_get_shot(root, p, "shot-01") else { fail crimson_err("test", "shot restored from cache") }
+        assert hit.entry.hits == 1 && std.sys.Fs.read_text(movie)? == "shot-bytes"
+
+        std.sys.write_text("$work/source.bin", "source-bytes")?
+        let put = pt_cache_cli(root, ["cache", "cachecli", "put", "$work/source.bin", "--kind", "artifact", "--target", "t", "--key", "cli-key"])?
+        assert put.contains("cli-key")
+        let stats = pt_cache_cli(root, ["cache", "cachecli", "stats"])?
+        assert stats.contains("\"entries\":")
+        let listed = pt_cache_cli(root, ["cache", "cachecli", "list"])?
+        assert listed.contains("cli-key")
+        let verified = pt_cache_cli(root, ["cache", "cachecli", "verify"])?
+        assert verified.contains("\"ok\":true")
+        let schemas = cache_tool_schemas()
+        assert schemas.len() == 1 && schemas[0].contains("crimson_cache")
+        let args = std.json.Value.parse("{\"project_id\":\"cachecli\",\"action\":\"stats\"}")?
+        let .Some(said) = cache_mcp(root, ".", "crimson_cache", args.clone())? else { fail crimson_err("test", "cache mcp") }
+        assert said.contains("\"entries\":")
+        let listed_mcp = cache_mcp(root, ".", "crimson_cache", std.json.Value.parse("{\"project_id\":\"cachecli\",\"action\":\"list\"}")?)?
+        assert listed_mcp is .Some(_)
+        assert cache_mcp(root, ".", "other_tool", args)?.is_none()
+        let _ = p0
+    }
+}

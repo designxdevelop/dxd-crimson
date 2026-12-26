@@ -1,0 +1,2949 @@
+namespace dxd_crimson
+
+// 1.5 text-based edits, ripple/roll/slip, J/L cuts and the transition library.
+
+@derive(std.Json, std.Eq)
+pub struct TimelineMarker {
+    pub id: str = "",
+    pub at_ms: u64 = 0,
+    pub name: str = "",
+    pub kind: str = "marker",
+    pub color: str = "",
+}
+
+@derive(std.Json, std.Eq)
+pub struct TransitionPreset {
+    pub id: str = "",
+    pub name: str = "",
+    pub kind: str = "fade",
+    pub duration_ms: u64 = 500,
+    pub audio_crossfade_ms: u64 = 0,
+    pub easing: str = "",
+    pub direction: str = "",
+    pub color: str = "",
+    pub data: std.json.Value = .Null,
+}
+
+// ---- Small shared helpers for this module -----------------------------------
+
+priv fn te_flag(args: [str], name: str, fallback: str) -> str {
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == name && i + 1 < args.len() { return args[i + 1].clone() }
+        i += 1
+    }
+    fallback.clone()
+}
+
+priv fn te_has(args: [str], name: str) -> bool {
+    for a in args { if a == name { return true } }
+    false
+}
+
+priv fn te_u64(args: [str], name: str, fallback: u64) -> u64 {
+    let s = te_flag(args, name, "")
+    if s.is_empty() { return fallback }
+    try { std.num.parse_u64(s)? } catch { std.Malformed { .. } => fallback, std.Overflow { .. } => fallback }
+}
+
+priv fn te_i64(args: [str], name: str, fallback: i64) -> i64 {
+    let s = te_flag(args, name, "")
+    if s.is_empty() { return fallback }
+    try { std.num.parse_i64(s)? } catch { std.Malformed { .. } => fallback, std.Overflow { .. } => fallback }
+}
+
+priv fn te_json_str(v: std.json.Value, key: str, fallback: str) -> str {
+    if v.get_view(key) is .Some(x) { x.as_str() ?? fallback.clone() } else { fallback.clone() }
+}
+
+priv fn te_json_u64(v: std.json.Value, key: str, fallback: u64) -> u64 {
+    if v.get_view(key) is .Some(x) { x.as_u64() ?? fallback } else { fallback }
+}
+
+priv fn te_json_i64(v: std.json.Value, key: str, fallback: i64) -> i64 {
+    if v.get_view(key) is .Some(x) {
+        if x.as_i64() is .Some(n) { return n }
+        if x.as_f64() is .Some(f) { return std.f64.round(f).to_i64() }
+        if x.as_u64() is .Some(n) { return n.to_i64() }
+    }
+    fallback
+}
+
+priv fn te_json_bool(v: std.json.Value, key: str, fallback: bool) -> bool {
+    if v.get_view(key) is .Some(x) { x.as_bool() ?? fallback } else { fallback }
+}
+
+priv fn te_json_value(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(x) { x.to_owned() } else { .Null }
+}
+
+priv fn te_pretty(raw: str) -> str {
+    try { std.json.format_pretty(raw)? } catch { std.json.Bad { .. } => raw.clone() }
+}
+
+priv fn te_to_u64(n: i64) -> u64 { if n <= 0 { 0u64 } else { n.to_u64() } }
+
+priv fn te_to_i64(n: u64) -> i64 { n.to_i64() }
+
+// ---- Markers and beat snapping ----------------------------------------------
+
+pub fn next_marker_id(p: Project) -> str {
+    for n in 1..10000u64 {
+        let id = "marker-${pad2(n)}"
+        if !p.markers.any(|m| m.id == id) { return id }
+    }
+    "marker-extra"
+}
+
+priv fn te_marker_kind(kind: str) -> str {
+    let k = kind.trim()
+    if k.is_empty() { "marker".clone() } else { k.clone() }
+}
+
+priv fn te_marker_same(a: TimelineMarker, b: TimelineMarker) -> bool {
+    let an = std.text.lower(a.name.trim())
+    let bn = std.text.lower(b.name.trim())
+    a.at_ms == b.at_ms && te_marker_kind(a.kind.clone()) == te_marker_kind(b.kind.clone()) && an == bn
+}
+
+/// Adds a marker unless one with the same time, kind and name is already there.
+pub fn add_marker(mut p: Project, at_ms: u64, name: str, kind: str, color: str) -> TimelineMarker {
+    let fresh = TimelineMarker {
+        id: next_marker_id(p),
+        at_ms,
+        name: name.trim().clone(),
+        kind: te_marker_kind(kind),
+        color: color.trim().clone(),
+    }
+    for m in p.markers {
+        if te_marker_same(m, fresh) {
+            return TimelineMarker { color: if !color.trim().is_empty() { color.trim().clone() } else { m.color.clone() }, ..m.clone() }
+        }
+    }
+    p.markers.push(fresh.clone())
+    fresh
+}
+
+/// Removes by id, exact name, or a time in milliseconds. Returns true when one went.
+pub fn remove_marker(mut p: Project, key: str) -> bool {
+    let k = key.trim()
+    if k.is_empty() { return false }
+    let at: Option<u64> = try { .Some(std.num.parse_u64(k)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+    for i in 0..p.markers.len() {
+        let m = p.markers[i]
+        let by_name = std.text.lower(m.name) == std.text.lower(k)
+        let by_time = at is .Some(ms) && m.at_ms == ms
+        if m.id == k || by_name || by_time {
+            let _ = p.markers.try_remove(i)
+            return true
+        }
+    }
+    false
+}
+
+pub fn remove_marker_at(mut p: Project, at_ms: u64) -> bool {
+    for i in 0..p.markers.len() {
+        if p.markers[i].at_ms == at_ms {
+            let _ = p.markers.try_remove(i)
+            return true
+        }
+    }
+    false
+}
+
+pub fn list_markers(p: Project) -> Vec<TimelineMarker> {
+    let out = p.markers.clone()
+    out.sort_by(|a, b| if a.at_ms == b.at_ms { a.id.cmp(b.id) } else { a.at_ms.cmp(b.at_ms) })
+    out
+}
+
+/// Start times of story beats. A beat with linked shots starts with the earliest one;
+/// otherwise beats follow each other by the length of their dialogue lines.
+pub fn beat_times(p: Project) -> Vec<u64> {
+    let beats = p.story.beats.clone()
+    beats.sort_by(|a, b| a.order.cmp(b.order))
+    let tl = compute_timeline(p)
+    let out: Vec<u64> = []
+    let cursor: u64 = 0
+    for beat in beats {
+        let linked: Option<u64> = .None
+        for i in 0..p.shots.len() {
+            let s = p.shots[i]
+            if s.beat_id == beat.id || beat.shot_ids.contains(s.id) {
+                let start = if i < tl.shots.len() { tl.shots[i].start_ms } else { 0 }
+                linked = if linked is .Some(old) { .Some(std.num.min(old, start)) } else { .Some(start) }
+            }
+        }
+        if linked is .Some(t) {
+            out.push(t)
+            let end = t
+            for i in 0..p.shots.len() {
+                let s = p.shots[i]
+                if s.beat_id == beat.id || beat.shot_ids.contains(s.id) {
+                    if i < tl.shots.len() { end = std.num.max(end, tl.shots[i].end_ms) }
+                }
+            }
+            cursor = std.num.max(cursor, end)
+        } else {
+            let len: u64 = 0
+            for line in beat.lines {
+                if line.duration_ms > 0 { len += line.duration_ms }
+                else { len += std.num.max(400u64, line.text.split_whitespace().len() * 400) }
+            }
+            if len == 0 { len = 1000 }
+            out.push(cursor)
+            cursor += len
+        }
+    }
+    out
+}
+
+pub fn marker_snap_points(p: Project) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for m in list_markers(p) { out.push(m.at_ms) }
+    for t in beat_times(p) { if !out.contains(t) { out.push(t) } }
+    out
+}
+
+/// Nearest marker or story beat within reach. None when nothing is close enough.
+pub fn snap_to_markers(p: Project, at_ms: u64, reach_ms: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let gap = reach_ms + 1
+    for m in list_markers(p) {
+        let d = if m.at_ms > at_ms { m.at_ms - at_ms } else { at_ms - m.at_ms }
+        if d <= reach_ms && d < gap { gap = d; best = .Some(m.at_ms) }
+    }
+    let tl = compute_timeline(p)
+    let fps = if tl.fps == 0 { 30 } else { tl.fps }
+    for t in beat_times(p) {
+        let f = ms_to_nearest_frame(t, fps)
+        let ms = frames_to_ms(f, fps)
+        let d = if ms > at_ms { ms - at_ms } else { at_ms - ms }
+        if d <= reach_ms && d < gap { gap = d; best = .Some(ms) }
+    }
+    best
+}
+
+pub fn snap_time(p: Project, at_ms: u64, reach_ms: u64) -> Option<u64> {
+    snap_to_markers(p, at_ms, reach_ms)
+}
+
+pub fn snap_frame(p: Project, frame: u64, reach_frames: u64, include_beats: bool) -> Option<u64> {
+    let fps = if p.format.fps == 0 { 30 } else { p.format.fps }
+    let best: Option<u64> = .None
+    let gap = reach_frames + 1
+    for m in list_markers(p) {
+        let mf = ms_to_nearest_frame(m.at_ms, fps)
+        let d = if mf > frame { mf - frame } else { frame - mf }
+        if d <= reach_frames && d < gap { gap = d; best = .Some(mf) }
+    }
+    if include_beats {
+        for t in beat_times(p) {
+            let bf = ms_to_nearest_frame(t, fps)
+            let d = if bf > frame { bf - frame } else { frame - bf }
+            if d <= reach_frames && d < gap { gap = d; best = .Some(bf) }
+        }
+    }
+    best
+}
+
+priv fn at_ms_frame(ms: u64, fps: u64) -> u64 { frames_to_ms(ms_to_nearest_frame(ms, fps), fps) }
+
+// ---- Tape-style edits: ripple trim, ripple move, roll, slip -----------------
+
+@derive(std.Json)
+pub struct TapeEditResult {
+    pub clip_id: str = "",
+    pub action: str = "",
+    pub frames: i64 = 0,
+    pub trim_in_ms: u64 = 0,
+    pub duration_ms: u64 = 0,
+    pub total_frames: u64 = 0,
+    pub total_ms: u64 = 0,
+    pub snapped_to_ms: Option<u64> = .None,
+    pub created: str = "",
+    pub note: str = "",
+}
+
+priv fn te_shot_fixed(s: Shot) -> bool {
+    s.kind == "gemini_veo" || (s.kind == "media" && s.image_path.is_empty())
+}
+
+priv fn te_audio_len_frames(c: AudioClip, tl: TimelineSummary) -> u64 {
+    if c.duration_ms > 0 { ms_to_nearest_frame(c.duration_ms, tl.fps) }
+    else if c.source_ms > 0 { ms_to_nearest_frame(c.source_ms, tl.fps) }
+    else if c.track == "voice" {
+        let ms = c.prompt.split_whitespace().len() * 400
+        ms_to_nearest_frame(if ms < 2000 { 2000 } else { ms }, tl.fps)
+    } else if c.track == "effect" { ms_to_nearest_frame(effect_ms(c), tl.fps) }
+    else { tl.fps * 2 }
+}
+
+priv fn te_shift_markers_insert(mut p: Project, at_ms: u64, add_ms: u64) {
+    // Markers belong to moments in the film and follow inserted time.
+    for i in 0..p.markers.len() { if p.markers[i].at_ms >= at_ms { p.markers[i].at_ms += add_ms } }
+}
+
+priv fn te_shift_markers_remove(mut p: Project, from_ms: u64, to_ms: u64) {
+    let kept: Vec<TimelineMarker> = []
+    for m in p.markers {
+        if m.at_ms >= from_ms && m.at_ms < to_ms { continue }
+        let moved = m.clone()
+        if moved.at_ms >= to_ms { moved.at_ms -= to_ms - from_ms }
+        kept.push(moved)
+    }
+    p.markers = kept
+}
+
+priv fn te_insert_layer(mut l: std.json.Value, parent_ms: u64, from_ms: u64, add_ms: u64, limit_ms: u64) {
+    let start_rel = mcp_arg_u64(l, "start_ms", 0)
+    let start = parent_ms + start_rel
+    let length = mcp_arg_u64(l, "duration_ms", 0)
+    let end = if length == 0 { limit_ms } else { start + length }
+    if start >= from_ms {
+        set_json_ms(mut l, "start_ms", start_rel + add_ms)
+        return
+    }
+    if end <= from_ms { return }
+    let inside = list_of(l, "layers")
+    if layer_kind(l) == "group" && !inside.is_empty() {
+        for i in 0..inside.len() { te_insert_layer(mut inside[i], start, from_ms, add_ms, end) }
+        set_json(mut l, "layers", json_list(inside))
+    }
+    let rel = from_ms - start
+    let words = list_of(l, "wordTimes")
+    if !words.is_empty() {
+        for i in 0..words.len() {
+            let t = words[i].as_i64() ?? 0
+            if t > rel.to_i64() { words[i] = std.json.Value.from_i64(t + add_ms.to_i64()) }
+        }
+        set_json(mut l, "wordTimes", json_list(words))
+    }
+    let keys = list_of(l, "keyframes")
+    if !keys.is_empty() {
+        for i in 0..keys.len() {
+            let t = mcp_arg_i64(keys[i], "time")
+            if t > rel.to_i64() { set_json(mut keys[i], "time", std.json.Value.from_i64(t + add_ms.to_i64())) }
+        }
+        set_json(mut l, "keyframes", json_list(keys))
+    }
+}
+
+/// Shifts timed overlays, audio (music stays on its clock) and markers for inserted time.
+pub fn insert_timed_window(mut p: Project, tl: TimelineSummary, at_frame: u64, frames: u64) {
+    if frames == 0 { return }
+    let at_ms = frames_to_ms(at_frame, tl.fps)
+    let add_ms = frames_to_ms(at_frame + frames, tl.fps) - at_ms
+    for i in 0..p.layers.len() { te_insert_layer(mut p.layers[i], 0, at_ms, add_ms, tl.total_ms) }
+    for i in 0..p.audio_clips.len() {
+        if p.audio_clips[i].track == "music" { continue }
+        let (start, _) = audio_span(p, tl, i)
+        if start >= at_frame {
+            p.audio_clips[i].planned_ms = .None
+            p.audio_clips[i].start_ms = frames_to_ms(start + frames, tl.fps)
+        }
+    }
+    te_shift_markers_insert(mut p, at_ms, add_ms)
+    let _ = retime_anchored_cues(mut p)
+}
+
+priv fn te_audio_cut_window(mut p: Project, tl: TimelineSummary, a: u64, b: u64) {
+    let ids: Vec<str> = p.audio_clips.filter(|c| c.track != "music").map(|c| c.id.clone())
+    for id in ids {
+        let .Some(ix) = find_audio_index(p, id) else { continue }
+        let (start, len) = audio_span(p, tl, ix)
+        let end = start + len
+        if end <= a { continue }
+        if start >= b {
+            p.audio_clips[ix].planned_ms = .None
+            p.audio_clips[ix].start_ms = frames_to_ms(start - (b - a), tl.fps)
+            continue
+        }
+        let head = a >= start + MIN_CLIP_FRAMES
+        let tail = end >= b + MIN_CLIP_FRAMES
+        if p.audio_clips[ix].path.is_empty() || (!head && !tail) {
+            if start >= a && end <= b { let _ = p.audio_clips.try_remove(ix) }
+            else if start >= a {
+                p.audio_clips[ix].planned_ms = .None
+                p.audio_clips[ix].start_ms = frames_to_ms(a, tl.fps)
+            }
+            continue
+        }
+        if head && tail {
+            let fresh = split_clip(mut p, tl, id.clone(), b) ?? ""
+            if find_audio_index(p, fresh) is .Some(at) {
+                p.audio_clips[at].planned_ms = .None
+                p.audio_clips[at].anchor = .None
+                p.audio_clips[at].start_ms = frames_to_ms(a, tl.fps)
+            }
+            trim_audio_end(mut p, tl, ix, a)
+            p.audio_clips[ix].fade_out_ms = .Some(0)
+        } else if head {
+            trim_audio_end(mut p, tl, ix, a)
+        } else {
+            trim_audio_start(mut p, tl, ix, b)
+            p.audio_clips[ix].planned_ms = .None
+            p.audio_clips[ix].start_ms = frames_to_ms(a, tl.fps)
+        }
+    }
+}
+
+/// Removes a window of time from overlays, captions, non-music sound and markers.
+pub fn remove_timed_window(mut p: Project, tl: TimelineSummary, from_frame: u64, frames: u64) {
+    if frames == 0 { return }
+    let from_ms = frames_to_ms(from_frame, tl.fps)
+    let to_ms = frames_to_ms(from_frame + frames, tl.fps)
+    let layers: Vec<std.json.Value> = []
+    for l in p.layers { layers.append_cloned(cut_layer(l, from_ms, to_ms, tl.total_ms, tl.fps)) }
+    p.layers = layers
+    te_audio_cut_window(mut p, tl, from_frame, from_frame + frames)
+    te_shift_markers_remove(mut p, from_ms, to_ms)
+    let _ = retime_anchored_cues(mut p)
+}
+
+priv fn te_apply_shot_start(mut p: Project, tl: TimelineSummary, ix: u64, delta: i64) {
+    trim_shot_start(mut p, tl, ix, delta)
+}
+
+/// Ripple trims a shot by frames. Positive frames shorten the chosen edge.
+pub fn ripple_trim_shot(mut p: Project, id: str, edge: str, delta_frames: i64) -> TapeEditResult {
+    ripple_trim_shot_snap(mut p, id, edge, delta_frames, 0)
+}
+
+pub fn ripple_trim_shot_snap(mut p: Project, id: str, edge: str, delta_frames: i64, reach_frames: u64) -> TapeEditResult {
+    let .Some(ix) = find_shot_index(p, id) else {
+        return TapeEditResult { clip_id: id.clone(), action: "ripple_trim", note: "There is no shot '$id'." }
+    }
+    let tl = compute_timeline(p)
+    let fps = tl.fps
+    let start = tl.shots[ix].start_frame
+    let frames = tl.shots[ix].frames
+    let end = start + frames
+    let snap_edge = edge != "start"
+    let delta = delta_frames
+    let snapped: Option<u64> = .None
+    if reach_frames > 0 {
+        let reach_ms = reach_frames * 1000 / fps
+        let target_edge = if snap_edge { end.to_i64() - delta } else { start.to_i64() + delta }
+        if target_edge >= 0 {
+            let target_ms = frames_to_ms(target_edge.to_u64(), fps)
+            if snap_to_markers(p, target_ms, reach_ms) is .Some(ms) {
+                snapped = .Some(ms)
+                let sf = ms_to_nearest_frame(ms, fps).to_i64()
+                delta = if snap_edge { end.to_i64() - sf } else { sf - start.to_i64() }
+            }
+        }
+    }
+    if delta == 0 {
+        return TapeEditResult { clip_id: id.clone(), action: "ripple_trim", trim_in_ms: p.shots[ix].trim_in_ms, duration_ms: p.shots[ix].duration_ms, total_frames: tl.total_frames, total_ms: tl.total_ms, snapped_to_ms: snapped, note: "Nothing to trim." }
+    }
+    let applied: i64 = 0
+    if snap_edge {
+        if delta > 0 {
+            let want = std.num.min(delta.to_u64(), frames - MIN_CLIP_FRAMES)
+            let new_end = end - want
+            if want == 0 { return TapeEditResult { clip_id: id.clone(), action: "ripple_trim", trim_in_ms: p.shots[ix].trim_in_ms, duration_ms: p.shots[ix].duration_ms, total_frames: tl.total_frames, total_ms: tl.total_ms, snapped_to_ms: snapped, note: "The shot is at its shortest." } }
+            let gone = cut_time(mut p, new_end, end)
+            te_shift_markers_remove(mut p, frames_to_ms(new_end, fps), frames_to_ms(new_end + gone, fps))
+            applied = gone.to_i64()
+        } else {
+            let extra = (-delta).to_u64()
+            let room = shot_room(p.shots[ix], fps)
+            let add = extra
+            if room is .Some(have) && frames + add > have { add = if have > frames { have - frames } else { 0 } }
+            if add == 0 { return TapeEditResult { clip_id: id.clone(), action: "ripple_trim", trim_in_ms: p.shots[ix].trim_in_ms, duration_ms: p.shots[ix].duration_ms, total_frames: tl.total_frames, total_ms: tl.total_ms, snapped_to_ms: snapped, note: "No footage is left after the shot." } }
+            set_shot_frames(mut p, ix, frames + add, fps)
+            let now = compute_timeline(p)
+            let gained = now.shots[ix].frames - frames
+            if gained > 0 { insert_timed_window(mut p, tl, end, gained) }
+            applied = -(gained.to_i64())
+        }
+    } else {
+        if delta > 0 {
+            let want = std.num.min(delta.to_u64(), frames - MIN_CLIP_FRAMES)
+            if want == 0 { return TapeEditResult { clip_id: id.clone(), action: "ripple_trim", trim_in_ms: p.shots[ix].trim_in_ms, duration_ms: p.shots[ix].duration_ms, total_frames: tl.total_frames, total_ms: tl.total_ms, snapped_to_ms: snapped, note: "The shot is at its shortest." } }
+            trim_shot_start(mut p, tl, ix, want.to_i64())
+            let now_frames = compute_timeline(p).shots[ix].frames
+            let actual = frames - now_frames
+            remove_timed_window(mut p, tl, end - actual, actual)
+            applied = actual.to_i64()
+        } else {
+            let extra = (-delta).to_u64()
+            let trim = trim_ms_to_frame(p.shots[ix].trim_in_ms, fps)
+            let add = std.num.min(extra, trim)
+            if add == 0 { return TapeEditResult { clip_id: id.clone(), action: "ripple_trim", trim_in_ms: p.shots[ix].trim_in_ms, duration_ms: p.shots[ix].duration_ms, total_frames: tl.total_frames, total_ms: tl.total_ms, snapped_to_ms: snapped, note: "The start is already at the beginning of the media." } }
+            trim_shot_start(mut p, tl, ix, -(add.to_i64()))
+            let now_frames = compute_timeline(p).shots[ix].frames
+            let gained = now_frames - frames
+            if gained > 0 { insert_timed_window(mut p, tl, end, gained) }
+            applied = -(gained.to_i64())
+        }
+    }
+    let _ = retime_anchored_cues(mut p)
+    let out = compute_timeline(p)
+    let dur = p.shots[ix].duration_ms
+    let trim = p.shots[ix].trim_in_ms
+    let note = if applied > 0 { "Trimmed ‘$id’ by ${applied} frames and closed the gap." } else if applied < 0 { "Extended ‘$id’ by ${-applied} frames and rippled later clips." } else { "No change to ‘$id’." }
+    TapeEditResult { clip_id: id.clone(), action: "ripple_trim", frames: applied, trim_in_ms: trim, duration_ms: dur, total_frames: out.total_frames, total_ms: out.total_ms, snapped_to_ms: snapped, note }
+}
+
+/// Ripple trims audio. Positive frames shorten the edge; following sound and overlays close up.
+pub fn ripple_trim_audio(mut p: Project, id: str, edge: str, delta_frames: i64) -> TapeEditResult {
+    ripple_trim_audio_snap(mut p, id, edge, delta_frames, 0)
+}
+
+pub fn ripple_trim_audio_snap(mut p: Project, id: str, edge: str, delta_frames: i64, reach_frames: u64) -> TapeEditResult {
+    let .Some(ix) = find_audio_index(p, id) else {
+        return TapeEditResult { clip_id: id.clone(), action: "ripple_trim_audio", note: "There is no sound clip '$id'." }
+    }
+    let tl = compute_timeline(p)
+    let fps = tl.fps
+    let (start, len) = audio_span(p, tl, ix)
+    let old_trim = p.audio_clips[ix].trim_in_ms
+    let end = start + len
+    let delta = delta_frames
+    let snapped: Option<u64> = .None
+    if reach_frames > 0 {
+        let reach_ms = reach_frames * 1000 / fps
+        let target = if edge == "start" { start.to_i64() + delta } else { end.to_i64() - delta }
+        if target >= 0 {
+            if snap_to_markers(p, frames_to_ms(target.to_u64(), fps), reach_ms) is .Some(ms) {
+                snapped = .Some(ms)
+                let sf = ms_to_nearest_frame(ms, fps).to_i64()
+                delta = if edge == "start" { sf - start.to_i64() } else { end.to_i64() - sf }
+            }
+        }
+    }
+    if delta == 0 {
+        return TapeEditResult { clip_id: id.clone(), action: "ripple_trim_audio", trim_in_ms: p.audio_clips[ix].trim_in_ms, duration_ms: p.audio_clips[ix].duration_ms, total_frames: tl.total_frames, total_ms: tl.total_ms, snapped_to_ms: snapped, note: "Nothing to trim." }
+    }
+    if edge == "start" {
+        if delta > 0 {
+            let want = std.num.min(delta.to_u64(), len - MIN_CLIP_FRAMES)
+            if want == 0 { return TapeEditResult { clip_id: id.clone(), action: "ripple_trim_audio", trim_in_ms: p.audio_clips[ix].trim_in_ms, duration_ms: p.audio_clips[ix].duration_ms, total_frames: tl.total_frames, total_ms: tl.total_ms, snapped_to_ms: snapped, note: "The sound is at its shortest." } }
+            trim_audio_start(mut p, tl, ix, start + want)
+            let now_start = ms_to_nearest_frame(p.audio_clips[ix].start_ms, fps)
+            let actual = now_start - start
+            // Close the gap: the trimmed line stays at its old start and what was after the old end moves left.
+            p.audio_clips[ix].start_ms = frames_to_ms(start, fps)
+            let now_end = start + len - actual
+            // Remove the tail slice from other timed things and close up after this sound.
+            let ids: Vec<str> = p.audio_clips.filter(|c| c.track != "music" && c.id != id).map(|c| c.id.clone())
+            for oid in ids {
+                let .Some(oix) = find_audio_index(p, oid) else { continue }
+                let (os, ol) = audio_span(p, tl, oix)
+                let oe = os + ol
+                if oe <= now_end { continue }
+                if os >= end {
+                    p.audio_clips[oix].planned_ms = .None
+                    p.audio_clips[oix].start_ms = frames_to_ms(os - actual, fps)
+                } else if os >= now_end {
+                    p.audio_clips[oix].planned_ms = .None
+                    p.audio_clips[oix].start_ms = frames_to_ms(now_end, fps)
+                }
+            }
+            let old_layers = p.layers.clone()
+            let layers: Vec<std.json.Value> = []
+            let from_ms = frames_to_ms(now_end, fps)
+            let to_ms = frames_to_ms(end, fps)
+            for l in old_layers { layers.append_cloned(cut_layer(l, from_ms, to_ms, tl.total_ms, fps)) }
+            p.layers = layers
+            let _ = retime_anchored_cues(mut p);
+            let _ = now_end
+        } else {
+            let extra = (-delta).to_u64()
+            let trim = trim_ms_to_frame(p.audio_clips[ix].trim_in_ms, fps)
+            let add = std.num.min(extra, trim)
+            if add == 0 { return TapeEditResult { clip_id: id.clone(), action: "ripple_trim_audio", trim_in_ms: p.audio_clips[ix].trim_in_ms, duration_ms: p.audio_clips[ix].duration_ms, total_frames: tl.total_frames, total_ms: tl.total_ms, snapped_to_ms: snapped, note: "The sound is already at the beginning of its file." } }
+            let want_start = if start > add { start - add } else { 0 }
+            let got = start - want_start
+            trim_audio_start(mut p, tl, ix, want_start)
+            // Keep the line in its slot and ripple what follows its old end.
+            p.audio_clips[ix].start_ms = frames_to_ms(start, fps)
+            insert_timed_window(mut p, tl, end, got)
+        }
+    } else {
+        if delta > 0 {
+            let want = std.num.min(delta.to_u64(), len - MIN_CLIP_FRAMES)
+            if want == 0 { return TapeEditResult { clip_id: id.clone(), action: "ripple_trim_audio", trim_in_ms: p.audio_clips[ix].trim_in_ms, duration_ms: p.audio_clips[ix].duration_ms, total_frames: tl.total_frames, total_ms: tl.total_ms, snapped_to_ms: snapped, note: "The sound is at its shortest." } }
+            trim_audio_end(mut p, tl, ix, end - want)
+            let now_len = ms_to_nearest_frame(p.audio_clips[ix].duration_ms, fps)
+            let actual = len - std.num.min(len, now_len)
+            let new_end = start + std.num.min(len, now_len)
+            // Shift other non-music sounds and overlays left from the new end.
+            let ids: Vec<str> = p.audio_clips.filter(|c| c.track != "music" && c.id != id).map(|c| c.id.clone())
+            for oid in ids {
+                let .Some(oix) = find_audio_index(p, oid) else { continue }
+                let (os, ol) = audio_span(p, tl, oix)
+                let oe = os + ol
+                if oe <= new_end { continue }
+                if os >= end {
+                    p.audio_clips[oix].planned_ms = .None
+                    p.audio_clips[oix].start_ms = frames_to_ms(os - actual, fps)
+                } else if os >= new_end {
+                    p.audio_clips[oix].planned_ms = .None
+                    p.audio_clips[oix].start_ms = frames_to_ms(new_end, fps)
+                }
+            }
+            let old_layers = p.layers.clone()
+            let layers: Vec<std.json.Value> = []
+            let from_ms = frames_to_ms(new_end, fps)
+            let to_ms = frames_to_ms(end, fps)
+            for l in old_layers { layers.append_cloned(cut_layer(l, from_ms, to_ms, tl.total_ms, fps)) }
+            p.layers = layers
+            let _ = retime_anchored_cues(mut p)
+        } else {
+            let extra = (-delta).to_u64()
+            let c = p.audio_clips[ix]
+            let have = if c.source_ms > 0 { trim_ms_to_frame(c.source_ms, fps) } else { 0 }
+            let trim = trim_ms_to_frame(c.trim_in_ms, fps)
+            let room = if have > trim + MIN_CLIP_FRAMES { have - trim } else { len }
+            let target = len + extra
+            if have > 0 && target > room { target = room }
+            trim_audio_end(mut p, tl, ix, start + target)
+            let now_len = ms_to_nearest_frame(p.audio_clips[ix].duration_ms, fps)
+            let gained = if now_len > len { now_len - len } else { 0 }
+            if gained > 0 { insert_timed_window(mut p, tl, end, gained) }
+        }
+    }
+    let out = compute_timeline(p)
+    let c = p.audio_clips[ix]
+    let applied = if edge == "start" {
+        trim_ms_to_frame(c.trim_in_ms, fps).to_i64() - trim_ms_to_frame(old_trim, fps).to_i64()
+    } else {
+        len.to_i64() - ms_to_nearest_frame(c.duration_ms, fps).to_i64()
+    }
+    TapeEditResult { clip_id: id.clone(), action: "ripple_trim_audio", frames: applied, trim_in_ms: c.trim_in_ms, duration_ms: c.duration_ms, total_frames: out.total_frames, total_ms: out.total_ms, snapped_to_ms: snapped, note: "Ripple trimmed sound ‘$id’." }
+}
+
+/// Moves a shot to a new place in the video track, closing the gap behind it.
+pub fn ripple_move_shot(mut p: Project, id: str, to_position: u64) -> TapeEditResult {
+    let .Some(ix) = find_shot_index(p, id) else {
+        return TapeEditResult { clip_id: id.clone(), action: "ripple_move", note: "There is no shot '$id'." }
+    }
+    if to_position == 0 || to_position > p.shots.len() {
+        return TapeEditResult { clip_id: id.clone(), action: "ripple_move", note: "Choose a shot position inside the timeline." }
+    }
+    move_shot(mut p, ix, to_position - 1)
+    let tl = compute_timeline(p)
+    let cix = find_shot_index(p, id) ?? 0
+    TapeEditResult { clip_id: id.clone(), action: "ripple_move", trim_in_ms: p.shots[cix].trim_in_ms, duration_ms: p.shots[cix].duration_ms, total_frames: tl.total_frames, total_ms: tl.total_ms, note: "Moved ‘$id’ to position $to_position." }
+}
+
+/// Moves a sound or overlay to a frame; following non-music timed items ripple along.
+pub fn ripple_move_clip(mut p: Project, id: str, to_frame: u64, reach_frames: u64) -> TapeEditResult {
+    let tl = compute_timeline(p)
+    let fps = tl.fps
+    let target = to_frame
+    let snapped: Option<u64> = .None
+    if reach_frames > 0 {
+        let reach_ms = reach_frames * 1000 / fps
+        if snap_to_markers(p, frames_to_ms(target, fps), reach_ms) is .Some(ms) {
+            snapped = .Some(ms)
+            target = ms_to_nearest_frame(ms, fps)
+        }
+    }
+    if find_audio_index(p, id) is .Some(ix) {
+        let (old_start, old_len) = audio_span(p, tl, ix)
+        let old_end = old_start + old_len
+        let d = target.to_i64() - old_start.to_i64()
+        if d == 0 {
+            return TapeEditResult { clip_id: id.clone(), action: "ripple_move", trim_in_ms: p.audio_clips[ix].trim_in_ms, duration_ms: p.audio_clips[ix].duration_ms, total_frames: tl.total_frames, total_ms: tl.total_ms, snapped_to_ms: snapped, note: "Nothing to move." }
+        }
+        let ids: Vec<str> = p.audio_clips.filter(|c| c.track != "music" && c.id != id).map(|c| c.id.clone())
+        for oid in ids {
+            let .Some(oix) = find_audio_index(p, oid) else { continue }
+            let (os, _) = audio_span(p, tl, oix)
+            if os >= old_end {
+                let moved = if d > 0 { os + d.to_u64() } else { os - std.num.min(os, (-d).to_u64()) }
+                p.audio_clips[oix].planned_ms = .None
+                p.audio_clips[oix].start_ms = frames_to_ms(moved, fps)
+            }
+        }
+        for i in 0..p.layers.len() {
+            let (ls, _) = layer_span(p, tl, i)
+            if ls >= old_end {
+                let moved = if d > 0 { ls + d.to_u64() } else { ls - std.num.min(ls, (-d).to_u64()) }
+                move_layer(mut p, i, moved, fps)
+            }
+        }
+        p.audio_clips[ix].planned_ms = .None
+        p.audio_clips[ix].anchor = .None
+        p.audio_clips[ix].start_ms = frames_to_ms(target, fps)
+        let _ = retime_anchored_cues(mut p)
+        let out = compute_timeline(p)
+        let c = p.audio_clips[ix]
+        return TapeEditResult { clip_id: id.clone(), action: "ripple_move", frames: d, trim_in_ms: c.trim_in_ms, duration_ms: c.duration_ms, total_frames: out.total_frames, total_ms: out.total_ms, snapped_to_ms: snapped, note: "Ripple moved sound ‘$id’." }
+    }
+    if find_layer_index(p, id) is .Some(ix) {
+        let (old_start, old_len) = layer_span(p, tl, ix)
+        let old_end = old_start + old_len
+        let d = target.to_i64() - old_start.to_i64()
+        if d == 0 {
+            return TapeEditResult { clip_id: id.clone(), action: "ripple_move", trim_in_ms: 0, duration_ms: 0, total_frames: tl.total_frames, total_ms: tl.total_ms, snapped_to_ms: snapped, note: "Nothing to move." }
+        }
+        for i in 0..p.audio_clips.len() {
+            if p.audio_clips[i].track == "music" { continue }
+            let (os, _) = audio_span(p, tl, i)
+            if os >= old_end {
+                let moved = if d > 0 { os + d.to_u64() } else { os - std.num.min(os, (-d).to_u64()) }
+                p.audio_clips[i].planned_ms = .None
+                p.audio_clips[i].start_ms = frames_to_ms(moved, fps)
+            }
+        }
+        for i in 0..p.layers.len() {
+            if i == ix { continue }
+            let (ls, _) = layer_span(p, tl, i)
+            if ls >= old_end {
+                let moved = if d > 0 { ls + d.to_u64() } else { ls - std.num.min(ls, (-d).to_u64()) }
+                move_layer(mut p, i, moved, fps)
+            }
+        }
+        move_layer(mut p, ix, target, fps)
+        let _ = retime_anchored_cues(mut p)
+        let out = compute_timeline(p)
+        return TapeEditResult { clip_id: id.clone(), action: "ripple_move", frames: d, total_frames: out.total_frames, total_ms: out.total_ms, snapped_to_ms: snapped, note: "Ripple moved overlay ‘$id’." }
+    }
+    TapeEditResult { clip_id: id.clone(), action: "ripple_move", total_frames: tl.total_frames, total_ms: tl.total_ms, snapped_to_ms: snapped, note: "There is no sound or overlay '$id'." }
+}
+
+/// Deletes a clip and closes the gap, including captions, overlays, sound and cues.
+pub fn ripple_remove_clip(mut p: Project, id: str) -> TapeEditResult {
+    if find_shot_index(p, id) is .Some(ix) {
+        let tl = compute_timeline(p)
+        let from = tl.shots[ix].start_frame
+        let to = tl.shots[ix].end_frame
+        let gone = cut_time(mut p, from, to)
+        te_shift_markers_remove(mut p, frames_to_ms(from, tl.fps), frames_to_ms(from + gone, tl.fps))
+        let out = compute_timeline(p)
+        return TapeEditResult { clip_id: id.clone(), action: "ripple_remove", frames: -(gone.to_i64()), total_frames: out.total_frames, total_ms: out.total_ms, note: "Removed shot ‘$id’ and closed the gap." }
+    }
+    let tl = compute_timeline(p)
+    if find_audio_index(p, id) is .Some(ix) {
+        let (start, len) = audio_span(p, tl, ix)
+        let _ = p.audio_clips.try_remove(ix)
+        remove_timed_window(mut p, tl, start, len)
+        let out = compute_timeline(p)
+        return TapeEditResult { clip_id: id.clone(), action: "ripple_remove", frames: -(len.to_i64()), total_frames: out.total_frames, total_ms: out.total_ms, note: "Removed sound ‘$id’ and closed the gap." }
+    }
+    if find_layer_index(p, id) is .Some(ix) {
+        let (start, len) = layer_span(p, tl, ix)
+        let _ = p.layers.try_remove(ix)
+        remove_timed_window(mut p, tl, start, len)
+        let out = compute_timeline(p)
+        return TapeEditResult { clip_id: id.clone(), action: "ripple_remove", frames: -(len.to_i64()), total_frames: out.total_frames, total_ms: out.total_ms, note: "Removed overlay ‘$id’ and closed the gap." }
+    }
+    TapeEditResult { clip_id: id.clone(), action: "ripple_remove", total_frames: tl.total_frames, total_ms: tl.total_ms, note: "There is no clip '$id'." }
+}
+
+/// Roll edit at the cut after `left_id`: positive frames move the cut later.
+/// Total film length stays the same and both clips keep at least two frames and their footage limits.
+pub fn roll_edit(mut p: Project, left_id: str, delta_frames: i64) -> TapeEditResult {
+    roll_edit_snap(mut p, left_id, delta_frames, 0)
+}
+
+pub fn roll_edit_between(mut p: Project, left_id: str, right_id: str, delta_frames: i64) -> TapeEditResult {
+    let .Some(left_ix) = find_shot_index(p, left_id) else {
+        return TapeEditResult { clip_id: left_id.clone(), action: "roll", note: "There is no shot '$left_id'." }
+    }
+    let .Some(right_ix) = find_shot_index(p, right_id) else {
+        return TapeEditResult { clip_id: left_id.clone(), action: "roll", note: "There is no shot '$right_id'." }
+    }
+    if right_ix != left_ix + 1 {
+        return TapeEditResult { clip_id: left_id.clone(), action: "roll", note: "Roll needs two adjacent shots." }
+    }
+    let res = roll_edit_snap(mut p, left_id, delta_frames, 0)
+    res
+}
+
+pub fn roll_edit_snap(mut p: Project, left_id: str, delta_frames: i64, reach_frames: u64) -> TapeEditResult {
+    let .Some(ix) = find_shot_index(p, left_id) else {
+        return TapeEditResult { clip_id: left_id.clone(), action: "roll", note: "There is no shot '$left_id'." }
+    }
+    if ix + 1 >= p.shots.len() {
+        return TapeEditResult { clip_id: left_id.clone(), action: "roll", note: "There is no shot after ‘$left_id’ to roll with." }
+    }
+    let tl = compute_timeline(p)
+    let fps = tl.fps
+    let left_frames = tl.shots[ix].frames
+    let right_frames = tl.shots[ix + 1].frames
+    let boundary = tl.shots[ix].end_frame
+    let delta = delta_frames
+    let snapped: Option<u64> = .None
+    if reach_frames > 0 {
+        let reach_ms = reach_frames * 1000 / fps
+        let target = boundary.to_i64() + delta
+        if target >= 0 {
+            if snap_to_markers(p, frames_to_ms(target.to_u64(), fps), reach_ms) is .Some(ms) {
+                snapped = .Some(ms)
+                delta = ms_to_nearest_frame(ms, fps).to_i64() - boundary.to_i64()
+            }
+        }
+    }
+    if delta == 0 {
+        return TapeEditResult { clip_id: left_id.clone(), action: "roll", trim_in_ms: p.shots[ix].trim_in_ms, duration_ms: p.shots[ix].duration_ms, total_frames: tl.total_frames, total_ms: tl.total_ms, snapped_to_ms: snapped, note: "The cut stays where it is." }
+    }
+    let right = p.shots[ix + 1].clone()
+    let right_fixed = te_shot_fixed(right) && right.source_ms > 0 && !retimed(right.motion)
+    let d = delta
+    if d > 0 {
+        // Left gets longer: limited by its remaining footage and by leaving two frames on the right.
+        let most = right_frames - MIN_CLIP_FRAMES
+        if right_fixed || (te_shot_fixed(p.shots[ix]) && p.shots[ix].source_ms > 0 && !retimed(p.shots[ix].motion)) {
+            if shot_room(p.shots[ix], fps) is .Some(room) {
+                let grow = if room > left_frames { room - left_frames } else { 0 }
+                most = std.num.min(most, grow)
+            }
+        }
+        if d.to_u64() > most { d = most.to_i64() }
+    } else {
+        // Left gets shorter; the right brings back earlier footage. A drawn clip can stretch freely.
+        let most = left_frames - MIN_CLIP_FRAMES
+        if right_fixed {
+            let trim = trim_ms_to_frame(right.trim_in_ms, fps)
+            most = std.num.min(most, trim)
+        }
+        let mag = (-d).to_u64()
+        if mag > most { d = -(most.to_i64()) }
+    }
+    if d == 0 {
+        return TapeEditResult { clip_id: left_id.clone(), action: "roll", trim_in_ms: p.shots[ix].trim_in_ms, duration_ms: p.shots[ix].duration_ms, total_frames: tl.total_frames, total_ms: tl.total_ms, snapped_to_ms: snapped, note: "Footage limits or the shortest clip stop this roll." }
+    }
+    let right_ix = ix + 1;
+    let left_new = (left_frames.to_i64() + d).to_u64();
+    let right_new = (right_frames.to_i64() - d).to_u64();
+    // Apply right trims and motion offsets like a front trim.
+    let rtrim = trim_ms_to_frame(right.trim_in_ms, fps);
+    let dms = frame_to_trim_ms(d.abs().to_u64(), fps);
+    if p.shots[right_ix].motion.len() > 0 {
+        if p.shots[right_ix].motion_span_ms == 0 { p.shots[right_ix].motion_span_ms = p.shots[right_ix].duration_ms }
+        let old = p.shots[right_ix].motion_offset_ms
+        p.shots[right_ix].motion_offset_ms = if d > 0 { old + dms } else { old - std.num.min(old, dms) }
+    }
+    if d > 0 {
+        p.shots[right_ix].trim_in_ms = frame_to_trim_ms(rtrim + d.to_u64(), fps)
+    } else if right_fixed {
+        p.shots[right_ix].trim_in_ms = frame_to_trim_ms(rtrim - (-d).to_u64(), fps)
+    }
+    p.shots[right_ix].duration_ms = frames_to_ms(right_new, fps)
+    p.shots[ix].duration_ms = frames_to_ms(left_new, fps)
+    let _ = retime_anchored_cues(mut p)
+    let out = compute_timeline(p)
+    TapeEditResult {
+        clip_id: left_id.clone(),
+        action: "roll",
+        frames: d,
+        trim_in_ms: p.shots[ix].trim_in_ms,
+        duration_ms: p.shots[ix].duration_ms,
+        total_frames: out.total_frames,
+        total_ms: out.total_ms,
+        snapped_to_ms: snapped,
+        created: p.shots[right_ix].id.clone(),
+        note: "Rolled the cut after ‘$left_id’ by ${d} frames; total length is unchanged.",
+    }
+}
+
+/// Slip changes what a clip shows without moving it or changing its length.
+pub fn slip_edit(mut p: Project, id: str, by_frames: i64) -> TapeEditResult {
+    let tl = compute_timeline(p)
+    if find_shot_index(p, id) is .Some(ix) {
+        let before = p.shots[ix].trim_in_ms
+        slip_clip(mut p, tl, id.clone(), by_frames)
+        let after = p.shots[ix].trim_in_ms
+        return TapeEditResult { clip_id: id.clone(), action: "slip", frames: by_frames, trim_in_ms: after, duration_ms: p.shots[ix].duration_ms, total_frames: tl.total_frames, total_ms: tl.total_ms, note: if before == after { "The footage limits stop this slip." } else { "Slipped ‘$id’." } }
+    }
+    if find_audio_index(p, id) is .Some(ix) {
+        let before = p.audio_clips[ix].trim_in_ms
+        slip_clip(mut p, tl, id.clone(), by_frames)
+        let after = p.audio_clips[ix].trim_in_ms
+        return TapeEditResult { clip_id: id.clone(), action: "slip", frames: by_frames, trim_in_ms: after, duration_ms: p.audio_clips[ix].duration_ms, total_frames: tl.total_frames, total_ms: tl.total_ms, note: if before == after { "The sound is at its source bounds." } else { "Slipped sound ‘$id’." } }
+    }
+    if find_layer_index(p, id) is .Some(_) {
+        slip_clip(mut p, tl, id.clone(), by_frames)
+        return TapeEditResult { clip_id: id.clone(), action: "slip", frames: by_frames, total_frames: tl.total_frames, total_ms: tl.total_ms, note: "Slipped overlay ‘$id’." }
+    }
+    TapeEditResult { clip_id: id.clone(), action: "slip", total_frames: tl.total_frames, total_ms: tl.total_ms, note: "There is no clip '$id'." }
+}
+
+// ---- Cutting by transcript, captions, or a time range -----------------------
+
+@derive(std.Json)
+pub struct TextCutOptions {
+    pub quotes: Vec<str> = [],
+    pub transcript_file: str = "",
+    pub language: str = "",
+    pub from_ms: Option<u64> = .None,
+    pub to_ms: Option<u64> = .None,
+    pub from_word: Option<u64> = .None,
+    pub to_word: Option<u64> = .None,
+}
+
+@derive(std.Json)
+pub struct TextCutRange {
+    pub from_ms: u64 = 0,
+    pub to_ms: u64 = 0,
+    pub from_frame: u64 = 0,
+    pub to_frame: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct TextCutResult {
+    pub removed_ms: u64 = 0,
+    pub removed_frames: u64 = 0,
+    pub timeline: TimelineSummary,
+    pub source: str = "",
+    pub cut_text: str = "",
+    pub cut_ranges: Vec<TextCutRange> = [],
+    pub kept_captions: u64 = 0,
+    pub note: str = "",
+}
+
+priv fn te_said_from_captions(p: Project) -> Vec<Said> {
+    let fps = if p.format.fps == 0 { 30 } else { p.format.fps }
+    let caps = visible_captions(p)
+    let out: Vec<Said> = []
+    for ci in 0..caps.len() {
+        let c = caps[ci]
+        let words = c.text.split_whitespace()
+        let n = words.len()
+        if n == 0 || c.end_ms <= c.start_ms { continue }
+        let clip = "caption-$ci"
+        for i in 0..n {
+            let from_ms = if i < c.words.len() { c.start_ms + std.num.min(c.end_ms - c.start_ms, c.words[i]) }
+                else { c.start_ms + (c.end_ms - c.start_ms) * i / n }
+            let to_ms = if i + 1 < c.words.len() { c.start_ms + std.num.min(c.end_ms - c.start_ms, c.words[i + 1]) }
+                else if i + 1 < n { c.start_ms + (c.end_ms - c.start_ms) * (i + 1) / n }
+                else { c.end_ms }
+            let from = ms_to_nearest_frame(from_ms, fps)
+            let to = ms_to_nearest_frame(to_ms, fps)
+            out.push(Said { text: words[i].clone(), from, to: std.num.max(to, from + 1), clip: clip.clone(), kind: .Word })
+        }
+    }
+    out
+}
+
+priv fn te_said_from_captions_list(caps: Vec<Caption>, p: Project) -> Vec<Said> {
+    let fps = if p.format.fps == 0 { 30 } else { p.format.fps }
+    let out: Vec<Said> = []
+    for ci in 0..caps.len() {
+        let c = caps[ci]
+        let words = c.text.split_whitespace()
+        let n = words.len()
+        if n == 0 || c.end_ms <= c.start_ms { continue }
+        let clip = "caption-$ci"
+        for i in 0..n {
+            let from_ms = if i < c.words.len() { c.start_ms + std.num.min(c.end_ms - c.start_ms, c.words[i]) }
+                else { c.start_ms + (c.end_ms - c.start_ms) * i / n }
+            let to_ms = if i + 1 < c.words.len() { c.start_ms + std.num.min(c.end_ms - c.start_ms, c.words[i + 1]) }
+                else if i + 1 < n { c.start_ms + (c.end_ms - c.start_ms) * (i + 1) / n }
+                else { c.end_ms }
+            let from = ms_to_nearest_frame(from_ms, fps)
+            let to = ms_to_nearest_frame(to_ms, fps)
+            out.push(Said { text: words[i].clone(), from, to: std.num.max(to, from + 1), clip: clip.clone(), kind: .Word })
+        }
+    }
+    out
+}
+
+priv fn te_time_value(v: std.json.Value, ms_key: str, plain_key: str) -> u64 {
+    if v.get_view(ms_key) is .Some(x) {
+        if x.as_u64() is .Some(n) { return n }
+        if x.as_f64() is .Some(f) { return std.f64.round(f).to_u64() }
+    }
+    if v.get_view(plain_key) is .Some(x) {
+        if x.as_u64() is .Some(n) { return n }
+        if x.as_f64() is .Some(f) {
+            // Whisper-style segments use seconds. Larger numbers are milliseconds.
+            if f > 0.0 && f < 600.0 && plain_key == "start" { return std.f64.round(f * 1000.0).to_u64() }
+            return std.f64.round(f).to_u64()
+        }
+    }
+    0
+}
+
+priv fn te_push_said_words(mut out: Vec<Said>, from_ms: u64, to_ms: u64, text: str, fps: u64, clip: str) {
+    let words = text.split_whitespace()
+    let n = words.len()
+    if n == 0 || to_ms <= from_ms { return }
+    for i in 0..n {
+        let a = from_ms + (to_ms - from_ms) * i / n
+        let b = from_ms + (to_ms - from_ms) * (i + 1) / n
+        let f = ms_to_nearest_frame(a, fps)
+        let t = ms_to_nearest_frame(b, fps)
+        out.push(Said { text: words[i].clone(), from: f, to: std.num.max(t, f + 1), clip: clip.clone(), kind: .Word })
+    }
+}
+
+priv fn te_read_said_value(v: std.json.Value, p: Project) -> Vec<Said> {
+    let fps = if p.format.fps == 0 { 30 } else { p.format.fps }
+    let out: Vec<Said> = []
+    if v is .List { items } {
+        for i in 0..items.len() {
+            let row = items[i]
+            if row is .List { items: cells } && cells.len() >= 3 {
+                let from = if cells[0].as_u64() is .Some(n) { n } else { std.f64.round(cells[0].as_f64() ?? 0.0).to_u64() }
+                let to = if cells[1].as_u64() is .Some(n) { n } else { std.f64.round(cells[1].as_f64() ?? 0.0).to_u64() }
+                let text = cells[2].as_str() ?? ""
+                te_push_said_words(mut out, from, to, text, fps, "transcript")
+            } else if row is .Object { .. } {
+                let from = te_time_value(row, "from_ms", "from")
+                let to = te_time_value(row, "to_ms", "to")
+                if from == 0 && to == 0 {
+                    let s = if row.get_view("start_ms").is_some() { te_time_value(row, "start_ms", "start") } else { te_time_value(row, "start", "start_ms") }
+                    to = if row.get_view("end_ms").is_some() { te_time_value(row, "end_ms", "end") } else { te_time_value(row, "end", "end_ms") }
+                    let text = json_text(row, "text").trim()
+                    te_push_said_words(mut out, s, to, text, fps, "transcript")
+                } else {
+                    let text = json_text(row, "text").trim()
+                    te_push_said_words(mut out, from, to, text, fps, "transcript")
+                }
+            }
+        }
+    } else if v is .Object { .. } {
+        if v.get_view("words") is .Some(rows) && rows is .List { .. } {
+            return te_read_said_value(rows.to_owned(), p)
+        }
+        if v.get_view("segments") is .Some(rows) && rows is .List { .. } {
+            return te_read_said_value(rows.to_owned(), p)
+        }
+        if v.get_view("text") is .Some(t) && t.as_str() is .Some(line) {
+            let total = compute_timeline(p).total_ms
+            te_push_said_words(mut out, 0, if total > 0 { total } else { 1000 }, line, fps, "transcript")
+        }
+    }
+    out
+}
+
+priv fn te_parse_u64_opt(s: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(s.trim())?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+priv fn te_said_from_transcript_file(raw: str, p: Project) -> Vec<Said> {
+    if raw.trim().is_empty() { return [] }
+    if raw.contains("-->") {
+        let total = compute_timeline(p).total_ms
+        if (try read_subrip(raw, if total > 0 { total } else { 3_600_000 })) is .Ok(cues) {
+            return te_said_from_captions_list(cues, p)
+        }
+    }
+    if raw.trim().starts_with("{") || raw.trim().starts_with("[") {
+        if (try std.json.Value.parse(raw)) is .Ok(v) {
+            let out = te_read_said_value(v, p)
+            if !out.is_empty() { return out }
+        }
+    }
+    let fps = if p.format.fps == 0 { 30 } else { p.format.fps }
+    let out: Vec<Said> = []
+    let lines = raw.trim().replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    let timed = lines.any(|l| {
+        let head = l.trim().split_whitespace()
+        head.len() >= 3 && te_parse_u64_opt(head[0]) is .Some(_) && te_parse_u64_opt(head[1]) is .Some(_)
+    })
+    if timed {
+        let i: u64 = 0
+        for line in lines {
+            let l = line.trim()
+            if l.is_empty() { i += 1; continue }
+            let parts = l.split_whitespace()
+            if parts.len() >= 3 {
+                let from = std.num.parse_u64(parts[0]) ?? 0
+                let to = std.num.parse_u64(parts[1]) ?? 0
+                let text = l[parts[0].len() + parts[1].len() + 2..l.len()].trim()
+                te_push_said_words(mut out, from, to, text, fps, "transcript")
+            }
+            i += 1
+        }
+        if !out.is_empty() { return out }
+    }
+    let total = compute_timeline(p).total_ms
+    te_push_said_words(mut out, 0, if total > 0 { total } else { 1000 }, raw, fps, "transcript")
+    out
+}
+
+priv fn te_read_transcript_file(path: str, root: str, repo_root: str) -> Option<str> needs { std.sys.Fs } {
+    let candidates = [path.clone(), std.path.join(root, path.clone()), std.path.join(repo_root, path.clone())]
+    for candidate in candidates {
+        if std.sys.Fs.exists(candidate) ?? false {
+            let raw: Option<str> = try std.sys.Fs.read_text(candidate)
+            if raw is .Some(text) { return .Some(text) }
+        }
+    }
+    .None
+}
+
+priv fn te_said_range(said: Vec<Said>, a: u64, b: u64, last: u64) -> (u64, u64) {
+    if a > b || b >= last { return (0, 0) }
+    let to = said[a].to
+    for i in a..b + 1 { to = std.num.max(to, said[i].to) }
+    if b + 1 < said.len() && !(said[b].kind is .Pause) && !(said[b + 1].kind is .Pause) && said[b + 1].clip == said[b].clip {
+        to = std.num.max(to, said[b + 1].from)
+    }
+    (said[a].from, to)
+}
+
+priv fn te_number_pair(text: str) -> Option<(u64, u64)> {
+    let t = text.trim()
+    if !t.starts_with("[") || !t.ends_with("]") || !t.contains(",") { return .None }
+    let inner = t[1..t.len() - 1].clone()
+    let parts = inner.split(",")
+    if parts.len() != 2 { return .None }
+    let a = try { std.num.parse_u64(parts[0].trim())? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let b = try { std.num.parse_u64(parts[1].trim())? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    .Some((a, b))
+}
+
+priv fn te_annotate_caption(mut l: std.json.Value, counter: u64) -> u64 {
+    let n = counter
+    if layer_kind(l) == "caption" {
+        let text = json_text(l, "text").trim()
+        let words = text.split_whitespace().len()
+        let dur = mcp_arg_u64(l, "duration_ms", 0)
+        if words > 0 && dur > 0 && l.get_view("wordTimes").is_none() {
+            let times: Vec<std.json.Value> = []
+            for i in 0..words {
+                times.push(std.json.Value.from_u64(dur * i / words))
+            }
+            set_json(mut l, "wordTimes", json_list(times))
+            let id = json_text(l, "id")
+            if !id.starts_with("subtitle-") {
+                set_json(mut l, "id", .Str { value: "subtitle-cut-$n" })
+                n += 1
+            }
+        }
+    }
+    let inside = list_of(l, "layers")
+    if !inside.is_empty() {
+        for i in 0..inside.len() { n = te_annotate_caption(mut inside[i], n) }
+        set_json(mut l, "layers", json_list(inside))
+    }
+    n
+}
+
+priv fn te_annotate_plain_captions(mut p: Project) {
+    let n: u64 = 0
+    for i in 0..p.layers.len() { n = te_annotate_caption(mut p.layers[i], n) }
+}
+
+/// Cuts a passage by quote or by word range, or by explicit milliseconds, closing every gap
+/// and leaving music on its clock. Works offline from Words, captions or a transcript file.
+pub fn cut_by_text(root: str, repo_root: str, mut p: Project, quotes: Vec<str>, opts: TextCutOptions) -> TextCutResult needs { std.sys.Fs } fails { CrimsonError } {
+    let before = compute_timeline(p)
+    let fps = before.fps
+    let tl_total_ms = before.total_ms
+    let source = ""
+    let said: Vec<Said> = []
+    if !opts.transcript_file.trim().is_empty() {
+        let path = opts.transcript_file.trim()
+        let .Some(raw) = te_read_transcript_file(path, root, repo_root) else {
+            fail crimson_err("transcript_not_found", "Could not read transcript file '$path'.")
+        }
+        said = te_said_from_transcript_file(raw, p)
+        if said.is_empty() { fail crimson_err("bad_transcript", "The transcript file has no timed words.") }
+        source = "file"
+    } else {
+        let (heard, _) = read_heard(root, p, opts.language)
+        if !heard.is_empty() {
+            said = transcript(p, heard)
+            if !said.is_empty() { source = "words" }
+        }
+        if said.is_empty() {
+            said = te_said_from_captions(p)
+            if !said.is_empty() { source = "captions" }
+        }
+    }
+    let all_quotes: Vec<str> = []
+    for q in quotes { if !q.trim().is_empty() { all_quotes.push(q.clone()) } }
+    for q in opts.quotes { if !q.trim().is_empty() { all_quotes.push(q.clone()) } }
+    let ranges: Vec<(u64, u64)> = []
+    let cut_parts: Vec<str> = []
+    let last_word = said.len()
+    if opts.from_word.is_some() || opts.to_word.is_some() {
+        if last_word == 0 { fail crimson_err("nobody_talks", "No transcript or captions are available to find words.") }
+        let a = opts.from_word ?? 0
+        let b = opts.to_word ?? (last_word - 1)
+        if a > b || b >= last_word { fail crimson_err("bad_words", "That word passage is outside the transcript.") }
+        let (from, to) = te_said_range(said.clone(), a, b, last_word)
+        if to > from {
+            ranges.push((from, to))
+            let text: Vec<str> = said.slice(a, b + 1).map(|w| w.text.clone())
+            cut_parts.push(std.text.join(text, " "))
+        }
+    }
+    for quote in all_quotes {
+        let q = quote.trim()
+        if te_number_pair(q) is .Some(pair) {
+            let (a, b) = pair
+            if last_word == 0 { fail crimson_err("nobody_talks", "No transcript or captions are available to find words.") }
+            if a > b || b >= last_word { fail crimson_err("bad_words", "That word passage is outside the transcript.") }
+            let (from, to) = te_said_range(said.clone(), a, b, last_word)
+            if to > from {
+                ranges.push((from, to))
+                let text: Vec<str> = said.slice(a, b + 1).map(|w| w.text.clone())
+                cut_parts.push(std.text.join(text, " "))
+            }
+            continue
+        }
+        if last_word == 0 { fail crimson_err("nobody_talks", "No transcript or captions are available to find words. Add captions or a transcript file, or cut by --from-ms and --to-ms.") }
+        let (a, b) = find_said(said.clone(), q)?
+        let (from, to) = te_said_range(said.clone(), a, b, last_word)
+        if to > from {
+            ranges.push((from, to))
+            let text: Vec<str> = said.slice(a, b + 1).filter(|w| !(w.kind is .Pause)).map(|w| w.text.clone())
+            cut_parts.push(std.text.join(text, " "))
+        }
+    }
+    if opts.from_ms.is_some() || opts.to_ms.is_some() {
+        let from = ms_to_nearest_frame(opts.from_ms ?? 0, fps)
+        let to = std.num.min(ms_to_nearest_frame(opts.to_ms ?? tl_total_ms, fps), before.total_frames)
+        if to <= from { fail crimson_err("bad_edit", "Give an end after the start.") }
+        ranges.push((from, to))
+        cut_parts.push("${opts.from_ms ?? 0}–${opts.to_ms ?? tl_total_ms} ms")
+    }
+    if ranges.is_empty() { fail crimson_err("bad_words", "Say which words or time range to cut.") }
+    if source == "captions" { te_annotate_plain_captions(mut p) }
+    // Merge overlapping passages, then remove from the end so earlier coordinates stay true.
+    ranges.sort_by(|a, b| if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) })
+    let merged: Vec<(u64, u64)> = []
+    for (a, b) in ranges {
+        if b <= a { continue }
+        if !merged.is_empty() && a <= merged[merged.len() - 1].1 {
+            let last = merged.len() - 1
+            merged[last] = (merged[last].0, std.num.max(merged[last].1, b))
+        } else { merged.push((a, b)) }
+    }
+    let cut_ranges: Vec<TextCutRange> = []
+    let removed_frames: u64 = 0
+    let i = merged.len()
+    while i > 0 {
+        i -= 1
+        let (a, b) = merged[i]
+        let gone = cut_time(mut p, a, b)
+        te_shift_markers_remove(mut p, frames_to_ms(a, fps), frames_to_ms(a + gone, fps))
+        removed_frames += gone
+        if gone > 0 {
+            cut_ranges.push(TextCutRange { from_ms: frames_to_ms(a, fps), to_ms: frames_to_ms(a + gone, fps), from_frame: a, to_frame: a + gone })
+        }
+    }
+    let _ = retime_anchored_cues(mut p)
+    // Cuts already update word caption texts and per-word highlight times through cut_layer.
+    let after = compute_timeline(p)
+    let removed_ms = if before.total_ms > after.total_ms { before.total_ms - after.total_ms } else { frames_to_ms(removed_frames, fps) }
+    let cut_text = std.text.join(cut_parts, " ")
+    let kept = visible_captions(p).len()
+    let note = if removed_frames > 0 { "Cut ${cut_text} (${removed_ms} ms). Captions, music and cues followed the edit." } else { "That passage is already outside the video." }
+    TextCutResult { removed_ms, removed_frames, timeline: after, source, cut_text, cut_ranges, kept_captions: kept, note }
+}
+
+pub fn cut_by_text_quotes(root: str, repo_root: str, mut p: Project, quotes: Vec<str>) -> TextCutResult needs { std.sys.Fs } fails { CrimsonError } {
+    cut_by_text(root, repo_root, mut p, quotes, TextCutOptions {})?
+}
+
+// ---- Audio J/L cuts, crossfades, levels and ducking -------------------------
+
+@derive(std.Json)
+pub struct JLCutResult {
+    pub kind: str = "",
+    pub audio_id: str = "",
+    pub head_id: str = "",
+    pub tail_id: str = "",
+    pub moved_ms: i64 = 0,
+    pub crossfade_ms: u64 = 0,
+    pub note: str = "",
+}
+
+pub fn set_audio_fade(mut p: Project, id: str, fade_in_ms: Option<u64>, fade_out_ms: Option<u64>) -> bool {
+    let .Some(ix) = find_audio_index(p, id) else { return false }
+    p.audio_clips[ix].fade_in_ms = fade_in_ms
+    p.audio_clips[ix].fade_out_ms = fade_out_ms
+    p.audio_clips[ix].planned_ms = .None
+    true
+}
+
+pub fn set_audio_volume(mut p: Project, id: str, volume: u64) -> bool {
+    let .Some(ix) = find_audio_index(p, id) else { return false }
+    p.audio_clips[ix].volume = std.num.clamp(volume, 0u64, 150u64)
+    true
+}
+
+/// Splits an audio clip at a timeline time and sets a crossfade on both halves. Returns the new tail id.
+pub fn crossfade_split_audio(mut p: Project, id: str, at_ms: u64, crossfade_ms: u64, overlap: bool) -> Option<str> {
+    let tl = compute_timeline(p)
+    let at = ms_to_nearest_frame(at_ms, tl.fps)
+    let .Some(ix) = find_audio_index(p, id) else { return .None }
+    let (start, len) = audio_span(p, tl, ix)
+    let end = start + len
+    let fresh = split_clip(mut p, tl, id.clone(), at)
+    if fresh is .Some(tail_id) {
+        let xf = std.num.min(crossfade_ms, frames_to_ms(len, tl.fps));
+        if find_audio_index(p, id) is .Some(hix) { p.audio_clips[hix].fade_out_ms = .Some(xf) }
+        if find_audio_index(p, tail_id.clone()) is .Some(tix) {
+            p.audio_clips[tix].fade_in_ms = .Some(xf)
+            if overlap {
+                let shift = ms_to_nearest_frame(crossfade_ms, tl.fps)
+                let new_start = if at > shift { at - shift } else { 0 }
+                p.audio_clips[tix].start_ms = frames_to_ms(new_start, tl.fps)
+            }
+        }
+        let _ = end
+        let _ = retime_anchored_cues(mut p)
+        return fresh
+    }
+    // A clip that does not span the cut gets a fade on the side nearest the cut.
+    if find_audio_index(p, id) is .Some(ix2) {
+        if start >= at { p.audio_clips[ix2].fade_in_ms = .Some(crossfade_ms) }
+        else { p.audio_clips[ix2].fade_out_ms = .Some(crossfade_ms) }
+        return .Some(id.clone())
+    }
+    .None
+}
+
+/// Alias for splitting a sound at a cut with a crossfade.
+pub fn crossfade_at(mut p: Project, id: str, at_ms: u64, ms: u64) -> Option<str> {
+    crossfade_split_audio(mut p, id, at_ms, ms, false)
+}
+
+/// Splits a sound clip at a timeline time in milliseconds.
+pub fn split_audio_at(mut p: Project, id: str, at_ms: u64) -> Option<str> {
+    let tl = compute_timeline(p)
+    let at = ms_to_nearest_frame(at_ms, tl.fps)
+    split_clip(mut p, tl, id, at)
+}
+
+/// Crossfades two sound clips: the first fades out and the second fades in over `ms`.
+pub fn crossfade_audio(mut p: Project, id_a: str, id_b: str, ms: u64) -> bool {
+    let .Some(a) = find_audio_index(p, id_a) else { return false }
+    let .Some(b) = find_audio_index(p, id_b) else { return false }
+    p.audio_clips[a].fade_out_ms = .Some(ms)
+    p.audio_clips[a].planned_ms = .None
+    p.audio_clips[b].fade_in_ms = .Some(ms)
+    p.audio_clips[b].planned_ms = .None
+    true
+}
+
+/// Splits a sound at the cut or moves it earlier by `lead_ms` for a J-cut.
+pub fn j_cut(mut p: Project, id: str, cut_ms: u64, lead_ms: u64, crossfade_ms: u64) -> JLCutResult {
+    let tl = compute_timeline(p)
+    let fps = tl.fps
+    let .Some(ix) = find_audio_index(p, id) else {
+        return JLCutResult { kind: "j".clone(), audio_id: id.clone(), note: "There is no sound clip '$id'." }
+    }
+    let (start, len) = audio_span(p, tl, ix)
+    let end = start + len
+    let cut = ms_to_nearest_frame(cut_ms, fps)
+    let lead = ms_to_nearest_frame(lead_ms, fps)
+    if start < cut && end > cut && crossfade_split_audio(mut p, id.clone(), cut_ms, crossfade_ms, false) is .Some(tail_id) {
+        if find_audio_index(p, tail_id.clone()) is .Some(tix) {
+            let old_start = ms_to_nearest_frame(p.audio_clips[tix].start_ms, fps)
+            let target = if cut > lead { cut - lead } else { 0 }
+            let extra = if target < old_start { old_start - target } else { 0 }
+            let min_start = if len > extra { start } else { 0 }
+            let new_start = if target < min_start { min_start } else { target }
+            p.audio_clips[tix].anchor = .None
+            p.audio_clips[tix].planned_ms = .None
+            p.audio_clips[tix].start_ms = frames_to_ms(new_start, fps)
+            p.audio_clips[tix].fade_in_ms = .Some(crossfade_ms)
+            if find_audio_index(p, id.clone()) is .Some(hix) { p.audio_clips[hix].fade_out_ms = .Some(crossfade_ms) }
+            let moved = frames_to_ms(new_start, fps).to_i64() - frames_to_ms(old_start, fps).to_i64();
+            let _ = retime_anchored_cues(mut p)
+            return JLCutResult { kind: "j".clone(), audio_id: id.clone(), head_id: id.clone(), tail_id: tail_id.clone(), moved_ms: moved, crossfade_ms, note: "J-cut: sound starts before the picture cut." }
+        }
+    }
+    // Move the whole clip earlier; it now leads the cut.
+    let target_ms = if p.audio_clips[ix].start_ms > lead_ms { p.audio_clips[ix].start_ms - lead_ms } else { 0 }
+    let old_ms = p.audio_clips[ix].start_ms;
+    p.audio_clips[ix].anchor = .None
+    p.audio_clips[ix].planned_ms = .None
+    p.audio_clips[ix].start_ms = target_ms
+    p.audio_clips[ix].fade_in_ms = .Some(crossfade_ms)
+    let _ = retime_anchored_cues(mut p)
+    JLCutResult { kind: "j".clone(), audio_id: id.clone(), head_id: id.clone(), tail_id: id.clone(), moved_ms: target_ms.to_i64() - old_ms.to_i64(), crossfade_ms, note: "J-cut: sound moved earlier to lead the cut." }
+}
+
+/// Splits at the cut so sound goes on after the picture cut, or extends a line that ends at the cut.
+pub fn l_cut(mut p: Project, id: str, cut_ms: u64, tail_ms: u64, crossfade_ms: u64) -> JLCutResult {
+    let tl = compute_timeline(p)
+    let fps = tl.fps
+    let .Some(ix) = find_audio_index(p, id) else {
+        return JLCutResult { kind: "l".clone(), audio_id: id.clone(), note: "There is no sound clip '$id'." }
+    }
+    let (start, len) = audio_span(p, tl, ix)
+    let end = start + len
+    let cut = ms_to_nearest_frame(cut_ms, fps)
+    let tail = ms_to_nearest_frame(tail_ms, fps)
+    if start < cut && end > cut {
+        if crossfade_split_audio(mut p, id.clone(), cut_ms, crossfade_ms, false) is .Some(tail_id) {
+            if find_audio_index(p, id.clone()) is .Some(hix) { p.audio_clips[hix].fade_out_ms = .Some(crossfade_ms) }
+            if find_audio_index(p, tail_id.clone()) is .Some(tix) { p.audio_clips[tix].fade_in_ms = .Some(crossfade_ms) }
+            let _ = retime_anchored_cues(mut p)
+            return JLCutResult { kind: "l".clone(), audio_id: id.clone(), head_id: id.clone(), tail_id: tail_id.clone(), moved_ms: 0, crossfade_ms, note: "L-cut: sound carries on after the picture cut." }
+        }
+    }
+    if end <= cut || cut <= start {
+        // A line that stops at the cut can be extended into the next shot if its media has room.
+        let c = p.audio_clips[ix]
+        let new_len = len
+        if tail > 0 && end <= cut {
+            let have = if c.source_ms > 0 { trim_ms_to_frame(c.source_ms, fps) } else { 0 }
+            let trim = trim_ms_to_frame(c.trim_in_ms, fps)
+            let room = if have > trim + MIN_CLIP_FRAMES { have - trim } else { len + tail }
+            new_len = std.num.min(len + tail, std.num.max(len, room))
+            let target_end = start + new_len
+            p.audio_clips[ix].duration_ms = frames_to_ms(new_len, fps)
+            p.audio_clips[ix].planned_ms = .None
+            let _ = target_end
+        }
+        p.audio_clips[ix].fade_out_ms = .Some(crossfade_ms)
+        if start >= cut { p.audio_clips[ix].fade_in_ms = .Some(crossfade_ms) }
+        let moved = frames_to_ms(new_len, fps).to_i64() - frames_to_ms(len, fps).to_i64();
+        let _ = retime_anchored_cues(mut p)
+        return JLCutResult { kind: "l".clone(), audio_id: id.clone(), head_id: id.clone(), tail_id: id.clone(), moved_ms: moved, crossfade_ms, note: "L-cut: sound extended past the cut." }
+    }
+    crossfade_split_audio(mut p, id.clone(), cut_ms, crossfade_ms, false)
+    let _ = retime_anchored_cues(mut p)
+    JLCutResult { kind: "l".clone(), audio_id: id.clone(), head_id: id.clone(), tail_id: id.clone(), moved_ms: 0, crossfade_ms, note: "L-cut fades set on the sound." }
+}
+
+/// Deterministic auto-levels: moves clip volumes toward `target` by at most `max_gain` (0 means no cap).
+pub fn auto_level(mut p: Project, target: u64, max_gain: u64) -> u64 {
+    let goal = std.num.clamp(target, 0u64, 150u64)
+    let cap = if max_gain == 0 { 150u64 } else { std.num.min(max_gain, 150u64) }
+    let changed: u64 = 0
+    for i in 0..p.audio_clips.len() {
+        let cur = p.audio_clips[i].volume.to_i64()
+        let diff = goal.to_i64() - cur
+        let step = if diff > cap.to_i64() { cap.to_i64() } else if diff < -(cap.to_i64()) { -(cap.to_i64()) } else { diff }
+        if step != 0 {
+            let next = std.num.clamp((cur + step).to_u64(), 0u64, 150u64)
+            p.audio_clips[i].volume = next
+            changed += 1
+        }
+    }
+    changed
+}
+
+pub fn auto_level_clip(mut p: Project, id: str, target: u64, max_gain: u64) -> bool {
+    let .Some(ix) = find_audio_index(p, id) else { return false }
+    let goal = std.num.clamp(target, 0u64, 150u64)
+    let cap = if max_gain == 0 { 150u64 } else { std.num.min(max_gain, 150u64) }
+    let cur = p.audio_clips[ix].volume.to_i64()
+    let diff = goal.to_i64() - cur
+    let step = if diff > cap.to_i64() { cap.to_i64() } else if diff < -(cap.to_i64()) { -(cap.to_i64()) } else { diff }
+    p.audio_clips[ix].volume = std.num.clamp((cur + step).to_u64(), 0u64, 150u64)
+    true
+}
+
+/// Turns lowering under speech on or off. An empty id changes every non-voice clip.
+pub fn set_auto_duck(mut p: Project, id: str, on: bool) -> u64 {
+    let count: u64 = 0
+    if id.trim().is_empty() || id.trim() == "all" {
+        for i in 0..p.audio_clips.len() {
+            if p.audio_clips[i].track != "voice" && p.audio_clips[i].auto_duck != on {
+                p.audio_clips[i].auto_duck = on
+                count += 1
+            }
+        }
+        return count
+    }
+    let .Some(ix) = find_audio_index(p, id) else { return 0 }
+    if p.audio_clips[ix].auto_duck != on { p.audio_clips[ix].auto_duck = on; count += 1 }
+    count
+}
+
+pub fn toggle_auto_duck(mut p: Project, id: str) -> u64 {
+    let .Some(ix) = find_audio_index(p, id) else { return 0 }
+    let on = !p.audio_clips[ix].auto_duck;
+    p.audio_clips[ix].auto_duck = on
+    1
+}
+
+// ---- Replace a spoken line with a new take, keeping the printed caption -----
+
+@derive(std.Json)
+pub struct ReplaceLineOptions {
+    pub path: str = "",
+    pub prompt: str = "",
+    pub voice: str = "",
+    pub style: str = "",
+    pub source_ms: u64 = 0,
+    pub duration_ms: u64 = 0,
+    pub fit_slot: bool = true,
+    pub crossfade_ms: u64 = 0,
+    pub volume: Option<u64> = .None,
+}
+
+@derive(std.Json)
+pub struct ReplaceLineResult {
+    pub clip_id: str = "",
+    pub previous_path: str = "",
+    pub path: str = "",
+    pub prompt: str = "",
+    pub voice: str = "",
+    pub source_ms: u64 = 0,
+    pub trim_in_ms: u64 = 0,
+    pub duration_ms: u64 = 0,
+    pub start_ms: u64 = 0,
+    pub takes: u64 = 0,
+    pub render_key: str = "",
+    pub caption_text: str = "",
+    pub caption_unchanged: bool = true,
+    pub pending_generation: bool = false,
+    pub note: str = "",
+}
+
+// ---- Transition library -----------------------------------------------------
+
+@derive(std.Json)
+pub struct TransitionLibrary {
+    pub version: u64 = 1,
+    pub presets: Vec<TransitionPreset> = [],
+}
+
+@derive(std.Json)
+pub struct TransitionPreview {
+    pub preset_id: str = "",
+    pub preset_name: str = "",
+    pub shot_id: str = "",
+    pub cut_frame: u64 = 0,
+    pub cut_ms: u64 = 0,
+    pub duration_ms: u64 = 0,
+    pub duration_frames: u64 = 0,
+    pub audio_crossfade_ms: u64 = 0,
+    pub audio_crossfade_frames: u64 = 0,
+    pub transition_before: str = "",
+    pub transition_after: str = "",
+    pub transition_ms_before: u64 = 0,
+    pub transition_ms_after: u64 = 0,
+    pub available_before_ms: u64 = 0,
+    pub available_after_ms: u64 = 0,
+    pub fps: u64 = 0,
+    pub offline: bool = true,
+    pub local_preview_path: str = "",
+    pub note: str = "",
+}
+
+@derive(std.Json)
+pub struct TransitionApplyResult {
+    pub preset_id: str = "",
+    pub preset_name: str = "",
+    pub preset_kind: str = "",
+    pub shot_id: str = "",
+    pub changed: bool = false,
+    pub transition_before: str = "",
+    pub transition_after: str = "",
+    pub transition_ms_before: u64 = 0,
+    pub transition_ms_after: u64 = 0,
+    pub audio_crossfade_ms: u64 = 0,
+    pub audio_clips_touched: u64 = 0,
+    pub layer_added: bool = false,
+    pub layer_id: str = "",
+    pub shot_frames: u64 = 0,
+    pub timeline: TimelineSummary,
+    pub note: str = "",
+}
+
+priv fn te_preset(data: (str, str, str, u64, u64, str, str, str)) -> TransitionPreset {
+    TransitionPreset {
+        id: data.0.clone(), name: data.1.clone(), kind: data.2.clone(), duration_ms: data.3,
+        audio_crossfade_ms: data.4, easing: data.5.clone(), direction: data.6.clone(), color: data.7.clone(), data: .Null,
+    }
+}
+
+pub fn builtin_transition_presets() -> Vec<TransitionPreset> {
+    [
+        te_preset(("fade", "Fade", "fade", 500, 0, "easeInOut", "", "")),
+        te_preset(("dissolve", "Dissolve", "dissolve", 600, 0, "easeInOut", "", "")),
+        te_preset(("dip-to-black", "Dip to black", "dip", 800, 0, "easeInOut", "", "#000000")),
+        te_preset(("wipe-left", "Wipe left", "wipe", 600, 0, "easeInOut", "left", "")),
+        te_preset(("wipe-right", "Wipe right", "wipe", 600, 0, "easeInOut", "right", "")),
+        te_preset(("slide-up", "Slide up", "slide", 500, 0, "easeOut", "up", "")),
+        te_preset(("slide-down", "Slide down", "slide", 500, 0, "easeOut", "down", "")),
+        te_preset(("zoom", "Zoom", "zoom", 450, 0, "easeOut", "in", "")),
+        te_preset(("blur", "Blur", "blur", 500, 0, "easeInOut", "", "")),
+        te_preset(("audio-crossfade", "Audio crossfade", "audio_crossfade", 0, 300, "", "", "")),
+        te_preset(("mask-wipe", "Mask wipe", "mask_wipe", 700, 0, "easeInOut", "left", "")),
+    ]
+}
+
+pub fn transitions_path(root: str) -> str {
+    let base = if is_document(root) { std.path.parent(root) ?? root.clone() } else { root.clone() }
+    std.path.join(base, ".transitions.json")
+}
+
+pub fn stored_transition_presets(root: str) -> Vec<TransitionPreset> needs { std.sys.Fs } fails { CrimsonError } {
+    let path = transitions_path(root)
+    let raw = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => return [], std.Malformed { .. } => fail crimson_err("bad_transitions", "The transitions library is not valid UTF-8.") }
+    if raw.trim().is_empty() { return [] }
+    let .Ok(v) = (try std.json.Value.parse(raw)) else { fail crimson_err("bad_transitions", "The transitions library is not valid JSON.") }
+    let list: Vec<TransitionPreset> = try {
+        if v is .List { items: _ } { std.json.decode<Vec<TransitionPreset>>(v.encode())? }
+        else if v.get_view("presets") is .Some(rows) { std.json.decode<Vec<TransitionPreset>>(rows.encode())? }
+        else { std.json.decode<Vec<TransitionPreset>>("[${v.encode()}]")? }
+    } catch { std.json.Bad { .. } => fail crimson_err("bad_transitions", "The transitions library has an invalid preset.") }
+    list
+}
+
+priv fn te_save_stored_transition_presets(root: str, presets: Vec<TransitionPreset>) needs { std.sys.Fs } fails { CrimsonError } {
+    let path = transitions_path(root)
+    let base = if is_document(root) { std.path.parent(root) ?? root.clone() } else { root.clone() }
+    try { std.sys.Fs.make_dir_all(base)? } catch { e => fail crimson_err("fs_error", "Could not create the workspace folder for transitions: $e") }
+    let raw = std.json.encode(TransitionLibrary { version: 1, presets: presets.clone() })
+    let pretty = te_pretty(raw)
+    try { std.sys.Fs.write_atomic(path, std.bytes.of_str(pretty))? } catch { e => fail crimson_err("fs_error", "Could not save the transitions library: $e") }
+}
+
+/// Built-ins plus saved presets. A saved preset with a built-in id overrides that built-in.
+pub fn list_transition_presets(root: str) -> Vec<TransitionPreset> needs { std.sys.Fs } fails { CrimsonError } {
+    let stored = stored_transition_presets(root)?
+    let out: Vec<TransitionPreset> = []
+    for b in builtin_transition_presets() {
+        let found: Option<TransitionPreset> = .None
+        for s in stored { if s.id == b.id { found = .Some(s.clone()) } }
+        if found is .Some(s) { out.push(s) } else { out.push(b.clone()) }
+    }
+    for s in stored {
+        if !builtin_transition_presets().any(|b| b.id == s.id) { out.push(s.clone()) }
+    }
+    out
+}
+
+pub fn find_transition_preset(root: str, key: str) -> Option<TransitionPreset> needs { std.sys.Fs } fails { CrimsonError } {
+    let k = key.trim()
+    if k.is_empty() { return .None }
+    let all = list_transition_presets(root)?
+    for p in all.clone() { if p.id == k { return .Some(p.clone()) } }
+    let low = std.text.lower(k)
+    for p in all.clone() { if std.text.lower(p.name.clone()) == low { return .Some(p.clone()) } }
+    .None
+}
+
+priv fn te_preset_valid(p: TransitionPreset) -> bool {
+    if p.id.trim().is_empty() || p.name.trim().is_empty() { return false }
+    if p.duration_ms > 600_000 || p.audio_crossfade_ms > 600_000 { return false }
+    if p.id.len() > 120 || p.name.len() > 160 { return false }
+    true
+}
+
+priv fn te_unique_preset_id(root: str, base: str) -> str needs { std.sys.Fs } fails { CrimsonError } {
+    let all = list_transition_presets(root)?
+    let stem = slugify(base)
+    let candidate = if stem.is_empty() { "transition" } else { stem }
+    if !all.any(|p| p.id == candidate) { return candidate }
+    for n in 2..10000u64 {
+        let next = "$candidate-$n"
+        if !all.any(|p| p.id == next) { return next }
+    }
+    "transition-extra"
+}
+
+/// Saves a new preset into the workspace library. A snapshot of its values lives in the file.
+pub fn save_transition_preset(root: str, mut preset: TransitionPreset) -> TransitionPreset needs { std.sys.Fs } fails { CrimsonError } {
+    let name = if preset.name.trim().is_empty() { short_title(preset.id.trim(), "Transition") } else { preset.name.trim().clone() };
+    if name.is_empty() { fail crimson_err("bad_transition", "Give the transition a name.") }
+    let kind = if preset.kind.trim().is_empty() { "fade".clone() } else { preset.kind.trim().clone() };
+    let id = if preset.id.trim().is_empty() { te_unique_preset_id(root, name.clone())? } else { slugify(preset.id.trim()) };
+    if id.is_empty() { fail crimson_err("bad_transition", "Give the transition a safe id.") }
+    let all = list_transition_presets(root)?
+    if all.any(|p| p.id == id) { fail crimson_err("already_exists", "A transition preset with id '$id' already exists. Use edit instead.") }
+    let clean = TransitionPreset { id: id.clone(), name: name.clone(), kind: kind.clone(), ..preset.clone() }
+    if !te_preset_valid(clean.clone()) { fail crimson_err("bad_transition", "Check the transition name, id and durations.") }
+    let stored = stored_transition_presets(root)?
+    stored.push(clean.clone())
+    te_save_stored_transition_presets(root, stored)?
+    clean
+}
+
+/// Replaces a library preset. Projects that already applied an older snapshot keep their values.
+pub fn edit_transition_preset(root: str, id: str, next: TransitionPreset) -> TransitionPreset needs { std.sys.Fs } fails { CrimsonError } {
+    let .Some(current) = find_transition_preset(root, id)? else { fail crimson_err("not_found", "There is no transition preset '$id'.") }
+    let merged = TransitionPreset {
+        id: current.id.clone(),
+        name: if next.name.trim().is_empty() { current.name.clone() } else { next.name.trim().clone() },
+        kind: if next.kind.trim().is_empty() { current.kind.clone() } else { next.kind.trim().clone() },
+        duration_ms: next.duration_ms,
+        audio_crossfade_ms: next.audio_crossfade_ms,
+        easing: next.easing.clone(),
+        direction: next.direction.clone(),
+        color: next.color.clone(),
+        data: next.data.clone(),
+    }
+    if !te_preset_valid(merged.clone()) { fail crimson_err("bad_transition", "Check the transition name, id and durations.") }
+    let stored = stored_transition_presets(root)?
+    let replaced = false
+    for i in 0..stored.len() {
+        if stored[i].id == current.id { stored[i] = merged.clone(); replaced = true }
+    }
+    if !replaced { stored.push(merged.clone()) }
+    te_save_stored_transition_presets(root, stored)?
+    merged
+}
+
+pub fn edit_transition_patch(root: str, id: str, patch: std.json.Value) -> TransitionPreset needs { std.sys.Fs } fails { CrimsonError } {
+    let .Some(current) = find_transition_preset(root, id)? else { fail crimson_err("not_found", "There is no transition preset '$id'.") }
+    let next = TransitionPreset {
+        id: current.id.clone(),
+        name: if patch.get_view("name").is_some() { te_json_str(patch, "name", current.name.clone()) } else { current.name.clone() },
+        kind: if patch.get_view("kind").is_some() { te_json_str(patch, "kind", current.kind.clone()) } else { current.kind.clone() },
+        duration_ms: if patch.get_view("duration_ms").is_some() { te_json_u64(patch, "duration_ms", current.duration_ms) } else { current.duration_ms },
+        audio_crossfade_ms: if patch.get_view("audio_crossfade_ms").is_some() { te_json_u64(patch, "audio_crossfade_ms", current.audio_crossfade_ms) } else { current.audio_crossfade_ms },
+        easing: if patch.get_view("easing").is_some() { te_json_str(patch, "easing", current.easing.clone()) } else { current.easing.clone() },
+        direction: if patch.get_view("direction").is_some() { te_json_str(patch, "direction", current.direction.clone()) } else { current.direction.clone() },
+        color: if patch.get_view("color").is_some() { te_json_str(patch, "color", current.color.clone()) } else { current.color.clone() },
+        data: if patch.get_view("data").is_some() { te_json_value(patch, "data") } else { current.data.clone() },
+    }
+    edit_transition_preset(root, current.id.clone(), next)?
+}
+
+pub fn delete_transition_preset(root: str, key: str) -> bool needs { std.sys.Fs } fails { CrimsonError } {
+    let k = key.trim()
+    let stored = stored_transition_presets(root)?
+    let found: Option<u64> = .None
+    let low = std.text.lower(k)
+    for i in 0..stored.len() {
+        if stored[i].id == k || std.text.lower(stored[i].name.clone()) == low { found = .Some(i) }
+    }
+    if found is .Some(ix) {
+        let _ = stored.try_remove(ix)
+        te_save_stored_transition_presets(root, stored)?
+        return true
+    }
+    if builtin_transition_presets().any(|b| b.id == k) {
+        fail crimson_err("builtin_transition", "Built-in transition '$k' cannot be deleted. Save an edited copy under a new id instead.")
+    }
+    false
+}
+
+pub fn export_transition_presets(root: str, file: str, keys: Vec<str>) -> str needs { std.sys.Fs } fails { CrimsonError } {
+    let all = list_transition_presets(root)?
+    let picked: Vec<TransitionPreset> = []
+    if keys.is_empty() {
+        for p in all { picked.push(p.clone()) }
+    } else {
+        for key in keys {
+            let .Some(p) = find_transition_preset(root, key.clone())? else { fail crimson_err("not_found", "There is no transition preset '$key'.") }
+            picked.push(p)
+        }
+    }
+    if picked.is_empty() { fail crimson_err("bad_transition", "There are no presets to export.") }
+    let raw = te_pretty(std.json.encode(TransitionLibrary { version: 1, presets: picked.clone() }))
+    let parent = std.path.parent(file) ?? ""
+    if !parent.is_empty() { try { std.sys.Fs.make_dir_all(parent)? } catch { e => fail crimson_err("fs_error", "Could not create the export folder: $e") } }
+    try { std.sys.Fs.write_atomic(file.clone(), std.bytes.of_str(raw))? } catch { e => fail crimson_err("fs_error", "Could not write $file: $e") }
+    file.clone()
+}
+
+pub fn import_transition_presets(root: str, file: str) -> Vec<TransitionPreset> needs { std.sys.Fs } fails { CrimsonError } {
+    let raw = try { std.sys.Fs.read_text(file)? } catch { std.sys.IoError { .. } => fail crimson_err("not_found", "Could not read '$file'."), std.Malformed { .. } => fail crimson_err("bad_transition", "That preset file is not valid UTF-8.") }
+    let .Ok(v) = (try std.json.Value.parse(raw)) else { fail crimson_err("bad_transition", "That preset file is not valid JSON.") }
+    let incoming: Vec<TransitionPreset> = try {
+        if v is .List { items: _ } { std.json.decode<Vec<TransitionPreset>>(v.encode())? }
+        else if v.get_view("presets") is .Some(rows) { std.json.decode<Vec<TransitionPreset>>(rows.encode())? }
+        else if v.get_view("id").is_some() { std.json.decode<Vec<TransitionPreset>>("[${v.encode()}]")? }
+        else { fail crimson_err("bad_transition", "The file does not contain transition presets.") }
+    } catch { std.json.Bad { .. } => fail crimson_err("bad_transition", "The file contains an invalid transition preset."), _ => fail crimson_err("bad_transition", "The file contains an invalid transition preset.") }
+    let stored = stored_transition_presets(root)?
+    let saved: Vec<TransitionPreset> = []
+    for item in incoming {
+        let name = if item.name.trim().is_empty() { short_title(item.id.trim(), "Transition") } else { item.name.trim().clone() }
+        if name.is_empty() { fail crimson_err("bad_transition", "An imported transition needs a name.") }
+        let id = if item.id.trim().is_empty() { te_unique_preset_id(root, name.clone())? } else { slugify(item.id.trim()) }
+        let clean = TransitionPreset { id: id.clone(), name, kind: if item.kind.trim().is_empty() { "fade".clone() } else { item.kind.trim().clone() }, ..item.clone() }
+        if !te_preset_valid(clean.clone()) { fail crimson_err("bad_transition", "An imported preset has invalid fields.") }
+        let replaced = false
+        for i in 0..stored.len() { if stored[i].id == id { stored[i] = clean.clone(); replaced = true } }
+        if !replaced { stored.push(clean.clone()) }
+        saved.push(clean)
+    }
+    te_save_stored_transition_presets(root, stored)?
+    saved
+}
+
+priv fn te_transition_for_preset(preset: TransitionPreset) -> str {
+    let kind = preset.kind.trim()
+    if "cut fade punch flash through flow".split(" ").contains(kind) { return kind.clone() }
+    if kind == "audio_crossfade" || kind == "audio" {
+        if preset.duration_ms > 0 { return "fade".clone() }
+        return "".clone()
+    }
+    if preset.duration_ms == 0 { return "".clone() }
+    "fade".clone()
+}
+
+priv fn te_apply_audio_crossfade(mut p: Project, cut_frame: u64, ms: u64) -> u64 {
+    if ms == 0 { return 0 }
+    let tl = compute_timeline(p)
+    let fps = tl.fps
+    let frames = ms_to_nearest_frame(ms, fps)
+    let ids: Vec<str> = p.audio_clips.map(|c| c.id.clone())
+    let touched: u64 = 0
+    for id in ids {
+        let .Some(ix) = find_audio_index(p, id.clone()) else { continue }
+        let (start, len) = audio_span(p, tl, ix)
+        let end = start + len
+        if start < cut_frame && end > cut_frame {
+            if !p.audio_clips[ix].path.is_empty() && cut_frame >= start + MIN_CLIP_FRAMES && cut_frame + MIN_CLIP_FRAMES <= end {
+                if crossfade_split_audio(mut p, id, frames_to_ms(cut_frame, fps), ms, false) is .Some(tail_id) {
+                    if find_audio_index(p, tail_id.clone()) is .Some(_) { touched += 1 }
+                }
+            } else {
+                p.audio_clips[ix].fade_out_ms = .Some(ms)
+                p.audio_clips[ix].fade_in_ms = .Some(ms)
+                touched += 1
+            }
+        } else if end == cut_frame || (end < cut_frame && end + frames >= cut_frame && end > start) {
+            p.audio_clips[ix].fade_out_ms = .Some(ms)
+            touched += 1
+        } else if start == cut_frame || (start > cut_frame && start <= cut_frame + frames) {
+            p.audio_clips[ix].fade_in_ms = .Some(ms)
+            touched += 1
+        }
+    }
+    let _ = retime_anchored_cues(mut p)
+    touched
+}
+
+priv fn te_transition_layer_for(p: Project, shot_id: str, preset: TransitionPreset, shot_start_ms: u64, layer_id: str) -> std.json.Value {
+    let l: std.json.Value = std.json.Value.parse("{}") ?? .Null
+    set_json(mut l, "id", .Str { value: layer_id.clone() })
+    set_json(mut l, "type", .Str { value: "adjustment".clone() })
+    set_json(mut l, "role", .Str { value: "transition".clone() })
+    set_json(mut l, "name", .Str { value: "Transition: ${preset.name}".clone() })
+    set_json(mut l, "hidden", .Bool { value: true })
+    set_json(mut l, "locked", .Bool { value: true })
+    set_json(mut l, "transitionShot", .Str { value: shot_id.clone() })
+    set_json(mut l, "transitionPreset", .Str { value: preset.id.clone() })
+    set_json_ms(mut l, "start_ms", shot_start_ms)
+    set_json_ms(mut l, "duration_ms", if preset.duration_ms > 0 { preset.duration_ms } else { 1 })
+    set_json(mut l, "easing", .Str { value: preset.easing.clone() })
+    set_json(mut l, "direction", .Str { value: preset.direction.clone() })
+    set_json(mut l, "color", .Str { value: preset.color.clone() })
+    set_json(mut l, "data", preset.data.clone())
+    // The immutable snapshot of the preset as it was when applied.
+    set_json(mut l, "snapshot", std.json.Value.parse(std.json.encode(preset)) ?? .Null)
+    if preset.data is .Object { .. } {
+        if preset.data.get_view("keyframes") is .Some(keys) { set_json(mut l, "keyframes", keys.to_owned()) }
+        if preset.data.get_view("mask") is .Some(mask) { set_json(mut l, "mask", mask.to_owned()) }
+    }
+    l
+}
+
+pub fn preview_transition(p: Project, shot_id: str, preset: TransitionPreset) -> TransitionPreview {
+    let tl = compute_timeline(p)
+    let fps = tl.fps
+    let .Some(ix) = find_shot_index(p, shot_id) else {
+        return TransitionPreview { preset_id: preset.id.clone(), preset_name: preset.name.clone(), shot_id: shot_id.clone(), fps, note: "There is no shot '$shot_id'." }
+    }
+    let t = tl.shots[ix]
+    let mapped = te_transition_for_preset(preset.clone())
+    let before = p.shots[ix].transition.clone()
+    let before_ms = p.shots[ix].transition_ms
+    let after = if mapped.is_empty() { before.clone() } else { mapped.clone() }
+    let after_ms = if mapped.is_empty() { before_ms } else { preset.duration_ms }
+    let prev_ms = if ix > 0 { tl.shots[ix - 1].frames * 1000 / fps } else { 0 }
+    TransitionPreview {
+        preset_id: preset.id.clone(),
+        preset_name: preset.name.clone(),
+        shot_id: shot_id.clone(),
+        cut_frame: t.start_frame,
+        cut_ms: t.start_ms,
+        duration_ms: preset.duration_ms,
+        duration_frames: ms_to_nearest_frame(preset.duration_ms, fps),
+        audio_crossfade_ms: preset.audio_crossfade_ms,
+        audio_crossfade_frames: ms_to_nearest_frame(preset.audio_crossfade_ms, fps),
+        transition_before: before,
+        transition_after: after,
+        transition_ms_before: before_ms,
+        transition_ms_after: after_ms,
+        available_before_ms: prev_ms,
+        available_after_ms: t.frames * 1000 / fps,
+        fps,
+        offline: true,
+        local_preview_path: "",
+        note: "Preview uses the real cut at frame ${t.start_frame} (${t.start_ms} ms) at $fps fps; no provider or render is called.",
+    }
+}
+
+pub fn apply_transition_preset(mut p: Project, shot_id: str, preset: TransitionPreset) -> TransitionApplyResult {
+    apply_transition_preset_opts(mut p, shot_id, preset, true, true)
+}
+
+pub fn apply_transition_preset_opts(mut p: Project, shot_id: str, preset: TransitionPreset, apply_audio: bool, apply_layers: bool) -> TransitionApplyResult {
+    let tl = compute_timeline(p)
+    let fps = tl.fps
+    let .Some(ix) = find_shot_index(p, shot_id) else {
+        return TransitionApplyResult { preset_id: preset.id.clone(), preset_name: preset.name.clone(), preset_kind: preset.kind.clone(), shot_id: shot_id.clone(), timeline: tl, note: "There is no shot '$shot_id'." }
+    }
+    let cut_frame = tl.shots[ix].start_frame
+    let cut_ms = tl.shots[ix].start_ms
+    let before_transition = p.shots[ix].transition.clone()
+    let before_ms = p.shots[ix].transition_ms
+    let mapped = te_transition_for_preset(preset.clone())
+    if !mapped.is_empty() {
+        p.shots[ix].transition = mapped.clone()
+        p.shots[ix].transition_ms = preset.duration_ms
+    }
+    let after_transition = p.shots[ix].transition.clone()
+    let after_ms = p.shots[ix].transition_ms
+    let layer_added = false
+    let layer_id = "transition-${shot_id}"
+    if apply_layers {
+        // Keep all unrelated layers. Earlier transition records for this shot are replaced.
+        let kept: Vec<std.json.Value> = []
+        for l in p.layers {
+            let role = json_text(l.clone(), "role")
+            if (role == "transition" || role == "transitionLayer") && json_text(l.clone(), "transitionShot") == shot_id { continue }
+            kept.push(l.clone())
+        }
+        p.layers = kept
+        let lid = layer_id.clone()
+        if find_layer_index(p, lid.clone()).is_some() {
+            let n: u64 = 2
+            while find_layer_index(p, "transition-${shot_id}-$n").is_some() { n += 1 }
+            lid = "transition-${shot_id}-$n"
+        }
+        let record = te_transition_layer_for(p, shot_id.clone(), preset.clone(), cut_ms, lid.clone())
+        p.layers.push(move record)
+        layer_added = true
+        // Related layer templates from a custom preset are snapshotted alongside the record.
+        if preset.data is .Object { .. } && preset.data.get_view("layers") is .Some(rows) && rows is .List { items } {
+            for i in 0..items.len() {
+                let item = items[i].clone()
+                if item.is_object() {
+                    let l = item.clone()
+                    let id = json_text(l.clone(), "id")
+                    if id.is_empty() || find_layer_index(p, id.clone()).is_some() { id = next_layer_id(p) }
+                    set_json(mut l, "id", .Str { value: id.clone() })
+                    set_json(mut l, "transitionLayerPreset", .Str { value: preset.id.clone() })
+                    set_json(mut l, "transitionShot", .Str { value: shot_id.clone() })
+                    if json_text(l.clone(), "role").is_empty() { set_json(mut l, "role", .Str { value: "transitionLayer".clone() }) }
+                    p.layers.push(move l)
+                }
+            }
+        }
+    }
+    let touched = if apply_audio && preset.audio_crossfade_ms > 0 { te_apply_audio_crossfade(mut p, cut_frame, preset.audio_crossfade_ms) } else { 0 }
+    let out = compute_timeline(p)
+    let shot_frames = if ix < out.shots.len() { out.shots[ix].frames } else { 0 }
+    let changed = before_transition != after_transition || before_ms != after_ms || touched > 0 || layer_added
+    TransitionApplyResult {
+        preset_id: preset.id.clone(),
+        preset_name: preset.name.clone(),
+        preset_kind: preset.kind.clone(),
+        shot_id: shot_id.clone(),
+        changed,
+        transition_before: before_transition,
+        transition_after: after_transition,
+        transition_ms_before: before_ms,
+        transition_ms_after: after_ms,
+        audio_crossfade_ms: preset.audio_crossfade_ms,
+        audio_clips_touched: touched,
+        layer_added,
+        layer_id,
+        shot_frames,
+        timeline: out,
+        note: if changed { "Applied transition '${preset.name}' to ‘$shot_id’." } else { "Nothing changed on ‘$shot_id’." },
+    }
+}
+
+pub fn replace_spoken_line(mut p: Project, id: str, opts: ReplaceLineOptions) -> ReplaceLineResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    let .Some(ix) = find_audio_index(p, id) else {
+        fail crimson_err("not_found", "There is no sound clip '$id'.")
+    }
+    let old = p.audio_clips[ix].clone()
+    let old_path = old.path.clone()
+    let old_source = old.source_ms
+    let old_duration = old.duration_ms
+    let old_start = old.start_ms
+    // Caption layers are never touched; report what is printed over the slot for information only.
+    let cap_parts: Vec<str> = visible_captions(p).filter(|c| c.start_ms < old_start + std.num.max(old.duration_ms, 1) && c.end_ms > old_start).map(|c| c.text.clone())
+    let caption_text = std.text.join(cap_parts, " ")
+    // Keep the previous take in AudioClip.takes before overwriting the current one.
+    keep_audio_take(mut p.audio_clips[ix])
+    if !old_path.is_empty() && !p.audio_clips[ix].takes.any(|t| t.path == old_path) {
+        p.audio_clips[ix].takes.push(AudioClip { takes: [], ..old.clone() })
+    }
+    let has_file = !opts.path.trim().is_empty()
+    if has_file {
+        let path = opts.path.trim().clone()
+        let probed_ms = 0u64
+        if std.sys.Fs.exists(path.clone()) ?? false {
+            if probe_media(path.clone()) is .Some(info) { if info.audio && info.ms > 0 { probed_ms = info.ms } }
+        }
+        let source = if probed_ms > 0 { probed_ms } else if opts.source_ms > 0 { opts.source_ms } else if old_source > 0 { old_source } else if opts.duration_ms > 0 { opts.duration_ms } else { old_duration }
+        let duration = if opts.fit_slot {
+            if old_duration > 0 { old_duration } else if opts.duration_ms > 0 { opts.duration_ms } else { source }
+        } else if opts.duration_ms > 0 { opts.duration_ms } else { source }
+        if source > 0 && duration > source { duration = source }
+        if duration == 0 { duration = if source > 0 { source } else { old_duration } }
+        p.audio_clips[ix].path = path.clone()
+        p.audio_clips[ix].source_ms = source
+        p.audio_clips[ix].trim_in_ms = 0
+        p.audio_clips[ix].duration_ms = duration
+        p.audio_clips[ix].planned_ms = .None
+        p.audio_clips[ix].status = "ready"
+        p.audio_clips[ix].last_error = ""
+        if opts.volume is .Some(v) { p.audio_clips[ix].volume = std.num.clamp(v, 0u64, 150u64) }
+        if opts.crossfade_ms > 0 {
+            let xf = if duration > 0 { std.num.min(opts.crossfade_ms, duration) } else { opts.crossfade_ms };
+            p.audio_clips[ix].fade_in_ms = .Some(xf)
+            p.audio_clips[ix].fade_out_ms = .Some(xf)
+        }
+        let key_clip = p.audio_clips[ix].clone()
+        p.audio_clips[ix].render_key = audio_render_key(key_clip)
+        if find_audio_index(p, id.clone()) is .Some(_) { if p.audio_clips[ix].anchor.is_some() { let _ = retime_anchored_cues(mut p) } }
+        let c = p.audio_clips[ix]
+        let caption_unchanged = true
+        return ReplaceLineResult {
+            clip_id: id.clone(), previous_path: old_path, path: c.path.clone(), prompt: c.prompt.clone(), voice: c.voice.clone(),
+            source_ms: c.source_ms, trim_in_ms: c.trim_in_ms, duration_ms: c.duration_ms, start_ms: c.start_ms, takes: c.takes.len(),
+            render_key: c.render_key.clone(), caption_text, caption_unchanged, pending_generation: false,
+            note: "Replaced ‘$id’ with the new take. The previous take is kept and printed captions are unchanged.",
+        }
+    }
+    // No file: record a generated take request for the caller to make later. Never calls a provider here.
+    if !opts.prompt.trim().is_empty() { p.audio_clips[ix].prompt = opts.prompt.clone() }
+    if !opts.voice.trim().is_empty() { p.audio_clips[ix].voice = opts.voice.trim().clone() }
+    if !opts.style.trim().is_empty() { p.audio_clips[ix].style = opts.style.clone() }
+    p.audio_clips[ix].path = ""
+    p.audio_clips[ix].trim_in_ms = 0
+    p.audio_clips[ix].source_ms = if opts.source_ms > 0 { opts.source_ms } else { 0 }
+    p.audio_clips[ix].duration_ms = if opts.fit_slot { old_duration } else if opts.duration_ms > 0 { opts.duration_ms } else { 0 }
+    p.audio_clips[ix].planned_ms = .None
+    p.audio_clips[ix].status = "draft"
+    p.audio_clips[ix].last_error = ""
+    if opts.volume is .Some(v) { p.audio_clips[ix].volume = std.num.clamp(v, 0u64, 150u64) }
+    let key_clip = p.audio_clips[ix].clone()
+    p.audio_clips[ix].render_key = audio_render_key(key_clip)
+    let c = p.audio_clips[ix]
+    ReplaceLineResult {
+        clip_id: id.clone(), previous_path: old_path, path: "", prompt: c.prompt.clone(), voice: c.voice.clone(),
+        source_ms: c.source_ms, trim_in_ms: c.trim_in_ms, duration_ms: c.duration_ms, start_ms: c.start_ms, takes: c.takes.len(),
+        render_key: c.render_key.clone(), caption_text, caption_unchanged: true, pending_generation: true,
+        note: "Recorded a new take request for ‘$id’. No provider was called; the previous take is kept and printed captions are unchanged.",
+    }
+}
+
+pub fn record_audio_take(mut p: Project, id: str, path: str, source_ms: u64, duration_ms: u64, fit_slot: bool) -> ReplaceLineResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    replace_spoken_line(mut p, id, ReplaceLineOptions { path: path.clone(), source_ms, duration_ms, fit_slot })?
+}
+
+pub fn request_voice_take(mut p: Project, id: str, prompt: str, voice: str, style: str, fit_slot: bool) -> ReplaceLineResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    replace_spoken_line(mut p, id, ReplaceLineOptions { prompt: prompt.clone(), voice: voice.clone(), style: style.clone(), fit_slot })?
+}
+
+/// Cache directory for deterministic offline transition preview cards.
+pub fn write_transition_preview_file(root: str, project_id: str, preview: TransitionPreview) -> str needs { std.sys.Fs } fails { CrimsonError } {
+    let base = if is_document(root) { std.path.parent(root) ?? root.clone() } else { root.clone() }
+    let dir = std.path.join(base, "tmp")
+    try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail crimson_err("fs_error", "Could not create preview folder: $e") }
+    let path = std.path.join(dir, "transition-preview-${slugify(project_id)}-${slugify(preview.preset_id)}-${preview.cut_frame}.json")
+    let raw = te_pretty(std.json.encode(preview))
+    try { std.sys.Fs.write_atomic(path, std.bytes.of_str(raw))? } catch { e => fail crimson_err("fs_error", "Could not write preview: $e") }
+    path
+}
+
+/// Alias used by callers that describe the ducking toggle directly.
+pub fn auto_duck(mut p: Project, id: str, on: bool) -> u64 { set_auto_duck(mut p, id, on) }
+
+/// Alias for replacing a spoken line with a new take.
+pub fn replace_line(mut p: Project, id: str, opts: ReplaceLineOptions) -> ReplaceLineResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    replace_spoken_line(mut p, id, opts)?
+}
+
+pub fn cut_by_text_range(root: str, repo_root: str, mut p: Project, from_ms: u64, to_ms: u64) -> TextCutResult needs { std.sys.Fs } fails { CrimsonError } {
+    cut_by_text(root, repo_root, mut p, [], TextCutOptions { from_ms: .Some(from_ms), to_ms: .Some(to_ms), ..TextCutOptions {} })?
+}
+
+pub fn transition_presets(root: str) -> Vec<TransitionPreset> needs { std.sys.Fs } fails { CrimsonError } {
+    list_transition_presets(root)?
+}
+
+pub fn apply_transition(mut p: Project, shot_id: str, preset: TransitionPreset) -> TransitionApplyResult {
+    apply_transition_preset(mut p, shot_id, preset)
+}
+
+// ---- CLI: crimson edit <project> ripple|roll|slip|cut-text|replace-line|jl|marker|crossfade|auto-level
+
+priv fn te_collect_values(args: [str], names: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let hit = false
+        for n in names { if n == args[i] { hit = true } }
+        if hit && i + 1 < args.len() {
+            out.push(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn te_positionals(args: [str], start: u64, valued: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = start
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--" { i += 1; continue }
+        if a.starts_with("--") {
+            let hit = false
+            for v in valued { if v == a { hit = true } }
+            if hit { i += 2 } else { i += 1 }
+            continue
+        }
+        out.push(a)
+        i += 1
+    }
+    out
+}
+
+priv fn te_snap_reach(args: [str], fps: u64) -> u64 {
+    let f = if fps == 0 { 30 } else { fps }
+    if te_has(args, "--snap-ms") { return ms_to_nearest_frame(te_u64(args, "--snap-ms", 250), f) }
+    if te_has(args, "--snap-reach-ms") { return ms_to_nearest_frame(te_u64(args, "--snap-reach-ms", 250), f) }
+    if te_has(args, "--snap-frames") { return te_u64(args, "--snap-frames", std.num.max(1u64, f / 4)) }
+    if te_has(args, "--snap") && !te_has(args, "--no-snap") { return std.num.max(1u64, f / 4) }
+    0
+}
+
+priv fn te_bool_flag(args: [str], name: str) -> bool { te_has(args, name) }
+
+pub fn edit_extra_cli(root: str, repo_root: str, args: [str]) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let _ = repo_root
+    if args.len() < 3 || args[0] != "edit" { return .None }
+    let sub = args[2].clone()
+    if !"ripple roll slip cut-text replace-line jl marker crossfade auto-level".split(" ").contains(sub.clone()) { return .None }
+    let (at, pid) = find_video(root, args[1].clone())?
+    let p = load_project(at.clone(), pid)?
+    let json = te_has(args, "--json")
+    if sub == "ripple" {
+        let valued = ["--by", "--frames", "--duration-ms", "--to-ms", "--to-frame", "--position", "--to-position", "--edge", "--clip", "--id", "--snap-ms", "--snap-frames", "--snap-reach-ms"]
+        let pos = te_positionals(args, 3, valued)
+        let action = "trim".clone()
+        let target = te_flag(args, "--clip", te_flag(args, "--id", ""))
+        let pi: u64 = 0
+        if pos.len() > 0 {
+            if "trim move remove".split(" ").contains(pos[0].clone()) {
+                action = pos[0].clone()
+                if pos.len() > 1 { target = pos[1].clone() }
+                pi = 1
+            } else if target.is_empty() { target = pos[0].clone() }
+            if target.is_empty() && pos.len() > pi + 1 { target = pos[pi + 1].clone() }
+        }
+        if target.is_empty() { fail crimson_err("usage", "Use: edit <project> ripple trim|move|remove <clip> [--by FRAMES] [--edge start|end] [--snap]") }
+        if action == "trim" {
+            let edge = te_flag(args, "--edge", "end")
+            let delta = if te_has(args, "--by") { te_i64(args, "--by", 0) } else { te_i64(args, "--frames", 0) }
+            if te_has(args, "--duration-ms") {
+                let ms = te_u64(args, "--duration-ms", 0)
+                if ms == 0 { fail crimson_err("bad_edit", "Choose a duration of at least one millisecond.") }
+                let target_frames = ms_to_nearest_frame(ms, at_fps(p.clone()))
+                let tl = compute_timeline(p)
+                if find_shot_index(p, target.clone()) is .Some(ix) { delta = tl.shots[ix].frames.to_i64() - target_frames.to_i64() }
+                else if find_audio_index(p, target.clone()) is .Some(ix) { delta = audio_span(p, tl, ix).1.to_i64() - target_frames.to_i64() }
+            }
+            if te_has(args, "--to-ms") { action = "move".clone() }
+            if action == "trim" {
+                let fps = at_fps(p.clone())
+                let reach = te_snap_reach(args, fps)
+                let res = TapeEditResult {}
+                if find_shot_index(p, target.clone()) is .Some(_) { res = if reach > 0 { ripple_trim_shot_snap(mut p, target.clone(), edge.clone(), delta, reach) } else { ripple_trim_shot(mut p, target.clone(), edge.clone(), delta) } }
+                else { res = if reach > 0 { ripple_trim_audio_snap(mut p, target.clone(), edge.clone(), delta, reach) } else { ripple_trim_audio(mut p, target.clone(), edge.clone(), delta) } }
+                let saved = save_project(at.clone(), move p)?
+                let out = if json { std.json.encode(res) } else { res.note.clone() }
+                return .Some(out)
+            }
+        }
+        if action == "remove" {
+            let res = ripple_remove_clip(mut p, target.clone())
+            let _ = save_project(at.clone(), move p)?
+            return .Some(if json { std.json.encode(res) } else { res.note.clone() })
+        }
+        // move
+        if find_shot_index(p, target.clone()) is .Some(_) {
+            let posn = if te_has(args, "--position") { te_u64(args, "--position", 0) } else { te_u64(args, "--to-position", 0) }
+            if posn == 0 { fail crimson_err("usage", "Use --position N to ripple move a shot, or --to-ms for a sound or overlay.") }
+            let res = ripple_move_shot(mut p, target.clone(), posn)
+            let _ = save_project(at.clone(), move p)?
+            return .Some(if json { std.json.encode(res) } else { res.note.clone() })
+        }
+        let fps = at_fps(p.clone())
+        let tl = compute_timeline(p)
+        let to_frame = if te_has(args, "--to-ms") { ms_to_nearest_frame(te_u64(args, "--to-ms", 0), fps) }
+            else if te_has(args, "--to-frame") { te_u64(args, "--to-frame", 0) }
+            else if te_has(args, "--by") || te_has(args, "--frames") {
+                let by = if te_has(args, "--by") { te_i64(args, "--by", 0) } else { te_i64(args, "--frames", 0) }
+                if find_audio_index(p, target.clone()) is .Some(ix) {
+                    let s = audio_span(p, tl, ix).0.to_i64() + by
+                    te_to_u64(s)
+                } else if find_layer_index(p, target.clone()) is .Some(ix) {
+                    let s = layer_span(p, tl, ix).0.to_i64() + by
+                    te_to_u64(s)
+                } else { fail crimson_err("not_found", "There is no clip '$target'.") }
+            } else { fail crimson_err("usage", "Use --to-ms, --to-frame or --by with ripple move.") }
+        let reach = te_snap_reach(args, fps)
+        let res = ripple_move_clip(mut p, target.clone(), to_frame, reach)
+        let _ = save_project(at.clone(), move p)?
+        return .Some(if json { std.json.encode(res) } else { res.note.clone() })
+    }
+    if sub == "roll" {
+        let valued = ["--by", "--frames", "--clip", "--left", "--right", "--after-shot", "--after", "--boundary-ms", "--at-ms", "--snap-ms", "--snap-frames", "--snap-reach-ms"]
+        let pos = te_positionals(args, 3, valued)
+        let left = te_flag(args, "--left", te_flag(args, "--after-shot", te_flag(args, "--after", te_flag(args, "--clip", if pos.len() > 0 { pos[0].clone() } else { "" }))))
+        let right = te_flag(args, "--right", if pos.len() > 1 { pos[1].clone() } else { "" })
+        if left.is_empty() { fail crimson_err("usage", "Use: edit <project> roll <left_shot> [--by FRAMES | --boundary-ms MS] [--snap]") }
+        let fps = at_fps(p.clone())
+        let tl = compute_timeline(p)
+        let .Some(ix) = find_shot_index(p, left.clone()) else { fail crimson_err("bad_shot", "Select a shot to roll with the one after it.") }
+        let boundary = tl.shots[ix].end_frame
+        let delta = if te_has(args, "--by") { te_i64(args, "--by", 0) } else { te_i64(args, "--frames", 0) }
+        if te_has(args, "--boundary-ms") || te_has(args, "--at-ms") {
+            let ms = if te_has(args, "--boundary-ms") { te_u64(args, "--boundary-ms", 0) } else { te_u64(args, "--at-ms", 0) }
+            delta = ms_to_nearest_frame(ms, fps).to_i64() - boundary.to_i64()
+        }
+        let reach = te_snap_reach(args, fps)
+        let res = if !right.is_empty() { roll_edit_between(mut p, left.clone(), right.clone(), delta) }
+            else if reach > 0 { roll_edit_snap(mut p, left.clone(), delta, reach) }
+            else { roll_edit(mut p, left.clone(), delta) }
+        let _ = save_project(at.clone(), move p)?
+        return .Some(if json { std.json.encode(res) } else { res.note.clone() })
+    }
+    if sub == "slip" {
+        let valued = ["--by", "--frames", "--by-ms", "--clip", "--id"]
+        let pos = te_positionals(args, 3, valued)
+        let target = te_flag(args, "--clip", te_flag(args, "--id", if pos.len() > 0 { pos[0].clone() } else { "" }))
+        if target.is_empty() { fail crimson_err("usage", "Use: edit <project> slip <clip> --by FRAMES") }
+        let by = if te_has(args, "--by") { te_i64(args, "--by", 0) } else { te_i64(args, "--frames", 0) }
+        if te_has(args, "--by-ms") {
+            let ms = te_i64(args, "--by-ms", 0)
+            let fps = at_fps(p.clone())
+            by = if ms >= 0 { ms_to_nearest_frame(ms.to_u64(), fps).to_i64() } else { -(ms_to_nearest_frame((-ms).to_u64(), fps).to_i64()) }
+        }
+        let res = slip_edit(mut p, target.clone(), by)
+        let _ = save_project(at.clone(), move p)?
+        return .Some(if json { std.json.encode(res) } else { res.note.clone() })
+    }
+    if sub == "cut-text" {
+        let valued = ["--transcript", "--transcript-file", "--file", "--from-ms", "--from", "--to-ms", "--to", "--from-word", "--to-word", "--language", "--quote", "--cut"]
+        let pos = te_positionals(args, 3, valued)
+        let quotes: Vec<str> = []
+        for q in pos { if !q.trim().is_empty() { quotes.push(q.clone()) } }
+        for q in te_collect_values(args, ["--quote", "--cut"]) { if !q.trim().is_empty() { quotes.push(q.clone()) } }
+        let opts = TextCutOptions {
+            quotes: [],
+            transcript_file: te_flag(args, "--transcript", te_flag(args, "--transcript-file", te_flag(args, "--file", ""))),
+            language: te_flag(args, "--language", ""),
+            from_ms: if te_has(args, "--from-ms") { .Some(te_u64(args, "--from-ms", 0)) } else if te_has(args, "--from") { .Some(te_u64(args, "--from", 0)) } else { .None },
+            to_ms: if te_has(args, "--to-ms") { .Some(te_u64(args, "--to-ms", 0)) } else if te_has(args, "--to") { .Some(te_u64(args, "--to", 0)) } else { .None },
+            from_word: if te_has(args, "--from-word") { .Some(te_u64(args, "--from-word", 0)) } else { .None },
+            to_word: if te_has(args, "--to-word") { .Some(te_u64(args, "--to-word", 0)) } else { .None },
+        }
+        let res = cut_by_text(at.clone(), root.clone(), mut p, quotes, opts)?
+        let _ = save_project(at.clone(), move p)?
+        return .Some(if json { std.json.encode(res) } else { res.note.clone() })
+    }
+    if sub == "replace-line" {
+        let valued = ["--file", "--path", "--prompt", "--voice", "--style", "--crossfade-ms", "--source-ms", "--duration-ms", "--volume", "--clip", "--audio-id", "--id"]
+        let pos = te_positionals(args, 3, valued)
+        let target = te_flag(args, "--clip", te_flag(args, "--audio-id", te_flag(args, "--id", if pos.len() > 0 { pos[0].clone() } else { "" })))
+        if target.is_empty() { fail crimson_err("usage", "Use: edit <project> replace-line <audio_id> --file PATH | --prompt TEXT [--fit|--no-fit] [--crossfade-ms MS]") }
+        let flag_path = te_flag(args, "--file", te_flag(args, "--path", ""))
+        let pos_path = if flag_path.is_empty() && pos.len() > 1 && !te_has(args, "--prompt") && !te_has(args, "--voice") && !te_has(args, "--style") { pos[1].clone() } else { "" }
+        let opts = ReplaceLineOptions {
+            path: if !flag_path.is_empty() { flag_path } else { pos_path },
+            prompt: te_flag(args, "--prompt", ""),
+            voice: te_flag(args, "--voice", ""),
+            style: te_flag(args, "--style", ""),
+            source_ms: te_u64(args, "--source-ms", 0),
+            duration_ms: te_u64(args, "--duration-ms", 0),
+            fit_slot: !te_has(args, "--no-fit"),
+            crossfade_ms: te_u64(args, "--crossfade-ms", 0),
+            volume: if te_has(args, "--volume") { .Some(te_u64(args, "--volume", 100)) } else { .None },
+        }
+        let res = replace_spoken_line(mut p, target.clone(), opts)?
+        let _ = save_project(at.clone(), move p)?
+        return .Some(if json { std.json.encode(res) } else { res.note.clone() })
+    }
+    if sub == "jl" {
+        let valued = ["--kind", "--audio", "--clip", "--id", "--at-ms", "--cut-ms", "--offset-ms", "--lead-ms", "--tail-ms", "--crossfade-ms", "--fade-ms", "--ms", "--volume", "--fade-in-ms", "--fade-out-ms", "--snap-ms", "--snap-frames", "--snap-reach-ms"]
+        let pos = te_positionals(args, 3, valued)
+        let kind = te_flag(args, "--kind", "")
+        if te_has(args, "--j") { kind = "j".clone() }
+        if te_has(args, "--l") { kind = "l".clone() }
+        let target = te_flag(args, "--audio", te_flag(args, "--clip", te_flag(args, "--id", "")))
+        for t in pos.clone() {
+            let low = std.text.lower(t.clone())
+            if kind.is_empty() && (low == "j" || low == "j-cut" || low == "l" || low == "l-cut") { kind = low[0..1].clone() }
+            else if target.is_empty() { target = if t.ends_with("-cut") { t[0..t.len() - 4].clone() } else { t.clone() } }
+        }
+        if target.is_empty() || !(kind == "j" || kind == "l") { fail crimson_err("usage", "Use: edit <project> jl <audio_id> --kind j|l --at-ms MS --offset-ms MS --crossfade-ms MS") }
+        let fps = at_fps(p.clone())
+        let tl = compute_timeline(p)
+        let .Some(aix) = find_audio_index(p, target.clone()) else { fail crimson_err("not_found", "There is no sound clip '$target'.") }
+        let (astart, alen) = audio_span(p, tl, aix)
+        let at_ms = if te_has(args, "--cut-ms") { te_u64(args, "--cut-ms", 0) } else if te_has(args, "--at-ms") { te_u64(args, "--at-ms", 0) } else {
+            let inferred: Option<u64> = .None
+            for t in tl.shots {
+                if t.start_ms > astart { if inferred is .None || t.start_ms < (inferred ?? t.start_ms) { inferred = .Some(t.start_ms) } }
+            }
+            inferred ?? frames_to_ms(astart + alen, fps)
+        }
+        let reach = te_snap_reach(args, fps)
+        if reach > 0 { if snap_to_markers(p, at_ms, reach * 1000 / fps) is .Some(ms) { at_ms = ms } }
+        let xf = if te_has(args, "--crossfade-ms") { te_u64(args, "--crossfade-ms", 0) } else if te_has(args, "--fade-ms") { te_u64(args, "--fade-ms", 0) } else { te_u64(args, "--ms", 0) }
+        let offset = if kind == "j" { te_u64(args, "--lead-ms", te_u64(args, "--offset-ms", 0)) } else { te_u64(args, "--tail-ms", te_u64(args, "--offset-ms", 0)) }
+        let res = if kind == "j" { j_cut(mut p, target.clone(), at_ms, offset, xf) } else { l_cut(mut p, target.clone(), at_ms, offset, xf) }
+        if te_has(args, "--volume") { let _ = set_audio_volume(mut p, target.clone(), te_u64(args, "--volume", 100)) }
+        if te_has(args, "--fade-in-ms") { let .Some(ix) = find_audio_index(p, target.clone()) else { return .Some(res.note.clone()) }; p.audio_clips[ix].fade_in_ms = .Some(te_u64(args, "--fade-in-ms", 0)) }
+        if te_has(args, "--fade-out-ms") { let .Some(ix) = find_audio_index(p, target.clone()) else { return .Some(res.note.clone()) }; p.audio_clips[ix].fade_out_ms = .Some(te_u64(args, "--fade-out-ms", 0)) }
+        let _ = save_project(at.clone(), move p)?
+        return .Some(if json { std.json.encode(res) } else { res.note.clone() })
+    }
+    if sub == "marker" {
+        let valued = ["--at-ms", "--at", "--name", "--kind", "--color", "--id"]
+        let pos = te_positionals(args, 3, valued)
+        let action = "list".clone()
+        let rest: Vec<str> = []
+        if pos.len() > 0 && "add remove list delete".split(" ").contains(pos[0].clone()) {
+            action = if pos[0] == "delete" { "remove".clone() } else { pos[0].clone() }
+            for i in 1..pos.len() { rest.push(pos[i].clone()) }
+        } else if pos.len() > 0 || te_has(args, "--at-ms") || te_has(args, "--at") || te_has(args, "--name") {
+            action = "add".clone()
+            for t in pos { rest.push(t.clone()) }
+        }
+        if action == "list" {
+            let all = list_markers(p)
+            if json { return .Some(std.json.encode(all)) }
+            let lines: Vec<str> = all.map(|m| "${m.id}  ${m.at_ms}ms  ${m.kind}  ${m.name}${if m.color.is_empty() { "" } else { "  ${m.color}" }}")
+            return .Some(std.text.join(lines, "\n"))
+        }
+        if action == "remove" {
+            let key = te_flag(args, "--id", te_flag(args, "--name", if rest.len() > 0 { rest[0].clone() } else if te_has(args, "--at-ms") { "${te_u64(args, "--at-ms", 0)}" } else { "" }))
+            if key.is_empty() { fail crimson_err("usage", "Use: edit <project> marker remove ID|NAME|--at-ms MS") }
+            let ok = remove_marker(mut p, key.clone())
+            let _ = save_project(at.clone(), move p)?
+            return .Some(if ok { "Removed marker $key.".clone() } else { "No marker '$key' was found.".clone() })
+        }
+        let at_ms = if te_has(args, "--at-ms") { te_u64(args, "--at-ms", 0) } else if te_has(args, "--at") { te_u64(args, "--at", 0) }
+            else if rest.len() > 0 && te_parse_u64_opt(rest[0].clone()) is .Some(n) { let _ = rest.try_remove(0); n } else { 0 }
+        let name = te_flag(args, "--name", "")
+        if name.is_empty() && rest.len() > 0 { name = std.text.join(rest, " ") }
+        let m = add_marker(mut p, at_ms, name, te_flag(args, "--kind", "marker"), te_flag(args, "--color", ""))
+        let _ = save_project(at.clone(), move p)?
+        return .Some(if json { std.json.encode(m) } else { "Marker ${m.id} at ${m.at_ms} ms: ${m.name}".clone() })
+    }
+    if sub == "crossfade" {
+        let valued = ["--clip", "--audio", "--other", "--to", "--at-ms", "--ms", "--crossfade-ms", "--fade-ms", "--volume", "--fade-in-ms", "--fade-out-ms", "--snap-ms", "--snap-frames", "--snap-reach-ms"]
+        let pos = te_positionals(args, 3, valued)
+        let a = te_flag(args, "--clip", te_flag(args, "--audio", if pos.len() > 0 { pos[0].clone() } else { "" }))
+        if a.is_empty() { fail crimson_err("usage", "Use: edit <project> crossfade <audio_a> [<audio_b>] [--at-ms MS] --ms MS") }
+        let b = te_flag(args, "--other", te_flag(args, "--to", if pos.len() > 1 { pos[1].clone() } else { "" }))
+        let ms = if te_has(args, "--crossfade-ms") { te_u64(args, "--crossfade-ms", 0) } else if te_has(args, "--ms") { te_u64(args, "--ms", 0) } else { te_u64(args, "--fade-ms", 300) }
+        let note = ""
+        if !b.is_empty() {
+            if !crossfade_audio(mut p, a.clone(), b.clone(), ms) { fail crimson_err("not_found", "Select two sound clips to crossfade.") }
+            note = "Crossfaded ‘$a’ into ‘$b’ over ${ms} ms."
+        } else if te_has(args, "--at-ms") {
+            let fps = at_fps(p.clone())
+            let at = te_u64(args, "--at-ms", 0)
+            let reach = te_snap_reach(args, fps)
+            if reach > 0 { if snap_to_markers(p, at, reach * 1000 / fps) is .Some(s) { at = s } }
+            let overlap = te_has(args, "--overlap")
+            if crossfade_split_audio(mut p, a.clone(), at, ms, overlap) is .None { fail crimson_err("bad_edit", "That crossfade point is outside the sound or leaves fewer than two frames.") }
+            note = "Split ‘$a’ at ${at} ms with a ${ms} ms crossfade."
+        } else {
+            let fin: Option<u64> = if te_has(args, "--fade-in-ms") { .Some(te_u64(args, "--fade-in-ms", ms)) } else { .Some(ms) }
+            let fout: Option<u64> = if te_has(args, "--fade-out-ms") { .Some(te_u64(args, "--fade-out-ms", ms)) } else { .Some(ms) }
+            if !set_audio_fade(mut p, a.clone(), fin, fout) { fail crimson_err("not_found", "There is no sound clip '$a'.") }
+            note = "Set ${ms} ms fades on ‘$a’."
+        }
+        if te_has(args, "--volume") { let _ = set_audio_volume(mut p, a.clone(), te_u64(args, "--volume", 100)) }
+        let _ = save_project(at.clone(), move p)?
+        return .Some(note.clone())
+    }
+    if sub == "auto-level" {
+        let valued = ["--clip", "--id", "--target", "--max-gain", "--duck", "--auto-duck"]
+        let pos = te_positionals(args, 3, valued)
+        let target = te_u64(args, "--target", 100)
+        let cap = te_u64(args, "--max-gain", 40)
+        let clip = te_flag(args, "--clip", te_flag(args, "--id", if pos.len() > 0 { pos[0].clone() } else { "" }))
+        let changed = if clip.is_empty() { auto_level(mut p, target, cap) } else { if auto_level_clip(mut p, clip.clone(), target, cap) { 1u64 } else { 0u64 } }
+        let ducked: u64 = 0
+        if te_has(args, "--no-duck") { ducked = set_auto_duck(mut p, clip.clone(), false) }
+        else if te_has(args, "--duck") {
+            let val = std.text.lower(te_flag(args, "--duck", "on"))
+            ducked = set_auto_duck(mut p, clip.clone(), !(val == "off" || val == "false" || val == "0" || val == "no"))
+        } else if te_has(args, "--auto-duck") {
+            let val = te_flag(args, "--auto-duck", "on")
+            ducked = set_auto_duck(mut p, clip.clone(), std.text.lower(val) != "off")
+        }
+        let _ = save_project(at.clone(), move p)?
+        if json {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_u64("changed", changed)
+            w.field_u64("ducked", ducked)
+            w.field_u64("target", target)
+            w.field_u64("max_gain", cap)
+            w.end_object()
+            return .Some(w.finish())
+        }
+        return .Some("Auto-level adjusted $changed clip(s); $ducked ducking setting(s) changed.".clone())
+    }
+    .None
+}
+
+priv fn at_fps(p: Project) -> u64 {
+    let f = p.format.fps
+    if f == 0 || f > 240 { 30 } else { f }
+}
+
+// ---- CLI: crimson transitions list|show|save|edit|delete|apply|preview|export|import
+
+priv fn te_or_fail_preset(root: str, key: str) -> TransitionPreset needs { std.sys.Fs } fails { CrimsonError } {
+    let .Some(p) = find_transition_preset(root, key.clone())? else { fail crimson_err("not_found", "There is no transition preset '$key'.") }
+    p
+}
+
+priv fn te_flag_i64_opt(args: [str], flag: str) -> Option<i64> {
+    if te_has(args, flag) { .Some(te_i64(args, flag, 0)) } else { .None }
+}
+
+priv fn te_patch_from_args(args: [str]) -> std.json.Value {
+    let parts: Vec<str> = []
+    if te_has(args, "--name") { parts.push("\"name\":${std.json.encode(te_flag(args, "--name", ""))}") }
+    if te_has(args, "--kind") { parts.push("\"kind\":${std.json.encode(te_flag(args, "--kind", ""))}") }
+    if te_has(args, "--duration-ms") { parts.push("\"duration_ms\":${te_u64(args, "--duration-ms", 0)}") }
+    if te_has(args, "--ms") { parts.push("\"duration_ms\":${te_u64(args, "--ms", 0)}") }
+    if te_has(args, "--duration") { parts.push("\"duration_ms\":${te_u64(args, "--duration", 0)}") }
+    if te_has(args, "--audio-crossfade-ms") { parts.push("\"audio_crossfade_ms\":${te_u64(args, "--audio-crossfade-ms", 0)}") }
+    if te_has(args, "--audio-ms") { parts.push("\"audio_crossfade_ms\":${te_u64(args, "--audio-ms", 0)}") }
+    if te_has(args, "--crossfade-ms") { parts.push("\"audio_crossfade_ms\":${te_u64(args, "--crossfade-ms", 0)}") }
+    if te_has(args, "--easing") { parts.push("\"easing\":${std.json.encode(te_flag(args, "--easing", ""))}") }
+    if te_has(args, "--direction") { parts.push("\"direction\":${std.json.encode(te_flag(args, "--direction", ""))}") }
+    if te_has(args, "--color") { parts.push("\"color\":${std.json.encode(te_flag(args, "--color", ""))}") }
+    if te_has(args, "--keyframes") {
+        let v = std.json.Value.parse(te_flag(args, "--keyframes", "[]")) ?? .Null
+        parts.push("\"data\":{\"keyframes\":${v.encode()}}")
+    }
+    if te_has(args, "--data") {
+        let v = std.json.Value.parse(te_flag(args, "--data", "null")) ?? .Null
+        parts.push("\"data\":${v.encode()}")
+    }
+    std.json.Value.parse("{${std.text.join(parts, ",")}}") ?? .Null
+}
+
+priv fn te_shot_from_key(p: Project, key: str) -> Option<str> {
+    let k = key.trim()
+    if k.is_empty() { return .None }
+    if find_shot_index(p, k.clone()) is .Some(_) { return .Some(k.clone()) }
+    if te_parse_u64_opt(k.clone()) is .Some(n) && n >= 1 && n <= p.shots.len() { return .Some(p.shots[n - 1].id.clone()) }
+    if std.text.lower(k) == "second" && p.shots.len() > 1 { return .Some(p.shots[1].id.clone()) }
+    if std.text.lower(k) == "first" && p.shots.len() > 0 { return .Some(p.shots[0].id.clone()) }
+    .None
+}
+
+pub fn transitions_cli(root: str, repo_root: str, args: [str]) -> Result<str, CrimsonError> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let _ = repo_root
+    let base: u64 = if args.len() > 0 && args[0] == "transitions" { 1 } else { 0 }
+    let action = if base < args.len() { args[base].clone() } else { "list".clone() }
+    let start = base + 1
+    if action == "list" {
+        let all = list_transition_presets(root)?
+        let kind = te_flag(args, "--kind", "")
+        let search = std.text.lower(te_flag(args, "--search", ""))
+        let out: Vec<TransitionPreset> = []
+        for p in all {
+            if !kind.is_empty() && p.kind != kind { continue }
+            if !search.is_empty() && !std.text.lower(p.name.clone()).contains(search.clone()) && !std.text.lower(p.id.clone()).contains(search.clone()) { continue }
+            out.push(p.clone())
+        }
+        return .Ok(std.json.encode(out))
+    }
+    if action == "show" {
+        let valued = ["--id", "--name"]
+        let pos = te_positionals(args, start, valued)
+        let key = te_flag(args, "--id", te_flag(args, "--name", if pos.len() > 0 { pos[0].clone() } else { "" }))
+        if key.is_empty() { fail crimson_err("usage", "Use: transitions show <id|name>") }
+        let p = te_or_fail_preset(root, key)?
+        return .Ok(if te_has(args, "--json") { std.json.encode(p) } else { std.json.encode(p) })
+    }
+    if action == "save" {
+        let valued = ["--name", "--id", "--kind", "--duration-ms", "--ms", "--duration", "--audio-crossfade-ms", "--audio-ms", "--crossfade-ms", "--easing", "--direction", "--color", "--data", "--keyframes"]
+        let pos = te_positionals(args, start, valued)
+        let name = te_flag(args, "--name", if pos.len() > 0 { pos[0].clone() } else { "" })
+        if name.is_empty() { fail crimson_err("usage", "Use: transitions save <name> [--kind fade|dissolve|dip|wipe|slide|zoom|blur|audio_crossfade|mask_wipe] [--ms MS] [--data JSON]") }
+        let kind = te_flag(args, "--kind", if pos.len() > 1 { pos[1].clone() } else { "fade".clone() })
+        let duration = if te_has(args, "--duration-ms") { te_u64(args, "--duration-ms", 500) } else if te_has(args, "--ms") { te_u64(args, "--ms", 500) } else if te_has(args, "--duration") { te_u64(args, "--duration", 500) } else { 500 }
+        let audio_ms = if te_has(args, "--audio-crossfade-ms") { te_u64(args, "--audio-crossfade-ms", 0) } else if te_has(args, "--audio-ms") { te_u64(args, "--audio-ms", 0) } else { te_u64(args, "--crossfade-ms", 0) }
+        let patch = te_patch_from_args(args)
+        let data: std.json.Value = if patch.get_view("data").is_some() { te_json_value(patch, "data") } else { std.json.Value.Null }
+        let preset = TransitionPreset {
+            id: te_flag(args, "--id", ""),
+            name: name.clone(),
+            kind: kind.clone(),
+            duration_ms: duration,
+            audio_crossfade_ms: audio_ms,
+            easing: te_flag(args, "--easing", ""),
+            direction: te_flag(args, "--direction", ""),
+            color: te_flag(args, "--color", ""),
+            data,
+        }
+        let saved = save_transition_preset(root, mut preset)?
+        return .Ok(std.json.encode(saved))
+    }
+    if action == "edit" {
+        let valued = ["--id", "--name", "--kind", "--duration-ms", "--ms", "--duration", "--audio-crossfade-ms", "--audio-ms", "--crossfade-ms", "--easing", "--direction", "--color", "--data", "--keyframes"]
+        let pos = te_positionals(args, start, valued)
+        let key = te_flag(args, "--id", if pos.len() > 0 { pos[0].clone() } else { "" })
+        if key.is_empty() { fail crimson_err("usage", "Use: transitions edit <id> [--name NAME] [--kind KIND] [--ms MS] ...") }
+        let patch = te_patch_from_args(args)
+        let saved = edit_transition_patch(root, key, patch)?
+        return .Ok(std.json.encode(saved))
+    }
+    if action == "delete" {
+        let valued = ["--id"]
+        let pos = te_positionals(args, start, valued)
+        let key = te_flag(args, "--id", if pos.len() > 0 { pos[0].clone() } else { "" })
+        if key.is_empty() { fail crimson_err("usage", "Use: transitions delete <id>") }
+        let ok = delete_transition_preset(root, key.clone())?
+        if !ok { fail crimson_err("not_found", "There is no saved transition preset '$key'.") }
+        return .Ok("Deleted transition preset '$key'.".clone())
+    }
+    if action == "export" {
+        let valued = ["--out", "--file", "--id"]
+        let pos = te_positionals(args, start, valued)
+        let file = te_flag(args, "--out", te_flag(args, "--file", ""))
+        let keys: Vec<str> = []
+        if te_has(args, "--id") { keys.push(te_flag(args, "--id", "")) }
+        for t in pos {
+            if file.is_empty() && (t.ends_with(".json") || t.contains("/") || t.contains("\\")) { file = t.clone() } else { keys.push(t.clone()) }
+        }
+        if file.is_empty() { fail crimson_err("usage", "Use: transitions export <file.json> [id ...]") }
+        let path = export_transition_presets(root, file, keys)?
+        return .Ok(path)
+    }
+    if action == "import" {
+        let valued = ["--file", "--in"]
+        let pos = te_positionals(args, start, valued)
+        let file = te_flag(args, "--file", te_flag(args, "--in", if pos.len() > 0 { pos[0].clone() } else { "" }))
+        if file.is_empty() { fail crimson_err("usage", "Use: transitions import <file.json>") }
+        let saved = import_transition_presets(root, file)?
+        return .Ok(std.json.encode(saved))
+    }
+    if action == "apply" || action == "preview" {
+        let valued = ["--project", "--preset", "--id", "--shot", "--clip", "--out", "--output"]
+        let pos = te_positionals(args, start, valued)
+        let project_ref = te_flag(args, "--project", "")
+        let preset_key = te_flag(args, "--preset", "")
+        let shot_key = te_flag(args, "--shot", te_flag(args, "--clip", ""))
+        for c in pos {
+            if preset_key.is_empty() && find_transition_preset(root, c.clone())? is .Some(_) { preset_key = c.clone(); continue }
+            if project_ref.is_empty() {
+                let tried: Result<(str, str), CrimsonError> = try { .Ok(find_video(root, c.clone())?) } catch { e => .Err(e) }
+                if tried is .Ok(_) { project_ref = c.clone(); continue }
+            }
+            if shot_key.is_empty() { shot_key = c.clone() }
+        }
+        if project_ref.is_empty() { fail crimson_err("usage", "Give the project or timeline id for transitions $action.") }
+        if preset_key.is_empty() { fail crimson_err("usage", "Give the transition preset id or name for transitions $action.") }
+        let (at, pid) = find_video(root, project_ref)?
+        let p = load_project(at.clone(), pid.clone())?
+        let preset = te_or_fail_preset(root, preset_key)?
+        let shot_id = if shot_key.is_empty() {
+            if p.shots.len() == 0 { fail crimson_err("bad_shot", "The timeline has no shots to apply a transition to.") }
+            if p.shots.len() > 1 { p.shots[1].id.clone() } else { p.shots[0].id.clone() }
+        } else {
+            let .Some(s) = te_shot_from_key(p.clone(), shot_key.clone()) else { fail crimson_err("bad_shot", "There is no shot '$shot_key'.") }
+            s
+        }
+        if action == "preview" {
+            let preview = preview_transition(p.clone(), shot_id, preset)
+            let out_file = te_flag(args, "--out", te_flag(args, "--output", ""))
+            if !out_file.is_empty() {
+                let parent = std.path.parent(out_file) ?? ""
+                if !parent.is_empty() { let _ = try std.sys.Fs.make_dir_all(parent) }
+                let raw = te_pretty(std.json.encode(preview.clone()))
+                try { std.sys.Fs.write_atomic(out_file.clone(), std.bytes.of_str(raw))? } catch { e => fail crimson_err("fs_error", "Could not write preview file: $e") }
+                let shown = TransitionPreview { local_preview_path: out_file.clone(), ..preview }
+                return .Ok(std.json.encode(shown))
+            }
+            let path = write_transition_preview_file(root, pid, preview.clone())?
+            let shown = TransitionPreview { local_preview_path: path, ..preview }
+            return .Ok(std.json.encode(shown))
+        }
+        let apply_audio = !te_has(args, "--no-audio")
+        let apply_layers = !te_has(args, "--no-layers") && !te_has(args, "--no-layer")
+        let res = apply_transition_preset_opts(mut p, shot_id, preset, apply_audio, apply_layers)
+        let _ = save_project(at.clone(), move p)?
+        return .Ok(std.json.encode(res))
+    }
+    fail crimson_err("usage", "Transition actions are list, show, save, edit, delete, apply, preview, export and import.")
+}
+
+// ---- MCP tools --------------------------------------------------------------
+
+pub fn text_edit_tool_schemas() -> Vec<str> {
+    [
+        r#"{"name":"crimson_timeline_edit","description":"1.5 tape-style and text edits on a timeline, saved once and undo-safe. Actions: ripple (trim or move a shot/sound/overlay with gap closing, optional snap), roll (move a cut between adjacent shots while keeping total duration and footage limits), slip (change what a clip shows without moving it), cut_text (cut a quote, word passage [from,to], or from_ms/to_ms range from Words, captions or a transcript file; music and captions follow), replace_line (new take file or voice request without touching printed captions; old take kept), jl (J-cut or L-cut audio with crossfade), marker (add/remove/list), crossfade (fades/split crossfade), auto_level (normalize volumes and toggle ducking), and transition (apply or preview a transition preset).","inputSchema":{"type":"object","additionalProperties":false,"required":["project_id","action"],"properties":{"project_id":{"type":"string"},"action":{"enum":["ripple","roll","slip","cut_text","cut-text","replace_line","replace-line","jl","marker","crossfade","auto_level","auto-level","transition","transitions","apply_transition","preview_transition"]},"clip_id":{"type":["string"]},"audio_id":{"type":"string"},"edge":{"enum":["start","end"]},"by_frames":{"type":"integer"},"duration_ms":{"type":"integer"},"position":{"type":"integer"},"to_ms":{"type":"integer"},"at_ms":{"type":"integer"},"from_ms":{"type":"integer"},"cuts":{"type":"integer"},"quotes":{"type":"array","items":{"type":"string"}},"quote":{"type":"string"},"transcript_file":{"type":"string"},"file":{"type":"string"},"path":{"type":"string"},"from_word":{"type":"integer"},"to_word":{"type":"integer"},"prompt":{"type":"string"},"voice":{"type":"string"},"style":{"type":"string"},"fit_slot":{"type":"boolean"},"crossfade_ms":{"type":"integer"},"kind":{"type":"string"},"offset_ms":{"type":"integer"},"lead_ms":{"type":"integer"},"tail_ms":{"type":"integer"},"target":{"type":"integer"},"max_gain":{"type":"integer"},"duck":{"type":"boolean"},"auto_duck":{"type":"boolean"},"name":{"type":"string"},"marker_kind":{"type":"string"},"color":{"type":"string"},"subaction":{"type":"string"},"snap":{"type":"boolean"},"snap_reach_ms":{"type":"integer"},"volume":{"type":"integer"},"shot_id":{"type":"string"},"preset_id":{"type":"string"},"transition_preset":{"type":"object"}}}}"#,
+        r#"{"name":"crimson_transitions","description":"Workspace transition library stored in .transitions.json. Built-in presets cover fade, dissolve, dip to black, wipe left/right, slide up/down, zoom, blur, audio crossfade and mask wipe. Actions: list, show, save, edit, delete, apply, preview, export, import. Presets are immutable snapshots: applying copies timing and data into the project, so editing the library does not change projects already using it. Preview uses the real cut and never calls a provider.","inputSchema":{"type":"object","additionalProperties":false,"required":["action"],"properties":{"action":{"enum":["list","show","save","edit","delete","apply","preview","export","import"]},"id":{"type":"string"},"preset_id":{"type":"string"},"name":{"type":"string"},"kind":{"type":"string"},"duration_ms":{"type":"integer"},"audio_crossfade_ms":{"type":"integer"},"easing":{"type":"string"},"direction":{"type":"string"},"color":{"type":"string"},"data":{"type":"object"},"project_id":{"type":"string"},"project":{"type":"string"},"shot_id":{"type":"string"},"clip_id":{"type":"string"},"file":{"type":"string"},"path":{"type":"string"},"preset":{"type":"object"},"apply_audio":{"type":"boolean"},"apply_layers":{"type":"boolean"}}}}"#,
+    ]
+}
+
+priv fn te_mcp_wrap(result_json: str, p: Project) -> str {
+    "{\"result\":${result_json},\"project\":${std.json.encode(p)},\"timeline\":${std.json.encode(compute_timeline(p))}}"
+}
+
+priv fn te_mcp_preset_args(args: std.json.Value) -> TransitionPreset {
+    if args.get_view("preset") is .Some(v) && v.is_object() {
+        if (try std.json.decode<TransitionPreset>(v.encode())) is .Ok(p) { return p }
+    }
+    TransitionPreset {
+        id: te_json_str(args, "id", te_json_str(args, "preset_id", "")),
+        name: te_json_str(args, "name", ""),
+        kind: te_json_str(args, "kind", "fade"),
+        duration_ms: te_json_u64(args, "duration_ms", 500),
+        audio_crossfade_ms: te_json_u64(args, "audio_crossfade_ms", 0),
+        easing: te_json_str(args, "easing", ""),
+        direction: te_json_str(args, "direction", ""),
+        color: te_json_str(args, "color", ""),
+        data: te_json_value(args, "data"),
+    }
+}
+
+priv fn te_mcp_transitions_run(root: str, args: std.json.Value, action: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    if action == "list" {
+        let all = list_transition_presets(root)?
+        let kind = te_json_str(args, "kind", "")
+        let out: Vec<TransitionPreset> = []
+        for p in all { if kind.is_empty() || p.kind == kind { out.push(p.clone()) } }
+        return std.json.encode(out)
+    }
+    if action == "show" {
+        let key = te_json_str(args, "preset_id", te_json_str(args, "id", te_json_str(args, "name", "")))
+        if key.is_empty() { fail crimson_err("bad_field", "Give preset_id or name.") }
+        let p = te_or_fail_preset(root, key)?
+        return std.json.encode(p)
+    }
+    if action == "save" {
+        let preset = te_mcp_preset_args(args)
+        let saved = save_transition_preset(root, mut preset)?
+        return std.json.encode(saved)
+    }
+    if action == "edit" {
+        let key = te_json_str(args, "preset_id", te_json_str(args, "id", ""))
+        if key.is_empty() { fail crimson_err("bad_field", "Give the preset id to edit.") }
+        let saved = edit_transition_patch(root, key, args)?
+        return std.json.encode(saved)
+    }
+    if action == "delete" {
+        let key = te_json_str(args, "preset_id", te_json_str(args, "id", ""))
+        if key.is_empty() { fail crimson_err("bad_field", "Give the preset id to delete.") }
+        let ok = delete_transition_preset(root, key.clone())?
+        if !ok { fail crimson_err("not_found", "There is no saved transition preset '$key'.") }
+        return "{\"deleted\":${std.json.encode(key)}}"
+    }
+    if action == "export" {
+        let file = te_json_str(args, "file", te_json_str(args, "path", te_json_str(args, "out", "")))
+        if file.is_empty() { fail crimson_err("bad_field", "Give a file to export transition presets to.") }
+        let keys: Vec<str> = []
+        let id = te_json_str(args, "id", te_json_str(args, "preset_id", ""))
+        if !id.is_empty() { keys.push(id) }
+        if args.get_view("presets") is .Some(rows) && rows is .List { items: xs } {
+            for i in 0..xs.len() { if xs[i].as_str() is .Some(s) { keys.push(s.clone()) } }
+        }
+        return export_transition_presets(root, file, keys)?
+    }
+    if action == "import" {
+        let file = te_json_str(args, "file", te_json_str(args, "path", ""))
+        if file.is_empty() { fail crimson_err("bad_field", "Give a file to import transition presets from.") }
+        let saved = import_transition_presets(root, file)?
+        return std.json.encode(saved)
+    }
+    if action == "apply" || action == "preview" {
+        let project_ref = te_json_str(args, "project_id", te_json_str(args, "project", ""))
+        if project_ref.is_empty() { fail crimson_err("bad_field", "Give project_id.") }
+        let (at, pid) = find_video(root, project_ref)?
+        let p = load_project(at.clone(), pid.clone())?
+        let preset: TransitionPreset = TransitionPreset {}
+        let key = te_json_str(args, "preset_id", te_json_str(args, "id", ""))
+        if !key.is_empty() {
+            preset = te_or_fail_preset(root, key)?
+        } else if args.get_view("preset") is .Some(v) {
+            if v.is_object() {
+                let decoded: Result<TransitionPreset, std.json.Bad> = try { .Ok(std.json.decode<TransitionPreset>(v.encode())?) } catch { e => .Err(e) }
+                if decoded is .Ok(found) { preset = found }
+                else {
+                    let n = te_json_str(args, "name", "")
+                    if n.is_empty() { fail crimson_err("bad_field", "Name the preset to apply.") }
+                    preset = te_or_fail_preset(root, n)?
+                }
+            } else if v.as_str() is .Some(s) { preset = te_or_fail_preset(root, s.clone())? }
+            else { fail crimson_err("bad_field", "Give preset_id or a preset object.") }
+        } else {
+            let n = te_json_str(args, "name", "")
+            if n.is_empty() { fail crimson_err("bad_field", "Give preset_id to apply.") }
+            preset = te_or_fail_preset(root, n)?
+        }
+        let shot_key = te_json_str(args, "shot_id", te_json_str(args, "clip_id", ""))
+        let shot_id = if shot_key.is_empty() {
+            if p.shots.is_empty() { fail crimson_err("bad_shot", "The timeline has no shots.") }
+            if p.shots.len() > 1 { p.shots[1].id.clone() } else { p.shots[0].id.clone() }
+        } else {
+            let .Some(s) = te_shot_from_key(p.clone(), shot_key.clone()) else { fail crimson_err("bad_shot", "There is no shot '$shot_key'.") }
+            s
+        }
+        if action == "preview" {
+            let preview = preview_transition(p, shot_id, preset)
+            let path = write_transition_preview_file(root, pid, preview.clone())?
+            let shown = TransitionPreview { local_preview_path: path, ..preview }
+            return std.json.encode(shown)
+        }
+        let apply_audio = te_json_bool(args, "apply_audio", true)
+        let apply_layers = te_json_bool(args, "apply_layers", true)
+        let res = apply_transition_preset_opts(mut p, shot_id, preset, apply_audio, apply_layers)
+        let saved = save_project(at.clone(), move p)?
+        let _ = res
+        let _ = saved
+        return std.json.encode(res)
+    }
+    fail crimson_err("bad_field", "Unknown transition action '$action'.")
+}
+
+priv fn te_mcp_transitions(root: str, args: std.json.Value) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let action = te_json_str(args, "action", "list")
+    te_mcp_transitions_run(root, args, action)?
+}
+
+priv fn te_mcp_quotes(args: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for key in ["quotes", "cut"] {
+        if args.get_view(key) is .Some(v) {
+            if v.as_str() is .Some(s) {
+                if !s.trim().is_empty() { out.push(s.clone()) }
+            } else if v is .List { items: rows } {
+                for i in 0..rows.len() { if rows[i].as_str() is .Some(s) && !s.trim().is_empty() { out.push(s.clone()) } }
+            }
+        }
+    }
+    let single = te_json_str(args, "quote", "")
+    if !single.trim().is_empty() { out.push(single) }
+    out
+}
+
+priv fn te_mcp_edit(root: str, repo_root: str, args: std.json.Value) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let project_ref = te_json_str(args, "project_id", te_json_str(args, "project", ""))
+    if project_ref.is_empty() { fail crimson_err("bad_field", "Give project_id.") }
+    let (at, pid) = find_video(root, project_ref)?
+    let p = load_project(at.clone(), pid)?
+    let action = std.text.lower(te_json_str(args, "action", ""))
+    let fps = at_fps(p.clone())
+    if action == "ripple" {
+        let target = te_json_str(args, "clip_id", te_json_str(args, "audio_id", te_json_str(args, "id", "")))
+        if target.is_empty() { fail crimson_err("bad_field", "Give clip_id or audio_id for ripple.") }
+        let snap = te_json_bool(args, "snap", false)
+        let reach = if snap { ms_to_nearest_frame(te_json_u64(args, "snap_reach_ms", 250), fps) } else { 0u64 }
+        if args.get_view("position").is_some() {
+            let res = ripple_move_shot(mut p, target.clone(), te_json_u64(args, "position", 1))
+            let saved = save_project(at.clone(), move p)?
+            return te_mcp_wrap(std.json.encode(res), saved)
+        }
+        let has_move = args.get_view("to_ms").is_some() || args.get_view("to_frame").is_some() || (action == "ripple" && te_json_str(args, "op", "") == "move")
+        if has_move && find_shot_index(p, target.clone()) is .None {
+            let to_frame = if args.get_view("to_frame").is_some() { te_json_u64(args, "to_frame", 0) }
+                else if args.get_view("to_ms").is_some() { ms_to_nearest_frame(te_json_u64(args, "to_ms", 0), fps) }
+                else {
+                    let by = te_json_i64(args, "by_frames", 0)
+                    let tl = compute_timeline(p)
+                    if find_audio_index(p, target.clone()) is .Some(ix) { te_to_u64(audio_span(p, tl, ix).0.to_i64() + by) }
+                    else if find_layer_index(p, target.clone()) is .Some(ix) { te_to_u64(layer_span(p, tl, ix).0.to_i64() + by) }
+                    else { fail crimson_err("not_found", "There is no clip '$target'.") }
+                }
+            let res = ripple_move_clip(mut p, target.clone(), to_frame, reach)
+            let saved = save_project(at.clone(), move p)?
+            return te_mcp_wrap(std.json.encode(res), saved)
+        }
+        let edge = te_json_str(args, "edge", "end")
+        let delta = te_json_i64(args, "by_frames", 0)
+        if args.get_view("duration_ms").is_some() {
+            let ms = te_json_u64(args, "duration_ms", 0)
+            if ms == 0 { fail crimson_err("bad_edit", "Choose a duration of at least one millisecond.") }
+            let target_frames = ms_to_nearest_frame(ms, fps)
+            let tl = compute_timeline(p)
+            if find_shot_index(p, target.clone()) is .Some(ix) { delta = tl.shots[ix].frames.to_i64() - target_frames.to_i64() }
+            else if find_audio_index(p, target.clone()) is .Some(ix) { delta = audio_span(p, tl, ix).1.to_i64() - target_frames.to_i64() }
+        }
+        let res = if find_shot_index(p, target.clone()) is .Some(_) {
+            if reach > 0 { ripple_trim_shot_snap(mut p, target.clone(), edge, delta, reach) } else { ripple_trim_shot(mut p, target.clone(), edge, delta) }
+        } else {
+            if reach > 0 { ripple_trim_audio_snap(mut p, target.clone(), edge, delta, reach) } else { ripple_trim_audio(mut p, target.clone(), edge, delta) }
+        }
+        let saved = save_project(at.clone(), move p)?
+        return te_mcp_wrap(std.json.encode(res), saved)
+    }
+    if action == "roll" {
+        let left = te_json_str(args, "left_id", te_json_str(args, "boundary_id", te_json_str(args, "clip_id", te_json_str(args, "id", ""))))
+        let right = te_json_str(args, "right_id", "")
+        if left.is_empty() { fail crimson_err("bad_field", "Give clip_id (the shot before the cut) for roll.") }
+        let tl = compute_timeline(p)
+        let .Some(ix) = find_shot_index(p, left.clone()) else { fail crimson_err("bad_shot", "There is no shot '$left'.") }
+        let delta = te_json_i64(args, "by_frames", 0)
+        if args.get_view("boundary_ms").is_some() || args.get_view("at_ms").is_some() {
+            let ms = if args.get_view("boundary_ms").is_some() { te_json_u64(args, "boundary_ms", 0) } else { te_json_u64(args, "at_ms", 0) }
+            delta = ms_to_nearest_frame(ms, fps).to_i64() - tl.shots[ix].end_frame.to_i64()
+        }
+        let snap = te_json_bool(args, "snap", false)
+        let reach = if snap { ms_to_nearest_frame(te_json_u64(args, "snap_reach_ms", 250), fps) } else { 0u64 }
+        let res = if !right.is_empty() { roll_edit_between(mut p, left.clone(), right.clone(), delta) }
+            else if reach > 0 { roll_edit_snap(mut p, left.clone(), delta, reach) }
+            else { roll_edit(mut p, left.clone(), delta) }
+        let saved = save_project(at.clone(), move p)?
+        return te_mcp_wrap(std.json.encode(res), saved)
+    }
+    if action == "slip" {
+        let target = te_json_str(args, "clip_id", te_json_str(args, "audio_id", te_json_str(args, "id", "")))
+        if target.is_empty() { fail crimson_err("bad_field", "Give clip_id for slip.") }
+        let by = te_json_i64(args, "by_frames", 0)
+        if args.get_view("by_ms").is_some() {
+            let ms = te_json_i64(args, "by_ms", 0)
+            by = if ms >= 0 { ms_to_nearest_frame(ms.to_u64(), fps).to_i64() } else { -(ms_to_nearest_frame((-ms).to_u64(), fps).to_i64()) }
+        }
+        let res = slip_edit(mut p, target.clone(), by)
+        let saved = save_project(at.clone(), move p)?
+        return te_mcp_wrap(std.json.encode(res), saved)
+    }
+    if action == "cut_text" || action == "cut-text" {
+        let quotes = te_mcp_quotes(args)
+        let opts = TextCutOptions {
+            quotes: [],
+            transcript_file: te_json_str(args, "transcript_file", te_json_str(args, "transcript", te_json_str(args, "transcript_path", te_json_str(args, "file", "")))),
+            language: te_json_str(args, "language", ""),
+            from_ms: if args.get_view("from_ms").is_some() { .Some(te_json_u64(args, "from_ms", 0)) } else { .None },
+            to_ms: if args.get_view("to_ms").is_some() { .Some(te_json_u64(args, "to_ms", 0)) } else { .None },
+            from_word: if args.get_view("from_word").is_some() { .Some(te_json_u64(args, "from_word", 0)) } else { .None },
+            to_word: if args.get_view("to_word").is_some() { .Some(te_json_u64(args, "to_word", 0)) } else { .None },
+        }
+        let res = cut_by_text(at.clone(), root.clone(), mut p, quotes, opts)?
+        let saved = save_project(at.clone(), move p)?
+        return te_mcp_wrap(std.json.encode(res), saved)
+    }
+    if action == "replace_line" || action == "replace-line" {
+        let target = te_json_str(args, "audio_id", te_json_str(args, "clip_id", te_json_str(args, "id", "")))
+        if target.is_empty() { fail crimson_err("bad_field", "Give audio_id for replace_line.") }
+        let opts = ReplaceLineOptions {
+            path: te_json_str(args, "path", te_json_str(args, "file", te_json_str(args, "new_path", te_json_str(args, "audio_path", "")))),
+            prompt: te_json_str(args, "prompt", ""),
+            voice: te_json_str(args, "voice", ""),
+            style: te_json_str(args, "style", ""),
+            source_ms: te_json_u64(args, "source_ms", 0),
+            duration_ms: te_json_u64(args, "duration_ms", 0),
+            fit_slot: if args.get_view("fit_slot").is_some() { te_json_bool(args, "fit_slot", true) } else { te_json_bool(args, "fit", true) },
+            crossfade_ms: te_json_u64(args, "crossfade_ms", 0),
+            volume: if args.get_view("volume").is_some() { .Some(te_json_u64(args, "volume", 100)) } else { .None },
+        }
+        let res = replace_spoken_line(mut p, target.clone(), opts)?
+        let saved = save_project(at.clone(), move p)?
+        return te_mcp_wrap(std.json.encode(res), saved)
+    }
+    if action == "jl" {
+        let target = te_json_str(args, "audio_id", te_json_str(args, "clip_id", te_json_str(args, "id", "")))
+        if target.is_empty() { fail crimson_err("bad_field", "Give audio_id for jl.") }
+        let kind = std.text.lower(te_json_str(args, "kind", "j"))
+        let tl = compute_timeline(p)
+        let .Some(aix) = find_audio_index(p, target.clone()) else { fail crimson_err("not_found", "There is no sound clip '$target'.") }
+        let (astart, alen) = audio_span(p, tl, aix)
+        let at_ms = if args.get_view("cut_ms").is_some() { te_json_u64(args, "cut_ms", 0) } else if args.get_view("at_ms").is_some() { te_json_u64(args, "at_ms", 0) } else {
+            let inferred: Option<u64> = .None
+            for t in tl.shots { if t.start_ms > astart { if inferred is .None || t.start_ms < (inferred ?? t.start_ms) { inferred = .Some(t.start_ms) } } }
+            inferred ?? frames_to_ms(astart + alen, fps)
+        }
+        if te_json_bool(args, "snap", false) { if snap_to_markers(p, at_ms, te_json_u64(args, "snap_reach_ms", 250)) is .Some(s) { at_ms = s } }
+        let xf = te_json_u64(args, "crossfade_ms", 0)
+        let offset = if kind == "j" { te_json_u64(args, "lead_ms", te_json_u64(args, "offset_ms", 0)) } else { te_json_u64(args, "tail_ms", te_json_u64(args, "offset_ms", 0)) }
+        let res = if kind == "j" { j_cut(mut p, target.clone(), at_ms, offset, xf) } else { l_cut(mut p, target.clone(), at_ms, offset, xf) }
+        if args.get_view("volume").is_some() { let _ = set_audio_volume(mut p, target.clone(), te_json_u64(args, "volume", 100)) }
+        let saved = save_project(at.clone(), move p)?
+        return te_mcp_wrap(std.json.encode(res), saved)
+    }
+    if action == "marker" || action == "markers" || action == "add_marker" || action == "remove_marker" || action == "list_markers" {
+        if action == "markers" || action == "list_markers" {
+            return std.json.encode(list_markers(p))
+        }
+        if action == "remove_marker" {
+            let key = te_json_str(args, "id", te_json_str(args, "name", ""))
+            let ok = if !key.is_empty() { remove_marker(mut p, key.clone()) } else if args.get_view("at_ms").is_some() { remove_marker_at(mut p, te_json_u64(args, "at_ms", 0)) } else { false }
+            let saved = save_project(at.clone(), move p)?
+            return te_mcp_wrap("{\"removed\":${ok}}", saved)
+        }
+        let op = std.text.lower(te_json_str(args, "subaction", te_json_str(args, "op", "")))
+        if op == "list" { return std.json.encode(list_markers(p)) }
+        if op == "remove" || op == "delete" {
+            let key = te_json_str(args, "id", te_json_str(args, "name", ""))
+            let at_opt: Option<u64> = if args.get_view("at_ms").is_some() { .Some(te_json_u64(args, "at_ms", 0)) } else { .None }
+            let ok = if !key.is_empty() { remove_marker(mut p, key.clone()) } else if at_opt is .Some(ms) { remove_marker_at(mut p, ms) } else { false }
+            let saved = save_project(at.clone(), move p)?
+            return te_mcp_wrap("{\"removed\":${ok}}", saved)
+        }
+        let name = te_json_str(args, "name", "")
+        let at_ms = if args.get_view("at_ms").is_some() { te_json_u64(args, "at_ms", 0) } else { te_json_u64(args, "at", 0) }
+        if op.is_empty() && args.get_view("at_ms").is_none() && args.get_view("at").is_none() && name.is_empty() && args.get_view("color").is_none() {
+            return std.json.encode(list_markers(p))
+        }
+        let m = add_marker(mut p, at_ms, name, te_json_str(args, "marker_kind", te_json_str(args, "kind", "marker")), te_json_str(args, "color", ""))
+        let saved = save_project(at.clone(), move p)?
+        return te_mcp_wrap(std.json.encode(m), saved)
+    }
+    if action == "crossfade" {
+        let target = te_json_str(args, "audio_id", te_json_str(args, "audio_a", te_json_str(args, "clip_id", te_json_str(args, "id", ""))))
+        if target.is_empty() { fail crimson_err("bad_field", "Give audio_id for crossfade.") }
+        let other = te_json_str(args, "other_id", te_json_str(args, "audio_b", te_json_str(args, "second_id", te_json_str(args, "to_audio", ""))))
+        let ms = te_json_u64(args, "crossfade_ms", te_json_u64(args, "ms", 300))
+        let ok = false
+        if !other.is_empty() { ok = crossfade_audio(mut p, target.clone(), other.clone(), ms) }
+        else if args.get_view("at_ms").is_some() {
+            let at = te_json_u64(args, "at_ms", 0)
+            if te_json_bool(args, "snap", false) { if snap_to_markers(p, at, te_json_u64(args, "snap_reach_ms", 250)) is .Some(s) { at = s } }
+            if crossfade_split_audio(mut p, target.clone(), at, ms, te_json_bool(args, "overlap", false)) is .Some(_) { ok = true }
+        } else {
+            let fin: Option<u64> = if args.get_view("fade_in_ms").is_some() { .Some(te_json_u64(args, "fade_in_ms", ms)) } else { .Some(ms) }
+            let fout: Option<u64> = if args.get_view("fade_out_ms").is_some() { .Some(te_json_u64(args, "fade_out_ms", ms)) } else { .Some(ms) }
+            ok = set_audio_fade(mut p, target.clone(), fin, fout)
+        }
+        if !ok { fail crimson_err("not_found", "Crossfade could not find the sound clip or cut point.") }
+        if args.get_view("volume").is_some() { let _ = set_audio_volume(mut p, target.clone(), te_json_u64(args, "volume", 100)) }
+        let saved = save_project(at.clone(), move p)?
+        return te_mcp_wrap("{\"ok\":true,\"crossfade_ms\":${ms}}", saved)
+    }
+    if action == "auto_level" || action == "auto-level" {
+        let target = te_json_str(args, "audio_id", te_json_str(args, "clip_id", te_json_str(args, "id", "")))
+        let goal = te_json_u64(args, "target", 100)
+        let cap = te_json_u64(args, "max_gain", 40)
+        let changed = if target.is_empty() { auto_level(mut p, goal, cap) } else { if auto_level_clip(mut p, target.clone(), goal, cap) { 1u64 } else { 0u64 } }
+        let ducked: u64 = 0
+        if args.get_view("duck").is_some() { ducked = set_auto_duck(mut p, target.clone(), te_json_bool(args, "duck", true)) }
+        else if args.get_view("auto_duck").is_some() { ducked = set_auto_duck(mut p, target.clone(), te_json_bool(args, "auto_duck", true)) }
+        let saved = save_project(at.clone(), move p)?
+        return te_mcp_wrap("{\"changed\":${changed},\"ducked\":${ducked},\"target\":${goal},\"max_gain\":${cap}}", saved)
+    }
+    if action == "transition" || action == "transitions" || action == "apply_transition" || action == "preview_transition" || action == "transition_apply" || action == "transition_preview" {
+        let sub = if action == "apply_transition" || action == "transition_apply" { "apply".clone() } else if action == "preview_transition" || action == "transition_preview" { "preview".clone() } else { std.text.lower(te_json_str(args, "subaction", te_json_str(args, "op", "apply"))) }
+        return te_mcp_transitions_run(root, args, sub)?
+    }
+    fail crimson_err("bad_field", "Unknown timeline edit action. Use ripple, roll, slip, cut_text, replace_line, jl, marker, crossfade, auto_level or transition.")
+}
+
+pub fn text_edit_mcp(root: str, repo_root: str, tool: str, args: std.json.Value) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    if tool == "crimson_transitions" {
+        return .Some(te_mcp_transitions(root, args)?)
+    }
+    if tool == "crimson_timeline_edit" || tool == "crimson_text_edit" {
+        return .Some(te_mcp_edit(root, repo_root, args)?)
+    }
+    if tool == "crimson_edit_timeline" {
+        let action = std.text.lower(te_json_str(args, "action", ""))
+        if "ripple roll slip cut_text cut-text replace_line replace-line jl marker markers crossfade auto_level auto-level transition transitions apply_transition preview_transition".split(" ").contains(action) {
+            return .Some(te_mcp_edit(root, repo_root, args)?)
+        }
+    }
+    .None
+}

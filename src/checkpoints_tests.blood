@@ -1,0 +1,427 @@
+namespace dxd_crimson
+
+priv fn checkpoint_fixture(root: str) -> Project needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    let p = create_project(root, "reel", "Reel", "", "16:9", 24, "", "", false)?
+    p.shots = [
+        Shot { id: "shot-01", name: "Opening", kind: "title_card", duration_ms: 2000, prompt: "A harbor", headline: "Harbor", cast: ["Rosa"], dialogue: "Rosa: Hello.", beat_id: "beat-1", approved: false },
+        Shot { id: "shot-02", name: "Second", kind: "title_card", duration_ms: 3000, prompt: "A lamp", headline: "Light", approved: true },
+    ]
+    p.cast = [CastMember { name: "Rosa", kind: "person", look: "Older keeper" }]
+    let layer = std.json.Value.parse(r#"{"id":"layer-01","type":"text","text":"Title","start_ms":0,"duration_ms":1500}"#) ?? .Null
+    p.layers = [move layer]
+    p.audio_clips = [AudioClip { id: "audio-01", track: "music", name: "Score", start_ms: 0, duration_ms: 1000 }]
+    p.story.beats = [Beat { id: "beat-1", scene_id: "scene-1", title: "Opening", purpose: "Set mood", lines: [DialogueLine { id: "line-1", beat_id: "beat-1", speaker: "Rosa", text: "Hello." }] }]
+    save_project(root, move p)?
+}
+
+priv fn cp_cli(root: str, args: [str]) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let result = checkpoints_cli(root, ".", args)?
+    match result {
+        .Ok(text) => text,
+        .Err(e) => fail e,
+    }
+}
+
+test "checkpoints save list show replace delete and reload" {
+    provide { std.sys.Host } {
+        let scratch = "${temp_dir()}/crimson-checkpoint-basic-${std.sys.Process.pid()}-${now_ms()}"
+        std.sys.Fs.create_dir(scratch)?
+        defer { let _ = try std.sys.Fs.remove_tree(scratch) }
+        let root = "$scratch/Crimson"
+        let p = checkpoint_fixture(root)?
+        assert p.shots.len() == 2
+
+        let saved = save_checkpoint(root, "reel", "Rough cut", "first pass")?
+        assert saved.name == "Rough cut" && saved.shots == 2 && saved.note == "first pass"
+        assert !saved.revision.is_empty() && saved.created_ms > 0 && saved.id.starts_with("cp-")
+        let path = checkpoint_path(root, "reel", "Rough cut")?
+        assert std.sys.Fs.exists(path)?
+        assert path.ends_with("/checkpoints/t1-rough-cut.json")
+
+        let loaded = load_project(root, "reel")?
+        assert loaded.checkpoints.len() == 1 && loaded.checkpoints[0].id == saved.id && loaded.checkpoints[0].revision == saved.revision
+        let listed = list_checkpoints(root, "reel")
+        assert listed.len() == 1 && listed[0].name == "Rough cut" && listed[0].id == saved.id
+
+        // Snapshot reloads on its own and reading it never rewrites the project.
+        let before = std.sys.Fs.read_text(project_json_path(root, "reel")?)?
+        let file = load_checkpoint(root, "reel", "Rough cut")?
+        assert file.timeline_id == "reel" && file.schema == 1 && file.project.shots.len() == 2
+        assert file.project.shots[0].prompt == "A harbor" && file.project.cast[0].name == "Rosa"
+        assert file.project.shots[1].name == "Second" && file.project.layers.len() == 1
+        assert std.sys.Fs.read_text(project_json_path(root, "reel")?)? == before
+
+        // Saving the same name again replaces the snapshot and keeps its ID.
+        let cur = load_project(root, "reel")?
+        cur.shots[0].prompt = "Changed"
+        let _ = save_project(root, move cur)?
+        let replaced = save_checkpoint(root, "reel", "Rough cut", "updated")?
+        assert replaced.id == saved.id && replaced.note == "updated" && replaced.revision != saved.revision
+        assert load_checkpoint(root, "reel", "Rough cut")?.project.shots[0].prompt == "Changed"
+        let listed2 = list_checkpoints(root, "reel")
+        assert listed2.len() == 1 && listed2[0].id == saved.id && listed2[0].note == "updated"
+
+        // Another name that folds to the same safe filename is refused.
+        let .Err(conflict) = (try save_checkpoint(root, "reel", "rough  cut", "")) else { assert false; return }
+        assert conflict.code == "checkpoint_name_conflict"
+
+        let second = save_checkpoint(root, "reel", "Second look", "two")?
+        assert second.id != saved.id && list_checkpoints(root, "reel").len() == 2
+
+        let removed = delete_checkpoint(root, "reel", "Rough cut")?
+        assert removed.name == "Rough cut" && removed.id == saved.id && !(std.sys.Fs.exists(path)?)
+        let after = list_checkpoints(root, "reel")
+        assert after.len() == 1 && after[0].name == "Second look"
+        let .Err(missing) = (try load_checkpoint(root, "reel", "Rough cut")) else { assert false; return }
+        assert missing.code == "checkpoint_not_found"
+        let .Err(missing_del) = (try delete_checkpoint(root, "reel", "Rough cut")) else { assert false; return }
+        assert missing_del.code == "checkpoint_not_found"
+    }
+}
+
+test "checkpoints reject unsafe names, corrupt files and excess snapshots" {
+    provide { std.sys.Host } {
+        let scratch = "${temp_dir()}/crimson-checkpoint-safety-${std.sys.Process.pid()}-${now_ms()}"
+        std.sys.Fs.create_dir(scratch)?
+        defer { let _ = try std.sys.Fs.remove_tree(scratch) }
+        let root = "$scratch/Crimson"
+        let _ = checkpoint_fixture(root)?
+
+        for bad in ["", "   ", "../escape", "a/b", "a\\b", "..", "!!!", "x..y"] {
+            let .Err(e) = (try save_checkpoint(root, "reel", bad, "")) else { assert false; return }
+            assert e.code == "invalid_name"
+        }
+
+        let meta = save_checkpoint(root, "reel", "Good cut", "keep")?
+        let path = checkpoint_path(root, "reel", "Good cut")?
+        let good = load_checkpoint(root, "reel", "Good cut")?
+        let wrong = good.clone()
+        wrong.timeline_id = "reel~2"
+        std.sys.write_text(path, std.json.encode(wrong))?
+        let .Err(mismatch) = (try load_checkpoint(root, "reel", "Good cut")) else { assert false; return }
+        assert mismatch.code == "checkpoint_timeline_mismatch"
+        std.sys.write_text(path, "{broken json")?
+        let .Err(broken) = (try load_checkpoint(root, "reel", "Good cut")) else { assert false; return }
+        assert broken.code == "checkpoint_corrupt" && broken.message.contains("Good cut")
+        let .Err(cmp) = (try compare_checkpoints(root, "reel", "Good cut", "current")) else { assert false; return }
+        assert cmp.code == "checkpoint_corrupt"
+        let .Err(rest) = (try restore_checkpoint(root, "reel", "Good cut", [])) else { assert false; return }
+        assert rest.code == "checkpoint_corrupt"
+        std.sys.Fs.remove(path)?
+        let .Err(absent) = (try load_checkpoint(root, "reel", "Good cut")) else { assert false; return }
+        assert absent.code == "checkpoint_missing"
+        let _ = delete_checkpoint(root, "reel", "Good cut")?
+        assert meta.id != ""
+
+        // One hundred snapshots are the cap; replacing an existing one still works.
+        let full_root = "$scratch/Full"
+        let p = create_project(full_root, "reel", "Full", "", "16:9", 24, "", "", false)?
+        let dir = checkpoints_dir(full_root, "reel")?
+        std.sys.Fs.make_dir_all(dir)?
+        for i in 0..MAX_CHECKPOINTS {
+            let name = "Cut $i"
+            std.sys.write_text("$dir/t1-cut-$i.json", "{}")?
+            p.checkpoints.push(CheckpointRef { id: "cp-fake-$i", name, revision: "old", shots: 0 })
+        }
+        let _ = save_project(full_root, move p)?
+        let .Err(limit) = (try save_checkpoint(full_root, "reel", "One more", "")) else { assert false; return }
+        assert limit.code == "checkpoint_limit"
+        let overwrite = save_checkpoint(full_root, "reel", "Cut 0", "replaced")?
+        assert overwrite.id == "cp-fake-0" && overwrite.note == "replaced"
+        assert list_checkpoints(full_root, "reel").len() == MAX_CHECKPOINTS
+        let .Err(limit2) = (try save_checkpoint(full_root, "reel", "One more", "")) else { assert false; return }
+        assert limit2.code == "checkpoint_limit"
+    }
+}
+
+test "checkpoint compare reports shots cast prompt layer audio story format rules and shaders" {
+    provide { std.sys.Host } {
+        let scratch = "${temp_dir()}/crimson-checkpoint-compare-${std.sys.Process.pid()}-${now_ms()}"
+        std.sys.Fs.create_dir(scratch)?
+        defer { let _ = try std.sys.Fs.remove_tree(scratch) }
+        let root = "$scratch/Crimson"
+        let _ = checkpoint_fixture(root)?
+        let base = save_checkpoint(root, "reel", "Base", "")?
+
+        let p = load_project(root, "reel")?
+        p.shots[0].duration_ms = 4500
+        p.shots[0].prompt = "New prompt"
+        p.shots[0].cast = ["Rosa", "Tom"]
+        p.shots[0].dialogue = "Rosa: Goodbye."
+        p.shots[0].beat_id = "beat-2"
+        p.shots[0].approved = true
+        p.shots.push(Shot { id: "shot-03", name: "Added", kind: "title_card", duration_ms: 1000 })
+        p.layers[0] = std.json.Value.parse(r#"{"id":"layer-01","type":"text","text":"Changed","start_ms":0,"duration_ms":1500}"#) ?? .Null
+        p.layers.push(std.json.Value.parse(r#"{"id":"layer-02","type":"shape","start_ms":100,"duration_ms":500}"#) ?? .Null)
+        p.audio_clips[0].volume = 50
+        p.audio_clips.push(AudioClip { id: "audio-02", track: "voice", name: "Line", duration_ms: 800 })
+        p.story.beats[0].purpose = "Changed purpose"
+        p.story.beats[0].lines[0].text = "Goodbye."
+        p.story.beats.push(Beat { id: "beat-2", scene_id: "scene-1", title: "Second" })
+        p.format.width = 1080
+        p.format.height = 1920
+        p.format.aspect = "9:16"
+        p.rules.push(CreativeRule { id: "rule-1", text: "Keep warm light." })
+        p.shaders.push(ShaderRevision { id: "shader-1", name: "Lamp" })
+        let _ = save_project(root, move p)?
+
+        let report = compare_checkpoints(root, "reel", "Base", "current")?
+        assert report.changed && !report.identical && report.a == "Base" && report.b == "current"
+        assert report.a_revision == base.revision && !report.b_revision.is_empty()
+        assert report.shots_added == ["shot-03"]
+        assert report.shots_changed.len() == 1 && report.shots_changed[0].id == "shot-01"
+        let sd = report.shots_changed[0].clone()
+        assert sd.fields.any(|f| f.field == "duration_ms" && f.before == "2000" && f.after == "4500")
+        assert sd.fields.any(|f| f.field == "prompt" && f.before == "\"A harbor\"" && f.after == "\"New prompt\"")
+        assert sd.fields.any(|f| f.field == "cast" && f.before != f.after)
+        assert sd.fields.any(|f| f.field == "dialogue" && f.before == "\"Rosa: Hello.\"" && f.after == "\"Rosa: Goodbye.\"")
+        assert sd.fields.any(|f| f.field == "beat_id" && f.before == "\"beat-1\"" && f.after == "\"beat-2\"")
+        assert sd.fields.any(|f| f.field == "approved" && f.before == "false" && f.after == "true")
+        assert report.layers_added == ["layer-02"] && report.layers_changed.len() == 1 && report.layers_changed[0].id == "layer-01"
+        assert report.layers_changed[0].fields.any(|f| f.field == "text" && f.before == "\"Title\"" && f.after == "\"Changed\"")
+        assert report.audio_added == ["audio-02"] && report.audio_changed.len() == 1 && report.audio_changed[0].id == "audio-01"
+        assert report.audio_changed[0].fields.any(|f| f.field == "volume" && f.before == "100" && f.after == "50")
+        assert report.beats_added == ["beat-2"] && report.beats_changed.len() == 1 && report.beats_changed[0].id == "beat-1"
+        assert report.beats_changed[0].fields.any(|f| f.field == "purpose" && f.before == "\"Set mood\"" && f.after == "\"Changed purpose\"")
+        assert report.lines_changed.len() == 1 && report.lines_changed[0].id == "beat-1/line-1"
+        assert report.lines_changed[0].fields.any(|f| f.field == "text" && f.before == "\"Hello.\"" && f.after == "\"Goodbye.\"")
+        assert report.fields.any(|f| f.field == "duration_ms")
+        assert report.fields.any(|f| f.field == "format")
+        assert report.fields.any(|f| f.field == "rules")
+        assert report.fields.any(|f| f.field == "shaders")
+        assert report.summary.contains("Shot shot-01 prompt") && report.summary.contains("duration_ms")
+
+        let after = save_checkpoint(root, "reel", "After", "all changes")?
+        let two = compare_checkpoints(root, "reel", "Base", "After")?
+        assert two.changed && two.b == "After" && two.shots_added == ["shot-03"] && two.b_revision == after.revision
+        let same = compare_checkpoints(root, "reel", "After", "current")?
+        assert !same.changed && same.identical && same.a_revision == same.b_revision
+        assert same.summary.contains("No differences")
+    }
+}
+
+test "checkpoint restore replaces the whole cut or only selected shots in place" {
+    provide { std.sys.Host } {
+        let scratch = "${temp_dir()}/crimson-checkpoint-restore-${std.sys.Process.pid()}-${now_ms()}"
+        std.sys.Fs.create_dir(scratch)?
+        defer { let _ = try std.sys.Fs.remove_tree(scratch) }
+        let root = "$scratch/Crimson"
+        let _ = checkpoint_fixture(root)?
+        let base = save_checkpoint(root, "reel", "Base", "")?
+        let base_path = checkpoint_path(root, "reel", "Base")?
+        let base_text = std.sys.Fs.read_text(base_path)?
+
+        let p = load_project(root, "reel")?
+        p.shots[0].prompt = "Edited one"
+        p.shots[0].duration_ms = 6000
+        p.shots[1].prompt = "Edited two"
+        p.shots[1].duration_ms = 5000
+        p.layers[0] = std.json.Value.parse(r#"{"id":"layer-01","type":"text","text":"Edited layer","start_ms":0,"duration_ms":1500}"#) ?? .Null
+        p.audio_clips[0].volume = 40
+        let _ = save_project(root, move p)?
+
+        let selected = restore_checkpoint(root, "reel", "Base", ["shot-01"])?
+        assert selected.mode == "shots" && selected.restored_shots == ["shot-01"] && selected.changed
+        assert selected.checkpoint == "Base" && selected.checkpoint_id == base.id
+        assert selected.diff.shots_changed.len() == 1 && selected.diff.shots_changed[0].id == "shot-01"
+        let after = load_project(root, "reel")?
+        assert after.shots.map(|s| s.id.clone()) == ["shot-01", "shot-02"]
+        assert after.shots[0].prompt == "A harbor" && after.shots[0].duration_ms == 2000
+        // Every current edit outside the selected shot stays.
+        assert after.shots[1].prompt == "Edited two" && after.shots[1].duration_ms == 5000
+        assert after.layers[0].encode().contains("Edited layer")
+        assert after.audio_clips[0].volume == 40
+        assert after.checkpoints.len() == 1 && after.checkpoints[0].id == base.id
+        assert std.sys.Fs.read_text(base_path)? == base_text
+
+        // An unknown shot is refused without touching the project.
+        let before_bad = std.sys.Fs.read_text(project_json_path(root, "reel")?)?
+        let .Err(no_shot) = (try restore_checkpoint(root, "reel", "Base", ["nope"])) else { assert false; return }
+        assert no_shot.code == "shot_not_found"
+        assert std.sys.Fs.read_text(project_json_path(root, "reel")?)? == before_bad
+
+        // Full restore brings back the whole snapshot but keeps the checkpoint index.
+        let cur = load_project(root, "reel")?
+        cur.shots[1].prompt = "Edited again"
+        cur.layers.push(std.json.Value.parse(r#"{"id":"layer-02","type":"shape"}"#) ?? .Null)
+        let _ = save_project(root, move cur)?
+        let whole = restore_checkpoint(root, "reel", "Base", [])?
+        assert whole.mode == "full" && whole.changed && whole.restored_shots == ["shot-01", "shot-02"]
+        let live = load_project(root, "reel")?
+        assert live.shots[1].prompt == "A lamp" && live.shots[1].duration_ms == 3000
+        assert live.layers.len() == 1 && live.layers[0].encode().contains("Title")
+        assert live.audio_clips[0].volume == 100
+        assert live.checkpoints.len() == 1 && live.checkpoints[0].id == base.id
+        assert std.sys.Fs.read_text(base_path)? == base_text
+        let still = compare_checkpoints(root, "reel", "Base", "current")?
+        assert !still.changed && still.identical
+    }
+}
+
+test "checkpoints travel with a moved .crimson package and stay safe" {
+    provide { std.sys.Host } {
+        let scratch = "${temp_dir()}/crimson-checkpoint-package-${std.sys.Process.pid()}-${now_ms()}"
+        std.sys.Fs.create_dir(scratch)?
+        defer { let _ = try std.sys.Fs.remove_tree(scratch) }
+        let root = "$scratch/Harbor.crimson"
+        std.sys.Fs.create_dir(root)?
+        let home = project_dir(root, "tour")?
+        ensure_project_dirs(root, "tour")?
+        std.sys.write_text("$home/assets/logo.png", "logo")?
+        std.sys.write_text("$home/assets/music.wav", "wav")?
+        let p = Project {
+            id: "tour", name: "Harbor",
+            shots: [Shot { id: "shot-01", name: "Logo", kind: "title_card", image_path: "$home/assets/logo.png", duration_ms: 2000 }],
+            audio_clips: [AudioClip { id: "audio-01", track: "music", path: "$home/assets/music.wav", duration_ms: 1000 }],
+        }
+        let _ = save_project(root, move p)?
+        let cp = save_checkpoint(root, "tour", "Portable cut", "moved")?
+        let raw_path = checkpoint_path(root, "tour", "Portable cut")?
+        let raw = std.json.decode<CheckpointFile>(std.sys.Fs.read_text(raw_path)?)?
+        assert raw.project.shots[0].image_path == "assets/logo.png"
+        assert raw.project.audio_clips[0].path == "assets/music.wav"
+        assert raw.timeline_id == "tour" && raw.checkpoint.id == cp.id
+
+        let moved = "$scratch/Moved Harbor.crimson"
+        std.sys.Fs.rename(root, moved)?
+        let there = project_dir(moved, "tour")?
+        let loaded = load_checkpoint(moved, "tour", "Portable cut")?
+        assert loaded.project.shots[0].image_path == "$there/assets/logo.png"
+        assert loaded.project.audio_clips[0].path == "$there/assets/music.wav"
+        assert std.sys.Fs.read_text(loaded.project.shots[0].image_path)? == "logo"
+        assert list_checkpoints(moved, "tour").len() == 1
+        let same = compare_checkpoints(moved, "tour", "Portable cut", "current")?
+        assert !same.changed && same.identical && same.a_revision == same.b_revision
+
+        let cur = load_project(moved, "tour")?
+        cur.shots[0].duration_ms = 4000
+        let _ = save_project(moved, move cur)?
+        let restored = restore_checkpoint(moved, "tour", "Portable cut", [])?
+        assert restored.changed
+        let after = load_project(moved, "tour")?
+        assert after.shots[0].duration_ms == 2000 && after.shots[0].image_path == "$there/assets/logo.png"
+
+        // Legacy workspace snapshots keep their absolute paths.
+        let ws = "$scratch/Workspace"
+        std.sys.Fs.make_dir_all(ws)?
+        let q = create_project(ws, "legacy", "Legacy", "", "16:9", 24, "", "", false)?
+        q.shots = [Shot { id: "shot-01", name: "Clip", kind: "media", video_path: "/external/clip.mp4" }]
+        let _ = save_project(ws, move q)?
+        let _ = save_checkpoint(ws, "legacy", "Legacy cut", "")?
+        let raw_ws = std.json.decode<CheckpointFile>(std.sys.Fs.read_text(checkpoint_path(ws, "legacy", "Legacy cut")?)?)?
+        assert raw_ws.project.shots[0].video_path == "/external/clip.mp4"
+        assert load_checkpoint(ws, "legacy", "Legacy cut")?.project.shots[0].video_path == "/external/clip.mp4"
+    }
+}
+
+test "checkpoints are isolated per timeline and safe after rename and delete" {
+    provide { std.sys.Host } {
+        let scratch = "${temp_dir()}/crimson-checkpoint-timeline-${std.sys.Process.pid()}-${now_ms()}"
+        std.sys.Fs.create_dir(scratch)?
+        defer { let _ = try std.sys.Fs.remove_tree(scratch) }
+        let root = "$scratch/Crimson"
+        let _ = checkpoint_fixture(root)?
+        let main = save_checkpoint(root, "reel", "Main cut", "main")?
+        let copy = add_timeline(root, load_project(root, "reel")?, true, "Short")?
+        assert copy.id == "reel~2"
+        // A copied timeline inherits the index but not the files.
+        assert list_checkpoints(root, copy.id).is_empty()
+        let short = save_checkpoint(root, copy.id, "Main cut", "short")?
+        assert short.id != main.id
+        let main_path = checkpoint_path(root, "reel", "Main cut")?
+        let short_path = checkpoint_path(root, copy.id, "Main cut")?
+        assert main_path != short_path && main_path.ends_with("/t1-main-cut.json") && short_path.ends_with("/t2-main-cut.json")
+        assert list_checkpoints(root, "reel").len() == 1 && list_checkpoints(root, copy.id).len() == 1
+        assert load_checkpoint(root, "reel", "Main cut")?.timeline_id == "reel"
+        assert load_checkpoint(root, copy.id, "Main cut")?.timeline_id == "reel~2"
+
+        // A new snapshot on the second timeline never changes the first timeline's.
+        let p = load_project(root, copy.id)?
+        p.shots[0].prompt = "Short only"
+        let _ = save_project(root, move p)?
+        let updated = save_checkpoint(root, copy.id, "Main cut", "v2")?
+        assert updated.id == short.id
+        assert load_checkpoint(root, copy.id, "Main cut")?.project.shots[0].prompt == "Short only"
+        assert load_checkpoint(root, "reel", "Main cut")?.project.shots[0].prompt == "A harbor"
+        assert compare_checkpoints(root, "reel", "Main cut", "current")?.identical
+
+        // Renaming a timeline keeps its id and checkpoints.
+        let first = load_project(root, "reel")?
+        first.timeline = "Feature"
+        let _ = save_project(root, move first)?
+        assert list_checkpoints(root, "reel").len() == 1
+        assert load_checkpoint(root, "reel", "Main cut")?.checkpoint.name == "Main cut"
+
+        // Deleting another timeline leaves this one untouched.
+        delete_timeline(root, copy.id)?
+        assert list_checkpoints(root, "reel").len() == 1
+        assert (try load_project(root, copy.id)).is_err()
+        let .Err(gone) = (try save_checkpoint(root, copy.id, "After delete", "")) else { assert false; return }
+        assert gone.code == "not_found"
+    }
+}
+
+test "checkpoint CLI and MCP dispatch share the same snapshots" {
+    provide { std.sys.Host } {
+        let scratch = "${temp_dir()}/crimson-checkpoint-cli-${std.sys.Process.pid()}-${now_ms()}"
+        std.sys.Fs.create_dir(scratch)?
+        defer { let _ = try std.sys.Fs.remove_tree(scratch) }
+        let root = "$scratch/Crimson"
+        let _ = checkpoint_fixture(root)?
+
+        let saved = cp_cli(root, ["checkpoint", "reel", "save", "CLI cut", "--note", "from cli", "--json"])?
+        let meta = std.json.decode<CheckpointRef>(saved)?
+        assert meta.name == "CLI cut" && meta.note == "from cli" && meta.shots == 2
+        let listed = std.json.decode<Vec<CheckpointRef>>(cp_cli(root, ["checkpoint", "reel", "list", "--json"])?)?
+        assert listed.len() == 1 && listed[0].name == "CLI cut"
+        let shown = cp_cli(root, ["checkpoint", "reel", "show", "CLI cut"])?
+        assert shown.contains("CLI cut") && shown.contains("Revision:") && shown.contains("shot-02")
+        let shown_json = std.json.decode<CheckpointFile>(cp_cli(root, ["checkpoint", "reel", "show", "CLI cut", "--json"])?)?
+        assert shown_json.project.shots.len() == 2 && shown_json.timeline_id == "reel"
+
+        let cur = load_project(root, "reel")?
+        cur.shots[0].prompt = "CLI edit"
+        let _ = save_project(root, move cur)?
+        let compared = std.json.decode<CompareReport>(cp_cli(root, ["checkpoint", "reel", "compare", "CLI cut", "current", "--json"])?)?
+        assert compared.changed && compared.shots_changed.len() == 1 && compared.shots_changed[0].id == "shot-01"
+        let human = cp_cli(root, ["checkpoint", "reel", "compare", "CLI cut", "current"])?
+        assert human.contains("Shot shot-01 prompt")
+        let restored = std.json.decode<RestoreReport>(cp_cli(root, ["checkpoint", "reel", "restore", "CLI cut", "--shots", "shot-01", "--json"])?)?
+        assert restored.mode == "shots" && restored.restored_shots == ["shot-01"]
+        assert load_project(root, "reel")?.shots[0].prompt == "A harbor"
+        let deleted = cp_cli(root, ["checkpoint", "reel", "delete", "CLI cut"])?
+        assert deleted.contains("Deleted") && list_checkpoints(root, "reel").is_empty()
+
+        let .Err(usage) = (try cp_cli(root, ["checkpoint", "reel", "nope"])) else { assert false; return }
+        assert usage.code == "usage"
+
+        let none = checkpoints_mcp(root, ".", "crimson_unknown", std.json.Value.parse("{}") ?? .Null)?
+        assert none.is_none()
+        let mcp_saved = checkpoints_mcp(root, ".", "crimson_checkpoints", std.json.Value.parse(r#"{"project_id":"reel","action":"save","name":"MCP cut","note":"agent","json":true}"#) ?? .Null)? ?? ""
+        let mmeta = std.json.decode<CheckpointRef>(mcp_saved)?
+        assert mmeta.name == "MCP cut" && mmeta.note == "agent"
+        let history = checkpoints_mcp(root, ".", "crimson_version_history", std.json.Value.parse(r#"{"project_id":"reel","action":"history"}"#) ?? .Null)? ?? ""
+        let history_list = std.json.decode<Vec<CheckpointRef>>(history)?
+        assert history_list.len() == 1 && history_list[0].name == "MCP cut"
+        let mshow = checkpoints_mcp(root, ".", "crimson_checkpoints", std.json.Value.parse(r#"{"project_id":"reel","action":"show","name":"MCP cut","json":false}"#) ?? .Null)? ?? ""
+        assert mshow.contains("MCP cut") && mshow.contains("Shots: 2")
+        let mcompare = checkpoints_mcp(root, ".", "crimson_checkpoints", std.json.Value.parse(r#"{"project_id":"reel","action":"compare","name":"MCP cut","other":"current","json":true}"#) ?? .Null)? ?? ""
+        let mreport = std.json.decode<CompareReport>(mcompare)?
+        assert !mreport.changed && mreport.identical
+
+        let p = load_project(root, "reel")?
+        p.shots[0].prompt = "MCP edit"
+        let _ = save_project(root, move p)?
+        let mrestore = checkpoints_mcp(root, ".", "crimson_checkpoints", std.json.Value.parse(r#"{"project_id":"reel","action":"restore","name":"MCP cut","shots":["shot-01"],"json":true}"#) ?? .Null)? ?? ""
+        let mrr = std.json.decode<RestoreReport>(mrestore)?
+        assert mrr.mode == "shots" && mrr.restored_shots == ["shot-01"]
+        assert load_project(root, "reel")?.shots[0].prompt == "A harbor"
+        let mdelete = checkpoints_mcp(root, ".", "crimson_checkpoints", std.json.Value.parse(r#"{"project_id":"reel","action":"delete","name":"MCP cut","json":true}"#) ?? .Null)? ?? ""
+        let md = std.json.decode<CheckpointRef>(mdelete)?
+        assert md.name == "MCP cut" && list_checkpoints(root, "reel").is_empty()
+
+        let schemas = checkpoints_tool_schemas()
+        assert schemas.len() == 2 && schemas[0].contains("crimson_checkpoints") && schemas[1].contains("crimson_version_history")
+        assert (try std.json.Value.parse(schemas[0])) is .Ok(_) && (try std.json.Value.parse(schemas[1])) is .Ok(_)
+    }
+}

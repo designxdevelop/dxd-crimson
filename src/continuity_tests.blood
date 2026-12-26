@@ -1,0 +1,249 @@
+namespace dxd_crimson
+
+priv fn ct_hex(n: u8) -> str {
+    let s = ""
+    for i in 0..64 { s.push(if i == n { "a" } else { "b" }) }
+    s
+}
+
+priv fn ct_cli(root: str, args: [str]) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let result = continuity_cli(root, ".", args)?
+    match result {
+        .Ok(text) => text,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn ct_base_scene() -> std.json.Value {
+    std.json.Value.parse(r##"{"version":1,"camera":{"position":[0,-5,1],"target":[0,0,1],"lens":40},"objects":[{"id":"lamp","type":"model","asset":"lamp","material":"brass"}],"materials":[{"id":"brass","color":"#b08a3e","roughness":0.5}],"lights":[]}"##) ?? .Null
+}
+
+priv fn ct_fixture() -> Project {
+    let prop_file = "prop-${ct_hex(1)}.glb"
+    let surface_file = "surface-${ct_hex(2)}.png"
+    Project {
+        id: "film", name: "Harbor Light",
+        story: Story {
+            title: "Harbor Light",
+            logline: "A keeper keeps one lamp burning.",
+            bible: StoryBible {
+                tone: "quiet",
+                entries: [
+                    BibleEntry { id: "rosa-entry", name: "Rosa", kind: "person", description: "the keeper", cast_name: "Rosa" },
+                    BibleEntry { id: "lamp-entry", name: "Lamp", kind: "prop", description: "brass lamp", asset_id: "lamp" },
+                    BibleEntry { id: "harbor-entry", name: "Harbor", kind: "world", description: "stone harbor", asset_id: "harbor" },
+                ],
+            },
+            acts: [StoryAct { id: "act-1", title: "Act One", summary: "Arrival", order: 1 }],
+            scenes: [Scene { id: "scene-1", act_id: "act-1", title: "Pier", setting: "harbor", summary: "Dawn", order: 1 }],
+            beats: [
+                Beat {
+                    id: "beat-1", scene_id: "scene-1", order: 1, title: "Arrival", purpose: "Meet Rosa",
+                    setting: "harbor", summary: "Rosa greets the dawn",
+                    lines: [DialogueLine { id: "line-1", beat_id: "beat-1", speaker: "Rosa", text: "Hello" }],
+                    shot_ids: ["shot-01"], approved: true, status: "approved",
+                },
+                Beat { id: "beat-2", scene_id: "scene-1", order: 2, title: "Missing Beat", purpose: "Not shot yet", setting: "harbor", summary: "Waiting for a camera", shot_ids: [], status: "draft" },
+            ],
+        },
+        cast: [CastMember { name: "Rosa", kind: "person", look: "white braid, yellow raincoat", voice: "low and dry" }],
+        props: [PropAsset { id: "lamp", file: prop_file, facts: ModelFacts { meshes: 1, triangles: 100, pixels: 16 } }],
+        surfaces: [SurfaceAsset { id: "wood", color: surface_file }],
+        worlds: [SceneWorld { id: "harbor", renderer: "baku_3d", scene: ct_base_scene() }],
+        shots: [
+            Shot {
+                id: "shot-01", name: "Arrival", kind: "gemini_veo", prompt: "A stone lighthouse at dawn",
+                cast: ["Rosa"], dialogue: "Rosa: Hello", beat_id: "beat-1", status: "approved", approved: true,
+            },
+            Shot {
+                id: "shot-02", name: "Dock lamp", kind: "baku_3d", template: "directed", world: "harbor",
+                prompt: "The brass lamp on the dock", scene: ct_base_scene(),
+            },
+        ],
+    }
+}
+
+test "continuity: a valid film passes with no issues" {
+    let p = ct_fixture()
+    let report = continuity_report(p)
+    assert report.ok && report.issues.is_empty()
+}
+
+test "continuity: cast and dialogue mismatches are errors" {
+    let p = ct_fixture()
+    p.shots[0].cast = []
+    let report = continuity_report(p)
+    assert !report.ok
+    assert report.issues.any(|i| i.severity == "error" && i.kind == "dialogue_cast" && i.message.contains("Rosa"))
+
+    let q = ct_fixture()
+    q.cast = []
+    let missing = continuity_report(q)
+    assert !missing.ok && missing.issues.any(|i| i.severity == "error" && i.message.contains("not in the cast"))
+}
+
+test "continuity: prop and material changes on a shared world warn without failing" {
+    let p = ct_fixture()
+    let change = std.json.Value.parse(r##"{"materials":[{"id":"brass","color":"#ff0000"}],"objects":[{"id":"lamp","material":"steel"}]}"##) ?? .Null
+    p.shots.push(Shot { id: "shot-03", name: "Close lamp", kind: "baku_3d", template: "directed", world: "harbor", scene: change })
+    let report = continuity_report(p)
+    assert report.ok
+    assert report.issues.any(|i| i.severity == "warning" && i.kind == "material_change" && i.shot_id == "shot-03" && i.message.contains("brass"))
+    assert report.issues.any(|i| i.severity == "warning" && i.kind == "material_change" && i.shot_id == "shot-03" && i.message.contains("lamp"))
+
+    // Normal deliberate camera and lens changes never warn.
+    let q = ct_fixture()
+    q.shots.push(Shot { id: "shot-03", name: "Wide", kind: "baku_3d", template: "directed", world: "harbor",
+        scene: std.json.Value.parse(r#"{"camera":{"lens":80,"position":[1,-4,2]},"lights":[{"id":"key","power":50}]}"#) ?? .Null })
+    let quiet = continuity_report(q)
+    assert quiet.ok && !quiet.issues.any(|i| i.kind == "material_change" || i.kind == "prop_change")
+}
+
+test "continuity: a model prop swap across visits warns, a reset is explicit" {
+    let p = ct_fixture()
+    p.props.push(PropAsset { id: "vase", file: "prop-${ct_hex(3)}.glb", facts: ModelFacts { meshes: 1, triangles: 50, pixels: 8 } })
+    p.shots.push(Shot { id: "shot-03", name: "Reverse", kind: "baku_3d", template: "directed", world: "harbor",
+        scene: std.json.Value.parse(r#"{"camera":{"lens":60},"objects":[{"id":"lamp","asset":"vase"}]}"#) ?? .Null })
+    // shot-03 is after shot-02 in the same world without a reset.
+    let report = continuity_report(p)
+    assert report.ok && report.issues.any(|i| i.kind == "prop_change" && i.shot_id == "shot-03" && i.related_shot_id == "shot-02")
+    p.shots[2].reset_world = true
+    let reset = continuity_report(p)
+    assert !reset.issues.any(|i| i.kind == "prop_change" && i.shot_id == "shot-03")
+}
+
+test "assets: registry merges story bible entries and reports dangling links" {
+    let p = ct_fixture()
+    p.shots.push(Shot { id: "shot-03", name: "Portrait", kind: "gemini_image", prompt: "Rosa", cast: ["Rosa"] })
+    let assets = asset_registry(p)
+    let rosa = assets.find(|a| a.kind == "person" && a.name == "Rosa")
+    assert rosa is .Some(person) && person.renderers.contains("gemini_veo") && person.renderers.contains("gemini_image") && person.bible_ids.contains("rosa-entry")
+    let lamp = assets.find(|a| a.id == "lamp")
+    assert lamp is .Some(prop) && prop.kind == "prop" && prop.shot_ids.contains("shot-02") && prop.renderers.contains("baku_3d") && prop.description.contains("brass lamp")
+    let wood = assets.find(|a| a.id == "wood")
+    assert wood is .Some(surf) && surf.kind == "surface" && surf.shot_ids.contains("shot-02")
+    let harbor = assets.find(|a| a.id == "harbor")
+    assert harbor is .Some(place) && place.kind == "world" && place.bible_ids.contains("harbor-entry")
+
+    p.story.bible.entries.push(BibleEntry { id: "ghost-entry", name: "Ghost", kind: "person", asset_id: "missing-asset", cast_name: "Nobody" })
+    let report = continuity_report(p)
+    assert report.ok
+    assert report.issues.any(|i| i.severity == "warning" && i.kind == "bible_link" && i.message.contains("missing-asset"))
+    assert report.issues.any(|i| i.severity == "warning" && i.kind == "bible_link" && i.message.contains("Nobody"))
+    assert asset_registry(p).any(|a| a.id == "ghost-entry")
+}
+
+test "exports: shot lists include acts, beats, timings, dialogue, cast and missing shots" {
+    let p = ct_fixture()
+    p.shots.push(Shot { id: "shot-03", name: "Extra", kind: "title_card", headline: "The End" })
+    let tl = compute_timeline(p)
+    let markdown = storyboard_markdown(p)
+    assert markdown.contains("Act One") && markdown.contains("Arrival") && markdown.contains("Missing Beat")
+    assert markdown.contains("shot-01") && markdown.contains("Rosa") && markdown.contains("Hello") && markdown.contains(tl.shots[0].start_tc)
+
+    let shot_md = shot_list_markdown(p)
+    assert shot_md.contains("Act One") && shot_md.contains("Pier") && shot_md.contains("Arrival")
+    assert shot_md.contains("Missing Beat") && shot_md.contains("shot-02") && shot_md.contains(tl.shots[1].end_tc)
+    assert shot_md.contains("Rosa") && shot_md.contains("Hello") && shot_md.contains("no shot")
+
+    let json = shot_list_json(p)
+    let data = std.json.decode<ShotListData>(json)?
+    assert data.acts.len() == 1 && data.beats.len() == 2
+    assert data.rows.len() == 4
+    let first = data.rows[0]
+    assert first.shot_id == "shot-01" && first.beat_id == "beat-1" && first.dialogue.contains("Hello") && first.cast.contains("Rosa")
+    assert first.start_tc == tl.shots[0].start_tc && first.end_tc == tl.shots[1].start_tc && first.duration_ms == tl.shots[0].end_ms - tl.shots[0].start_ms
+    assert data.rows.any(|r| !r.has_shot && r.beat_id == "beat-2" && r.lines.len() == 0)
+    assert data.rows.any(|r| r.shot_id == "shot-03" && r.beat_id.is_empty())
+
+    let csv = shot_list_csv(p)
+    assert csv.contains("shot_id") && csv.contains("shot-01") && csv.contains("Arrival") && csv.contains("Missing Beat")
+    assert csv.contains(tl.shots[0].start_tc) && csv.contains("Rosa") && csv.contains("Hello")
+    assert shot_list_data(p).assets.any(|a| a.id == "lamp")
+}
+
+test "search: scenes rank prompt, world and beat matches deterministically" {
+    let p = ct_fixture()
+    p.story.beats[0].purpose = "tempest outside the window"
+    let by_prompt = search_scenes(p, "lighthouse", 10)
+    assert by_prompt.len() >= 1 && by_prompt[0].shot_id == "shot-01" && by_prompt[0].matched.contains("prompt") && by_prompt[0].score > 0
+    let by_world = search_scenes(p, "harbor", 10)
+    assert by_world[0].shot_id == "shot-02" && by_world[0].matched.any(|m| m == "world" || m == "world_scene")
+    let by_beat = search_scenes(p, "tempest", 10)
+    assert by_beat[0].shot_id == "shot-01" && by_beat[0].beat_id == "beat-1" && by_beat[0].matched.contains("beat")
+    assert search_scenes(p, "", 10).is_empty()
+    assert search_scenes(p, "lighthouse", 1).len() == 1
+    let none = search_scenes(p, "zzzznotfound", 10)
+    assert none.is_empty()
+}
+
+test "empty project exports and reports gracefully" {
+    let p = Project { id: "empty", name: "Empty Reel" }
+    let report = continuity_report(p)
+    assert report.ok && report.issues.is_empty()
+    assert asset_registry(p).is_empty()
+    assert search_scenes(p, "anything", 5).is_empty()
+    let data = shot_list_data(p)
+    assert data.rows.is_empty() && data.acts.is_empty() && data.beats.is_empty()
+    assert storyboard_markdown(p).contains("Empty Reel")
+    assert shot_list_markdown(p).contains("No shots yet")
+    let decoded = std.json.decode<ShotListData>(shot_list_json(p))?
+    assert decoded.rows.is_empty()
+    assert shot_list_csv(p).starts_with("index,")
+}
+
+test "continuity CLI and MCP dispatch check, assets, shot list and search" {
+    provide { std.sys.Host } {
+        let scratch = std.r#test.TempDir.with_prefix("crimson-continuity-")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let home = real_path(scratch.path())
+        let root = "$home/.crimson"
+        let p = create_project(root, "film", "Harbor Light", "", "16:9", 30, "", "", false)?
+        p.cast = [CastMember { name: "Rosa", kind: "person", look: "yellow raincoat", voice: "low" }]
+        p.shots = [
+            Shot { id: "shot-01", name: "Lighthouse", kind: "gemini_veo", prompt: "A stone lighthouse at dawn", cast: ["Rosa"], dialogue: "Rosa: Hello" },
+            Shot { id: "shot-02", name: "Kitchen", kind: "title_card", headline: "Later" },
+        ]
+        let saved = save_project(root, move p)?
+
+        let check = ct_cli(root, ["continuity", "film", "check", "--json"])?
+        let decoded = std.json.decode<ContinuityReport>(check)?
+        assert decoded.ok
+        let human = ct_cli(root, ["continuity", "film"])?
+        assert human.contains("Continuity: OK")
+
+        let assets_json = ct_cli(root, ["continuity", "film", "assets", "--json"])?
+        assert assets_json.contains("cast:rosa") && assets_json.contains("Rosa")
+
+        let md = ct_cli(root, ["continuity", "film", "shotlist"])?
+        assert md.contains("Shot List") && md.contains("shot-01") && md.contains("Rosa")
+        let csv_out = "$home/shotlist.csv"
+        let wrote = ct_cli(root, ["continuity", "film", "shotlist", "--format", "csv", "--out", csv_out.clone()])?
+        assert wrote.contains("Wrote") && std.sys.Fs.read_text(csv_out)?.contains("shot_id")
+        let json_text = ct_cli(root, ["continuity", "film", "shotlist", "--format", "json"])?
+        assert std.json.decode<ShotListData>(json_text)?.rows.len() == 2
+
+        let found = ct_cli(root, ["continuity", "film", "search", "lighthouse", "--limit", "1", "--json"])?
+        let hits = std.json.decode<Vec<SceneMatch>>(found)?
+        assert hits.len() == 1 && hits[0].shot_id == "shot-01"
+
+        let schemas = continuity_tool_schemas()
+        assert schemas.len() == 3 && schemas.any(|s| s.contains("crimson_continuity")) && schemas.any(|s| s.contains("crimson_shot_list"))
+        for raw in schemas {
+            assert (try std.json.Value.parse(raw)) is .Ok(_)
+        }
+        let check_args = std.json.Value.parse(r#"{"project_id":"film","action":"check"}"#) ?? .Null
+        let mcp_check = continuity_mcp(root, ".", "crimson_continuity", check_args)?
+        assert mcp_check is .Some(text) && std.json.decode<ContinuityReport>(text)?.ok
+        let shot_args = std.json.Value.parse(r#"{"project_id":"film","format":"json"}"#) ?? .Null
+        let mcp_shots = continuity_mcp(root, ".", "crimson_shot_list", shot_args)?
+        assert mcp_shots is .Some(shot_text) && std.json.decode<ShotListData>(shot_text)?.rows.len() == 2
+        let search_args = std.json.Value.parse(r#"{"project_id":"film","query":"kitchen","limit":3}"#) ?? .Null
+        let mcp_search = continuity_mcp(root, ".", "crimson_search_scenes", search_args)?
+        assert mcp_search is .Some(search_text) && std.json.decode<Vec<SceneMatch>>(search_text)?[0].shot_id == "shot-02"
+        let unknown = continuity_mcp(root, ".", "crimson_not_continuity", check_args)?
+        assert unknown.is_none()
+        // Saved project stays untouched by read-only exports and checks.
+        assert load_project(root, "film")?.shots.len() == saved.shots.len()
+    }
+}

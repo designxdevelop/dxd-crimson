@@ -1,8 +1,16 @@
 # Crimson roadmap
 
-## 1.5 · Proposed
+## 1.5 · Implemented
 
-Read the [1.5 scope](1.5.md) for the AI-native storytelling, video, editing and motion-graphics studio.
+Read the [1.5 scope](1.5.md) for the AI-native storytelling, video, editing and motion-graphics studio and the [story workspace](1.5-story.md). The native Workshop brings story, edit plans and jobs, graphics, checkpoints, shorts and delivery together in the desktop app, with the same commands and MCP tools.
+
+- **Story workspace.** Import and export Fountain, plain text and JSON, edit acts, scenes, beats and dialogue lines, plan locally and build an offline captioned animatic.
+- **Edit plans and jobs.** Typed plans with dry-run, stale-revision guards, idempotency keys and one-step undo; a persistent job ledger with pause, resume, cancel, retry, events and structured errors.
+- **Text editing and transitions.** Ripple, roll, slip, cut by text or quoted words, J/L cuts, crossfades, markers, beat snapping, auto-level and a reusable transitions library.
+- **Graphics studio.** Built-in title, lower third, callout, chart, stat card, social frame, caption, quote and audio-pulse templates with saved presets that never feed new storyboards.
+- **Continuity and shorts.** Asset registry and continuity reports, shot-list export, scene search, offline highlights, shared-media vertical shorts, caption translation and safe-area checks.
+- **Checkpoints, delivery and cache.** Compare and restore named checkpoints, content-hash media verification and relinking, checksum manifests, local publish staging and a verified render cache.
+- **Native desktop.** Fully native Blood UI without Web Studio or WebKit.
 
 ## 1.3 · Implemented foundation
 

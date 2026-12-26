@@ -1,0 +1,1962 @@
+namespace dxd_crimson
+
+// 1.5 production assets, continuity checks, shot lists and scene search.
+// Everything here is offline and deterministic. `continuity_report` is pure:
+// warnings never fail a report, only errors set ok to false. File existence
+// and content digests are checked when a workspace root is available (CLI/MCP).
+
+@derive(std.Json, std.Eq)
+pub struct ContinuityIssue {
+    pub severity: str = "warning",
+    pub kind: str = "",
+    pub shot_id: str = "",
+    pub related_shot_id: str = "",
+    pub message: str = "",
+}
+
+@derive(std.Json, std.Eq)
+pub struct ContinuityReport {
+    pub ok: bool = true,
+    pub issues: Vec<ContinuityIssue> = [],
+}
+
+@derive(std.Json, std.Eq)
+pub struct AssetIdentity {
+    pub id: str = "",
+    pub kind: str = "",
+    pub name: str = "",
+    pub renderers: Vec<str> = [],
+    pub shot_ids: Vec<str> = [],
+    pub file: str = "",
+    pub digest: str = "",
+    pub description: str = "",
+    pub bible_ids: Vec<str> = [],
+    pub aliases: Vec<str> = [],
+}
+
+@derive(std.Json, std.Eq)
+pub struct SceneMatch {
+    pub shot_id: str = "",
+    pub beat_id: str = "",
+    pub score: u64 = 0,
+    pub snippet: str = "",
+    pub renderer: str = "",
+    pub kind: str = "",
+    pub name: str = "",
+    pub matched: Vec<str> = [],
+    pub scene_id: str = "",
+    pub start_tc: str = "",
+    pub end_tc: str = "",
+    pub position: u64 = 0,
+}
+
+@derive(std.Json, std.Eq)
+pub struct ShotListRow {
+    pub index: u64 = 0,
+    pub has_shot: bool = true,
+    pub shot_id: str = "",
+    pub name: str = "",
+    pub beat_id: str = "",
+    pub beat_title: str = "",
+    pub beat_purpose: str = "",
+    pub beat_summary: str = "",
+    pub beat_status: str = "",
+    pub act_id: str = "",
+    pub act_title: str = "",
+    pub scene_id: str = "",
+    pub scene_title: str = "",
+    pub setting: str = "",
+    pub kind: str = "",
+    pub renderer: str = "",
+    pub template: str = "",
+    pub status: str = "",
+    pub approved: bool = false,
+    pub duration_ms: u64 = 0,
+    pub start_ms: u64 = 0,
+    pub end_ms: u64 = 0,
+    pub start_tc: str = "",
+    pub end_tc: str = "",
+    pub cast: Vec<str> = [],
+    pub dialogue: str = "",
+    pub lines: Vec<DialogueLine> = [],
+    pub world: str = "",
+    pub prompt: str = "",
+    pub direction: str = "",
+    pub treatment: str = "",
+    pub assets: Vec<str> = [],
+    pub continuity: Vec<ContinuityIssue> = [],
+}
+
+@derive(std.Json, std.Eq)
+pub struct ShotListData {
+    pub project_id: str = "",
+    pub title: str = "",
+    pub story_title: str = "",
+    pub logline: str = "",
+    pub tone: str = "",
+    pub fps: u64 = 30,
+    pub total_ms: u64 = 0,
+    pub duration_ms: u64 = 0,
+    pub timecode: str = "",
+    pub acts: Vec<StoryAct> = [],
+    pub scenes: Vec<Scene> = [],
+    pub beats: Vec<Beat> = [],
+    pub rows: Vec<ShotListRow> = [],
+    pub assets: Vec<AssetIdentity> = [],
+    pub continuity: ContinuityReport = ContinuityReport {},
+}
+
+priv struct ContWorldVisit {
+    world: str = "",
+    shot_id: str = "",
+    renderer: str = "",
+    signature: str = "",
+    snapshot: ContSnapshot = ContSnapshot {},
+}
+
+priv struct ContSnapshot {
+    props: Vec<(str, str)> = [],
+    overrides: Vec<(str, str)> = [],
+    materials: Vec<(str, str)> = [],
+}
+
+priv fn cont_issue(severity: str, kind: str, shot_id: str, related: str, message: str) -> ContinuityIssue {
+    ContinuityIssue { severity: severity.clone(), kind: kind.clone(), shot_id: shot_id.clone(), related_shot_id: related.clone(), message: message.clone() }
+}
+
+priv fn cont_same(a: str, b: str) -> bool {
+    std.text.lower(a.trim().replace("’", "'")) == std.text.lower(b.trim().replace("’", "'"))
+}
+
+priv fn cont_norm(s: str) -> str {
+    std.text.lower(s.trim()).replace("_", " ").replace("-", " ")
+}
+
+priv fn cont_pretty<T: std.Json>(value: T) -> str {
+    let raw = std.json.encode(value)
+    try { std.json.format_pretty(raw)? } catch { std.json.Bad { .. } => raw.clone() }
+}
+
+priv fn cont_words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in text.split_whitespace() {
+        let word = std.text.trim_matches(part, ".,;:!?()[]{}<>\"'“”‘’—–")
+        if !word.is_empty() { out.push(word.clone()) }
+    }
+    out
+}
+
+priv fn cont_tokenize(text: str) -> Vec<str> {
+    let low = std.text.lower(text)
+    let out: Vec<str> = []
+    let buf = std.bytes.Bytes.new()
+    for i in 0..low.len() {
+        let b = low.byte(i)
+        let letter = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b >= 128u8
+        if letter { buf.push_byte(b) }
+        else if !buf.is_empty() {
+            let word = buf.to_str() ?? ""
+            if !word.is_empty() { out.push(word.clone()) }
+            buf.clear()
+        }
+    }
+    if !buf.is_empty() {
+        let word = buf.to_str() ?? ""
+        if !word.is_empty() { out.push(word.clone()) }
+    }
+    out
+}
+
+priv fn cont_text_matches(a: str, b: str) -> bool {
+    if a.trim().is_empty() || b.trim().is_empty() { return true }
+    let x = cont_norm(a)
+    let y = cont_norm(b)
+    if x == y || x.contains(y) || y.contains(x) { return true }
+    for w in x.split_whitespace() {
+        let word = std.text.trim_matches(w, ".,;:!?()[]\"'")
+        if word.len() >= 4 && y.contains(word) { return true }
+    }
+    for w in y.split_whitespace() {
+        let word = std.text.trim_matches(w, ".,;:!?()[]\"'")
+        if word.len() >= 4 && x.contains(word) { return true }
+    }
+    false
+}
+
+priv fn cont_embedded_digest(file: str) -> str {
+    if file.trim().is_empty() { return "" }
+    let base = std.path.file_name(file) ?? file.clone()
+    for prefix in ["prop-", "surface-", "panorama-"] {
+        if base.starts_with(prefix) && base.len() > prefix.len() {
+            let rest = base[prefix.len()..base.len()].clone()
+            let dot = rest.find(".") ?? rest.len()
+            if dot == 64 {
+                let hex = rest[0..dot].clone()
+                let ok = true
+                for i in 0..hex.len() {
+                    let b = hex.byte(i)
+                    if !((b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)) { ok = false }
+                }
+                if ok { return hex }
+            }
+        }
+    }
+    ""
+}
+
+priv fn cont_file_digest(file: str, fallback: str) -> str {
+    let embedded = cont_embedded_digest(file)
+    if !embedded.is_empty() { return embedded }
+    if !fallback.is_empty() { return direction_hash(fallback) }
+    if !file.is_empty() { return direction_hash(file) }
+    ""
+}
+
+// ---- Cast and dialogue helpers ------------------------------------------------------------
+
+priv fn cont_speaker(line: str) -> (str, str) {
+    let text = line.trim()
+    if text.is_empty() { return ("", "") }
+    if (try std.text.split_once(text, ": ")) is .Ok(cut) {
+        let (who, said) = (cut.before.trim(), cut.after.trim())
+        let bare = std.text.trim_matches(said, "\"“”")
+        let words = if ["\"", "“", "”"].any(|c| bare.contains(c)) { said } else { bare }
+        if !who.is_empty() && !words.is_empty() && who.split_whitespace().len() <= 4 { return (who.clone(), words.clone()) }
+    }
+    ("", text.clone())
+}
+
+priv fn cont_shot_people(p: Project, s: Shot) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in s.cast {
+        if find_member(p, name) is .Some(ix) {
+            if p.cast[ix].kind == "person" && !out.any(|n| cont_same(n, p.cast[ix].name)) { out.push(p.cast[ix].name.clone()) }
+        }
+    }
+    out
+}
+
+priv fn cont_beat_of_shot(p: Project, s: Shot) -> Option<u64> {
+    if !s.beat_id.is_empty() {
+        if p.story.beats.find_index(|b| b.id == s.beat_id) is .Some(ix) { return .Some(ix) }
+    }
+    if p.story.beats.find_index(|b| b.shot_ids.contains(s.id)) is .Some(ix) { return .Some(ix) }
+    .None
+}
+
+priv fn cont_scene_of_beat(p: Project, b: Beat) -> Option<u64> {
+    if b.scene_id.is_empty() { return .None }
+    p.story.scenes.find_index(|sc| sc.id == b.scene_id)
+}
+
+priv fn cont_act_of_scene(p: Project, sc: Scene) -> Option<u64> {
+    if sc.act_id.is_empty() { return .None }
+    p.story.acts.find_index(|a| a.id == sc.act_id)
+}
+
+// ---- Asset registry ----------------------------------------------------------------------
+
+priv fn cont_find_asset_key(assets: [AssetIdentity], key: str) -> Option<u64> {
+    let k = std.text.lower(key.trim())
+    if k.is_empty() { return .None }
+    for i in 0..assets.len() {
+        if std.text.lower(assets[i].id.trim()) == k || std.text.lower(assets[i].name.trim()) == k { return .Some(i) }
+        for alias in assets[i].aliases { if std.text.lower(alias.trim()) == k { return .Some(i) } }
+    }
+    .None
+}
+
+priv fn cont_find_asset_id(assets: [AssetIdentity], id: str) -> Option<u64> {
+    for i in 0..assets.len() { if assets[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn cont_add_alias(mut assets: Vec<AssetIdentity>, ix: u64, alias: str) {
+    if alias.trim().is_empty() { return }
+    let low = std.text.lower(alias.trim())
+    for a in assets[ix].aliases { if std.text.lower(a.trim()) == low { return } }
+    assets[ix].aliases.push(alias.trim().clone())
+}
+
+priv fn cont_add_usage(mut assets: Vec<AssetIdentity>, ix: u64, renderer: str, shot_id: str) {
+    if !renderer.is_empty() {
+        let has = assets[ix].renderers.contains(renderer)
+        if !has { assets[ix].renderers.push(renderer.clone()) }
+    }
+    if !shot_id.is_empty() {
+        let has = assets[ix].shot_ids.contains(shot_id)
+        if !has { assets[ix].shot_ids.push(shot_id.clone()) }
+    }
+}
+
+priv fn cont_merge_text(old: str, extra: str) -> str {
+    if extra.trim().is_empty() { return old.clone() }
+    if old.trim().is_empty() { return extra.trim().clone() }
+    if old.contains(extra.trim()) { return old.clone() }
+    "${old.trim()} — ${extra.trim()}"
+}
+
+priv fn cont_normalize_kind(kind: str) -> str {
+    let k = cont_norm(kind)
+    if k == "person" || k == "character" || k == "actor" || k == "people" { return "person" }
+    if k == "place" || k == "location" || k == "set" || k == "location set" { return "place" }
+    if k == "prop" || k == "thing" || k == "object" || k == "item" || k == "product" { return "prop" }
+    if k == "surface" || k == "material" || k == "texture" || k == "shader" { return "surface" }
+    if k == "world" || k == "environment" || k == "scene" { return "world" }
+    ""
+}
+
+priv fn cont_scene_prop_ids(scene: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if scene.get_view("objects") is .Some(list) && list is .List { items } {
+        for i in 0..items.len() {
+            let obj = items[i]
+            if json_text(obj, "type") == "model" {
+                let id = json_text(obj, "asset")
+                if !id.is_empty() && !out.contains(id) { out.push(id.clone()) }
+            }
+        }
+    }
+    out
+}
+
+priv fn cont_scene_surface_ids(scene: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if scene.get_view("materials") is .Some(list) && list is .List { items } {
+        for i in 0..items.len() {
+            if items[i].get_view("texture") is .Some(tex) && !tex.is_null() {
+                let id = json_text(tex, "source")
+                if !id.is_empty() && !out.contains(id) { out.push(id.clone()) }
+            }
+        }
+    }
+    out
+}
+
+priv fn cont_builtin_surface(id: str) -> bool {
+    if id == "artwork" || id == "dark_rock" { return true }
+    if id.starts_with("scan:") { return surface_scans().any(|s| s.id == id) }
+    false
+}
+
+priv fn cont_surface_maps(a: SurfaceAsset) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for (key, value) in [("color", a.color.clone()), ("normal", a.normal.clone()), ("roughness", a.roughness.clone()),
+        ("height", a.height.clone()), ("metallic", a.metallic.clone()), ("ao", a.ao.clone())] {
+        if !value.trim().is_empty() { out.push((key.clone(), value.clone())) }
+    }
+    out
+}
+
+priv fn cont_world_scene(p: Project, s: Shot) -> Option<std.json.Value> {
+    if s.world.is_empty() { return .None }
+    if p.worlds.find_index(|w| w.id == s.world) is .Some(ix) { return .Some(p.worlds[ix].scene.clone()) }
+    .None
+}
+
+/// Registry plus story-bible link issues. Used by continuity_report as well.
+pub fn asset_registry(p: Project) -> Vec<AssetIdentity> {
+    let (assets, _) = cont_registry_with_issues(p)
+    assets
+}
+
+priv fn cont_registry_with_issues(p: Project) -> (Vec<AssetIdentity>, Vec<ContinuityIssue>) {
+    let assets: Vec<AssetIdentity> = []
+    let issues: Vec<ContinuityIssue> = []
+
+    // Props.
+    for a in p.props {
+        if cont_find_asset_id(assets, a.id) is .Some(_) { continue }
+        let desc = "${a.facts.meshes} meshes, ${a.facts.triangles} triangles, ${a.facts.pixels} pixels"
+        if !a.slots.is_empty() {
+            let names = a.slots.map(|s| s.name.clone())
+            desc.push("; slots: ${std.text.join(names, ", ")}")
+        }
+        assets.push(AssetIdentity {
+            id: a.id.clone(), kind: "prop".clone(), name: a.id.clone(),
+            file: a.file.clone(), digest: cont_file_digest(a.file.clone(), std.json.encode(a.facts.clone())),
+            description: desc, ..AssetIdentity {}
+        })
+    }
+
+    // Surfaces.
+    for a in p.surfaces {
+        if cont_find_asset_id(assets, a.id) is .Some(_) { continue }
+        let maps = cont_surface_maps(a)
+        let primary = if maps.is_empty() { "" } else { maps[0].1.clone() }
+        let keys = maps.map(|pair| pair.0.clone())
+        let desc = if keys.is_empty() { "No map files".clone() } else { "Maps: ${std.text.join(keys, ", ")}" }
+        assets.push(AssetIdentity {
+            id: a.id.clone(), kind: "surface".clone(), name: a.id.clone(),
+            file: primary.clone(), digest: cont_file_digest(primary, ""),
+            description: desc, ..AssetIdentity {}
+        })
+    }
+
+    // Worlds.
+    for w in p.worlds {
+        if cont_find_asset_id(assets, w.id) is .Some(_) { continue }
+        assets.push(AssetIdentity {
+            id: w.id.clone(), kind: "world".clone(), name: w.id.clone(),
+            file: "", digest: direction_hash("${w.renderer}|${w.scene.encode()}"),
+            description: "World set rendered by ${w.renderer}", ..AssetIdentity {}
+        })
+    }
+
+    // Cast entries, merged into matching props/worlds when the names line up.
+    for m in p.cast {
+        let slug = slugify(m.name)
+        let akind = if m.kind == "place" { "place" } else if m.kind == "thing" { "prop" } else { "person" }
+        let ix: Option<u64> = .None
+        if akind == "prop" {
+            for i in 0..assets.len() {
+                if assets[i].kind == "prop" && (cont_norm(assets[i].id) == cont_norm(m.name) || assets[i].id == slug || cont_norm(assets[i].name) == cont_norm(m.name)) {
+                    ix = .Some(i); break
+                }
+            }
+        } else if akind == "place" {
+            for i in 0..assets.len() {
+                if assets[i].kind == "world" && (cont_norm(assets[i].id) == cont_norm(m.name) || assets[i].id == slug || cont_norm(assets[i].name) == cont_norm(m.name)) {
+                    ix = .Some(i); break
+                }
+            }
+        }
+        let desc = if m.voice.trim().is_empty() { m.look.clone() } else if m.look.trim().is_empty() { "Voice: ${m.voice}" } else { "${m.look} · Voice: ${m.voice}" }
+        let digest = if !m.key.trim().is_empty() { m.key.clone() } else { cont_file_digest(m.picture.clone(), "") }
+        if ix is .Some(at) {
+            cont_add_alias(mut assets, at, m.name.clone())
+            cont_add_alias(mut assets, at, slug.clone())
+            let old = assets[at].description.clone()
+            assets[at].description = cont_merge_text(old, desc)
+            if assets[at].digest.is_empty() { assets[at].digest = digest.clone() }
+            if assets[at].file.is_empty() { assets[at].file = m.picture.clone() }
+        } else {
+            let id = "cast:$slug"
+            if cont_find_asset_id(assets, id) is .Some(at) {
+                cont_add_alias(mut assets, at, m.name.clone())
+                let old = assets[at].description.clone()
+                assets[at].description = cont_merge_text(old, desc)
+            } else {
+                assets.push(AssetIdentity {
+                    id, kind: akind.clone(), name: m.name.clone(),
+                    file: m.picture.clone(), digest,
+                    description: desc, aliases: [m.name.clone(), slug.clone()], ..AssetIdentity {}
+                })
+            }
+        }
+    }
+
+    // Shader revisions and bindings.
+    for r in p.shaders {
+        if r.id.is_empty() { continue }
+        let id = if cont_find_asset_id(assets, r.id) is .None { r.id.clone() } else { "shader:${r.id}" }
+        if cont_find_asset_id(assets, id) is .None {
+            let name = if !r.name.trim().is_empty() { r.name.clone() } else if !r.material_id.trim().is_empty() { r.material_id.clone() } else { r.id.clone() }
+            let desc = "Shader rule ${r.id} v${r.version}"
+            if !r.intent.trim().is_empty() { desc.push(": ${r.intent.trim()}") }
+            let aliases: Vec<str> = [r.id.clone()]
+            if !r.material_id.trim().is_empty() && r.material_id != id { aliases.push(r.material_id.clone()) }
+            assets.push(AssetIdentity {
+                id, kind: "surface".clone(), name,
+                file: "", digest: if r.material_id.trim().is_empty() { direction_hash(r.graph.encode()) } else { r.material_id.clone() },
+                description: desc, aliases, ..AssetIdentity {}
+            })
+        }
+    }
+
+    // Shot usage links.
+    for s in p.shots {
+        // Cast by name.
+        for name in s.cast {
+            if cont_find_asset_key(assets, name) is .Some(at) {
+                cont_add_usage(mut assets, at, s.kind.clone(), s.id.clone())
+            } else if find_member(p, name) is .Some(mi) {
+                let id = "cast:${slugify(p.cast[mi].name)}"
+                if cont_find_asset_id(assets, id) is .Some(at) { cont_add_usage(mut assets, at, s.kind.clone(), s.id.clone()) }
+            }
+        }
+        // World and its scene.
+        if !s.world.is_empty() {
+            if cont_find_asset_key(assets, s.world) is .Some(at) { cont_add_usage(mut assets, at, s.kind.clone(), s.id.clone()) }
+        }
+        let scenes: Vec<std.json.Value> = []
+        if !s.scene.is_null() { scenes.push(s.scene.clone()) }
+        if cont_world_scene(p, s) is .Some(wsc) { scenes.push(wsc) }
+        if s.bloodshot is .Some(_) { scenes.push(std.json.Value.parse(std.json.encode(s.bloodshot.clone() ?? BloodshotSettings {})) ?? .Null) }
+        for scene in scenes {
+            for pid in cont_scene_prop_ids(scene) {
+                if cont_find_asset_key(assets, pid) is .Some(at) { cont_add_usage(mut assets, at, s.kind.clone(), s.id.clone()) }
+            }
+            for sid in cont_scene_surface_ids(scene) {
+                if cont_builtin_surface(sid) { continue }
+                if cont_find_asset_key(assets, sid) is .Some(at) { cont_add_usage(mut assets, at, s.kind.clone(), s.id.clone()) }
+            }
+        }
+        // Shader bindings.
+        for binding in s.shader_bindings {
+            let ix: Option<u64> = .None
+            if !binding.revision.is_empty() {
+                if cont_find_asset_key(assets, binding.revision) is .Some(at) { ix = .Some(at) }
+            }
+            if ix is .None && !binding.material.is_empty() {
+                if cont_find_asset_key(assets, binding.material) is .Some(at) { ix = .Some(at) }
+            }
+            if ix is .None {
+                let id = if !binding.revision.is_empty() { binding.revision.clone() } else { binding.material.clone() }
+                if !id.is_empty() {
+                    let aliases: Vec<str> = [id.clone()]
+                    if !binding.material.is_empty() && binding.material != id { aliases.push(binding.material.clone()) }
+                    assets.push(AssetIdentity {
+                        id, kind: "surface".clone(),
+                        name: if binding.material.is_empty() { binding.revision.clone() } else { binding.material.clone() },
+                        file: "", digest: binding.revision.clone(),
+                        description: "Shader binding ${binding.revision} on ${binding.material}",
+                        aliases, ..AssetIdentity {}
+                    })
+                    ix = .Some(assets.len() - 1)
+                }
+            }
+            if ix is .Some(at) {
+                cont_add_usage(mut assets, at, s.kind.clone(), s.id.clone())
+                for sid in binding.shots {
+                    if find_shot_index(p, sid) is .Some(si) {
+                        cont_add_usage(mut assets, at, p.shots[si].kind.clone(), sid.clone())
+                    }
+                }
+            }
+        }
+    }
+
+    // Story bible entries merged into existing assets, or kept as standalone entries.
+    for entry in p.story.bible.entries {
+        let target: Option<u64> = .None
+        if !entry.asset_id.trim().is_empty() {
+            if cont_find_asset_key(assets, entry.asset_id) is .Some(at) { target = .Some(at) }
+        }
+        if !entry.cast_name.trim().is_empty() {
+            if find_member(p, entry.cast_name).is_none() {
+                issues.push(cont_issue("warning", "bible_link", "", "", "Story bible entry '${entry.id}' refers to missing cast member '${entry.cast_name}'."))
+            } else if cont_find_asset_key(assets, entry.cast_name) is .Some(at) {
+                if target is .None { target = .Some(at) }
+            } else if cont_find_asset_key(assets, "cast:${slugify(entry.cast_name)}") is .Some(at) {
+                if target is .None { target = .Some(at) }
+            }
+        }
+        if entry.asset_id.trim().is_empty() && entry.cast_name.trim().is_empty() && !entry.name.trim().is_empty() {
+            if cont_find_asset_key(assets, entry.name) is .Some(at) { target = .Some(at) }
+        }
+        if !entry.asset_id.trim().is_empty() && target is .None {
+            issues.push(cont_issue("warning", "bible_link", "", "", "Story bible entry '${entry.id}' refers to missing asset '${entry.asset_id}'."))
+        }
+        if entry.asset_id.trim().is_empty() && !entry.cast_name.trim().is_empty() && target is .None && find_member(p, entry.cast_name) is .Some(_) {
+            // The cast exists but its identity was not found by key: connect by name as a last resort.
+            for i in 0..assets.len() {
+                if cont_same(assets[i].name, entry.cast_name) { target = .Some(i); break }
+            }
+        }
+        if target is .Some(at) {
+            if !entry.id.trim().is_empty() {
+                let has = assets[at].bible_ids.contains(entry.id)
+                if !has { assets[at].bible_ids.push(entry.id.clone()) }
+            }
+            if !entry.name.trim().is_empty() {
+                let oldname = assets[at].name.clone()
+                if oldname.is_empty() || oldname == assets[at].id || first_word_lower(oldname) == std.text.lower(entry.name.trim()) {
+                    assets[at].name = entry.name.trim().clone()
+                }
+            }
+            let old = assets[at].description.clone()
+            assets[at].description = cont_merge_text(old, entry.description)
+            cont_add_alias(mut assets, at, entry.id.clone())
+        } else {
+            let id = entry.id.trim().clone()
+            if id.is_empty() { id = "bible:${slugify(entry.name)}" }
+            if cont_find_asset_id(assets, id) is .Some(at) {
+                if !entry.id.trim().is_empty() {
+                    let has = assets[at].bible_ids.contains(entry.id)
+                    if !has { assets[at].bible_ids.push(entry.id.clone()) }
+                }
+                let old = assets[at].description.clone()
+                assets[at].description = cont_merge_text(old, entry.description)
+            } else {
+                let kind = cont_normalize_kind(entry.kind)
+                if kind.is_empty() {
+                    kind = if !entry.cast_name.is_empty() { "person" } else if !entry.asset_id.is_empty() { "prop" } else { "prop" }
+                }
+                let aliases: Vec<str> = []
+                if !entry.name.trim().is_empty() { aliases.push(entry.name.trim().clone()) }
+                if !entry.asset_id.trim().is_empty() { aliases.push(entry.asset_id.trim().clone()) }
+                let ids: Vec<str> = []
+                if !entry.id.trim().is_empty() { ids.push(entry.id.trim().clone()) }
+                assets.push(AssetIdentity {
+                    id, kind, name: if entry.name.trim().is_empty() { entry.id.clone() } else { entry.name.trim().clone() },
+                    file: "", digest: "", description: entry.description.clone(), bible_ids: ids, aliases, ..AssetIdentity {}
+                })
+            }
+        }
+    }
+
+    assets.sort_by(|a, b| a.id.cmp(b.id))
+    (assets, issues)
+}
+
+priv fn first_word_lower(s: str) -> str {
+    let parts = s.split_whitespace()
+    if parts.is_empty() { "" } else { std.text.lower(parts[0].clone()) }
+}
+
+// ---- Model and scene snapshots ------------------------------------------------------------
+
+priv fn cont_snapshot(scene: std.json.Value) -> ContSnapshot {
+    let snap = ContSnapshot {}
+    if scene.get_view("objects") is .Some(list) && list is .List { items } {
+        for i in 0..items.len() {
+            let obj = items[i]
+            let id = json_text(obj, "id")
+            if id.is_empty() { continue }
+            if json_text(obj, "type") == "model" {
+                let asset = json_text(obj, "asset")
+                if !asset.is_empty() { snap.props.push((id.clone(), asset)) }
+            }
+            let mat = json_text(obj, "material")
+            let fin = if obj.get_view("finishes") is .Some(v) { v.encode() } else { "" }
+            if !mat.is_empty() || !fin.is_empty() { snap.overrides.push((id.clone(), "$mat|$fin")) }
+        }
+    }
+    if scene.get_view("materials") is .Some(list) && list is .List { items } {
+        for i in 0..items.len() {
+            let m = items[i]
+            let id = json_text(m, "id")
+            if id.is_empty() { continue }
+            snap.materials.push((id.clone(), m.encode()))
+        }
+    }
+    snap.props.sort_by(|a, b| a.0.cmp(b.0))
+    snap.overrides.sort_by(|a, b| a.0.cmp(b.0))
+    snap.materials.sort_by(|a, b| a.0.cmp(b.0))
+    snap
+}
+
+priv fn cont_snap_sig(snap: ContSnapshot) -> str {
+    let out = ""
+    for (id, asset) in snap.props { out.push("prop:$id=$asset|") }
+    for (id, old) in snap.overrides { out.push("override:$id=$old|") }
+    for (id, body) in snap.materials { out.push("material:$id=$body|") }
+    out
+}
+
+priv fn cont_lookup_pair(pairs: [ (str, str) ], key: str) -> Option<str> {
+    for (k, v) in pairs { if k == key { return .Some(v.clone()) } }
+    .None
+}
+
+priv fn cont_snap_diff(prev: ContSnapshot, cur: ContSnapshot) -> (Vec<str>, Vec<str>) {
+    let props: Vec<str> = []
+    let mats: Vec<str> = []
+    for (id, asset) in cur.props {
+        let .Some(old) = cont_lookup_pair(prev.props, id) else {
+            props.push("adds model prop '$asset' as '$id'")
+            continue
+        }
+        if old != asset { props.push("changes model prop on '$id' from '$old' to '$asset'") }
+    }
+    for (id, old) in prev.props {
+        if cont_lookup_pair(cur.props, id) is .None { props.push("removes model prop '$old' from '$id'") }
+    }
+    for (id, value) in cur.overrides {
+        let .Some(old) = cont_lookup_pair(prev.overrides, id) else {
+            mats.push("sets a material overrides on '$id'")
+            continue
+        }
+        if old != value { mats.push("changes material overrides on '$id'") }
+    }
+    for (id, _) in prev.overrides {
+        if cont_lookup_pair(cur.overrides, id) is .None { mats.push("clears material overrides on '$id'") }
+    }
+    for (id, body) in cur.materials {
+        let .Some(old) = cont_lookup_pair(prev.materials, id) else {
+            mats.push("adds material '$id'")
+            continue
+        }
+        if old != body { mats.push("changes material '$id'") }
+    }
+    for (id, _) in prev.materials {
+        if cont_lookup_pair(cur.materials, id) is .None { mats.push("removes material '$id'") }
+    }
+    (props, mats)
+}
+
+priv fn cont_pair_lookup(pairs: [(str, str)], key: str) -> Option<str> {
+    for (k, v) in pairs { if k == key { return .Some(v.clone()) } }
+    .None
+}
+
+priv fn cont_pair_set(mut pairs: Vec<(str, str)>, key: str, value: str) {
+    for i in 0..pairs.len() {
+        if pairs[i].0 == key { pairs[i] = (key.clone(), value.clone()); return }
+    }
+    pairs.push((key.clone(), value.clone()))
+}
+
+priv fn cont_pair_remove(mut pairs: Vec<(str, str)>, key: str) {
+    for i in 0..pairs.len() {
+        if pairs[i].0 == key { let _ = pairs.try_remove(i); return }
+    }
+}
+
+priv fn cont_split_override(old: str) -> (str, str) {
+    let at = try { old.find("|")? } catch { std.NotFound { .. } => old.len() }
+    if at >= old.len() { return (old.clone(), "".clone()) }
+    (old[0..at].clone(), old[at + 1..old.len()].clone())
+}
+
+priv fn cont_json_remove(v: std.json.Value) -> bool {
+    if v.get_view("remove") is .Some(rv) { return rv.as_bool() == .Some(true) }
+    false
+}
+
+priv fn cont_apply_scene_patch(snap: ContSnapshot, patch: std.json.Value) -> ContSnapshot {
+    let out = snap.clone()
+    if patch.get_view("objects") is .Some(list) && list is .List { items } {
+        for i in 0..items.len() {
+            let obj = items[i]
+            let id = json_text(obj, "id")
+            if id.is_empty() { continue }
+            if cont_json_remove(obj) {
+                cont_pair_remove(mut out.props, id.clone())
+                cont_pair_remove(mut out.overrides, id.clone())
+                continue
+            }
+            if json_text(obj, "type") == "model" {
+                let asset = json_text(obj, "asset")
+                if !asset.is_empty() { cont_pair_set(mut out.props, id.clone(), asset) }
+            }
+            let has_mat = obj.get_view("material").is_some()
+            let has_fin = obj.get_view("finishes").is_some()
+            if has_mat || has_fin {
+                let old = cont_pair_lookup(out.overrides, id.clone()) ?? ""
+                let (old_mat, old_fin) = cont_split_override(old)
+                let new_mat = if has_mat { json_text(obj, "material") } else { old_mat }
+                let new_fin = if has_fin {
+                    if obj.get_view("finishes") is .Some(fv) { fv.encode() } else { "".clone() }
+                } else { old_fin }
+                cont_pair_set(mut out.overrides, id, "${new_mat}|${new_fin}")
+            }
+        }
+    }
+    if patch.get_view("materials") is .Some(list) && list is .List { items } {
+        for i in 0..items.len() {
+            let m = items[i]
+            let id = json_text(m, "id")
+            if id.is_empty() { continue }
+            if cont_json_remove(m) { cont_pair_remove(mut out.materials, id.clone()) }
+            else { cont_pair_set(mut out.materials, id.clone(), m.encode()) }
+        }
+    }
+    out.props.sort_by(|a, b| a.0.cmp(b.0))
+    out.overrides.sort_by(|a, b| a.0.cmp(b.0))
+    out.materials.sort_by(|a, b| a.0.cmp(b.0))
+    out
+}
+
+priv fn cont_base_snapshot(p: Project, s: Shot) -> (ContSnapshot, bool) {
+    if s.world_pose is .Some(pose) { return (cont_snapshot(pose.scene), true) }
+    if !s.world.is_empty() {
+        if p.worlds.find_index(|w| w.id == s.world) is .Some(wi) { return (cont_snapshot(p.worlds[wi].scene), true) }
+    }
+    (ContSnapshot {}, false)
+}
+
+priv fn cont_effective_snapshot(p: Project, s: Shot, fallback_prev: Option<ContSnapshot>, explicit: bool) -> Option<ContSnapshot> {
+    if cont_resolved(p, s) is .Some(scene) { return .Some(cont_snapshot(scene)) }
+    if !explicit && fallback_prev is .Some(prev) {
+        let base = prev.clone()
+        let snap = if s.scene.is_null() { base } else { cont_apply_scene_patch(base, s.scene) }
+        return .Some(snap)
+    }
+    let (base, have) = cont_base_snapshot(p, s)
+    if !have && s.scene.is_null() { return .None }
+    let snap = if s.scene.is_null() { base } else { cont_apply_scene_patch(base, s.scene) }
+    .Some(snap)
+}
+
+priv fn cont_resolved(p: Project, s: Shot) -> Option<std.json.Value> {
+    if !is_directed(s) { return .None }
+    if (try resolve_scene(p, s)) is .Ok(v) { return .Some(v) }
+    .None
+}
+
+priv fn cont_studio_sig(s: Shot) -> str {
+    let .Some(cfg) = s.bloodshot else { return "" }
+    let out = "shape:${cfg.shape}|rough:${cfg.roughness}"
+    let .Some(d) = cfg.design else { return out }
+    if d is .Object { keys, values } {
+        let pairs: Vec<(str, str)> = []
+        for i in 0..keys.len() {
+            let key = keys[i]
+            let ignored = ["orbit", "light", "samples", "lens", "aperture", "elevation", "crane", "arc", "distance", "dolly",
+                "aim", "focus", "rack", "shutter", "exposure", "contrast", "bloom", "vignette", "grain", "temperature",
+                "key_angle", "sweep", "twist", "lift", "diffusion", "softness", "rim_power", "fill", "wall", "floor"].any(|k| k == key)
+            if !ignored { pairs.push((key.clone(), values[i].encode())) }
+        }
+        pairs.sort_by(|a, b| a.0.cmp(b.0))
+        for (k, v) in pairs { out.push("|$k=$v") }
+    }
+    out
+}
+
+// ---- Continuity report --------------------------------------------------------------------
+
+priv fn cont_line_in_beat(line: (str, str), lines: [DialogueLine]) -> bool {
+    let (who, said) = line
+    if who.is_empty() {
+        return lines.any(|l| cont_same(l.text, said))
+    }
+    lines.any(|l| cont_same(l.speaker, who) && (cont_same(l.text, said) || l.text.contains(said) || said.contains(l.text)))
+}
+
+priv fn cont_base_issues(p: Project) -> Vec<ContinuityIssue> {
+    let issues: Vec<ContinuityIssue> = []
+
+    // Story links and structure.
+    for sc in p.story.scenes {
+        if !sc.act_id.is_empty() && p.story.acts.find_index(|a| a.id == sc.act_id) is .None {
+            issues.push(cont_issue("warning", "story_link", "", "", "Scene '${sc.id}' refers to missing act '${sc.act_id}'."))
+        }
+    }
+    for b in p.story.beats {
+        if !b.scene_id.is_empty() && p.story.scenes.find_index(|sc| sc.id == b.scene_id) is .None {
+            issues.push(cont_issue("warning", "story_link", "", "", "Beat '${b.id}' refers to missing scene '${b.scene_id}'."))
+        }
+        if cont_scene_of_beat(p, b) is .Some(si) {
+            let sc = p.story.scenes[si]
+            if !b.setting.trim().is_empty() && !sc.setting.trim().is_empty() && !cont_text_matches(b.setting, sc.setting) {
+                issues.push(cont_issue("warning", "beat_setting", "", "", "Beat '${b.id}' setting '${b.setting}' does not match scene '${sc.id}' setting '${sc.setting}'."))
+            }
+        }
+        for sid in b.shot_ids {
+            if find_shot_index(p, sid) is .None {
+                issues.push(cont_issue("warning", "beat_shot_missing", "", "", "Beat '${b.id}' refers to missing shot '$sid'."))
+            }
+        }
+        for line in b.lines {
+            if line.speaker.trim().is_empty() { continue }
+            if find_member(p, line.speaker) is .None {
+                issues.push(cont_issue("error", "beat_cast", "", "", "Beat '${b.id}': speaker '${line.speaker}' is not in the cast."))
+            }
+        }
+    }
+
+    // Cast declarations.
+    let cast_names = Set.new<str>()
+    for m in p.cast {
+        let key = std.text.lower(m.name.trim())
+        if !cast_names.insert(key) {
+            issues.push(cont_issue("warning", "cast_duplicate", "", "", "Cast member '${m.name}' appears more than once."))
+        }
+        if !CAST_KINDS.any(|k| k == m.kind) {
+            issues.push(cont_issue("warning", "cast_kind", "", "", "Cast member '${m.name}' has unknown kind '${m.kind}'."))
+        }
+        if !m.look.trim().is_empty() && !m.key.is_empty() && !m.key.starts_with(look_key(m)) {
+            issues.push(cont_issue("warning", "cast_key", "", "", "Cast member '${m.name}' picture key does not match its current look."))
+        }
+    }
+
+    // Surface declarations.
+    for a in p.surfaces {
+        if cont_surface_maps(a).is_empty() {
+            issues.push(cont_issue("error", "surface_missing", "", "", "Surface '${a.id}' has no map files."))
+        }
+    }
+    for a in p.props {
+        if a.file.trim().is_empty() {
+            issues.push(cont_issue("error", "prop_missing", "", "", "Prop '${a.id}' has no model file."))
+        }
+    }
+
+    // Checked references in shot scenes, worlds and bindings (deduplicated).
+    let seen_refs = Set.new<str>()
+    for w in p.worlds {
+        for pid in cont_scene_prop_ids(w.scene) {
+            if p.props.find_index(|a| a.id == pid) is .None {
+                let key = "prop|$pid"
+                if seen_refs.insert(key) {
+                    issues.push(cont_issue("error", "missing_asset", "", "", "World '${w.id}' references missing prop '$pid'."))
+                }
+            }
+        }
+        for sid in cont_scene_surface_ids(w.scene) {
+            if cont_builtin_surface(sid) { continue }
+            if p.surfaces.find_index(|a| a.id == sid) is .None {
+                let key = "surface|$sid"
+                if seen_refs.insert(key) {
+                    issues.push(cont_issue("error", "missing_asset", "", "", "World '${w.id}' references missing surface '$sid'."))
+                }
+            }
+        }
+    }
+
+    // Shader bindings.
+    for s in p.shots {
+        for binding in s.shader_bindings {
+            if !binding.revision.is_empty() && p.shaders.find_index(|r| r.id == binding.revision) is .None {
+                issues.push(cont_issue("warning", "shader_missing", s.id.clone(), "", "Shot '${s.id}' binds missing shader revision '${binding.revision}'."))
+            }
+        }
+    }
+
+    // Per-shot checks.
+    for s in p.shots {
+        // Shot cast names exist.
+        for name in s.cast {
+            if find_member(p, name) is .None {
+                issues.push(cont_issue("error", "cast_missing", s.id.clone(), "", "Shot '${s.id}' names '${name}' who is not in the cast."))
+            }
+        }
+
+        // Dialogue speaker exists and is in this shot's cast list.
+        let people = cont_shot_people(p, s)
+        for raw in s.dialogue.lines() {
+            if raw.trim().is_empty() { continue }
+            let (who, words) = cont_speaker(raw)
+            if who.is_empty() {
+                if people.is_empty() {
+                    issues.push(cont_issue("error", "dialogue_cast", s.id.clone(), "", "Shot '${s.id}' has dialogue with no speaker and no person in its cast."))
+                } else if people.len() > 1 {
+                    issues.push(cont_issue("warning", "dialogue_cast", s.id.clone(), "", "Shot '${s.id}' has dialogue with no speaker and several people in its cast."))
+                }
+                continue
+            }
+            if find_member(p, who) is .None {
+                issues.push(cont_issue("error", "dialogue_cast", s.id.clone(), "", "Shot '${s.id}': speaker '${who}' is not in the cast."))
+            } else if !s.cast.any(|n| cont_same(n, who)) {
+                issues.push(cont_issue("error", "dialogue_cast", s.id.clone(), "", "Shot '${s.id}': speaker '${who}' is not listed in the shot's cast."))
+            }
+        }
+
+        // Beat link matching.
+        if !s.beat_id.is_empty() && p.story.beats.find_index(|b| b.id == s.beat_id) is .None {
+            issues.push(cont_issue("warning", "beat_missing", s.id.clone(), "", "Shot '${s.id}' refers to missing beat '${s.beat_id}'."))
+        }
+        if cont_beat_of_shot(p, s) is .Some(bi) {
+            let beat = p.story.beats[bi]
+            // Setting vs explicit world.
+            let setting_ok = true
+            if !beat.setting.trim().is_empty() {
+                if !s.world.is_empty() {
+                    setting_ok = cont_text_matches(beat.setting, s.world) || cont_text_matches(beat.setting, s.name) ||
+                        cont_text_matches(beat.setting, s.prompt) || cont_text_matches(beat.setting, s.treatment) ||
+                        cont_text_matches(beat.setting, s.direction)
+                    if cont_scene_of_beat(p, beat) is .Some(si) {
+                        let sc = p.story.scenes[si]
+                        if !sc.setting.trim().is_empty() && (cont_text_matches(beat.setting, sc.setting) || cont_text_matches(sc.setting, s.world)) { setting_ok = true }
+                    }
+                }
+            }
+            if !setting_ok {
+                issues.push(cont_issue("warning", "beat_setting", s.id.clone(), "", "Shot '${s.id}' is linked to beat '${beat.id}' whose setting '${beat.setting}' does not match world '${s.world}'."))
+            }
+            // Beat lines vs shot dialogue/cast.
+            if !beat.lines.is_empty() {
+                for line in beat.lines {
+                    if !line.speaker.trim().is_empty() && !s.cast.any(|n| cont_same(n, line.speaker)) {
+                        issues.push(cont_issue("warning", "beat_dialogue", s.id.clone(), "", "Shot '${s.id}' is linked to beat '${beat.id}' but speaker '${line.speaker}' is not in the shot's cast."))
+                    }
+                }
+                let shot_lines: Vec<(str, str)> = []
+                for raw in s.dialogue.lines() {
+                    if raw.trim().is_empty() { continue }
+                    let parsed = cont_speaker(raw)
+                    if parsed.0.is_empty() && people.len() == 1 { shot_lines.push((people[0].clone(), parsed.1)) }
+                    else { shot_lines.push(parsed) }
+                }
+                if shot_lines.is_empty() {
+                    issues.push(cont_issue("warning", "beat_dialogue", s.id.clone(), "", "Shot '${s.id}' is linked to beat '${beat.id}' whose dialogue lines are missing from the shot."))
+                } else {
+                    for line in shot_lines {
+                        if !cont_line_in_beat(line, beat.lines) {
+                            let label = if line.0.is_empty() { line.1.clone() } else { "${line.0}: ${line.1}" }
+                            issues.push(cont_issue("warning", "beat_dialogue", s.id.clone(), "", "Shot '${s.id}' dialogue '$label' does not match beat '${beat.id}' lines."))
+                        }
+                    }
+                }
+            }
+        }
+
+        // World existence and renderer.
+        if !s.world.is_empty() {
+            if p.worlds.find_index(|w| w.id == s.world) is .Some(wi) {
+                let w = p.worlds[wi]
+                if w.renderer != s.kind {
+                    issues.push(cont_issue("warning", "world_renderer", s.id.clone(), "", "World '${s.world}' is saved for '${w.renderer}' but shot '${s.id}' uses '${s.kind}'."))
+                }
+            } else {
+                issues.push(cont_issue("error", "world_missing", s.id.clone(), "", "Shot '${s.id}' refers to missing world '${s.world}'."))
+            }
+        }
+
+        // Shot scene asset references.
+        if !s.scene.is_null() {
+            for pid in cont_scene_prop_ids(s.scene) {
+                if p.props.find_index(|a| a.id == pid) is .None {
+                    issues.push(cont_issue("error", "missing_asset", s.id.clone(), "", "Shot '${s.id}' uses missing prop '$pid'."))
+                }
+            }
+            for sid in cont_scene_surface_ids(s.scene) {
+                if cont_builtin_surface(sid) { continue }
+                if p.surfaces.find_index(|a| a.id == sid) is .None {
+                    issues.push(cont_issue("error", "missing_asset", s.id.clone(), "", "Shot '${s.id}' uses missing surface '$sid'."))
+                }
+            }
+        }
+    }
+
+    // Story bible link warnings.
+    let (_, bible_issues) = cont_registry_with_issues(p)
+    issues.append_cloned(bible_issues)
+
+    // World visit continuity: materials, props, renderer identity.
+    let visits: Vec<ContWorldVisit> = []
+    for s in p.shots {
+        if s.world.is_empty() { continue }
+        let prev: Option<u64> = .None
+        for vi in 0..visits.len() {
+            if visits[vi].world == s.world { prev = .Some(vi) }
+        }
+        if prev is .Some(vi) {
+            if !visits[vi].renderer.is_empty() && visits[vi].renderer != s.kind {
+                issues.push(cont_issue("warning", "world_renderer", s.id.clone(), visits[vi].shot_id.clone(),
+                    "World '${s.world}' changes renderer from '${visits[vi].renderer}' to '${s.kind}' at shot '${s.id}'."))
+            }
+            let explicit = s.reset_world || s.world_pose.is_some()
+            let got = cont_effective_snapshot(p, s, .Some(visits[vi].snapshot.clone()), explicit)
+            if !explicit {
+                if got is .Some(snap) {
+                    let sig = cont_snap_sig(snap)
+                    if sig != visits[vi].signature {
+                        let (prop_changes, mat_changes) = cont_snap_diff(visits[vi].snapshot, snap)
+                        for change in prop_changes {
+                            issues.push(cont_issue("warning", "prop_change", s.id.clone(), visits[vi].shot_id.clone(),
+                                "World '${s.world}': shot '${s.id}' $change after shot '${visits[vi].shot_id}' without a reset."))
+                        }
+                        for change in mat_changes {
+                            issues.push(cont_issue("warning", "material_change", s.id.clone(), visits[vi].shot_id.clone(),
+                                "World '${s.world}': shot '${s.id}' $change after shot '${visits[vi].shot_id}' without a reset."))
+                        }
+                    }
+                    visits[vi] = ContWorldVisit { world: s.world.clone(), shot_id: s.id.clone(), renderer: s.kind.clone(), signature: sig, snapshot: snap }
+                }
+            } else if got is .Some(snap) {
+                visits[vi] = ContWorldVisit { world: s.world.clone(), shot_id: s.id.clone(), renderer: s.kind.clone(), signature: cont_snap_sig(snap), snapshot: snap }
+            } else {
+                visits[vi].shot_id = s.id.clone()
+                visits[vi].renderer = s.kind.clone()
+            }
+        } else {
+            let got = cont_effective_snapshot(p, s, .None, true)
+            let snap = ContSnapshot {}
+            let sig = ""
+            if got is .Some(sm) {
+                snap = sm
+                sig = cont_snap_sig(snap)
+            }
+            visits.push(ContWorldVisit { world: s.world.clone(), shot_id: s.id.clone(), renderer: s.kind.clone(), signature: sig, snapshot: snap })
+        }
+    }
+
+    // Adjacent cut continuity outside shared worlds: same story scene/beat or Bloodshot product continuity.
+    for i in 1..p.shots.len() {
+        let prev = p.shots[i - 1]
+        let cur = p.shots[i]
+        if cur.world.is_empty() && prev.world.is_empty() {
+            let same_story = false
+            let pb = cont_beat_of_shot(p, prev)
+            let cb = cont_beat_of_shot(p, cur)
+            if pb is .Some(pi) && cb is .Some(ci) {
+                let b1 = p.story.beats[pi]
+                let b2 = p.story.beats[ci]
+                if b1.id == b2.id { same_story = true }
+                else if !b1.scene_id.is_empty() && b1.scene_id == b2.scene_id { same_story = true }
+            }
+            let both_studio = prev.kind == "bloodshot_3d" && cur.kind == "bloodshot_3d" && prev.bloodshot is .Some(_) && cur.bloodshot is .Some(_)
+            let same_product = both_studio && product_scene(prev) && product_scene(cur) && prev.template == cur.template
+            if same_story && !cur.reset_world && cur.world_pose is .None && is_directed(prev) && is_directed(cur) {
+                let prev_snap: Option<ContSnapshot> = if cont_resolved(p, prev) is .Some(pv) { .Some(cont_snapshot(pv)) }
+                    else if !prev.scene.is_null() { .Some(cont_snapshot(prev.scene)) } else { .None }
+                let cur_snap: Option<ContSnapshot> = if cont_resolved(p, cur) is .Some(cv) { .Some(cont_snapshot(cv)) }
+                    else if !cur.scene.is_null() { .Some(cont_snapshot(cur.scene)) } else { .None }
+                if prev_snap is .Some(ps) && cur_snap is .Some(cs) {
+                    if cont_snap_sig(ps) != cont_snap_sig(cs) {
+                        let (prop_changes, mat_changes) = cont_snap_diff(ps, cs)
+                        for change in prop_changes {
+                            issues.push(cont_issue("warning", "prop_change", cur.id.clone(), prev.id.clone(),
+                                "Shot '${cur.id}' $change after shot '${prev.id}' in the same scene without a reset."))
+                        }
+                        for change in mat_changes {
+                            issues.push(cont_issue("warning", "material_change", cur.id.clone(), prev.id.clone(),
+                                "Shot '${cur.id}' $change after shot '${prev.id}' in the same scene without a reset."))
+                        }
+                    }
+                }
+            }
+            if both_studio && (same_story || same_product) && !cur.reset_world && cur.world_pose is .None {
+                let a = cont_studio_sig(prev)
+                let b = cont_studio_sig(cur)
+                if a != b {
+                    issues.push(cont_issue("warning", "bloodshot_change", cur.id.clone(), prev.id.clone(),
+                        "Shot '${cur.id}' changes the Bloodshot design from shot '${prev.id}' without a reset."))
+                }
+            }
+        }
+    }
+
+    issues
+}
+
+pub fn continuity_report(p: Project) -> ContinuityReport {
+    let issues = cont_base_issues(p)
+    let ok = !issues.any(|i| i.severity == "error")
+    ContinuityReport { ok, issues }
+}
+
+priv fn cont_read_file(path: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    let got: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded_nofollow(path, 64 * 1024 * 1024)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    got
+}
+
+priv fn cont_report_root(root: str, p: Project) -> ContinuityReport needs { std.sys.Fs } {
+    let issues = cont_base_issues(p)
+    let dir = try { project_subdir(root, p.id, "assets")? } catch { CrimsonError { .. } => "" }
+    if !dir.is_empty() {
+        for a in p.props {
+            if a.file.trim().is_empty() { continue }
+            let path = std.path.join(dir, a.file.clone())
+            if !(std.sys.Fs.exists(path.clone()) ?? false) {
+                issues.push(cont_issue("error", "asset_missing", "", "", "Prop '${a.id}' file '${a.file}' is missing."))
+                continue
+            }
+            if cont_read_file(path) is .Some(raw) {
+                let expected = cont_embedded_digest(a.file.clone())
+                if !expected.is_empty() {
+                    let actual = std.enc.hex_32(std.crypto.sha256(raw.view_of()))
+                    if actual != expected {
+                        issues.push(cont_issue("error", "asset_digest", "", "", "Prop '${a.id}' file '${a.file}' digest changed."))
+                    }
+                }
+            }
+        }
+        for a in p.surfaces {
+            for (key, file) in cont_surface_maps(a) {
+                let path = std.path.join(dir, file.clone())
+                if !(std.sys.Fs.exists(path.clone()) ?? false) {
+                    issues.push(cont_issue("error", "surface_missing", "", "", "Surface '${a.id}' $key map '$file' is missing."))
+                    continue
+                }
+                if cont_read_file(path) is .Some(raw) {
+                    let expected = cont_embedded_digest(file.clone())
+                    if !expected.is_empty() {
+                        let actual = std.enc.hex_32(std.crypto.sha256(raw.view_of()))
+                        if actual != expected {
+                            issues.push(cont_issue("error", "surface_digest", "", "", "Surface '${a.id}' $key map '$file' digest changed."))
+                        }
+                    }
+                }
+            }
+        }
+        for m in p.cast {
+            if m.picture.trim().is_empty() { continue }
+            if !(std.sys.Fs.exists(m.picture.clone()) ?? false) {
+                issues.push(cont_issue("warning", "cast_picture_missing", "", "", "Cast member '${m.name}' picture is missing."))
+            }
+        }
+    }
+    let ok = !issues.any(|i| i.severity == "error")
+    ContinuityReport { ok, issues }
+}
+
+// ---- Storyboard and shot list export -------------------------------------------------------
+
+priv fn cont_beat_shots(p: Project, beat: Beat) -> Vec<(u64, Shot)> {
+    let out: Vec<(u64, Shot)> = []
+    for i in 0..p.shots.len() {
+        let s = p.shots[i]
+        let linked = s.beat_id == beat.id || beat.shot_ids.contains(s.id)
+        if linked { out.push((i, s.clone())) }
+    }
+    out
+}
+
+priv fn cont_shot_assets(assets: [AssetIdentity], shot_id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in assets { if a.shot_ids.contains(shot_id) { out.push(a.id.clone()) } }
+    out
+}
+
+priv fn cont_shot_issues(report: ContinuityReport, shot_id: str) -> Vec<ContinuityIssue> {
+    let out: Vec<ContinuityIssue> = []
+    for i in report.issues {
+        if i.shot_id == shot_id || (i.shot_id.is_empty() && i.related_shot_id == shot_id) { out.push(i.clone()) }
+    }
+    out
+}
+
+priv fn cont_format_issue(i: ContinuityIssue) -> str {
+    let link = if !i.shot_id.is_empty() { i.shot_id.clone() } else { "" }
+    let rel = if !i.related_shot_id.is_empty() { " -> ${i.related_shot_id}" } else { "" }
+    let where = if link.is_empty() { "" } else { " [$link$rel]" }
+    "[${i.severity}] ${i.kind}$where: ${i.message}"
+}
+
+pub fn shot_list_data(p: Project) -> ShotListData {
+    let tl = compute_timeline(p)
+    let report = continuity_report(p)
+    let assets = asset_registry(p)
+    let rows: Vec<ShotListRow> = []
+    let linked_shots = Set.new<u64>()
+
+    for ix in 0..p.shots.len() {
+        let s = p.shots[ix]
+        let t = tl.shots[ix]
+        let row = ShotListRow {
+            index: ix + 1, has_shot: true,
+            shot_id: s.id.clone(), name: s.name.clone(),
+            kind: s.kind.clone(), renderer: s.kind.clone(), template: s.template.clone(),
+            status: s.status.clone(), approved: s.approved,
+            duration_ms: t.end_ms - t.start_ms,
+            start_ms: t.start_ms, end_ms: t.end_ms, start_tc: t.start_tc.clone(), end_tc: t.end_tc.clone(),
+            cast: s.cast.clone(), dialogue: s.dialogue.clone(), world: s.world.clone(),
+            prompt: s.prompt.clone(), direction: s.direction.clone(), treatment: s.treatment.clone(),
+            assets: cont_shot_assets(assets, s.id),
+            continuity: cont_shot_issues(report, s.id),
+            ..ShotListRow {}
+        }
+        if cont_beat_of_shot(p, s) is .Some(bi) {
+            let b = p.story.beats[bi]
+            row.beat_id = b.id.clone()
+            row.beat_title = b.title.clone()
+            row.beat_purpose = b.purpose.clone()
+            row.beat_summary = b.summary.clone()
+            row.beat_status = b.status.clone()
+            row.setting = b.setting.clone()
+            row.lines = b.lines.clone()
+            if cont_scene_of_beat(p, b) is .Some(si) {
+                let sc = p.story.scenes[si]
+                row.scene_id = sc.id.clone()
+                row.scene_title = sc.title.clone()
+                if row.setting.trim().is_empty() { row.setting = sc.setting.clone() }
+                row.scene_id = sc.id.clone()
+                if cont_act_of_scene(p, sc) is .Some(ai) {
+                    let act = p.story.acts[ai]
+                    row.act_id = act.id.clone()
+                    row.act_title = act.title.clone()
+                }
+            }
+        }
+        rows.push(move row)
+    }
+
+    // Beats without any existing shot still appear as placeholder rows.
+    for b in p.story.beats {
+        let existing = cont_beat_shots(p, b)
+        if !existing.is_empty() { continue }
+        let row = ShotListRow {
+            index: rows.len() + 1, has_shot: false,
+            name: if b.title.trim().is_empty() { b.id.clone() } else { b.title.clone() },
+            beat_id: b.id.clone(), beat_title: b.title.clone(), beat_purpose: b.purpose.clone(),
+            beat_summary: b.summary.clone(), beat_status: b.status.clone(),
+            setting: b.setting.clone(), status: b.status.clone(), approved: b.approved,
+            lines: b.lines.clone(), ..ShotListRow {}
+        }
+        let lines_text: Vec<str> = []
+        let cast: Vec<str> = []
+        for line in b.lines {
+            if !line.speaker.trim().is_empty() {
+                if !cast.any(|c| cont_same(c, line.speaker)) { cast.push(line.speaker.clone()) }
+                lines_text.push("${line.speaker}: ${line.text}")
+            } else { lines_text.push(line.text.clone()) }
+        }
+        row.cast = cast
+        row.dialogue = std.text.join(lines_text, "\n")
+        if cont_scene_of_beat(p, b) is .Some(si) {
+            let sc = p.story.scenes[si]
+            row.scene_id = sc.id.clone()
+            row.scene_title = sc.title.clone()
+            if row.setting.trim().is_empty() { row.setting = sc.setting.clone() }
+            if cont_act_of_scene(p, sc) is .Some(ai) {
+                let act = p.story.acts[ai]
+                row.act_id = act.id.clone()
+                row.act_title = act.title.clone()
+            }
+        }
+        let notes: Vec<str> = []
+        for issue in report.issues {
+            if issue.kind == "beat_shot_missing" && issue.message.contains("'${b.id}'") { notes.push(issue.kind.clone()) }
+        }
+        if !notes.is_empty() {
+            row.continuity = notes.map(|k| cont_issue("warning", k.clone(), "", "", "Beat '${b.id}' has no existing shot."))
+        }
+        rows.push(move row)
+    }
+
+    ShotListData {
+        project_id: p.id.clone(), title: p.name.clone(),
+        story_title: p.story.title.clone(), logline: p.story.logline.clone(), tone: p.story.bible.tone.clone(),
+        fps: tl.fps, total_ms: tl.total_ms, duration_ms: tl.total_ms, timecode: tl.timecode.clone(),
+        acts: p.story.acts.clone(), scenes: p.story.scenes.clone(), beats: p.story.beats.clone(),
+        rows, assets, continuity: report,
+    }
+}
+
+pub fn shot_list_json(p: Project) -> str {
+    cont_pretty(shot_list_data(p))
+}
+
+priv fn cont_csv_cell(s: str) -> str {
+    let clean = s.replace("\"", "\"\"").replace("\r", " ").replace("\n", " / ")
+    "\"$clean\""
+}
+
+pub fn shot_list_csv(p: Project) -> str {
+    let data = shot_list_data(p)
+    let out = "index,has_shot,shot_id,name,beat_id,beat_title,act_title,scene_title,setting,kind,template,renderer,status,approved,duration_ms,start_ms,end_ms,start_tc,end_tc,cast,dialogue,world,assets,continuity,prompt\n"
+    for row in data.rows {
+        let cast = std.text.join(row.cast.clone(), "; ")
+        let assets = std.text.join(row.assets.clone(), "; ")
+        let cont = std.text.join(row.continuity.map(|i| "${i.severity}:${i.kind}:${i.message}"), "; ")
+        let cells: Vec<str> = [
+            "${row.index}", if row.has_shot { "yes" } else { "no" }, row.shot_id.clone(), row.name.clone(),
+            row.beat_id.clone(), row.beat_title.clone(), row.act_title.clone(), row.scene_title.clone(), row.setting.clone(),
+            row.kind.clone(), row.template.clone(), row.renderer.clone(), row.status.clone(), if row.approved { "yes" } else { "no" },
+            "${row.duration_ms}", "${row.start_ms}", "${row.end_ms}", row.start_tc.clone(), row.end_tc.clone(),
+            cast, row.dialogue.clone(), row.world.clone(), assets, cont, row.prompt.clone()
+        ]
+        let line = ""
+        for i in 0..cells.len() {
+            if i > 0 { line.push(",") }
+            line.push(cont_csv_cell(cells[i].clone()))
+        }
+        line.push("\n")
+        out.push(line)
+    }
+    out
+}
+
+priv fn cont_md_cell(s: str) -> str {
+    s.replace("|", "\\|").replace("\r", "").replace("\n", "<br>")
+}
+
+priv fn cont_md_text(s: str) -> str {
+    s.replace("\r", "")
+}
+
+priv fn cont_lines_text(lines: [DialogueLine]) -> str {
+    let out: Vec<str> = []
+    for l in lines {
+        if l.speaker.trim().is_empty() { out.push(l.text.clone()) }
+        else { out.push("${l.speaker}: ${l.text}") }
+    }
+    std.text.join(out, "<br>")
+}
+
+priv fn cont_shot_md(s: Shot, ix: u64, tl: TimelineSummary, report: ContinuityReport, assets: [AssetIdentity], indent: str) -> str {
+    let t = tl.shots[ix]
+    let out = "${indent}- **${s.id} · ${s.name}** — ${s.kind}/${s.template} · status ${s.status} · approved ${if s.approved { "yes" } else { "no" }} · ${t.start_tc} → ${t.end_tc} (${t.end_ms - t.start_ms} ms)\n"
+    if !s.cast.is_empty() { out.push("${indent}  - Cast: ${std.text.join(s.cast.clone(), ", ")}\n") }
+    if !s.dialogue.trim().is_empty() { out.push("${indent}  - Dialogue: ${cont_md_text(s.dialogue).replace("\n", " / ")}\n") }
+    if !s.world.is_empty() { out.push("${indent}  - World: ${s.world}${if s.reset_world { " (reset)" } else { "" }}\n") }
+    if !s.prompt.trim().is_empty() { out.push("${indent}  - Prompt: ${cont_md_text(s.prompt).replace("\n", " ")}\n") }
+    if !s.treatment.trim().is_empty() { out.push("${indent}  - Treatment: ${cont_md_text(s.treatment).replace("\n", " ")}\n") }
+    if !s.direction.trim().is_empty() { out.push("${indent}  - Direction: ${cont_md_text(s.direction).replace("\n", " ")}\n") }
+    let ids = cont_shot_assets(assets, s.id)
+    if !ids.is_empty() { out.push("${indent}  - Assets: ${std.text.join(ids, ", ")}\n") }
+    let issues = cont_shot_issues(report, s.id)
+    for issue in issues { out.push("${indent}  - Continuity: ${cont_format_issue(issue)}\n") }
+    out
+}
+
+pub fn storyboard_markdown(p: Project) -> str {
+    let tl = compute_timeline(p)
+    let report = continuity_report(p)
+    let assets = asset_registry(p)
+    let out = "# Storyboard — ${p.name}\n\n"
+    out.push("- Project: `${p.id}`\n")
+    out.push("- Format: ${p.format.width}x${p.format.height} @ ${p.format.fps} fps (${p.format.aspect})\n")
+    out.push("- Duration: ${tl.timecode} (${tl.total_ms} ms, ${tl.total_frames} frames)\n")
+    if !p.story.title.trim().is_empty() { out.push("- Story: ${p.story.title}\n") }
+    if !p.story.logline.trim().is_empty() { out.push("- Logline: ${p.story.logline}\n") }
+    if !p.story.bible.tone.trim().is_empty() { out.push("- Tone: ${p.story.bible.tone}\n") }
+    out.push("\n")
+
+    if !p.story.bible.entries.is_empty() {
+        out.push("## Story Bible\n\n")
+        for e in p.story.bible.entries {
+            let link = if !e.asset_id.trim().is_empty() { " → asset `${e.asset_id}`" } else if !e.cast_name.trim().is_empty() { " → cast ${e.cast_name}" } else { "" }
+            out.push("- **${e.name}** (`${e.id}`, ${e.kind})$link${if e.description.trim().is_empty() { "" } else { ": ${e.description}" }}\n")
+        }
+        out.push("\n")
+    }
+
+    // Order acts, scenes and beats by their order fields, then original position.
+    let act_indices: Vec<u64> = []
+    for i in 0..p.story.acts.len() { act_indices.push(i) }
+    act_indices.sort_by(|a, b| if p.story.acts[a].order == p.story.acts[b].order { a.cmp(b) } else { p.story.acts[a].order.cmp(p.story.acts[b].order) })
+    let done_scenes = Set.new<u64>()
+    let done_beats = Set.new<u64>()
+
+    if !p.story.acts.is_empty() {
+        out.push("## Acts and Scenes\n\n")
+        for ai in act_indices {
+            let act = p.story.acts[ai]
+            out.push("### Act: ${if act.title.trim().is_empty() { act.id.clone() } else { act.title.clone() }}\n\n")
+            if !act.summary.trim().is_empty() { out.push("${act.summary}\n\n") }
+            let scene_indices: Vec<u64> = []
+            for i in 0..p.story.scenes.len() { if p.story.scenes[i].act_id == act.id { scene_indices.push(i) } }
+            scene_indices.sort_by(|a, b| if p.story.scenes[a].order == p.story.scenes[b].order { a.cmp(b) } else { p.story.scenes[a].order.cmp(p.story.scenes[b].order) })
+            for si in scene_indices {
+                let _ = done_scenes.insert(si)
+                let sc = p.story.scenes[si]
+                out.push("#### Scene: ${if sc.title.trim().is_empty() { sc.id.clone() } else { sc.title.clone() }}\n\n")
+                if !sc.setting.trim().is_empty() { out.push("- Setting: ${sc.setting}\n") }
+                if !sc.summary.trim().is_empty() { out.push("- Summary: ${sc.summary}\n") }
+                out.push("\n")
+                let beat_indices: Vec<u64> = []
+                for bi in 0..p.story.beats.len() { if p.story.beats[bi].scene_id == sc.id { beat_indices.push(bi) } }
+                beat_indices.sort_by(|a, b| if p.story.beats[a].order == p.story.beats[b].order { a.cmp(b) } else { p.story.beats[a].order.cmp(p.story.beats[b].order) })
+                for bi in beat_indices {
+                    let _ = done_beats.insert(bi)
+                    out.push(cont_beat_md(p, p.story.beats[bi], tl, report, assets))
+                }
+                if p.story.beats.filter(|b| b.scene_id == sc.id).is_empty() { out.push("_No beats in this scene._\n\n") }
+            }
+            if p.story.scenes.filter(|sc| sc.act_id == act.id).is_empty() { out.push("_No scenes in this act._\n\n") }
+        }
+    }
+
+    // Scenes or beats outside known acts/scenes.
+    let extra_scenes: Vec<u64> = []
+    for i in 0..p.story.scenes.len() { if !done_scenes.contains(i) { extra_scenes.push(i) } }
+    let extra_beats: Vec<u64> = []
+    for i in 0..p.story.beats.len() { if !done_beats.contains(i) && p.story.beats[i].scene_id.is_empty() { extra_beats.push(i) } }
+    if !extra_scenes.is_empty() || !extra_beats.is_empty() {
+        out.push("## Unassigned Story\n\n")
+        for si in extra_scenes {
+            let sc = p.story.scenes[si]
+            out.push("### Scene: ${if sc.title.trim().is_empty() { sc.id.clone() } else { sc.title.clone() }}\n\n")
+            if !sc.setting.trim().is_empty() { out.push("- Setting: ${sc.setting}\n") }
+            out.push("\n")
+            for bi in 0..p.story.beats.len() {
+                if p.story.beats[bi].scene_id == sc.id && !done_beats.contains(bi) {
+                    let _ = done_beats.insert(bi)
+                    out.push(cont_beat_md(p, p.story.beats[bi], tl, report, assets))
+                }
+            }
+        }
+        for bi in extra_beats {
+            if !done_beats.contains(bi) {
+                let _ = done_beats.insert(bi)
+                out.push(cont_beat_md(p, p.story.beats[bi], tl, report, assets))
+            }
+        }
+    }
+
+    // Shots without beats.
+    let unlinked_shots = false
+    for ix in 0..p.shots.len() {
+        let s = p.shots[ix]
+        if cont_beat_of_shot(p, s) is .None {
+            if !unlinked_shots {
+                out.push("## Shots without Beats\n\n")
+                unlinked_shots = true
+            }
+            out.push(cont_shot_md(s, ix, tl, report, assets, ""))
+        }
+    }
+    if !unlinked_shots && p.shots.is_empty() && p.story.beats.is_empty() {
+        out.push("## Shots\n\n_No shots yet._\n\n")
+    }
+    if unlinked_shots { out.push("\n") }
+
+    if !assets.is_empty() {
+        out.push("## Assets\n\n")
+        for a in assets {
+            let shots = std.text.join(a.shot_ids.clone(), ", ")
+            let rends = std.text.join(a.renderers.clone(), ", ")
+            out.push("- **${a.name}** (`${a.id}`, ${a.kind})${if rends.is_empty() { "" } else { " · renderers: $rends" }}${if shots.is_empty() { "" } else { " · shots: $shots" }}${if a.file.is_empty() { "" } else { " · file: ${a.file}" }}${if a.digest.is_empty() { "" } else { " · digest: ${a.digest}" }}${if a.description.is_empty() { "" } else { " — ${a.description}" }}\n")
+        }
+        out.push("\n")
+    }
+
+    out.push("## Continuity\n\n")
+    if report.issues.is_empty() {
+        out.push("Continuity: OK. No issues found.\n")
+    } else {
+        out.push("Continuity: ${if report.ok { "OK" } else { "FAILED" }} (${report.issues.len()} issue(s)).\n\n")
+        for i in report.issues { out.push("- ${cont_format_issue(i)}\n") }
+    }
+    out
+}
+
+priv fn cont_beat_md(p: Project, b: Beat, tl: TimelineSummary, report: ContinuityReport, assets: [AssetIdentity]) -> str {
+    let out = "##### Beat: ${if b.title.trim().is_empty() { b.id.clone() } else { b.title.clone() }}\n\n"
+    out.push("- ID: `${b.id}` · status ${b.status} · approved ${if b.approved { "yes" } else { "no" }}${if b.pinned { " · pinned" } else { "" }}\n")
+    if !b.purpose.trim().is_empty() { out.push("- Purpose: ${b.purpose}\n") }
+    if !b.setting.trim().is_empty() { out.push("- Setting: ${b.setting}\n") }
+    if !b.summary.trim().is_empty() { out.push("- Summary: ${b.summary}\n") }
+    if !b.lines.is_empty() {
+        out.push("- Lines:\n")
+        for line in b.lines {
+            if line.speaker.trim().is_empty() { out.push("  - ${line.text}\n") }
+            else { out.push("  - ${line.speaker}: ${line.text}\n") }
+        }
+    }
+    let linked = cont_beat_shots(p, b)
+    if linked.is_empty() {
+        let refs = if b.shot_ids.is_empty() { "none".clone() } else { std.text.join(b.shot_ids.clone(), ", ") }
+        out.push("- Shots: **No shot yet.**${if !b.shot_ids.is_empty() { " (missing: $refs)" } else { "" }}\n\n")
+    } else {
+        out.push("- Shots:\n")
+        for (ix, s) in linked {
+            out.push(cont_shot_md(s, ix, tl, report, assets, "  "))
+        }
+        out.push("\n")
+    }
+    out
+}
+
+pub fn shot_list_markdown(p: Project) -> str {
+    let data = shot_list_data(p)
+    let out = "# Shot List — ${data.title}\n\n"
+    out.push("- Project: `${data.project_id}`\n")
+    out.push("- Duration: ${data.timecode} (${data.total_ms} ms) @ ${data.fps} fps\n")
+    if !data.story_title.trim().is_empty() { out.push("- Story: ${data.story_title}\n") }
+    if !data.logline.trim().is_empty() { out.push("- Logline: ${data.logline}\n") }
+    out.push("\n")
+
+    if !data.acts.is_empty() || !data.scenes.is_empty() || !data.beats.is_empty() {
+        out.push("## Acts, Scenes and Beats\n\n")
+        for act in data.acts {
+            out.push("### Act: ${if act.title.trim().is_empty() { act.id.clone() } else { act.title.clone() }}\n\n")
+            if !act.summary.trim().is_empty() { out.push("${act.summary}\n\n") }
+            for sc in data.scenes {
+                if sc.act_id != act.id { continue }
+                out.push("#### Scene: ${if sc.title.trim().is_empty() { sc.id.clone() } else { sc.title.clone() }}\n\n")
+                if !sc.setting.trim().is_empty() { out.push("- Setting: ${sc.setting}\n") }
+                if !sc.summary.trim().is_empty() { out.push("- Summary: ${sc.summary}\n") }
+                for b in data.beats {
+                    if b.scene_id != sc.id { continue }
+                    let linked = cont_beat_shots(p, b)
+                    let names = if linked.is_empty() { "no shot yet".clone() } else { std.text.join(linked.map(|pair| pair.1.id.clone()), ", ") }
+                    out.push("- **Beat ${b.id}** ${if b.title.trim().is_empty() { "" } else { "— ${b.title}" }} (${b.status}${if b.approved { ", approved" } else { "" }}) · shots: $names\n")
+                    if !b.setting.trim().is_empty() { out.push("  - Setting: ${b.setting}\n") }
+                    if !b.summary.trim().is_empty() { out.push("  - Summary: ${b.summary}\n") }
+                    for line in b.lines {
+                        if line.speaker.trim().is_empty() { out.push("  - Line: ${line.text}\n") }
+                        else { out.push("  - Line: ${line.speaker}: ${line.text}\n") }
+                    }
+                }
+                out.push("\n")
+            }
+        }
+        // Beats without a known scene/act still appear.
+        for b in data.beats {
+            if data.scenes.any(|sc| sc.id == b.scene_id) { continue }
+            let linked = cont_beat_shots(p, b)
+            let names = if linked.is_empty() { "no shot yet".clone() } else { std.text.join(linked.map(|pair| pair.1.id.clone()), ", ") }
+            out.push("- **Beat ${b.id}** ${if b.title.trim().is_empty() { "" } else { "— ${b.title}" }} (${b.status}) · scenes: ${b.scene_id} · shots: $names\n")
+            for line in b.lines {
+                if line.speaker.trim().is_empty() { out.push("  - Line: ${line.text}\n") }
+                else { out.push("  - Line: ${line.speaker}: ${line.text}\n") }
+            }
+        }
+        out.push("\n")
+    }
+
+    out.push("## Shots\n\n")
+    if data.rows.is_empty() {
+        out.push("_No shots yet._\n\n")
+    } else {
+        out.push("| # | Shot | Beat | Act / Scene | Kind | Template | Status | Approved | Start | End | Duration | Cast | Dialogue | Continuity |\n")
+        out.push("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n")
+        for row in data.rows {
+            let label = if row.has_shot { "${row.shot_id} · ${row.name}" } else { "_(no shot)_ ${row.name}" }
+            let beat = if row.beat_id.is_empty() { "" } else if row.beat_title.is_empty() { row.beat_id.clone() } else { "${row.beat_id} · ${row.beat_title}" }
+            let structure = if row.act_title.is_empty() && row.scene_title.is_empty() { row.scene_title.clone() } else if row.act_title.is_empty() { row.scene_title.clone() } else if row.scene_title.is_empty() { row.act_title.clone() } else { "${row.act_title} / ${row.scene_title}" }
+            let cast = std.text.join(row.cast.clone(), ", ")
+            let dialogue = if row.has_shot { cont_md_cell(row.dialogue.clone()) } else { cont_lines_text(row.lines.clone()) }
+            let cont = cont_md_cell(std.text.join(row.continuity.map(|i| "${i.severity}:${i.kind}: ${i.message}"), "; "))
+            out.push("| ${row.index} | ${cont_md_cell(label)} | ${cont_md_cell(beat)} | ${cont_md_cell(structure)} | ${cont_md_cell(row.kind)} | ${cont_md_cell(row.template)} | ${cont_md_cell(row.status)} | ${if row.approved { "yes" } else { "no" }} | ${row.start_tc} | ${row.end_tc} | ${row.duration_ms} ms | ${cont_md_cell(cast)} | $dialogue | $cont |\n")
+        }
+        out.push("\n")
+    }
+
+    if !data.assets.is_empty() {
+        out.push("## Assets\n\n")
+        for a in data.assets {
+            out.push("- **${a.name}** (`${a.id}`, ${a.kind}) · renderers: ${std.text.join(a.renderers.clone(), ", ")} · shots: ${std.text.join(a.shot_ids.clone(), ", ")}${if a.file.is_empty() { "" } else { " · file: ${a.file}" }}${if a.digest.is_empty() { "" } else { " · digest: ${a.digest}" }}\n")
+        }
+        out.push("\n")
+    }
+
+    out.push("## Continuity\n\n")
+    if data.continuity.issues.is_empty() {
+        out.push("Continuity: OK. No issues found.\n")
+    } else {
+        out.push("Continuity: ${if data.continuity.ok { "OK" } else { "FAILED" }} (${data.continuity.issues.len()} issue(s)).\n\n")
+        for issue in data.continuity.issues { out.push("- ${cont_format_issue(issue)}\n") }
+    }
+    out
+}
+
+// ---- Scene search ------------------------------------------------------------------------
+
+priv fn cont_field_score(field: str, tokens: [str], weight: u64, label: str, mut matched: Vec<str>) -> u64 {
+    let low = std.text.lower(field)
+    if low.trim().is_empty() { return 0 }
+    let score = 0u64
+    for token in tokens {
+        if !low.contains(token) { continue }
+        score += weight
+        let has = matched.any(|m| m == label)
+        if !has { matched.push(label.clone()) }
+    }
+    score
+}
+
+priv fn cont_find_snippet(hay: str, tokens: [str]) -> str {
+    let low = std.text.lower(hay)
+    let at: Option<u64> = .None
+    for token in tokens {
+        let found = try { low.find(token)? } catch { std.NotFound { .. } => 18446744073709551615u64 }
+        if found != 18446744073709551615u64 && (at is .None || found < (at ?? 0)) { at = .Some(found) }
+    }
+    let len = hay.len()
+    if len == 0 { return "" }
+    let start = if at is .Some(pos) {
+        let want = pos - std.num.min(pos, 48)
+        hay.floor_char_boundary(want)
+    } else { 0 }
+    let end = std.num.min(len, start + 140)
+    end = hay.floor_char_boundary(end)
+    let piece = hay[start..end].clone()
+    let clean = piece.replace("\r", "").replace("\n", " ").replace("\t", " ").trim().clone()
+    if start > 0 || end < len { "…${clean}…".clone() } else { clean }
+}
+
+priv fn cont_asset_text(assets: [AssetIdentity], shot_id: str) -> str {
+    let parts: Vec<str> = []
+    for a in assets {
+        if a.shot_ids.contains(shot_id) {
+            parts.push("${a.id} ${a.name} ${a.kind} ${a.description} ${a.file} ${std.text.join(a.aliases.clone(), " ")} ${std.text.join(a.bible_ids.clone(), " ")}")
+        }
+    }
+    std.text.join(parts, " | ")
+}
+
+priv fn cont_shot_world_text(p: Project, s: Shot) -> str {
+    if s.world.is_empty() { return "" }
+    let out = s.world.clone()
+    if p.worlds.find_index(|w| w.id == s.world) is .Some(wi) {
+        out.push(" ")
+        out.push(p.worlds[wi].renderer.clone())
+        out.push(" ")
+        out.push(p.worlds[wi].scene.encode())
+    }
+    out
+}
+
+priv fn cont_shot_beat_text(p: Project, s: Shot) -> (str, str, str) {
+    let .Some(bi) = cont_beat_of_shot(p, s) else { return ("", "".clone(), "".clone()) }
+    let b = p.story.beats[bi]
+    let text = "${b.id} ${b.title} ${b.purpose} ${b.setting} ${b.summary} ${b.status}"
+    for line in b.lines { text.push(" ${line.id} ${line.speaker} ${line.text} ${line.caption_text}") }
+    let scene_id = ""
+    if cont_scene_of_beat(p, b) is .Some(si) {
+        let sc = p.story.scenes[si]
+        scene_id = sc.id.clone()
+        text.push(" ${sc.id} ${sc.title} ${sc.setting} ${sc.summary}")
+        if cont_act_of_scene(p, sc) is .Some(ai) {
+            let act = p.story.acts[ai]
+            text.push(" ${act.id} ${act.title} ${act.summary}")
+        }
+    }
+    (b.id.clone(), scene_id, text)
+}
+
+pub fn search_scenes(p: Project, query: str, limit: u64) -> Vec<SceneMatch> {
+    let tokens = cont_tokenize(query)
+    if tokens.is_empty() { return [] }
+    let tl = compute_timeline(p)
+    let assets = asset_registry(p)
+    let matches: Vec<SceneMatch> = []
+    let query_low = std.text.lower(query.trim())
+    for ix in 0..p.shots.len() {
+        let s = p.shots[ix]
+        let t = tl.shots[ix]
+        let matched: Vec<str> = []
+        let score = 0u64
+        score += cont_field_score(s.name, tokens, 5, "name", mut matched)
+        score += cont_field_score(s.prompt, tokens, 3, "prompt", mut matched)
+        score += cont_field_score(s.treatment, tokens, 3, "treatment", mut matched)
+        score += cont_field_score(s.direction, tokens, 3, "direction", mut matched)
+        score += cont_field_score(s.dialogue, tokens, 3, "dialogue", mut matched)
+        score += cont_field_score(std.text.join(s.cast.clone(), " "), tokens, 3, "cast", mut matched)
+        score += cont_field_score(s.world, tokens, 4, "world", mut matched)
+        let world_text = cont_shot_world_text(p, s)
+        if !world_text.is_empty() {
+            score += cont_field_score(world_text, tokens, 2, "world_scene", mut matched)
+        }
+        let scene_json = s.scene.encode()
+        score += cont_field_score(scene_json, tokens, 1, "scene", mut matched)
+        if s.bloodshot is .Some(cfg) {
+            score += cont_field_score(std.json.encode(cfg), tokens, 1, "bloodshot", mut matched)
+        }
+        for binding in s.shader_bindings {
+            score += cont_field_score("${binding.revision} ${binding.material} ${std.text.join(binding.targets.clone(), " ")}", tokens, 1, "shader", mut matched)
+        }
+        let asset_text = cont_asset_text(assets, s.id)
+        score += cont_field_score(asset_text, tokens, 3, "assets", mut matched)
+        let (beat_id, scene_id, btext) = cont_shot_beat_text(p, s)
+        score += cont_field_score(btext, tokens, 3, "beat", mut matched)
+        let story_text = "${p.story.title} ${p.story.logline} ${p.story.source_text} ${p.story.bible.tone}"
+        for entry in p.story.bible.entries {
+            story_text.push(" ${entry.id} ${entry.name} ${entry.kind} ${entry.description} ${entry.cast_name} ${entry.asset_id}")
+        }
+        score += cont_field_score(story_text, tokens, 2, "story", mut matched)
+        if !query_low.is_empty() {
+            let all = "${s.name} ${s.prompt} ${s.treatment} ${s.direction} ${s.dialogue} ${s.world} ${scene_json} ${asset_text} ${btext} ${story_text}"
+            if std.text.lower(all).contains(query_low) { score += 4u64 }
+        }
+        if score == 0 { continue }
+        let snippet_source = s.name.clone()
+        if !s.prompt.trim().is_empty() { snippet_source.push(" — "); snippet_source.push(s.prompt.clone()) }
+        if btext.len() > 0 && !matched.any(|m| m == "prompt" || m == "name") { snippet_source = btext.clone() }
+        if matched.len() > 0 && (matched.contains("world") || matched.contains("world_scene") || matched.contains("scene")) && !s.world.is_empty() && !std.text.lower(snippet_source).contains(std.text.lower(s.world)) {
+            snippet_source.push(" [${s.world}]")
+        }
+        if matched.contains("assets") && !asset_text.is_empty() && !std.text.lower(snippet_source).contains(std.text.lower(tokens[0])) {
+            snippet_source.push(" [${asset_text}]")
+        }
+        let hit = SceneMatch {
+            shot_id: s.id.clone(), beat_id: beat_id.clone(), score,
+            snippet: cont_find_snippet(snippet_source, tokens), renderer: s.kind.clone(), kind: s.kind.clone(),
+            name: s.name.clone(), matched, scene_id, start_tc: t.start_tc.clone(), end_tc: t.end_tc.clone(), position: ix,
+        }
+        matches.push(move hit)
+    }
+    matches.sort_by(|a, b| if a.score == b.score { a.position.cmp(b.position) } else { b.score.cmp(a.score) })
+    if limit > 0 && matches.len() > limit { return matches.slice(0, limit) }
+    matches
+}
+
+// ---- Command line and MCP ------------------------------------------------------------------
+
+priv fn cont_flag(args: [str], name: str, fallback: str) -> str {
+    let i = 0u64
+    while i < args.len() {
+        if args[i] == name && i + 1 < args.len() { return args[i + 1].clone() }
+        i += 1
+    }
+    fallback.clone()
+}
+
+priv fn cont_has_flag(args: [str], name: str) -> bool {
+    for a in args { if a == name { return true } }
+    false
+}
+
+priv fn cont_report_text(p: Project, report: ContinuityReport) -> str {
+    if report.issues.is_empty() { return "Continuity: OK — no issues in “${p.name}”." }
+    let errors = report.issues.filter(|i| i.severity == "error").len()
+    let warnings = report.issues.len() - errors
+    let out = "Continuity: ${if report.ok { "OK" } else { "FAILED" }} — ${report.issues.len()} issue(s) (${errors} error(s), ${warnings} warning(s)) in “${p.name}”.\n"
+    for i in report.issues { out.push("- ${cont_format_issue(i)}\n") }
+    out.trim()
+}
+
+priv fn cont_assets_text(assets: [AssetIdentity]) -> str {
+    if assets.is_empty() { return "No production assets in this project." }
+    let out: Vec<str> = []
+    for a in assets {
+        let line = "${a.id}  [${a.kind}]  ${a.name}"
+        let parts = line.clone()
+        if !a.renderers.is_empty() { parts.push("  renderers: ${std.text.join(a.renderers.clone(), ", ")}") }
+        if !a.shot_ids.is_empty() { parts.push("  shots: ${std.text.join(a.shot_ids.clone(), ", ")}") }
+        if !a.file.is_empty() { parts.push("  file: ${a.file}") }
+        if !a.digest.is_empty() { parts.push("  digest: ${a.digest}") }
+        if !a.description.is_empty() { parts.push("  ${a.description}") }
+        out.push(parts)
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn cont_search_text(query: str, matches: [SceneMatch]) -> str {
+    if matches.is_empty() { return "No scenes matched “$query”." }
+    let out: Vec<str> = []
+    for m in matches {
+        let beat = if m.beat_id.is_empty() { "" } else { "  beat: ${m.beat_id}" }
+        out.push("${m.score}  ${m.shot_id} · ${m.name}  [${m.renderer}]$beat\n    ${m.snippet}")
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn cont_shotlist_text(p: Project, format: str) -> str fails { CrimsonError } {
+    let fmt = std.text.lower(if format.trim().is_empty() { "md".clone() } else { format.trim().clone() })
+    if fmt == "md" || fmt == "markdown" { return shot_list_markdown(p) }
+    if fmt == "json" { return shot_list_json(p) }
+    if fmt == "csv" { return shot_list_csv(p) }
+    fail crimson_err("usage", "Choose --format md, json or csv.")
+}
+
+pub fn continuity_cli(root: str, repo_root: str, args: [str]) -> Result<str, CrimsonError> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let usage = crimson_err("usage", "Use crimson continuity PROJECT [check|assets|shotlist [--format md|json|csv] [--out FILE] | search QUERY [--limit N]] [--json].")
+    if args.len() < 2 || args[1].trim().is_empty() || args[1].starts_with("--") { fail usage }
+    let project_said = args[1].clone()
+    let verb = "check"
+    let start = 2u64
+    if args.len() > 2 && !args[2].starts_with("--") {
+        verb = args[2].clone()
+        start = 3
+        if !["check", "assets", "shotlist", "search"].any(|v| v == verb) { fail usage }
+    }
+    let format = ""
+    let out_file = ""
+    let limit = 10u64
+    let json_flag = false
+    let query_parts: Vec<str> = []
+    let i = start
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--json" { json_flag = true; i += 1; continue }
+        if arg == "--format" {
+            if i + 1 >= args.len() { fail usage }
+            format = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if arg.starts_with("--format=") {
+            format = arg[9..arg.len()].clone()
+            i += 1
+            continue
+        }
+        if arg == "--out" {
+            if i + 1 >= args.len() { fail usage }
+            out_file = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if arg.starts_with("--out=") {
+            out_file = arg[6..arg.len()].clone()
+            i += 1
+            continue
+        }
+        if arg == "--limit" {
+            if i + 1 >= args.len() { fail usage }
+            let n = std.num.parse_u64(args[i + 1].clone()) ?? 18446744073709551615u64
+            if n == 18446744073709551615u64 { fail crimson_err("usage", "Give --limit a whole number.") }
+            limit = n
+            i += 2
+            continue
+        }
+        if arg.starts_with("--limit=") {
+            let n = std.num.parse_u64(arg[8..arg.len()].clone()) ?? 18446744073709551615u64
+            if n == 18446744073709551615u64 { fail crimson_err("usage", "Give --limit a whole number.") }
+            limit = n
+            i += 1
+            continue
+        }
+        if arg.starts_with("--") { fail usage }
+        if verb != "search" { fail usage }
+        query_parts.push(arg.clone())
+        i += 1
+    }
+
+    let (at, id) = find_video(root, project_said)?
+    let p = load_project(at, id)?
+    if verb == "check" {
+        let report = if at.is_empty() { continuity_report(p.clone()) } else { cont_report_root(at.clone(), p.clone()) }
+        if json_flag { return .Ok(cont_pretty(report)) }
+        return .Ok(cont_report_text(p, report))
+    }
+    if verb == "assets" {
+        let assets = asset_registry(p)
+        if json_flag || std.text.lower(format.trim()) == "json" { return .Ok(cont_pretty(assets)) }
+        return .Ok(cont_assets_text(assets))
+    }
+    if verb == "shotlist" {
+        let fmt = if format.trim().is_empty() { if json_flag { "json".clone() } else { "md".clone() } } else { format.clone() }
+        let text = cont_shotlist_text(p, fmt)?
+        if !out_file.is_empty() {
+            try { std.sys.write_text(out_file.clone(), text.clone())? } catch { e => fail crimson_err("fs_error", "Could not write $out_file: $e") }
+            return .Ok("Wrote ${std.text.lower(if fmt.trim().is_empty() { "md".clone() } else { fmt.clone() })} shot list to $out_file.")
+        }
+        return .Ok(text)
+    }
+    if query_parts.is_empty() { fail crimson_err("usage", "Use crimson continuity PROJECT search QUERY [--limit N].") }
+    let query = std.text.join(query_parts, " ")
+    let matches = search_scenes(p, query, limit)
+    if json_flag { return .Ok(cont_pretty(matches)) }
+    .Ok(cont_search_text(query, matches))
+}
+
+pub fn continuity_tool_schemas() -> Vec<str> {
+    let out: Vec<str> = [
+        r#"{"name":"crimson_continuity","description":"Production assets, continuity checks, shot lists and scene search. action check returns the continuity report, assets returns the renderer-agnostic asset registry, shotlist returns markdown, JSON or CSV, and search finds shots by description. Offline and free.","inputSchema":{"type":"object","additionalProperties":false,"properties":{"project_id":{"type":"string"},"action":{"enum":["check","assets","shotlist","search"]},"format":{"enum":["md","json","csv"]},"query":{"type":"string"},"limit":{"type":"integer","minimum":0}},"required":["project_id"]}}"#,
+        r#"{"name":"crimson_shot_list","description":"Export the storyboard shot list with acts, scenes, beats, shot timings, cast, dialogue, assets and continuity warnings. format is md, json or csv. Offline and free.","inputSchema":{"type":"object","additionalProperties":false,"properties":{"project_id":{"type":"string"},"format":{"enum":["md","json","csv"]}},"required":["project_id"]}}"#,
+        r#"{"name":"crimson_search_scenes","description":"Search shots by description across prompts, treatment, dialogue, cast, worlds, scene data, assets, beats and story text. Returns ranked matches with snippets. Offline and free.","inputSchema":{"type":"object","additionalProperties":false,"properties":{"project_id":{"type":"string"},"query":{"type":"string"},"limit":{"type":"integer","minimum":0}},"required":["project_id","query"]}}"#,
+    ]
+    out
+}
+
+priv fn cont_arg_str(args: std.json.Value, key: str, fallback: str) -> str {
+    if args.get_view(key) is .Some(v) {
+        if v.as_str() is .Some(s) { return s }
+    }
+    fallback.clone()
+}
+
+priv fn cont_arg_u64(args: std.json.Value, key: str, fallback: u64) -> u64 {
+    if args.get_view(key) is .Some(v) {
+        if v.as_u64() is .Some(n) { return n }
+    }
+    fallback
+}
+
+pub fn continuity_mcp(root: str, repo_root: str, tool: str, args: std.json.Value) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    if !["crimson_continuity", "crimson_shot_list", "crimson_search_scenes"].any(|t| t == tool) { return .None }
+    let project = cont_arg_str(args.clone(), "project_id", "")
+    let (at, id) = find_video(root, project)?
+    let p = load_project(at, id)?
+    if tool == "crimson_shot_list" {
+        let fmt = cont_arg_str(args.clone(), "format", "md")
+        return .Some(cont_shotlist_text(p, fmt)?)
+    }
+    if tool == "crimson_search_scenes" {
+        let query = cont_arg_str(args.clone(), "query", "")
+        if query.trim().is_empty() { fail crimson_err("usage", "Give query to search scenes.") }
+        let limit = cont_arg_u64(args.clone(), "limit", 10)
+        return .Some(cont_pretty(search_scenes(p, query, limit)))
+    }
+    let action = cont_arg_str(args.clone(), "action", "check")
+    if action == "check" {
+        let report = if at.is_empty() { continuity_report(p.clone()) } else { cont_report_root(at.clone(), p.clone()) }
+        return .Some(cont_pretty(report))
+    }
+    if action == "assets" {
+        return .Some(cont_pretty(asset_registry(p)))
+    }
+    if action == "shotlist" {
+        let fmt = cont_arg_str(args.clone(), "format", "md")
+        return .Some(cont_shotlist_text(p, fmt)?)
+    }
+    if action == "search" {
+        let query = cont_arg_str(args.clone(), "query", "")
+        if query.trim().is_empty() { fail crimson_err("usage", "Give query to search scenes.") }
+        let limit = cont_arg_u64(args.clone(), "limit", 10)
+        return .Some(cont_pretty(search_scenes(p, query, limit)))
+    }
+    fail crimson_err("usage", "Choose action check, assets, shotlist or search.")
+}

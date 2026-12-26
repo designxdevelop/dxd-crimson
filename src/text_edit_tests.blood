@@ -1,0 +1,515 @@
+namespace dxd_crimson
+
+// Tests for 1.5 text edits, ripple/roll/slip, J/L cuts, line replacement, markers and transitions.
+
+priv fn te_test_project() -> Project {
+    Project {
+        id: "edit-15",
+        name: "Edit 1.5",
+        format: Format { fps: 30 },
+        shots: [
+            Shot { id: "shot-01", name: "A", kind: "media", video_path: "/a.mp4", duration_ms: 2000, source_ms: 4000, trim_in_ms: 1000 },
+            Shot { id: "shot-02", name: "B", kind: "media", video_path: "/b.mp4", duration_ms: 1000, source_ms: 2000, trim_in_ms: 0 },
+            Shot { id: "shot-03", name: "C", kind: "title_card", duration_ms: 1500 },
+        ],
+        audio_clips: [
+            AudioClip { id: "audio-01", track: "effect", name: "Hit", path: "/e.wav", start_ms: 3000, duration_ms: 500, source_ms: 500 },
+        ],
+        layers: [
+            std.json.Value.parse(r#"{"id":"cap-01","type":"caption","text":"Hello there","start_ms":1000,"duration_ms":3000}"#) ?? .Null,
+        ],
+    }
+}
+
+priv fn te_test_scene(fps: u64, id: str) -> Project {
+    Project {
+        id: id.clone(), name: id.clone(), format: Format { fps },
+        shots: [
+            Shot { id: "shot-01", name: "A", kind: "title_card", duration_ms: 2000 },
+            Shot { id: "shot-02", name: "B", kind: "title_card", duration_ms: 2000 },
+            Shot { id: "shot-03", name: "C", kind: "title_card", duration_ms: 1000 },
+        ],
+        audio_clips: [
+            AudioClip { id: "audio-01", track: "effect", path: "/cross.wav", start_ms: 0, duration_ms: 4000, source_ms: 4000 },
+        ],
+    }
+}
+
+priv fn te_test_trans_cli(root: str, args: [str]) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let result = transitions_cli(root, ".", args)?
+    match result {
+        .Ok(text) => text,
+        .Err(e) => fail e,
+    }
+}
+
+test "ripple trim, roll and slip follow frames and footage limits" {
+    let p = te_test_project()
+    // Ripple trim the end shorter: 15 frames come out of the first shot, later sound and captions follow.
+    let shorter = ripple_trim_shot(mut p, "shot-01", "end", 15)
+    assert shorter.frames == 15 && shorter.total_frames == 120
+    let tl = compute_timeline(p)
+    assert tl.shots.map(|s| s.frames) == [45u64, 30, 45]
+    assert p.shots[0].duration_ms == 1500 && p.audio_clips[0].start_ms == 2500
+    assert mcp_arg_u64(p.layers[0], "duration_ms", 0) == 2500
+    // Extending the end uses remaining source room and inserts time for later overlays and sound.
+    let longer = ripple_trim_shot_snap(mut p, "shot-01", "end", -30, 0)
+    assert longer.frames == -30 && compute_timeline(p).shots[0].frames == 75
+    assert compute_timeline(p).total_frames == 150 && p.audio_clips[0].start_ms == 3500
+    // Trimming the head shortens from the start while keeping the clip's timeline position.
+    let head = ripple_trim_shot(mut p, "shot-02", "start", 10)
+    assert head.frames == 10 && p.shots[1].trim_in_ms == frame_to_trim_ms(10, 30)
+    // Extending the head brings back trimmed media, bounded by trim_in_ms.
+    let p2 = te_test_project()
+    trim_shot_start(mut p2, compute_timeline(p2), 0, 10)
+    let extended = ripple_trim_shot(mut p2, "shot-01", "start", -999)
+    assert extended.frames == -40 && p2.shots[0].trim_in_ms == 0 && compute_timeline(p2).shots[0].frames == 90
+    // An extension stops at the media's room.
+    let p3 = te_test_project()
+    let extended3 = ripple_trim_shot(mut p3, "shot-01", "end", -999)
+    assert extended3.frames == -30 && compute_timeline(p3).shots[0].frames == 90
+    // Ripple trim audio end closes the gap in later sound and overlays.
+    let a = te_test_project()
+    a.audio_clips.push(AudioClip { id: "audio-02", track: "effect", path: "/f.wav", start_ms: 4000, duration_ms: 1000, source_ms: 1000 })
+    let audio_trim = ripple_trim_audio(mut a, "audio-01", "end", 5)
+    assert audio_trim.frames == 5 && a.audio_clips[0].duration_ms == frames_to_ms(10, 30)
+    assert a.audio_clips[1].start_ms == 3833 || a.audio_clips[1].start_ms == 3834
+
+    // Roll moves the cut after shot-01 later: shot-01 grows, shot-02 shrinks, total stays.
+    let r = te_test_project()
+    let before_total = compute_timeline(r).total_frames
+    let rolled = roll_edit(mut r, "shot-01", 10)
+    assert rolled.frames == 10 && compute_timeline(r).total_frames == before_total
+    assert compute_timeline(r).shots.map(|s| s.frames) == [70u64, 20, 45]
+    assert r.shots[1].trim_in_ms == frame_to_trim_ms(10, 30)
+    // Positive roll stops at the right clip's shortest length and the left clip's footage room.
+    let r2 = te_test_project()
+    let maxed = roll_edit(mut r2, "shot-01", 999)
+    assert maxed.frames == 28 && compute_timeline(r2).shots.map(|s| s.frames) == [88u64, 2, 45]
+    assert compute_timeline(r2).total_frames == before_total
+    // Rolling back is limited by both right trim_in and left shortest clip.
+    let back = roll_edit(mut r2, "shot-01", -999)
+    assert back.frames == -28 && compute_timeline(r2).shots.map(|s| s.frames) == [60u64, 30, 45]
+    assert r2.shots[1].trim_in_ms == 0
+    // Shot-02 starts at the media's first frame, so rolling it earlier is blocked by its zero trim.
+    let q = te_test_project()
+    let blocked = roll_edit(mut q, "shot-01", -20)
+    assert blocked.frames == 0 && compute_timeline(q).shots.map(|s| s.frames) == [60u64, 30, 45]
+    // Drawn shot-03 can stretch earlier while shot-02 gives up frames.
+    let stretched = roll_edit(mut r, "shot-02", 5)
+    assert stretched.frames == 5 && compute_timeline(r).shots.map(|s| s.frames) == [70u64, 25, 40]
+
+    // Slip changes the in point only, bounded by source_ms, without changing start or duration.
+    let s = te_test_project()
+    let slipped = slip_edit(mut s, "shot-01", 999)
+    assert slipped.frames == 999 && s.shots[0].trim_in_ms == frame_to_trim_ms(60, 30)
+    assert s.shots[0].duration_ms == 2000 && compute_timeline(s).shots[0].start_frame == 0
+    let slipped_back = slip_edit(mut s, "shot-01", -999)
+    assert slipped_back.trim_in_ms == 0 && s.shots[0].duration_ms == 2000
+    // Drawn clips have no source limits, so their trim does not slip.
+    let drawn = slip_edit(mut s, "shot-03", 15)
+    assert drawn.trim_in_ms == 0 && s.shots[2].trim_in_ms == 0
+    // Audio slips within source_ms as well.
+    let au = te_test_project()
+    au.audio_clips[0].source_ms = 2000
+    au.audio_clips[0].duration_ms = 1000
+    let aslip = slip_edit(mut au, "audio-01", 5)
+    assert aslip.frames == 5 && au.audio_clips[0].trim_in_ms == frame_to_trim_ms(5, 30) && au.audio_clips[0].duration_ms == 1000
+}
+
+test "cut by captions keeps captions, music and anchored cues in sync" {
+    provide { std.sys.Host } {
+        let p = Project {
+            id: "cut-text",
+            name: "Cut text",
+            format: Format { fps: 30 },
+            shots: [
+                Shot { id: "shot-01", name: "A", kind: "title_card", duration_ms: 2000 },
+                Shot { id: "shot-02", name: "B", kind: "title_card", duration_ms: 2000 },
+                Shot { id: "shot-03", name: "C", kind: "title_card", duration_ms: 2000 },
+            ],
+            audio_clips: [
+                AudioClip { id: "audio-01", track: "music", path: "/m.mp3", start_ms: 500, duration_ms: 3000, source_ms: 3000 },
+            ],
+            layers: [
+                std.json.Value.parse(r#"{"id":"cap-01","type":"caption","text":"Hello big world","start_ms":0,"duration_ms":2000}"#) ?? .Null,
+                std.json.Value.parse(r#"{"id":"cap-02","type":"caption","text":"Second line","start_ms":2000,"duration_ms":2000}"#) ?? .Null,
+                std.json.Value.parse(r#"{"id":"cap-03","type":"caption","text":"Third line","start_ms":4000,"duration_ms":2000}"#) ?? .Null,
+            ],
+        }
+        let res = cut_by_text_quotes("/nowhere", "/nowhere", mut p, ["big"])?
+        assert res.source == "captions" && res.removed_frames == 20 && res.removed_ms == 667
+        assert res.timeline.total_frames == 160 && res.timeline.total_ms == 5333
+        let caps = visible_captions(p)
+        assert caps.len() == 3 && caps[0].text == "Hello world" && caps[0].start_ms == 0 && caps[0].end_ms == 1333
+        assert caps[1].text == "Second line" && caps[1].start_ms == 1333 && caps[1].end_ms == 3333
+        assert caps[2].start_ms == 3333 && caps[2].end_ms == 5333
+        // Music stays on its own starting clock while the picture shortens.
+        assert p.audio_clips[0].start_ms == 500 && p.audio_clips[0].duration_ms == 3000
+        // A cue anchored to the third shot moves with the new cut.
+        let anchored = Project {
+            id: "anchor-cut", name: "Anchor", format: Format { fps: 30 },
+            shots: [
+                Shot { id: "shot-01", name: "A", kind: "title_card", duration_ms: 2000 },
+                Shot { id: "shot-02", name: "B", kind: "title_card", duration_ms: 2000 },
+                Shot { id: "shot-03", name: "C", kind: "title_card", duration_ms: 2000 },
+            ],
+            audio_clips: [
+                AudioClip { id: "audio-01", track: "effect", path: "/hit.wav", start_ms: 4000, duration_ms: 500, source_ms: 500, anchor: .Some(CueAnchor { kind: "shot_start", shot_id: "shot-03" }) },
+            ],
+        }
+        let _ = cut_by_text("/nowhere", "/nowhere", mut anchored, [], TextCutOptions { from_ms: .Some(500), to_ms: .Some(1000), ..TextCutOptions {} })?
+        let ix3 = find_shot_index(anchored, "shot-03") ?? 0
+        assert compute_timeline(anchored).shots[ix3].start_ms == 3500 && anchored.audio_clips[0].start_ms == 3500
+    }
+}
+
+test "cut by explicit time range and synthetic transcript file closes every gap" {
+    provide { std.sys.Host } {
+        let root = "${temp_dir()}/crimson-cut-text-${std.sys.Process.pid()}-${now_ms()}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let file = "$root/transcript.json"
+        std.sys.write_text(file.clone(), r#"{"words":[[0,500,"One"],[500,1000,"two"],[1000,1500,"three"],[1500,2000,"four"]]}"#)?
+        let p = Project {
+            id: "sync", name: "Sync", format: Format { fps: 30 },
+            shots: [Shot { id: "shot-01", name: "Talk", kind: "media", video_path: "/talk.mp4", duration_ms: 2000, source_ms: 2000 }],
+            audio_clips: [
+                AudioClip { id: "audio-01", track: "music", path: "/m.mp3", start_ms: 200, duration_ms: 2000, source_ms: 2000 },
+                AudioClip { id: "audio-02", track: "effect", path: "/fx.wav", start_ms: 1500, duration_ms: 500, source_ms: 500 },
+            ],
+            layers: [
+                std.json.Value.parse(r#"{"id":"cap-01","type":"caption","text":"One two three four","start_ms":0,"duration_ms":2000}"#) ?? .Null,
+            ],
+        }
+        let res = cut_by_text(root.clone(), root.clone(), mut p, ["[1,2]"], TextCutOptions { transcript_file: file.clone(), ..TextCutOptions {} })?
+        assert res.source == "file" && res.cut_text == "two three"
+        assert res.removed_frames == 30 && res.removed_ms == 1000
+        assert res.timeline.total_ms == 1000 && compute_timeline(p).total_ms == 1000
+        let caps = visible_captions(p)
+        assert caps.len() == 1 && caps[0].text == "One four" && caps[0].start_ms == 0 && caps[0].end_ms == 1000
+        // Music stays at 200 ms; the later effect closes up by the removed second.
+        assert p.audio_clips[0].start_ms == 200 && p.audio_clips[1].start_ms == 500
+        // Explicit time range also cuts and closes the gap.
+        let q = Project {
+            id: "range", name: "Range", format: Format { fps: 30 },
+            shots: [
+                Shot { id: "shot-01", name: "A", kind: "title_card", duration_ms: 2000 },
+                Shot { id: "shot-02", name: "B", kind: "title_card", duration_ms: 2000 },
+            ],
+        }
+        let cut = cut_by_text(root.clone(), root.clone(), mut q, [], TextCutOptions { from_ms: .Some(500), to_ms: .Some(1000), ..TextCutOptions {} })?
+        assert cut.removed_ms == 500 && cut.removed_frames == 15 && cut.timeline.total_frames == 105
+        assert compute_timeline(q).shots.map(|s| s.frames) == [15u64, 30, 60]
+        // Missing transcript is refused without changing the project.
+        let was = q.clone()
+        let bad: Result<TextCutResult, CrimsonError> = try { .Ok(cut_by_text(root.clone(), root.clone(), mut q, ["x"], TextCutOptions { transcript_file: "$root/missing.json".clone(), ..TextCutOptions {} })?) } catch { e => .Err(e) }
+        assert bad.is_err() && q == was
+    }
+}
+
+test "J and L cuts split audio with crossfades; auto levels and ducking update clips" {
+    let p = Project {
+        id: "jl", name: "JL", format: Format { fps: 30 },
+        shots: [
+            Shot { id: "shot-01", name: "A", kind: "title_card", duration_ms: 2000 },
+            Shot { id: "shot-02", name: "B", kind: "title_card", duration_ms: 2000 },
+        ],
+        audio_clips: [
+            AudioClip { id: "audio-01", track: "effect", name: "Line", path: "/line.wav", start_ms: 0, duration_ms: 4000, source_ms: 4000 },
+        ],
+    }
+    // Split at the cut point and crossfade both halves.
+    let fresh = crossfade_split_audio(mut p, "audio-01", 2000, 300, false)
+    assert fresh == .Some("audio-02")
+    assert p.audio_clips.len() == 2 && p.audio_clips[0].fade_out_ms == .Some(300) && p.audio_clips[1].fade_in_ms == .Some(300)
+    let tl = compute_timeline(p)
+    assert audio_span(p, tl, 0) == (0u64, 60) && audio_span(p, tl, 1) == (60u64, 60)
+    assert p.audio_clips[1].trim_in_ms == frame_to_trim_ms(60, 30)
+
+    // J-cut: the tail of the sound comes in before the picture cut by 500 ms.
+    let j = Project {
+        id: "jcut", name: "J", format: Format { fps: 30 },
+        shots: [
+            Shot { id: "shot-01", name: "A", kind: "title_card", duration_ms: 2000 },
+            Shot { id: "shot-02", name: "B", kind: "title_card", duration_ms: 2000 },
+        ],
+        audio_clips: [AudioClip { id: "audio-01", track: "effect", path: "/line.wav", start_ms: 0, duration_ms: 4000, source_ms: 4000 }],
+    }
+    let jres = j_cut(mut j, "audio-01", 2000, 500, 300)
+    assert jres.kind == "j" && jres.tail_id == "audio-02" && jres.moved_ms == -500
+    let jtail = find_audio_index(j, "audio-02") ?? 0
+    assert j.audio_clips[jtail].start_ms == 1500 && j.audio_clips[jtail].fade_in_ms == .Some(300)
+    assert j.audio_clips[0].fade_out_ms == .Some(300) && j.audio_clips[jtail].duration_ms == 2000
+
+    // L-cut: a line that ends at the cut extends into the next shot with a fade out.
+    let l = Project {
+        id: "lcut", name: "L", format: Format { fps: 30 },
+        shots: [
+            Shot { id: "shot-01", name: "A", kind: "title_card", duration_ms: 2000 },
+            Shot { id: "shot-02", name: "B", kind: "title_card", duration_ms: 2000 },
+        ],
+        audio_clips: [AudioClip { id: "audio-01", track: "voice", path: "/line.wav", start_ms: 0, duration_ms: 2000, source_ms: 4000 }],
+    }
+    let lres = l_cut(mut l, "audio-01", 2000, 500, 300)
+    assert lres.kind == "l" && lres.moved_ms == 500
+    assert l.audio_clips[0].duration_ms == 2500 && l.audio_clips[0].fade_out_ms == .Some(300)
+    // A spanning L-cut splits and carries the tail on after the cut.
+    let l2 = Project {
+        id: "lcut2", name: "L2", format: Format { fps: 30 },
+        shots: [
+            Shot { id: "shot-01", name: "A", kind: "title_card", duration_ms: 2000 },
+            Shot { id: "shot-02", name: "B", kind: "title_card", duration_ms: 2000 },
+        ],
+        audio_clips: [AudioClip { id: "audio-01", track: "voice", path: "/line.wav", start_ms: 0, duration_ms: 4000, source_ms: 4000 }],
+    }
+    let l2res = l_cut(mut l2, "audio-01", 2000, 0, 250)
+    assert l2res.tail_id == "audio-02" && l2.audio_clips[0].fade_out_ms == .Some(250) && l2.audio_clips[1].fade_in_ms == .Some(250)
+
+    // Two adjacent sounds can be crossfaded directly.
+    let x = Project {
+        id: "xfade", name: "X",
+        audio_clips: [
+            AudioClip { id: "audio-01", track: "music", path: "/a.mp3", start_ms: 0, duration_ms: 1000, source_ms: 1000 },
+            AudioClip { id: "audio-02", track: "music", path: "/b.mp3", start_ms: 1000, duration_ms: 1000, source_ms: 1000 },
+        ],
+    }
+    assert crossfade_audio(mut x, "audio-01", "audio-02", 250) && x.audio_clips[0].fade_out_ms == .Some(250) && x.audio_clips[1].fade_in_ms == .Some(250)
+
+    // Auto-levels move volumes toward the target within the gain cap.
+    let lv = Project {
+        id: "levels", name: "Lv",
+        audio_clips: [
+            AudioClip { id: "audio-01", track: "voice", path: "/v.wav", volume: 60, source_ms: 1000, duration_ms: 1000 },
+            AudioClip { id: "audio-02", track: "music", path: "/m.mp3", volume: 130, source_ms: 1000, duration_ms: 1000, auto_duck: true },
+            AudioClip { id: "audio-03", track: "effect", path: "/e.wav", volume: 80, source_ms: 500, duration_ms: 500, auto_duck: true },
+        ],
+    }
+    assert auto_level(mut lv, 100, 30) == 3
+    assert lv.audio_clips[0].volume == 90 && lv.audio_clips[1].volume == 100 && lv.audio_clips[2].volume == 100
+    assert auto_level_clip(mut lv, "audio-01", 100, 5) && lv.audio_clips[0].volume == 95
+    assert set_auto_duck(mut lv, "audio-02", false) == 1 && !lv.audio_clips[1].auto_duck
+    assert set_auto_duck(mut lv, "", false) == 1 && !lv.audio_clips[2].auto_duck
+    assert set_audio_volume(mut lv, "audio-01", 200) && lv.audio_clips[0].volume == 150
+}
+
+test "replace line keeps the printed caption and the old take without writing captions" {
+    provide { std.sys.Host } {
+        let caption_layer = std.json.Value.parse(r#"{"id":"cap-line","type":"caption","text":"Printed line","start_ms":500,"duration_ms":2000}"#) ?? .Null
+        let p = Project {
+            id: "replace", name: "Replace", format: Format { fps: 30 },
+            shots: [Shot { id: "shot-01", name: "Scene", kind: "title_card", duration_ms: 4000 }],
+            audio_clips: [
+                AudioClip { id: "audio-01", track: "voice", name: "Line", prompt: "Spoken words", voice: "Kore", style: "calm", path: "/old.wav", start_ms: 500, trim_in_ms: 100, duration_ms: 2000, source_ms: 3000, status: "ready" },
+            ],
+            layers: [caption_layer.clone()],
+        }
+        let res = replace_spoken_line(mut p, "audio-01", ReplaceLineOptions { path: "/new.wav".clone(), source_ms: 2500, fit_slot: true, crossfade_ms: 200, ..ReplaceLineOptions {} })?
+        assert res.previous_path == "/old.wav" && res.path == "/new.wav" && !res.pending_generation
+        assert res.duration_ms == 2000 && res.source_ms == 2500 && res.trim_in_ms == 0
+        assert p.audio_clips[0].start_ms == 500 && p.audio_clips[0].fade_in_ms == .Some(200) && p.audio_clips[0].fade_out_ms == .Some(200)
+        assert p.audio_clips[0].takes.len() == 1 && p.audio_clips[0].takes[0].path == "/old.wav"
+        assert p.audio_clips[0].takes[0].trim_in_ms == 100 && p.audio_clips[0].takes[0].duration_ms == 2000
+        assert !p.audio_clips[0].render_key.is_empty() && p.audio_clips[0].render_key == audio_render_key(p.audio_clips[0].clone())
+        // Printed caption text and layer list are untouched.
+        assert p.layers.len() == 1 && p.layers[0] == caption_layer && res.caption_text == "Printed line" && res.caption_unchanged
+        // A generated take request keeps the current take too and never calls a provider.
+        let req = request_voice_take(mut p, "audio-01", "Fresh words", "Puck", "warm", true)?
+        assert req.pending_generation && p.audio_clips[0].path.is_empty() && p.audio_clips[0].status == "draft"
+        assert p.audio_clips[0].prompt == "Fresh words" && p.audio_clips[0].voice == "Puck" && p.audio_clips[0].style == "warm"
+        assert p.audio_clips[0].takes.len() == 2 && p.audio_clips[0].takes.any(|t| t.path == "/new.wav")
+        assert p.layers.len() == 1 && p.layers[0] == caption_layer && p.audio_clips[0].render_key == audio_render_key(p.audio_clips[0].clone())
+    }
+}
+
+test "markers prevent duplicates, derive beat times and snap edits" {
+    let p = Project {
+        id: "markers", name: "Markers", format: Format { fps: 30 },
+        shots: [
+            Shot { id: "shot-01", name: "A", kind: "title_card", duration_ms: 1000 },
+            Shot { id: "shot-02", name: "B", kind: "title_card", duration_ms: 2000, beat_id: "beat-1" },
+            Shot { id: "shot-03", name: "C", kind: "title_card", duration_ms: 1500 },
+        ],
+        story: Story { beats: [
+            Beat { id: "beat-1", order: 1, title: "Open", shot_ids: ["shot-02"] },
+            Beat { id: "beat-2", order: 2, title: "Talk", lines: [DialogueLine { duration_ms: 700 }, DialogueLine { duration_ms: 300 }] },
+            Beat { id: "beat-3", order: 3, title: "Close", lines: [DialogueLine { text: "one two", duration_ms: 800 }] },
+        ] },
+    }
+    let a = add_marker(mut p, 1000, "Music start", "beat", "#ff2e4c")
+    assert a.id == "marker-01" && p.markers.len() == 1 && a.color == "#ff2e4c"
+    let dup = add_marker(mut p, 1000, "Music start", "beat", "#ffffff")
+    assert dup.id == "marker-01" && p.markers.len() == 1
+    let _ = add_marker(mut p, 500, "Quiet", "marker", "")
+    assert p.markers.len() == 2 && list_markers(p).map(|m| m.at_ms) == [500u64, 1000]
+    assert remove_marker(mut p, "marker-02") && !remove_marker(mut p, "marker-02")
+    assert remove_marker_at(mut p, 1000) && p.markers.is_empty()
+
+    // Beat times come from linked shots, otherwise from story line durations after the previous beat.
+    assert beat_times(p) == [1000u64, 3000, 4000]
+    let _ = add_marker(mut p, 1050, "Near", "marker", "")
+    let _ = add_marker(mut p, 2000, "Cut", "marker", "")
+    assert marker_snap_points(p).contains(1000) && marker_snap_points(p).contains(3000)
+    assert snap_to_markers(p, 1010, 100) == .Some(1000)
+    assert snap_to_markers(p, 1970, 50) == .Some(2000)
+    assert snap_to_markers(p, 1500, 20) == .None
+    assert snap_time(p, 3040, 100) == .Some(3000)
+    assert snap_frame(p, 31, 2, false) == .Some(32)
+    assert snap_frame(p, 93, 3, true) == .Some(90)
+    // Snap an edit: the marker at 2000 ms snaps a trim boundary near it.
+    let shot = Project {
+        id: "snap", name: "Snap", format: Format { fps: 30 },
+        shots: [
+            Shot { id: "shot-01", name: "A", kind: "media", video_path: "/a.mp4", duration_ms: 2000, source_ms: 4000, trim_in_ms: 0 },
+            Shot { id: "shot-02", name: "B", kind: "title_card", duration_ms: 2000 },
+        ],
+        markers: [TimelineMarker { id: "m1", at_ms: 2000, name: "Cut" }],
+    }
+    // Roll boundary starts at 60 frames; asking for +3 frames snaps to 60 frames (2000 ms), so no move.
+    let snapped = roll_edit_snap(mut shot, "shot-01", 3, 8)
+    assert snapped.snapped_to_ms == .Some(2000) && snapped.frames == 0
+    // Ripple trim to a boundary near a marker snaps there too.
+    let snapped_trim = ripple_trim_shot_snap(mut shot, "shot-01", "end", 10, 15)
+    assert snapped_trim.snapped_to_ms == .Some(2000) && snapped_trim.frames == 0
+}
+
+test "transition library saves, applies snapshots, previews, undoes and survives reload" {
+    provide { std.sys.Host } {
+        let root = "${temp_dir()}/crimson-transitions-${std.sys.Process.pid()}-${now_ms()}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        // Built-ins cover every named family.
+        let builtins = builtin_transition_presets()
+        assert builtins.len() >= 11
+        assert builtins.any(|p| p.kind == "fade") && builtins.any(|p| p.kind == "dissolve")
+        assert builtins.any(|p| p.kind == "dip" && p.color == "#000000")
+        assert builtins.any(|p| p.kind == "wipe" && p.direction == "left") && builtins.any(|p| p.kind == "wipe" && p.direction == "right")
+        assert builtins.any(|p| p.kind == "slide" && p.direction == "up") && builtins.any(|p| p.kind == "slide" && p.direction == "down")
+        assert builtins.any(|p| p.kind == "zoom") && builtins.any(|p| p.kind == "blur")
+        assert builtins.any(|p| p.kind == "audio_crossfade" && p.audio_crossfade_ms > 0)
+        assert builtins.any(|p| p.kind == "mask_wipe")
+        assert list_transition_presets(root.clone())?.len() == builtins.len()
+
+        let data = std.json.Value.parse(r#"{"keyframes":[{"property":"x","time":0,"value":100}],"layers":[{"type":"text","text":"GO","start_ms":0,"duration_ms":750}]}"#) ?? .Null
+        let custom_seed = TransitionPreset {
+            name: "Whip wipe", kind: "wipe", duration_ms: 750, audio_crossfade_ms: 350,
+            easing: "easeInOut", direction: "left", color: "#ff2e4c", data: data.clone(),
+        }
+        let custom = save_transition_preset(root.clone(), mut custom_seed)?
+        assert custom.id == "whip-wipe" && custom.name == "Whip wipe" && custom.duration_ms == 750
+        // Persistence across reload from disk.
+        assert std.sys.Fs.exists(transitions_path(root.clone()))?
+        let reloaded = list_transition_presets(root.clone())?
+        assert reloaded.any(|p| p.id == "whip-wipe" && p.audio_crossfade_ms == 350 && p.data.get_view("keyframes").is_some())
+
+        let p = te_test_scene(30, "first")
+        let preview = preview_transition(p.clone(), "shot-02", custom.clone())
+        assert preview.cut_frame == 60 && preview.cut_ms == 2000 && preview.duration_ms == 750 && preview.duration_frames == 23
+        assert preview.audio_crossfade_ms == 350 && preview.audio_crossfade_frames == 11 && preview.fps == 30
+        assert preview.transition_before == "cut" && preview.transition_after == "fade" && preview.transition_ms_after == 750
+        // Preview never mutates the project.
+        assert p.shots[1].transition == "cut" && p.shots[1].transition_ms == 0 && p.audio_clips.len() == 1
+
+        // Undo restores everything from before apply; redo brings it back.
+        let hist = History {}
+        let sel = "shot-02"
+        let before = p.clone()
+        hist.mark(p.clone(), sel.clone(), "apply")
+        let res = apply_transition_preset(mut p, "shot-02", custom.clone())
+        assert res.changed && res.transition_before == "cut" && res.transition_after == "fade" && res.transition_ms_after == 750
+        assert p.shots[1].transition == "fade" && p.shots[1].transition_ms == 750
+        assert p.audio_clips.len() == 2 && p.audio_clips[0].fade_out_ms == .Some(350) && p.audio_clips[1].fade_in_ms == .Some(350)
+        assert p.layers.any(|l| json_text(l.clone(), "role") == "transition" && l.get_view("snapshot") is .Some(snap) && snap.encode().contains("Whip wipe"))
+        assert p.layers.any(|l| json_text(l.clone(), "role") == "transitionLayer" && json_text(l, "text") == "GO")
+        // Editing the library preset later changes the library, never the project already using its snapshot.
+        let edited = edit_transition_patch(root.clone(), "whip-wipe", std.json.Value.parse(r#"{"name":"Whip slow","duration_ms":1200,"direction":"right"}"#)?)?
+        assert edited.id == "whip-wipe" && edited.duration_ms == 1200 && edited.direction == "right"
+        assert p.shots[1].transition_ms == 750
+        let also: Vec<str> = []
+        let sel_now = sel.clone();
+        assert hist.step(mut p, mut sel_now, mut also, true) && p == before
+        assert !hist.step(mut p, mut sel_now, mut also, true)
+        assert hist.step(mut p, mut sel_now, mut also, false) && p.shots[1].transition_ms == 750 && p.audio_clips.len() == 2
+        // Undo snapshot equality still holds after redo: saved project retains its older snapshot.
+        let saved = save_project(root.clone(), move p)?
+        let loaded = load_project(root.clone(), "first")?
+        assert loaded.shots[1].transition_ms == 750 && loaded.shots[1].transition == "fade"
+        assert loaded.audio_clips[0].fade_out_ms == .Some(350) && loaded.audio_clips[1].fade_in_ms == .Some(350)
+        assert loaded.layers.any(|l| json_text(l.clone(), "role") == "transition" && l.get_view("snapshot") is .Some(snap) && snap.encode().contains("Whip wipe"))
+        assert loaded.layers.any(|l| json_text(l.clone(), "role") == "transitionLayer")
+        let _ = saved
+
+        // A second project at a different frame rate applies the same saved preset with its own frame counts.
+        let second = te_test_scene(24, "second")
+        let second_preview = preview_transition(second.clone(), "shot-02", custom.clone())
+        assert second_preview.cut_frame == 48 && second_preview.duration_frames == 18 && second_preview.audio_crossfade_frames == 8
+        let second_res = apply_transition_preset(mut second, "shot-02", custom.clone())
+        assert second_res.changed && second.shots[1].transition == "fade" && second.shots[1].transition_ms == 750
+        assert second.audio_clips.len() == 2 && second.audio_clips[0].fade_out_ms == .Some(350) && second.audio_clips[1].fade_in_ms == .Some(350)
+        let saved2 = save_project(root.clone(), move second)?
+        assert saved2.shots[1].transition_ms == 750
+
+        // Built-in preset can also be applied directly; custom data layers are snapshotted.
+        let third = te_test_scene(30, "third")
+        let fade = builtin_transition_presets().filter(|p| p.id == "fade")[0].clone()
+        let fres = apply_transition_preset(mut third, "shot-02", fade)
+        assert fres.changed && third.shots[1].transition == "fade" && third.shots[1].transition_ms == 500 && third.layers.len() == 1
+
+        // Export and import round-trip on another workspace.
+        let export_file = "$root/presets-export.json"
+        assert export_transition_presets(root.clone(), export_file.clone(), ["whip-wipe"])? == export_file
+        let other = "$root/other"
+        std.sys.Fs.make_dir_all(other.clone())?
+        let imported = import_transition_presets(other.clone(), export_file)?
+        assert imported.len() == 1 && imported[0].id == "whip-wipe" && imported[0].data.get_view("keyframes").is_some()
+        assert list_transition_presets(other.clone())?.any(|p| p.id == "whip-wipe" && p.duration_ms == 1200)
+        // Deleting a library preset removes the custom entry while built-ins stay.
+        assert delete_transition_preset(root.clone(), "whip-wipe")? == true && !list_transition_presets(root.clone())?.any(|p| p.id == "whip-wipe")
+        assert (try delete_transition_preset(root.clone(), "fade")).is_err()
+    }
+}
+
+test "markers and transitions persist, and CLI/MCP handlers reach the same operations" {
+    provide { std.sys.Host } {
+        let root = "${temp_dir()}/crimson-te-cli-${std.sys.Process.pid()}-${now_ms()}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let p = te_test_project()
+        let saved = save_project(root.clone(), move p)?
+        let id = saved.id.clone()
+        // CLI marker add persists and duplicate add is prevented.
+        let out = edit_extra_cli(root.clone(), ".".clone(), ["edit", id.clone(), "marker", "add", "--at-ms", "1500", "--name", "Beat", "--kind", "beat", "--json"])?
+        assert out is .Some(_) && load_project(root.clone(), id.clone())?.markers.len() == 1
+        let out2 = edit_extra_cli(root.clone(), ".".clone(), ["edit", id.clone(), "marker", "add", "--at-ms", "1500", "--name", "Beat", "--kind", "beat"])?
+        assert out2 is .Some(_) && load_project(root.clone(), id.clone())?.markers.len() == 1
+        // CLI roll edits the cut and saves.
+        let out3 = edit_extra_cli(root.clone(), ".".clone(), ["edit", id.clone(), "roll", "shot-01", "--by", "10"])?
+        assert out3 is .Some(_) && compute_timeline(load_project(root.clone(), id.clone())?).shots[0].frames == 70
+        // CLI slip changes source in point but not the length.
+        let out4 = edit_extra_cli(root.clone(), ".".clone(), ["edit", id.clone(), "slip", "shot-01", "--by", "5"])?
+        assert out4 is .Some(_) && load_project(root.clone(), id.clone())?.shots[0].duration_ms == 2333
+        // Unknown edits return None so main can report usage.
+        assert (edit_extra_cli(root.clone(), ".".clone(), ["edit", id.clone(), "nonsense"])?).is_none()
+        // Transitions CLI saves, shows and applies a preset.
+        let saved_preset = te_test_trans_cli(root.clone(), ["transitions", "save", "Soft cut", "--kind", "fade", "--ms", "400", "--audio-crossfade-ms", "200"])?
+        assert saved_preset.contains("soft-cut")
+        let shown = te_test_trans_cli(root.clone(), ["transitions", "show", "soft-cut"])?
+        assert shown.contains("Soft cut")
+        let applied = te_test_trans_cli(root.clone(), ["transitions", "apply", id.clone(), "soft-cut", "--shot", "shot-02", "--json"])?
+        assert applied.contains("transition_after") && load_project(root.clone(), id.clone())?.shots[1].transition_ms == 400
+        // MCP schemas are valid JSON and do not duplicate crimson_edit_timeline.
+        let schemas = text_edit_tool_schemas()
+        assert schemas.len() == 2
+        assert schemas.any(|s| s.contains("crimson_timeline_edit")) && schemas.any(|s| s.contains("crimson_transitions"))
+        assert !schemas.any(|s| s.contains("\"name\":\"crimson_edit_timeline\""))
+        for raw in schemas.clone() { assert (std.json.Value.parse(raw) ?? .Null).is_object() }
+        // MCP ripple marker list and edit action return JSON and save.
+        let args = std.json.Value.parse("{\"project_id\":\"${id}\",\"action\":\"marker\",\"subaction\":\"list\"}")?
+        let listed = text_edit_mcp(root.clone(), ".".clone(), "crimson_timeline_edit", args)? ?? ""
+        assert listed.contains("Beat")
+        let targs = std.json.Value.parse("{\"action\":\"list\"}")?
+        let tlist = text_edit_mcp(root.clone(), ".".clone(), "crimson_transitions", targs)? ?? ""
+        assert tlist.contains("soft-cut")
+        assert (text_edit_mcp(root.clone(), ".".clone(), "not_a_tool", std.json.Value.parse("{}")?)? ?? "").is_empty()
+    }
+}

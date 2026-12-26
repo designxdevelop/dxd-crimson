@@ -1,0 +1,298 @@
+namespace dxd_crimson
+
+priv fn shorts_test_ok(list: Vec<Highlight>) -> bool {
+    if list.is_empty() { return false }
+    for i in 0..list.len() {
+        let h = list[i].clone()
+        if h.end_ms <= h.start_ms || h.reason.trim().is_empty() || h.title.trim().is_empty() || h.start_tc.is_empty() || h.end_tc.is_empty() { return false }
+        for j in i + 1..list.len() {
+            let o = list[j].clone()
+            if h.start_ms < o.end_ms && o.start_ms < h.end_ms { return false }
+        }
+    }
+    true
+}
+
+priv fn shorts_test_layer(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+
+priv fn shorts_test_translate_attempt(p: Project, raw: str) -> Result<u64, CrimsonError> {
+    let q = p.clone()
+    try { translate_captions(mut q, raw)? }
+}
+
+priv fn shorts_test_cli(root: str, args: [str]) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let result = shorts_cli(root, ".", args)?
+    match result {
+        .Ok(text) => text,
+        .Err(e) => fail e,
+    }
+}
+
+test "offline highlights from captions are deterministic, timed and non-overlapping" {
+    let p = Project {
+        id: "pod", name: "Podcast", format: Format { fps: 30 },
+        shots: [Shot { id: "shot-01", name: "Talk", kind: "media", video_path: "/pod/talk.mp4", duration_ms: 180000, source_ms: 180000 }],
+    }
+    let cues: Vec<Caption> = []
+    for i in 0..18u64 {
+        let text = if i % 5 == 0 { "Why do makers stop? The answer is simple." }
+            else if i % 5 == 1 { "A short film needs one clear idea." }
+            else if i % 5 == 2 { "Never waste the first three seconds." }
+            else if i % 5 == 3 { "Show the result before the explanation." }
+            else { "Then cut everything that repeats." }
+        cues.push(Caption { start_ms: i * 10000, end_ms: i * 10000 + 9000, text: text.clone() })
+    }
+    provide { std.sys.Clock.Fixed } {
+        add_generated_captions(mut p, cues)?
+        let a = highlights(p, 3)
+        assert a.len() == 3 && shorts_test_ok(a.clone())
+        for h in a {
+            assert h.start_ms < h.end_ms && h.end_ms <= 180000
+            assert h.start_tc.contains(":") && h.end_tc.contains(":") && h.reason.len() > 5
+        }
+        // No random choices or provider calls: the same project gives the same suggestions.
+        assert highlights(p, 3) == a
+        // Leaving captions alone and asking for shots still works.
+        let portrait = p.clone()
+        portrait.layers = []
+        let b = highlights(portrait, 3)
+        assert b.len() == 3 && shorts_test_ok(b.clone())
+    }
+}
+
+test "offline highlights from shots and long single recordings have reasons and timecodes" {
+    let shots: Vec<Shot> = []
+    for i in 0..6u64 {
+        shots.push(Shot { id: "shot-0${i + 1}", name: "Part ${i + 1}", kind: "media", video_path: "/talk.mp4", duration_ms: 30000, source_ms: 30000, dialogue: if i == 2 { "Why does this matter?" } else { "" } })
+    }
+    let p = Project { id: "talk", name: "Talk", format: Format { fps: 30 }, shots }
+    let h = highlights(p, 3)
+    assert h.len() == 3 && shorts_test_ok(h.clone())
+    assert h.any(|x| x.reason.contains("shot"))
+    let single = Project {
+        id: "long", name: "Long Take", format: Format { fps: 30 },
+        shots: [Shot { id: "shot-01", name: "Recording", kind: "media", video_path: "/long.mp4", duration_ms: 150000, source_ms: 150000 }],
+    }
+    let c = highlights(single, 3)
+    assert c.len() == 3 && shorts_test_ok(c.clone())
+    assert c.any(|x| x.reason.contains("segment")) && c.any(|x| x.title.contains("Part"))
+    for x in c {
+        assert x.end_ms - x.start_ms >= 15000 && x.end_ms - x.start_ms <= 60000
+    }
+    assert highlights(Project { id: "empty", name: "Empty", format: Format { fps: 30 } }, 3).is_empty()
+}
+
+test "make short reuses shared media, cuts the range, leaves the source and deletes safely" {
+    provide { std.sys.Host } {
+        let scratch = "${temp_dir()}/crimson-shorts-make-${std.sys.Process.pid()}-${now_ms()}"
+        std.sys.Fs.make_dir_all(scratch)?
+        defer { let _ = try std.sys.Fs.remove_tree(scratch) }
+        let workspace = "$scratch/Crimson"
+        std.sys.Fs.make_dir_all("$workspace")?
+        let p0 = create_project(workspace, "pod", "Podcast", "", "16:9", 30, "", "", false)?
+        let home = project_dir(workspace, "pod")?
+        std.sys.write_text("$home/assets/talk.mp4", "film")?
+        std.sys.write_text("$home/assets/score.wav", "music")?
+        let p = p0.clone()
+        p.shots = [Shot { id: "shot-01", name: "Talk", kind: "media", video_path: "$home/assets/talk.mp4", duration_ms: 120000, source_ms: 120000 }]
+        p.audio_clips = [
+            AudioClip { id: "audio-01", track: "music", name: "Score", path: "$home/assets/score.wav", start_ms: 0, duration_ms: 120000, source_ms: 120000 },
+            AudioClip { id: "audio-02", track: "voice", name: "Line", prompt: "Kept line", start_ms: 34000, duration_ms: 4000, source_ms: 4000 },
+            AudioClip { id: "audio-03", track: "effect", name: "Hit", path: "$home/assets/score.wav", start_ms: 5000, duration_ms: 1000, source_ms: 1000 },
+        ]
+        p.layers = [shorts_test_layer(r#"{"id":"captions","type":"group","start_ms":0,"duration_ms":120000,"layers":[{"id":"cap-1","type":"caption","text":"Opening","start_ms":5000,"duration_ms":4000,"x":50,"y":83,"width":84,"height":20},{"id":"cap-2","type":"caption","text":"Question one","start_ms":32000,"duration_ms":8000,"x":50,"y":83,"width":84,"height":20,"wordTimes":[0,2000]},{"id":"cap-3","type":"caption","text":"Ending","start_ms":80000,"duration_ms":4000}]}"#)]
+        let saved = save_project(workspace, p)?
+        let assets_before = std.sys.Fs.list("$home/assets")?.len()
+        let res = make_short(workspace, "", mut saved, 30000, 60000, "Cut", "9:16", true, r#"{"Question one":"Question un"}"#)?
+        assert res.timeline.starts_with("pod~") && res.timeline == res.timeline_id && res.project == "pod"
+        assert res.title == "Cut" && res.name == "Cut" && res.aspect == "9:16"
+        assert res.format.width == 1080 && res.format.height == 1920 && res.duration_ms == 30000
+        assert res.source_timeline == "pod" && res.source_start_ms == 30000 && res.source_end_ms == 60000
+        assert res.media.contains("$home/assets/talk.mp4") && res.media_paths.contains("$home/assets/talk.mp4")
+        assert res.translated >= 1 && res.captions == 1
+        // The copy lives in the same project folder: no media file was duplicated.
+        assert std.sys.Fs.list("$home/assets")?.len() == assets_before
+        let q = load_project(workspace, res.timeline)?
+        assert q.id == res.timeline && q.short_origin.source_id == "pod" && q.short_origin.source_timeline == "pod"
+        assert q.short_origin.source_start_ms == 30000 && q.short_origin.source_end_ms == 60000 && q.short_origin.reason.contains("pod") && q.short_origin.revision == 1
+        assert q.story.revision == 1 && q.format.aspect == "9:16" && q.safe_area.enabled
+        let qt = compute_timeline(q)
+        assert qt.total_ms == 30000 && qt.shots.len() == 1
+        assert q.shots[0].trim_in_ms == 30000 && q.shots[0].duration_ms == 30000
+        assert q.shots[0].video_path == "$home/assets/talk.mp4"
+        // Music follows the kept window; sounds outside it are gone and inside shift to zero.
+        let music_ix = q.audio_clips.find_index(|c| c.track == "music") ?? 99
+        assert music_ix < q.audio_clips.len()
+        let music = q.audio_clips[music_ix].clone()
+        assert music.start_ms == 0 && music.duration_ms == 30000 && music.trim_in_ms == 30000
+        assert !q.audio_clips.any(|c| c.track == "effect")
+        assert q.audio_clips.any(|c| c.track == "voice" && c.start_ms == 4000 && c.duration_ms == 4000)
+        let cues = visible_captions(q)
+        assert cues.len() == 1 && cues[0].text == "Question un"
+        assert cues[0].start_ms == 2000 && cues[0].end_ms == 10000
+        assert std.json.encode(q.layers).contains("\"wordTimes\":[0,2000]")
+        assert safe_area_issues(q).is_empty()
+        // Source timeline is undamaged.
+        let src = load_project(workspace, "pod")?
+        assert src.shots.len() == 1 && src.shots[0].trim_in_ms == 0 && src.shots[0].duration_ms == 120000
+        assert src.audio_clips.len() == 3 && visible_captions(src).len() == 3
+        assert visible_captions(src)[1].text == "Question one" && src.short_origin.source_id.is_empty()
+        // Deleting the short leaves the source and shared file intact.
+        delete_project(workspace, res.timeline)?
+        assert (try load_project(workspace, res.timeline)).is_err()
+        let after = load_project(workspace, "pod")?
+        assert after.shots.len() == 1 && after.shots[0].duration_ms == 120000 && after.audio_clips.len() == 3
+        assert visible_captions(after).len() == 3 && (std.sys.Fs.exists("$home/assets/talk.mp4") ?? false)
+    }
+}
+
+test "reframe 9:16 updates format, safe area, shot motion and nested caption overrides" {
+    provide { std.sys.Host } {
+        let scratch = "${temp_dir()}/crimson-shorts-reframe-${std.sys.Process.pid()}-${now_ms()}"
+        std.sys.Fs.make_dir_all(scratch)?
+        defer { let _ = try std.sys.Fs.remove_tree(scratch) }
+        let workspace = "$scratch/Crimson"
+        std.sys.Fs.make_dir_all("$workspace")?
+        let base = create_project(workspace, "reel", "Reel", "", "16:9", 30, "", "", false)?
+        base.shots = [Shot { id: "shot-01", name: "Wide", kind: "media", video_path: "/media/wide.mp4", duration_ms: 10000, source_ms: 10000 }]
+        base.layers = [
+            shorts_test_layer(r#"{"id":"title-1","type":"text","text":"A big title","x":8,"y":20,"width":70,"height":12,"anchorX":0,"start_ms":0,"duration_ms":4000}"#),
+            shorts_test_layer(r#"{"id":"captions","type":"group","start_ms":0,"duration_ms":10000,"layers":[{"id":"cap-1","type":"caption","text":"Hello","x":50,"y":83,"width":84,"height":20,"start_ms":0,"duration_ms":5000}]}"#),
+        ]
+        let p = save_project(workspace, base)?
+        let broken = p.clone()
+        broken.safe_area = SafeArea { aspect: "9:16", margin_percent: 10, top_percent: 10, bottom_percent: 10, enabled: true }
+        assert !safe_area_issues(broken).is_empty()
+        let saved = reframe(workspace, "", mut p, "9:16", .Some(10), .Some(false))?
+        assert saved.format.aspect == "9:16" && saved.format.width == 1080 && saved.format.height == 1920 && saved.format.fps == 30
+        assert saved.safe_area.enabled && saved.safe_area.aspect == "9:16" && saved.safe_area.margin_percent == 10
+        assert saved.safe_area.top_percent == 10 && saved.safe_area.bottom_percent == 10
+        let encoded = std.json.encode(saved.layers)
+        assert encoded.contains("\"overrides\"") && encoded.contains("\"9:16\"")
+        assert saved.shots[0].motion.encode().contains("\"fit\":\"fill\"") && saved.shots[0].motion.encode().contains("\"9:16\"")
+        assert safe_area_issues(saved).is_empty()
+        assert p.format.aspect == "9:16" && load_project(workspace, "reel")?.safe_area.enabled
+
+        // Captions requested where only shot dialogue exists.
+        let plain0 = create_project(workspace, "plain", "Plain", "", "16:9", 30, "", "", false)?
+        plain0.shots = [Shot { id: "shot-01", name: "Talk", kind: "media", video_path: "/media/plain.mp4", duration_ms: 8000, source_ms: 8000, dialogue: "Rosa: Hello from the talk.\nRosa: How are you today?" }]
+        let plain = save_project(workspace, plain0)?
+        let reframed = reframe(workspace, "", mut plain, "9:16", .Some(5), .Some(true))?
+        let cues = visible_captions(reframed)
+        assert cues.len() == 2 && cues[0].text == "Hello from the talk." && cues[1].text == "How are you today?"
+        assert safe_area_issues(reframed).is_empty()
+        assert std.json.encode(reframed.layers).contains("\"9:16\"")
+    }
+}
+
+test "caption translation preserves timing and wordTimes, handles nested groups and rejects bad maps" {
+    let p = Project {
+        id: "t", name: "T", format: Format { fps: 30 },
+        shots: [Shot { id: "shot-01", name: "Talk", duration_ms: 10000 }],
+        layers: [shorts_test_layer(r#"{"id":"caps","type":"group","start_ms":0,"duration_ms":10000,"layers":[{"id":"cap-1","type":"caption","text":"Hello","start_ms":500,"duration_ms":2000,"wordTimes":[0,1000]},{"id":"nested","type":"group","start_ms":2500,"duration_ms":3000,"layers":[{"id":"cap-2","type":"caption","text":"World","start_ms":100,"duration_ms":1500,"wordTimes":[0,700],"overrides":{"9:16":{"x":50}}}]}]}"#)],
+        story: Story { beats: [Beat { id: "b1", lines: [DialogueLine { id: "l1", speaker: "Rosa", text: "Hello", audio_clip_id: "audio-01" }] }] },
+        audio_clips: [AudioClip { id: "audio-01", track: "voice", prompt: "Hello", start_ms: 0, duration_ms: 1000, source_ms: 1000 }],
+    }
+    let n = translate_captions(mut p, r#"{"Hello":"Hola","World":"Mundo"}"#)?
+    assert n >= 2
+    let cues = visible_captions(p)
+    assert cues.len() == 2 && cues[0].text == "Hola" && cues[1].text == "Mundo"
+    let all = std.json.encode(p.layers)
+    assert all.contains("\"id\":\"cap-1\"") && all.contains("\"start_ms\":500") && all.contains("\"duration_ms\":2000")
+    assert all.contains("\"wordTimes\":[0,1000]") && all.contains("\"wordTimes\":[0,700]")
+    assert all.contains("\"source_text\":\"Hello\"") && all.contains("\"id\":\"cap-2\"") && all.contains("\"9:16\"")
+    // Printed story text and spoken prompt stay as written; only caption_text is translated.
+    assert p.story.beats[0].lines[0].caption_text == "Hola" && p.story.beats[0].lines[0].text == "Hello"
+    assert p.audio_clips[0].prompt == "Hello"
+    // Pair arrays, per-language maps and simple a=b; syntax.
+    assert translate_captions(mut p, r#"[["Hola","Salut"],["Mundo","Monde"]]"#)? >= 2
+    assert visible_captions(p).map(|c| c.text.clone()) == ["Salut", "Monde"]
+    assert translate_captions(mut p, "Salut=Hi; Monde=Earth")? >= 2
+    assert visible_captions(p).map(|c| c.text.clone()) == ["Hi", "Earth"]
+    assert translate_captions(mut p, r#"{"es":{"Hi":"Hola"},"fr":{"Earth":"Terre"}}"#)? >= 2
+    assert visible_captions(p).map(|c| c.text.clone()) == ["Hola", "Terre"]
+    let before_bad = std.json.encode(p.layers)
+    for bad in ["", "not a map", "{\"Hello\":", "Hello=", "=Hola", "[]", "{\"Hello\":42}", "[[\"Hello\"]]"] {
+        assert shorts_test_translate_attempt(p.clone(), bad.clone()).is_err()
+    }
+    assert std.json.encode(p.layers) == before_bad
+}
+
+test "shorts CLI and MCP share highlights, make, reframe, translate and safe area" {
+    provide { std.sys.Host } {
+        let scratch = "${temp_dir()}/crimson-shorts-cli-${std.sys.Process.pid()}-${now_ms()}"
+        std.sys.Fs.make_dir_all(scratch)?
+        defer { let _ = try std.sys.Fs.remove_tree(scratch) }
+        let workspace = "$scratch/Crimson"
+        std.sys.Fs.make_dir_all("$workspace")?
+        let base = create_project(workspace, "pod", "Podcast", "", "16:9", 30, "", "", false)?
+        let home = project_dir(workspace, "pod")?
+        std.sys.write_text("$home/assets/talk.mp4", "film")?
+        base.shots = [Shot { id: "shot-01", name: "Talk", kind: "media", video_path: "$home/assets/talk.mp4", duration_ms: 60000, source_ms: 60000 }]
+        base.layers = [shorts_test_layer(r#"{"id":"captions","type":"group","start_ms":0,"duration_ms":60000,"layers":[{"id":"cap-1","type":"caption","text":"Hello world","start_ms":10000,"duration_ms":8000,"x":50,"y":83,"width":84,"height":20},{"id":"cap-2","type":"caption","text":"Second line","start_ms":40000,"duration_ms":10000,"x":50,"y":83,"width":84,"height":20}]}"#)]
+        let saved = save_project(workspace, base)?
+        assert saved.id == "pod"
+
+        let hjson = shorts_test_cli(workspace, ["shorts", "pod", "highlights", "--count", "2", "--json"])?
+        let hs = std.json.decode<Vec<Highlight>>(hjson)?
+        assert hs.len() == 2 && shorts_test_ok(hs)
+        let human = shorts_test_cli(workspace, ["shorts", "pod", "highlights", "--count", "1"])?
+        assert human.contains("score") && human.contains(":")
+
+        let make_json = shorts_test_cli(workspace, ["shorts", "pod", "make", "--from-ms", "5000", "--to-ms", "35000", "--name", "Clip", "--aspect", "9:16", "--captions", "--json"])?
+        let made = std.json.decode<ShortResult>(make_json)?
+        assert made.timeline.starts_with("pod~") && made.title == "Clip" && made.aspect == "9:16"
+        assert made.duration_ms == 30000 && made.media.contains("$home/assets/talk.mp4")
+        let short = load_project(workspace, made.timeline)?
+        assert safe_area_issues(short).is_empty() && visible_captions(short).len() == 1
+
+        // MCP highlights.
+        let margs = std.json.Value.parse(r#"{"project_id":"pod","count":2}"#)?
+        let mh = shorts_mcp(workspace, ".", "crimson_highlights", margs)? ?? ""
+        assert mh.contains("start_ms") && std.json.decode<Vec<Highlight>>(mh)?.len() == 2
+        // MCP reframe on the short.
+        let rargs = std.json.Value.parse("{\"project_id\":${std.json.encode(made.timeline.clone())},\"action\":\"reframe\",\"aspect\":\"9:16\",\"margin\":5}")?
+        let rtxt = shorts_mcp(workspace, ".", "crimson_shorts", rargs)? ?? ""
+        let rproj = std.json.decode<Project>(rtxt)?
+        assert rproj.format.aspect == "9:16" && rproj.safe_area.enabled && safe_area_issues(rproj).is_empty()
+
+        // CLI translation from a map file, without changing timings.
+        let map_file = "$scratch/map.json"
+        std.sys.write_text(map_file, r#"{"Hello world":"Hola mundo"}"#)?
+        let tr = shorts_test_cli(workspace, ["shorts", made.timeline.clone(), "translate", "--map", map_file, "--json"])?
+        let trep = std.json.decode<TranslateReport>(tr)?
+        assert trep.updated >= 1 && trep.timeline == made.timeline
+        let translated = load_project(workspace, made.timeline.clone())?
+        let tcues = visible_captions(translated)
+        assert tcues.len() == 1 && tcues[0].text == "Hola mundo" && tcues[0].start_ms == 5000 && tcues[0].end_ms == 13000
+
+        // MCP translation.
+        let targs = std.json.Value.parse("{\"project_id\":${std.json.encode(made.timeline.clone())},\"action\":\"translate\",\"map\":\"Hola mundo=Salut monde\"}")?
+        let ttxt = shorts_mcp(workspace, ".", "crimson_shorts", targs)? ?? ""
+        let mtrep = std.json.decode<TranslateReport>(ttxt)?
+        assert mtrep.updated >= 1
+        assert visible_captions(load_project(workspace, made.timeline.clone())?)[0].text == "Salut monde"
+
+        // Safe area report by CLI and MCP.
+        let safe_json = shorts_test_cli(workspace, ["shorts", made.timeline.clone(), "safe", "--json"])?
+        let srep = std.json.decode<SafeReport>(safe_json)?
+        assert srep.ok && srep.issues.is_empty() && srep.safe_area.aspect == "9:16"
+        let sargs = std.json.Value.parse("{\"project_id\":${std.json.encode(made.timeline.clone())},\"action\":\"safe\"}")?
+        let stxt = shorts_mcp(workspace, ".", "crimson_shorts", sargs)? ?? ""
+        assert std.json.decode<SafeReport>(stxt)?.ok
+
+        // MCP make from a highlight suggestion.
+        let mkm = std.json.Value.parse(r#"{"project_id":"pod","action":"make","highlight":1,"name":"Auto","aspect":"9:16"}"#)?
+        let mk = shorts_mcp(workspace, ".", "crimson_shorts", mkm)? ?? ""
+        let made2 = std.json.decode<ShortResult>(mk)?
+        assert made2.title == "Auto" && made2.timeline.starts_with("pod~") && made2.timeline != made.timeline
+
+        // Unknown tools decline; the source timeline still has its original cut.
+        assert shorts_mcp(workspace, ".", "crimson_unknown", .Null)?.is_none()
+        let src = load_project(workspace, "pod")?
+        assert src.shots[0].duration_ms == 60000 && visible_captions(src)[0].text == "Hello world"
+        let schemas = shorts_tool_schemas()
+        assert schemas.len() >= 1 && schemas[0].contains("crimson_shorts")
+        assert (try std.json.Value.parse(schemas[0])) is .Ok(_)
+    }
+}

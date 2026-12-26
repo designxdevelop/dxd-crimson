@@ -1,0 +1,876 @@
+namespace dxd_crimson
+
+// 1.5 named checkpoints and per-timeline versions.
+//
+// A checkpoint is an immutable JSON snapshot of one timeline's Project, kept
+// under `<project dir>/checkpoints/t<timeline>-<slug>.json`. The timeline's
+// own Project JSON holds the index (`Project.checkpoints`) with the names,
+// IDs, revisions, notes and shot counts. Saving the same name again replaces
+// its snapshot and keeps its ID; a different name with the same slug is
+// refused so the file can never be overwritten by accident. At most
+// MAX_CHECKPOINTS named checkpoints are kept per timeline.
+
+@derive(std.Json, std.Eq)
+pub struct CheckpointRef {
+    pub id: str = "",
+    pub name: str = "",
+    pub created_ms: u64 = 0,
+    pub revision: str = "",
+    pub note: str = "",
+    pub shots: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct CheckpointFile {
+    pub schema: u64 = 1,
+    pub timeline_id: str = "",
+    pub checkpoint: CheckpointRef = CheckpointRef {},
+    pub project: Project,
+}
+
+@derive(std.Json, std.Eq)
+pub struct FieldDiff {
+    pub field: str = "",
+    pub before: str = "",
+    pub after: str = "",
+}
+
+@derive(std.Json, std.Eq)
+pub struct ItemDiff {
+    pub id: str = "",
+    pub change: str = "",
+    pub fields: Vec<FieldDiff> = [],
+}
+
+@derive(std.Json, std.Eq)
+pub struct CompareReport {
+    pub timeline_id: str = "",
+    pub a: str = "",
+    pub b: str = "",
+    pub a_revision: str = "",
+    pub b_revision: str = "",
+    pub changed: bool = false,
+    pub identical: bool = false,
+    pub summary: str = "",
+    pub shots_added: Vec<str> = [],
+    pub shots_removed: Vec<str> = [],
+    pub shots_changed: Vec<ItemDiff> = [],
+    pub layers_added: Vec<str> = [],
+    pub layers_removed: Vec<str> = [],
+    pub layers_changed: Vec<ItemDiff> = [],
+    pub audio_added: Vec<str> = [],
+    pub audio_removed: Vec<str> = [],
+    pub audio_changed: Vec<ItemDiff> = [],
+    pub beats_added: Vec<str> = [],
+    pub beats_removed: Vec<str> = [],
+    pub beats_changed: Vec<ItemDiff> = [],
+    pub lines_added: Vec<str> = [],
+    pub lines_removed: Vec<str> = [],
+    pub lines_changed: Vec<ItemDiff> = [],
+    pub fields: Vec<FieldDiff> = [],
+}
+
+@derive(std.Json)
+pub struct RestoreReport {
+    pub timeline_id: str = "",
+    pub checkpoint: str = "",
+    pub checkpoint_id: str = "",
+    pub mode: str = "",
+    pub restored_shots: Vec<str> = [],
+    pub changed: bool = false,
+    pub summary: str = "",
+    pub diff: CompareReport = CompareReport {},
+}
+
+pub const MAX_CHECKPOINTS: u64 = 100
+priv const CHECKPOINT_SCHEMA: u64 = 1
+priv const CHECKPOINT_DIR: str = "checkpoints"
+
+/// Safe filename slug for a checkpoint name. Names with no ASCII letters or
+/// digits, path separators, parent segments or control characters are refused.
+pub fn checkpoint_slug(name: str) -> str fails { CrimsonError } {
+    let trimmed = name.trim().clone()
+    if trimmed.is_empty() {
+        fail crimson_err("invalid_name", "Give the checkpoint a name.")
+    }
+    if trimmed.len() > 120 {
+        fail crimson_err("invalid_name", "Checkpoint names can be up to 120 characters.")
+    }
+    if trimmed.contains("..") {
+        fail crimson_err("invalid_name", "Checkpoint names cannot contain '..'.")
+    }
+    let usable = false
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == 0u8 || b < 32u8 || b == 47u8 || b == 92u8 {
+            fail crimson_err("invalid_name", "Checkpoint names cannot contain slashes or control characters.")
+        }
+        if (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) {
+            usable = true
+        }
+    }
+    if !usable {
+        fail crimson_err("invalid_name", "Use letters or numbers in the checkpoint name, like 'Rough cut'.")
+    }
+    let slug = slugify(trimmed)
+    if !is_safe_segment(slug) || slug.len() > 120 {
+        fail crimson_err("invalid_name", "That checkpoint name cannot be used as a safe name.")
+    }
+    slug
+}
+
+priv fn checkpoint_key(name: str) -> str {
+    let slug = try { checkpoint_slug(name.clone())? } catch { CrimsonError { .. } => "" }
+    slug
+}
+
+/// The shared folder for every timeline's checkpoints in a video's project folder.
+pub fn checkpoints_dir(root: str, id: str) -> str fails { CrimsonError } {
+    std.path.join(project_dir(root, id)?, CHECKPOINT_DIR)
+}
+
+/// The file of one named checkpoint of one timeline.
+pub fn checkpoint_path(root: str, id: str, name: str) -> str fails { CrimsonError } {
+    let slug = checkpoint_slug(name)?
+    let dir = checkpoints_dir(root, id)?
+    std.path.join(dir, "t${timeline_no(id)}-$slug.json")
+}
+
+priv fn check_checkpoint_dir(root: str, id: str) needs { std.sys.Fs } fails { CrimsonError } {
+    let dir = checkpoints_dir(root, id)?
+    if (try std.sys.Fs.stat(dir)) is .Ok(meta) && meta.kind != .Dir {
+        fail crimson_err("invalid_document", "Expected a checkpoints folder inside the project: $dir")
+    }
+}
+
+/// A stable hash of what a timeline says, ignoring its checkpoint index and
+/// save timestamp. It matches across a moved .crimson package because the
+/// snapshot is hashed with package-relative media paths.
+pub fn checkpoint_revision(root: str, id: str, p: Project) -> str needs { std.sys.Fs } fails { CrimsonError } {
+    let clean = p.clone()
+    clean.checkpoints = []
+    clean.updated_at_ms = 0
+    let packed = clean.clone()
+    if is_document(root) {
+        let home = project_dir(root, id)?
+        relocate_project(mut packed, home, "")?
+    }
+    direction_hash(std.json.encode(packed))
+}
+
+priv fn packed_snapshot(root: str, id: str, p: Project) -> Project needs { std.sys.Fs } fails { CrimsonError } {
+    let out = p.clone()
+    out.checkpoints = []
+    if is_document(root) {
+        let home = project_dir(root, id)?
+        relocate_project(mut out, home, "")?
+    }
+    out
+}
+
+priv fn checkpoint_file_exists(root: str, id: str, r: CheckpointRef) -> bool needs { std.sys.Fs } {
+    let slug = checkpoint_key(r.name.clone())
+    if slug.is_empty() { return false }
+    let home = project_dir(root, id) ?? ""
+    if home.is_empty() { return false }
+    let path = "$home/$CHECKPOINT_DIR/t${timeline_no(id)}-$slug.json"
+    std.sys.Fs.exists(path) ?? false
+}
+
+/// The checkpoints that still exist for this timeline, in the order they were
+/// saved. Entries whose files belong to another timeline or vanished are skipped.
+pub fn list_checkpoints(root: str, id: str) -> Vec<CheckpointRef> needs { std.sys.Fs } {
+    let loaded: Option<Project> = try { .Some(load_project(root, id)?) } catch { CrimsonError { .. } => .None }
+    let .Some(p) = loaded else { return [] }
+    let out: Vec<CheckpointRef> = []
+    for r in p.checkpoints {
+        if checkpoint_file_exists(root, id, r.clone()) { out.push(r.clone()) }
+    }
+    out
+}
+
+priv fn find_checkpoint_index(p: Project, said: str) -> Option<u64> {
+    let name = said.trim()
+    if name.is_empty() { return .None }
+    for i in 0..p.checkpoints.len() {
+        if p.checkpoints[i].id == name || p.checkpoints[i].name.trim() == name {
+            return .Some(i)
+        }
+    }
+    let slug = checkpoint_key(name.clone())
+    if slug.is_empty() { return .None }
+    for i in 0..p.checkpoints.len() {
+        if checkpoint_key(p.checkpoints[i].name.clone()) == slug {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Save the current state of one timeline as a named checkpoint. Saving an
+/// existing name updates that snapshot (and keeps its ID); another name that
+/// slugs to the same safe filename is refused. Updates the project's index
+/// and saves the project once.
+pub fn save_checkpoint(root: str, id: str, name: str, note: str) -> CheckpointRef needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    let slug = checkpoint_slug(name)?
+    let clean_name = name.trim().clone()
+    let p = load_project(root, id)?
+    // Drop index entries with no file of their own (for example after a timeline copy).
+    let live: Vec<CheckpointRef> = []
+    for r in p.checkpoints {
+        if checkpoint_file_exists(root, id, r.clone()) { live.push(r.clone()) }
+    }
+    let existing_ix: Option<u64> = .None
+    for i in 0..live.len() {
+        if checkpoint_key(live[i].name.clone()) == slug {
+            if live[i].name.trim() != clean_name {
+                fail crimson_err("checkpoint_name_conflict", "The checkpoint name “${live[i].name}” already uses that safe filename. Choose another name.")
+            }
+            existing_ix = .Some(i)
+            break
+        }
+    }
+    if existing_ix.is_none() && live.len() >= MAX_CHECKPOINTS {
+        fail crimson_err("checkpoint_limit", "A timeline can keep up to $MAX_CHECKPOINTS checkpoints. Delete one before saving another.")
+    }
+    let now = now_ms()
+    let stay = p.clone()
+    let _ = retime_anchored_cues(mut stay)
+    let revision = checkpoint_revision(root, id, stay.clone())?
+    let snapshot = packed_snapshot(root, id, stay.clone())?
+    let id_out = if existing_ix is .Some(ix) { live[ix].id.clone() } else {
+        let seed = "${id}|${slug}|${now}|${live.len()}"
+        let candidate = "cp-${direction_hash(seed)}"
+        let bump: u64 = 1
+        while live.any(|r| r.id == candidate) {
+            candidate = "cp-${direction_hash("${candidate}|$bump")}"
+            bump += 1
+        }
+        candidate
+    }
+    let meta = CheckpointRef { id: id_out, name: clean_name, created_ms: now, revision, note: note.trim().clone(), shots: p.shots.len() }
+    let file = CheckpointFile { schema: CHECKPOINT_SCHEMA, timeline_id: id.clone(), checkpoint: meta.clone(), project: snapshot }
+    let raw = std.json.encode(file)
+    let pretty = try { std.json.format_pretty(raw)? } catch { std.json.Bad { .. } => raw.clone() }
+    check_checkpoint_dir(root, id)?
+    let dir = checkpoints_dir(root, id)?
+    try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail crimson_err("fs_error", "Could not create the checkpoints folder: $e") }
+    let path = checkpoint_path(root, id, meta.name.clone())?
+    let existed = std.sys.Fs.exists(path) ?? false
+    if existed {
+        if (try std.sys.Fs.stat(path)) is .Ok(info) && info.kind != .File {
+            fail crimson_err("invalid_document", "Expected a regular checkpoint file at $path")
+        }
+    }
+    try { std.sys.Fs.write_atomic(path, std.bytes.of_str(pretty))? } catch { e => fail crimson_err("fs_error", "Could not save checkpoint '${meta.name}': $e") }
+    // Update the index and save the project once. Only the new file is removed
+    // if that save fails and there was no earlier snapshot to keep.
+    let next_index: Vec<CheckpointRef> = []
+    for i in 0..live.len() {
+        if existing_ix is .Some(ix) && i == ix { next_index.push(meta.clone()) } else { next_index.push(live[i].clone()) }
+    }
+    if existing_ix.is_none() { next_index.push(meta.clone()) }
+    let next = stay.clone()
+    next.checkpoints = next_index
+    let saved: Result<Project, CrimsonError> = try { save_project(root, move next)? }
+    if saved is .Err(e) {
+        if !existed { remove_if_exists(path) }
+        fail e
+    }
+    meta
+}
+
+/// Load one checkpoint of this timeline with its media paths expanded for the
+/// current location of the project. Reading never writes to disk.
+pub fn load_checkpoint(root: str, id: str, name: str) -> CheckpointFile needs { std.sys.Fs } fails { CrimsonError } {
+    let _ = checkpoint_slug(name)?
+    let p = load_project(root, id)?
+    let .Some(ix) = find_checkpoint_index(p, name) else {
+        fail crimson_err("checkpoint_not_found", "Timeline '$id' has no checkpoint called “$name”.")
+    }
+    let meta = p.checkpoints[ix].clone()
+    let path = checkpoint_path(root, id, meta.name.clone())?
+    if !(std.sys.Fs.exists(path) ?? false) {
+        fail crimson_err("checkpoint_missing", "Checkpoint '${meta.name}' has no snapshot file at $path.")
+    }
+    let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => fail crimson_err("checkpoint_corrupt", "Checkpoint '${meta.name}' could not be read."), std.Malformed { .. } => fail crimson_err("checkpoint_corrupt", "Checkpoint '${meta.name}' is not valid UTF-8.") }
+    let file = try { std.json.decode<CheckpointFile>(text)? } catch { std.json.Bad { .. } => fail crimson_err("checkpoint_corrupt", "Checkpoint '${meta.name}' is not a readable snapshot.") }
+    if file.timeline_id != id {
+        fail crimson_err("checkpoint_timeline_mismatch", "Checkpoint '${meta.name}' belongs to timeline '${file.timeline_id}', not '$id'.")
+    }
+    if file.checkpoint.name.trim().is_empty() || checkpoint_key(file.checkpoint.name.clone()) != checkpoint_key(meta.name.clone()) {
+        fail crimson_err("checkpoint_corrupt", "Checkpoint '${meta.name}' has metadata that does not match its name.")
+    }
+    let expanded = try { opened(root, id, file.project)? } catch { e => fail crimson_err("checkpoint_corrupt", "Checkpoint '${meta.name}' is damaged: ${e.message}") }
+    CheckpointFile { schema: file.schema, timeline_id: file.timeline_id, checkpoint: file.checkpoint, project: expanded }
+}
+
+/// Delete one named checkpoint from this timeline and remove its file.
+pub fn delete_checkpoint(root: str, id: str, name: str) -> CheckpointRef needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    let _ = checkpoint_slug(name)?
+    let p = load_project(root, id)?
+    let .Some(ix) = find_checkpoint_index(p, name) else {
+        fail crimson_err("checkpoint_not_found", "Timeline '$id' has no checkpoint called “$name”.")
+    }
+    let meta = p.checkpoints[ix].clone()
+    let path = checkpoint_path(root, id, meta.name.clone())?
+    let next = p.clone()
+    if next.checkpoints.try_remove(ix).is_none() {
+        fail crimson_err("checkpoint_not_found", "Timeline '$id' has no checkpoint called “$name”.")
+    }
+    let _ = save_project(root, move next)?
+    remove_if_exists(path)
+    meta
+}
+
+// ---- Diffing --------------------------------------------------------------------------------
+
+priv fn project_field_ignored(key: str) -> bool {
+    for k in ["shots", "layers", "audio_clips", "story", "checkpoints", "updated_at_ms"] {
+        if k == key { return true }
+    }
+    false
+}
+
+priv fn clip_text(s: str, most: u64) -> str {
+    if s.len() <= most { s.clone() } else { "${s[0..most]}…" }
+}
+
+priv fn diff_object_fields(prefix: str, a: std.json.Value, b: std.json.Value) -> Vec<FieldDiff> {
+    let out: Vec<FieldDiff> = []
+    let at = a.encode()
+    let bt = b.encode()
+    if at == bt { return out }
+    match a {
+        .Object { keys: ak, values: av } => {
+            match b {
+                .Object { keys: bk, values: bv } => {
+                    for i in 0..ak.len() {
+                        let fname = if prefix.is_empty() { ak[i].clone() } else { "$prefix.${ak[i]}" }
+                        let found: Option<std.json.Value> = .None
+                        for j in 0..bk.len() { if bk[j] == ak[i] { found = .Some(bv[j].clone()) } }
+                        if found is .Some(bval) {
+                            if av[i].encode() != bval.encode() {
+                                out.push(FieldDiff { field: fname, before: av[i].encode(), after: bval.encode() })
+                            }
+                        } else {
+                            out.push(FieldDiff { field: fname, before: av[i].encode(), after: "" })
+                        }
+                    }
+                    for j in 0..bk.len() {
+                        let in_a = false
+                        for k in 0..ak.len() { if ak[k] == bk[j] { in_a = true } }
+                        if !in_a {
+                            let fname = if prefix.is_empty() { bk[j].clone() } else { "$prefix.${bk[j]}" }
+                            out.push(FieldDiff { field: fname, before: "", after: bv[j].encode() })
+                        }
+                    }
+                },
+                _ => out.push(FieldDiff { field: prefix.clone(), before: at, after: bt }),
+            }
+        },
+        _ => {
+            if at != bt { out.push(FieldDiff { field: prefix.clone(), before: at, after: bt }) }
+        },
+    }
+    out
+}
+
+priv fn diff_struct(a: std.json.Value, b: std.json.Value) -> Vec<FieldDiff> {
+    diff_object_fields("", a, b)
+}
+
+priv fn diff_text_struct(a_text: str, b_text: str) -> Vec<FieldDiff> {
+    if a_text == b_text { return [] }
+    let av = std.json.Value.parse(a_text) ?? .Null
+    let bv = std.json.Value.parse(b_text) ?? .Null
+    let out = diff_struct(av, bv)
+    if out.is_empty() { out.push(FieldDiff { field: "value", before: a_text.clone(), after: b_text.clone() }) }
+    out
+}
+
+priv fn fields_not(fields: Vec<FieldDiff>, skip: str) -> Vec<FieldDiff> {
+    let out: Vec<FieldDiff> = []
+    for f in fields {
+        if f.field != skip { out.push(f.clone()) }
+    }
+    out
+}
+
+priv fn beat_key(beat: Beat, ix: u64) -> str {
+    if beat.id.trim().is_empty() { "beat-${ix + 1}" } else { beat.id.clone() }
+}
+
+priv fn line_key(line: DialogueLine, ix: u64) -> str {
+    if line.id.trim().is_empty() { "line-${ix + 1}" } else { line.id.clone() }
+}
+
+priv fn layer_key(l: std.json.Value, ix: u64) -> str {
+    let name = json_text(l, "id").trim().clone()
+    if name.is_empty() { "layer-${ix + 1}" } else { name }
+}
+
+/// Compare two Project states field by field: shots, layers, sounds, story
+/// beats and lines, format/duration and the rest of the project (including
+/// rules, evidence, shaders, worlds, surfaces and casts).
+pub fn diff_projects(timeline_id: str, a: Project, b: Project, a_label: str, b_label: str, a_revision: str, b_revision: str) -> CompareReport {
+    let report = CompareReport { timeline_id: timeline_id.clone(), a: a_label.clone(), b: b_label.clone(), a_revision: a_revision.clone(), b_revision: b_revision.clone() }
+    // Shots
+    for sa in a.shots {
+        let other: Option<Shot> = .None
+        for sb in b.shots { if sb.id == sa.id { other = .Some(sb.clone()) } }
+        if other is .Some(sb) {
+            let fields = diff_text_struct(std.json.encode(sa.clone()), std.json.encode(sb.clone()))
+            let ia = a.shots.find_index(|s| s.id == sa.id) ?? 0
+            let ib = b.shots.find_index(|s| s.id == sa.id) ?? 0
+            if ia != ib { fields.push(FieldDiff { field: "position", before: "${ia + 1}", after: "${ib + 1}" }) }
+            if !fields.is_empty() {
+                let change = if fields.len() == 1 && fields[0].field == "position" { "moved" } else { "changed" }
+                report.shots_changed.push(ItemDiff { id: sa.id.clone(), change, fields })
+            }
+        } else { report.shots_removed.push(sa.id.clone()) }
+    }
+    for sb in b.shots {
+        if !a.shots.any(|s| s.id == sb.id) { report.shots_added.push(sb.id.clone()) }
+    }
+    // Layers
+    for ia in 0..a.layers.len() {
+        let la = a.layers[ia]
+        let key = layer_key(la.clone(), ia)
+        let other: Option<std.json.Value> = .None
+        let oib: Option<u64> = .None
+        for ib in 0..b.layers.len() {
+            if layer_key(b.layers[ib], ib) == key {
+                other = .Some(b.layers[ib].clone())
+                oib = .Some(ib)
+                break
+            }
+        }
+        if other is .Some(lb) {
+            let fields = diff_text_struct(la.encode(), lb.encode())
+            if oib is .Some(ib) && ia != ib { fields.push(FieldDiff { field: "position", before: "${ia + 1}", after: "${ib + 1}" }) }
+            if !fields.is_empty() { report.layers_changed.push(ItemDiff { id: key.clone(), change: "changed", fields }) }
+        } else { report.layers_removed.push(key.clone()) }
+    }
+    for ib in 0..b.layers.len() {
+        let key = layer_key(b.layers[ib], ib)
+        let found = false
+        for ia in 0..a.layers.len() { if layer_key(a.layers[ia], ia) == key { found = true } }
+        if !found { report.layers_added.push(key.clone()) }
+    }
+    // Audio clips
+    for ca in a.audio_clips {
+        let other: Option<AudioClip> = .None
+        for cb in b.audio_clips { if cb.id == ca.id { other = .Some(cb.clone()) } }
+        if other is .Some(cb) {
+            let fields = diff_text_struct(std.json.encode(ca.clone()), std.json.encode(cb.clone()))
+            if !fields.is_empty() { report.audio_changed.push(ItemDiff { id: ca.id.clone(), change: "changed", fields }) }
+        } else { report.audio_removed.push(ca.id.clone()) }
+    }
+    for cb in b.audio_clips {
+        if !a.audio_clips.any(|c| c.id == cb.id) { report.audio_added.push(cb.id.clone()) }
+    }
+    // Story: beats, their lines, and the other story fields
+    for i in 0..a.story.beats.len() {
+        let ba = a.story.beats[i].clone()
+        let key = beat_key(ba.clone(), i)
+        let other: Option<Beat> = .None
+        for j in 0..b.story.beats.len() {
+            if beat_key(b.story.beats[j].clone(), j) == key { other = .Some(b.story.beats[j].clone()) }
+        }
+        if other is .Some(bb) {
+            let fields = fields_not(diff_text_struct(std.json.encode(ba.clone()), std.json.encode(bb.clone())), "lines")
+            if !fields.is_empty() { report.beats_changed.push(ItemDiff { id: key.clone(), change: "changed", fields }) }
+        } else { report.beats_removed.push(key.clone()) }
+    }
+    for j in 0..b.story.beats.len() {
+        let key = beat_key(b.story.beats[j].clone(), j)
+        let found = false
+        for i in 0..a.story.beats.len() { if beat_key(a.story.beats[i].clone(), i) == key { found = true } }
+        if !found { report.beats_added.push(key.clone()) }
+    }
+    for i in 0..a.story.beats.len() {
+        let ba = a.story.beats[i].clone()
+        let bk = beat_key(ba.clone(), i)
+        for li in 0..ba.lines.len() {
+            let la = ba.lines[li].clone()
+            let key = "$bk/${line_key(la.clone(), li)}"
+            let other: Option<DialogueLine> = .None
+            for j in 0..b.story.beats.len() {
+                if beat_key(b.story.beats[j].clone(), j) == bk {
+                    for lj in 0..b.story.beats[j].lines.len() {
+                        if line_key(b.story.beats[j].lines[lj].clone(), lj) == line_key(la.clone(), li) {
+                            other = .Some(b.story.beats[j].lines[lj].clone())
+                        }
+                    }
+                }
+            }
+            if other is .Some(lb) {
+                let fields = diff_text_struct(std.json.encode(la.clone()), std.json.encode(lb.clone()))
+                if !fields.is_empty() { report.lines_changed.push(ItemDiff { id: key.clone(), change: "changed", fields }) }
+            } else { report.lines_removed.push(key.clone()) }
+        }
+    }
+    for j in 0..b.story.beats.len() {
+        let bb = b.story.beats[j].clone()
+        let bk = beat_key(bb.clone(), j)
+        for lj in 0..bb.lines.len() {
+            let lb = bb.lines[lj].clone()
+            let key = "$bk/${line_key(lb.clone(), lj)}"
+            let found = false
+            for i in 0..a.story.beats.len() {
+                if beat_key(a.story.beats[i].clone(), i) == bk {
+                    for li in 0..a.story.beats[i].lines.len() {
+                        if line_key(a.story.beats[i].lines[li].clone(), li) == line_key(lb.clone(), lj) { found = true }
+                    }
+                }
+            }
+            if !found { report.lines_added.push(key.clone()) }
+        }
+    }
+    let story_fields = fields_not(diff_text_struct(std.json.encode(a.story.clone()), std.json.encode(b.story.clone())), "beats")
+    for f in story_fields { report.fields.push(f.clone()) }
+    // Project-level fields: everything but the lists already compared, the
+    // checkpoint index and the save timestamp. This includes format, brand,
+    // cast, worlds, surfaces, props, panoramas, rules, evidence, shaders,
+    // exports, delivery, markers and safe areas.
+    let aj = std.json.Value.parse(std.json.encode(a.clone())) ?? .Null
+    let bj = std.json.Value.parse(std.json.encode(b.clone())) ?? .Null
+    if aj is .Object { keys: ak, values: av } {
+        if bj is .Object { keys: bk, values: bv } {
+            for i in 0..ak.len() {
+                let key = ak[i].clone()
+                if project_field_ignored(key.clone()) { continue }
+                let found: Option<std.json.Value> = .None
+                for j in 0..bk.len() { if bk[j] == key { found = .Some(bv[j].clone()) } }
+                if found is .Some(bval) {
+                    if av[i].encode() != bval.encode() {
+                        report.fields.push(FieldDiff { field: key.clone(), before: av[i].encode(), after: bval.encode() })
+                    }
+                } else {
+                    report.fields.push(FieldDiff { field: key.clone(), before: av[i].encode(), after: "" })
+                }
+            }
+            for j in 0..bk.len() {
+                let in_a = false
+                for k in 0..ak.len() { if ak[k] == bk[j] { in_a = true } }
+                if !in_a && !project_field_ignored(bk[j].clone()) {
+                    report.fields.push(FieldDiff { field: bk[j].clone(), before: "", after: bv[j].encode() })
+                }
+            }
+        }
+    }
+    let ta = compute_timeline(a.clone())
+    let tb = compute_timeline(b.clone())
+    if ta.total_ms != tb.total_ms {
+        report.fields.push(FieldDiff { field: "duration_ms", before: "${ta.total_ms}", after: "${tb.total_ms}" })
+    }
+    report.changed = !report.shots_added.is_empty() || !report.shots_removed.is_empty() || !report.shots_changed.is_empty() ||
+        !report.layers_added.is_empty() || !report.layers_removed.is_empty() || !report.layers_changed.is_empty() ||
+        !report.audio_added.is_empty() || !report.audio_removed.is_empty() || !report.audio_changed.is_empty() ||
+        !report.beats_added.is_empty() || !report.beats_removed.is_empty() || !report.beats_changed.is_empty() ||
+        !report.lines_added.is_empty() || !report.lines_removed.is_empty() || !report.lines_changed.is_empty() ||
+        !report.fields.is_empty()
+    report.identical = !report.changed
+    report.summary = compare_summary(report)
+    report
+}
+
+priv fn compare_summary(r: CompareReport) -> str {
+    if !r.changed { return "No differences between '${r.a}' and '${r.b}'." }
+    let lines: Vec<str> = []
+    let head = "Changes from '${r.a}' (${r.a_revision}) to '${r.b}' (${r.b_revision}):"
+    lines.push(head)
+    for id in r.shots_added { lines.push("  Shot added: $id") }
+    for id in r.shots_removed { lines.push("  Shot removed: $id") }
+    for item in r.shots_changed {
+        for f in item.fields {
+            lines.push("  Shot ${item.id} ${f.field}: ${clip_text(f.before, 70)} -> ${clip_text(f.after, 70)}")
+        }
+    }
+    for id in r.layers_added { lines.push("  Layer added: $id") }
+    for id in r.layers_removed { lines.push("  Layer removed: $id") }
+    for item in r.layers_changed {
+        for f in item.fields { lines.push("  Layer ${item.id} ${f.field}: ${clip_text(f.before, 70)} -> ${clip_text(f.after, 70)}") }
+    }
+    for id in r.audio_added { lines.push("  Audio added: $id") }
+    for id in r.audio_removed { lines.push("  Audio removed: $id") }
+    for item in r.audio_changed {
+        for f in item.fields { lines.push("  Audio ${item.id} ${f.field}: ${clip_text(f.before, 70)} -> ${clip_text(f.after, 70)}") }
+    }
+    for id in r.beats_added { lines.push("  Beat added: $id") }
+    for id in r.beats_removed { lines.push("  Beat removed: $id") }
+    for item in r.beats_changed {
+        for f in item.fields { lines.push("  Beat ${item.id} ${f.field}: ${clip_text(f.before, 70)} -> ${clip_text(f.after, 70)}") }
+    }
+    for id in r.lines_added { lines.push("  Line added: $id") }
+    for id in r.lines_removed { lines.push("  Line removed: $id") }
+    for item in r.lines_changed {
+        for f in item.fields { lines.push("  Line ${item.id} ${f.field}: ${clip_text(f.before, 70)} -> ${clip_text(f.after, 70)}") }
+    }
+    for f in r.fields {
+        lines.push("  ${f.field}: ${clip_text(f.before, 70)} -> ${clip_text(f.after, 70)}")
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Compare two checkpoints of this timeline, or a checkpoint with the live
+/// project when `b` is empty, "current" or "project".
+pub fn compare_checkpoints(root: str, id: str, a: str, b: str) -> CompareReport needs { std.sys.Fs } fails { CrimsonError } {
+    let current = b.trim().is_empty() || std.text.lower(b.trim()) == "current" || std.text.lower(b.trim()) == "project"
+    let left = load_checkpoint(root, id, a)?
+    let a_rev = if left.checkpoint.revision.is_empty() { checkpoint_revision(root, id, left.project.clone())? } else { left.checkpoint.revision.clone() }
+    if current {
+        let now = load_project(root, id)?
+        let b_rev = checkpoint_revision(root, id, now)?
+        return diff_projects(id, left.project.clone(), now, left.checkpoint.name.clone(), "current".clone(), a_rev, b_rev)
+    }
+    let right = load_checkpoint(root, id, b)?
+    let b_rev = if right.checkpoint.revision.is_empty() { checkpoint_revision(root, id, right.project.clone())? } else { right.checkpoint.revision.clone() }
+    diff_projects(id, left.project.clone(), right.project.clone(), left.checkpoint.name.clone(), right.checkpoint.name.clone(), a_rev, b_rev)
+}
+
+/// Restore a whole checkpoint or selected shots into the current timeline.
+/// With an empty `shots` list the whole snapshot replaces the timeline (its
+/// checkpoint index stays). With shot IDs, only those shots are replaced at
+/// their existing positions; current changes to other shots, layers, sound and
+/// story stay untouched. The checkpoint itself is never modified.
+pub fn restore_checkpoint(root: str, id: str, name: str, shots: Vec<str>) -> RestoreReport needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    let p = load_project(root, id)?
+    let file = load_checkpoint(root, id, name)?
+    let meta = file.checkpoint.clone()
+    let picked: Vec<str> = []
+    for s in shots {
+        let clean = s.trim().clone()
+        if !clean.is_empty() && !picked.contains(clean) { picked.push(clean) }
+    }
+    let before_rev = checkpoint_revision(root, id, p)?
+    let mode = if picked.is_empty() { "full".clone() } else { "shots".clone() }
+    let next = p.clone()
+    let restored: Vec<str> = []
+    if picked.is_empty() {
+        next = file.project.clone()
+        next.id = p.id.clone()
+        // The timeline's own checkpoint index and current name/timeline shape stay
+        // anchored to this timeline; all content comes from the snapshot.
+        next.checkpoints = p.checkpoints.clone()
+        next.updated_at_ms = 0
+        for s in next.shots { restored.push(s.id.clone()) }
+    } else {
+        for sid in picked.clone() {
+            let .Some(ix) = find_shot_index(p, sid) else {
+                fail crimson_err("shot_not_found", "Current timeline '$id' has no shot '$sid' to restore.")
+            }
+            let .Some(sb) = find_shot_index(file.project, sid) else {
+                fail crimson_err("shot_not_found", "Checkpoint '${meta.name}' has no shot '$sid'.")
+            }
+            replace_shot_at(mut next.shots, ix, file.project.shots[sb].clone())
+            restored.push(sid.clone())
+        }
+    }
+    let _ = retime_anchored_cues(mut next)
+    let after_rev = checkpoint_revision(root, id, next)?
+    let diff = diff_projects(id, p.clone(), next.clone(), "before restore".clone(), "after restore".clone(), before_rev, after_rev)
+    let saved: Result<Project, CrimsonError> = try { save_project(root, move next)? }
+    if saved is .Err(e) { fail e }
+    let what = if mode == "full" { "the whole timeline" } else { "${restored.len()} shot(s): ${std.text.join(restored.map(|s| s.clone()), ", ")}" }
+    let summary = "Restored ${what} from checkpoint '${meta.name}'. ${if diff.changed { diff.summary } else { "Nothing changed." }}"
+    RestoreReport { timeline_id: id.clone(), checkpoint: meta.name.clone(), checkpoint_id: meta.id.clone(), mode, restored_shots: restored, changed: diff.changed, summary, diff }
+}
+
+// ---- CLI and MCP ----------------------------------------------------------------------------
+
+priv fn cp_arg_str(args: std.json.Value, key: str, fallback: str) -> str {
+    if args.get_view(key) is .Some(v) {
+        if v.as_str() is .Some(s) { return s.clone() }
+    }
+    fallback.clone()
+}
+
+priv fn cp_arg_bool(args: std.json.Value, key: str, fallback: bool) -> bool {
+    if args.get_view(key) is .Some(v) {
+        if v.as_bool() is .Some(b) { return b }
+    }
+    fallback
+}
+
+priv fn cp_arg_names(args: std.json.Value, key: str) -> Vec<str> fails { CrimsonError } {
+    let out: Vec<str> = []
+    let .Some(v) = args.get_view(key) else { return out }
+    if v.as_str() is .Some(line) {
+        for part in line.split(",") {
+            let clean = part.trim().clone()
+            if !clean.is_empty() { out.push(clean) }
+        }
+        return out
+    }
+    if v.is_array() {
+        let list: Vec<str> = try { std.json.decode<Vec<str>>(v.encode())? } catch { std.json.Bad { .. } => fail crimson_err("bad_field", "$key is a list of shot IDs.") }
+        for s in list {
+            let clean = s.trim().clone()
+            if !clean.is_empty() { out.push(clean) }
+        }
+        return out
+    }
+    fail crimson_err("bad_field", "$key is a list of shot IDs.")
+}
+
+priv fn show_checkpoint_text(f: CheckpointFile) -> str {
+    let meta = f.checkpoint
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("Checkpoint '${meta.name}' (${meta.id})\n")
+    buf.push_str("Timeline: ${f.timeline_id}\n")
+    buf.push_str("Created: ${meta.created_ms} ms\n")
+    buf.push_str("Revision: ${meta.revision}\n")
+    buf.push_str("Shots: ${meta.shots}\n")
+    if !meta.note.is_empty() { buf.push_str("Note: ${meta.note}\n") }
+    buf.push_str("Project: ${f.project.name} — ${f.project.shots.len()} shots\n")
+    for s in f.project.shots { buf.push_str("  ${s.id}  [${s.kind}]  ${s.duration_ms}ms  ${s.name}\n") }
+    bytes_to_str_lossy(move buf)
+}
+
+priv fn list_checkpoints_text(refs: Vec<CheckpointRef>) -> str {
+    if refs.is_empty() { return "No checkpoints yet." }
+    let lines: Vec<str> = []
+    for r in refs {
+        lines.push("${r.name}  |  ${r.id}  |  ${r.shots} shots  |  rev ${r.revision}${if r.note.is_empty() { "" } else { "  |  ${r.note}" }}")
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn cp_token(tokens: Vec<str>, base: u64, k: u64) -> str {
+    let at = base + k
+    if at < tokens.len() { tokens[at].clone() } else { "" }
+}
+
+pub fn checkpoints_cli(root: str, repo_root: str, args: [str]) -> Result<str, CrimsonError> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let _ = repo_root
+    let tokens: Vec<str> = []
+    let note = ""
+    let shots: Vec<str> = []
+    let as_json = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--json" {
+            as_json = true
+            i += 1
+            continue
+        }
+        if a == "--overwrite" {
+            i += 1
+            continue
+        }
+        if a == "--workspace" {
+            i += 2
+            continue
+        }
+        if a == "--note" {
+            if i + 1 >= args.len() { fail crimson_err("usage", "Give --note some text.") }
+            note = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if a == "--shots" {
+            if i + 1 >= args.len() { fail crimson_err("usage", "Give --shots a comma-separated list of shot IDs.") }
+            for part in args[i + 1].split(",") {
+                let clean = part.trim().clone()
+                if !clean.is_empty() { shots.push(clean) }
+            }
+            i += 2
+            continue
+        }
+        if a.starts_with("--") { fail crimson_err("usage", "Unknown checkpoint option: $a") }
+        tokens.push(a)
+        i += 1
+    }
+    let base: u64 = if tokens.len() > 0 && tokens[0] == "checkpoint" { 1 } else { 0 }
+    if tokens.len() < base + 2 {
+        fail crimson_err("usage", "usage: crimson checkpoint <project_id> <save|list|show|compare|restore|delete> ...")
+    }
+    let project_ref = tokens[base].clone()
+    let action = tokens[base + 1].clone()
+    let (at, id) = find_video(root, project_ref)?
+    if action == "save" {
+        let name = cp_token(tokens, base, 2)
+        if name.is_empty() { fail crimson_err("usage", "usage: crimson checkpoint <project_id> save <NAME> [--note TEXT]") }
+        let meta = save_checkpoint(at, id, name, note)?
+        return if as_json { .Ok(std.json.encode(meta)) } else { .Ok("Saved checkpoint '${meta.name}' (${meta.id}) at revision ${meta.revision}.") }
+    }
+    if action == "list" {
+        let all = list_checkpoints(at, id)
+        return if as_json { .Ok(std.json.encode(all)) } else { .Ok(list_checkpoints_text(all)) }
+    }
+    if action == "show" {
+        let name = cp_token(tokens, base, 2)
+        if name.is_empty() { fail crimson_err("usage", "usage: crimson checkpoint <project_id> show <NAME> [--json]") }
+        let f = load_checkpoint(at, id, name)?
+        return if as_json { .Ok(std.json.encode(f)) } else { .Ok(show_checkpoint_text(f)) }
+    }
+    if action == "compare" {
+        let a = cp_token(tokens, base, 2)
+        if a.is_empty() { fail crimson_err("usage", "usage: crimson checkpoint <project_id> compare <A> [B|current] [--json]") }
+        let b = cp_token(tokens, base, 3)
+        let report = compare_checkpoints(at, id, a, if b.is_empty() { "current".clone() } else { b })?
+        return if as_json { .Ok(std.json.encode(report)) } else { .Ok(report.summary) }
+    }
+    if action == "restore" {
+        let name = cp_token(tokens, base, 2)
+        if name.is_empty() { fail crimson_err("usage", "usage: crimson checkpoint <project_id> restore <NAME> [--shots ID,ID] [--json]") }
+        let report = restore_checkpoint(at, id, name, shots)?
+        return if as_json { .Ok(std.json.encode(report)) } else { .Ok(report.summary) }
+    }
+    if action == "delete" {
+        let name = cp_token(tokens, base, 2)
+        if name.is_empty() { fail crimson_err("usage", "usage: crimson checkpoint <project_id> delete <NAME>") }
+        let meta = delete_checkpoint(at, id, name)?
+        return if as_json { .Ok(std.json.encode(meta)) } else { .Ok("Deleted checkpoint '${meta.name}' (${meta.id}).") }
+    }
+    fail crimson_err("usage", "Checkpoint actions are save, list, show, compare, restore and delete.")
+}
+
+pub fn checkpoints_tool_schemas() -> Vec<str> {
+    [
+        r#"{"name":"crimson_checkpoints","description":"Named checkpoints saved per timeline. save snapshots the current timeline (saving the same name replaces that snapshot and keeps its ID); list and show inspect saved versions; compare compares two checkpoints or a checkpoint with the live timeline (use other 'current'); restore replaces the whole timeline or only the shots named in shots at their existing positions, leaving other current edits untouched; delete removes a checkpoint. Snapshots are portable inside a .crimson package.","inputSchema":{"type":"object","additionalProperties":false,"required":["project_id","action"],"properties":{"project_id":{"type":"string"},"action":{"enum":["save","list","show","compare","restore","delete"]},"name":{"type":"string"},"other":{"type":"string"},"shots":{"type":["array","string"],"items":{"type":"string"}},"note":{"type":"string"},"json":{"type":"boolean","description":"Return JSON (default true)"}}}}"#,
+        r#"{"name":"crimson_version_history","description":"Per-timeline version history: list named checkpoints with their revisions, show one, compare a checkpoint with the current cut or another checkpoint, restore the full cut or selected shots, save a new named checkpoint, or delete one.","inputSchema":{"type":"object","additionalProperties":false,"required":["project_id"],"properties":{"project_id":{"type":"string"},"action":{"enum":["history","list","show","compare","restore","save","delete"],"default":"list"},"name":{"type":"string"},"other":{"type":"string"},"shots":{"type":["array","string"],"items":{"type":"string"}},"note":{"type":"string"},"json":{"type":"boolean","description":"Return JSON (default true)"}}}}"#,
+    ]
+}
+
+pub fn checkpoints_mcp(root: str, repo_root: str, tool: str, args: std.json.Value) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    if tool != "crimson_checkpoints" && tool != "crimson_version_history" { return .None }
+    let _ = repo_root
+    let project_ref = cp_arg_str(args, "project_id", "")
+    let action = cp_arg_str(args, "action", "")
+    if action.is_empty() || action == "history" { action = "list".clone() }
+    let as_json = cp_arg_bool(args, "json", true)
+    let name = cp_arg_str(args, "name", "")
+    let note = cp_arg_str(args, "note", "")
+    let (at, id) = find_video(root, project_ref)?
+    let out = if action == "save" {
+        if name.is_empty() { fail crimson_err("usage", "Give a checkpoint name to save.") }
+        let meta = save_checkpoint(at, id, name, note)?
+        if as_json { std.json.encode(meta) } else { "Saved checkpoint '${meta.name}' (${meta.id}) at revision ${meta.revision}." }
+    } else if action == "list" {
+        let all = list_checkpoints(at, id)
+        if as_json { std.json.encode(all) } else { list_checkpoints_text(all) }
+    } else if action == "show" {
+        let f = load_checkpoint(at, id, name)?
+        if as_json { std.json.encode(f) } else { show_checkpoint_text(f) }
+    } else if action == "compare" {
+        if name.is_empty() { fail crimson_err("usage", "Give the first checkpoint name to compare.") }
+        let other = cp_arg_str(args, "other", "current")
+        let report = compare_checkpoints(at, id, name, if other.trim().is_empty() { "current".clone() } else { other })?
+        if as_json { std.json.encode(report) } else { report.summary }
+    } else if action == "restore" {
+        if name.is_empty() { fail crimson_err("usage", "Give a checkpoint name to restore.") }
+        let shots = cp_arg_names(args, "shots")?
+        let report = restore_checkpoint(at, id, name, shots)?
+        if as_json { std.json.encode(report) } else { report.summary }
+    } else if action == "delete" {
+        let meta = delete_checkpoint(at, id, name)?
+        if as_json { std.json.encode(meta) } else { "Deleted checkpoint '${meta.name}' (${meta.id})." }
+    } else {
+        fail crimson_err("usage", "Checkpoint actions are save, list, show, compare, restore and delete.")
+    }
+    .Some(out)
+}

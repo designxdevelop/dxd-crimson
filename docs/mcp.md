@@ -132,3 +132,22 @@ Sound clips can carry a structured `anchor` (`shot_start`, `shot_end`, `cut`, or
 `crimson_edit_timeline` performs one typed edit and saves once. Use `trim`, `split`, `cut`, `move`, `transition`, `fade`, `volume`, `anchor` or `pronounce` with clip IDs and times in milliseconds. It returns the updated project, timeline, any created clip ID, removed frame count and a note. Fades and transitions use the same fields as the editor and `crimson_edit_clip`. Prose reminders, captions and printed titles do not change when pronunciation changes; only the generated voice does.
 
 The 1.5 proposal for a full AI-native storytelling, video, motion-graphics and editing studio is in [docs/1.5.md](1.5.md).
+
+
+## Story, plans, graphics and delivery
+
+Crimson 1.5 adds these MCP tools, each sharing its parser, records and project model with the CLI and native Workshop:
+
+- `crimson_story` — import/export scripts, edit beats and dialogue lines, plan locally, build an offline animatic and safely regenerate changed beats.
+- `crimson_edit_plan` — preview, apply, undo and list typed edit plans with revision guards and idempotency keys.
+- `crimson_jobs` and `crimson_job_log` — persistent background job ledger with events, pause, resume, cancel, retry and reconciliation.
+- `crimson_timeline_edit` and `crimson_apply_edit` — ripple, roll, slip, cut by text, replace a line, J/L cuts, markers, crossfades and auto-level.
+- `crimson_transitions` — reusable fades and transitions library with preview and export/import.
+- `crimson_graphics` and `crimson_graphics_presets` — built-in motion-graphic templates and saved presets; apply templates as ordinary Motion layers.
+- `crimson_continuity`, `crimson_shot_list` and `crimson_search_scenes` — asset registry, continuity report, shot-list export and scene search.
+- `crimson_shorts` and `crimson_highlights` — offline highlight suggestions, shared-media vertical shorts, reframing, caption translation and safe-area checks.
+- `crimson_checkpoints` and `crimson_version_history` — named checkpoints, compare and selected-shot restore.
+- `crimson_manifest`, `crimson_verify_media`, `crimson_relink` and `crimson_publish` — checksum manifests, content-hash relinking and local publish staging.
+- `crimson_cache` — verified render cache keys, lookup, restore, stats, verify and clear.
+
+All of them work offline unless a command names a network request. Paid provider work is never started by a plan, preview or graphics template.
