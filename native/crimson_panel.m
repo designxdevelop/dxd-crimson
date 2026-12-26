@@ -56,10 +56,28 @@ uint64_t crimson_av_key(const uint8_t *json, size_t len, uint8_t *out, size_t ca
 @property(nonatomic) NSDictionary *payload;
 @property(nonatomic,copy) void (^finish)(NSDictionary *);
 @property(nonatomic) CrimsonFrames *frames;
+@property(nonatomic) CrimsonFrames *otherFrames;
 @property(nonatomic) dispatch_queue_t queue;
 @end
 
 static CrimsonPanel *activePanel;
+
+// Compare the rendered takes before layers and effects. Only the active take
+// has the latest trim on the timeline, the other takes keep their own in points.
+static NSDictionary *comparisonTake(NSDictionary *payload, NSDictionary *request) {
+    NSString *takeId = request[@"takeId"];
+    if (![takeId isKindOfClass:NSString.class] || !takeId.length || ![payload[@"selectedId"] length] ||
+        ![request[@"shotId"] isEqual:payload[@"selectedId"]]) return nil;
+    for (NSDictionary *shot in payload[@"project"][@"shots"]) {
+        if (![shot[@"id"] isEqual:payload[@"selectedId"]]) continue;
+        for (NSDictionary *take in shot[@"takes"]) {
+            if (![take[@"id"] isEqual:takeId]) continue;
+            NSDictionary *source = [takeId isEqual:payload[@"currentTakeId"]] ? shot : take;
+            return [source[@"video_path"] length] ? source : nil;
+        }
+    }
+    return nil;
+}
 
 // Never accept paths from the web view. A manifest can be shared by another
 // editor, so only copy regular deliveries under this project's own exports.
@@ -176,7 +194,7 @@ static NSURL *copyDeliveries(NSArray<NSURL *> *files, NSURL *parent) {
 
 - (void)send:(NSDictionary *)data open:(BOOL)open {
     if (!self.finish) return;
-    NSString *api = [self.channel isEqual:@"motion"] ? @"CrimsonMotion" : @"CrimsonOutput";
+    NSString *api = [self.channel isEqual:@"motion"] ? @"CrimsonMotion" : [self.channel isEqual:@"compare"] ? @"CrimsonCompare" : @"CrimsonOutput";
     NSString *js = [NSString stringWithFormat:@"window.%@.%@(data)", api, open ? @"open" : @"receive"];
     [self.web callAsyncJavaScript:js arguments:@{@"data":data} inFrame:nil inContentWorld:WKContentWorld.pageWorld
         completionHandler:^(id value, NSError *err) {
@@ -229,15 +247,30 @@ static NSURL *copyDeliveries(NSArray<NSURL *> *files, NSURL *parent) {
 - (void)preview:(NSDictionary *)request {
     NSDictionary *project = self.payload[@"project"];
     NSMutableDictionary *shot = [NSMutableDictionary new];
-    for (NSDictionary *s in project[@"shots"]) {
-        if ([s[@"id"] isEqual:request[@"shotId"]]) { [shot addEntriesFromDictionary:s]; break; }
+    CrimsonFrames *reader = self.frames;
+    if ([self.channel isEqual:@"compare"]) {
+        NSDictionary *take = comparisonTake(self.payload, request);
+        if (!take) {
+            [self send:@{@"type":@"preview", @"id":request[@"id"] ?: @0, @"error":@"That take is unavailable."} open:NO];
+            return;
+        }
+        if ([request[@"side"] isEqual:@1]) reader = self.otherFrames;
+        shot[@"video_path"] = take[@"video_path"];
+        shot[@"trim_in_ms"] = take[@"trim_in_ms"] ?: @0;
+        shot[@"duration_ms"] = take[@"duration_ms"] ?: @0;
+        request = @{@"id":request[@"id"] ?: @0, @"width":request[@"width"] ?: @0, @"height":request[@"height"] ?: @0,
+                    @"localMS":request[@"localMS"] ?: @0};
+    } else {
+        for (NSDictionary *s in project[@"shots"]) {
+            if ([s[@"id"] isEqual:request[@"shotId"]]) { [shot addEntriesFromDictionary:s]; break; }
+        }
+        shot[@"motion"] = request[@"motion"] ?: @{};
     }
     shot[@"fps"] = project[@"format"][@"fps"] ?: @30;
-    shot[@"motion"] = request[@"motion"] ?: @{};
     dispatch_async(self.queue, ^{
         @autoreleasepool {
             NSMutableDictionary *result;
-            @try { result = [[self.frames preview:request clip:CrimsonClip(shot)] mutableCopy]; }
+            @try { result = [[reader preview:request clip:CrimsonClip(shot)] mutableCopy]; }
             @catch (NSException *e) { result = [@{@"error":@"Cannot preview this frame."} mutableCopy]; }
             result[@"type"] = @"preview";
             result[@"id"] = request[@"id"] ?: @0;
@@ -257,11 +290,17 @@ static NSURL *copyDeliveries(NSArray<NSURL *> *files, NSURL *parent) {
     }
     if ([type isEqual:@"ready"]) { [self send:self.payload open:YES]; return; }
     if ([type isEqual:@"cancel"]) { [self end:@{@"type":@"cancel"}]; return; }
-    if ([self.channel isEqual:@"motion"]) {
+    if ([self.channel isEqual:@"compare"]) {
+        if ([type isEqual:@"preview"]) [self preview:data];
+        else if ([type isEqual:@"chooseTake"] && comparisonTake(self.payload, data)) {
+            [self end:@{@"type":type, @"project_id":self.payload[@"project"][@"id"] ?: @"",
+                        @"shotId":self.payload[@"selectedId"], @"takeId":data[@"takeId"]}];
+        }
+    } else if ([self.channel isEqual:@"motion"]) {
         if ([type isEqual:@"preview"]) [self preview:data];
         else if ([type isEqual:@"pickImage"]) [self pickImage];
         else if ([type isEqual:@"apply"]) [self end:data];
-    } else if ([@[@"save",@"export",@"draft",@"resolve",@"last",@"reveal",@"sheet",@"canvas",@"providers",@"srt",@"transcribe",@"xml",@"subtitles"] containsObject:type]) {
+    } else if ([@[@"save",@"export",@"draft",@"resolve",@"last",@"reveal",@"sheet",@"canvas",@"providers",@"srt",@"transcribe",@"xml",@"subtitles",@"reviewAt"] containsObject:type]) {
         [self end:data];
     }
 }
@@ -290,15 +329,20 @@ void CrimsonOpenPanel(NSDictionary *payload, void (^completion)(NSDictionary *))
     }
     if (!parent || parent.attachedSheet || activePanel) { completion(@{@"type":@"error",@"error":@"Close the open sheet first."}); return; }
     BOOL motion = [payload[@"kind"] isEqual:@"motion"];
+    BOOL compare = [payload[@"kind"] isEqual:@"compare"];
     BOOL output = [payload[@"kind"] isEqual:@"output"];
     BOOL models = [payload[@"kind"] isEqual:@"providers"];
     CrimsonPanel *panel = [CrimsonPanel new];
     panel.finish = completion;
-    panel.channel = motion ? @"motion" : @"output";
+    panel.channel = motion ? @"motion" : compare ? @"compare" : @"output";
     panel.payload = payload;
     panel.queue = dispatch_queue_create("com.designxdevelop.crimson.motion-preview", DISPATCH_QUEUE_SERIAL);
     panel.frames = [CrimsonFrames new];
     panel.frames.draft = YES;
+    if (compare) {
+        panel.otherFrames = [CrimsonFrames new];
+        panel.otherFrames.draft = YES;
+    }
     NSURL *root = [NSURL fileURLWithPath:payload[@"repo_root"] isDirectory:YES];
     NSURL *dir = [[root URLByAppendingPathComponent:@"web" isDirectory:YES] URLByAppendingPathComponent:panel.channel isDirectory:YES];
     panel.page = [dir URLByAppendingPathComponent:@"index.html"];
@@ -307,13 +351,13 @@ void CrimsonOpenPanel(NSDictionary *payload, void (^completion)(NSDictionary *))
     config.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
     [config.userContentController addScriptMessageHandler:panel name:panel.channel];
     NSSize available = (parent.screen ?: NSScreen.mainScreen).visibleFrame.size;
-    NSSize bounds = NSMakeSize(MIN(available.width - 36, motion ? 1320 : models ? 790 : output ? 740 : 550),
-                               MIN(available.height - 100, motion ? 834 : models ? 738 : output ? 684 : 520));
+    NSSize bounds = NSMakeSize(MIN(available.width - 36, motion ? 1320 : compare ? 1120 : models ? 790 : output ? 740 : 550),
+                               MIN(available.height - 100, motion ? 834 : compare ? 760 : models ? 738 : output ? 684 : 520));
     NSRect rect = (NSRect){NSZeroPoint,bounds};
     panel.window = [[NSWindow alloc] initWithContentRect:rect styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskResizable |
                     NSWindowStyleMaskClosable backing:NSBackingStoreBuffered defer:NO];
     panel.window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
-    panel.window.title = motion ? @"Motion" : output ? @"Export" : [payload[@"kind"] isEqual:@"canvas"] ? @"Canvas" : @"AI providers";
+    panel.window.title = motion ? @"Motion" : compare ? @"Compare takes" : output ? @"Export" : [payload[@"kind"] isEqual:@"canvas"] ? @"Canvas" : @"AI providers";
     panel.window.titleVisibility = NSWindowTitleHidden;
     panel.window.titlebarAppearsTransparent = YES;
     panel.window.releasedWhenClosed = NO;

@@ -619,6 +619,43 @@
     // Opening model choices refreshes only the linked Zen catalog.
     if (data.native && linked('zen')) discover(true);
   }
+  function reviewTime(ms) {
+    const two = n => String(n).padStart(2, '0');
+    return two(Math.floor(ms / 60000)) + ':' + two(Math.floor(ms / 1000) % 60) + '.' + String(ms % 1000).padStart(3, '0');
+  }
+
+  function showReviews(reviews) {
+    const list = $('reviewFiles');
+    list.replaceChildren();
+    const reports = Array.isArray(reviews) ? reviews : [];
+    show('review', reports.length > 0);
+    if (!reports.length) return;
+    const count = reports.reduce((n, r) => n + r.notes.length, 0);
+    const status = count ? count + (count === 1 ? ' moment to check' : ' moments to check')
+      : reports.some(r => r.error || r.truncated) ? 'Checks incomplete' : 'No issues spotted';
+    text('reviewTitle', 'Last export · ' + status);
+    $('review').open = count > 0 || reports.some(r => r.error || r.truncated);
+    for (const report of reports) {
+      const heading = document.createElement('h3');
+      heading.textContent = report.name;
+      const info = document.createElement('p');
+      info.textContent = report.error || report.summary + (report.has_audio ? '' : ' No audio track.');
+      list.append(heading, info);
+      for (const note of report.notes) {
+        const row = document.createElement('button');
+        row.className = 'review-note bare';
+        const range = document.createElement('span');
+        range.textContent = reviewTime(note.at_ms) + ' – ' + reviewTime(note.end_ms);
+        const label = document.createElement('span');
+        label.textContent = note.text;
+        row.title = data.native ? 'Go to this time on the timeline' : 'Go to this time in the last export';
+        row.append(range, label);
+        row.onclick = () => send({ type: 'reviewAt', project_id: data.project.id, report: report.name, at_ms: note.at_ms });
+        list.append(row);
+      }
+    }
+  }
+
   function open(payload) {
     data = payload;
     format = { width: 1920, height: 1080, fps: 30, ...data.project.format };
@@ -639,6 +676,7 @@
     for (const id of ['presetRow', 'encode', 'codecBox', 'batch', 'save', 'draft']) show(id, output);
     show('resolve', output && data.native);
     show('subtitles', output && data.native);
+    showReviews(output && data.project.exports?.reviews);
     if (output && data.native) {
       const last = data.project.exports || {};
       const video = last.master_mp4 || '';

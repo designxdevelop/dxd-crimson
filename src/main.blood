@@ -33,11 +33,27 @@ priv fn flag_u64(args: [str], name: str, fallback: u64) -> u64 {
     try { std.num.parse_u64(s)? } catch { std.Malformed { .. } => fallback, std.Overflow { .. } => fallback }
 }
 
+priv fn story_flags(args: [str], saved: StoryLength) -> StoryLength fails { CrimsonError } {
+    let length = saved
+    if has_flag(args, "--auto-length") { length = StoryLength {} }
+    for name in ["--min", "--target", "--max"] {
+        if !has_flag(args, name) { continue }
+        let value = flag_val(args, name, "")
+        if value.is_empty() || value.starts_with("--") { fail crimson_err("usage", "Give $name a length like 90, 3:00 or 30m.") }
+        let ms = story_time(value)?
+        if name == "--min" { length.min_ms = ms }
+        if name == "--target" { length.target_ms = ms }
+        if name == "--max" { length.max_ms = ms }
+    }
+    check_story_length(length)?
+    length
+}
+
 priv fn usage() -> str {
     """
 CRIMSON, powered by Blood
 A video editor that films websites, writes storyboards, and makes the voice and the music.
-Works with FFmpeg, Chrome, Blender, Baku, DaVinci Resolve, OpenAI, Anthropic, Gemini and OpenCode Zen.
+Works with FFmpeg, Chrome, Bloodshot, Blender, Baku, DaVinci Resolve, OpenAI, Anthropic, Gemini and OpenCode Zen.
 
 USAGE:
   crimson <command> [options]
@@ -71,9 +87,11 @@ PROJECT & TIMELINE:
   show <project_id> [--json]           Show project details & exact pkg/timeline SMPTE schedule
   plan <project_id> [--brief TEXT] [--style STYLE] [--shots N] [--takes N] [--template]   A web address in the brief is read first,
                                        and a short film needs none: "A three-minute film about an old lighthouse keeper"
+       [--min TIME] [--target TIME] [--max TIME] [--auto-length]   Use seconds or m:ss. A timed --template is a free outline.
                                        STYLE is calm, upbeat, cinematic, hype or your own words. Without one the brief decides, and if it does not say, the lot
                                        --takes 1 to 4 is how many versions of every AI film and picture get made to pick from. The video keeps it
   shot add <project_id> --name NAME --kind KIND [--duration-ms 3000] [--prompt TEXT] [--headline TEXT] [--template NAME] [--transition cut|fade|punch|flash|through|flow]
+           [--kind bloodshot_3d --shape monolith|perfume|vessel --orbit 54 --light 100 --roughness 22 --samples 8]
            [--cast "Rosa, Tom"] [--dialogue "Tom: I thought so."]
 
 CAST (people, places and things that look the same in every shot of a film):
@@ -84,6 +102,7 @@ CAST (people, places and things that look the same in every shot of a film):
   cast <project_id> NAME --remove
 
 RENDERING & ENGINES:
+  review FILE                          Check a movie for holds, flashes and audio peaks. Returns timecoded JSON
   render <project_id> [--shot ID] [--preview] [--takes N] [--budget DOLLARS]
                                        Without --shot: makes every clip and sound that is missing or out of date, then exports.
                                        Says the price first, and makes nothing if it is above the budget ($2 without one).
@@ -244,6 +263,7 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Host, ui.WindowHost, ui.deskt
             ("FFmpeg", "every clip and export", t.ffmpeg.available),
             ("Chrome", "websites and moving titles", t.chrome.available),
             ("Words", "local transcription", t.words.available),
+            ("Bloodshot", "3D studio scenes", t.bloodshot.available),
             ("Baku", "quick 3D scenes", t.baku.available),
             ("Blender", "cinematic 3D scenes", t.blender.available),
             ("DaVinci Resolve", "finishing and grading", t.resolve.available),
@@ -317,6 +337,9 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Host, ui.WindowHost, ui.deskt
         } else if cmd == "setup" {
             set_up(|step| { let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str("\r$step ")) })?
             if linux_arm() { "Setup complete. $ARM_3D" } else { "Crimson has everything it needs." }
+        } else if cmd == "review" {
+            if args.len() < 2 { fail crimson_err("usage", "usage: crimson review FILE") }
+            std.json.encode(review_export(args[1])?)
         } else if cmd == "init" {
             if args.len() < 2 {
                 fail crimson_err("usage", "usage: crimson init <name> [--id ID] [--brief TEXT] [--aspect 16:9|9:16|1:1|4:5|3:2|21:9] [--size 4k|WxH] [--fps 30]")
@@ -330,8 +353,10 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Host, ui.WindowHost, ui.deskt
             let color = flag_val(args, "--color", "#ff2e4c")
             let format = parse_size(flag_val(args, "--size", ""), format_for_aspect(aspect, fps))?
             let provider = cli_models(args, model_defaults(root))?
+            let length = story_flags(args, StoryLength {})?
             let p = create_project(root, id, name, brief, aspect, fps, brand, color, true)?
-            if p.format != format || p.provider != provider {
+            if p.format != format || p.provider != provider || p.story_length != length {
+                p.story_length = length
                 p.provider = provider
                 p.format = format
                 p = save_project(root, p.clone())?
@@ -398,10 +423,13 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Host, ui.WindowHost, ui.deskt
             if args.len() < 2 { fail crimson_err("usage", "usage: crimson plan <project_id> [--brief TEXT] [--style STYLE] [--shots N] [--takes N] [--template]") }
             let p = load_project(root, args[1])?
             let brief = flag_val(args, "--brief", p.brief)
+            p.story_length = story_flags(args, p.story_length)?
             p.style = style_named(flag_val(args, "--style", p.style))
             p.takes_each = std.num.clamp(flag_u64(args, "--takes", p.takes_each), 1u64, MOST_TAKES)
             let (plan, msg) = if has_flag(args, "--template") {
-                (Plan { shots: default_starter_shots(p, brief) }, "This is the starter storyboard.")
+                let outline = story_outline(p, brief, flag_u64(args, "--shots", 0))?
+                let message = if outline.note.is_empty() { "This is the starter storyboard." } else { outline.note.clone() }
+                (move outline, message)
             } else {
                 plan_storyboard(root, repo_root, p, brief, flag_u64(args, "--shots", 0))?
             }
@@ -438,6 +466,15 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Host, ui.WindowHost, ui.deskt
                 transition: flag_val(args, "--transition", "cut"),
                 cast: cast_from(p, flag_val(args, "--cast", "").split(","))?,
                 dialogue: flag_val(args, "--dialogue", ""),
+            }
+            if sh.kind == "bloodshot_3d" {
+                sh.bloodshot = .Some(BloodshotSettings {
+                    shape: flag_val(args, "--shape", "monolith"),
+                    orbit: std.num.parse_i64(flag_val(args, "--orbit", "54")) ?? 181,
+                    light: std.num.parse_u64(flag_val(args, "--light", "100")) ?? 0,
+                    roughness: std.num.parse_u64(flag_val(args, "--roughness", "22")) ?? 0,
+                    samples: std.num.parse_u64(flag_val(args, "--samples", "8")) ?? 0,
+                })
             }
             p.shots.push(move sh)
             let saved = save_project(root, move p)?

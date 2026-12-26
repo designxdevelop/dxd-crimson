@@ -64,6 +64,7 @@ async function studio(t, prepare = () => {}) {
   prepare(project);
   const path = '/api/projects/sample';
   const config = {
+    tools: {},
     models: [{ id: 'gemini', models: ['gemini-synthetic'], error: '' }],
     estimate: { cents: 125, unmade: 2, silent: 1, variable: false },
   };
@@ -71,7 +72,7 @@ async function studio(t, prepare = () => {}) {
     const data = body ? JSON.parse(body) : null;
     calls.push({ url, method, data });
     const reply = result => ({ ok: true, text: async () => JSON.stringify(result) });
-    if (url === '/api/health') return reply({ tools: {}, providers: [
+    if (url === '/api/health') return reply({ tools: config.tools, providers: [
       { id: 'gemini', status: 'ready', name: 'Google Gemini' },
       { id: 'openai', status: 'needs_api_key', name: 'OpenAI' },
       { id: 'zen', status: 'ready', name: 'OpenCode Zen' },
@@ -90,6 +91,10 @@ async function studio(t, prepare = () => {}) {
     }
     if (url === path + '/motion-image') return reply({ path: '/tmp/projects/sample/assets/imported.png' });
     if (url === path + '/estimate') return reply(config.estimate);
+    if (url === path + '/plan' && method === 'POST') {
+      project.story_length = data.story_length;
+      return reply({ ok: true, project, timeline });
+    }
     if (url === path + '/assemble') {
       const files = ['/tmp/exports/version.mov', '/tmp/exports/graphics/frame-0000001.png', '/tmp/exports/version.mp4'];
       project.exports = { files, master_mp4: files[0] };
@@ -151,6 +156,194 @@ async function studio(t, prepare = () => {}) {
   }
   return { ...win, w, calls, config, project, open, flush, last: suffix => calls.findLast(c => c.url.endsWith(suffix))?.data };
 }
+
+test('storyboard durations save independently and round-trip through the offline planner', { skip }, async t => {
+  const app = await studio(t, p => { p.story_length = { min_ms: 90000, target_ms: 180000, max_ms: 300000 }; });
+  const { click, el, change } = app;
+  click('#btn-plan');
+  assert.equal(el('#story-min').value, '1:30');
+  assert.equal(el('#story-target').value, '3:00');
+  assert.equal(el('#story-max').value, '5:00');
+  assert.equal(el('#duration-presets [aria-pressed=true]').textContent, '3:00');
+  assert.match(el('#plan-hint').textContent, /2 requests/);
+  click('[data-ms=custom]');
+  assert.equal(app.w.document.activeElement, el('#story-target'));
+  change('#story-min', '90s');
+  change('#story-target', '3m');
+  change('#story-max', '1:00:00');
+  click('#save-duration');
+  await app.flush();
+  assert.match(el('#plan-hint').textContent, /Duration saved/);
+  assert.deepEqual(app.project.story_length, { min_ms: 90000, target_ms: 180000, max_ms: 3600000 });
+  assert.equal(app.last('/plan'), undefined);
+  click('#plan-form [data-close]');
+  change('#project-select', 'sample', 'change');
+  await app.flush();
+  click('#btn-plan');
+  assert.equal(el('#story-max').value, '1:00:00');
+  change('#story-min', '90.125');
+  change('#plan-form [name=brief]', 'A synthetic project');
+  change('#plan-form [name=via]', 'template');
+  assert.match(el('#plan-hint').textContent, /timed outline offline/);
+  assert.doesNotMatch(el('#plan-hint').textContent, /charges/);
+  el('#plan-form').requestSubmit();
+  await app.flush();
+  assert.deepEqual(app.last('/plan'), {
+    brief: 'A synthetic project', style: '', via: 'template', shot_count: 0,
+    story_length: { min_ms: 90125, target_ms: 180000, max_ms: 3600000 },
+  });
+  click('#btn-plan');
+  assert.equal(el('#story-min').value, '1:30.125');
+  change('#story-min', '120');
+  click('#plan-form [data-close]');
+  click('#btn-plan');
+  assert.equal(el('#story-min').value, '1:30.125');
+});
+
+test('storyboard presets estimate provider requests and Auto clears the duration range', { skip }, async t => {
+  const app = await studio(t);
+  const { click, el, change } = app;
+  click('#btn-plan');
+  assert.equal(el('#duration-presets [aria-pressed=true]').textContent, 'Auto');
+  change('#story-min', '1');
+  change('#story-max', '1h');
+  for (const [ms, label, count] of [[90000, '1:30', 1], [180000, '3:00', 2], [300000, '5:00', 3], [1800000, '30:00', 15]]) {
+    click('[data-ms="' + ms + '"]');
+    assert.equal(el('#story-target').value, label);
+    assert.equal(el('#story-min').value, '1');
+    assert.equal(el('#story-max').value, '1h');
+    assert.equal(el('#plan-hint').classList.contains('warn'), count > 1);
+    if (count > 1) assert.ok(el('#plan-hint').textContent.includes(count + ' requests. Provider charges may apply.'));
+  }
+  change('#story-target', '');
+  change('#story-min', '2:00.001');
+  assert.match(el('#plan-hint').textContent, /2 requests/);
+  change('#story-min', 'auto');
+  assert.doesNotMatch(el('#plan-hint').textContent, /requests/);
+  click('[data-ms="0"]');
+  for (const id of ['min', 'target', 'max']) assert.equal(el('#story-' + id).value, '');
+  el('#plan-form').requestSubmit();
+  await app.flush();
+  assert.deepEqual(app.last('/plan').story_length, { min_ms: 0, target_ms: 0, max_ms: 0 });
+});
+
+test('invalid storyboard constraints and excessive per-section counts never call the planner', { skip }, async t => {
+  const app = await studio(t);
+  const { el, change, click } = app;
+  click('#btn-plan');
+  const submitInvalid = selector => {
+    el('#plan-form').requestSubmit();
+    assert.ok(el('#dlg-plan').open && !el('#plan-error').hidden);
+    assert.equal(el(selector).getAttribute('aria-invalid'), 'true');
+    assert.equal(app.last('/plan'), undefined);
+  };
+  for (const value of ['0.999', '-3', '3:60', '2:60:00', '1:00:01', '1.5h', '1e3', '2.9999', '3xy']) {
+    change('#story-target', value);
+    submitInvalid('#story-target');
+  }
+  change('#story-min', '5m');
+  change('#story-max', '3m');
+  change('#story-target', '');
+  submitInvalid('#story-max');
+  click('#save-duration');
+  assert.ok(!app.calls.some(c => c.method === 'PUT'));
+  change('#story-min', '2m');
+  for (const target of ['90', '3:01']) {
+    change('#story-target', target);
+    submitInvalid('#story-target');
+  }
+  change('#story-target', '3m');
+  for (const count of ['14', '121']) {
+    change('#plan-form [name=shot_count]', count);
+    submitInvalid('#plan-form [name=shot_count]');
+    assert.match(el('#plan-error').textContent, /between 15 and 120/);
+  }
+  change('#plan-form [name=shot_count]', '120');
+  el('#plan-form').requestSubmit();
+  await app.flush();
+  assert.equal(app.last('/plan').shot_count, 120);
+  assert.deepEqual(app.last('/plan').story_length, { min_ms: 120000, target_ms: 180000, max_ms: 180000 });
+});
+
+test('manual storyboard counts keep the single-section allowance and scale to one hour', { skip }, async t => {
+  const app = await studio(t);
+  for (const [duration, count] of [['2m', 80], ['1h', 1800]]) {
+    app.click('#btn-plan');
+    app.change('#story-target', duration);
+    app.change('#plan-form [name=shot_count]', count);
+    app.el('#plan-form').requestSubmit();
+    await app.flush();
+    assert.equal(app.last('/plan').shot_count, count);
+  }
+});
+
+test('Web Studio persists Bloodshot product settings and disables constraints on other renderers', { skip }, async t => {
+  const app = await studio(t);
+  const { el, change, click } = app;
+  const field = name => '#shot-form [name="bloodshot.' + name + '"]';
+  assert.ok(el('#product-settings').hidden && el('#product-settings').disabled);
+  change('#shot-form [name=kind]', 'bloodshot_3d');
+  assert.ok(!el('#product-settings').hidden && !el('#product-settings').disabled);
+  assert.equal(el(field('shape')).value, 'monolith');
+  assert.equal(el(field('orbit')).value, '54');
+  assert.ok(!el('#bloodshot-missing').hidden);
+  app.config.tools = { bloodshot: { available: true } };
+  click('#btn-doctor');
+  await app.flush();
+  assert.ok(el('#bloodshot-missing').hidden);
+  const settings = { shape: 'perfume', orbit: -61, light: 143, roughness: 25, samples: 16 };
+  for (const [name, value] of Object.entries(settings)) change(field(name), value);
+  for (const invalid of ['', '65', '0']) {
+    change(field('samples'), invalid);
+    assert.equal(el('#shot-form').checkValidity(), false);
+    el('#shot-form').requestSubmit();
+    assert.equal(app.last('/shots/intro'), undefined);
+  }
+  change(field('samples'), '16');
+  el('#shot-form').requestSubmit();
+  await app.flush();
+  const shot = app.last('/shots/intro');
+  assert.equal(shot.kind, 'bloodshot_3d');
+  assert.equal(shot.template, 'product_turntable');
+  assert.deepEqual(shot.bloodshot, settings);
+  assert.ok(!Object.keys(shot).some(k => k.startsWith('bloodshot.')));
+  change('#shot-form [name=kind]', 'baku_3d');
+  assert.ok(el('#product-settings').hidden && el('#product-settings').disabled);
+  assert.ok(el('#shot-form').checkValidity());
+  change('#shot-form [name=kind]', 'bloodshot_3d');
+  assert.equal(el(field('orbit')).value, '-61');
+});
+
+test('a saved export note seeks its own batch video after the metadata loads', { skip }, async t => {
+  const app = await studio(t, p => {
+    const names = ['first.mov', 'second.mp4'];
+    p.exports = { master_mp4: '/tmp/exports/first.mov', files: names.map(n => '/tmp/exports/' + n),
+      reviews: names.map(name => ({ name, summary: 'Frame check', has_audio: true,
+        notes: [{ at_ms: 1250, end_ms: 1750, text: 'Check this cut' }] })) };
+  });
+  const view = await app.open('assemble');
+  assert.match(view.el('#reviewTitle').textContent, /2 moments/);
+  assert.equal(view.el('#review').open, true);
+  const notes = view.child.document.querySelectorAll('#reviewFiles .review-note');
+  assert.equal(notes.length, 2);
+  assert.match(notes[1].textContent, /00:01.250/);
+  const message = { type: 'reviewAt', report: 'second.mp4', at_ms: 1250, project_id: 'sample' };
+  for (const bad of [{ project_id: 'other' }, { report: 'elsewhere.mov' }, { at_ms: 1400 }]) {
+    app.w.postMessage({ ...message, ...bad }, app.w.location.origin);
+    await app.flush();
+    assert.ok(app.el('#dlg-editor').open);
+  }
+  notes[1].click();
+  await app.flush();
+  assert.equal(app.el('#dlg-editor').open, false);
+  assert.equal(app.el('#tab-master').getAttribute('aria-selected'), 'true');
+  const media = app.el('#stage video');
+  assert.match(media.src, /exports\/second\.mp4/);
+  assert.equal(media.currentTime, 0);
+  media.dispatchEvent(new app.w.Event('loadedmetadata'));
+  assert.equal(media.currentTime, 1.25);
+  assert.ok(!app.calls.some(c => c.method === 'PUT' || c.url.endsWith('/assemble')));
+});
 
 test('closing Motion discards pending frames and a new panel can render', { skip }, async t => {
   const app = await studio(t);

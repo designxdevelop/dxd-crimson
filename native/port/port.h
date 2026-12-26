@@ -228,6 +228,8 @@ bool answered(void);
 /// one space apart, and `kind` is what such files are. `why` says what went wrong when there is no dialog.
 char *choose_one(const char *title, const char *button, const char *kind, const char *types, const char **why);
 uint64_t crimson_av_preview(const uint8_t *json, size_t n, uint8_t *dst, size_t cap);
+/// Keep the decoder for subsequent preview frames. The panel frees it when it closes.
+uint64_t panel_preview(Reader **reader, const uint8_t *json, size_t n, uint8_t *dst, size_t cap);
 void hear_signals(void); // Linux: from now on a signal closes the window, as its button does
 void desk_open(void);
 enum { SOUND_RATE = 48000 };

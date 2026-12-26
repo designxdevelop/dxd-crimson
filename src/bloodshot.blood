@@ -1,0 +1,203 @@
+namespace dxd_crimson
+
+/// Plain clip data. Only the packaged film runs, never a path or code from the project.
+/// Light and roughness are percentages. Orbit is in degrees.
+@derive(std.Json, std.Eq)
+pub struct BloodshotSettings {
+    pub shape: str = "monolith",
+    pub orbit: i64 = 54,
+    pub light: u64 = 100,
+    pub roughness: u64 = 22,
+    pub samples: u64 = 8,
+}
+
+pub const STUDIO_SHAPES: [(str, str); 3] = [("monolith", "Monolith"), ("perfume", "Perfume"), ("vessel", "Vessel")]
+
+pub fn scene_renderer(kind: str) -> bool { kind == "baku_3d" || kind == "blender_3d" || kind == "bloodshot_3d" }
+
+pub fn product_scene(s: Shot) -> bool {
+    scene_renderer(s.kind) && (s.template == "product_turntable" || s.template == "product_hero")
+}
+
+pub fn studio_scene(s: Shot) -> bool {
+    scene_renderer(s.kind) && (product_scene(s) || s.template == "title_monolith" || s.template == "device_showcase")
+}
+
+/// A generated Blender file in renders/ is an output. Hand-authored scenes must keep their inputs.
+pub fn can_use_bloodshot(s: Shot) -> bool {
+    studio_scene(s) && s.script_path.is_empty() && (s.image_path.is_empty() || s.template == "device_showcase") && (s.blend_path.is_empty() || slashes(s.blend_path).contains("/renders/"))
+}
+
+pub fn check_bloodshot(s: Shot) fails { CrimsonError } {
+    if !can_use_bloodshot(s) {
+        fail crimson_err("bad_bloodshot_scene", "Bloodshot handles Product, Lettering and Screen. Keep custom scenes in Blender or Baku.")
+    }
+    let cfg = s.bloodshot ?? BloodshotSettings {}
+    if !STUDIO_SHAPES.any(|item| item.0 == cfg.shape) { fail crimson_err("bad_shape", "Choose monolith, perfume or vessel.") }
+    if cfg.orbit < -180 || cfg.orbit > 180 { fail crimson_err("bad_orbit", "Orbit must be between −180° and 180°.") }
+    if cfg.light < 10 || cfg.light > 300 { fail crimson_err("bad_light", "Light must be between 10% and 300%.") }
+    if cfg.roughness < 5 || cfg.roughness > 95 { fail crimson_err("bad_roughness", "Roughness must be between 5% and 95%.") }
+    if cfg.samples < 1 || cfg.samples > 64 { fail crimson_err("bad_samples", "Choose between 1 and 64 samples per pixel.") }
+    if s.duration_ms == 0 || s.duration_ms > 3_600_000 || s.trim_in_ms > 3_600_000 - s.duration_ms {
+        fail crimson_err("bad_duration", "A Bloodshot shot can run for up to one hour including the trim.")
+    }
+}
+
+pub fn bloodshot_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let chosen = std.sys.Env.var("CRIMSON_BLOODSHOT_BIN") ?? ""
+    if !chosen.is_empty() { return if is_full_path(chosen) { find_binary([chosen]) } else { .None } }
+    // Ignore the working directory, which could be inside a project we just opened.
+    let root = std.sys.Env.var("CRIMSON_ROOT") ?? ""
+    if !is_full_path(root) {
+        if app_bundle() is .Some(app) { root = app_files(app) }
+        else {
+            root = std.path.parent(std.sys.Process.self_path() ?? "") ?? ""
+            if (std.path.file_name(root) ?? "") == "bin" { root = std.path.parent(root) ?? "" }
+        }
+    }
+    if !is_full_path(root) { return .None }
+    find_binary([std.path.join(root, "bridges/bloodshot/crimson_studio")])
+}
+
+priv fn unit_percent(value: u64) -> str { "${value / 100}.${pad2(value % 100)}" }
+
+priv fn bloodshot_args(p: Project, s: Shot, preview: bool, path: str) -> Vec<str> {
+    let cfg = s.bloodshot ?? BloodshotSettings {}
+    let (w, h, fps, _) = render_size(p.format, s, preview)
+    let samples = if preview { std.num.min(cfg.samples, 2u64) } else { cfg.samples }
+    // Bloodshot rounds up, so use the start of the last frame interval that rounds to our frame count.
+    let frames = std.num.max(ms_to_nearest_frame(s.duration_ms, fps), 1u64)
+    let duration = frames_to_ms(frames, fps)
+    let color = said_color(p.brand.primary_color, "#ff2e4c")
+    [
+        "--render", path.clone(), "--size", "${w}x$h", "--fps", "$fps", "--no-audio",
+        "--set", "duration=${duration}ms", "--set", "shape=${cfg.shape}", "--set", "orbit=${cfg.orbit}",
+        "--set", "light=${unit_percent(cfg.light)}", "--set", "roughness=${unit_percent(cfg.roughness)}",
+        "--set", "color=$color", "--set", "samples=$samples",
+    ]
+}
+
+pub fn bloodshot_render_shot(repo_root: str, p: Project, s: Shot, preview: bool, base: str) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    let .Some(bin) = bloodshot_bin() else {
+        fail crimson_err("missing_bloodshot", "This copy of Crimson lacks the Bloodshot renderer. Choose Baku under Renderer, or build it with scripts/build-bloodshot.sh.")
+    }
+    let (w, h, _, _) = render_size(p.format, s, preview)
+    let sized = p.clone()
+    sized.format.width = w
+    sized.format.height = h
+    let words = "$base.words.png"
+    defer remove_if_exists(words)
+    let art = "$base.art.png"
+    defer remove_if_exists(art)
+    let overlay_shot = s.clone()
+    let scene = if s.template == "title_monolith" { "lettering" } else if s.template == "device_showcase" { "screen" } else { "product" }
+    if scene == "lettering" {
+        let cfg = card_config(sized, s, "mask")
+        cfg.headline = shown_headline(p, s)
+        if cfg.headline.trim().is_empty() { fail crimson_err("no_title", "Give this scene a headline to turn into 3D lettering.") }
+        cfg.subheadline = ""
+        cfg.droplet = false
+        if !try_render_card_png(repo_root, cfg, "$art.json", art)? { fail crimson_err("no_title", "The title could not be drawn.") }
+        overlay_shot.headline = ""
+    } else if scene == "screen" {
+        if s.image_path.is_empty() {
+            let cfg = card_config(sized, s, "card")
+            cfg.mode = "display"
+            cfg.width = 1536
+            cfg.height = 960
+            if cfg.headline.trim().is_empty() { cfg.headline = p.brand.name.clone() }
+            if !try_render_card_png(repo_root, cfg, "$art.json", art)? { fail crimson_err("no_screen", "Choose a picture to show on the screen.") }
+            overlay_shot.headline = ""
+            overlay_shot.subheadline = ""
+        } else {
+            let local = real_path(s.image_path)
+            if local.is_empty() { fail crimson_err("no_screen", "Choose a picture on this computer.") }
+            ffmpeg_picture(local, 0, art)?
+        }
+    }
+    let overlay = words_layer(repo_root, sized, overlay_shot, "lower_third", words)?
+    let out = "$base.mp4"
+    let plain = "$base.plain.mp4"
+    defer remove_if_exists(plain)
+    let video = if overlay { plain.clone() } else { out.clone() }
+    let args = bloodshot_args(p, s, preview, video)
+    if scene != "product" { args.append_cloned(["--set", "scene=$scene", "--set", "artwork=${real_path(art)}"]) }
+    let result = run_cmd(bin, args, "", 3600)?
+    if exit_code_of(result.status) != 0 {
+        remove_if_exists(out)
+        fail crimson_err("bloodshot_failed", "Bloodshot could not render this shot. ${result.stderr.trim()} ${result.stdout.trim()}")
+    }
+    if overlay {
+        run_ffmpeg(["-i", plain.clone(), "-i", words.clone(), "-filter_complex", "[0:v][1:v]overlay=0:0:format=auto,$TO_709[v]", "-map", "[v]", "-an"], out, 600, false)?
+    }
+    let label = if scene == "product" { (s.bloodshot ?? BloodshotSettings {}).shape } else { scene }
+    "Bloodshot · ${w}×$h · $label"
+}
+
+test "Bloodshot keeps advanced inputs with their renderer and makes simple scenes switchable" {
+    let p = Project { id: "film", name: "Film", shots: [Shot { id: "s", name: "S", kind: "blender_3d", template: "product_turntable", blend_path: "/models/lamp.blend" }] }
+    let before = p.clone()
+    assert !can_use_bloodshot(p.shots[0])
+    assert (try turn_clip(mut p, 0, "bloodshot_3d")).is_err() && p == before
+    p.shots[0].blend_path = ""
+    p.shots[0].script_path = "/assets/custom.js"
+    assert !can_use_bloodshot(p.shots[0])
+    p.shots[0].script_path = ""
+    turn_clip(mut p, 0, "bloodshot_3d")?
+    for scene in ["title_monolith", "product_turntable", "device_showcase"] {
+        set_look(mut p.shots[0], scene)
+        assert p.shots[0].kind == "bloodshot_3d" && can_use_bloodshot(p.shots[0])
+        check_bloodshot(p.shots[0])?
+    }
+    p.shots[0].image_path = "/assets/brand image.png"
+    assert can_use_bloodshot(p.shots[0])
+    set_look(mut p.shots[0], "product_turntable")
+    assert p.shots[0].kind == "baku_3d" && !can_use_bloodshot(p.shots[0])
+    p.shots[0].image_path = ""
+    for scene in ["gold", "world", "fog", "molten"] {
+        p.shots[0].kind = "bloodshot_3d"
+        set_look(mut p.shots[0], scene)
+        assert p.shots[0].kind == "baku_3d" && !can_use_bloodshot(p.shots[0])
+    }
+}
+
+test "Bloodshot drafts cap samples, negative camera travel is valid and each edit invalidates the cached take" {
+    let p = Project { id: "t", name: "T", format: Format { width: 1280, height: 720, fps: 24 } }
+    let sh = Shot { id: "s", name: "Product", kind: "bloodshot_3d", video_path: "/renders/take.mp4", duration_ms: 1000 }
+    sh.render_key = shot_render_key(p, sh)
+    assert !shot_needs_render(p, sh)
+    let args = bloodshot_args(p, sh, true, "My clip.mp4")
+    assert args.contains("640x360") && args.contains("samples=2") && args.contains("My clip.mp4") && args.contains("duration=1000ms")
+    for cfg in [BloodshotSettings { shape: "vessel" }, BloodshotSettings { light: 210 }, BloodshotSettings { orbit: -100 }, BloodshotSettings { samples: 32 }, BloodshotSettings { roughness: 8 }] {
+        sh.bloodshot = .Some(cfg.clone())
+        check_bloodshot(sh)?
+        assert shot_needs_render(p, sh)
+    }
+    let final = bloodshot_args(p, sh, false, "test.mp4")
+    assert final.contains("1280x720") && final.contains("samples=8") && final.contains("roughness=0.08")
+    for bad in [BloodshotSettings { shape: "file" }, BloodshotSettings { light: 9 }, BloodshotSettings { orbit: -181 }, BloodshotSettings { samples: 0 }, BloodshotSettings { roughness: 101 }] {
+        sh.bloodshot = .Some(bad.clone())
+        assert (try check_bloodshot(sh)).is_err()
+    }
+}
+
+test "3D scene defaults, fallbacks and an explicit choice of renderer survive the inspector" {
+    let s = new_studio("", "", Project { id: "p", name: "Story" })
+    s.bloodshot_ready = true
+    add_clip(mut s, "bloodshot_3d")
+    set_field(mut s, .Look, "title_monolith")
+    set_field(mut s, .Orbit, "-60")
+    assert s.p.shots[0].kind == "bloodshot_3d" && (s.p.shots[0].bloodshot ?? BloodshotSettings {}).orbit == -60
+    set_field(mut s, .Engine, "blender_3d")
+    set_field(mut s, .Look, "device_showcase")
+    assert s.p.shots[0].kind == "blender_3d"
+    set_field(mut s, .Look, "world")
+    assert is_world(s.p.shots[0])
+    set_field(mut s, .Look, "product_turntable")
+    assert s.p.shots[0].kind == "bloodshot_3d"
+    s.bloodshot_ready = false
+    set_field(mut s, .Look, "world")
+    set_field(mut s, .Look, "title_monolith")
+    assert s.p.shots[0].kind == "baku_3d"
+}

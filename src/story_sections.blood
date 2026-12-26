@@ -1,0 +1,120 @@
+namespace dxd_crimson
+
+/// A long storyboard is a sequence of manageable writing requests. A maximum by
+/// itself is a ceiling, never an instruction to purchase a long-form plan.
+pub fn story_parts(length: StoryLength) -> u64 {
+    let wanted = std.num.min(STORY_LIMIT_MS, story_goal(length, 0))
+    std.num.max(1u64, (wanted + 119_999) / 120_000)
+}
+
+priv fn share_of(all: u64, index: u64, parts: u64) -> u64 { all * (index + 1) / parts - all * index / parts }
+
+pub fn check_story_request(length: StoryLength, count: u64) fails { CrimsonError } {
+    check_story_length(length)?
+    let parts = story_parts(length)
+    if count == 0 { return }
+    if count < parts || count > std.num.max(80u64, parts * 60) {
+        fail crimson_err("shot_count", "Use Auto for the shot count, or choose between $parts and ${std.num.max(80u64, parts * 60)} shots for this storyboard.")
+    }
+    if count * 12_000 < story_goal(length, 0) {
+        fail crimson_err("shot_count", "This length needs more shots. Use Auto or request at least ${(story_goal(length, 0) + 11999) / 12000}.")
+    }
+}
+
+pub fn story_guidance(length: StoryLength) -> str {
+    let out = ""
+    if length.min_ms > 0 { out.push("Minimum running time is ${story_clock(length.min_ms)}. ") }
+    if length.target_ms > 0 { out.push("Aim for ${story_clock(length.target_ms)} (${seconds_text(length.target_ms)} seconds). ") }
+    if length.max_ms > 0 { out.push("Maximum running time is ${story_clock(length.max_ms)}. ") }
+    if !out.is_empty() {
+        out.push("These timing controls override other length instructions. Use enough distinct shots at about 4 to 5 seconds each. Keep dialogue and narration within the available time.\n")
+    }
+    out
+}
+
+priv fn section_prompt(i: u64, parts: u64, total: u64, span: u64, previous: Draft, notes: Vec<str>) -> str {
+    let from = total * i / parts
+    let text = "\nSECTION ${i + 1} OF $parts\nThis is one continuous ${story_clock(total)} video. Write ONLY the part from ${clock(from)} to ${clock(from + span)}. Return ${seconds_text(span)} in seconds. Follow a single arc across all $parts sections. "
+    text.push(if i == 0 { "Open the story. Set up the next section without a recap or a closing." }
+        else if i + 1 == parts { "Resolve the arc. Put the ending and any requested credits here." }
+        else { "Continue the story with new material. No introductions, recaps, endings or credits." })
+    if !previous.shots.is_empty() {
+        let last = previous.shots[previous.shots.len() - 1]
+        text.push("\nKeep the same cast, setting, voice, ${previous.bpm} bpm and style. Previous sections, in order:\n${std.text.join(notes, "\n")}\nContinue from this final shot without repeating it: ${std.json.encode(last)}\n")
+    }
+    text
+}
+
+/// Resolve every local time and id once. Partial sections never replace the user's current edit.
+priv fn append_section(mut out: Plan, section: Plan, index: u64, start_ms: u64) {
+    if index == 0 { out.brand = section.brand.clone() }
+    for m in section.cast {
+        if !out.cast.any(|other| same_name(m.name, other.name)) { out.cast.push(m.clone()) }
+    }
+    for shot in section.shots {
+        let next = shot.clone()
+        next.id = "shot-${pad2(out.shots.len() + 1)}"
+        out.shots.push(move next)
+    }
+    for clip in section.audio {
+        let next = clip.clone()
+        next.start_ms += start_ms
+        out.audio.push(move next)
+    }
+    for layer in section.credits {
+        let l = layer.clone()
+        let id = "$CREDIT${index + 1}-${json_text(l, "id")}"
+        let at = mcp_arg_u64(l, "start_ms", 0) + start_ms
+        set_json(mut l, "id", .Str { value: id })
+        set_json_ms(mut l, "start_ms", at)
+        out.credits.push(move l)
+    }
+}
+
+/// A no-provider option for laying out an edit. Short briefs produce labeled placeholders
+/// instead of invented claims. With no length controls the original starter stays intact.
+pub fn story_outline(p: Project, brief: str, count: u64) -> Plan fails { CrimsonError } {
+    let length = p.story_length
+    check_story_request(length, count)?
+    let plan = Plan { shots: default_starter_shots(p, brief) }
+    if length == (StoryLength {}) { return plan }
+    let goal = story_goal(length, length_of(plan.shots))
+    let n = if count > 0 { count } else { std.num.max(1u64, (goal + 4999) / 5000) }
+    let blocks = brief.lines().map(|l| l.trim()).filter(|l| !l.is_empty())
+    let starter = std.mem.take(mut plan.shots)
+    for i in 0..n {
+        let opening = i == 0
+        let closing = !opening && i + 1 == n
+        let shot = if opening { starter[0].clone() } else if closing { starter[2].clone() }
+            else if i == 1 && starter[1].kind == "website" { starter[1].clone() }
+            else {
+                let heading = if i < blocks.len() { short_title(blocks[i], "Scene ${i + 1}") } else { "Scene ${pad2(i + 1)}" }
+                Shot { id: "", name: heading.clone(), kind: "title_card", headline: heading, template: "title_card" }
+            }
+        if opening && !blocks.is_empty() && nameless(p.brand) { shot.headline = short_title(blocks[0], shot.headline) }
+        shot.id = "shot-${pad2(i + 1)}"
+        shot.duration_ms = share_of(goal, i, n)
+        plan.shots.push(move shot)
+    }
+    fit_story_length(mut plan, length, p.format.fps)?
+    plan.note = "A timed outline. Replace the scene cards with your footage."
+    plan
+}
+
+test "story sections distribute shots and times and keep film and credit ids unique" {
+    let length = StoryLength { target_ms: 1_800_000 }
+    assert story_parts(length) == 15 && story_parts(StoryLength { target_ms: 180000 }) == 2
+    assert story_parts(StoryLength { max_ms: 1_800_000 }) == 1
+    assert (try check_story_request(length, 5)).is_err()
+    assert story_guidance(length).contains("30:00")
+    let plan = Plan {}
+    let segment = Plan {
+        shots: [Shot { id: "shot-01", name: "Start" }], cast: [CastMember { name: "Iris" }],
+        credits: credit_layers("Iris", 1, 900, 3200),
+        audio: [AudioClip { id: "voice", track: "voice", start_ms: 500 }],
+    }
+    for i in 0..3u64 { append_section(mut plan, segment, i, 10000 * i) }
+    assert plan.cast.len() == 1 && plan.shots[2].id == "shot-03" && plan.audio[2].start_ms == 20500
+    assert json_text(plan.credits[0], "id") != json_text(plan.credits[1], "id")
+    assert mcp_arg_u64(plan.credits[2], "start_ms", 0) == 21300
+}

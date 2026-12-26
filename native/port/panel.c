@@ -1,4 +1,4 @@
-// Motion, Export, Canvas and AI providers on Linux and Windows. The Mac shows the pages of web/motion and web/output in a
+// Motion, Compare takes, Export, Canvas and AI providers on Linux and Windows. The Mac shows the same pages in a
 // web view (native/crimson_panel.m); here they are in a browser window of their own. The browser talks to a small server
 // in this program: on 127.0.0.1, below a path that is new whenever Crimson starts and that nobody can guess, and for
 // nobody but its own page. web/panel is that page, with the editor inside.
@@ -42,6 +42,7 @@ typedef struct {
     double lost;           // since when there are none
     bool bye;              // the page said that it goes: closed, or loaded again
     Line *lines;           // not told yet
+    Reader *frames[2];     // one decoder per side, so scrubbing never reopens the other take
 } Panel;
 
 static struct {
@@ -55,7 +56,8 @@ static struct {
 
 static const struct { const char *kind, *name, *says; int w, h; } kinds[] = { // `says`: the words that end it
     { "motion", "Motion", " apply ", 1320, 834 },
-    { "output", "Export", " save export draft resolve last reveal sheet srt transcribe xml subtitles ", 740, 684 },
+    { "compare", "Compare takes", "", 1120, 760 },
+    { "output", "Export", " save export draft resolve last reveal sheet srt transcribe xml subtitles reviewAt ", 740, 684 },
     { "canvas", "Canvas", " canvas ", 550, 520 },
     { "providers", "AI providers", " providers ", 790, 738 },
 };
@@ -89,6 +91,7 @@ static void drop(Panel *p) {
     bool last = --p->refs == 0;
     unlock(g.l);
     if (!last) return;
+    for (int i = 0; i < 2; i++) reader_free(p->frames[i]);
     for (Line *n = p->lines, *next; n; n = next) { next = n->next; free(n->json); free(n); }
     doc_free(&p->doc);
     free(p->text);
@@ -177,20 +180,41 @@ static bool own_files(const J *v, const char *folder) {
     return true;
 }
 
+/// Only a take of the selected shot. Its current take uses the latest trim on the timeline.
+static const J *comparison_take(const Panel *p, const J *m) {
+    const char *id = str(get(m, "takeId")), *selected = str(get(p->doc.root, "selectedId"));
+    if (!*id || !*selected || strcmp(selected, str(get(m, "shotId")))) return NULL;
+    const J *shots = get(get(p->doc.root, "project"), "shots");
+    for (const J *s = shots ? shots->child : NULL; s; s = s->next) {
+        if (strcmp(str(get(s, "id")), selected)) continue;
+        const J *takes = get(s, "takes");
+        for (const J *t = takes ? takes->child : NULL; t; t = t->next) {
+            if (strcmp(str(get(t, "id")), id)) continue;
+            const J *source = !strcmp(str(get(p->doc.root, "currentTakeId")), id) ? s : t;
+            return *str(get(source, "video_path")) ? source : NULL;
+        }
+    }
+    return NULL;
+}
+
 /// A picture of the project with the page's settings. The clip is described as CrimsonClip in crimson_render.m does it.
-static void preview(const Panel *p, const J *m, Buf *out) {
+static void preview(Panel *p, const J *m, Buf *out) {
     const J *project = get(p->doc.root, "project"), *shot = get(project, "shots");
-    for (shot = shot ? shot->child : NULL; shot && strcmp(str(get(shot, "id")), str(get(m, "shotId"))); ) shot = shot->next;
-    char *folder = full_path(str(get(p->doc.root, "assets")));
-    if (!shot || !folder || !own_files(get(m, "layers"), folder)) {
+    bool compare = !strcmp(p->kind, "compare");
+    if (compare) shot = comparison_take(p, m);
+    else for (shot = shot ? shot->child : NULL; shot && strcmp(str(get(shot, "id")), str(get(m, "shotId"))); ) shot = shot->next;
+    char *folder = compare ? NULL : full_path(str(get(p->doc.root, "assets")));
+    if (!shot || (!compare && (!folder || !own_files(get(m, "layers"), folder)))) {
         puts_(out, shot ? "{\"error\":\"Choose an image from this project's assets folder.\"" : "{\"error\":\"Choose a clip.\"");
     } else {
         const char *video = str(get(shot, "video_path")), *still = str(get(shot, "image_path")), *kind = str(get(shot, "kind"));
-        const J *motion = get(m, "motion");
+        const J *motion = compare ? NULL : get(m, "motion");
         bool photo = *still && (!strcmp(kind, "media") || !strcmp(kind, "gemini_image")) && !*str(get(shot, "headline")) && !*str(get(shot, "subheadline"));
         Buf b = { 0 };
         puts_(&b, "{\"request\":");
-        put_value(&b, m);
+        // A comparison shows the two rendered sources before any layers or effects.
+        if (compare) putf(&b, "{\"width\":%.0f,\"height\":%.0f,\"localMS\":%.17g}", num(get(m, "width"), 0), num(get(m, "height"), 0), num(get(m, "localMS"), 0));
+        else put_value(&b, m);
         puts_(&b, ",\"clip\":{\"path\":");
         put_json(&b, photo && motion && motion->child ? still : *video ? video : still);
         puts_(&b, ",\"still\":");
@@ -205,7 +229,8 @@ static void preview(const Panel *p, const J *m, Buf *out) {
         puts_(&b, "}}");
         size_t room = 8 << 20;
         uint8_t *px = zalloc(room);
-        uint64_t n = crimson_av_preview((uint8_t *)b.p, b.n, px, room);
+        int side = compare && num(get(m, "side"), 0) == 1;
+        uint64_t n = panel_preview(&p->frames[side], (uint8_t *)b.p, b.n, px, room);
         if (n > 1 && n <= room) put(out, px, n - 1); // its last bracket is ours to write
         else puts_(out, "{\"error\":\"Try a smaller preview.\"");
         free(px);
@@ -286,7 +311,16 @@ static Later *obey(Panel *p, const J *m, Buf *out) {
         p->lost = now_ms();
         unlock(g.l);
     }
-    else if (!strcmp(kind, "motion") && !strcmp(type, "preview")) preview(p, m, out);
+    else if ((!strcmp(kind, "motion") || !strcmp(kind, "compare")) && !strcmp(type, "preview")) preview(p, m, out);
+    else if (!strcmp(kind, "compare") && !strcmp(type, "chooseTake") && comparison_take(p, m)) {
+        begin(p, type, &b);
+        puts_(&b, ",\"shotId\":");
+        put_json(&b, str(get(p->doc.root, "selectedId")));
+        puts_(&b, ",\"takeId\":");
+        put_json(&b, str(get(m, "takeId")));
+        puts_(&b, "}");
+        finish(p, b.p);
+    }
     else if (!strcmp(kind, "motion") && !strcmp(type, "pickImage")) later = pick_image;
     else if (!strcmp(kind, "output") && !strcmp(type, "copyExports")) later = copy_exports;
     else if (!strcmp(kind, "providers") && !strcmp(type, "models")) {
@@ -344,14 +378,14 @@ static char *header(const char *head, const char *name) {
     return copy_str("");
 }
 
-/// Only pages of the three folders, which have plain names.
+/// Only pages of the editor folders, which have plain names.
 static void send_page(Socket s, const char *name) {
     static const char *const types[][2] = { { ".html", "text/html; charset=utf-8" }, { ".js", "text/javascript; charset=utf-8" }, { ".css", "text/css; charset=utf-8" } };
     const char *plain = "abcdefghijklmnopqrstuvwxyz", *file = strchr(name, '/'), *type = NULL;
     size_t n = file ? strspn(file + 1, plain) : 0;
     const char *end = n ? file + 1 + n : "";
     for (int i = 0; i < 3; i++) if (!strcmp(end, types[i][0])) type = types[i][1];
-    bool ours = !strncmp(name, "panel/", 6) || !strncmp(name, "motion/", 7) || !strncmp(name, "output/", 7);
+    bool ours = !strncmp(name, "panel/", 6) || !strncmp(name, "motion/", 7) || !strncmp(name, "compare/", 8) || !strncmp(name, "output/", 7);
     lock(g.l);
     char *path = ours && type ? format("%s/%s", g.web, name) : NULL;
     unlock(g.l);
@@ -674,8 +708,8 @@ static void show(void *arg) {
     // Without its page the window would stay empty, as nothing can close it.
     // ponytail: it takes the window of a second Crimson along that opened one in this browser meanwhile. A profile for each would keep them apart.
     if (b && !tab && !seen) proc_kill(b);
+    drop(p); // The browser can outlive the panel. Don't keep its decoders open while waiting.
     if (b) proc_end(b);
-    drop(p);
 }
 
 /// Notices when the window is closed.

@@ -1,6 +1,6 @@
 'use strict';
 
-// Around the Motion and Export pages on Linux and Windows, where Crimson opens them in a browser window. It carries what
+// Around the tool pages on Linux and Windows, where Crimson opens them in a browser window. It carries what
 // they say to the app (native/port/panel.c) and back. The pages themselves are the ones the Mac shows.
 (async () => {
   const frame = document.querySelector('iframe');
@@ -38,7 +38,7 @@
   window.addEventListener('message', e => {
     if (e.source !== frame.contentWindow || e.origin !== location.origin || !e.data) return;
     if (e.data.type !== 'ready') { say(e.data); return; }
-    editor = frame.contentWindow.CrimsonMotion || frame.contentWindow.CrimsonOutput;
+    editor = frame.contentWindow.CrimsonMotion || frame.contentWindow.CrimsonCompare || frame.contentWindow.CrimsonOutput;
     frame.inert = false;
     frame.focus(); // from here on it has the keyboard, and Escape
     editor.open(payload);
@@ -62,6 +62,6 @@
     window.resizeTo(Math.min(outerWidth, screen.availWidth), Math.min(outerHeight, screen.availHeight));
   }
   frame.title = title;
-  frame.src = (payload.kind === 'motion' ? 'motion' : 'output') + '/index.html';
+  frame.src = (['motion', 'compare'].includes(payload.kind) ? payload.kind : 'output') + '/index.html';
   frame.hidden = false;
 })();

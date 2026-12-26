@@ -94,7 +94,7 @@ priv struct Draft {
 priv const DIRECTOR: str = r#"Plan a finished video shot by shot. Follow the brief first. Invent an approach specific to its subject. Choose the opening, imagery, pacing, transitions and ending yourself unless the brief specifies them.
 
 TIME
-Give the requested length in "seconds", up to 300. If unspecified, use 7.5 for an intro, 15 for a teaser, 60 for a story and 30 otherwise. Choose "bpm" from 60 to 180. Give each shot a whole number of beats. The total should equal seconds × bpm / 60.
+Give this request’s length in "seconds". The storyboard timing settings take precedence over a time in the brief. If unspecified, use 7.5 for an intro, 15 for a teaser, 60 for a story and 30 otherwise. Choose "bpm" from 60 to 180. Give each shot a whole number of beats. The total should equal seconds × bpm / 60.
 
 KINDS OF SHOT
 Use any combination that serves the brief.
@@ -203,6 +203,7 @@ priv fn director_prompt(p: Project, brief: str, shot_count: u64, site: Option<Si
     out.push("\nLeave unused fields empty. Do not invent website addresses.\n")
     out.push("\nTHE BRIEF\n${brief.trim()}\n")
     if shot_count > 0 { out.push("Use exactly $shot_count shots.\n") }
+    out.push(story_guidance(p.story_length))
     out.push("The picture is ${p.format.aspect}, ${p.format.width} by ${p.format.height}.\n")
     if !p.cast.is_empty() { out.push("\nTHE CAST SO FAR\nWhen using existing cast, keep their name, kind, look and voice as given. List them in the shot’s \"cast\".\n") }
     for m in p.cast {
@@ -239,27 +240,99 @@ pub fn ask_planner(root: str, c: ProviderConfig, prompt: str, schema: str, refs:
 /// Plans a video from a brief. Only Gemini's legacy default falls back to the local
 /// starter. A missing explicit provider key cannot silently choose a different plan.
 pub fn plan_storyboard(root: str, repo_root: str, p: Project, brief: str, shot_count: u64) -> (Plan, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    plan_sections(root, repo_root, p, brief, shot_count, |_| {})?
+}
+
+pub fn plan_sections(root: str, repo_root: str, p: Project, brief: str, shot_count: u64, say: |str| -> ()) -> (Plan, str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    check_story_request(p.story_length, shot_count)?
     let id = p.provider.active
     let model = text_provider_model(p.provider)?
     if id == "gemini" {
         if gemini_api_key().is_none() {
-            return (Plan { shots: default_starter_shots(p, brief) }, "There is no Gemini key, so this is the starter storyboard.")
+            return (story_outline(p, brief, shot_count)?, "There is no Gemini key, so this is the starter storyboard.")
         }
     } else { let _ = require_provider_key(id)? }
     ensure_project_dirs(root, p.id)?
     let site: Option<Site> = if site_in(brief) is .Some(url) {
         .Some(read_site(repo_root, url, std.path.join(project_subdir(root, p.id, "assets")?, "logo-${now_ms()}.png"))?)
     } else { .None }
-    let prompt = director_prompt(p, brief, shot_count, site)
-    let (answer, tokens) = ask_planner(root, p.provider, prompt, draft_schema(p.provider), [])?
-    let draft = decode_storyboard(answer, p.style)?
-    draft.voice = project_voice(p.provider, draft.voice)
-    let plan = plan_from(draft, site, p.format.fps)
-    if site.is_none() && nameless(p.brand) { plan.brand = .Some(brand_from_brief(draft.brand, p.brand)) }
+    let parts = story_parts(p.story_length)
+    let plan = Plan {}
+    let previous = Draft {}
+    let shared = p.clone()
+    let base = ""
+    let first_brand = DraftBrand {}
+    let notes: Vec<str> = []
+    let tokens = ""
+    let fps = if p.format.fps == 0 { 30u64 } else { p.format.fps }
+    let total = story_goal(p.story_length, 0)
+    let duration = 0u64
+    let schema = draft_schema(p.provider)
+    for i in 0..parts {
+        let count = share_of(shot_count, i, parts)
+        let span = share_of(total, i, parts)
+        if parts > 1 {
+            shared.story_length = StoryLength { target_ms: span }
+            say("Planning section ${i + 1} of $parts")
+        }
+        let prompt = director_prompt(shared, brief, count, site)
+        if parts > 1 { prompt.push(section_prompt(i, parts, total, span, previous, notes)) }
+        let (answer, used) = ask_planner(root, p.provider, prompt, schema, [])?
+        if !used.is_empty() { if !tokens.is_empty() { tokens.push(", ") }; tokens.push(used) }
+        let draft = decode_storyboard(answer, shared.style)?
+        if count > 0 && draft.shots.len() != count && p.story_length != (StoryLength {}) {
+            fail crimson_err("wrong_count", "The planner returned ${draft.shots.len()} shots for a section that needs $count. Try Auto for the shot count.")
+        }
+        if i == 0 {
+            draft.voice = project_voice(p.provider, draft.voice)
+            base = draft.base.clone()
+            first_brand = draft.brand.clone()
+            if shared.style.is_empty() { shared.style = base.clone() }
+        } else {
+            draft.voice = previous.voice.clone()
+            draft.delivery = previous.delivery.clone()
+            draft.bpm = previous.bpm
+            draft.base = base.clone()
+            // One soundtrack brief for the edit, never a new overlapping one at each cut.
+            draft.music = ""
+        }
+        if shared.story_length != (StoryLength {}) {
+            let fallback = std.f64.round(std.f64.clamp(draft.seconds, 0.0, LONGEST) * 1000.0).to_u64()
+            draft.seconds = story_goal(shared.story_length, fallback).to_f64() / 1000.0
+        }
+        let one = plan_from(draft, site, fps)
+        if parts == 1 {
+            fit_story_length(mut one, p.story_length, fps)?
+            plan = move one
+            break
+        }
+        // Seconds are allocated from the global frame clock. Each chapter starts where the previous one ended.
+        let end_frame = ms_to_nearest_frame(total * (i + 1) / parts, fps)
+        let start_frame = ms_to_nearest_frame(total * i / parts, fps)
+        let exact = frames_to_ms(end_frame - start_frame, fps)
+        fit_story_length(mut one, StoryLength { target_ms: exact }, fps)?
+        append_section(mut plan, one, i, duration)
+        duration = frames_to_ms(end_frame, fps)
+        for member in one.cast {
+            if find_member(shared, member.name).is_none() { shared.cast.push(member.clone()) }
+        }
+        if plan.brand is .Some(b) { shared.brand = b.clone() }
+        notes.push("${draft.shots[0].name} → ${draft.shots[draft.shots.len() - 1].name}")
+        previous = move draft
+    }
+    // Resolve stock 3D looks once. Existing projects and advanced scenes keep their own renderer.
+    if bloodshot_bin().is_some() {
+        for shot in mut plan.shots {
+            if shot.kind == "baku_3d" && can_use_bloodshot(shot) { shot.kind = "bloodshot_3d" }
+        }
+    }
+    if site.is_none() && nameless(p.brand) { plan.brand = .Some(brand_from_brief(first_brand, p.brand)) }
     if plan.brand is .Some(b) { plan.brand = .Some(Brand { name: curled(b.name), tagline: curled(b.tagline), ..b.clone() }) }
     let n = plan.shots.len()
     let usage = if tokens.is_empty() { "" } else { " ($tokens)" }
-    let log = "${provider_label(id)} ($model) planned $n shots, ${clock(length_of(plan.shots))} long${if draft.base.is_empty() { "" } else { ", ${draft.base}" }}$usage. ${plan.note}".trim()
+    let actual = compute_timeline(Project { id: "", name: "", format: Format { fps }, shots: plan.shots.clone() }).total_ms
+    let log = "${provider_label(id)} ($model) planned $n shots, ${clock(actual)} long${if base.is_empty() { "" } else { ", $base" }}$usage. ${plan.note}".trim()
     (move plan, log)
 }
 
@@ -365,8 +438,8 @@ priv fn joined(shots: Vec<Shot>) -> Vec<Shot> {
     out
 }
 
-/// The longest video that gets planned, in seconds. Music comes in one piece, and that is as much as there is of it.
-priv const LONGEST: f64 = 300.0
+/// The length of a storyboard is independent of a single soundtrack request.
+priv const LONGEST: f64 = 3600.0
 
 priv fn length_of(shots: Vec<Shot>) -> u64 {
     let ms: u64 = 0

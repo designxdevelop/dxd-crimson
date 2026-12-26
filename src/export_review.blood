@@ -1,0 +1,272 @@
+namespace dxd_crimson
+
+/// Checks are suggestions for an editor. Still titles and fast cuts can both be intentional.
+/// Times are measured on the exported movie, in half-open intervals.
+@derive(std.Json, std.Eq)
+pub struct ReviewNote {
+    pub kind: str = "",
+    pub at_ms: u64 = 0,
+    pub end_ms: u64 = 0,
+    pub text: str = "",
+}
+
+@derive(std.Json, std.Eq)
+pub struct ExportReview {
+    pub name: str = "",
+    pub error: str = "",
+    pub notes: Vec<ReviewNote> = [],
+    pub summary: str = "",
+    pub duration_ms: u64 = 0,
+    pub checked_ms: u64 = 0,
+    pub has_audio: bool = false,
+    pub truncated: bool = false,
+}
+
+// Keep long deliveries and pathological noise from turning the review into a second render.
+const REVIEW_LIMIT_MS: u64 = STORY_LIMIT_MS
+const REVIEW_LIMIT_PER_KIND: u64 = 12
+
+priv struct ReviewScan {
+    report: ExportReview,
+    pts_ms: u64 = 0,
+    still_from: Option<u64> = .None,
+    luma: Option<f64> = .None,
+    rising: bool = false,
+    edges: Vec<u64> = [],
+    heard: bool = false,
+}
+
+/// Consecutive loud windows and overlapping flash sequences each make one note.
+/// Reserve space for each kind even if, for example, the whole film has hard cuts.
+priv fn review_note(mut r: ExportReview, kind: str, start: u64, stop: u64) {
+    let end = std.num.min(stop, r.checked_ms)
+    if start >= end { return }
+    let count = 0u64
+    for i in 0..r.notes.len() {
+        if r.notes[i].kind != kind { continue }
+        if start <= r.notes[i].end_ms + 250 {
+            r.notes[i].end_ms = std.num.max(r.notes[i].end_ms, end)
+            return
+        }
+        count += 1
+    }
+    if count >= REVIEW_LIMIT_PER_KIND { r.truncated = true; return }
+    let text = match kind {
+        "freeze" => "Little movement. Check for a frozen picture.",
+        "flash" => "Rapid changes in brightness. Check for flashing.",
+        _ => "Audio near full scale. Listen for clipping.",
+    }
+    r.notes.push(ReviewNote { kind: kind.clone(), at_ms: start, end_ms: end, text })
+}
+
+/// Six alternating jumps in mean brightness in one second. A fade, one hard cut or
+/// one burst of light is not a run of flashes. This is not a photosensitivity test.
+priv fn review_light(mut s: ReviewScan, y: f64) {
+    let before = s.luma
+    s.luma = .Some(y)
+    let .Some(prev) = before else { return }
+    if std.f64.abs(y - prev) < 24.0 { return }
+    let up = y > prev
+    if !s.edges.is_empty() && up == s.rising {
+        let last = s.edges.len() - 1
+        s.edges[last] = s.pts_ms
+        return
+    }
+    s.rising = up
+    s.edges.push(s.pts_ms)
+    if s.edges.len() == 6 {
+        if s.pts_ms <= s.edges[0] + 1000 {
+            review_note(mut s.report, "flash", s.edges[0], s.pts_ms + 1)
+        }
+        let _ = s.edges.try_remove(0)
+    }
+}
+
+priv fn review_ms(seconds: str) -> Option<u64> {
+    let n = std.num.parse_f64(seconds) ?? -1.0
+    if n >= 0.0 && n <= REVIEW_LIMIT_MS.to_f64() / 1000.0 { .Some(std.f64.round(n * 1000.0).to_u64()) } else { .None }
+}
+
+/// FFmpeg emits the frame's presentation time, then a key and value. Using the
+/// actual timestamp keeps the marks on the delivered edit at any frame rate.
+priv fn review_line(mut s: ReviewScan, raw: str) {
+    let line = raw.trim()
+    if line.starts_with("frame:") {
+        if (try line.find("pts_time:")) is .Ok(i) {
+            s.pts_ms = review_ms(line[i + 9..line.len()]) ?? s.report.checked_ms
+        }
+        return
+    }
+    let .Ok(eq) = try line.find("=") else { return }
+    let key = line[0..eq]
+    let value = line[eq + 1..line.len()]
+    if key == "lavfi.freezedetect.freeze_start" {
+        s.still_from = review_ms(value)
+    } else if key == "lavfi.freezedetect.freeze_end" {
+        if s.still_from is .Some(from) && review_ms(value) is .Some(to) {
+            review_note(mut s.report, "freeze", from, to)
+        }
+        s.still_from = .None
+    } else if key == "lavfi.signalstats.YAVG" {
+        if (try std.num.parse_f64(value)) is .Ok(y) { review_light(mut s, y) }
+    } else if key == "lavfi.astats.Overall.Peak_level" {
+        s.heard = true
+        if (std.num.parse_f64(value) ?? -200.0) >= -0.1 {
+            review_note(mut s.report, "peak", s.pts_ms, s.pts_ms + 50)
+        }
+    }
+}
+
+// Read a tiny luma plane at the original cadence. FFmpeg compares each frame to
+// the beginning of a hold, so a slow pan does not count as many identical frames.
+const REVIEW_PICTURE: str = "scale=160:90:flags=area,format=yuv420p,freezedetect=n=-72dB:d=0.75,metadata=mode=print:key=lavfi.freezedetect.freeze_start:file=-:direct=1,metadata=mode=print:key=lavfi.freezedetect.freeze_end:file=-:direct=1,signalstats,metadata=mode=print:key=lavfi.signalstats.YAVG:file=-:direct=1"
+// Check every sample in both channels. Grouping 2,400 samples gives one 50 ms
+// window at 48 kHz without losing a peak between windows or averaging channels.
+const REVIEW_SOUND: str = "aresample=48000,asetnsamples=n=2400:p=0,astats=metadata=1:reset=1:measure_perchannel=none:measure_overall=Peak_level,ametadata=mode=print:key=lavfi.astats.Overall.Peak_level:file=-:direct=1"
+
+/// Read metadata as it arrives. Neither the decoded media nor a growing FFmpeg
+/// log is kept in memory or on disk. The two streams share a wall-clock budget.
+priv fn review_stream(mut s: ReviewScan, ffmpeg: str, path: str, audio: bool, until: u64) -> bool
+    needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let cmd = std.sys.command(ffmpeg)
+    cmd.args = ["-nostdin", "-v", "error", "-xerror", "-threads", "2", "-t", "${REVIEW_LIMIT_MS / 1000}", "-i", path.clone(), "-filter_threads", "1", "-map"]
+    if audio { cmd.args.append_cloned(["0:a:0", "-af", REVIEW_SOUND]) }
+    else { cmd.args.append_cloned(["0:v:0", "-vf", REVIEW_PICTURE]) }
+    cmd.args.append_cloned(["-f", "null", "-"])
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true })?
+    defer child.abort()
+    let chunk = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until { return false }
+        chunk.clear()
+        if child.read_stdout_within(mut chunk, until - now)? == 0 { break }
+        for c in chunk.view_of() {
+            if c == 10u8 {
+                review_line(mut s, std.text.from_utf8_lossy(line.view_of()))
+                line.clear()
+            } else {
+                if line.len() >= 1024 { return false }
+                line.push_byte(c)
+            }
+        }
+    }
+    let now = std.sys.Clock.now()
+    if now >= until || !line.is_empty() { return false }
+    let .Some(status) = child.wait_within(until - now)? else { return false }
+    exit_code_of(status) == 0 && if audio { s.heard } else { s.luma.is_some() }
+}
+
+priv fn finish_review(mut s: ReviewScan) {
+    // When a movie ends on a hold, FFmpeg has no subsequent frame to mark its end.
+    let end = s.report.checked_ms
+    if s.still_from is .Some(start) { review_note(mut s.report, "freeze", start, end) }
+    s.report.notes.sort_by(|a, b| a.at_ms.cmp(b.at_ms))
+    let n = s.report.notes.len()
+    s.report.summary = if n == 0 { "No issues spotted." } else if n == 1 { "1 moment to check." } else { "$n moments to check." }
+    if s.report.truncated { s.report.summary.push(" More notes omitted.") }
+    if s.report.checked_ms < s.report.duration_ms {
+        s.report.summary.push(" Only the first ${REVIEW_LIMIT_MS / 60000} minutes were checked.")
+        s.report.truncated = true
+    }
+}
+
+/// Review a saved movie independently of delivery. The caller keeps the export
+/// even if a decoder, filter or the check itself is unavailable.
+pub fn review_export(path: str) -> ExportReview needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let movie = real_path(path)
+    if movie.is_empty() || !(std.sys.Fs.exists(movie) ?? false) { fail crimson_err("review_failed", "Could not find the exported movie.") }
+    let ffmpeg = need_ffmpeg()?
+    let .Some(info) = probe_media(movie) else { fail crimson_err("review_failed", "Could not read the exported movie.") }
+    if !info.video || info.ms == 0 { fail crimson_err("review_failed", "Select an exported movie to check.") }
+    let scan = ReviewScan { report: ExportReview { name: std.path.file_name(path) ?? "", duration_ms: info.ms, checked_ms: std.num.min(info.ms, REVIEW_LIMIT_MS), has_audio: info.audio } }
+    // Allow at least 90 seconds and up to 7½ minutes for a full hour of footage.
+    let until = std.sys.Clock.now() + std.num.max(90_000_000_000u64, scan.report.checked_ms * 125_000)
+    for audio in [false, true] {
+        if audio && !info.audio { continue }
+        if !(review_stream(mut scan, ffmpeg, movie, audio, until) ?? false) {
+            let part = if audio { "sound" } else { "picture" }
+            fail crimson_err("review_failed", "Could not finish checking the $part.")
+        }
+    }
+    finish_review(mut scan)
+    scan.report
+}
+
+test "export review: only repeated opposing brightness jumps count, and one run makes one note" {
+    let s = ReviewScan { report: ExportReview { duration_ms: 9000, checked_ms: 9000 } }
+    // One fade, one hard cut, then widely spaced alternating cuts.
+    for i in 0..8u64 {
+        s.pts_ms = i * 40
+        review_light(mut s, i.to_f64() * 30.0)
+    }
+    for i in 0..8u64 {
+        s.pts_ms = 500 + i * 500
+        review_light(mut s, if i % 2 == 0 { 32.0 } else { 225.0 })
+    }
+    assert s.report.notes.is_empty()
+    for i in 0..12u64 {
+        s.pts_ms = 6000 + i * 100
+        review_light(mut s, if i % 2 == 0 { 32.0 } else { 225.0 })
+    }
+    assert s.report.notes.len() == 1
+    assert s.report.notes[0].kind == "flash" && s.report.notes[0].at_ms == 6000 && s.report.notes[0].end_ms > 7100
+}
+
+test "export review: silent samples, a final hold, overlapping peaks and timestamp order" {
+    let s = ReviewScan { report: ExportReview { duration_ms: 2000, checked_ms: 2000 } }
+    review_line(mut s, "lavfi.freezedetect.freeze_start=1.1234")
+    review_line(mut s, "frame:0    pts:0       pts_time:0")
+    review_line(mut s, "lavfi.astats.Overall.Peak_level=-inf")
+    review_line(mut s, "frame:4    pts:9600    pts_time:0.2\r")
+    review_line(mut s, "lavfi.astats.Overall.Peak_level=-0.05")
+    review_line(mut s, "frame:5    pts:12000   pts_time:0.25")
+    review_line(mut s, "lavfi.astats.Overall.Peak_level=0.3")
+    finish_review(mut s)
+    assert s.report.notes.len() == 2
+    assert s.report.notes[0].kind == "peak" && s.report.notes[0].at_ms == 200 && s.report.notes[0].end_ms == 300
+    assert s.report.notes[1].kind == "freeze" && s.report.notes[1].at_ms == 1123 && s.report.notes[1].end_ms == 2000
+    assert std.json.decode<ExportReview>(std.json.encode(s.report))? == s.report
+}
+
+test "export review: limits are visible and early peaks cannot crowd out flash notes" {
+    let s = ReviewScan { report: ExportReview { duration_ms: 3_900_000, checked_ms: REVIEW_LIMIT_MS } }
+    for i in 0..100u64 { review_note(mut s.report, "peak", 5000 + i * 1000, 5050 + i * 1000) }
+    review_note(mut s.report, "flash", 500, 1250)
+    finish_review(mut s)
+    assert s.report.truncated && s.report.notes.len() == REVIEW_LIMIT_PER_KIND + 1
+    assert s.report.notes[0].kind == "flash" && s.report.summary.contains("first 60 minutes") && s.report.summary.contains("omitted")
+}
+
+test "export review: read an actual movie with a hold, flashing and loud audio, and one without audio" {
+    provide { std.sys.Host } {
+        let dir = "${temp_dir()}/crimson-review-test-${std.sys.Process.pid()}-${now_ms()}"
+        std.sys.Fs.create_dir(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert (try review_export("$dir/missing.mp4")).is_err()
+        let .Some(ffmpeg) = resolve_ffmpeg_bin() else { return }
+        let events = "$dir/test edit.mkv"
+        let made = run_cmd(ffmpeg, [
+            "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+            "color=black:s=64x36:r=20:d=2.5,negate=enable='between(t,1,1.95)*lt(mod(n,4),2)'",
+            // Clipping on the right only must survive the check.
+            "-f", "lavfi", "-i", r#"aevalsrc=0|if(between(t\,1.15\,1.3)\,1\,0):s=48000:d=2.5"#,
+            "-c:v", "ffv1", "-c:a", "pcm_s16le", events.clone(),
+        ], "", 15)?
+        assert exit_code_of(made.status) == 0
+        let report = review_export(events)?
+        assert report.has_audio && report.name == "test edit.mkv" && report.checked_ms == 2500 && !report.truncated
+        assert report.notes.map(|n| n.kind.clone()) == ["freeze", "flash", "peak"]
+        assert report.notes[0].at_ms == 0 && report.notes[0].end_ms == 1000
+        assert report.notes[1].at_ms == 1000 && report.notes[2].at_ms == 1150
+        let quiet = "$dir/no audio.mkv"
+        // Exercise a complete half-hour delivery, including the last frame.
+        assert exit_code_of(run_cmd(ffmpeg, ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=s=64x36:r=2:d=1800", "-c:v", "ffv1", quiet.clone()], "", 15)?.status) == 0
+        let silent = review_export(quiet)?
+        assert !silent.has_audio && !silent.truncated && silent.duration_ms == 1_800_000 && silent.checked_ms == 1_800_000
+        assert silent.notes.len() == 1 && silent.notes[0].kind == "freeze" && silent.notes[0].end_ms == 1_800_000
+        std.sys.write_text("$dir/broken.mov", "Not a movie")?
+        assert (try review_export("$dir/broken.mov")).is_err()
+    }
+}

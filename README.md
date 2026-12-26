@@ -15,6 +15,10 @@
 
 Every picture is a frame of the 90-second reel. It was made in Crimson, voices and music included, for about $6.50.
 
+## New in 1.1
+
+The Apple silicon app includes [Bloodshot](bridges/bloodshot/README.md) for local 3D shots. Set a running time before planning, compare two takes side by side, and jump to moments flagged during export. See [storyboard and rendering controls](#storyboard-and-rendering-controls).
+
 ## New in 1.0
 
 Crimson runs on Windows and Linux, too. The tools now run down the whole left side of the editor, beside the preview and the timeline. On a narrow screen, use **Inspect** to open the clip settings. See [what works on each system](docs/platform-parity.md) for requirements and differences.
@@ -62,6 +66,14 @@ No key? Record, edit, animate, caption and export without one.
 Everything you make lands on [one timeline](docs/editing.md). Trim it, split it, move it onto the beat, lay one film over another.
 
 **Don't like a clip? Tell it.** Select it and type what should be different: "make it night", "slower", "turn this into film". Crimson changes the clip, says what making it again costs, and keeps every take, so you can go back to the first one. Or press **Claude Code** next to the box, and it opens knowing which clip you mean.
+
+## Storyboard and rendering controls
+
+In **Ideas**, pick a target of **1:30**, **3:00**, **5:00** or **30:00**, or type any duration up to one hour in **Minimum**, **Target** or **Maximum**. Leave a field empty to give the planner room. **Auto** clears the three fields. **Timed outline** makes an editable timeline locally at no charge. AI storyboards longer than two minutes use several planning requests. The window shows how many before you start.
+
+On Apple silicon builds with [Bloodshot](bridges/bloodshot/README.md), **3D** opens a local Product shot. Lettering and Screen also use Bloodshot. Set the camera orbit, light, material roughness and samples, then choose **Quick preview**. Worlds and cinematic titles use Baku. Keep using Blender for custom scenes. Existing edits keep their renderer.
+
+Choose **Compare takes** on a clip with two renders. Drag the divider or watch side by side, reveal the names and keep your favorite. After export, [review the checks](docs/exports.md#check-the-export) and jump to any moment you want to inspect.
 
 ## Ask your agent for a video
 
@@ -118,9 +130,12 @@ Crimson is written in [Blood](https://blood-lang.org/). For [Windows and Linux](
 ```sh
 ./scripts/build.sh                      # checks, tests, lints and builds bin/crimson
 ./bin/crimson app
-./scripts/build-macos-app.sh            # bundles dist/Crimson.app
+./scripts/build-macos-app.sh            # bundles dist/Crimson.app with Bloodshot on Apple silicon
+./scripts/build-macos-app.sh --preview  # separate Studio Preview app and workspace
 python3 tests/test_color.py             # HDR, alpha, playback and framing
 python3 tests/test_studio.py            # command line and web editor
+python3 tests/test_story_length.py --with-mock  # timing and section continuity
+python3 tests/test_bloodshot.py          # GPU smoke test on Apple silicon
 python3 tests/test_films.py             # short films, with a stand-in for the paid models
 ./tests/test_panels.sh                  # Mac editor sheets
 ```

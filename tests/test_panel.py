@@ -176,7 +176,9 @@ def main():
     grows = folder / "grows"
     stays = Panel(program, dict(env, BROWSER_STAYS=str(grows)))
     shot = {"id": "a", "kind": "media", "image_path": "/still.png", "video_path": "/film.mp4", "trim_in_ms": 250, "duration_ms": 4000}
-    payload = {"kind": "motion", "project": {"id": "tour", "format": {"fps": 25}, "shots": [{"id": "z"}, shot]}, "repo_root": str(ROOT), "assets": str(assets)}
+    shot["takes"] = [{"id": "live", "video_path": "/original.mp4"}, {"id": "other", "video_path": "/alt.mp4", "trim_in_ms": 750}, {"id": "missing"}]
+    payload = {"kind": "motion", "project": {"id": "tour", "format": {"fps": 25}, "shots": [{"id": "z"}, shot]}, "repo_root": str(ROOT), "assets": str(assets),
+               "selectedId": "a", "currentTakeId": "live"}
 
     def opened(kind="motion"):
         assert panel.tell(dict(payload, kind=kind)) == 2
@@ -192,7 +194,7 @@ def main():
 
         # Nobody else gets in.
         assert panel.ask("GET", "")[0] == 200
-        for name in ("motion/index.html", "motion/editor.js", "output/style.css", "panel/panel.js"):
+        for name in ("motion/index.html", "motion/editor.js", "output/style.css", "panel/panel.js", "compare/index.html", "compare/compare.js", "compare/style.css"):
             status, headers, body = panel.ask("GET", name)
             assert status == 200 and body == (ROOT / "web" / name).read_bytes(), name
             assert headers["X-Content-Type-Options"] == "nosniff" and headers["Referrer-Policy"] == "no-referrer"
@@ -246,6 +248,29 @@ def main():
         assert heard.get(timeout=5) == {"type": "close"}
         assert panel.say(page, {"type": "apply"}) == {"type": "close"} and panel.hello() == {} and panel.silent()
 
+        # The same project supplies both rendered takes and the latest trim for the one now on the timeline.
+        page, (c, r, heard) = opened("compare")
+        request = {"type": "preview", "id": 4, "shotId": "a", "width": 640, "height": 360, "localMS": 126.5,
+                   "layers": layers, "path": "/not-a-take.mp4", "motion": {"scale": 120}}
+        for side, (take, path, trim) in enumerate((("live", "/film.mp4", 250), ("other", "/alt.mp4", 750))):
+            assert panel.say(page, dict(request, takeId=take, side=side))["id"] == 4
+            asked = json.loads(panel.said["picture"].get(timeout=5))
+            assert asked["request"] == {"width": 640, "height": 360, "localMS": 126.5}
+            assert asked["clip"]["path"] == path and asked["clip"]["in_ms"] == trim and not asked["clip"]["motion"]
+        for shot_id, take in (("z", "other"), ("a", ""), ("a", "missing"), ("a", "unknown")):
+            forbidden = dict(request, shotId=shot_id, takeId=take)
+            assert "error" in panel.say(page, forbidden)
+            assert panel.say(page, dict(forbidden, type="chooseTake")) == {}
+        assert panel.said["picture"].empty() and panel.silent()
+        assert panel.say(page, dict(request, type="chooseTake", takeId="other", project_id="wrong")) == {}
+        assert panel.reply() == {"type": "chooseTake", "project_id": "tour", "shotId": "a", "takeId": "other"}
+        assert heard.get(timeout=5) == {"type": "close"}
+
+        page, (c, r, heard) = opened("output")
+        assert panel.say(page, {"type": "reviewAt", "at_ms": 950, "project_id": "wrong"}) == {}
+        assert panel.reply() == {"type": "reviewAt", "project_id": "tour", "at_ms": 950}
+        assert heard.get(timeout=5) == {"type": "close"}
+
         # Loading the page again keeps the editor open, closing the window does not.
         first, (c, r, heard) = opened("output")
         second = panel.hello()["page"]
@@ -295,7 +320,7 @@ def main():
             try:
                 chrome.do("Page.enable")
                 chrome.do("Emulation.setFocusEmulationEnabled", enabled=True)
-                for kind in ("motion", "output", "canvas", "providers"):
+                for kind in ("motion", "compare", "output", "canvas", "providers"):
                     escape(chrome, panel, dict(payload, kind=kind), page)
                 for hold in ("", "panel/panel.js", "hello", "hear*", "output/index.html", "output/output.js"):
                     escape(chrome, panel, dict(payload, kind="output"), page, hold, stop=True)

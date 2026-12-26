@@ -5,18 +5,20 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export PATH="${HOME}/.blood/bin:/opt/homebrew/bin:${PATH}"
 
 INSTALL=0
+PREVIEW=0
 PIN_DOCK=0
 IDENTITY="${CRIMSON_SIGN_IDENTITY:-}"
 NOTARY_PROFILE="${CRIMSON_NOTARY_PROFILE:-}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --preview) PREVIEW=1 ;;
     --install) INSTALL=1 ;;
     --pin-dock) INSTALL=1; PIN_DOCK=1 ;;
     --sign) IDENTITY="${2:-}"; shift ;;
     --notarize) NOTARY_PROFILE="${2:-}"; shift ;;
     -h|--help)
-      echo "usage: ./scripts/build-macos-app.sh [--install] [--pin-dock] [--sign \"Developer ID Application: ...\"] [--notarize <keychain-profile>]"
+      echo "usage: ./scripts/build-macos-app.sh [--preview] [--install] [--pin-dock] [--sign \"Developer ID Application: ...\"] [--notarize <keychain-profile>]"
       exit 0
       ;;
     *)
@@ -27,12 +29,37 @@ while [[ $# -gt 0 ]]; do
   shift
 done
 
+if [[ "$PREVIEW" -eq 1 ]]; then
+  if [[ "$INSTALL" -eq 1 ]]; then
+    echo "A preview must be copied alongside the current app. Omit --install and --pin-dock." >&2
+    exit 2
+  fi
+  IDENTITY="-"
+  NOTARY_PROFILE=""
+fi
+
 cd "${ROOT}"
 
 echo "==> 1. Building release Blood native Metal GPU binary..."
 ./scripts/build.sh
+# Both the main app and the optional preview include the same renderer. A clean
+# checkout can bootstrap it, while repeat builds reuse the compiled film offline.
+if [[ "$(uname -m)" == arm64 ]]; then
+  film=bridges/bloodshot/crimson_studio
+  if [[ -n "${CRIMSON_BLOODSHOT_SOURCE:-}" ]]; then
+    ./scripts/build-bloodshot.sh
+  elif [[ ! -x "$film" || ! -s bridges/bloodshot/NOTICE.txt || "$film.blood" -nt "$film" ]]; then
+    if [[ -d "$HOME/.local/share/bloodshot/0.1.0/pkg/ui" ]]; then
+      ./scripts/build-bloodshot.sh
+    else
+      ./scripts/build-bloodshot.sh --fetch
+    fi
+  fi
+  test -x "$film" && test -s bridges/bloodshot/NOTICE.txt || { echo "Bloodshot packaging failed." >&2; exit 1; }
+fi
 
 APP="${ROOT}/dist/Crimson.app"
+if [[ "$PREVIEW" -eq 1 ]]; then APP="${ROOT}/dist/Crimson Studio Preview.app"; fi
 rm -rf "${APP}"
 mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Resources"
 
@@ -40,6 +67,15 @@ echo "==> 2. Assembling Crimson.app bundle..."
 cp "${ROOT}/bin/crimson" "${APP}/Contents/MacOS/Crimson"
 chmod +x "${APP}/Contents/MacOS/Crimson"
 cp "${ROOT}/macos/Info.plist" "${APP}/Contents/Info.plist"
+if [[ "$PREVIEW" -eq 1 ]]; then
+  plist="$APP/Contents/Info.plist"
+  plutil -replace CFBundleIdentifier -string com.designxdevelop.crimson.studio-preview "$plist"
+  plutil -replace CFBundleDisplayName -string "Crimson Studio Preview" "$plist"
+  plutil -replace CFBundleName -string "Crimson Studio Preview" "$plist"
+  plutil -replace CFBundleDocumentTypes.0.LSHandlerRank -string None "$plist"
+  plutil -remove UTExportedTypeDeclarations "$plist"
+  touch "$APP/Contents/Resources/studio-preview"
+fi
 VERSION="$("${ROOT}/bin/crimson" --version | awk '{print $2}')"
 plutil -replace CFBundleShortVersionString -string "${VERSION}" "${APP}/Contents/Info.plist"
 plutil -replace CFBundleVersion -string "${VERSION}" "${APP}/Contents/Info.plist"
@@ -72,7 +108,9 @@ if [[ "${IDENTITY}" == "-" ]]; then
   codesign --force --deep --sign - --entitlements "${ROOT}/macos/Crimson.entitlements" "${APP}"
 else
   # Sign main executable and bundle with hardened runtime + secure timestamp
-  for tool in speech/listen speech/whisper-cli ffmpeg/ffmpeg ffmpeg/ffprobe; do
+  tools=(speech/listen speech/whisper-cli ffmpeg/ffmpeg ffmpeg/ffprobe)
+  if [[ -x bridges/bloodshot/crimson_studio ]]; then tools+=(bloodshot/crimson_studio); fi
+  for tool in "${tools[@]}"; do
     codesign --force --options runtime --timestamp --sign "${IDENTITY}" "${APP}/Contents/Resources/bridges/${tool}"
   done
   codesign --force --options runtime --timestamp \

@@ -1,0 +1,458 @@
+namespace dxd_crimson
+
+/// Zero leaves a field up to the planner. Times are measured on the finished edit.
+@derive(std.Json, std.Eq, Copy)
+pub struct StoryLength {
+    pub min_ms: u64 = 0,
+    pub target_ms: u64 = 0,
+    pub max_ms: u64 = 0,
+}
+
+pub const STORY_LIMIT_MS: u64 = 3_600_000
+
+pub fn check_story_length(length: StoryLength) fails { CrimsonError } {
+    if length.min_ms > STORY_LIMIT_MS || length.target_ms > STORY_LIMIT_MS || length.max_ms > STORY_LIMIT_MS {
+        fail crimson_err("story_length", "Choose a storyboard length of one hour or less.")
+    }
+    if length.max_ms != 0 && length.min_ms > length.max_ms {
+        fail crimson_err("story_length", "The minimum length must be no longer than the maximum.")
+    }
+    if length.target_ms != 0 && (length.target_ms < length.min_ms || (length.max_ms != 0 && length.target_ms > length.max_ms)) {
+        fail crimson_err("story_length", "Choose a target within the requested length range.")
+    }
+}
+
+pub fn story_goal(length: StoryLength, fallback_ms: u64) -> u64 {
+    let want = if length.target_ms == 0 { fallback_ms } else { length.target_ms }
+    let limit = if length.max_ms == 0 { STORY_LIMIT_MS } else { length.max_ms }
+    std.num.min(limit, std.num.max(length.min_ms, want))
+}
+
+/// A number in the length controls, or an invalid sentinel above every allowed field.
+priv fn length_number(s: str) -> u64 {
+    for i in 0..s.len() { if s.byte(i) < 48 || s.byte(i) > 57 { return 3601 } }
+    std.num.parse_u64(s) ?? 3601
+}
+
+/// Bare numbers are seconds. A clock or unit suffix allows longer lengths without mental arithmetic.
+pub fn story_time(value: str) -> u64 fails { CrimsonError } {
+    let text = std.text.lower(value.trim())
+    if text.is_empty() || text == "auto" { return 0 }
+    let invalid = crimson_err("story_length", "Use seconds, 3m, 5:00 or 1:00:00. The maximum is one hour.")
+    let parts = text.split(":")
+    if parts.len() > 3 { fail invalid }
+    let (offset, unit): (u64, u64) = (0, 1000)
+    let last = parts[parts.len() - 1].clone()
+    if parts.len() > 1 {
+        let h = if parts.len() == 3 { length_number(parts[0]) } else { 0 }
+        let m = length_number(parts[parts.len() - 2])
+        if h > 1 || m > 60 || (parts.len() == 3 && m > 59) { fail invalid }
+        offset = h * 3600000 + m * 60000
+    } else if text.ends_with("h") || text.ends_with("m") || text.ends_with("s") {
+        unit = if text.ends_with("h") { 3600000 } else if text.ends_with("m") { 60000 } else { 1000 }
+        last = text[0..text.len() - 1].trim()
+    }
+    let decimal = last.split(".")
+    let whole = if decimal.len() == 2 && decimal[0].is_empty() && parts.len() == 1 { 0 } else { length_number(decimal[0]) }
+    if decimal.len() > 2 || whole > 3600 || (parts.len() > 1 && whole > 59) { fail invalid }
+    let fraction: u64 = 0
+    if decimal.len() == 2 {
+        let tail = decimal[1]
+        if tail.is_empty() || tail.len() > 3 { fail invalid }
+        fraction = length_number(tail)
+        if fraction > 999 { fail invalid }
+        fraction *= if tail.len() == 1 { 100 } else if tail.len() == 2 { 10 } else { 1 }
+    }
+    let ms = offset + whole * unit + fraction * (unit / 1000)
+    if ms > STORY_LIMIT_MS { fail invalid }
+    ms
+}
+
+pub fn story_clock(ms: u64) -> str {
+    if ms == 0 { return "" }
+    let mins = ms / 60000
+    let left = if mins < 60 { "$mins" } else { "${mins / 60}:${pad2(mins % 60)}" }
+    let part = if ms % 1000 == 0 { "" } else { ".${pad3(ms % 1000)}" }
+    "$left:${pad2(ms / 1000 % 60)}$part"
+}
+
+/// All the arithmetic for an edit is in frames. Storing each duration rounded down in ms
+/// inverts the timeline's round up, including on a thirty minute edit with hundreds of shots.
+priv fn story_frames(ms: u64, fps: u64) -> u64 { (ms * fps + 999) / 1000 }
+
+/// Last frame boundary whose stored millisecond time fits a source or an inclusive maximum.
+priv fn story_frame_limit(ms: u64, fps: u64) -> u64 { ((ms + 1) * fps - 1) / 1000 }
+
+priv struct ShotLength {
+    low: u64,
+    frames: u64,
+    high: u64,
+    voices: Vec<u64> = [],
+    speech: u64 = 0,
+}
+
+priv fn shot_length(s: Shot, frames: u64, fps: u64, story: bool) -> ShotLength fails { CrimsonError } {
+    let film = s.kind == "gemini_veo"
+    let movie = film && story
+    let spoken = dialogue_ms(s.dialogue)
+    let low = std.num.min(frames, std.num.max(MIN_CLIP_FRAMES, (fps + 2) / 3))
+    let high = std.num.max(frames, fps * (if s.kind == "title_card" || is_film_title(s) { 6 } else { 12 }))
+    if film || is_world(s) {
+        low = std.num.max(fps * (if movie { 3 } else { 2 }), story_frames(spoken, fps))
+        high = if movie { std.num.max(10 * fps, low) } else { 8 * fps }
+        // A film entering through a world also needs two seconds before its own cut.
+        let lead = if film && s.transition == "through" { 2 * fps } else { 0 }
+        high = std.num.min(high, 15 * fps - lead)
+    }
+    if s.source_ms > 0 {
+        let room = s.source_ms - std.num.min(s.source_ms, s.trim_in_ms)
+        let available = story_frame_limit(std.num.min(room, STORY_LIMIT_MS), fps)
+        high = if s.kind == "media" { available } else { std.num.min(high, available) }
+    } else if !s.video_path.is_empty() || (s.kind == "media" && s.image_path.is_empty()) {
+        high = std.num.min(high, frames)
+    }
+    if high < low {
+        fail crimson_err("story_length", "“${s.name}” needs more footage. Split its dialogue across more shots or use a longer take.")
+    }
+    ShotLength { low, frames: std.num.clamp(frames, low, high), high }
+}
+
+/// Share the change in proportion to the room each shot has. Rounding a running total
+/// instead of each shot separately guarantees that the very last cut hits the requested frame.
+priv fn spread_length(mut shots: Vec<ShotLength>, first: u64, end: u64, goal: u64) {
+    let (low, now, high): (u64, u64, u64) = (0, 0, 0)
+    for i in first..end {
+        low += shots[i].low
+        now += shots[i].frames
+        high += shots[i].high
+    }
+    let target = std.num.clamp(goal, low, high)
+    if target == now { return }
+    let grow = target > now
+    let room = if grow { high - now } else { now - low }
+    let change = if grow { target - now } else { now - target }
+    let (seen, assigned): (u64, u64) = (0, 0)
+    for i in first..end {
+        let old = shots[i].frames
+        seen += if grow { shots[i].high - old } else { old - shots[i].low }
+        let next = (seen * change + room / 2) / room
+        let share = next - assigned
+        shots[i].frames = if grow { old + share } else { old - share }
+        assigned = next
+    }
+}
+
+/// A cut belongs to the shot starting there. Anchors inside a shot keep their relative
+/// position even when another shot hits its length limit.
+priv fn story_slot(cuts: Vec<u64>, at: u64) -> u64 {
+    let (lo, hi): (u64, u64) = (0, cuts.len() - 1)
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if cuts[mid] <= at { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+priv fn story_anchor(old: Vec<u64>, cuts: Vec<u64>, at: u64) -> u64 {
+    let i = story_slot(old, at)
+    let span = old[i + 1] - old[i]
+    let part = std.num.min(at, old[i + 1]) - old[i]
+    cuts[i] + (part * (cuts[i + 1] - cuts[i]) + span / 2) / span
+}
+
+priv fn speech_end(plan: Plan, shots: Vec<ShotLength>, first: u64) -> u64 {
+    let end = first + 1
+    while end < shots.len() && shots[end].voices.is_empty() && plan.shots[end].dialogue.is_empty() { end += 1 }
+    end
+}
+
+priv fn line_length(clip: AudioClip) -> u64 {
+    if clip.duration_ms > 0 { std.num.min(clip.duration_ms, STORY_LIMIT_MS + 1) } else { speech_ms(clip.prompt) }
+}
+
+/// Voiceover may bridge any number of silent shots, but must leave room for the next
+/// line or on-camera dialogue. Merged clips can contain several distinct lines.
+priv fn reserve_speech(plan: Plan, mut shots: Vec<ShotLength>, old: Vec<u64>, fps: u64) fails { CrimsonError } {
+    let lines: Vec<(u64, u64)> = []
+    for i in 0..plan.audio.len() {
+        if plan.audio[i].track == "voice" { lines.push((plan.audio[i].start_ms, i)) }
+    }
+    lines.sort_by(|a, b| a.0.cmp(b.0))
+    for (at, ix) in lines {
+        let i = story_slot(old, at)
+        shots[i].voices.push(ix)
+        shots[i].speech += line_length(plan.audio[ix])
+    }
+    for i in 0..shots.len() {
+        if shots[i].voices.is_empty() { continue }
+        let end = speech_end(plan, shots, i)
+        let need = story_frames(shots[i].speech, fps)
+        let (floor, room): (u64, u64) = (0, 0)
+        for j in i..end { floor += shots[j].low; room += shots[j].high }
+        if need > room || !plan.shots[i].dialogue.is_empty() {
+            fail crimson_err("story_length", "Shorten the voiceover at “${plan.shots[i].name}” or add more shots before the next line.")
+        }
+        if need <= floor { continue }
+        let original: Vec<u64> = []
+        for j in i..end { original.push(shots[j].frames) }
+        spread_length(mut shots, i, end, need)
+        for j in i..end {
+            shots[j].low = shots[j].frames
+            shots[j].frames = std.num.max(original[j - i], shots[j].low)
+        }
+    }
+}
+
+priv fn move_story_audio(mut plan: Plan, shots: Vec<ShotLength>, old: Vec<u64>, cuts: Vec<u64>) {
+    for i in 0..shots.len() {
+        if shots[i].voices.is_empty() { continue }
+        let end = cuts[speech_end(plan, shots, i)]
+        let (earliest, remaining) = (cuts[i], shots[i].speech)
+        for ix in shots[i].voices {
+            let want = story_anchor(old, cuts, plan.audio[ix].start_ms)
+            let start = std.num.clamp(want, earliest, end - remaining)
+            plan.audio[ix].start_ms = start
+            let ms = line_length(plan.audio[ix])
+            earliest = start + ms
+            remaining -= ms
+        }
+    }
+    for i in 0..plan.audio.len() {
+        if plan.audio[i].track == "voice" { continue }
+        let at = plan.audio[i].start_ms
+        let start = story_anchor(old, cuts, at)
+        plan.audio[i].start_ms = start
+        let duration = plan.audio[i].duration_ms
+        if duration > 0 {
+            let end = story_anchor(old, cuts, at + duration)
+            let available = plan.audio[i].source_ms
+            let trim = std.num.min(available, plan.audio[i].trim_in_ms)
+            plan.audio[i].duration_ms = if available > 0 { std.num.min(end - start, available - trim) } else { end - start }
+        }
+        if plan.audio[i].track != "music" { continue }
+        let (brief, cues) = cues_in(plan.audio[i].prompt)
+        if cues.is_empty() { continue }
+        for cue in cues {
+            if !brief.is_empty() { brief.push("\n") }
+            brief.push(cue_line(story_anchor(old, cuts, cue.ms), cue.text))
+        }
+        plan.audio[i].prompt = brief
+    }
+}
+
+priv fn move_story_credits(mut credits: Vec<std.json.Value>, old: Vec<u64>, cuts: Vec<u64>) {
+    for i in 0..credits.len() {
+        let at = ms_of(credits[i], "start_ms")
+        let duration = ms_of(credits[i], "duration_ms")
+        let start = story_anchor(old, cuts, at)
+        set_json_ms(mut credits[i], "start_ms", start)
+        if duration == 0 { continue }
+        let end = story_anchor(old, cuts, at + duration)
+        set_json_ms(mut credits[i], "duration_ms", end - start)
+        let keys = list_of(credits[i], "keyframes")
+        if keys.is_empty() { continue }
+        for key in mut keys {
+            let time = ms_of(key, "time")
+            set_json_ms(mut key, "time", story_anchor(old, cuts, at + time) - start)
+        }
+        set_json(mut credits[i], "keyframes", json_list(keys))
+    }
+}
+
+/// A target alone asks for the nearest frame. A range allows the closest feasible
+/// edit inside it. Validate the entire edit before changing anything in the plan.
+pub fn fit_story_length(mut plan: Plan, length: StoryLength, fps: u64) fails { CrimsonError } {
+    if length == (StoryLength {}) { return }
+    check_story_length(length)?
+    if plan.shots.is_empty() { fail crimson_err("story_length", "Add shots before setting a storyboard length.") }
+    let rate = if fps == 0 || fps > 240 { 30 } else { fps }
+    let story = !plan.cast.is_empty() || plan.shots.any(|s| !s.dialogue.is_empty())
+    let old: Vec<u64> = [0]
+    let shots: Vec<ShotLength> = []
+    let total: u64 = 0
+    for s in plan.shots {
+        if s.duration_ms > STORY_LIMIT_MS { fail crimson_err("story_length", "Shorten “${s.name}” to at most one hour.") }
+        let frames = story_frames(if s.duration_ms == 0 { 1000 } else { s.duration_ms }, rate)
+        total += frames
+        old.push(frames_to_ms(total, rate))
+        shots.push(shot_length(s, frames, rate, story)?)
+    }
+    reserve_speech(plan, mut shots, old, rate)?
+    let (low, high): (u64, u64) = (0, 0)
+    for shot in shots { low += shot.low; high += shot.high }
+    let goal = story_goal(length, frames_to_ms(total, rate))
+    let want = std.num.max(1u64, ms_to_nearest_frame(goal, rate))
+    let exact = length.target_ms > 0 && length.min_ms == 0 && length.max_ms == 0
+    let least = if exact { want } else { story_frames(length.min_ms, rate) }
+    let max_ms = if length.max_ms > 0 { length.max_ms } else { STORY_LIMIT_MS }
+    let most = if exact { want } else { story_frame_limit(max_ms, rate) }
+    if least > most { fail crimson_err("story_length", "Widen the length range to include a whole frame at $rate fps.") }
+    if least > high {
+        fail crimson_err("story_length", "These shots can fill ${story_clock(frames_to_ms(high, rate))}. Add more shots or choose a shorter length.")
+    }
+    if most < low {
+        fail crimson_err("story_length", "These shots and spoken lines need at least ${story_clock(frames_to_ms(low, rate))}. Choose fewer shots, shorter lines or a longer length.")
+    }
+    let target = std.num.clamp(want, std.num.max(least, low), std.num.min(most, high))
+    let n = shots.len()
+    spread_length(mut shots, 0, n, target)
+    let cuts: Vec<u64> = [0]
+    let cursor: u64 = 0
+    for i in 0..n {
+        cursor += shots[i].frames
+        cuts.push(frames_to_ms(cursor, rate))
+        let ms = frames_to_ms(shots[i].frames, rate)
+        plan.shots[i].duration_ms = ms
+        plan.shots[i].transition_ms = std.num.min(plan.shots[i].transition_ms, ms)
+    }
+    move_story_audio(mut plan, shots, old, cuts)
+    move_story_credits(mut plan.credits, old, cuts)
+    if plan.note.starts_with("The video should be ") { plan.note = "" }
+    if length.target_ms > 0 && target != want {
+        let message = "The closest length within your range for these shots is ${story_clock(cuts[n])}."
+        plan.note = if plan.note.is_empty() { message } else { "${plan.note} $message" }
+    }
+}
+
+test "story length: clocks, units and decimal seconds round trip" {
+    assert story_time("")? == 0 && story_time(" AUTO ")? == 0 && story_clock(0) == ""
+    assert story_time("180")? == 180000 && story_time("3m")? == 180000
+    assert story_time("90s")? == 90000 && story_time("1.5m")? == 90000
+    assert story_time("1h")? == STORY_LIMIT_MS && story_time("0:30:00")? == 1800000
+    assert story_time("90.5")? == 90500 && story_time(" 5:00 ")? == 300000 && story_time(".5s")? == 500
+    assert story_clock(300000) == "5:00" && story_clock(STORY_LIMIT_MS) == "1:00:00"
+    for ms in [1u64, 50u64, 300u64, 3599999u64, STORY_LIMIT_MS] { assert story_time(story_clock(ms))? == ms }
+    for bad in ["-1", "1:60", "1:60:00", "1:00:01", "1:2:3:4", "5::02", "2:", "3m3", "1h5s", "0.0001", "3.", "2e3", "NaN", "9999999999999999999999999999999"] {
+        assert (try story_time(bad)).is_err()
+    }
+}
+
+test "story length: range validation and goal selection" {
+    let range = StoryLength { min_ms: 180000, max_ms: 300000 }
+    check_story_length(range)?
+    assert (std.json.decode<StoryLength>(std.json.encode(range)) ?? StoryLength {}) == range
+    assert (std.json.decode<StoryLength>("{}") ?? range) == (StoryLength {})
+    assert story_goal(range, 60000) == 180000 && story_goal(range, 400000) == 300000
+    assert story_goal(range, 250000) == 250000
+    assert story_goal(StoryLength { target_ms: 200000, ..range }, 60000) == 200000
+    assert (try check_story_length(StoryLength { min_ms: 2, max_ms: 1 })).is_err()
+    assert (try check_story_length(StoryLength { target_ms: 179000, ..range })).is_err()
+    assert (try check_story_length(StoryLength { max_ms: STORY_LIMIT_MS + 1 })).is_err()
+}
+
+test "story length: hundreds of cuts still land exactly at three, five and thirty minutes" {
+    let cases: Vec<(u64, u64, u64)> = [(37, 180000, 24), (61, 300000, 30), (367, 1800000, 60), (721, STORY_LIMIT_MS, 25)]
+    for (n, goal, fps) in cases {
+        let plan = Plan {}
+        for i in 0..n {
+            plan.shots.push(Shot { id: "s$i", name: "Scene $i", kind: if i % 2 == 0 { "gemini_veo" } else { "title_card" }, duration_ms: 2500 + i % 5 * 250 })
+        }
+        fit_story_length(mut plan, StoryLength { target_ms: goal }, fps)?
+        let tl = compute_timeline(Project { id: "test", name: "Long film", format: Format { fps }, shots: plan.shots.clone() })
+        assert tl.total_frames == goal / 1000 * fps && tl.total_ms == goal && tl.shots.len() == n
+        assert plan.shots.all(|s| s.duration_ms <= (if s.kind == "gemini_veo" { 8000 } else { 6000 }))
+    }
+}
+
+test "story length: optional bounds hold, shrink or extend and impossible ranges leave the plan intact" {
+    let plan = Plan { shots: [Shot { id: "1", name: "A", duration_ms: 3000 }, Shot { id: "2", name: "B", duration_ms: 3000 }] }
+    let original = std.json.encode(plan)
+    fit_story_length(mut plan, StoryLength {}, 0)?
+    fit_story_length(mut plan, StoryLength { min_ms: 5000, max_ms: 7000 }, 24)?
+    assert std.json.encode(plan) == original
+    fit_story_length(mut plan, StoryLength { min_ms: 8000 }, 24)?
+    assert plan.shots[0].duration_ms == 4000 && plan.shots[1].duration_ms == 4000
+    fit_story_length(mut plan, StoryLength { max_ms: 4000 }, 24)?
+    assert plan.shots[0].duration_ms == 2000 && plan.shots[1].duration_ms == 2000
+    fit_story_length(mut plan, StoryLength { target_ms: 18000, min_ms: 6000, max_ms: 20000 }, 24)?
+    assert plan.shots[0].duration_ms == 6000 && plan.shots[1].duration_ms == 6000 && !plan.note.is_empty()
+    let saved = std.json.encode(plan)
+    assert (try fit_story_length(mut plan, StoryLength { min_ms: 13000 }, 24)).is_err()
+    assert (try fit_story_length(mut plan, StoryLength { max_ms: 1 }, 24)).is_err()
+    assert (try fit_story_length(mut plan, StoryLength { target_ms: 1800000 }, 24)).is_err()
+    assert std.json.encode(plan) == saved
+}
+
+test "story length: real footage and world shots cannot be stretched" {
+    let film = Shot { id: "film", name: "Film", kind: "gemini_veo", duration_ms: 4000 }
+    let world = Shot { id: "world", name: "Globe", kind: "baku_3d", template: "world" }
+    let plan = Plan { shots: [world, film] }
+    assert (try fit_story_length(mut plan, StoryLength { target_ms: 17000 }, 24)).is_err()
+    assert (try fit_story_length(mut plan, StoryLength { max_ms: 3900 }, 24)).is_err()
+    fit_story_length(mut plan, StoryLength { target_ms: 16000 }, 24)?
+    assert plan.shots[0].duration_ms == 8000 && plan.shots[1].duration_ms == 8000
+    plan.shots = [Shot { id: "a", name: "Source", kind: "media", trim_in_ms: 1000, source_ms: 3000 }]
+    assert (try fit_story_length(mut plan, StoryLength { target_ms: 3000 }, 30)).is_err()
+    fit_story_length(mut plan, StoryLength { target_ms: 2000 }, 30)?
+    assert plan.shots[0].duration_ms == 2000 && plan.shots[0].trim_in_ms == 1000
+    plan.shots[0].source_ms = 181000
+    fit_story_length(mut plan, StoryLength { target_ms: 180000 }, 30)?
+    assert plan.shots[0].duration_ms == 180000
+}
+
+test "story length: a fractional bound never rounds through a source or requested limit" {
+    let plan = Plan { shots: [Shot { id: "a", name: "Take", kind: "media", duration_ms: 5000, source_ms: 4999 }] }
+    fit_story_length(mut plan, StoryLength { max_ms: 5000 }, 30)?
+    assert plan.shots[0].duration_ms == frames_to_ms(149, 30)
+    fit_story_length(mut plan, StoryLength { max_ms: 1999 }, 30)?
+    assert plan.shots[0].duration_ms == frames_to_ms(59, 30)
+    fit_story_length(mut plan, StoryLength { min_ms: 2001 }, 30)?
+    assert plan.shots[0].duration_ms == frames_to_ms(61, 30)
+    assert (try fit_story_length(mut plan, StoryLength { min_ms: 2001, max_ms: 2003 }, 30)).is_err()
+}
+
+test "story length: narration can bridge shots but must finish before film dialogue" {
+    let plan = Plan {
+        shots: [Shot { id: "a", name: "One" }, Shot { id: "b", name: "Two" },
+            Shot { id: "c", name: "Talk", kind: "gemini_veo", dialogue: "Lee: Good morning" }],
+        audio: [AudioClip { id: "voice", track: "voice", start_ms: 250, prompt: "Here are the ten words that we want to say" }],
+    }
+    assert (try fit_story_length(mut plan, StoryLength { target_ms: 6800 }, 30)).is_err()
+    fit_story_length(mut plan, StoryLength { target_ms: 7000 }, 30)?
+    assert plan.audio[0].start_ms == 0 && plan.shots[2].duration_ms == 3000
+    assert plan.shots[0].duration_ms + plan.shots[1].duration_ms == 4000
+    plan.audio = []
+    plan.shots = [Shot { id: "c", name: "Talk", kind: "gemini_veo", dialogue: std.text.repeat("word ", 25) }]
+    assert (try fit_story_length(mut plan, StoryLength { max_ms: 10000 }, 30)).is_err()
+    fit_story_length(mut plan, StoryLength { target_ms: 11000 }, 30)?
+    assert plan.shots[0].duration_ms == 11000
+    plan.shots[0].dialogue = std.text.repeat("word ", 36)
+    assert (try fit_story_length(mut plan, StoryLength { target_ms: 15000 }, 30)).is_err()
+    plan.shots[0].dialogue = std.text.repeat("word ", 32)
+    plan.shots[0].transition = "through"
+    assert (try fit_story_length(mut plan, StoryLength { target_ms: 13800 }, 30)).is_err()
+}
+
+test "story length: merged shots keep multiple spoken lines in order and intact" {
+    let plan = Plan {
+        shots: [Shot { id: "merged", name: "Quiet introduction", duration_ms: 5000 }],
+        audio: [
+            AudioClip { id: "second", track: "voice", start_ms: 3000, duration_ms: 1200 },
+            AudioClip { id: "first", track: "voice", start_ms: 250, duration_ms: 800 },
+        ],
+    }
+    fit_story_length(mut plan, StoryLength { target_ms: 2000 }, 24)?
+    assert plan.audio[1].start_ms == 0 && plan.audio[1].duration_ms == 800
+    assert plan.audio[0].start_ms == 800 && plan.audio[0].duration_ms == 1200
+    assert (try fit_story_length(mut plan, StoryLength { target_ms: 1900 }, 24)).is_err()
+}
+
+test "story length: cues, voices and credit fades follow local shot timing" {
+    let plan = Plan {
+        shots: [Shot { id: "fixed", name: "Take", kind: "media", duration_ms: 4000, source_ms: 4000 }, Shot { id: "card", name: "Credits" }],
+        audio: [
+            AudioClip { id: "voice", track: "voice", start_ms: 4500, prompt: "Hello." },
+            AudioClip { id: "music", prompt: "Orchestral\n0:04 Drop\n0:05.500 Final hit", duration_ms: 7000 },
+            AudioClip { id: "sfx", track: "effect", start_ms: 5500, duration_ms: 250 },
+        ],
+        credits: credit_layers("Director\nRosa", 2, 4000, 3000),
+    }
+    fit_story_length(mut plan, StoryLength { target_ms: 10000 }, 30)?
+    assert plan.shots[0].duration_ms == 4000 && plan.shots[1].duration_ms == 6000
+    assert plan.audio[0].start_ms == 5000 && plan.audio[0].duration_ms == 0
+    assert plan.audio[1].duration_ms == 10000 && plan.audio[1].prompt == "Orchestral\n0:04 Drop\n0:07 Final hit"
+    assert plan.audio[2].start_ms == 7000 && plan.audio[2].duration_ms == 500
+    assert ms_of(plan.credits[0], "start_ms") == 4750 && ms_of(plan.credits[0], "duration_ms") == 4500
+    let keys = list_of(plan.credits[0], "keyframes")
+    assert ms_of(keys[1], "time") == 1200 && ms_of(keys[3], "time") == 4500
+}

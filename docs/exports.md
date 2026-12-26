@@ -12,6 +12,16 @@ Choose **Canvas** to change the project's working size or frame rate. **Export**
 
 For several versions, add each configuration to the batch. You can render up to 12 versions of one cut. Save a preset to reuse a configuration. The project keeps its exports in `exports/`. **Copy to folder…** in the desktop app creates a new folder for the last batch and any available subtitle and timeline files, keeping earlier copies intact.
 
+## Check the export
+
+When a movie finishes, open **Export** and look under the last export. Select a time to seek to that point in the edit. Crimson checks each movie in a batch. A check runs locally, and an unavailable decoder or a failed check leaves the saved movie intact. A PNG sequence skips these checks.
+
+- A **freeze** marks at least 0.75 seconds with little picture change. A still title or a pause at the end of a shot can be intentional.
+- A **flash** marks repeated alternating jumps in the overall picture brightness. Local changes in just one area can be missed. Use a dedicated accessibility review if you need one.
+- An **audio peak** marks a short interval near full scale. Listen to that section for distortion.
+
+Review covers up to one hour of each movie and lists up to 12 intervals per category. The summary reports any omissions. You can run the same check independently with `crimson review movie.mp4 --json`.
+
 ## Sizing and color
 
 - The `4k` shortcut sets the short edge to 2160 pixels, preserving the aspect ratio. Specify `3840x2160` to force that exact size. Use even dimensions from 64 through 8192 and at most 35,389,440 pixels per frame. H.264 is limited to 4096 per side and 9,437,184 pixels. Actual hardware limits vary.

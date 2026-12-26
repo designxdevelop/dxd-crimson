@@ -312,16 +312,15 @@ static void preview(Reader *r, const J *request, const J *clip, Buf *b) {
 static Lock *preview_lock;
 static void preview_ready(void) { preview_lock = lock_new(); }
 /// A clip as the panels and the timeline describe it, from the project's own words. See CrimsonClip in crimson_render.m.
-uint64_t crimson_av_preview(const uint8_t *json, size_t n, uint8_t *dst, size_t cap) {
+uint64_t panel_preview(Reader **reader, const uint8_t *json, size_t n, uint8_t *dst, size_t cap) {
     static atomic_int state;
-    static Reader *reader; // stays open between neighbouring pictures
     Doc d;
     Buf b = { 0 };
     if (doc_read(&d, json, n)) {
         once(&state, preview_ready);
         lock(preview_lock);
-        if (!reader) reader = reader_new(0);
-        preview(reader, get(d.root, "request"), get(d.root, "clip"), &b);
+        if (!*reader) *reader = reader_new(0);
+        preview(*reader, get(d.root, "request"), get(d.root, "clip"), &b);
         unlock(preview_lock);
         doc_free(&d);
     } else refuse(&b, "Preview failed.");
@@ -329,4 +328,8 @@ uint64_t crimson_av_preview(const uint8_t *json, size_t n, uint8_t *dst, size_t 
     uint64_t sent = reply(b.p, b.n, dst, cap);
     free(b.p);
     return sent;
+}
+uint64_t crimson_av_preview(const uint8_t *json, size_t n, uint8_t *dst, size_t cap) {
+    static Reader *reader;
+    return panel_preview(&reader, json, n, dst, cap);
 }

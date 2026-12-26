@@ -59,6 +59,7 @@ priv struct ShotInputReq {
     pub headline: str = "",
     pub subheadline: str = "",
     pub template: str = "product_turntable",
+    pub bloodshot: Option<BloodshotSettings> = .None,
     pub script_path: str = "",
     pub blend_path: str = "",
     pub image_path: str = "",
@@ -81,6 +82,7 @@ priv struct PlanReq {
     pub via: str = "gemini",
     /// 0 lets the planner decide.
     pub shot_count: u64 = 0,
+    pub story_length: Option<StoryLength> = .None,
 }
 
 @derive(std.Json)
@@ -264,7 +266,7 @@ priv fn err_resp(err: CrimsonError) -> http.Response {
         409u16
     } else if err.code == "forbidden_script_path" || err.code == "forbidden_image_path" || err.code == "forbidden_bucket" {
         403u16
-    } else if err.code.starts_with("invalid_") || err.code.starts_with("bad_") || err.code.starts_with("empty_") || err.code.starts_with("unsupported_") {
+    } else if err.code == "story_length" || err.code == "shot_count" || err.code.starts_with("invalid_") || err.code.starts_with("bad_") || err.code.starts_with("empty_") || err.code.starts_with("unsupported_") {
         400u16
     } else {
         500u16
@@ -450,6 +452,7 @@ priv layer StudioExchange(work_root: str, repo_root: str, port: u16): http.Excha
                     headline: inp.headline,
                     subheadline: inp.subheadline,
                     template: inp.template,
+                    bloodshot: inp.bloodshot,
                     script_path: inp.script_path,
                     blend_path: inp.blend_path,
                     image_path: inp.image_path,
@@ -498,6 +501,7 @@ priv layer StudioExchange(work_root: str, repo_root: str, port: u16): http.Excha
                                 updated.headline = inp.headline
                                 updated.subheadline = inp.subheadline
                                 updated.template = inp.template
+                                if inp.bloodshot is .Some(settings) { updated.bloodshot = .Some(settings.clone()) }
                                 updated.script_path = inp.script_path
                                 updated.blend_path = inp.blend_path
                                 updated.image_path = inp.image_path
@@ -556,22 +560,35 @@ priv layer StudioExchange(work_root: str, repo_root: str, port: u16): http.Excha
                 let pr = parse_json_or_default<PlanReq>(txt, PlanReq {})?
                 let p = load_project(work_root, pid)?
                 let brief = if pr.brief.is_empty() { p.brief.clone() } else { pr.brief.clone() }
+                if pr.story_length is .Some(length) { p.story_length = length }
+                check_story_request(p.story_length, pr.shot_count)?
                 p.style = style_named(pr.style ?? p.style)
                 if pr.via == "opencode" {
                     p = save_project(work_root, move p)?
                     let size = if pr.shot_count == 0 { "" } else { "${pr.shot_count}-shot " }
-                    let dir_prompt = "Plan a ${size}storyboard for this project based on the brief: ${brief}. ${if p.style.is_empty() { "The brief decides its style. If it says nothing about that, make it ${any_style()}" } else { "Its style: ${p.style}" }}. Update project.json shots directly using crimson MCP tools or editing the project file."
+                    let dir_prompt = "Plan a ${size}storyboard for this project based on the brief: ${brief}. ${if p.style.is_empty() { "The brief decides its style. If it says nothing about that, make it ${any_style()}" } else { "Its style: ${p.style}" }}. ${story_guidance(p.story_length)}Update project.json shots directly using crimson MCP tools or editing the project file."
                     let oc = opencode_direct_project(work_root, repo_root, p, dir_prompt, p.provider.opencode_model)?
                     let reloaded = load_project(work_root, pid)?
                     if oc.ok && p.style == "calm" && reloaded.shots != p.shots {
                         reloaded.shots = calm_shots(reloaded.shots, reloaded.format.fps)
                         reloaded = save_project(work_root, move reloaded)?
                     }
+                    if oc.ok && p.story_length != (StoryLength {}) && reloaded.shots != p.shots {
+                        let timed = Plan { shots: reloaded.shots.clone(), audio: reloaded.audio_clips.clone(), credits: reloaded.layers.clone() }
+                        fit_story_length(mut timed, p.story_length, reloaded.format.fps)?
+                        reloaded.story_length = p.story_length
+                        reloaded.shots = timed.shots
+                        reloaded.audio_clips = timed.audio
+                        reloaded.layers = timed.credits
+                        reloaded = save_project(work_root, move reloaded)?
+                    }
                     let tl = compute_timeline(reloaded)
                     PlanResp { ok: oc.ok, project: move reloaded, timeline: move tl, log: "${oc.log}\n${oc.output}" }
                 } else {
                     let (plan, msg) = if pr.via == "template" {
-                        (Plan { shots: default_starter_shots(p, brief) }, "This is the starter storyboard.")
+                        let outline = story_outline(p, brief, pr.shot_count)?
+                        let message = if outline.note.is_empty() { "This is the starter storyboard." } else { outline.note.clone() }
+                        (move outline, message)
                     } else {
                         plan_storyboard(work_root, repo_root, p, brief, pr.shot_count)?
                     }

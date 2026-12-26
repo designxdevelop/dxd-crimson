@@ -1,8 +1,10 @@
 'use strict';
 
 const DEFAULT_MODEL = ''; // Use the project's Director route unless a one-time CLI model is supplied.
-const KIND_CODE = { website: 'WEBSITE', gemini_image: 'IMAGE', gemini_veo: 'VIDEO', baku_3d: 'BAKU', blender_3d: 'BLENDER', title_card: 'TITLE', media: 'MEDIA' };
+const KIND_CODE = { website: 'WEBSITE', gemini_image: 'IMAGE', gemini_veo: 'VIDEO', bloodshot_3d: 'BLOODSHOT', baku_3d: 'BAKU', blender_3d: 'BLENDER', title_card: 'TITLE', media: 'MEDIA' };
+const PRODUCT_DEFAULTS = { shape: 'monolith', orbit: 54, light: 100, roughness: 22, samples: 8 };
 const TEMPLATES = {
+  bloodshot_3d: ['product_turntable', 'title_monolith', 'device_showcase'],
   baku_3d: ['world', 'product_turntable', 'title_monolith', 'device_showcase', 'gold', 'molten', 'fog'],
   blender_3d: ['product_hero', 'title_card', 'image_card_3d'],
   title_card: ['title_card', 'title_accent', ...['soft', 'slam', 'stack', 'rows', 'quote'].flatMap((look) => [look, `${look}_accent`])],
@@ -330,8 +332,11 @@ function paintInspector() {
   const form = $('shot-form');
   form.elements.template.replaceChildren(...(TEMPLATES[shot.kind] || []).map((t) => new Option(t.replaceAll('_', ' '), t)));
   form.elements.cast.placeholder = (store.project.cast || []).map((m) => m.name).join(', ') || 'This video has no cast';
-  fill(form, (name) => (Array.isArray(shot[name]) ? shot[name].join(', ') : shot[name]));
+  const product = { ...PRODUCT_DEFAULTS, ...shot.bloodshot };
+  fill(form, (name) => name.startsWith('bloodshot.') ? product[name.slice(10)] : (Array.isArray(shot[name]) ? shot[name].join(', ') : shot[name]));
   for (const el of form.querySelectorAll('[data-for]')) el.hidden = !el.dataset.for.split(' ').includes(shot.kind);
+  $('product-settings').disabled = shot.kind !== 'bloodshot_3d';
+  $('product-shape').hidden = shot.template !== 'product_turntable';
   if (shot.kind === 'gemini_veo') paintFirstFrame(shot);
   const [state, label] = shotState(shot);
   $('inspector-id').textContent = shot.id;
@@ -533,6 +538,7 @@ function openProject(res) {
   $('director-form').reset();
   $('director-form').elements.model.setCustomValidity('');
   $('plan-form').elements.via.value = 'provider';
+  $('plan-form').elements.shot_count.value = '0';
   $('transcript').replaceChildren(h('p', { className: 'dim' }, 'Ask for changes to pacing, copy, or shots. The Director works on the open project.'));
   if (store.tab !== 'console') store.tab = 'shot';
   paint();
@@ -770,6 +776,26 @@ async function panelMessage(event) {
   // render or a change in another panel stays on disk.
   if (store.busy) return;
   if (p.kind === 'output' && msg.type === 'resolve') { closePanel(); $('dlg-resolve').showModal(); return; }
+  if (p.kind === 'output' && msg.type === 'reviewAt') {
+    if (msg.project_id !== p.pid || !Number.isSafeInteger(msg.at_ms) || msg.at_ms < 0) return;
+    const report = p.payload.project.exports?.reviews?.find(r =>
+      (!msg.report || r.name === msg.report) && r.notes.some(n => n.at_ms === msg.at_ms));
+    if (!report) return;
+    // Two deliveries can have a note at the same time. Match the saved report
+    // to its own video, even if the last thing previewed was a PNG sequence.
+    const index = exportPaths().findIndex(path => isVideo(path) && mediaUrl(p.pid, path) && path.split(/[\\/]/).at(-1) === report.name);
+    if (index < 0) { panelError(p, 'This movie is unavailable. Export the project again to review it.'); return; }
+    store.batchIndex = index;
+    closePanel();
+    $('tab-master').click();
+    const video = $('stage').querySelector('video');
+    if (video) {
+      const seek = () => { if (video.isConnected) video.currentTime = msg.at_ms / 1000; };
+      if (video.readyState) seek();
+      else video.addEventListener('loadedmetadata', seek, { once: true });
+    }
+    return;
+  }
   if (p.kind === 'output' && ['last', 'sheet'].includes(msg.type)) {
     closePanel();
     $(msg.type === 'last' ? 'tab-master' : 'tab-sheet').click();
@@ -883,6 +909,81 @@ const syncResolve = (body) => job('Sync Resolve', async (pid) => {
   }
 });
 
+// As in story_length.blood, zero leaves a constraint to the planner.
+function storyTime(value) {
+  const text = value.trim().toLowerCase();
+  if (!text || text === 'auto') return 0;
+  const unit = /^(\d+(?:\.\d{1,3})?)\s*([hms]?)$/.exec(text);
+  let seconds;
+  if (unit) seconds = Number(unit[1]) * (unit[2] === 'h' ? 3600 : unit[2] === 'm' ? 60 : 1);
+  else if (/^\d+:(?:[0-5]\d:)?[0-5]\d(?:\.\d{1,3})?$/.test(text)) {
+    seconds = text.split(':').reduce((n, part) => n * 60 + Number(part), 0);
+  } else return NaN;
+  const ms = Math.round(seconds * 1000);
+  return ms === 0 || (ms >= 1000 && ms <= 3600000) ? ms : NaN;
+}
+
+function storyClock(ms) {
+  if (!ms) return '';
+  const minutes = Math.floor(ms / 60000);
+  const two = n => String(n).padStart(2, '0');
+  const left = minutes < 60 ? minutes : Math.floor(minutes / 60) + ':' + two(minutes % 60);
+  return left + ':' + two(Math.floor(ms / 1000) % 60) + (ms % 1000 ? '.' + String(ms % 1000).padStart(3, '0') : '');
+}
+
+const storyFields = { min_ms: 'story-min', target_ms: 'story-target', max_ms: 'story-max' };
+function showLength(length = {}) {
+  for (const [key, id] of Object.entries(storyFields)) $(id).value = storyClock(length?.[key]);
+  readLength();
+}
+
+function readLength(report = false, savingOnly = false) {
+  const { via, shot_count } = $('plan-form').elements;
+  const error = $('plan-error'), hint = $('plan-hint');
+  error.hidden = true;
+  for (const input of $('plan-form').querySelectorAll('[aria-invalid]')) input.removeAttribute('aria-invalid');
+  const length = {};
+  for (const [key, id] of Object.entries(storyFields)) length[key] = storyTime($(id).value);
+  const { min_ms, target_ms, max_ms } = length;
+  const auto = Object.values(length).every(n => n === 0);
+  const presets = [...$('duration-presets').children];
+  const match = target_ms && presets.find(button => Number(button.dataset.ms) === target_ms);
+  const preset = auto ? '0' : match ? match.dataset.ms : 'custom';
+  for (const button of presets) button.setAttribute('aria-pressed', String(button.dataset.ms === preset));
+
+  // Match story_parts and check_story_request. A maximum alone is just a ceiling.
+  const goal = target_ms || min_ms || 0;
+  const sections = Math.max(1, Math.ceil(goal / 120000));
+  const offline = via.value === 'template';
+  hint.classList.toggle('warn', !offline && sections > 1);
+  hint.textContent = (offline ? 'The free template creates a timed outline offline. ' :
+    sections > 1 ? 'This plan uses ' + sections + ' requests. Provider charges may apply. ' : '') +
+    'Aim for at least 5 seconds per shot.';
+
+  function invalid(input, message) {
+    if (report) {
+      error.textContent = message;
+      error.hidden = false;
+      input.setAttribute('aria-invalid', 'true');
+      input.focus();
+    }
+    return null;
+  }
+  for (const [key, id] of Object.entries(storyFields)) {
+    if (!Number.isFinite(length[key])) return invalid($(id), 'Use a duration from 1 second to 1 hour, or leave it blank.');
+  }
+  if (max_ms && min_ms > max_ms) return invalid($('story-max'), 'Maximum must be at least as long as minimum.');
+  if (target_ms && (target_ms < min_ms || (max_ms && target_ms > max_ms))) {
+    return invalid($('story-target'), 'Choose a target within the duration range.');
+  }
+  const low = Math.max(sections, Math.ceil(goal / 12000)), high = Math.max(80, sections * 60);
+  const count = shot_count.valueAsNumber;
+  if (!savingOnly && count && (count < low || count > high)) {
+    return invalid(shot_count, 'Choose between ' + low + ' and ' + high + ' shots for this duration, or enter 0 for Auto.');
+  }
+  return length;
+}
+
 const plan = (body) => job('AI Plan', async (pid) => {
   if (body.via === 'template') await flush(pid);
   else await beforeGeneration(pid);
@@ -986,12 +1087,13 @@ async function loadHealth() {
   const pill = (label, state, title) => h('li', { className: `pill ${state}`, title }, label);
   try {
     const { tools = {}, providers = [] } = await api('GET', '/api/health');
-    const names = { chrome: 'Google Chrome', opencode: 'OpenCode', baku: 'Baku', blender: 'Blender', resolve: 'Resolve', ffmpeg: 'FFmpeg' };
+    const names = { chrome: 'Google Chrome', opencode: 'OpenCode', bloodshot: 'Bloodshot', baku: 'Baku', blender: 'Blender', resolve: 'Resolve', ffmpeg: 'FFmpeg' };
     $('doctor').replaceChildren(
       ...Object.entries(names).map(([id, label]) => {
         const t = tools[id] || {};
         return pill(t.available ? label : `${label} missing`, t.available ? 'ok' : 'warn', [t.detail, t.path].filter(Boolean).join('\n') || 'Not found');
       }));
+    $('bloodshot-missing').hidden = Boolean(tools.bloodshot?.available);
     store.providers = providers;
     store.opencodeReady = Boolean(tools.opencode?.available);
     paintProvider();
@@ -1010,7 +1112,9 @@ function onShotInput({ target }) {
   if (!target.name || !store.shotId) return;
   if (target.type === 'number' && !target.validity.valid) return; // keep the last valid number
   const draft = (store.shotDrafts[store.shotId] ??= {});
-  draft[target.name] = value(target);
+  if (target.name.startsWith('bloodshot.')) {
+    draft.bloodshot = { ...PRODUCT_DEFAULTS, ...viewShot(store.shotId).bloodshot, [target.name.slice(10)]: value(target) };
+  } else draft[target.name] = value(target);
   if (target.name === 'kind') {
     const allowed = TEMPLATES[draft.kind];
     if (allowed && !allowed.includes(viewShot(store.shotId).template)) draft.template = allowed[0];
@@ -1039,7 +1143,33 @@ function wire() {
   $('btn-plan').onclick = () => {
     $('plan-form').elements.brief.value = store.projectDraft.brief ?? store.project.brief ?? '';
     $('plan-form').elements.style.value = store.project.style || '';
+    showLength(store.projectDraft.story_length ?? store.project.story_length);
     $('dlg-plan').showModal();
+  };
+  $('duration-presets').onclick = ({ target }) => {
+    const preset = target.dataset.ms;
+    if (!preset) return;
+    if (preset === '0') { showLength(); return; }
+    if (preset === 'custom') {
+      for (const button of $('duration-presets').children) button.setAttribute('aria-pressed', String(button === target));
+      $('story-target').focus();
+      $('story-target').select();
+    } else {
+      $('story-target').value = storyClock(Number(preset));
+      readLength();
+    }
+  };
+  $('plan-form').oninput = () => readLength();
+  $('save-duration').onclick = async () => {
+    const length = readLength(true, true);
+    if (!length) return;
+    store.projectDraft.story_length = length;
+    if (await job('Save duration', flush)) {
+      $('plan-hint').textContent = 'Duration saved. ' + $('plan-hint').textContent;
+    } else {
+      $('plan-error').textContent = $('status-text').textContent;
+      $('plan-error').hidden = false;
+    }
   };
   $('btn-render-all').onclick = renderAll;
   wirePanels();
@@ -1091,7 +1221,13 @@ function wire() {
     note.hidden = made;
     if (made) { form.reset(); $('dlg-new').close(); } else note.textContent = $('status-text').textContent;
   };
-  $('plan-form').onsubmit = (e) => { e.preventDefault(); $('dlg-plan').close(); plan(formBody(e.target)); };
+  $('plan-form').onsubmit = (e) => {
+    e.preventDefault();
+    const story_length = readLength(true);
+    if (!story_length) return;
+    $('dlg-plan').close();
+    plan({ ...formBody(e.target), story_length });
+  };
   $('resolve-form').onsubmit = (e) => {
     e.preventDefault();
     $('dlg-resolve').close();

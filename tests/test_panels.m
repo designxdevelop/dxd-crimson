@@ -18,7 +18,7 @@ static void later(double seconds, dispatch_block_t block) {
 }
 
 static void runPanel(NSString *kind, NSString *script, void (^verify)(NSDictionary *)) {
-    NSDictionary *data = @{@"kind":kind, @"project":project, @"selectedId":@"shot", @"headMS":@600,
+    NSDictionary *data = @{@"kind":kind, @"project":project, @"selectedId":@"shot", @"currentTakeId":@"first", @"headMS":@600,
                            @"repo_root":root, @"assets":NSTemporaryDirectory(), @"native":@YES,
                            @"timeline":@{@"total_frames":@180, @"total_ms":@6000},
                            @"providers":@[@{@"id":@"zen",@"status":@"ready"}],
@@ -35,7 +35,7 @@ static void runPanel(NSString *kind, NSString *script, void (^verify)(NSDictiona
     WKWebView *web = activePanel.web;
     check(web != nil, @"Opening sheet");
     web.configuration.preferences.inactiveSchedulingPolicy = WKInactiveSchedulingPolicyNone;
-    if ([kind isEqual:@"motion"]) {
+    if ([kind isEqual:@"motion"] || [kind isEqual:@"compare"]) {
         // A locked Mac hides the test window. WebKit then stops scheduling
         // animation frames, including the first compositor request. Drive the
         // same callback on the test clock only while the page is hidden.
@@ -46,6 +46,9 @@ static void runPanel(NSString *kind, NSString *script, void (^verify)(NSDictiona
     }
     NSString *condition = [kind isEqual:@"motion"] ? @"document.getElementById('preview')?.naturalWidth > 0" :
         @"document.getElementById('project')?.textContent === 'Product walkthrough'";
+    if ([kind isEqual:@"compare"]) {
+        condition = @"document.querySelectorAll('#images img').length === 2 && !document.querySelector('#useB').disabled";
+    }
     if ([kind isEqual:@"providers"]) {
         NSUInteger count = [catalog[@"models"] count];
         for (NSString *key in @[@"images", @"videos", @"voices", @"captions"]) count -= [catalog[key] count];
@@ -81,6 +84,19 @@ static void runPanel(NSString *kind, NSString *script, void (^verify)(NSDictiona
     later(.4,poll);
 }
 
+static void testReviews(void) {
+    runPanel(@"output", @"document.querySelector('.review-note').click()", ^(NSDictionary *m) {
+        check([m[@"type"] isEqual:@"reviewAt"] && [m[@"at_ms"] isEqual:@375] && [m[@"project_id"] isEqual:@"test"], @"Review seek");
+        puts("PASS export checks · jump to time");
+        runPanel(@"compare", @"document.getElementById('beside').click();document.getElementById('useB').click()", ^(NSDictionary *choice) {
+            check([choice[@"type"] isEqual:@"chooseTake"] && [choice[@"takeId"] isEqual:@"second"] &&
+                  [choice[@"shotId"] isEqual:@"shot"] && [choice[@"project_id"] isEqual:@"test"], @"Compare selection");
+            puts("PASS compare · both pictures decoded and take B chosen");
+            exit(0);
+        });
+    });
+}
+
 static void testAll(void) {
     runPanel(@"output",
         @"{const $=id=>document.getElementById(id); const set=(id,v)=>{$(id).value=v;$(id).dispatchEvent(new Event('change'))};"
@@ -106,7 +122,7 @@ static void testAll(void) {
                 runPanel(@"motion", @"document.querySelector('[data-op=cancel]').click()", ^(NSDictionary *m) {
                     check([m[@"type"] isEqual:@"cancel"], @"Motion");
                     puts("PASS motion · composited preview and discard");
-                    exit(0);
+                    testReviews();
                 });
             });
         });
@@ -162,10 +178,17 @@ int main(int argc, char **argv) {
                         @"images":@[@"gemini-nano-banana-3"], @"videos":@[@"gemini-omni-1.2-flash", @"seedance-2.5"],
                         @"voices":@[@"gemini-3.8-flash-tts"], @"captions":@[@"whisper-large-v3-turbo"]};
         }
+        NSArray *takes = @[
+            @{@"id":@"first", @"duration_ms":@1000, @"video_path":NSProcessInfo.processInfo.environment[@"CRIMSON_TEST_TAKE_A"] ?: [root stringByAppendingPathComponent:@"web/looks/world.png"]},
+            @{@"id":@"second", @"duration_ms":@1000, @"video_path":NSProcessInfo.processInfo.environment[@"CRIMSON_TEST_TAKE_B"] ?: [root stringByAppendingPathComponent:@"web/looks/product_turntable.png"]}
+        ];
         project = @{@"id":@"test", @"name":@"Product walkthrough",
                     @"format":@{@"width":@1920,@"height":@1080,@"fps":@30},
                     @"provider":@{@"active":@"zen",@"zen_model":@"gemini-4-neon"},
-                    @"shots":@[@{@"id":@"shot", @"name":@"Intro", @"duration_ms":@6000,@"kind":@"title_card"}],
+                    @"shots":@[@{@"id":@"shot", @"name":@"Intro", @"duration_ms":@1000,@"kind":@"bloodshot_3d", @"takes":takes,
+                                 @"video_path":takes[0][@"video_path"]}],
+                    @"exports":@{@"reviews":@[@{@"name":@"Product.mp4", @"summary":@"1 moment to check.", @"has_audio":@NO,
+                                   @"notes":@[@{@"kind":@"freeze", @"text":@"Little movement. Check for a frozen picture.", @"at_ms":@375, @"end_ms":@900}]}]},
                     @"layers":@[@{@"id":@"title",@"type":@"text",@"text":@"Meet Crimson.", @"x":@50,@"y":@50,@"duration_ms":@4000}]};
         parent = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,1040,750) styleMask:NSWindowStyleMaskTitled
                                              backing:NSBackingStoreBuffered defer:NO];

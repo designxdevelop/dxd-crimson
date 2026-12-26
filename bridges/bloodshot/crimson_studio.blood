@@ -1,0 +1,533 @@
+/// Crimson Studio. A product, title or display photographed in a continuous sweep.
+/// Built as a standalone Bloodshot film. The editor supplies the source clock
+/// before trimming and keeps these controls with the clip.
+namespace bloodshot.crimson_studio
+
+priv fn v(x: f32, y: f32, z: f32) -> bloodshot.V3 { bloodshot.v3(x, y, z) }
+priv fn p(r: f32, y: f32) -> bloodshot.Profile3D { bloodshot.profile3d(r, y) }
+
+@derive(Copy)
+priv enum Shape { Monolith, Perfume, Vessel }
+
+@derive(Copy)
+priv enum Subject { Product, Lettering, Screen }
+
+@derive(Copy)
+priv struct Settings {
+    subject: Subject
+    shape: Shape
+    duration_ns: u64
+    orbit: f32
+    light: f32
+    roughness: f32
+    color: bloodshot.V3
+    samples: u32
+}
+
+priv fn controls(mut params: bloodshot.FilmParams) -> Settings fails { bloodshot.Error } {
+    let scene = params.choice(bloodshot.ChoiceParam {
+        name: "scene", domain: .Geo, choices: ["product", "lettering", "screen"], initial: "product"
+        help: "Turntable product, extruded title or device display"
+    })?
+    let shape = params.choice(bloodshot.ChoiceParam {
+        name: "shape", domain: .Geo, choices: ["monolith", "perfume", "vessel"], initial: "monolith"
+        help: "Product on the turntable"
+    })?
+    let duration = params.time_ms(bloodshot.TimeParam {
+        name: "duration", domain: .Edit, default_ms: 3000, min_ms: 1, max_ms: 3600000
+        help: "Length of the camera move before trimming"
+    })?
+    let orbit = params.float(bloodshot.FloatParam {
+        name: "orbit", domain: .Camera, initial: 54.0, min: -180.0, max: 180.0, unit: "deg"
+        help: "Angle of the turn. Use a negative value to reverse it."
+    })?
+    let light = params.float(bloodshot.FloatParam {
+        name: "light", domain: .Look, initial: 1.0, min: 0.1, max: 3.0
+        help: "Key light power"
+    })?
+    let roughness = params.float(bloodshot.FloatParam {
+        name: "roughness", domain: .Look, initial: 0.22, min: 0.05, max: 0.95
+        help: "Surface finish from polished to matte"
+    })?
+    let color = params.color(bloodshot.ColorParam {
+        name: "color", domain: .Look, initial: ui.Color.srgb(255, 46, 76, 1.0)
+        help: "Color of the ring, reflected edge light and glaze"
+    })?
+    let samples = params.integer(bloodshot.IntParam {
+        name: "samples", domain: .Look, initial: 8, min: 1, max: 64
+        help: "Paths per pixel. Use 2 for a draft."
+    })?
+    Settings {
+        subject: if scene == "lettering" { .Lettering } else if scene == "screen" { .Screen } else { .Product }
+        shape: if shape == "vessel" { .Vessel } else if shape == "perfume" { .Perfume } else { .Monolith }
+        duration_ns: bloodshot.ms(duration), orbit: orbit.to_f32() * (std.f32.PI / 180.0)
+        light: light.to_f32(), roughness: roughness.to_f32()
+        color: v(color.r, color.g, color.b), samples: samples.to_u32()
+    }
+}
+
+// Static mesh data is shared by every frame. Local origins rotate about the
+// spindle along with the parts, including the front insert and inlaid strip.
+priv struct Part {
+    mesh: bloodshot.MeshId
+    origin: bloodshot.V3
+    finish: bloodshot.Material3D
+}
+
+priv struct Studio {
+    settings: Settings
+    bounds: Bounds
+    pieces: Vec<Part>
+    halo: bloodshot.MeshId
+    sweep: bloodshot.MeshId
+    softbox: bloodshot.MeshId
+}
+
+@derive(Copy)
+priv struct Bounds { w: f32, h: f32 }
+
+priv struct Model { pieces: Vec<Part>, bounds: Bounds }
+
+priv fn metal(rgb: bloodshot.V3, finish: f32) -> bloodshot.Material3D {
+    bloodshot.Material3D { albedo: rgb, metallic: 1.0, roughness: finish, anisotropy: 0.24 }
+}
+
+priv fn lacquer(rgb: bloodshot.V3, finish: f32) -> bloodshot.Material3D {
+    bloodshot.Material3D {
+        albedo: rgb, roughness: finish, clearcoat: 0.76, coat_roughness: finish * 0.72, coat_ior: 1.48
+    }
+}
+
+priv fn monolith(mut g: bloodshot.Geometry3D, q: Settings) -> Vec<Part> {
+    let body = g.add(bloodshot.Mesh3D.slab(v(1.31, 2.54, 0.29), 0.078))
+    let face = g.add(bloodshot.Mesh3D.slab(v(1.222, 2.448, 0.054), 0.026))
+    let notch = g.add(bloodshot.Mesh3D.slab(v(0.188, 0.014, 0.006), 0.003))
+    [
+        Part { mesh: body, origin: v(0.0, 1.27, 0.0), finish: metal(v(0.20, 0.22, 0.25), 0.26) }
+        Part { mesh: face, origin: v(0.0, 1.27, 0.132), finish: lacquer(v(0.008, 0.009, 0.014), q.roughness) }
+        Part { mesh: notch, origin: v(0.0, 0.235, 0.159), finish: bloodshot.Material3D {
+            albedo: q.color, emission: q.color.mul(1.2)
+        } }
+    ]
+}
+
+// A flattened enamel bottle and a stepped, turned stopper. The neck and
+// knuckle sit clear of the shoulder to keep their silhouettes at profile.
+priv fn perfume(mut g: bloodshot.Geometry3D, q: Settings) -> Vec<Part> {
+    let bottle = g.add(bloodshot.Mesh3D.slab(v(1.49, 1.76, 0.89), 0.202))
+    let collar = g.add(bloodshot.Mesh3D.lathe([
+        p(0.0, 1.74), p(0.315, 1.74), p(0.318, 1.752), p(0.318, 1.802), p(0.312, 1.812)
+        p(0.236, 1.812), p(0.227, 1.836), p(0.227, 1.934), p(0.236, 1.95), p(0.0, 1.95)
+    ], 96))
+    let cap = g.add(bloodshot.Mesh3D.lathe([
+        p(0.0, 1.935), p(0.375, 1.935), p(0.405, 1.944), p(0.422, 1.974)
+        p(0.422, 2.392), p(0.417, 2.43), p(0.405, 2.45), p(0.378, 2.46), p(0.0, 2.46)
+    ], 96))
+    let band = g.add(bloodshot.Mesh3D.ring(0.412, 0.425, 0.032, 0.004, 96))
+    let enamel = q.color.mul(0.18).add(v(0.013, 0.010, 0.008))
+    let gold = v(0.91, 0.59, 0.27)
+    [
+        Part { mesh: bottle, origin: v(0.0, 0.88, 0.0), finish: lacquer(enamel, q.roughness) }
+        Part { mesh: collar, origin: v(0.0, 0.0, 0.0), finish: metal(gold, 0.16) }
+        Part { mesh: cap, origin: v(0.0, 0.0, 0.0), finish: metal(v(0.075, 0.064, 0.057), 0.22) }
+        Part { mesh: band, origin: v(0.0, 2.33, 0.0), finish: metal(gold, 0.19) }
+    ]
+}
+
+priv fn vessel(mut g: bloodshot.Geometry3D, q: Settings) -> Vec<Part> {
+    // A hollow ceramic amphora. The profile continues down the inside of
+    // the neck, so a high angle sees the glaze on the lip and in the bowl.
+    let jar = bloodshot.Mesh3D.lathe([
+        p(0.0, 0.068), p(0.403, 0.068), p(0.442, 0.085), p(0.574, 0.219)
+        p(0.702, 0.435), p(0.783, 0.685), p(0.814, 0.946), p(0.793, 1.175)
+        p(0.731, 1.373), p(0.617, 1.566), p(0.444, 1.772), p(0.36, 1.912)
+        p(0.32, 2.04), p(0.32, 2.188), p(0.355, 2.348), p(0.362, 2.36)
+        p(0.359, 2.38), p(0.342, 2.39), p(0.319, 2.387), p(0.309, 2.378)
+        p(0.267, 2.187), p(0.267, 2.04), p(0.305, 1.912), p(0.384, 1.772)
+        p(0.64, 1.42), p(0.758, 0.94), p(0.684, 0.55), p(0.403, 0.185), p(0.0, 0.185)
+    ], 128)
+    // Sculpt shallow vertical flutes into the belly. The tangent of the
+    // flute profile tilts its normal, so the rim light travels as it turns.
+    for i in 0..jar.positions.len() {
+        let pos = jar.positions[i]
+        let n = jar.normals[i]
+        let radius = std.f32.sqrt(pos.x * pos.x + pos.z * pos.z)
+        if radius < 0.41 || n.x * pos.x + n.z * pos.z <= 0.0 { continue }
+        let a = 16.0 * std.f32.atan2(pos.z, pos.x)
+        let scale = 1.0 + 0.014 * std.f32.cos(a)
+        let slope = 0.224 * std.f32.sin(a) / scale
+        jar.positions[i] = v(pos.x * scale, pos.y, pos.z * scale)
+        jar.normals[i] = v(n.x - slope * n.z, n.y, n.z + slope * n.x).unit()
+    }
+    let foot = g.add(bloodshot.Mesh3D.ring(0.29, 0.436, 0.092, 0.018, 96))
+    let clay = q.color.mul(0.32).add(v(0.235, 0.205, 0.184))
+    [
+        Part { mesh: g.add(move jar), origin: v(0.0, 0.0, 0.0), finish: lacquer(clay, q.roughness) }
+        Part { mesh: foot, origin: v(0.0, 0.046, 0.0), finish: metal(v(0.68, 0.45, 0.205), 0.27) }
+    ]
+}
+
+// Keep the screen's native aspect. The print layer keeps the image readable
+// as the softbox crosses the glass. The metal shell remains fully lit.
+priv fn display(mut g: bloodshot.Geometry3D, q: Settings, img: bloodshot.DecodedImage) -> Model fails { bloodshot.Error } {
+    let image = g.image(img.width, img.height, img.rgba.view_of())?
+    let scale = std.num.min<f32>(3.62 / img.width.to_f32(), 2.44 / img.height.to_f32())
+    let w = img.width.to_f32() * scale
+    let h = img.height.to_f32() * scale
+    let frame = Bounds { w: w + 0.14, h: h + 0.14 }
+    let y = frame.h * 0.5
+    let shell = g.add(bloodshot.Mesh3D.slab(v(frame.w, frame.h, 0.151), 0.071))
+    let glass = g.add(bloodshot.Mesh3D.slab(v(w + 0.089, h + 0.089, 0.075), 0.036))
+    let panel = bloodshot.Mesh3D.panel()
+    for i in 0..4 {
+        let uv = panel.uvs[i]
+        panel.positions[i] = v((uv.u - 0.5) * w, (uv.v - 0.5) * h, 0.0)
+        // Half-pixel insets prevent repeating samplers from wrapping opposite edges.
+        panel.uvs[i] = bloodshot.UV3D {
+            u: uv.u + (0.5 - uv.u) / img.width.to_f32(), v: uv.v + (0.5 - uv.v) / img.height.to_f32()
+        }
+    }
+    let strip = g.add(bloodshot.Mesh3D.slab(v(0.026, h * 0.116, 0.047), 0.012))
+    let rail = metal(q.color.mul(0.12).add(v(0.29, 0.32, 0.38)), q.roughness)
+    Model { bounds: frame, pieces: [
+        Part { mesh: shell, origin: v(0.0, y, 0.0), finish: move rail }
+        Part { mesh: glass, origin: v(0.0, y, 0.052), finish: lacquer(v(0.007, 0.008, 0.011), 0.12) }
+        Part { mesh: g.add(move panel), origin: v(0.0, y, 0.09), finish: bloodshot.Material3D {
+            albedo: v(0.88, 0.88, 0.88), albedo_map: image, roughness: 0.26, base_ior: 1.2
+            print_color: v(0.91, 0.91, 0.91), print_mix: 0.975
+        } }
+        Part { mesh: strip, origin: v(0.5 * frame.w, 1.4 * y, 0.0), finish: metal(v(0.44, 0.48, 0.51), 0.21) }
+    ] }
+}
+
+// Intersect the 50% ink contour with each pixel triangle. This produces
+// actual solid letters with open counters, side walls and a luminous inlay.
+// Fully covered spans share two triangles per row, regardless of width.
+priv struct TypeMesh {
+    face: bloodshot.Mesh3D = bloodshot.Mesh3D {}
+    edge: bloodshot.Mesh3D = bloodshot.Mesh3D {}
+    inlay: bloodshot.Mesh3D = bloodshot.Mesh3D {}
+    depth: f32
+}
+
+// The points lie in the XY plane with signed alpha in Z. A clear guard
+// pixel on every side closes contours even for a tightly trimmed mask.
+priv fn ink(img: bloodshot.DecodedImage, x: u64, y: u64) -> f32 {
+    let w = img.width.to_u64()
+    if x == 0 || y == 0 || x > w || y > img.height.to_u64() { return -127.5 }
+    img.rgba[4 * ((y - 1) * w + x - 1) + 3].to_f32() - 127.5
+}
+
+priv fn cap(mut m: TypeMesh, a: bloodshot.V3, b: bloodshot.V3, c: bloodshot.V3) {
+    let start = m.face.positions.len()
+    let normal = v(0.0, 0.0, 1.0)
+    for point in [a, b, c] {
+        m.face.vertex(v(point.x, point.y, 0.5 * m.depth), normal, 0.0, 0.0)
+        m.face.vertex(v(point.x, point.y, -0.5 * m.depth), normal.mul(-1.0), 0.0, 0.0)
+    }
+    m.face.triangle(start, start + 2, start + 4)
+    m.face.triangle(start + 1, start + 5, start + 3)
+}
+
+priv fn wall(mut m: bloodshot.Mesh3D, a: bloodshot.V3, b: bloodshot.V3, front: f32, back: f32) {
+    let n = v(b.y - a.y, a.x - b.x, 0.0).unit()
+    let start = m.positions.len()
+    m.vertex(v(a.x, a.y, front), n, 0.0, 0.0)
+    m.vertex(v(a.x, a.y, back), n, 0.0, 0.0)
+    m.vertex(v(b.x, b.y, back), n, 0.0, 0.0)
+    m.vertex(v(b.x, b.y, front), n, 0.0, 0.0)
+    m.triangle(start, start + 1, start + 2)
+    m.triangle(start, start + 2, start + 3)
+}
+
+priv fn clip_triangle(mut m: TypeMesh, a: bloodshot.V3, b: bloodshot.V3, c: bloodshot.V3) {
+    let ab = (a.z > 0.0) == (b.z > 0.0)
+    let bc = (b.z > 0.0) == (c.z > 0.0)
+    if ab && bc {
+        if a.z > 0.0 { cap(mut m, a, b, c) }
+        return
+    }
+    // Rotate without reversing winding until p is alone across the contour.
+    let p = if ab { c } else if bc { a } else { b }
+    let q = if ab { a } else if bc { b } else { c }
+    let r = if ab { b } else if bc { c } else { a }
+    let u = p.add(q.sub(p).mul(p.z / (p.z - q.z)))
+    let w = p.add(r.sub(p).mul(p.z / (p.z - r.z)))
+    if p.z > 0.0 {
+        cap(mut m, p, u, w)
+    } else {
+        cap(mut m, u, q, r)
+        cap(mut m, u, r, w)
+    }
+    let first = if p.z > 0.0 { u } else { w }
+    let last = if p.z > 0.0 { w } else { u }
+    wall(mut m.edge, first, last, 0.5 * m.depth, -0.34 * m.depth)
+    wall(mut m.inlay, first, last, -0.34 * m.depth, -0.5 * m.depth)
+}
+
+priv fn extrude(img: bloodshot.DecodedImage, pitch: f32, depth: f32) -> TypeMesh fails { bloodshot.Error } {
+    let m = TypeMesh { depth }
+    let w = img.width.to_u64()
+    let h = img.height.to_u64()
+    if w > 4096 || h > 4096 || w * h > 8_388_608 {
+        fail bloodshot.err(.Io, "Title mask exceeds 4096 pixels per side or 8 megapixels")
+    }
+    for row in 0..(h + 1) {
+        let y = (h.to_f32() - row.to_f32() - 0.5) * pitch
+        let run = 0u64
+        let lo = ink(img, 0, row + 1)
+        let hi = ink(img, 0, row)
+        for col in 0..(w + 1) {
+            let left = lo
+            let top = hi
+            lo = ink(img, col + 1, row + 1)
+            hi = ink(img, col + 1, row)
+            if left > 0.0 && top > 0.0 && lo > 0.0 && hi > 0.0 { run += 1; continue }
+            let x = (col.to_f32() - 0.5 - w.to_f32() * 0.5) * pitch
+            if run > 0 {
+                let x0 = x - run.to_f32() * pitch
+                cap(mut m, v(x0, y, 0.0), v(x, y, 0.0), v(x, y + pitch, 0.0))
+                cap(mut m, v(x0, y, 0.0), v(x, y + pitch, 0.0), v(x0, y + pitch, 0.0))
+                run = 0
+            }
+            if left < 0.0 && top < 0.0 && lo < 0.0 && hi < 0.0 { continue }
+            let a = v(x, y, left)
+            let b = v(x + pitch, y, lo)
+            let c = v(x + pitch, y + pitch, hi)
+            let d = v(x, y + pitch, top)
+            clip_triangle(mut m, a, b, c)
+            clip_triangle(mut m, a, c, d)
+            if m.edge.positions.len() > 600_000 {
+                fail bloodshot.err(.Io, "Title mask is too detailed. Use a simpler alpha silhouette.")
+            }
+        }
+    }
+    if m.face.positions.len() == 0 { fail bloodshot.err(.Io, "Title mask has no visible lettering") }
+    move m
+}
+
+priv fn lettering(mut g: bloodshot.Geometry3D, q: Settings, img: bloodshot.DecodedImage) -> Model fails { bloodshot.Error } {
+    let pitch = std.num.min<f32>(4.24 / img.width.to_f32(), 2.28 / img.height.to_f32())
+    let frame = Bounds { w: img.width.to_f32() * pitch, h: img.height.to_f32() * pitch }
+    let letters = extrude(img, pitch, std.num.min<f32>(0.29, frame.h * 0.235))?
+    let origin = v(0.0, 0.0, 0.0)
+    Model { bounds: frame, pieces: [
+        Part { mesh: g.add(move letters.face), origin, finish: bloodshot.Material3D {
+            albedo: v(0.78, 0.79, 0.83), emission: v(0.59, 0.61, 0.65), roughness: q.roughness, metallic: 0.34
+        } }
+        Part { mesh: g.add(move letters.edge), origin, finish: metal(q.color.mul(0.32).add(v(0.16, 0.17, 0.21)), q.roughness) }
+        Part { mesh: g.add(move letters.inlay), origin, finish: bloodshot.Material3D {
+            albedo: q.color, emission: q.color.mul(3.2)
+        } }
+    ] }
+}
+
+priv fn camera(t: f32, aspect: f32) -> bloodshot.Camera3D {
+    // Keep the entire turntable in portrait. In landscape, frame by height
+    // instead. The slow push-in never narrows the gate below these spans.
+    let span = std.num.max<f32>(3.66, 2.91 / aspect)
+    let eye = v(0.0, 2.95 - 0.79 * t, 7.85 - 0.72 * t)
+    let aim = v(0.0, 1.17, 0.0)
+    bloodshot.Camera3D.photograph(eye, aim, eye.sub(aim).length() - 0.32, 0.24, 0.24 * 7.1 / span, 8.0)
+}
+
+priv fn turn(q: Settings, t: f32) -> bloodshot.Transform3D {
+    let pivot = if q.subject is .Product { 0.55f32 } else { 0.5f32 }
+    bloodshot.Transform3D {}.yaw(q.orbit * (t - pivot))
+}
+
+priv fn lens_for(subject: Subject, frame: Bounds, orbit: f32, t: f32, aspect: f32) -> bloodshot.Camera3D {
+    if subject is .Product { return camera(t, aspect) }
+    // A near corner can grow taller on screen as the object turns edge-on.
+    // Bound it once over the entire arc so the lens never pumps mid-shot.
+    let approach = 0.5 * frame.w * std.f32.abs(std.f32.sin(orbit * 0.5)) + 0.15
+    let near = 8.77 - approach - 0.07 * frame.h
+    let corner = 17.9 * (frame.h * 0.515 + 0.135 * approach) / near
+    let height = std.num.max<f32>(frame.h * 1.32 + 0.19, corner)
+    let span = std.num.max<f32>(height, (frame.w + 0.21) * 1.23 / aspect)
+    let center = frame.h * 0.485
+    let eye = v(0.0, center + 1.29 - 0.63 * t, 9.55 - 0.78 * t)
+    let aim = v(0.0, center, 0.0)
+    bloodshot.Camera3D.photograph(eye, aim, eye.sub(aim).length() - 0.09, 0.24, 0.24 * 8.75 / span, 13.0)
+}
+
+priv fn halo(t: f32) -> bloodshot.Transform3D {
+    bloodshot.Transform3D.at(v(0.0, 0.17 + 0.97 * t, 0.0)).pitch(0.074 * t)
+}
+
+priv fn lights(r: Studio, mut s: bloodshot.Scene3D) {
+    let aim = v(0.0, 1.29, 0.0)
+    let up = v(0.0, 1.0, 0.0)
+    let tint = r.settings.color
+    let card = r.softbox
+    // A vertical silk sweeps the finish. The opposite card carries the
+    // accent around the silhouette, and the third grazes the seamless wall.
+    s.area_light_onesided(card, v(-3.36, 3.05, 3.1), aim, up, 1.52, 4.35,
+        v(173.0, 185.0, 208.0).mul(r.settings.light))
+    s.area_light_onesided(card, v(2.51, 2.46, -2.45), aim, up, 0.89, 3.7,
+        tint.mul(202.0).add(v(14.0, 14.0, 17.0)))
+    s.area_light_onesided(card, v(-1.4, 2.62, -2.85), v(0.8, 1.11, -5.4), up, 3.3, 2.5,
+        v(21.0, 26.0, 39.0).add(tint.mul(78.0)))
+}
+
+priv fn ease(phase: f32) -> f32 { 0.5 - 0.5 * std.f32.cos(std.f32.PI * ui.clamp01(phase)) }
+
+impl bloodshot.Painter for Studio {
+    fn draw(r: Studio, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut view: ui.View<bloodshot.PreviewMsg>) {
+        view.stack("Studio", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _view => () }
+        let q = r.settings
+        let phase = sample.t_ns.to_f32() / q.duration_ns.to_f32()
+        let t = ease(phase)
+        // Sub-frame exposure is short even on one-frame cuts. A half turn
+        // cannot be interpolated as one affine motion across the shutter.
+        let end = ease(phase + std.num.min<f32>(0.04, stage.shutter_s / bloodshot.secs(q.duration_ns)))
+        let aspect = stage.canvas.w / stage.canvas.h
+        let lens = lens_for(q.subject, r.bounds, q.orbit, t, aspect)
+        stage.scene3d.begin_shutter(lens, lens_for(q.subject, r.bounds, q.orbit, end, aspect), bloodshot.Trace3D {
+            spp: q.samples, bounces: 3, denoise_passes: 3, coverage_filter: 0.69
+            environment: v(0.032, 0.037, 0.046), exposure: 1.19, sample_key: .Some(143)
+        })
+        let a = turn(q, t)
+        let b = turn(q, end)
+        for part in r.pieces {
+            let pose = bloodshot.Transform3D.at(part.origin)
+            stage.scene3d.moving_instance(part.mesh, a.compose(pose), b.compose(pose), part.finish)
+        }
+        stage.scene3d.instance(r.sweep, bloodshot.Transform3D {}, bloodshot.Material3D {
+            albedo: v(0.038, 0.041, 0.05), roughness: if q.subject is .Lettering { 0.285 } else { 0.52 }, base_ior: 1.29
+        })
+        if q.subject is .Product {
+            stage.scene3d.moving_instance(r.halo, halo(t), halo(end), bloodshot.Material3D {
+                albedo: q.color, emission: q.color.mul(3.4), roughness: 0.17
+            })
+        }
+        lights(r, mut stage.scene3d)
+        if stage.scouting {
+            if q.subject is .Product {
+                stage.subject("Turntable", lens.finder(aspect), [
+                    v(-1.2, 0.12, 0.0), v(1.2, 0.12, 0.0), v(0.0, 0.0, 1.2), v(0.0, 2.54, 0.68)
+                ])
+            } else {
+                let x = r.bounds.w * 0.5
+                let y = r.bounds.h
+                stage.subject("Artwork", lens.finder(aspect), [
+                    a.point(v(-x, 0.0, 0.15)), a.point(v(x, 0.0, 0.15))
+                    a.point(v(-x, y, 0.15)), a.point(v(x, y, 0.15))
+                ])
+            }
+        }
+        stage.set_cinema_grade(bloodshot.gpu.CinemaGrade {
+            log_contrast: 1.035, bloom_threshold: 1.1, bloom_radius_px: 21.0
+            bloom_intensity: 0.095, star_intensity: 0.0, vignette: 0.23
+        })
+    }
+}
+
+priv fn model(mut g: bloodshot.Geometry3D, q: Settings, artwork: str) -> Model
+    needs { bloodshot.Host } fails { bloodshot.Error } {
+    if q.subject is .Product {
+        let pieces = match q.shape {
+            .Monolith => monolith(mut g, q)
+            .Perfume => perfume(mut g, q)
+            .Vessel => vessel(mut g, q)
+        }
+        return Model { pieces: move pieces, bounds: Bounds { w: 2.4, h: 2.54 } }
+    }
+    if !artwork.starts_with("/") || artwork.starts_with("//") {
+        fail bloodshot.err(.Cli, "Supply --set artwork=/absolute/path/to/local/image.png for this scene")
+    }
+    let img = bloodshot.decode_image_rgba(artwork)?
+    if q.subject is .Lettering { return lettering(mut g, q, img)? }
+    display(mut g, q, img)?
+}
+
+priv fn film(q: Settings, artwork: str) -> bloodshot.Scene<Studio> needs { bloodshot.Host } fails { bloodshot.Error } {
+    let g = bloodshot.Geometry3D {}
+    let subject = model(mut g, q, artwork)?
+    let rig = Studio {
+        settings: q, bounds: subject.bounds, pieces: move subject.pieces
+        halo: g.add(bloodshot.Mesh3D.ring(1.16, 1.19, 0.033, 0.013, 144))
+        sweep: g.add(bloodshot.Mesh3D.cyclorama(36.0, 11.0, -5.4, 2.4, 14.0))
+        softbox: g.add(bloodshot.Mesh3D.panel())
+    }
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Orbit")
+    seq.seek(q.duration_ns)
+    bloodshot.Scene<Studio> {
+        title: "Crimson Studio", spec: bloodshot.CanvasSpec.hd1080p60()
+        duration_ns: q.duration_ns, rig: move rig, geometry: move g, tl: seq.compile_timeline()?, audio: []
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        let params = try { bloodshot.FilmParams.parse(std.os.args())? } catch { u => return cli.report(u) }
+        try {
+            params.apply_cli_overrides()?
+            let q = controls(mut params)?
+            let artwork = params.text(bloodshot.TextParam {
+                name: "artwork", domain: .Geo, initial: "", max_bytes: 8192
+                help: "Absolute path to the transparent title mask or a full-color screen image"
+            })?
+            if params.finish()? is .Some(opts) { return bloodshot.run_scene_cli(film(q, artwork)?, opts) }
+            0u8
+        } catch {
+            e => { std.sys.Stdio.eprintln("Crimson Studio: ${e.detail}"); 1u8 }
+        }
+    }
+}
+
+test "Crimson Studio keeps the entire turntable in a portrait, square or landscape frame" {
+    for aspect in [0.5625f32, 1.0f32, 1.777778f32] {
+        for i in 0..31 {
+            let t = ease(i.to_f32() / 30.0)
+            let finder = camera(t, aspect).finder(aspect)
+            for j in 0..32 {
+                let a = j.to_f32() * std.f32.TAU / 32.0
+                let side = v(std.f32.sin(a), 0.0, std.f32.cos(a))
+                let base = side.mul(0.9)
+                for point in [base, base.add(v(0.0, 2.54, 0.0)), halo(t).point(side.mul(1.19))] {
+                    assert finder.project(point, aspect) is .Some(hit) && hit.visible()
+                }
+            }
+        }
+    }
+}
+
+test "Artwork keeps its original aspect and stays framed throughout a half-turn" {
+    for frame in [Bounds { w: 4.24, h: 0.74 }, Bounds { w: 4.24, h: 2.28 },
+                  Bounds { w: 1.31, h: 2.58 }, Bounds { w: 3.76, h: 2.58 }] {
+        for aspect in [0.5625f32, 1.0f32, 1.777778f32, 2.4f32] {
+            for i in 0..31 {
+                let t = ease(i.to_f32() / 30.0)
+                let finder = lens_for(.Screen, frame, std.f32.PI, t, aspect).finder(aspect)
+                let pose = bloodshot.Transform3D {}.yaw(std.f32.PI * (t - 0.5))
+                for x in [-frame.w * 0.5, frame.w * 0.5] {
+                    for y in [0.0f32, frame.h] {
+                        for z in [-0.15f32, 0.15f32] {
+                            assert finder.project(pose.point(v(x, y, z)), aspect) is .Some(hit) && hit.visible()
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "A tightly cropped mask closes the outside and leaves an open counter" {
+    let mask = bloodshot.DecodedImage { width: 3, height: 3, rgba: [] }
+    for i in 0..9 {
+        for _ in 0..3 { mask.rgba.push(255u8) }
+        mask.rgba.push(if i == 4 { 0u8 } else { 255u8 })
+    }
+    let m = extrude(mask, 1.0, 0.5)?
+    assert m.edge.positions.len() == m.inlay.positions.len()
+    let outer = false
+    let inner = false
+    for p in m.edge.positions {
+        if p.x == -1.5 && p.y == 1.5 { outer = true }
+        if p.x == -0.5 && p.y == 1.5 { inner = true }
+        assert p.x >= -1.5 && p.x <= 1.5 && p.y >= 0.0 && p.y <= 3.0
+    }
+    assert outer && inner
+}
