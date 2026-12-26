@@ -1,0 +1,1537 @@
+namespace dxd_crimson
+
+// Native Workshop sheet for the 1.5 production tools: Story, Plans & Jobs,
+// Graphics, Checkpoints, Shorts and Delivery. Drawing is pure; every file and
+// backend call happens in workshop_open / workshop_refresh / workshop_action.
+
+pub const WF_SCRIPT: u64 = 6000u64
+pub const WF_EXPORT: u64 = 6001u64
+pub const WF_BEAT_SUMMARY: u64 = 6002u64
+pub const WF_INSTRUCTION: u64 = 6010u64
+pub const WF_PLAN_KEY: u64 = 6011u64
+pub const WF_DATA: u64 = 6020u64
+pub const WF_BPM: u64 = 6021u64
+pub const WF_GFX_DURATION: u64 = 6022u64
+pub const WF_CP_NAME: u64 = 6030u64
+pub const WF_CP_NOTE: u64 = 6031u64
+pub const WF_SHOTLIST_PATH: u64 = 6040u64
+pub const WF_PUBLISH_TARGET: u64 = 6041u64
+pub const WF_MANIFEST_PATH: u64 = 6042u64
+pub const WF_SHORT_NAME: u64 = 6050u64
+pub const WF_SHORT_ASPECT: u64 = 6051u64
+pub const WF_SHORT_MAP: u64 = 6052u64
+
+pub struct WorkshopUi {
+    pub tab: u64 = 0,
+    pub status: str = "",
+    pub error: str = "",
+    // Story
+    pub script_path: str = "",
+    pub export_path: str = "",
+    pub beat_id: str = "",
+    pub beat_summary: str = "",
+    pub story_plan_json: str = "",
+    pub story_result: str = "",
+    // Plans and Jobs
+    pub instruction: str = "",
+    pub plan_key: str = "",
+    pub plan_json: str = "",
+    pub plan_summary: str = "",
+    pub plan_steps: Vec<str> = [],
+    pub jobs: Vec<LedgerJob> = [],
+    // Graphics
+    pub presets: Vec<GraphicPreset> = [],
+    pub preset: str = "title-card",
+    pub gfx_data: str = "",
+    pub gfx_bpm: str = "",
+    pub gfx_duration: str = "",
+    pub gfx_summary: str = "",
+    pub gfx_warnings: Vec<str> = [],
+    pub gfx_inside: bool = true,
+    // Checkpoints
+    pub cp_name: str = "",
+    pub cp_note: str = "",
+    pub checkpoints: Vec<CheckpointRef> = [],
+    pub cp_compare: str = "",
+    // Shorts
+    pub highlights: Vec<Highlight> = [],
+    pub highlight_ix: u64 = 0,
+    pub short_name: str = "",
+    pub short_aspect: str = "9:16",
+    pub short_map: str = "",
+    pub short_id: str = "",
+    pub short_message: str = "",
+    pub safe_text: str = "",
+    pub safe_issues: Vec<str> = [],
+    // Delivery
+    pub shotlist_path: str = "",
+    pub publish_target: str = "",
+    pub manifest_path: str = "",
+    pub delivery_issues: Vec<str> = [],
+    pub delivery_ok: bool = true,
+    pub delivery_result: str = "",
+    pub shot_preview: str = "",
+    pub cache_info: str = "",
+}
+
+// ---- Small helpers -------------------------------------------------------------------------
+
+priv fn ws_ok(mut s: Studio, message: str) {
+    s.workshop_ui.error = ""
+    s.workshop_ui.status = message.clone()
+    say(mut s, message, false)
+}
+
+priv fn ws_fail(mut s: Studio, message: str) {
+    s.workshop_ui.status = ""
+    s.workshop_ui.error = message.clone()
+    say(mut s, message, true)
+}
+
+priv fn ws_blocked(mut s: Studio) -> bool {
+    if s.locked() || s.busy() {
+        ws_fail(mut s, "Wait for the current job to finish before changing the project.")
+        return true
+    }
+    false
+}
+
+priv fn ws_tail(code: str, prefix: str) -> str {
+    if code.starts_with(prefix) { code[prefix.len()..code.len()].clone() } else { "" }
+}
+
+priv fn ws_u64(text: str, fallback: u64) -> u64 {
+    let clean = text.trim().clone()
+    if clean.is_empty() { return fallback }
+    try { std.num.parse_u64(clean)? } catch {
+        std.Malformed { .. } => fallback,
+        std.Overflow { .. } => fallback,
+    }
+}
+
+priv fn ws_clip(text: str, most: u64) -> str {
+    if text.len() <= most { return text.clone() }
+    "${text[0..text.floor_char_boundary(most)]}…"
+}
+
+priv fn ws_json_parse(text: str, what: str) -> Result<std.json.Value, CrimsonError> {
+    let raw = text.trim().clone()
+    if raw.is_empty() { return .Ok(.Null) }
+    try { .Ok(std.json.Value.parse(raw)?) } catch {
+        e => .Err(crimson_err("bad_json", "$what is not valid JSON: $e"))
+    }
+}
+
+priv fn ws_adopt(mut s: Studio, move p: Project) {
+    s.p = p
+    s.tl = compute_timeline(s.p)
+    refresh_views(mut s)
+    s.rev += 1
+    s.saved = .Some(s.p.clone())
+    if find_shot_index(s.p, s.sel.clone()) is .None {
+        let first = if s.p.shots.is_empty() { "" } else { s.p.shots[0].id.clone() }
+        if !first.is_empty() { select(mut s, first) }
+    }
+}
+
+/// Reloads the project from disk after a backend action saved it. Never writes.
+pub fn workshop_refresh(mut s: Studio) needs { std.sys.Fs } {
+    if s.home { return }
+    let loaded: Result<Project, CrimsonError> = try { .Ok(load_project(s.root, s.p.id.clone())?) } catch { e => .Err(e) }
+    match loaded {
+        .Ok(p) => { ws_adopt(mut s, move p) },
+        .Err(_) => {},
+    }
+    workshop_load_lists(mut s)
+}
+
+priv fn ws_reload(mut s: Studio) -> bool needs { std.sys.Fs } {
+    if s.home { return false }
+    let loaded: Result<Project, CrimsonError> = try { .Ok(load_project(s.root, s.p.id.clone())?) } catch { e => .Err(e) }
+    match loaded {
+        .Ok(p) => { ws_adopt(mut s, move p); true },
+        .Err(_) => false,
+    }
+}
+
+priv fn ws_load_jobs(mut s: Studio) needs { std.sys.Fs } {
+    let res: Result<Vec<LedgerJob>, CrimsonError> = try { .Ok(list_jobs(s.root, s.p.id.clone())?) } catch { e => .Err(e) }
+    match res {
+        .Ok(list) => { s.workshop_ui.jobs = list },
+        .Err(_) => { s.workshop_ui.jobs = [] },
+    }
+}
+
+priv fn workshop_load_lists(mut s: Studio) needs { std.sys.Fs } {
+    let presets_res: Result<Vec<GraphicPreset>, CrimsonError> = try { .Ok(list_presets(s.root)?) } catch { e => .Err(e) }
+    match presets_res {
+        .Ok(list) => {
+            s.workshop_ui.presets = list
+        },
+        .Err(_) => {
+            if s.workshop_ui.presets.is_empty() { s.workshop_ui.presets = built_in_presets() }
+        },
+    }
+    let keep = s.workshop_ui.preset.clone()
+    let found = s.workshop_ui.presets.any(|p| p.id == keep)
+    if !found {
+        s.workshop_ui.preset = if s.workshop_ui.presets.is_empty() { "title-card" } else { s.workshop_ui.presets[0].id.clone() }
+    }
+    let listed = list_checkpoints(s.root, s.p.id.clone())
+    if !listed.is_empty() || s.p.checkpoints.is_empty() {
+        s.workshop_ui.checkpoints = listed
+    } else {
+        s.workshop_ui.checkpoints = s.p.checkpoints.clone()
+    }
+    ws_load_jobs(mut s)
+}
+
+pub fn workshop_open(mut s: Studio) needs { std.sys.Fs } {
+    if s.home { return }
+    s.workshop_ui.tab = 0
+    s.workshop_ui.status = ""
+    s.workshop_ui.error = ""
+    s.workshop_ui.beat_id = ""
+    s.workshop_ui.beat_summary = ""
+    s.workshop_ui.story_plan_json = ""
+    s.workshop_ui.story_result = ""
+    s.workshop_ui.plan_json = ""
+    s.workshop_ui.plan_summary = ""
+    s.workshop_ui.plan_steps = []
+    s.workshop_ui.gfx_summary = ""
+    s.workshop_ui.gfx_warnings = []
+    s.workshop_ui.gfx_inside = true
+    s.workshop_ui.cp_compare = ""
+    s.workshop_ui.highlights = []
+    s.workshop_ui.highlight_ix = 0
+    s.workshop_ui.short_id = ""
+    s.workshop_ui.short_message = ""
+    s.workshop_ui.safe_text = ""
+    s.workshop_ui.safe_issues = []
+    s.workshop_ui.delivery_issues = []
+    s.workshop_ui.delivery_ok = true
+    s.workshop_ui.delivery_result = ""
+    s.workshop_ui.shot_preview = ""
+    s.workshop_ui.cache_info = ""
+    workshop_load_lists(mut s)
+}
+
+// ---- Field state ---------------------------------------------------------------------------
+
+pub fn workshop_field_text(s: Studio, id: u64) -> str {
+    if id == WF_SCRIPT { return s.workshop_ui.script_path.clone() }
+    if id == WF_EXPORT { return s.workshop_ui.export_path.clone() }
+    if id == WF_BEAT_SUMMARY { return s.workshop_ui.beat_summary.clone() }
+    if id == WF_INSTRUCTION { return s.workshop_ui.instruction.clone() }
+    if id == WF_PLAN_KEY { return s.workshop_ui.plan_key.clone() }
+    if id == WF_DATA { return s.workshop_ui.gfx_data.clone() }
+    if id == WF_BPM { return s.workshop_ui.gfx_bpm.clone() }
+    if id == WF_GFX_DURATION { return s.workshop_ui.gfx_duration.clone() }
+    if id == WF_CP_NAME { return s.workshop_ui.cp_name.clone() }
+    if id == WF_CP_NOTE { return s.workshop_ui.cp_note.clone() }
+    if id == WF_SHOTLIST_PATH { return s.workshop_ui.shotlist_path.clone() }
+    if id == WF_PUBLISH_TARGET { return s.workshop_ui.publish_target.clone() }
+    if id == WF_MANIFEST_PATH { return s.workshop_ui.manifest_path.clone() }
+    if id == WF_SHORT_NAME { return s.workshop_ui.short_name.clone() }
+    if id == WF_SHORT_ASPECT { return s.workshop_ui.short_aspect.clone() }
+    if id == WF_SHORT_MAP { return s.workshop_ui.short_map.clone() }
+    ""
+}
+
+pub fn workshop_set_field(mut s: Studio, id: u64, text: str) {
+    if id == WF_SCRIPT { s.workshop_ui.script_path = text.clone() }
+    else if id == WF_EXPORT { s.workshop_ui.export_path = text.clone() }
+    else if id == WF_BEAT_SUMMARY { s.workshop_ui.beat_summary = text.clone() }
+    else if id == WF_INSTRUCTION { s.workshop_ui.instruction = text.clone() }
+    else if id == WF_PLAN_KEY { s.workshop_ui.plan_key = text.clone() }
+    else if id == WF_DATA { s.workshop_ui.gfx_data = text.clone() }
+    else if id == WF_BPM { s.workshop_ui.gfx_bpm = text.clone() }
+    else if id == WF_GFX_DURATION { s.workshop_ui.gfx_duration = text.clone() }
+    else if id == WF_CP_NAME { s.workshop_ui.cp_name = text.clone() }
+    else if id == WF_CP_NOTE { s.workshop_ui.cp_note = text.clone() }
+    else if id == WF_SHOTLIST_PATH { s.workshop_ui.shotlist_path = text.clone() }
+    else if id == WF_PUBLISH_TARGET { s.workshop_ui.publish_target = text.clone() }
+    else if id == WF_MANIFEST_PATH { s.workshop_ui.manifest_path = text.clone() }
+    else if id == WF_SHORT_NAME { s.workshop_ui.short_name = text.clone() }
+    else if id == WF_SHORT_ASPECT { s.workshop_ui.short_aspect = text.clone() }
+    else if id == WF_SHORT_MAP { s.workshop_ui.short_map = text.clone() }
+}
+
+// ---- Backend helpers -----------------------------------------------------------------------
+
+priv fn ws_selected_preset(s: Studio) -> Option<GraphicPreset> {
+    for p in s.workshop_ui.presets {
+        if p.id == s.workshop_ui.preset { return .Some(p.clone()) }
+    }
+    for p in built_in_presets() {
+        if p.id == s.workshop_ui.preset { return .Some(p.clone()) }
+    }
+    .None
+}
+
+priv fn ws_graphic_options(s: Studio, aspect: str) -> Result<GraphicOptions, CrimsonError> {
+    let parsed = ws_json_parse(s.workshop_ui.gfx_data.clone(), "Data JSON")
+    let data = match parsed {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let bpm_text = s.workshop_ui.gfx_bpm.trim().clone()
+    let bpm = 0u64
+    if !bpm_text.is_empty() {
+        let parsed_bpm: Option<u64> = try { .Some(std.num.parse_u64(bpm_text.clone())?) } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        match parsed_bpm {
+            .Some(n) => { bpm = n },
+            .None => return .Err(crimson_err("bad_number", "BPM must be a whole number.")),
+        }
+    }
+    let dur_text = s.workshop_ui.gfx_duration.trim().clone()
+    let duration = 0u64
+    if !dur_text.is_empty() {
+        let parsed_dur: Option<u64> = try { .Some(std.num.parse_u64(dur_text.clone())?) } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        match parsed_dur {
+            .Some(n) => { duration = n },
+            .None => return .Err(crimson_err("bad_number", "Duration must be a whole number of milliseconds.")),
+        }
+    }
+    .Ok(GraphicOptions { aspect: aspect.clone(), duration_ms: duration, data, bpm, ..GraphicOptions {} })
+}
+
+priv fn ws_build_plan(s: Studio, instruction: str) -> Result<EditPlan, CrimsonError> needs { std.sys.Fs } {
+    let text = instruction.trim().clone()
+    if text.is_empty() { return .Err(crimson_err("usage", "Give an instruction to plan.")) }
+    let first: Result<EditPlan, CrimsonError> = try { .Ok(plan_from_instruction(s.p.clone(), text)?) } catch { e => .Err(e) }
+    let plan = match first {
+        .Ok(plan) => plan,
+        .Err(e) => return .Err(e),
+    }
+    try { .Ok(build_edit_plan(s.root, s.p.clone(), plan)?) } catch { e => .Err(e) }
+}
+
+priv fn ws_plan_from_json(raw: str) -> Result<EditPlan, CrimsonError> {
+    try { .Ok(std.json.decode<EditPlan>(raw.clone())?) } catch {
+        e => .Err(crimson_err("bad_plan", "The stored plan could not be read: $e")),
+    }
+}
+
+priv fn ws_continuity_lines(report: ContinuityReport) -> Vec<str> {
+    let out: Vec<str> = []
+    for issue in report.issues {
+        if out.len() >= 60 { break }
+        let shot = if issue.shot_id.is_empty() { "" } else { " · ${issue.shot_id}" }
+        out.push("${issue.severity} · ${issue.kind}$shot — ${issue.message}")
+    }
+    out
+}
+
+priv fn ws_compare_text(r: CompareReport) -> str {
+    let lines: Vec<str> = []
+    lines.push(r.summary.clone())
+    if !r.changed { lines.push("No differences.") }
+    if !r.shots_added.is_empty() { lines.push("Shots added: ${std.text.join(r.shots_added.clone(), ", ")}") }
+    if !r.shots_removed.is_empty() { lines.push("Shots removed: ${std.text.join(r.shots_removed.clone(), ", ")}") }
+    if !r.layers_added.is_empty() { lines.push("Layers added: ${std.text.join(r.layers_added.clone(), ", ")}") }
+    if !r.layers_removed.is_empty() { lines.push("Layers removed: ${std.text.join(r.layers_removed.clone(), ", ")}") }
+    if !r.audio_added.is_empty() { lines.push("Audio added: ${std.text.join(r.audio_added.clone(), ", ")}") }
+    if !r.audio_removed.is_empty() { lines.push("Audio removed: ${std.text.join(r.audio_removed.clone(), ", ")}") }
+    if !r.beats_added.is_empty() { lines.push("Beats added: ${std.text.join(r.beats_added.clone(), ", ")}") }
+    if !r.beats_removed.is_empty() { lines.push("Beats removed: ${std.text.join(r.beats_removed.clone(), ", ")}") }
+    if !r.lines_added.is_empty() { lines.push("Lines added: ${std.text.join(r.lines_added.clone(), ", ")}") }
+    if !r.lines_removed.is_empty() { lines.push("Lines removed: ${std.text.join(r.lines_removed.clone(), ", ")}") }
+    for f in r.fields {
+        if lines.len() >= 40 { break }
+        lines.push("${f.field}: ${f.before} → ${f.after}")
+    }
+    for item in r.shots_changed {
+        if lines.len() >= 40 { break }
+        lines.push("Shot ${item.id}: ${item.change}")
+        for f in item.fields {
+            if lines.len() >= 40 { break }
+            lines.push("  ${f.field}: ${f.before} → ${f.after}")
+        }
+    }
+    for item in r.layers_changed {
+        if lines.len() >= 40 { break }
+        lines.push("Layer ${item.id}: ${item.change}")
+    }
+    for item in r.audio_changed {
+        if lines.len() >= 40 { break }
+        lines.push("Audio ${item.id}: ${item.change}")
+    }
+    for item in r.beats_changed {
+        if lines.len() >= 40 { break }
+        lines.push("Beat ${item.id}: ${item.change}")
+    }
+    for item in r.lines_changed {
+        if lines.len() >= 40 { break }
+        lines.push("Line ${item.id}: ${item.change}")
+    }
+    std.text.join(lines, "\n")
+}
+
+// ---- Actions -------------------------------------------------------------------------------
+
+pub fn workshop_action(mut s: Studio, code: str, mut pool: Vec<std.sys.IoChild>, mut cmds: ui.Cmds<StudioMsg>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let _ = pool.len()
+    let _ = cmds.len()
+    if code.starts_with("tab:") {
+        let n = ws_u64(ws_tail(code, "tab:"), 0)
+        s.workshop_ui.tab = if n <= 5 { n } else { 0 }
+        s.workshop_ui.error = ""
+        return
+    }
+    if code == "story:import" { ws_story_import(mut s); return }
+    if code == "story:export" { ws_story_export(mut s); return }
+    if code == "story:plan" { ws_story_plan(mut s); return }
+    if code == "story:apply" { ws_story_apply(mut s); return }
+    if code == "story:animatic" { ws_story_animatic(mut s); return }
+    if code == "story:regen" { ws_story_regen(mut s); return }
+    if code == "story:savebeat" { ws_story_save_beat(mut s); return }
+    if code.starts_with("story:beat:") {
+        let id = ws_tail(code, "story:beat:")
+        s.workshop_ui.beat_id = id.clone()
+        s.workshop_ui.beat_summary = ""
+        for b in s.p.story.beats {
+            if b.id == id { s.workshop_ui.beat_summary = b.summary.clone(); break }
+        }
+        s.workshop_ui.error = ""
+        return
+    }
+    if code == "plans:preview" { ws_plans_preview(mut s); return }
+    if code == "plans:apply" { ws_plans_apply(mut s); return }
+    if code == "plans:list" {
+        workshop_refresh(mut s)
+        ws_ok(mut s, "Loaded ${s.p.applied_plans.len()} applied plan(s).")
+        return
+    }
+    if code.starts_with("plans:undo:") { ws_plans_undo(mut s, ws_tail(code, "plans:undo:")); return }
+    if code == "jobs:refresh" {
+        workshop_refresh(mut s)
+        ws_ok(mut s, "Loaded ${s.workshop_ui.jobs.len()} job(s).")
+        return
+    }
+    if code.starts_with("jobs:") {
+        ws_job_action(mut s, code)
+        return
+    }
+    if code == "gfx:preview" { ws_gfx_preview(mut s); return }
+    if code == "gfx:apply" { ws_gfx_apply(mut s, false); return }
+    if code == "gfx:apply916" { ws_gfx_apply(mut s, true); return }
+    if code == "gfx:refresh" {
+        workshop_refresh(mut s)
+        ws_ok(mut s, "Loaded ${s.workshop_ui.presets.len()} graphic preset(s).")
+        return
+    }
+    if code.starts_with("gfx:sel:") {
+        let id = ws_tail(code, "gfx:sel:")
+        if ws_selected_preset_by_id(s, id.clone()) {
+            s.workshop_ui.preset = id
+            s.workshop_ui.error = ""
+        } else { ws_fail(mut s, "There is no graphic preset “$id”.") }
+        return
+    }
+    if code == "cp:save" { ws_cp_save(mut s); return }
+    if code.starts_with("cp:restore:") { ws_cp_restore(mut s, ws_tail(code, "cp:restore:")); return }
+    if code.starts_with("cp:compare:") { ws_cp_compare(mut s, ws_tail(code, "cp:compare:")); return }
+    if code.starts_with("cp:delete:") { ws_cp_delete(mut s, ws_tail(code, "cp:delete:")); return }
+    if code == "short:highlights" { ws_short_highlights(mut s); return }
+    if code.starts_with("short:pick:") {
+        let n = ws_u64(ws_tail(code, "short:pick:"), 0)
+        if n < s.workshop_ui.highlights.len() { s.workshop_ui.highlight_ix = n; s.workshop_ui.error = "" }
+        return
+    }
+    if code == "short:make" { ws_short_make(mut s); return }
+    if code == "short:open" { ws_short_open(mut s); return }
+    if code == "short:reframe" { ws_short_reframe(mut s); return }
+    if code == "short:safe" { ws_short_safe(mut s); return }
+    if code == "short:translate" { ws_short_translate(mut s); return }
+    if code == "del:continuity" { ws_del_continuity(mut s); return }
+    if code == "del:shotlist" { ws_del_shotlist(mut s); return }
+    if code == "del:manifest" { ws_del_manifest(mut s); return }
+    if code == "del:verify" { ws_del_verify(mut s); return }
+    if code == "del:cache" { ws_del_cache_stats(mut s); return }
+    if code == "del:clearcache" { ws_del_cache_clear(mut s); return }
+    if code == "del:publish" { ws_del_publish(mut s); return }
+}
+
+priv fn ws_selected_preset_by_id(s: Studio, id: str) -> bool {
+    for p in s.workshop_ui.presets { if p.id == id { return true } }
+    for p in built_in_presets() { if p.id == id { return true } }
+    false
+}
+
+// ---- Story actions -------------------------------------------------------------------------
+
+priv fn ws_story_import(mut s: Studio) needs { std.sys.Fs, std.sys.Clock } {
+    if ws_blocked(mut s) { return }
+    let path = s.workshop_ui.script_path.trim().clone()
+    if path.is_empty() {
+        ws_fail(mut s, "Give a script file path to import.")
+        return
+    }
+    let read_res: Result<str, CrimsonError> = try { .Ok(std.sys.Fs.read_text(path.clone())?) } catch {
+        _ => .Err(crimson_err("not_found", "Could not read the script file “$path”.")),
+    }
+    let raw = match read_res {
+        .Ok(text) => text,
+        .Err(e) => { ws_fail(mut s, e.message.clone()); return },
+    }
+    let parsed = story_parse(raw.clone(), "")
+    let story = match parsed {
+        .Ok(st) => st,
+        .Err(e) => { ws_fail(mut s, e.message.clone()); return },
+    }
+    let next = s.p.clone()
+    story_apply_import(mut next, mut story, path.clone(), now_ms())
+    let saved: Result<Project, CrimsonError> = try { .Ok(save_project(s.root, move next)?) } catch { e => .Err(e) }
+    match saved {
+        .Ok(p) => {
+            let beats = p.story.beats.len()
+            let scenes = p.story.scenes.len()
+            let acts = p.story.acts.len()
+            ws_adopt(mut s, move p)
+            workshop_load_lists(mut s)
+            let msg = "Imported $beats beats, $acts acts and $scenes scenes as revision ${s.p.story.revision}."
+            s.workshop_ui.story_result = msg.clone()
+            ws_ok(mut s, msg)
+        },
+        .Err(e) => { ws_fail(mut s, e.message.clone()) },
+    }
+}
+
+priv fn ws_story_export(mut s: Studio) needs { std.sys.Fs, std.sys.Clock } {
+    if ws_blocked(mut s) { return }
+    let fmt = if s.p.story.format.trim().is_empty() { "fountain" } else { s.p.story.format.clone() }
+    let exported: Result<str, CrimsonError> = try { .Ok(story_export_text(s.p.story.clone(), fmt)?) } catch { e => .Err(e) }
+    let text = match exported {
+        .Ok(t) => t,
+        .Err(e) => { ws_fail(mut s, e.message.clone()); return },
+    }
+    let path = s.workshop_ui.export_path.trim().clone()
+    if path.is_empty() {
+        s.workshop_ui.story_result = ws_clip(text.clone(), 2400)
+        ws_ok(mut s, "Story export ready. Give a path to write it to disk.")
+        return
+    }
+    let parent = std.path.parent(path.clone()) ?? ""
+    if !parent.is_empty() {
+        let _ = try { std.sys.Fs.make_dir_all(parent)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let wrote = try { std.sys.write_text(path.clone(), text.clone())?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote {
+        ws_fail(mut s, "Could not write the story export to “$path”.")
+        return
+    }
+    let next = s.p.clone()
+    next.story.last_export_ms = now_ms()
+    let saved: Result<Project, CrimsonError> = try { .Ok(save_project(s.root, move next)?) } catch { e => .Err(e) }
+    match saved {
+        .Ok(p) => {
+            ws_adopt(mut s, move p)
+            let msg = "Exported the story to $path."
+            s.workshop_ui.story_result = msg.clone()
+            ws_ok(mut s, msg)
+        },
+        .Err(e) => { ws_fail(mut s, e.message.clone()) },
+    }
+}
+
+priv fn ws_story_plan(mut s: Studio) {
+    let plan = story_build_plan(s.p.clone(), true, false)
+    s.workshop_ui.story_plan_json = std.json.encode(plan.clone())
+    let notes = ""
+    for n in plan.notes.clone() {
+        if !notes.is_empty() { notes.push(" ") }
+        notes.push(n)
+    }
+    let msg = "Story plan ready: ${plan.shots.len()} planned shot(s), ${plan.steps.len()} step(s), cost ${plan.cost_cents}¢, local only. ${notes}"
+    s.workshop_ui.story_result = msg.clone()
+    ws_ok(mut s, msg)
+}
+
+priv fn ws_story_apply(mut s: Studio) needs { std.sys.Fs, std.sys.Clock } {
+    if ws_blocked(mut s) { return }
+    let raw = s.workshop_ui.story_plan_json.clone()
+    if raw.trim().is_empty() {
+        ws_fail(mut s, "Make a story plan or regeneration plan first.")
+        return
+    }
+    let parsed = ws_json_parse(raw, "Story plan")
+    let value = match parsed {
+        .Ok(v) => v,
+        .Err(e) => { ws_fail(mut s, e.message.clone()); return },
+    }
+    let plan_res = story_plan_from_value(value)
+    let plan = match plan_res {
+        .Ok(pl) => pl,
+        .Err(e) => { ws_fail(mut s, e.message.clone()); return },
+    }
+    let next = s.p.clone()
+    let applied = story_apply_plan(mut next, plan)
+    match applied {
+        .Ok(result) => {
+            let saved: Result<Project, CrimsonError> = try { .Ok(save_project(s.root, move next)?) } catch { e => .Err(e) }
+            match saved {
+                .Ok(p) => {
+                    ws_adopt(mut s, move p)
+                    workshop_load_lists(mut s)
+                    s.workshop_ui.story_plan_json = ""
+                    let msg = "Applied story plan: ${result.created_shots.len()} created, ${result.replaced_shots.len()} replaced, ${result.linked_beats.len()} linked. ${result.message}"
+                    s.workshop_ui.story_result = msg.clone()
+                    ws_ok(mut s, msg)
+                },
+                .Err(e) => { ws_fail(mut s, e.message.clone()) },
+            }
+        },
+        .Err(e) => { ws_fail(mut s, e.message.clone()) },
+    }
+}
+
+priv fn ws_story_regen(mut s: Studio) {
+    let res = story_regenerate_plan(s.p.clone(), [])
+    match res {
+        .Ok(plan) => {
+            s.workshop_ui.story_plan_json = std.json.encode(plan.clone())
+            let msg = "Regeneration plan ready: ${plan.shots.len()} shot(s) to regenerate, ${plan.skipped_beats.len()} beat(s) skipped. Press Apply plan."
+            s.workshop_ui.story_result = msg.clone()
+            ws_ok(mut s, msg)
+        },
+        .Err(e) => { ws_fail(mut s, e.message.clone()) },
+    }
+}
+
+priv fn ws_story_save_beat(mut s: Studio) needs { std.sys.Fs, std.sys.Clock } {
+    if ws_blocked(mut s) { return }
+    let beat_id = s.workshop_ui.beat_id.clone()
+    if beat_id.is_empty() {
+        ws_fail(mut s, "Choose a beat first.")
+        return
+    }
+    let summary = s.workshop_ui.beat_summary.clone()
+    let next = s.p.clone()
+    let res = story_edit_beat(mut next, beat_id.clone(), .None, .None, .Some(summary), .None, .None, .None, .None)
+    match res {
+        .Ok(changed) => {
+            if !changed {
+                ws_ok(mut s, "Beat $beat_id is unchanged.")
+                return
+            }
+            let saved: Result<Project, CrimsonError> = try { .Ok(save_project(s.root, move next)?) } catch { e => .Err(e) }
+            match saved {
+                .Ok(p) => {
+                    let rev = p.story.revision
+                    ws_adopt(mut s, move p)
+                    workshop_load_lists(mut s)
+                    let msg = "Saved beat $beat_id; story revision $rev."
+                    s.workshop_ui.story_result = msg.clone()
+                    ws_ok(mut s, msg)
+                },
+                .Err(e) => { ws_fail(mut s, e.message.clone()) },
+            }
+        },
+        .Err(e) => { ws_fail(mut s, e.message.clone()) },
+    }
+}
+
+priv fn ws_story_animatic(mut s: Studio) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if ws_blocked(mut s) { return }
+    let next = s.p.clone()
+    let res = story_build_animatic(s.root, s.repo_root, mut next, "temp", "draft", now_ms())
+    match res {
+        .Ok(anim) => {
+            let saved: Result<Project, CrimsonError> = try { .Ok(save_project(s.root, move next)?) } catch { e => .Err(e) }
+            match saved {
+                .Ok(p) => {
+                    ws_adopt(mut s, move p)
+                    workshop_load_lists(mut s)
+                    let msg = "Animatic built: ${anim.timecode} · ${anim.shots.len()} shots · ${anim.lines.len()} lines · ${anim.captions.len()} captions · score ${anim.score_status} · cost ${anim.cost_cents}¢."
+                    s.workshop_ui.story_result = msg.clone()
+                    ws_ok(mut s, msg)
+                },
+                .Err(e) => { ws_fail(mut s, e.message.clone()) },
+            }
+        },
+        .Err(e) => { ws_fail(mut s, e.message.clone()) },
+    }
+}
+
+// ---- Plan and job actions ------------------------------------------------------------------
+
+priv fn ws_plans_preview(mut s: Studio) needs { std.sys.Fs } {
+    let res = ws_build_plan(s, s.workshop_ui.instruction.clone())
+    match res {
+        .Ok(plan) => {
+            s.workshop_ui.plan_json = std.json.encode(plan.clone())
+            let steps: Vec<str> = []
+            for i in 0..plan.steps.len() {
+                if steps.len() >= 24 { break }
+                let step = plan.steps[i].clone()
+                let val = if step.value.is_empty() { "" } else { " → ${step.value}" }
+                steps.push("${step.action} ${step.target}$val${if step.effect.is_empty() { "" } else { " · ${step.effect}" }}")
+            }
+            s.workshop_ui.plan_steps = steps
+            let summary = "${plan.steps.len()} step(s) · ${plan.effects.summary}"
+            s.workshop_ui.plan_summary = summary.clone()
+            ws_ok(mut s, "Plan ready: $summary")
+        },
+        .Err(e) => { ws_fail(mut s, e.message.clone()) },
+    }
+}
+
+priv fn ws_plans_apply(mut s: Studio) needs { std.sys.Fs, std.sys.Clock } {
+    if ws_blocked(mut s) { return }
+    let raw = s.workshop_ui.plan_json.clone()
+    let plan_res = if raw.trim().is_empty() {
+        ws_build_plan(s, s.workshop_ui.instruction.clone())
+    } else {
+        ws_plan_from_json(raw)
+    }
+    let plan = match plan_res {
+        .Ok(pl) => pl,
+        .Err(e) => { ws_fail(mut s, e.message.clone()); return },
+    }
+    let key = s.workshop_ui.plan_key.trim().clone()
+    if key.is_empty() {
+        key = "ui-${now_ms()}"
+        s.workshop_ui.plan_key = key.clone()
+    }
+    let res: Result<EditPlanResult, CrimsonError> = try { .Ok(apply_edit_plan(s.root, s.p.clone(), plan, key.clone(), false)?) } catch { e => .Err(e) }
+    match res {
+        .Ok(result) => {
+            workshop_refresh(mut s)
+            s.workshop_ui.plan_json = ""
+            let msg = if result.duplicate || result.idempotent {
+                "Plan key $key was already applied. ${result.summary}"
+            } else {
+                "Applied plan $key: ${result.summary}"
+            }
+            s.workshop_ui.plan_summary = result.summary.clone()
+            ws_ok(mut s, msg)
+        },
+        .Err(e) => { ws_fail(mut s, e.message.clone()) },
+    }
+}
+
+priv fn ws_plans_undo(mut s: Studio, key: str) needs { std.sys.Fs, std.sys.Clock } {
+    if ws_blocked(mut s) { return }
+    let clean = key.trim().clone()
+    if clean.is_empty() {
+        ws_fail(mut s, "Give the plan key to undo.")
+        return
+    }
+    let res: Result<PlanUndoResult, CrimsonError> = try { .Ok(undo_edit_plan(s.root, s.p.clone(), clean.clone())?) } catch { e => .Err(e) }
+    match res {
+        .Ok(result) => {
+            workshop_refresh(mut s)
+            ws_ok(mut s, result.summary.clone())
+        },
+        .Err(e) => { ws_fail(mut s, e.message.clone()) },
+    }
+}
+
+priv fn ws_job_action(mut s: Studio, code: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let verb = ""
+    let id = ""
+    if code.starts_with("jobs:pause:") { verb = "pause"; id = ws_tail(code, "jobs:pause:") }
+    else if code.starts_with("jobs:resume:") { verb = "resume"; id = ws_tail(code, "jobs:resume:") }
+    else if code.starts_with("jobs:cancel:") { verb = "cancel"; id = ws_tail(code, "jobs:cancel:") }
+    else if code.starts_with("jobs:retry:") { verb = "retry"; id = ws_tail(code, "jobs:retry:") }
+    if verb.is_empty() || id.trim().is_empty() { return }
+    let clean = id.trim().clone()
+    let res: Result<LedgerJob, CrimsonError> = if verb == "pause" {
+        try { .Ok(pause_job(s.root, s.p.id.clone(), clean.clone(), std.json.Value.parse("{}") ?? .Null)?) } catch { e => .Err(e) }
+    } else if verb == "resume" {
+        try { .Ok(resume_job(s.root, s.p.id.clone(), clean.clone(), std.json.Value.parse("{}") ?? .Null)?) } catch { e => .Err(e) }
+    } else if verb == "cancel" {
+        try { .Ok(cancel_job(s.root, s.p.id.clone(), clean.clone(), std.json.Value.parse("{}") ?? .Null)?) } catch { e => .Err(e) }
+    } else {
+        try { .Ok(retry_job(s.root, s.p.id.clone(), clean.clone(), std.json.Value.parse("{}") ?? .Null)?) } catch { e => .Err(e) }
+    }
+    match res {
+        .Ok(job) => {
+            ws_load_jobs(mut s)
+            let msg = "Job ${job.id}: ${job.state}${if job.error.is_empty() { "" } else { " — ${job.error}" }}"
+            ws_ok(mut s, msg)
+        },
+        .Err(e) => { ws_fail(mut s, e.message.clone()) },
+    }
+}
+
+// ---- Graphics actions ----------------------------------------------------------------------
+
+priv fn ws_gfx_preview(mut s: Studio) {
+    let preset = match ws_selected_preset(s) {
+        .Some(p) => p,
+        .None => { ws_fail(mut s, "Choose a graphic preset first."); return },
+    }
+    let aspect = if s.p.format.aspect.trim().is_empty() { "16:9" } else { s.p.format.aspect.clone() }
+    let opts = match ws_graphic_options(s, aspect.clone()) {
+        .Ok(o) => o,
+        .Err(e) => { ws_fail(mut s, e.message.clone()); return },
+    }
+    let prev: Result<GraphicPreview, CrimsonError> = try { .Ok(preview_graphic(preset.clone(), aspect.clone(), opts)?) } catch { e => .Err(e) }
+    match prev {
+        .Ok(preview) => {
+            s.workshop_ui.gfx_inside = preview.inside_safe
+            s.workshop_ui.gfx_warnings = preview.warnings.clone()
+            let summary = "${preview.name} · ${preview.aspect} · ${preview.layer_count} layer(s) · ${preview.duration_ms} ms · ${preview.bounds.len()} bounds · ${if preview.inside_safe { "inside safe area" } else { "outside safe area" }}${if preview.texts.is_empty() { "" } else { " · texts: ${std.text.join(preview.texts.clone(), ", ")}" }}"
+            s.workshop_ui.gfx_summary = summary.clone()
+            ws_ok(mut s, "Preview: $summary")
+        },
+        .Err(e) => { ws_fail(mut s, e.message.clone()) },
+    }
+}
+
+priv fn ws_gfx_apply(mut s: Studio, portrait: bool) needs { std.sys.Fs, std.sys.Clock } {
+    if ws_blocked(mut s) { return }
+    let preset = match ws_selected_preset(s) {
+        .Some(p) => p,
+        .None => { ws_fail(mut s, "Choose a graphic preset first."); return },
+    }
+    let aspect = if portrait { "9:16" } else if s.p.format.aspect.trim().is_empty() { "16:9" } else { s.p.format.aspect.clone() }
+    let opts = match ws_graphic_options(s, aspect.clone()) {
+        .Ok(o) => o,
+        .Err(e) => { ws_fail(mut s, e.message.clone()); return },
+    }
+    let next = s.p.clone()
+    let applied: Result<Vec<std.json.Value>, CrimsonError> = try { .Ok(apply_graphic_preset(s.root, mut next, preset.clone(), opts)?) } catch { e => .Err(e) }
+    let fresh = match applied {
+        .Ok(layers) => layers,
+        .Err(e) => { ws_fail(mut s, e.message.clone()); return },
+    }
+    let saved: Result<Project, CrimsonError> = try { .Ok(save_project(s.root, move next)?) } catch { e => .Err(e) }
+    match saved {
+        .Ok(p) => {
+            let count = fresh.len()
+            ws_adopt(mut s, move p)
+            workshop_load_lists(mut s)
+            let msg = "Applied ${preset.name} at $aspect: added $count layer(s); project now has ${s.p.layers.len()} layer(s)."
+            s.workshop_ui.gfx_summary = msg.clone()
+            ws_ok(mut s, msg)
+        },
+        .Err(e) => { ws_fail(mut s, e.message.clone()) },
+    }
+}
+
+// ---- Checkpoint actions --------------------------------------------------------------------
+
+priv fn ws_cp_refresh(mut s: Studio) needs { std.sys.Fs } {
+    let listed = list_checkpoints(s.root, s.p.id.clone())
+    s.workshop_ui.checkpoints = listed
+    let loaded: Result<Project, CrimsonError> = try { .Ok(load_project(s.root, s.p.id.clone())?) } catch { e => .Err(e) }
+    match loaded {
+        .Ok(p) => { if !s.home { ws_adopt(mut s, move p) } },
+        .Err(_) => {},
+    }
+}
+
+priv fn ws_cp_save(mut s: Studio) needs { std.sys.Fs, std.sys.Clock } {
+    if ws_blocked(mut s) { return }
+    let name = s.workshop_ui.cp_name.trim().clone()
+    if name.is_empty() {
+        ws_fail(mut s, "Give the checkpoint a name.")
+        return
+    }
+    let note = s.workshop_ui.cp_note.trim().clone()
+    let res: Result<CheckpointRef, CrimsonError> = try { .Ok(save_checkpoint(s.root, s.p.id.clone(), name.clone(), note)?) } catch { e => .Err(e) }
+    match res {
+        .Ok(meta) => {
+            ws_cp_refresh(mut s)
+            let msg = "Saved checkpoint “${meta.name}” (${meta.shots} shots, revision ${meta.revision})."
+            s.workshop_ui.cp_compare = ""
+            ws_ok(mut s, msg)
+        },
+        .Err(e) => { ws_fail(mut s, e.message.clone()) },
+    }
+}
+
+priv fn ws_cp_restore(mut s: Studio, name: str) needs { std.sys.Fs, std.sys.Clock } {
+    if ws_blocked(mut s) { return }
+    let clean = name.trim().clone()
+    let res: Result<RestoreReport, CrimsonError> = try { .Ok(restore_checkpoint(s.root, s.p.id.clone(), clean, [])?) } catch { e => .Err(e) }
+    match res {
+        .Ok(report) => {
+            ws_cp_refresh(mut s)
+            let msg = report.summary.clone()
+            s.workshop_ui.cp_compare = ""
+            s.workshop_ui.status = msg.clone()
+            s.workshop_ui.error = ""
+            say(mut s, msg, false)
+        },
+        .Err(e) => { ws_fail(mut s, e.message.clone()) },
+    }
+}
+
+priv fn ws_cp_compare(mut s: Studio, name: str) needs { std.sys.Fs } {
+    let clean = name.trim().clone()
+    let res: Result<CompareReport, CrimsonError> = try { .Ok(compare_checkpoints(s.root, s.p.id.clone(), clean.clone(), "current")?) } catch { e => .Err(e) }
+    match res {
+        .Ok(report) => {
+            let text = ws_compare_text(report.clone())
+            s.workshop_ui.cp_compare = text.clone()
+            ws_ok(mut s, "Compared “$clean” with current: ${report.summary}")
+        },
+        .Err(e) => { ws_fail(mut s, e.message.clone()) },
+    }
+}
+
+priv fn ws_cp_delete(mut s: Studio, name: str) needs { std.sys.Fs, std.sys.Clock } {
+    if ws_blocked(mut s) { return }
+    let clean = name.trim().clone()
+    let res: Result<CheckpointRef, CrimsonError> = try { .Ok(delete_checkpoint(s.root, s.p.id.clone(), clean)?) } catch { e => .Err(e) }
+    match res {
+        .Ok(meta) => {
+            ws_cp_refresh(mut s)
+            s.workshop_ui.cp_compare = ""
+            ws_ok(mut s, "Deleted checkpoint “${meta.name}”.")
+        },
+        .Err(e) => { ws_fail(mut s, e.message.clone()) },
+    }
+}
+
+// ---- Shorts actions ------------------------------------------------------------------------
+
+priv fn ws_short_highlights(mut s: Studio) {
+    s.workshop_ui.highlights = highlights(s.p.clone(), 3)
+    s.workshop_ui.highlight_ix = 0
+    if s.workshop_ui.highlights.is_empty() {
+        ws_ok(mut s, "No highlight suggestions: add clips or captions first.")
+    } else {
+        ws_ok(mut s, "Found ${s.workshop_ui.highlights.len()} highlight suggestion(s).")
+    }
+}
+
+priv fn ws_short_make(mut s: Studio) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if ws_blocked(mut s) { return }
+    if s.workshop_ui.highlights.is_empty() {
+        s.workshop_ui.highlights = highlights(s.p.clone(), 3)
+        s.workshop_ui.highlight_ix = 0
+    }
+    if s.workshop_ui.highlights.is_empty() {
+        ws_fail(mut s, "No highlight suggestions: add clips or captions first.")
+        return
+    }
+    let ix = s.workshop_ui.highlight_ix
+    if ix >= s.workshop_ui.highlights.len() { ix = 0 }
+    let h = s.workshop_ui.highlights[ix].clone()
+    let name = s.workshop_ui.short_name.trim().clone()
+    if name.is_empty() { name = h.title.clone() }
+    if name.is_empty() { name = "Short" }
+    let aspect = s.workshop_ui.short_aspect.trim().clone()
+    if aspect.is_empty() { aspect = "9:16" }
+    let map_text = s.workshop_ui.short_map.clone()
+    let next = s.p.clone()
+    let res: Result<ShortResult, CrimsonError> = try { .Ok(make_short(s.root, s.repo_root, mut next, h.start_ms, h.end_ms, name.clone(), aspect.clone(), true, map_text)?) } catch { e => .Err(e) }
+    match res {
+        .Ok(result) => {
+            s.workshop_ui.short_id = result.timeline_id.clone()
+            let msg = "Made short “${result.title}” (${result.timeline_id}) at ${result.aspect} · ${result.duration_ms} ms · ${result.captions} caption cue(s)${if result.translated > 0 { " · ${result.translated} translated" } else { "" }}."
+            s.workshop_ui.short_message = msg.clone()
+            ws_ok(mut s, msg)
+        },
+        .Err(e) => { ws_fail(mut s, e.message.clone()) },
+    }
+}
+
+priv fn ws_short_open(mut s: Studio) needs { std.sys.Fs } {
+    let id = s.workshop_ui.short_id.trim().clone()
+    if id.is_empty() {
+        ws_fail(mut s, "Make a short first.")
+        return
+    }
+    let loaded: Result<Project, CrimsonError> = try { .Ok(load_project(s.root, id.clone())?) } catch { e => .Err(e) }
+    match loaded {
+        .Ok(p) => {
+            enter(mut s, move p)
+            s.home = false
+            s.sheet = .None
+            s.rev += 1
+            say(mut s, "Opened timeline $id.", false)
+        },
+        .Err(e) => { ws_fail(mut s, e.message.clone()) },
+    }
+}
+
+priv fn ws_short_reframe(mut s: Studio) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if ws_blocked(mut s) { return }
+    let aspect = if s.workshop_ui.short_aspect.trim().is_empty() { "9:16" } else { s.workshop_ui.short_aspect.trim().clone() }
+    let reframed = aspect.clone()
+    let next = s.p.clone()
+    let res: Result<Project, CrimsonError> = try { .Ok(reframe(s.root, s.repo_root, mut next, reframed, .None, .Some(false))?) } catch { e => .Err(e) }
+    match res {
+        .Ok(saved) => {
+            let asp = saved.format.aspect.clone()
+            let dims = "${saved.format.width}×${saved.format.height}"
+            ws_reload(mut s)
+            workshop_load_lists(mut s)
+            let msg = "Reframed project to $asp ($dims)."
+            s.workshop_ui.short_message = msg.clone()
+            ws_ok(mut s, msg)
+        },
+        .Err(e) => { ws_fail(mut s, e.message.clone()) },
+    }
+}
+
+priv fn ws_short_safe(mut s: Studio) {
+    let issues = safe_area_issues(s.p.clone())
+    s.workshop_ui.safe_issues = issues.clone()
+    if !s.p.safe_area.enabled {
+        s.workshop_ui.safe_text = "No safe area is set."
+        ws_ok(mut s, "No safe area is set for this timeline.")
+        return
+    }
+    if issues.is_empty() {
+        let text = "Safe area ${s.p.safe_area.aspect} · ${s.p.safe_area.margin_percent}% · all titles and captions inside."
+        s.workshop_ui.safe_text = text.clone()
+        ws_ok(mut s, text)
+    } else {
+        let text = "Safe area ${s.p.safe_area.aspect} · ${s.p.safe_area.margin_percent}% · ${issues.len()} issue(s)."
+        s.workshop_ui.safe_text = text.clone()
+        ws_fail(mut s, text)
+    }
+}
+
+priv fn ws_short_translate(mut s: Studio) needs { std.sys.Fs, std.sys.Clock } {
+    if ws_blocked(mut s) { return }
+    let raw = s.workshop_ui.short_map.trim().clone()
+    if raw.is_empty() {
+        ws_fail(mut s, "Give a translation map file or pairs like Hello=Hola.")
+        return
+    }
+    let map_text = raw.clone()
+    if !raw.starts_with("{") && !raw.starts_with("[") {
+        let exists = try { std.sys.Fs.exists(raw.clone())? } catch { std.sys.IoError { .. } => false }
+        if exists {
+            let read: Result<str, CrimsonError> = try { .Ok(std.sys.Fs.read_text(raw.clone())?) } catch {
+                _ => .Err(crimson_err("not_found", "Could not read the translation map file “$raw”.")),
+            }
+            map_text = match read {
+                .Ok(t) => t,
+                .Err(e) => { ws_fail(mut s, e.message.clone()); return },
+            }
+        }
+    }
+    let next = s.p.clone()
+    let updated: Result<u64, CrimsonError> = try { .Ok(translate_captions(mut next, map_text)?) } catch { e => .Err(e) }
+    let count = match updated {
+        .Ok(n) => n,
+        .Err(e) => { ws_fail(mut s, e.message.clone()); return },
+    }
+    let saved: Result<Project, CrimsonError> = try { .Ok(save_project(s.root, move next)?) } catch { e => .Err(e) }
+    match saved {
+        .Ok(p) => {
+            ws_adopt(mut s, move p)
+            workshop_load_lists(mut s)
+            let msg = "Translated $count caption(s)."
+            s.workshop_ui.short_message = msg.clone()
+            ws_ok(mut s, msg)
+        },
+        .Err(e) => { ws_fail(mut s, e.message.clone()) },
+    }
+}
+
+// ---- Delivery actions ----------------------------------------------------------------------
+
+priv fn ws_del_continuity(mut s: Studio) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let args = ["continuity", s.p.id.clone(), "check", "--json"]
+    let outer: Result<Result<str, CrimsonError>, CrimsonError> = try { .Ok(continuity_cli(s.root, s.repo_root, args)?) } catch { e => .Err(e) }
+    let report = continuity_report(s.p.clone())
+    match outer {
+        .Ok(.Ok(text)) => {
+            let decoded: Option<ContinuityReport> = try { .Some(std.json.decode<ContinuityReport>(text)?) } catch { std.json.Bad { .. } => .None }
+            if decoded is .Some(r) { report = r }
+        },
+        _ => {},
+    }
+    let issues = ws_continuity_lines(report.clone())
+    s.workshop_ui.delivery_ok = report.ok
+    s.workshop_ui.delivery_issues = issues.clone()
+    let errors = report.issues.count(|i| i.severity == "error")
+    let warnings = report.issues.len() - errors
+    let msg = "Continuity: ${if report.ok { "no errors" } else { "$errors error(s)" }}, $warnings warning(s)."
+    s.workshop_ui.delivery_result = msg.clone()
+    if report.ok { ws_ok(mut s, msg) } else { ws_fail(mut s, msg) }
+}
+
+priv fn ws_del_shotlist(mut s: Studio) needs { std.sys.Fs } {
+    let text = shot_list_markdown(s.p.clone())
+    let path = s.workshop_ui.shotlist_path.trim().clone()
+    if path.is_empty() {
+        s.workshop_ui.shot_preview = ws_clip(text.clone(), 4000)
+        let msg = "Shot list ready for ${s.p.shots.len()} clip(s). Give a path to write it to disk."
+        s.workshop_ui.delivery_result = msg.clone()
+        ws_ok(mut s, msg)
+        return
+    }
+    let parent = std.path.parent(path.clone()) ?? ""
+    if !parent.is_empty() {
+        let _ = try { std.sys.Fs.make_dir_all(parent)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let wrote = try { std.sys.write_text(path.clone(), text.clone())?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote {
+        ws_fail(mut s, "Could not write the shot list to “$path”.")
+        return
+    }
+    s.workshop_ui.shot_preview = ""
+    let msg = "Wrote the shot list to $path."
+    s.workshop_ui.delivery_result = msg.clone()
+    ws_ok(mut s, msg)
+}
+
+priv fn ws_del_manifest(mut s: Studio) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if ws_blocked(mut s) { return }
+    let res: Result<Manifest, CrimsonError> = try { .Ok(write_export_manifest(s.root, s.repo_root, s.p.clone())?) } catch { e => .Err(e) }
+    match res {
+        .Ok(manifest) => {
+            s.workshop_ui.manifest_path = manifest.manifest_path.clone()
+            let msg = "Wrote manifest with ${manifest.files.len()} file(s): ${manifest.manifest_path}"
+            s.workshop_ui.delivery_result = msg.clone()
+            ws_ok(mut s, msg)
+        },
+        .Err(e) => { ws_fail(mut s, e.message.clone()) },
+    }
+}
+
+priv fn ws_del_verify(mut s: Studio) needs { std.sys.Fs } {
+    let path = s.workshop_ui.manifest_path.trim().clone()
+    if path.is_empty() {
+        let def: Result<str, CrimsonError> = try { .Ok(std.path.join(project_subdir(s.root, s.p.id.clone(), "exports")?, "${s.p.id}-manifest.json")) } catch { e => .Err(e) }
+        match def {
+            .Ok(p) => { path = p },
+            .Err(e) => { ws_fail(mut s, e.message.clone()); return },
+        }
+    }
+    let res: Result<ManifestCheck, CrimsonError> = try { .Ok(verify_export_manifest(s.root, path.clone())?) } catch { e => .Err(e) }
+    match res {
+        .Ok(check) => {
+            let lines: Vec<str> = []
+            for d in check.details {
+                if lines.len() >= 30 { break }
+                if !d.is_empty() { lines.push(d.clone()) }
+            }
+            s.workshop_ui.delivery_issues = lines
+            s.workshop_ui.delivery_ok = check.ok
+            let msg = if check.ok {
+                "Manifest verified: ${check.checked} file(s) OK."
+            } else {
+                "Manifest check failed: ${check.missing.len()} missing, ${check.mismatched.len()} mismatched of ${check.checked}."
+            }
+            s.workshop_ui.delivery_result = msg.clone()
+            if check.ok { ws_ok(mut s, msg) } else { ws_fail(mut s, msg) }
+        },
+        .Err(e) => { ws_fail(mut s, e.message.clone()) },
+    }
+}
+
+priv fn ws_del_cache_stats(mut s: Studio) needs { std.sys.Fs } {
+    let res: Result<CacheStats, CrimsonError> = try { .Ok(cache_stats(s.root, s.p.clone())?) } catch { e => .Err(e) }
+    match res {
+        .Ok(stats) => {
+            let kinds = if stats.kinds.is_empty() { "" } else { " · ${std.text.join(stats.kinds.clone(), ", ")}" }
+            let info = "${stats.entries} entries · ${stats.total_bytes} bytes · ${stats.total_hits} hits$kinds"
+            s.workshop_ui.cache_info = info.clone()
+            let msg = "Cache: $info"
+            s.workshop_ui.delivery_result = msg.clone()
+            ws_ok(mut s, msg)
+        },
+        .Err(e) => { ws_fail(mut s, e.message.clone()) },
+    }
+}
+
+priv fn ws_del_cache_clear(mut s: Studio) needs { std.sys.Fs, std.sys.Clock } {
+    if ws_blocked(mut s) { return }
+    let res: Result<CacheClearReport, CrimsonError> = try { .Ok(cache_clear(s.root, s.p.clone())?) } catch { e => .Err(e) }
+    match res {
+        .Ok(report) => {
+            s.workshop_ui.cache_info = ""
+            let msg = "Cache cleared: ${report.removed_entries} entries, ${report.removed_files} files removed."
+            s.workshop_ui.delivery_result = msg.clone()
+            ws_ok(mut s, msg)
+        },
+        .Err(e) => { ws_fail(mut s, e.message.clone()) },
+    }
+}
+
+priv fn ws_del_publish(mut s: Studio) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if ws_blocked(mut s) { return }
+    let target = s.workshop_ui.publish_target.trim().clone()
+    let res: Result<PublishReceipt, CrimsonError> = try { .Ok(publish_project(s.root, s.repo_root, s.p.clone(), target)?) } catch { e => .Err(e) }
+    match res {
+        .Ok(receipt) => {
+            let msg = "Published ${receipt.files.len()} file(s) to ${receipt.destination} · verified ${if receipt.verified { "yes" } else { "no" }}. ${receipt.summary}"
+            s.workshop_ui.delivery_result = msg.clone()
+            ws_ok(mut s, msg)
+        },
+        .Err(e) => { ws_fail(mut s, e.message.clone()) },
+    }
+}
+
+// ---- Drawing -------------------------------------------------------------------------------
+
+priv fn ws_field(s: Studio, mut v: ui.View<StudioMsg>, key: str, caption: str, id: u64, hint: str, value: str, width: ui.Sizing) {
+    v.col("${key}_wrap", ui.Box { w: width, gap: 3.0 }) { mut v =>
+        label(mut v, "caption", caption)
+        line_field(s, mut v, key, hint, .Tool(id), value, .Fill)
+    }
+}
+
+priv fn ws_pick_tab(s: Studio, mut v: ui.View<StudioMsg>, key: str, index: u64, name: str) {
+    chip(mut v, key, name, s.workshop_ui.tab == index, StudioMsg.ToolAct("workshop:tab:$index"))
+}
+
+pub fn workshop_sheet(s: Studio, mut v: ui.View<StudioMsg>) {
+    let height = std.f32.min(680.0, std.f32.max(200.0, s.h - 220.0))
+    let w = s.workshop_ui
+    v.col("workshop_sheet", ui.Box { gap: 10.0 }) { mut v =>
+        v.row("workshop_tabs", ui.Box { gap: 5.0, align: .Center }) { mut v =>
+            ws_pick_tab(s, mut v, "tab_story", 0, "Story")
+            ws_pick_tab(s, mut v, "tab_plans", 1, "Plans & Jobs")
+            ws_pick_tab(s, mut v, "tab_gfx", 2, "Graphics")
+            ws_pick_tab(s, mut v, "tab_checkpoints", 3, "Checkpoints")
+            ws_pick_tab(s, mut v, "tab_shorts", 4, "Shorts")
+            ws_pick_tab(s, mut v, "tab_delivery", 5, "Delivery")
+            v.space()
+            txt(mut v, "workshop_project", s.p.name.clone(), 12.0, ui.FACE_REGULAR, FAINT)
+        }
+        v.scroll("workshop_body", ui.Box { h: pt(height), gap: 10.0 }) { mut v =>
+            if w.tab == 1 { ws_plans_tab(s, mut v) }
+            else if w.tab == 2 { ws_gfx_tab(s, mut v) }
+            else if w.tab == 3 { ws_cp_tab(s, mut v) }
+            else if w.tab == 4 { ws_short_tab(s, mut v) }
+            else if w.tab == 5 { ws_del_tab(s, mut v) }
+            else { ws_story_tab(s, mut v) }
+        }
+        if !w.error.is_empty() {
+            para(mut v, "workshop_error", w.error.clone(), 12.5, ui.FACE_REGULAR, WARN, false)
+        } else if !w.status.is_empty() {
+            para(mut v, "workshop_status", w.status.clone(), 12.5, ui.FACE_MEDIUM, MUTED, false)
+        } else {
+            txt(mut v, "workshop_hint", "Local and offline. Changes are saved to the project.", 12.0, ui.FACE_REGULAR, FAINT)
+        }
+    }
+}
+
+priv fn ws_story_tab(s: Studio, mut v: ui.View<StudioMsg>) {
+    let st = s.p.story
+    let w = s.workshop_ui
+    let blocked = s.locked() || s.busy()
+    v.col("ws_story", ui.Box { gap: 8.0 }) { mut v =>
+        label(mut v, "ws_story_heading", "Story")
+        let title = if st.title.trim().is_empty() { if s.p.name.is_empty() { "Untitled" } else { s.p.name.clone() } } else { st.title.clone() }
+        txt(mut v, "ws_story_title", title, 18.0, ui.FACE_SEMIBOLD, TEXT)
+        if !st.logline.trim().is_empty() { para(mut v, "ws_story_logline", st.logline.clone(), 13.0, ui.FACE_REGULAR, MUTED, false) }
+        let fmt = if st.format.trim().is_empty() { "fountain" } else { st.format.clone() }
+        para(mut v, "ws_story_meta", "${st.acts.len()} act(s) · ${st.scenes.len()} scene(s) · ${st.beats.len()} beat(s) · revision ${st.revision} · $fmt", 12.0, ui.FACE_REGULAR, FAINT, false)
+        if !st.acts.is_empty() {
+            label(mut v, "ws_acts_label", "Acts")
+            for i in 0..st.acts.len() {
+                let a = st.acts[i]
+                let name = if a.title.trim().is_empty() { a.id.clone() } else { a.title.clone() }
+                txt(mut v, "ws_act_$i", "$name${if a.summary.is_empty() { "" } else { " — ${a.summary}" }}", 12.5, ui.FACE_MEDIUM, TEXT)
+            }
+        }
+        if !st.scenes.is_empty() {
+            label(mut v, "ws_scenes_label", "Scenes")
+            for i in 0..st.scenes.len() {
+                let sc = st.scenes[i]
+                let name = if sc.title.trim().is_empty() { sc.id.clone() } else { sc.title.clone() }
+                txt(mut v, "ws_scene_$i", "$name${if sc.setting.is_empty() { "" } else { " · ${sc.setting}" }}", 12.5, ui.FACE_MEDIUM, TEXT)
+            }
+        }
+        label(mut v, "ws_beats_label", "Beats")
+        if st.beats.is_empty() {
+            para(mut v, "ws_beats_empty", "No beats yet. Import a Fountain, text or JSON script to begin.", 12.5, ui.FACE_REGULAR, MUTED, false)
+        } else {
+            for i in 0..st.beats.len() {
+                let b = st.beats[i]
+                let linked = story_linked_shot_ids(s.p, b.clone()).len()
+                let selected = w.beat_id == b.id
+                let bname = if b.title.trim().is_empty() { b.id.clone() } else { b.title.clone() }
+                v.col("ws_beat_$i", ui.Box { gap: 5.0 }) { mut v =>
+                    v.row("ws_beat_head_$i", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                        chip(mut v, "ws_beat_pick_$i", "$bname · ${b.status}", selected, StudioMsg.ToolAct("workshop:story:beat:${b.id}"))
+                        txt(mut v, "ws_beat_shots_$i", if linked == 0 { "No linked shots" } else if linked == 1 { "1 linked shot" } else { "$linked linked shots" }, 12.0, ui.FACE_REGULAR, if linked == 0 { WARN } else { MUTED })
+                    }
+                    if !b.summary.trim().is_empty() { para(mut v, "ws_beat_summary_$i", b.summary.clone(), 12.0, ui.FACE_REGULAR, MUTED, false) }
+                    for li in 0..b.lines.len() {
+                        let line = b.lines[li]
+                        let dur = if line.duration_ms > 0 { "${line.duration_ms} ms" } else { "duration not set" }
+                        let voice = if line.voice.is_empty() { "default voice" } else { line.voice.clone() }
+                        let speaker = if line.speaker.is_empty() { "Narrator" } else { line.speaker.clone() }
+                        let said = if line.text.trim().is_empty() { line.caption_text.clone() } else { line.text.clone() }
+                        para(mut v, "ws_line_${i}_$li", "$speaker · $voice · $dur — $said", 12.0, ui.FACE_REGULAR, TEXT, false)
+                    }
+                }
+            }
+        }
+        if !w.beat_id.is_empty() {
+            v.row("ws_beat_edit_row", ui.Box { gap: 6.0, align: .End }) { mut v =>
+                ws_field(s, mut v, "ws_beat_field", "Beat summary · ${w.beat_id}", WF_BEAT_SUMMARY, "What happens in this beat", w.beat_summary.clone(), .Fill)
+                btn(mut v, "ws_beat_save", "", "Save beat", Face { h: 34.0, off: blocked }, StudioMsg.ToolAct("workshop:story:savebeat"))
+            }
+        }
+        label(mut v, "ws_story_script_label", "Script import and export")
+        v.row("ws_story_script_row", ui.Box { gap: 6.0, align: .End }) { mut v =>
+            ws_field(s, mut v, "ws_script_path", "Script file path", WF_SCRIPT, "/path/to/script.fountain", w.script_path.clone(), .Fill)
+            btn(mut v, "ws_story_import", "", "Import", Face { h: 34.0, off: blocked }, StudioMsg.ToolAct("workshop:story:import"))
+        }
+        v.row("ws_story_export_row", ui.Box { gap: 6.0, align: .End }) { mut v =>
+            ws_field(s, mut v, "ws_export_path", "Export path", WF_EXPORT, "/path/to/story.fountain", w.export_path.clone(), .Fill)
+            btn(mut v, "ws_story_export", "", "Export", Face { h: 34.0, off: blocked }, StudioMsg.ToolAct("workshop:story:export"))
+        }
+        v.row("ws_story_actions", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            btn(mut v, "ws_story_plan", "", "Plan locally", Face { h: 32.0, off: blocked }, StudioMsg.ToolAct("workshop:story:plan"))
+            btn(mut v, "ws_story_apply", "", "Apply plan", Face { tone: .Main, h: 32.0, off: blocked || w.story_plan_json.is_empty() }, StudioMsg.ToolAct("workshop:story:apply"))
+            btn(mut v, "ws_story_animatic", "", "Build animatic", Face { h: 32.0, off: blocked }, StudioMsg.ToolAct("workshop:story:animatic"))
+            btn(mut v, "ws_story_regen", "", "Regenerate changed beats", Face { h: 32.0, off: blocked }, StudioMsg.ToolAct("workshop:story:regen"))
+        }
+        if !w.story_result.is_empty() { para(mut v, "ws_story_result", w.story_result.clone(), 12.5, ui.FACE_MEDIUM, TEXT, false) }
+    }
+}
+
+priv fn ws_plans_tab(s: Studio, mut v: ui.View<StudioMsg>) {
+    let w = s.workshop_ui
+    let blocked = s.locked() || s.busy()
+    v.col("ws_plans", ui.Box { gap: 8.0 }) { mut v =>
+        label(mut v, "ws_plan_label", "Edit plan")
+        v.row("ws_plan_instruction_row", ui.Box { gap: 6.0, align: .End }) { mut v =>
+            ws_field(s, mut v, "ws_plan_instruction", "Instruction", WF_INSTRUCTION, "trim shot-02 by 15 frames", w.instruction.clone(), .Fill)
+            ws_field(s, mut v, "ws_plan_key", "Plan key", WF_PLAN_KEY, "ui-trim-1", w.plan_key.clone(), pt(190.0))
+        }
+        v.row("ws_plan_actions", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            btn(mut v, "ws_plan_preview", "", "Preview plan", Face { h: 32.0 }, StudioMsg.ToolAct("workshop:plans:preview"))
+            btn(mut v, "ws_plan_apply", "", "Apply plan", Face { tone: .Main, h: 32.0, off: blocked }, StudioMsg.ToolAct("workshop:plans:apply"))
+            btn(mut v, "ws_plan_list", "", "List plans", Face { tone: .Quiet, h: 32.0 }, StudioMsg.ToolAct("workshop:plans:list"))
+        }
+        if !w.plan_summary.is_empty() { para(mut v, "ws_plan_summary", w.plan_summary.clone(), 12.5, ui.FACE_MEDIUM, TEXT, false) }
+        for i in 0..w.plan_steps.len() {
+            para(mut v, "ws_plan_step_$i", w.plan_steps[i].clone(), 12.0, ui.FACE_REGULAR, MUTED, false)
+        }
+        label(mut v, "ws_receipts_label", "Applied plans")
+        let receipts = s.p.applied_plans
+        if receipts.is_empty() {
+            para(mut v, "ws_receipts_empty", "No applied plans yet.", 12.0, ui.FACE_REGULAR, MUTED, false)
+        } else {
+            for i in 0..receipts.len() {
+                let r = receipts[i]
+                v.row("ws_receipt_$i", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                    v.col("ws_receipt_info_$i", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                        para(mut v, "ws_receipt_key_$i", "${r.key} · ${r.steps} step(s) · ${r.summary}", 12.5, ui.FACE_MEDIUM, TEXT, false)
+                        txt(mut v, "ws_receipt_meta_$i", "revision ${r.revision} → ${r.after_revision}${if r.description.is_empty() { "" } else { " · ${r.description}" }}", 11.5, ui.FACE_REGULAR, MUTED)
+                    }
+                    btn(mut v, "ws_receipt_undo_$i", "arrow.uturn.backward", "Undo", Face { h: 28.0, off: blocked }, StudioMsg.ToolAct("workshop:plans:undo:${r.key}"))
+                }
+            }
+        }
+        v.row("ws_jobs_head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            label(mut v, "ws_jobs_label", "Jobs")
+            v.space()
+            btn(mut v, "ws_jobs_refresh", "arrow.clockwise", "Refresh", Face { tone: .Quiet, h: 28.0 }, StudioMsg.ToolAct("workshop:jobs:refresh"))
+        }
+        if w.jobs.is_empty() {
+            para(mut v, "ws_jobs_empty", "No persistent jobs for this project.", 12.0, ui.FACE_REGULAR, MUTED, false)
+        } else {
+            for i in 0..w.jobs.len() {
+                let j = w.jobs[i]
+                v.col("ws_job_$i", ui.Box { gap: 4.0 }) { mut v =>
+                    v.row("ws_job_head_$i", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                        txt(mut v, "ws_job_id_$i", "${j.id} · ${j.kind}${if j.target.is_empty() { "" } else { " · ${j.target}" }}", 12.5, ui.FACE_MEDIUM, TEXT)
+                        v.space()
+                        let state_color = if j.state == "failed" || j.state == "cancelled" || j.state == "unresolved" || j.state == "waiting_budget" { WARN } else if j.state == "done" { TEXT } else { MUTED }
+                        txt(mut v, "ws_job_state_$i", j.state, 12.0, ui.FACE_SEMIBOLD, state_color)
+                    }
+                    let steps = if j.steps_total > 0 { "${j.steps_done}/${j.steps_total} steps" } else { "${j.steps_done} steps" }
+                    let cost = if j.cost_cents > 0 || j.spent_cents > 0 { " · cost ${cents_text(j.cost_cents)} · spent ${cents_text(j.spent_cents)}" } else { "" }
+                    txt(mut v, "ws_job_meta_$i", "$steps$cost${if j.stale { " · stale" } else { "" }}", 11.5, ui.FACE_REGULAR, MUTED)
+                    if !j.error.is_empty() { para(mut v, "ws_job_error_$i", j.error.clone(), 12.0, ui.FACE_REGULAR, WARN, false) }
+                    v.row("ws_job_actions_$i", ui.Box { gap: 5.0, align: .Center }) { mut v =>
+                        let active = "queued running waiting_budget waiting_decision".split(" ").contains(j.state.clone())
+                        if active { btn(mut v, "ws_job_pause_$i", "", "Pause", Face { tone: .Quiet, h: 26.0 }, StudioMsg.ToolAct("workshop:jobs:pause:${j.id}")) }
+                        if j.state == "paused" { btn(mut v, "ws_job_resume_$i", "", "Resume", Face { tone: .Quiet, h: 26.0 }, StudioMsg.ToolAct("workshop:jobs:resume:${j.id}")) }
+                        let open_state = !"done failed cancelled".split(" ").contains(j.state.clone())
+                        if open_state { btn(mut v, "ws_job_cancel_$i", "", "Cancel", Face { tone: .Quiet, h: 26.0 }, StudioMsg.ToolAct("workshop:jobs:cancel:${j.id}")) }
+                        let retryable = "failed cancelled unresolved waiting_budget waiting_decision".split(" ").contains(j.state.clone())
+                        if retryable { btn(mut v, "ws_job_retry_$i", "", "Retry", Face { tone: .Quiet, h: 26.0 }, StudioMsg.ToolAct("workshop:jobs:retry:${j.id}")) }
+                    }
+                    let evs = j.events
+                    if !evs.is_empty() {
+                        let start = if evs.len() > 3 { evs.len() - 3 } else { 0 }
+                        for k in start..evs.len() {
+                            let e = evs[k]
+                            para(mut v, "ws_job_event_${i}_$k", "${e.kind}: ${e.text}", 11.5, ui.FACE_REGULAR, FAINT, false)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn ws_gfx_tab(s: Studio, mut v: ui.View<StudioMsg>) {
+    let w = s.workshop_ui
+    let blocked = s.locked() || s.busy()
+    v.col("ws_gfx", ui.Box { gap: 8.0 }) { mut v =>
+        label(mut v, "ws_gfx_label", "Graphic presets")
+        if w.presets.is_empty() {
+            para(mut v, "ws_gfx_empty", "No presets loaded. Refresh the list.", 12.0, ui.FACE_REGULAR, MUTED, false)
+        } else {
+            v.grid("ws_gfx_grid", ui.Box { gap: 6.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+                for i in 0..w.presets.len() {
+                    let p = w.presets[i]
+                    let name = if p.built_in { p.name.clone() } else { "${p.name} · custom" }
+                    chip(mut v, "ws_gfx_preset_$i", name, p.id == w.preset, StudioMsg.ToolAct("workshop:gfx:sel:${p.id}"))
+                }
+            }
+        }
+        if ws_selected_preset(s) is .Some(pr) {
+            txt(mut v, "ws_gfx_name", "${pr.name} · ${pr.category} · ${pr.aspect} · ${pr.layers.len()} layer(s)", 13.0, ui.FACE_SEMIBOLD, TEXT)
+            para(mut v, "ws_gfx_desc", pr.description.clone(), 12.0, ui.FACE_REGULAR, MUTED, false)
+            txt(mut v, "ws_gfx_project_aspect", "Project canvas: ${s.p.format.aspect} (${s.p.format.width}×${s.p.format.height})", 11.5, ui.FACE_REGULAR, FAINT)
+        }
+        v.row("ws_gfx_opts", ui.Box { gap: 6.0, align: .End }) { mut v =>
+            ws_field(s, mut v, "ws_gfx_data", "Data JSON", WF_DATA, "{\"title\":\"My film\"}", w.gfx_data.clone(), .Fill)
+            ws_field(s, mut v, "ws_gfx_bpm", "BPM", WF_BPM, "120", w.gfx_bpm.clone(), pt(96.0))
+            ws_field(s, mut v, "ws_gfx_dur", "Duration ms", WF_GFX_DURATION, "4000", w.gfx_duration.clone(), pt(130.0))
+        }
+        v.row("ws_gfx_actions", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            btn(mut v, "ws_gfx_preview", "", "Preview", Face { h: 32.0 }, StudioMsg.ToolAct("workshop:gfx:preview"))
+            btn(mut v, "ws_gfx_apply", "", "Apply at canvas aspect", Face { tone: .Main, h: 32.0, off: blocked }, StudioMsg.ToolAct("workshop:gfx:apply"))
+            btn(mut v, "ws_gfx_apply916", "", "Apply 9:16", Face { h: 32.0, off: blocked }, StudioMsg.ToolAct("workshop:gfx:apply916"))
+            btn(mut v, "ws_gfx_refresh", "arrow.clockwise", "Refresh", Face { tone: .Quiet, h: 32.0 }, StudioMsg.ToolAct("workshop:gfx:refresh"))
+        }
+        if !w.gfx_summary.is_empty() {
+            para(mut v, "ws_gfx_summary", w.gfx_summary.clone(), 12.5, ui.FACE_MEDIUM, if w.gfx_inside { TEXT } else { WARN }, false)
+        }
+        for i in 0..w.gfx_warnings.len() {
+            para(mut v, "ws_gfx_warn_$i", w.gfx_warnings[i].clone(), 12.0, ui.FACE_REGULAR, WARN, false)
+        }
+    }
+}
+
+priv fn ws_cp_tab(s: Studio, mut v: ui.View<StudioMsg>) {
+    let w = s.workshop_ui
+    let blocked = s.locked() || s.busy()
+    let list = if w.checkpoints.is_empty() { s.p.checkpoints.clone() } else { w.checkpoints.clone() }
+    v.col("ws_cp", ui.Box { gap: 8.0 }) { mut v =>
+        label(mut v, "ws_cp_label", "Checkpoints")
+        v.row("ws_cp_fields", ui.Box { gap: 6.0, align: .End }) { mut v =>
+            ws_field(s, mut v, "ws_cp_name", "Checkpoint name", WF_CP_NAME, "Rough cut", w.cp_name.clone(), pt(220.0))
+            ws_field(s, mut v, "ws_cp_note", "Note", WF_CP_NOTE, "What is in this cut", w.cp_note.clone(), .Fill)
+            btn(mut v, "ws_cp_save", "plus", "Save checkpoint", Face { tone: .Main, h: 34.0, off: blocked }, StudioMsg.ToolAct("workshop:cp:save"))
+        }
+        if list.is_empty() {
+            para(mut v, "ws_cp_empty", "No checkpoints saved for this timeline yet.", 12.0, ui.FACE_REGULAR, MUTED, false)
+        } else {
+            for i in 0..list.len() {
+                let c = list[i]
+                v.row("ws_cp_row_$i", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                    v.col("ws_cp_info_$i", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                        txt(mut v, "ws_cp_title_$i", "${c.name} · ${c.shots} shot(s) · rev ${c.revision}", 12.5, ui.FACE_MEDIUM, TEXT)
+                        if !c.note.is_empty() { para(mut v, "ws_cp_note_$i", c.note.clone(), 11.5, ui.FACE_REGULAR, MUTED, false) }
+                    }
+                    btn(mut v, "ws_cp_restore_$i", "", "Restore", Face { h: 28.0, off: blocked }, StudioMsg.ToolAct("workshop:cp:restore:${c.name}"))
+                    btn(mut v, "ws_cp_compare_$i", "", "Compare", Face { tone: .Quiet, h: 28.0 }, StudioMsg.ToolAct("workshop:cp:compare:${c.name}"))
+                    btn(mut v, "ws_cp_delete_$i", "trash", "", Face { tone: .Quiet, h: 28.0, off: blocked }, StudioMsg.ToolAct("workshop:cp:delete:${c.name}"))
+                }
+            }
+        }
+        if !w.cp_compare.is_empty() {
+            label(mut v, "ws_cp_compare_label", "Comparison")
+            para(mut v, "ws_cp_compare_text", w.cp_compare.clone(), 12.0, ui.FACE_REGULAR, TEXT, false)
+        }
+    }
+}
+
+priv fn ws_short_tab(s: Studio, mut v: ui.View<StudioMsg>) {
+    let w = s.workshop_ui
+    let blocked = s.locked() || s.busy()
+    v.col("ws_short", ui.Box { gap: 8.0 }) { mut v =>
+        label(mut v, "ws_short_label", "Shorts")
+        v.row("ws_short_top", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            btn(mut v, "ws_short_highlights", "", "Suggest highlights", Face { h: 32.0 }, StudioMsg.ToolAct("workshop:short:highlights"))
+            if !w.short_id.is_empty() {
+                btn(mut v, "ws_short_open", "arrow.up.forward.square", "Open timeline", Face { tone: .Main, h: 32.0 }, StudioMsg.ToolAct("workshop:short:open"))
+            }
+        }
+        if w.highlights.is_empty() {
+            para(mut v, "ws_short_empty", "No highlights yet. Suggest highlights from captions, voice timing and shots.", 12.0, ui.FACE_REGULAR, MUTED, false)
+        } else {
+            label(mut v, "ws_short_hl_label", "Highlights")
+            for i in 0..w.highlights.len() {
+                let h = w.highlights[i]
+                let on = i == w.highlight_ix
+                v.col("ws_hl_row_$i", ui.Box { gap: 3.0 }) { mut v =>
+                    chip(mut v, "ws_hl_pick_$i", "${i + 1}. ${h.start_tc}–${h.end_tc} · score ${h.score} · ${h.title}", on, StudioMsg.ToolAct("workshop:short:pick:$i"))
+                    if on {
+                        para(mut v, "ws_hl_reason_$i", "${h.reason} · ${h.start_ms}–${h.end_ms} ms", 12.0, ui.FACE_REGULAR, MUTED, false)
+                    }
+                }
+            }
+        }
+        v.row("ws_short_fields_a", ui.Box { gap: 6.0, align: .End }) { mut v =>
+            ws_field(s, mut v, "ws_short_name", "Short name", WF_SHORT_NAME, "Promo cut", w.short_name.clone(), .Fill)
+            ws_field(s, mut v, "ws_short_aspect", "Aspect", WF_SHORT_ASPECT, "9:16", w.short_aspect.clone(), pt(110.0))
+        }
+        v.row("ws_short_fields_b", ui.Box { gap: 6.0, align: .End }) { mut v =>
+            ws_field(s, mut v, "ws_short_map", "Translation map path", WF_SHORT_MAP, "/path/to/map.json", w.short_map.clone(), .Fill)
+        }
+        v.row("ws_short_actions", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            btn(mut v, "ws_short_make", "", "Make short", Face { tone: .Main, h: 32.0, off: blocked }, StudioMsg.ToolAct("workshop:short:make"))
+            btn(mut v, "ws_short_reframe", "", "Reframe project 9:16", Face { h: 32.0, off: blocked }, StudioMsg.ToolAct("workshop:short:reframe"))
+            btn(mut v, "ws_short_safe", "", "Check safe area", Face { h: 32.0 }, StudioMsg.ToolAct("workshop:short:safe"))
+            btn(mut v, "ws_short_translate", "", "Translate captions", Face { h: 32.0, off: blocked }, StudioMsg.ToolAct("workshop:short:translate"))
+        }
+        if !w.short_message.is_empty() { para(mut v, "ws_short_result", w.short_message.clone(), 12.5, ui.FACE_MEDIUM, TEXT, false) }
+        if !w.safe_text.is_empty() {
+            label(mut v, "ws_safe_label", "Safe area")
+            para(mut v, "ws_safe_text", w.safe_text.clone(), 12.0, ui.FACE_MEDIUM, if w.safe_issues.is_empty() { TEXT } else { WARN }, false)
+        }
+        for i in 0..w.safe_issues.len() {
+            para(mut v, "ws_safe_issue_$i", w.safe_issues[i].clone(), 12.0, ui.FACE_REGULAR, WARN, false)
+        }
+    }
+}
+
+priv fn ws_del_tab(s: Studio, mut v: ui.View<StudioMsg>) {
+    let w = s.workshop_ui
+    let blocked = s.locked() || s.busy()
+    v.col("ws_del", ui.Box { gap: 8.0 }) { mut v =>
+        label(mut v, "ws_del_label", "Delivery")
+        v.row("ws_del_checks", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            btn(mut v, "ws_del_continuity", "", "Check continuity", Face { tone: .Main, h: 32.0 }, StudioMsg.ToolAct("workshop:del:continuity"))
+            btn(mut v, "ws_del_shotlist", "", "Write shot list", Face { h: 32.0 }, StudioMsg.ToolAct("workshop:del:shotlist"))
+            btn(mut v, "ws_del_manifest", "", "Write manifest", Face { h: 32.0, off: blocked }, StudioMsg.ToolAct("workshop:del:manifest"))
+            btn(mut v, "ws_del_verify", "", "Verify manifest", Face { h: 32.0 }, StudioMsg.ToolAct("workshop:del:verify"))
+        }
+        v.row("ws_del_cache_row", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            btn(mut v, "ws_del_cache", "", "Cache stats", Face { tone: .Quiet, h: 32.0 }, StudioMsg.ToolAct("workshop:del:cache"))
+            btn(mut v, "ws_del_cache_clear", "", "Clear cache", Face { tone: .Quiet, h: 32.0, off: blocked }, StudioMsg.ToolAct("workshop:del:clearcache"))
+            if !w.cache_info.is_empty() { para(mut v, "ws_del_cache_info", w.cache_info.clone(), 12.0, ui.FACE_REGULAR, MUTED, false) }
+        }
+        v.row("ws_del_shotlist_row", ui.Box { gap: 6.0, align: .End }) { mut v =>
+            ws_field(s, mut v, "ws_del_shotlist_path", "Shot list path (empty shows a preview)", WF_SHOTLIST_PATH, "/path/to/shot-list.md", w.shotlist_path.clone(), .Fill)
+        }
+        v.row("ws_del_manifest_row", ui.Box { gap: 6.0, align: .End }) { mut v =>
+            ws_field(s, mut v, "ws_del_manifest_path", "Manifest path (empty uses project exports)", WF_MANIFEST_PATH, "/path/to/project-manifest.json", w.manifest_path.clone(), .Fill)
+        }
+        v.row("ws_del_publish_row", ui.Box { gap: 6.0, align: .End }) { mut v =>
+            ws_field(s, mut v, "ws_del_publish_target", "Publish target", WF_PUBLISH_TARGET, "/Volumes/Delivery/My Film", w.publish_target.clone(), .Fill)
+            btn(mut v, "ws_del_publish", "arrow.up.to.line", "Publish", Face { tone: .Main, h: 34.0, off: blocked }, StudioMsg.ToolAct("workshop:del:publish"))
+        }
+        if !w.delivery_result.is_empty() {
+            para(mut v, "ws_del_result", w.delivery_result.clone(), 12.5, ui.FACE_MEDIUM, if w.delivery_ok { TEXT } else { WARN }, false)
+        }
+        for i in 0..w.delivery_issues.len() {
+            para(mut v, "ws_del_issue_$i", w.delivery_issues[i].clone(), 12.0, ui.FACE_REGULAR, if w.delivery_ok { MUTED } else { WARN }, false)
+        }
+        if !w.shot_preview.is_empty() {
+            label(mut v, "ws_shot_preview_label", "Shot list preview")
+            para(mut v, "ws_shot_preview", w.shot_preview.clone(), 12.0, ui.FACE_REGULAR, MUTED, false)
+        }
+    }
+}

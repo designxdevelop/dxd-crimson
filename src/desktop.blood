@@ -17,6 +17,8 @@ pub enum Sheet {
     None, Settings, Menu, About, Key, Record, Timelines,
     /// Motion or its like is open in a window of its own, outside the Mac. `Studio.tool` says which.
     Tool,
+    /// The native 1.5 Workshop sheet: Story, Plans & Jobs, Graphics, Checkpoints, Shorts and Delivery.
+    Workshop,
 }
 
 @derive(Eq, Copy)
@@ -310,6 +312,7 @@ pub struct Studio {
     pub canvas_ui: CanvasUi = CanvasUi {},
     pub providers_ui: ProvidersUi = ProvidersUi {},
     pub compare_ui: CompareUi = CompareUi {},
+    pub workshop_ui: WorkshopUi = WorkshopUi {},
     /// The prompt being written, if any.
     pub writing: Option<Field> = .None,
     /// Where it stands in there, outside the Mac.
@@ -1250,16 +1253,18 @@ pub fn auto_makes(s: Studio) -> Vec<str> {
     out
 }
 
-priv fn start(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move spec: JobSpec, label: str, frames: u64) needs { std.sys.Env, std.sys.Process } {
+priv fn start(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move spec: JobSpec, label: str, frames: u64) needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } {
     spec.root = s.root.clone()
     spec.repo_root = s.repo_root.clone()
     spec.monitor = spec.kind == "shot" || spec.kind == "local-preview" || spec.kind == "export"
+    let owner = if !spec.project.id.is_empty() { spec.project.id.clone() } else { s.p.id.clone() }
     match (try start_child(spec)) {
         .Ok(child) => {
             pool.push_linear(move child)
             let plan_key = if spec.kind == "plan" { studio_plan_key(s) } else { "" }
+            let ledger_id = desktop_job_start(s.root, owner, spec.kind.clone(), spec.target.clone(), label.clone())
             s.jobs.push(Job { kind: spec.kind.clone(), project: s.p.id.clone(), target: spec.target.clone(), label: label.clone(), frames,
-                plan_key, preview_after_plan: spec.kind == "plan" && spec.project.prefer_local_3d && !spec.outline && spec.preview })
+                ledger_id, plan_key, preview_after_plan: spec.kind == "plan" && spec.project.prefer_local_3d && !spec.outline && spec.preview })
         },
         .Err(e) => say(mut s, e.message, true),
     }
@@ -1298,7 +1303,7 @@ priv fn makes_face(s: Studio, j: Job, id: str) -> bool {
 }
 
 /// Starts what waits, three at a time.
-priv fn run_queue(mut s: Studio, mut pool: Vec<std.sys.IoChild>) needs { std.sys.Env, std.sys.Process } {
+priv fn run_queue(mut s: Studio, mut pool: Vec<std.sys.IoChild>) needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs } {
     while s.jobs.count(|j| makes_clip(j)) < 3 {
         // Each renderer owns GPU memory for the entire clip. Keep one heavy
         // scene in flight while fast CPU work can continue alongside it.
@@ -1581,7 +1586,7 @@ priv fn on_event(mut s: Studio, j: Job, e: JobEvent) needs { std.sys.Fs, std.sys
 }
 
 /// Sends what is written about the selected clip.
-priv fn ask_change(mut s: Studio, mut pool: Vec<std.sys.IoChild>) needs { std.sys.Env, std.sys.Process } {
+priv fn ask_change(mut s: Studio, mut pool: Vec<std.sys.IoChild>) needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs } {
     let id = s.sel.clone()
     let said = s.written(.Talk).trim()
     if said.is_empty() || s.locked() || s.talking(id) || (s.shot().is_none() && s.sound().is_none()) { return }
@@ -1957,6 +1962,7 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
                 s.saves = old_saves(s.root, s.p.id)
                 read_lists(mut s)
             }
+            if s.sheet is .Workshop { workshop_open(mut s) }
         },
         .Reach(i) => { s.line = .Some(i) },
         .Add(kind) => { add_clip(mut s, kind); s.aside = s.small() },
@@ -2136,6 +2142,14 @@ priv fn tick(mut s: Studio, mut pool: Vec<std.sys.IoChild>) needs { Av, ui.deskt
         for e in read_child(mut s.jobs[i], mut pool[i]) {
             let j = s.jobs[i].clone()
             let ran = s.locked()
+            if !j.ledger_id.is_empty() {
+                if e.done {
+                    if !e.error.is_empty() { desktop_job_fail(s.root, j.project, j.ledger_id, e.error.clone()) }
+                    else { desktop_job_finish(s.root, j.project, j.ledger_id, "") }
+                } else if !e.step.trim().is_empty() {
+                    desktop_job_step(s.root, j.project, j.ledger_id, e.step.clone())
+                }
+            }
             if e.done {
                 over = true
                 // Off the list first: a finished Director no longer locks the project.
@@ -2174,12 +2188,13 @@ priv fn tick(mut s: Studio, mut pool: Vec<std.sys.IoChild>) needs { Av, ui.deskt
 }
 
 /// Stops whatever is making a clip, or a long job by its kind.
-priv fn stop(mut s: Studio, mut pool: Vec<std.sys.IoChild>, id: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn stop(mut s: Studio, mut pool: Vec<std.sys.IoChild>, id: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     s.queue = s.queue.filter(|q| q != id)
     let .Some(ix) = s.jobs.find_index(|j| ((j.target == id || (j.kind == "local-preview" && j.now == id)) && !id.is_empty()) || j.kind == id || makes_face(s, j, id)) else { return }
     let pid = 0u64
     if pool.try_remove(ix) is .Some(c) { pid = c.pid().to_u64(); end_job(move c) }
     let .Some(j) = s.jobs.try_remove(ix) else { return }
+    if !j.ledger_id.is_empty() { desktop_job_cancel(s.root, j.project, j.ledger_id, "Stopped in the editor.") }
     if j.kind == "export" {
         if (try project_subdir(s.root, j.project, "exports")) is .Ok(dir) { remove_if_exists(std.path.join(dir, "${j.project}-master.part.mp4")) }
     }
@@ -2222,7 +2237,7 @@ priv fn prefer_local(mut s: Studio) {
     if pending_sound(s.p) { say(mut s, LOCAL_SOUND, false) }
 }
 
-priv fn suggest_direction(mut s: Studio, mut pool: Vec<std.sys.IoChild>) needs { std.sys.Env, std.sys.Process } {
+priv fn suggest_direction(mut s: Studio, mut pool: Vec<std.sys.IoChild>) needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs } {
     if s.big_job().is_some() || s.suggestion.is_some() { return }
     if s.p.brief.trim().is_empty() { return say(mut s, "Write a brief first.", false) }
     if !s.length_error.is_empty() { let why = s.length_error.clone(); return say(mut s, why, true) }
@@ -2277,7 +2292,7 @@ priv fn accept_plan(s: Studio, j: Job) -> bool {
     !s.home && j.project == s.p.id && s.length_error.is_empty() && (j.plan_key.is_empty() || j.plan_key == studio_plan_key(s))
 }
 
-priv fn plan(mut s: Studio, mut pool: Vec<std.sys.IoChild>, outline: bool, on_device: bool, preview: bool) needs { std.sys.Env, std.sys.Process } {
+priv fn plan(mut s: Studio, mut pool: Vec<std.sys.IoChild>, outline: bool, on_device: bool, preview: bool) needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs } {
     if s.locked() || s.big_job().is_some() { return }
     if s.suggestion.is_some() { return say(mut s, "Add or discard the suggested direction first.", false) }
     if !s.length_error.is_empty() { let why = s.length_error.clone(); return say(mut s, why, true) }
@@ -2888,7 +2903,7 @@ pub fn run_desktop_headless_render(work_root: str, repo_root: str, out_png: str,
     if panel == "settings" { s.sheet = .Settings; s.health = .Some(run_doctor()) }
     if panel == "menu" { s.sheet = .Menu }
     if panel == "about" { s.sheet = .About }
-    if ["media", "timelines", "editor", "style", "words", "clip", "ideas", "quality", "lens", "materials", "material-list", "textures", "scene", "convert", "plan", "ask", "shader", "budget", "rules", "motion", "output", "export", "canvas", "providers", "models", "compare"].any(|which| which == panel) {
+    if ["media", "timelines", "editor", "style", "words", "clip", "ideas", "quality", "lens", "materials", "material-list", "textures", "scene", "convert", "plan", "ask", "shader", "budget", "rules", "motion", "output", "export", "canvas", "providers", "models", "compare", "workshop"].any(|which| which == panel) {
         let id = ""
         if !document.is_empty() {
             let .Ok(where) = try document_location(document) else { return 2u8 }
@@ -2915,6 +2930,7 @@ pub fn run_desktop_headless_render(work_root: str, repo_root: str, out_png: str,
             if panel == "words" { s.panel = .Words }
             if panel == "media" { s.panel = .Media }
             if panel == "timelines" { s.sheet = .Timelines; s.saves = old_saves(work_root, s.p.id) }
+            if panel == "workshop" { s.sheet = .Workshop; workshop_open(mut s) }
             if panel == "motion" || panel == "export" || panel == "output" || panel == "canvas" || panel == "providers" || panel == "models" || panel == "compare" {
                 if !s.p.shots.is_empty() { select(mut s, s.p.shots[0].id.clone()) }
                 if panel == "output" || panel == "export" { s.export_orders = export_orders(s.p) }

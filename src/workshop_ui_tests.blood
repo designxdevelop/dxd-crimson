@@ -1,0 +1,432 @@
+namespace dxd_crimson
+
+priv const WS_TEST_SCRIPT: str = r#"Title: Harbor Light
+Logline: A keeper keeps the lamp burning.
+Tone: warm and quiet
+
+# Act: Night
+## Scene: Harbor - Night
+### Beat: The lamp
+> Purpose: Show the harbor at night.
+> Summary: Mara climbs to the lamp.
+The keeper climbs the stair.
+MARA
+I see it.
+
+### Beat: The storm
+> Purpose: Raise the stakes.
+Rain hits the glass.
+
+# Act: Dawn
+## Scene: Harbor - Dawn
+### Beat: Morning
+The fog lifts and the lamp goes dark.
+"#
+
+priv fn ws_test_project(root: str, id: str, name: str) -> Project needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    let p = create_project(root, id.clone(), name, "", "16:9", 30, "", "", false)?
+    p.shots = [
+        Shot { id: "shot-01", name: "One", kind: "title_card", headline: "One", duration_ms: 2000 },
+        Shot { id: "shot-02", name: "Two", kind: "title_card", headline: "Two", duration_ms: 3000 },
+    ]
+    save_project(root, move p)?
+}
+
+priv fn ws_test_action(mut s: Studio, code: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let pool = Vec.new_linear<std.sys.IoChild>()
+    defer { pool.drain_with({ move c => c.abort() }) }
+    let cmds = ui.Cmds.new<StudioMsg>()
+    workshop_action(mut s, code, mut pool, mut cmds)
+}
+
+priv fn ws_test_root(tag: str) -> str needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    "${temp_dir()}/crimson-workshop-$tag-${std.sys.Process.pid()}-${now_ms()}"
+}
+
+test "workshop sheet opens with tabs and native controls on screen" {
+    provide { std.sys.Host } {
+        let scratch = ws_test_root("layout")
+        std.sys.Fs.create_dir(scratch)?
+        defer { let _ = try std.sys.Fs.remove_tree(scratch) }
+        let root = "$scratch/Crimson"
+        let p = ws_test_project(root, "reel", "Reel")?
+        let s = new_studio(root, ".", p)
+        s.sheet = .Workshop
+        workshop_open(mut s)
+        assert s.workshop_ui.tab == 0 && s.workshop_ui.error.is_empty() && s.workshop_ui.status.is_empty()
+        assert s.workshop_ui.presets.len() >= 8 && s.workshop_ui.preset == "title-card"
+        assert s.workshop_ui.jobs.is_empty() && s.workshop_ui.checkpoints.is_empty()
+
+        let sheet = card_id().child("workshop_sheet")
+        assert on_screen(s, [
+            sheet,
+            sheet.child("workshop_tabs").child("tab_story"),
+            sheet.child("workshop_tabs").child("tab_plans"),
+            sheet.child("workshop_tabs").child("tab_gfx"),
+            sheet.child("workshop_tabs").child("tab_checkpoints"),
+            sheet.child("workshop_tabs").child("tab_shorts"),
+            sheet.child("workshop_tabs").child("tab_delivery"),
+        ])
+        assert on_screen(s, [sheet.child("workshop_body").child("ws_story").child("ws_story_actions").child("ws_story_plan")])
+
+        ws_test_action(mut s, "tab:1")
+        assert s.workshop_ui.tab == 1
+        assert on_screen(s, [sheet.child("workshop_body").child("ws_plans").child("ws_plan_actions").child("ws_plan_preview")])
+        ws_test_action(mut s, "tab:2")
+        assert on_screen(s, [sheet.child("workshop_body").child("ws_gfx").child("ws_gfx_actions").child("ws_gfx_apply")])
+        ws_test_action(mut s, "tab:3")
+        assert on_screen(s, [sheet.child("workshop_body").child("ws_cp").child("ws_cp_fields").child("ws_cp_save")])
+        ws_test_action(mut s, "tab:4")
+        assert on_screen(s, [sheet.child("workshop_body").child("ws_short").child("ws_short_actions").child("ws_short_make")])
+        ws_test_action(mut s, "tab:5")
+        assert on_screen(s, [sheet.child("workshop_body").child("ws_del").child("ws_del_checks").child("ws_del_continuity")])
+
+        // The editor rail shows the Workshop tile while a project is open.
+        s.sheet = .None
+        let rail = ui.Id.root().child("frame").child("editor").child("rail")
+        assert on_screen(s, [rail.child("workshop")])
+    }
+}
+
+test "workshop field edits persist in state and route through tool fields" {
+    let p = Project { id: "p", name: "P" }
+    let s = new_studio("/nowhere", "/nowhere", p.clone())
+    s.sheet = .Workshop
+    let fields: [(u64, str); 6] = [
+        (WF_SCRIPT, "/tmp/script.fountain"),
+        (WF_INSTRUCTION, "trim shot-02 by 15 frames"),
+        (WF_CP_NAME, "Rough cut"),
+        (WF_DATA, "{\"title\":\"Hello\"}"),
+        (WF_SHORT_ASPECT, "9:16"),
+        (WF_PUBLISH_TARGET, "/tmp/delivery"),
+    ]
+    for pair in fields {
+        set_field(mut s, .Tool(pair.0), pair.1.clone())
+        assert workshop_field_text(s, pair.0) == pair.1
+        assert tool_field_text(s, pair.0) == pair.1
+        assert s.shown(.Tool(pair.0), pair.1) == pair.1
+    }
+    assert s.workshop_ui.script_path == "/tmp/script.fountain"
+    assert s.workshop_ui.instruction == "trim shot-02 by 15 frames"
+    assert s.workshop_ui.cp_name == "Rough cut"
+    assert s.workshop_ui.gfx_data == "{\"title\":\"Hello\"}"
+    assert s.workshop_ui.short_aspect == "9:16"
+    assert s.workshop_ui.publish_target == "/tmp/delivery"
+    assert workshop_field_text(s, 9999u64) == ""
+    assert s.p == p
+}
+
+test "workshop graphics previews and applies presets to the saved project" {
+    provide { std.sys.Host } {
+        let scratch = ws_test_root("gfx")
+        std.sys.Fs.create_dir(scratch)?
+        defer { let _ = try std.sys.Fs.remove_tree(scratch) }
+        let root = "$scratch/Crimson"
+        let p = ws_test_project(root, "reel", "Reel")?
+        let s = new_studio(root, ".", p)
+        s.sheet = .Workshop
+        workshop_open(mut s)
+        ws_test_action(mut s, "tab:2")
+        set_field(mut s, .Tool(WF_DATA), "{\"title\":\"Hello\",\"subtitle\":\"World\"}")
+        ws_test_action(mut s, "gfx:sel:title-card")
+        ws_test_action(mut s, "gfx:preview")
+        assert s.workshop_ui.error.is_empty() && s.workshop_ui.gfx_inside
+        assert s.workshop_ui.gfx_summary.contains("Title card")
+        assert s.workshop_ui.tab == 2
+
+        let before = s.p.layers.len()
+        ws_test_action(mut s, "gfx:apply")
+        assert s.workshop_ui.error.is_empty()
+        assert s.p.layers.len() > before
+        let saved = load_project(root, "reel")?
+        assert saved.layers.len() == s.p.layers.len()
+        let after_first = s.p.layers.len()
+
+        ws_test_action(mut s, "gfx:sel:lower-third")
+        ws_test_action(mut s, "gfx:apply916")
+        assert s.workshop_ui.error.is_empty()
+        assert s.p.layers.len() > after_first
+        assert load_project(root, "reel")?.layers.len() == s.p.layers.len()
+        assert s.workshop_ui.tab == 2
+
+        // Bad Data JSON is reported without touching the project.
+        let kept = s.p.layers.len()
+        set_field(mut s, .Tool(WF_DATA), "{broken")
+        ws_test_action(mut s, "gfx:preview")
+        assert !s.workshop_ui.error.is_empty() && s.p.layers.len() == kept
+
+        // A busy or locked project is not changed by an apply.
+        set_field(mut s, .Tool(WF_DATA), "{\"title\":\"Hello\"}")
+        s.jobs = [Job { kind: "direct", project: "reel", target: "", label: "Director" }]
+        ws_test_action(mut s, "gfx:apply")
+        assert !s.workshop_ui.error.is_empty() && s.p.layers.len() == kept
+        assert load_project(root, "reel")?.layers.len() == kept
+    }
+}
+
+test "workshop checkpoint actions save compare restore and delete" {
+    provide { std.sys.Host } {
+        let scratch = ws_test_root("cp")
+        std.sys.Fs.create_dir(scratch)?
+        defer { let _ = try std.sys.Fs.remove_tree(scratch) }
+        let root = "$scratch/Crimson"
+        let p = ws_test_project(root, "reel", "Reel")?
+        p.shots[0].prompt = "A harbor"
+        let p = save_project(root, move p)?
+        let s = new_studio(root, ".", p)
+        s.sheet = .Workshop
+        workshop_open(mut s)
+        ws_test_action(mut s, "tab:3")
+
+        set_field(mut s, .Tool(WF_CP_NAME), "")
+        ws_test_action(mut s, "cp:save")
+        assert !s.workshop_ui.error.is_empty()
+
+        set_field(mut s, .Tool(WF_CP_NAME), "Rough cut")
+        set_field(mut s, .Tool(WF_CP_NOTE), "first pass")
+        ws_test_action(mut s, "cp:save")
+        assert s.workshop_ui.error.is_empty()
+        assert s.workshop_ui.checkpoints.len() == 1 && s.workshop_ui.checkpoints[0].name == "Rough cut"
+        assert s.p.checkpoints.len() == 1 && s.p.checkpoints[0].note == "first pass"
+
+        let changed = load_project(root, "reel")?
+        changed.shots[0].prompt = "Changed"
+        let _saved = save_project(root, move changed)?
+        workshop_refresh(mut s)
+        assert s.p.shots[0].prompt == "Changed" && s.workshop_ui.tab == 3
+
+        ws_test_action(mut s, "cp:compare:Rough cut")
+        assert s.workshop_ui.error.is_empty() && !s.workshop_ui.cp_compare.is_empty()
+        assert s.workshop_ui.cp_compare.contains("prompt")
+
+        ws_test_action(mut s, "cp:restore:Rough cut")
+        assert s.workshop_ui.error.is_empty()
+        assert s.p.shots[0].prompt == "A harbor"
+        assert s.workshop_ui.checkpoints.len() == 1
+
+        ws_test_action(mut s, "cp:delete:Rough cut")
+        assert s.workshop_ui.error.is_empty()
+        assert s.workshop_ui.checkpoints.is_empty() && s.p.checkpoints.is_empty()
+    }
+}
+
+test "workshop shorts highlight make reframe safe translate and open actions" {
+    provide { std.sys.Host } {
+        let scratch = ws_test_root("short")
+        std.sys.Fs.create_dir(scratch)?
+        defer { let _ = try std.sys.Fs.remove_tree(scratch) }
+        let root = "$scratch/Crimson"
+        let p = create_project(root, "reel", "Reel", "", "16:9", 30, "", "", false)?
+        p.shots = [Shot { id: "shot-01", name: "Talk", kind: "media", video_path: "/talk.mp4", duration_ms: 150000, source_ms: 150000 }]
+        let p = save_project(root, move p)?
+        let s = new_studio(root, ".", p)
+        s.sheet = .Workshop
+        workshop_open(mut s)
+        ws_test_action(mut s, "tab:4")
+
+        ws_test_action(mut s, "short:highlights")
+        assert s.workshop_ui.error.is_empty()
+        assert s.workshop_ui.highlights.len() == 3 && s.workshop_ui.highlight_ix == 0
+        ws_test_action(mut s, "short:pick:1")
+        assert s.workshop_ui.highlight_ix == 1
+
+        set_field(mut s, .Tool(WF_SHORT_NAME), "Promo")
+        ws_test_action(mut s, "short:make")
+        assert s.workshop_ui.error.is_empty()
+        assert !s.workshop_ui.short_id.is_empty()
+        assert s.workshop_ui.short_message.contains("Promo")
+        let short_id = s.workshop_ui.short_id.clone()
+        let made = load_project(root, short_id.clone())?
+        assert made.format.aspect == "9:16" && made.id == short_id
+        assert s.p.id == "reel" && s.p.shots.len() == 1
+
+        ws_test_action(mut s, "short:safe")
+        assert s.workshop_ui.error.is_empty() && s.workshop_ui.safe_text.contains("No safe area")
+
+        ws_test_action(mut s, "short:reframe")
+        assert s.workshop_ui.error.is_empty()
+        assert s.p.format.aspect == "9:16" && s.p.safe_area.enabled
+        assert load_project(root, "reel")?.format.aspect == "9:16"
+
+        ws_test_action(mut s, "short:safe")
+        assert s.workshop_ui.error.is_empty() && s.workshop_ui.safe_text.contains("Safe area")
+
+        set_field(mut s, .Tool(WF_SHORT_MAP), "Hello=Hola")
+        ws_test_action(mut s, "short:translate")
+        assert s.workshop_ui.error.is_empty()
+        assert s.workshop_ui.short_message.contains("Translated")
+
+        ws_test_action(mut s, "short:open")
+        assert s.p.id == short_id && s.sheet is .None
+    }
+}
+
+test "workshop story imports edits beat plans applies regenerates animatic and exports" {
+    provide { std.sys.Host } {
+        let scratch = ws_test_root("story")
+        std.sys.Fs.create_dir(scratch)?
+        defer { let _ = try std.sys.Fs.remove_tree(scratch) }
+        let root = "$scratch/Crimson"
+        let p = ws_test_project(root, "reel", "Reel")?
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.write_text("$root/script.fountain", WS_TEST_SCRIPT.clone())?
+        let s = new_studio(root, "/nonexistent", p)
+        s.sheet = .Workshop
+        workshop_open(mut s)
+
+        set_field(mut s, .Tool(WF_SCRIPT), "$root/script.fountain".clone())
+        ws_test_action(mut s, "story:import")
+        assert s.workshop_ui.error.is_empty()
+        assert s.p.story.beats.len() == 3 && s.p.story.acts.len() == 2
+        assert load_project(root, "reel")?.story.beats.len() == 3
+
+        let first_beat = s.p.story.beats[0].id.clone()
+        ws_test_action(mut s, "story:beat:$first_beat")
+        assert s.workshop_ui.beat_id == first_beat && !s.workshop_ui.beat_summary.is_empty()
+        set_field(mut s, .Tool(WF_BEAT_SUMMARY), "Mara reaches the lamp stair.")
+        ws_test_action(mut s, "story:savebeat")
+        assert s.workshop_ui.error.is_empty()
+        assert s.p.story.beats[0].summary == "Mara reaches the lamp stair."
+
+        ws_test_action(mut s, "story:plan")
+        assert s.workshop_ui.error.is_empty() && !s.workshop_ui.story_plan_json.is_empty()
+        assert s.workshop_ui.story_result.contains("Story plan ready")
+        ws_test_action(mut s, "story:apply")
+        assert s.workshop_ui.error.is_empty()
+        assert s.p.shots.len() >= 5 && s.workshop_ui.story_plan_json.is_empty()
+
+        ws_test_action(mut s, "story:regen")
+        assert s.workshop_ui.error.is_empty() && !s.workshop_ui.story_plan_json.is_empty()
+        assert s.workshop_ui.story_result.contains("Regeneration plan ready")
+
+        ws_test_action(mut s, "story:animatic")
+        assert s.workshop_ui.error.is_empty()
+        assert s.workshop_ui.story_result.contains("Animatic built")
+        assert s.p.story.revision > 1
+
+        set_field(mut s, .Tool(WF_EXPORT), "$root/export.fountain".clone())
+        ws_test_action(mut s, "story:export")
+        assert s.workshop_ui.error.is_empty()
+        assert std.sys.Fs.exists("$root/export.fountain")?
+        let exported = std.sys.Fs.read_text("$root/export.fountain")?
+        assert exported.contains("Harbor Light")
+    }
+}
+
+test "workshop edit plans preview apply undo and job controls update persistent state" {
+    provide { std.sys.Host } {
+        let scratch = ws_test_root("plans")
+        std.sys.Fs.create_dir(scratch)?
+        defer { let _ = try std.sys.Fs.remove_tree(scratch) }
+        let root = "$scratch/Crimson"
+        let p = ws_test_project(root, "reel", "Reel")?
+        let s = new_studio(root, ".", p)
+        s.sheet = .Workshop
+        workshop_open(mut s)
+        ws_test_action(mut s, "tab:1")
+
+        set_field(mut s, .Tool(WF_INSTRUCTION), "trim shot-02 by 15 frames")
+        set_field(mut s, .Tool(WF_PLAN_KEY), "ui-trim")
+        ws_test_action(mut s, "plans:preview")
+        assert s.workshop_ui.error.is_empty()
+        assert !s.workshop_ui.plan_json.is_empty() && s.workshop_ui.plan_steps.len() == 1
+        assert s.workshop_ui.plan_summary.contains("shot-02") && s.workshop_ui.plan_steps[0].contains("trim")
+        assert s.p.applied_plans.is_empty()
+
+        ws_test_action(mut s, "plans:apply")
+        assert s.workshop_ui.error.is_empty()
+        assert s.p.applied_plans.len() == 1 && s.p.applied_plans[0].key == "ui-trim"
+        assert s.p.shots[1].duration_ms != 3000
+        assert load_project(root, "reel")?.applied_plans.len() == 1
+
+        ws_test_action(mut s, "plans:undo:ui-trim")
+        assert s.workshop_ui.error.is_empty()
+        assert s.p.applied_plans.is_empty() && s.p.shots[1].duration_ms == 3000
+        assert load_project(root, "reel")?.shots[1].duration_ms == 3000
+
+        let spec = std.json.Value.parse(r#"{"key":"render-1","kind":"render","target":"shot-01","steps_total":4,"state":"running"}"#) ?? .Null
+        let _ = create_job(root, "reel", spec)?
+        ws_test_action(mut s, "jobs:refresh")
+        assert s.workshop_ui.error.is_empty() && s.workshop_ui.jobs.len() == 1
+        let job_id = s.workshop_ui.jobs[0].id.clone()
+        assert s.workshop_ui.jobs[0].state == "running"
+
+        ws_test_action(mut s, "jobs:pause:$job_id")
+        assert s.workshop_ui.error.is_empty() && s.workshop_ui.jobs[0].state == "paused"
+        ws_test_action(mut s, "jobs:resume:$job_id")
+        assert s.workshop_ui.error.is_empty() && s.workshop_ui.jobs[0].state == "running"
+        ws_test_action(mut s, "jobs:cancel:$job_id")
+        assert s.workshop_ui.error.is_empty() && s.workshop_ui.jobs[0].state == "cancelling"
+        ws_test_action(mut s, "jobs:cancel:$job_id")
+        assert s.workshop_ui.error.is_empty() && s.workshop_ui.jobs[0].state == "cancelled"
+        ws_test_action(mut s, "jobs:retry:$job_id")
+        assert s.workshop_ui.error.is_empty() && s.workshop_ui.jobs[0].state == "queued"
+        assert s.workshop_ui.jobs[0].events.len() >= 5
+        assert s.workshop_ui.tab == 1
+    }
+}
+
+test "workshop delivery reports continuity writes shot lists and handles missing exports" {
+    provide { std.sys.Host } {
+        let scratch = ws_test_root("delivery")
+        std.sys.Fs.create_dir(scratch)?
+        defer { let _ = try std.sys.Fs.remove_tree(scratch) }
+        let root = "$scratch/Crimson"
+        let p = ws_test_project(root, "reel", "Reel")?
+        let s = new_studio(root, ".", p)
+        s.sheet = .Workshop
+        workshop_open(mut s)
+        ws_test_action(mut s, "tab:5")
+
+        ws_test_action(mut s, "del:continuity")
+        assert !s.workshop_ui.delivery_result.is_empty()
+        assert s.workshop_ui.delivery_result.contains("Continuity")
+
+        ws_test_action(mut s, "del:shotlist")
+        assert s.workshop_ui.error.is_empty()
+        assert !s.workshop_ui.shot_preview.is_empty() && s.workshop_ui.shot_preview.contains("Shot List")
+
+        set_field(mut s, .Tool(WF_SHOTLIST_PATH), "$root/shotlist.md".clone())
+        ws_test_action(mut s, "del:shotlist")
+        assert s.workshop_ui.error.is_empty() && std.sys.Fs.exists("$root/shotlist.md")?
+        assert std.sys.Fs.read_text("$root/shotlist.md")?.contains("Shot List")
+        assert s.workshop_ui.shot_preview.is_empty()
+
+        ws_test_action(mut s, "del:cache")
+        assert s.workshop_ui.error.is_empty() && s.workshop_ui.cache_info.contains("entries")
+        ws_test_action(mut s, "del:clearcache")
+        assert s.workshop_ui.error.is_empty() && s.workshop_ui.delivery_result.contains("Cache cleared")
+
+        // No exports yet: manifest and publish errors are shown, not raised.
+        ws_test_action(mut s, "del:manifest")
+        assert !s.workshop_ui.error.is_empty()
+        set_field(mut s, .Tool(WF_MANIFEST_PATH), "$root/missing.json".clone())
+        ws_test_action(mut s, "del:verify")
+        assert !s.workshop_ui.error.is_empty()
+        ws_test_action(mut s, "del:publish")
+        assert !s.workshop_ui.error.is_empty()
+        assert s.workshop_ui.tab == 5
+    }
+}
+
+test "workshop open and drawing stay safe on home and unsaved projects" {
+    provide { std.sys.Host } {
+        let s = new_studio("/nowhere", "/nowhere", Project { id: "p", name: "P" })
+        s.home = true
+        s.sheet = .Workshop
+        workshop_open(mut s)
+        assert s.workshop_ui.tab == 0 && s.workshop_ui.presets.is_empty()
+        assert on_screen(s, [card_id().child("workshop_sheet")])
+
+        s.home = false
+        s.sheet = .Workshop
+        workshop_open(mut s)
+        assert s.workshop_ui.presets.len() >= 8
+        ws_test_action(mut s, "gfx:preview")
+        assert s.workshop_ui.error.is_empty()
+        for i in 0..6u64 {
+            s.workshop_ui.tab = i
+            assert on_screen(s, [card_id().child("workshop_sheet")])
+        }
+    }
+}

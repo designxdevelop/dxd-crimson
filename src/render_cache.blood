@@ -59,7 +59,7 @@ pub struct CacheClearReport {
     pub index_path: str = "",
 }
 
-@derive(std.Json)
+@derive(std.Json, Copy)
 pub struct CacheTrimReport {
     pub removed: u64 = 0,
     pub remaining: u64 = 0,
@@ -259,7 +259,7 @@ priv fn input_hash(path: str) -> str needs { std.sys.Fs } {
 /// Stable digest of a shot's recipe and the content of its input files.
 pub fn render_cache_key_shot(p: Project, s: Shot) -> str needs { std.sys.Fs } {
     let parts: Vec<str> = []
-    parts.push("shot-cache-v1".clone())
+    parts.push("shot-cache-v1")
     parts.push(s.kind.clone())
     parts.push(s.id.clone())
     parts.push(s.render_key.clone())
@@ -279,7 +279,7 @@ pub fn render_cache_key_shot(p: Project, s: Shot) -> str needs { std.sys.Fs } {
 /// Stable digest of an audio clip's recipe and the content of its file.
 pub fn render_cache_key_audio(c: AudioClip) -> str needs { std.sys.Fs } {
     let parts: Vec<str> = []
-    parts.push("audio-cache-v1".clone())
+    parts.push("audio-cache-v1")
     parts.push(c.id.clone())
     parts.push(c.track.clone())
     parts.push(c.name.clone())
@@ -295,7 +295,7 @@ pub fn render_cache_key(p: Project, target: str) -> str needs { std.sys.Fs } {
         if c.id == target { return render_cache_key_audio(c) }
     }
     let parts: Vec<str> = []
-    parts.push("artifact-cache-v1".clone())
+    parts.push("artifact-cache-v1")
     parts.push(p.id.clone())
     parts.push(target.clone())
     parts.push(std.json.encode(p.format))
@@ -403,7 +403,7 @@ pub fn cache_verify(root: str, p: Project) -> CacheVerifyReport needs { std.sys.
             continue
         }
         let bytes = stat_len(e.path)
-        let digest = try { file_sha256_hex(e.path)? } catch { CrimsonError { .. } => "" }
+        let digest = try { file_sha256_hex(e.path)? } catch { CrimsonError { .. } => "unreadable" }
         if bytes != e.bytes || digest != e.sha256 {
             report.corrupted.push(e.path.clone())
             delete_managed(root, p, e.path)
@@ -508,7 +508,7 @@ pub fn cache_put_shot(root: str, p: Project, shot_id: str) -> Option<CacheEntry>
     let source = if !s.video_path.is_empty() && is_file_lstat(s.video_path) { s.video_path.clone() }
         else if !s.image_path.is_empty() && is_file_lstat(s.image_path) { s.image_path.clone() }
         else { return .None }
-    let key = render_cache_key_shot(p, s)
+    let key = render_cache_key(p, shot_id)
     try { .Some(cache_store(root, p, "shot", shot_id, key, source)?) } catch { CrimsonError { .. } => .None }
 }
 
@@ -516,14 +516,14 @@ pub fn cache_put_shot(root: str, p: Project, shot_id: str) -> Option<CacheEntry>
 pub fn cache_get_shot(root: str, p: Project, shot_id: str) -> Option<CacheHit> needs { std.sys.Fs, std.sys.Clock } {
     let .Some(ix) = find_shot_index(p, shot_id) else { return .None }
     let s = p.shots[ix]
-    let key = render_cache_key_shot(p, s)
+    let key = render_cache_key(p, shot_id)
     let looked: Option<CacheHit> = try { cache_lookup(root, p, "shot", shot_id, key)? } catch { CrimsonError { .. } => .None }
     let .Some(hit) = looked else { return .None }
     let dest = if !s.video_path.is_empty() { s.video_path.clone() } else { s.image_path.clone() }
     if dest.is_empty() { return .Some(hit) }
     if cache_restore(root, p, hit.clone(), dest) { return .Some(hit) }
     if is_file_lstat(dest) && stat_len(dest) == hit.bytes {
-        let digest = try { file_sha256_hex(dest)? } catch { CrimsonError { .. } => "" }
+        let digest = try { file_sha256_hex(dest)? } catch { CrimsonError { .. } => "unreadable" }
         if digest == hit.sha256 { return .Some(hit) }
     }
     .None
@@ -560,7 +560,7 @@ priv fn cache_get_result(hit: bool, restored: bool, path: str, sha256: str) -> s
 pub fn cache_cli(root: str, repo_root: str, args: [str]) -> Result<str, CrimsonError> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
     let _ = repo_root
     let tokens = cache_tokens(args)
-    if tokens.len() < 2 { fail crimson_err("usage", "usage: crimson cache <project> list|stats|verify|clear|put|get ...") }
+    if tokens.len() < 2 { fail crimson_err("usage", "usage: crimson cache <project> list|stats|verify|trim|clear|put|get ...") }
     let project_ref = tokens[0].clone()
     let action = tokens[1].clone()
     let rest = tokens[2..tokens.len()]
@@ -569,6 +569,11 @@ pub fn cache_cli(root: str, repo_root: str, args: [str]) -> Result<str, CrimsonE
     if action == "list" { return .Ok(std.json.encode(cache_list(at, p)?)) }
     if action == "stats" { return .Ok(std.json.encode(cache_stats(at, p)?)) }
     if action == "verify" { return .Ok(std.json.encode(cache_verify(at, p)?)) }
+    if action == "trim" {
+        let max_text = cache_flag_val(rest, "--max", "${MAX_CACHE_ENTRIES}")
+        let max_entries = try { std.num.parse_u64(max_text)? } catch { std.Malformed { .. } => fail crimson_err("usage", "Give --max as a positive number."), std.Overflow { .. } => fail crimson_err("usage", "Give --max as a positive number.") }
+        return .Ok(std.json.encode(cache_trim(at, p, max_entries)?))
+    }
     if action == "clear" { return .Ok(std.json.encode(cache_clear(at, p)?)) }
     if action == "put" || action == "get" {
         let positional: Vec<str> = []
@@ -584,7 +589,7 @@ pub fn cache_cli(root: str, repo_root: str, args: [str]) -> Result<str, CrimsonE
         let source_flag = cache_flag_val(rest, "--source", cache_flag_val(rest, "--file", ""))
         let dest_flag = cache_flag_val(rest, "--dest", cache_flag_val(rest, "--out", ""))
         if action == "put" {
-            let kind = if !kind_flag.is_empty() { kind_flag.clone() } else if positional.len() >= 4 { positional[0].clone() } else { "artifact".clone() }
+            let kind = if !kind_flag.is_empty() { kind_flag.clone() } else if positional.len() >= 4 { positional[0].clone() } else { "artifact" }
             let target0 = if !target_flag.is_empty() { target_flag.clone() } else if positional.len() >= 4 { positional[1].clone() } else { "" }
             let key0 = if !key_flag.is_empty() { key_flag.clone() } else if positional.len() >= 4 { positional[2].clone() } else { "" }
             let source = if !source_flag.is_empty() { source_flag.clone() } else if positional.len() >= 4 { positional[3].clone() } else if !positional.is_empty() { positional[0].clone() } else { "" }
@@ -593,7 +598,7 @@ pub fn cache_cli(root: str, repo_root: str, args: [str]) -> Result<str, CrimsonE
             let key = if key0.is_empty() { "artifact-${file_sha256_hex(source)?}" } else { key0 }
             return .Ok(std.json.encode(cache_store(at, p, kind, target, key, source)?))
         }
-        let kind = if !kind_flag.is_empty() { kind_flag.clone() } else if positional.len() >= 4 { positional[0].clone() } else { "artifact".clone() }
+        let kind = if !kind_flag.is_empty() { kind_flag.clone() } else if positional.len() >= 4 { positional[0].clone() } else { "artifact" }
         let target = if !target_flag.is_empty() { target_flag.clone() } else if positional.len() >= 4 { positional[1].clone() } else if positional.len() >= 1 { positional[0].clone() } else { "" }
         let key = if !key_flag.is_empty() { key_flag.clone() } else if positional.len() >= 4 { positional[2].clone() } else if positional.len() >= 2 { positional[1].clone() } else { "" }
         let dest = if !dest_flag.is_empty() { dest_flag.clone() } else if positional.len() >= 4 { positional[3].clone() } else if positional.len() >= 3 { positional[2].clone() } else { "" }
@@ -626,7 +631,7 @@ pub fn cache_mcp(root: str, repo_root: str, tool: str, args: std.json.Value) -> 
     let _ = repo_root
     let project_ref = cache_arg_str(args, "project_id", "")
     let action0 = cache_arg_str(args, "action", "list")
-    let action = if action0.is_empty() { "list".clone() } else { action0 }
+    let action = if action0.is_empty() { "list" } else { action0 }
     let (at, id) = find_video(root, project_ref)?
     let p = load_project(at, id)?
     let out = if action == "list" {
