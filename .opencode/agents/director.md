@@ -39,7 +39,7 @@ The project's style describes how the video should feel. Let the brief guide the
 
 For a `baku_3d` shot with template `world`, call `crimson_world` with the project and clip IDs for the scene API. Send your program as `scene`. Check the four returned frames against the shot description and fix any problems.
 
-For a `through` transition, make the following clip first so it can appear in the opening of the preceding world. For `flow`, generated film continues from the last frame of the previous world or film. Verify the join with `crimson_look`.
+Use the transition settings on the timeline. The scene API supplies any extra requirements for a join. Verify it with `crimson_look`.
 
 ## A short film
 

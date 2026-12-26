@@ -1,0 +1,31 @@
+# Crimson roadmap
+
+## 1.1.1 · Fixes in this patch
+
+- **Storyboards.** With **From the brief**, the planner develops a direction for this video and carries it across sections. Only a world with a **Through** transition gets instructions for building an opening. Review the direction in **Ideas** and the shots on the timeline before choosing **Make all**. A new storyboard starts fresh.
+- **Voice timing.** The planner leaves space for narration and checks the actual recording lengths as they arrive. It fits the lines around dialogue and manually placed voices. Audio files imported together or added consecutively from Media start one after another, even across tracks.
+- **Timeline nudging.** Use **⌘←** or **⌘→** to move selected sounds and overlays one frame. Add Shift for ten frames. Use Ctrl on Windows and Linux. Clips on the main video row stay connected.
+- **Captions.** Cutting a word updates generated text, highlighting and the next SRT. Separate subtitle imports survive regeneration. Motion accepts up to 10,000 cues at once in groups of 1,000.
+- **Exports.** A missing linked sound stops a final movie export before the batch writes any files. Restore the file, relink it or mute the track. The previous master stays on disk.
+
+See [editing](editing.md), [worlds](worlds.md) and [export](exports.md) for the controls.
+
+## 1.2.0 · Proposed features
+
+The goal is to turn a long recording into several editable shorts, keep the original cut intact and give each edit its own look. These six proposals are for 1.2.0.
+
+1. **Suggest three highlights.** Start with a podcast or interview. Review three suggested passages with timecodes, duration and a short reason for each. Adjust the boundaries, then turn the picks into captioned timelines. Show what transcript data would leave the computer and the estimated cost before calling a model.
+2. **Search Words and make a clip from a selection.** Jump between matches, select a passage and preview its boundaries. Create a named timeline that reuses the source media and keeps speech, picture and captions together. This path should work locally without a provider key.
+3. **Resume interrupted generation.** Save completed storyboard sections and outstanding provider job IDs. After a restart, recover completed work and check the status of submitted jobs before offering a retry. Flag uncertain charges before resubmitting a paid job.
+4. **Set a project budget.** Keep a spending limit across sessions, takes and retries. Show what has been spent, what is pending and the estimate for the next action. Pause before exceeding the limit and ask for a decision when a price is unknown.
+5. **Preview media and mark In and Out.** Scrub a recording or listen to a sound in Media, set the range and insert just that part. Keep the original file available for later trims.
+6. **Browse and build fades and transitions.** Preview a transition on the two clips at the cut, adjust it and save it to a personal library for reuse across projects.
+
+**Recommended first milestone** is the local selection workflow in item 2. Use it to verify a quote starts and ends on the intended words, captions follow the cut and the source timeline stays untouched. Highlight suggestions can then use the same editing operation.
+
+### Fades and transitions
+
+- **Library.** Search by name or browse fades, dissolves, dips to color, wipes, slides, zooms, blurs, masks and audio crossfades. Loop the cut with the actual clips. Mark favorites and keep recent choices close at hand.
+- **Controls.** Set duration in frames or seconds, align the effect before, across or after the cut and adjust easing, direction and color where relevant. Edit picture and sound fades independently or link them. Show how much footage is available on either side of the cut.
+- **Custom transitions.** Start from scratch or duplicate a preset. Keyframe the incoming and outgoing clips in Motion, combine transforms, opacity, masks and effects, then name and save the result. Support importing and exporting presets.
+- **Acceptance check.** Build a custom wipe with an audio crossfade. Apply it in a second project at a different frame rate, then edit the library preset. Both saved projects should retain their original timing and appearance. Verify preview, export and undo on Mac, Windows and Linux.

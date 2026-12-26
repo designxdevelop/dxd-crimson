@@ -83,49 +83,99 @@ priv fn on_dark(hex: str) -> str {
     out
 }
 
+priv const CAPTIONS_PER_GROUP: u64 = 1_000
+priv const CAPTIONS_PER_IMPORT: u64 = 10_000
+
+/// Imported captions and captions from an exported soundtrack are independent of Words.
 pub fn add_caption_layers(mut p: Project, cues: Vec<Caption>) needs { std.sys.Clock } fails { CrimsonError } {
-    if cues.is_empty() || cues.len() > 1000 { fail crimson_err("bad_srt", "Use 1–1,000 captions per Motion group.") }
-    let w = std.json.Writer.new()
-    let stamp = now_ms()
-    w.begin_object()
-    w.field_str("type", "group")
-    w.field_str("id", "subtitles-$stamp")
-    w.field_str("name", "Captions")
-    w.field_u64("start_ms", 0)
-    w.field_u64("duration_ms", compute_timeline(p).total_ms)
-    w.key("layers")
-    w.begin_array()
-    for i in 0..cues.len() {
-        let c = cues[i]
-        w.begin_object()
-        w.field_str("id", "subtitle-$stamp-$i")
-        w.field_str("type", "caption")
-        w.field_str("text", c.text)
-        w.field_u64("start_ms", c.start_ms)
-        w.field_u64("duration_ms", c.end_ms - c.start_ms)
-        w.field_u64("x", 50)
-        w.field_u64("y", 83)
-        w.field_u64("width", 84)
-        w.field_u64("height", 20)
-        w.field_u64("fontSize", 4)
-        w.field_u64("weight", 650)
-        w.field_u64("hug", 1)
-        w.field_u64("radius", 22)
-        w.field_str("color", "#ffffff")
-        w.field_str("background", "#0c0c0ed9")
-        w.field_str("highlight", on_dark(p.brand.primary_color))
-        if !c.words.is_empty() {
-            w.key("wordTimes")
-            w.begin_array()
-            for t in c.words { w.u64(t) }
-            w.end_array()
+    append_captions(mut p, cues, false)?
+}
+
+pub fn add_generated_captions(mut p: Project, cues: Vec<Caption>) needs { std.sys.Clock } fails { CrimsonError } {
+    append_captions(mut p, cues, true)?
+}
+
+/// Two imports can share a clock tick. Even a cue moved out of its group keeps its id.
+priv fn caption_stamp_used(layer: std.json.Value, group: str, cue: str, depth: u64) -> bool {
+    let id = json_text(layer, "id")
+    if id.starts_with(group) || id.starts_with(cue) { return true }
+    if depth < 12 && layer.get_view("layers") is .Some(children) {
+        for i in 0..children.len() {
+            if children.at_view(i) is .Some(child) && caption_stamp_used(child, group, cue, depth + 1) { return true }
         }
-        w.end_object()
     }
-    w.end_array()
+    false
+}
+
+priv fn append_captions(mut p: Project, cues: Vec<Caption>, from_words: bool) needs { std.sys.Clock } fails { CrimsonError } {
+    if cues.is_empty() { fail crimson_err("bad_srt", "There are no captions to add.") }
+    if cues.len() > CAPTIONS_PER_IMPORT { fail crimson_err("bad_srt", "Add up to 10,000 captions at a time.") }
+    let stamp = now_ms()
+    while p.layers.any(|l| caption_stamp_used(l, "subtitles-$stamp", "subtitle-$stamp-", 0)) { stamp += 1 }
+    let total = compute_timeline(p).total_ms
+    let highlight = on_dark(p.brand.primary_color)
+    let parts = (cues.len() + CAPTIONS_PER_GROUP - 1) / CAPTIONS_PER_GROUP
+    let groups: Vec<std.json.Value> = []
+    for part in 0..parts {
+        let first = part * CAPTIONS_PER_GROUP
+        let stop = std.num.min(first + CAPTIONS_PER_GROUP, cues.len())
+        // Keep a single group's existing clock. Long imports only draw the groups active now.
+        // Use the full span of each group, even when an SRT overlaps or is out of order.
+        let (start, end) = if parts == 1 { (0u64, total) } else { (cues[first].start_ms, 0u64) }
+        for i in first..stop {
+            if cues[i].start_ms >= cues[i].end_ms { fail crimson_err("bad_srt", "Review the duration of cue ${i+1}.") }
+            if parts > 1 {
+                start = std.num.min(start, cues[i].start_ms)
+                end = std.num.max(end, cues[i].end_ms)
+            }
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("type", "group")
+        w.field_str("id", if parts == 1 { "subtitles-$stamp" } else { "subtitles-$stamp-${part + 1}" })
+        w.field_str("name", if parts == 1 { "Captions" } else { "Captions ${part + 1} of $parts" })
+        if from_words { w.field_bool("fromWords", true) }
+        w.field_u64("start_ms", start)
+        w.field_u64("duration_ms", end - start)
+        w.key("layers")
+        w.begin_array()
+        for i in first..stop {
+            write_caption(mut w, cues[i], "subtitle-$stamp-$i", start, highlight, from_words)
+        }
+        w.end_array()
+        w.end_object()
+        let group = try { std.json.Value.parse(w.finish())? } catch { _ => fail crimson_err("bad_srt", "Could not make caption layers.") }
+        groups.push(move group)
+    }
+    for group in move groups { p.layers.push(move group) }
+}
+
+priv fn write_caption(mut w: std.json.Writer, c: Caption, id: str, offset: u64, highlight: str, from_words: bool) {
+    w.begin_object()
+    w.field_str("id", id)
+    w.field_str("type", "caption")
+    if from_words { w.field_bool("fromWords", true) }
+    w.field_str("text", c.text)
+    w.field_u64("start_ms", c.start_ms - offset)
+    w.field_u64("duration_ms", c.end_ms - c.start_ms)
+    w.field_u64("x", 50)
+    w.field_u64("y", 83)
+    w.field_u64("width", 84)
+    w.field_u64("height", 20)
+    w.field_u64("fontSize", 4)
+    w.field_u64("weight", 650)
+    w.field_u64("hug", 1)
+    w.field_u64("radius", 22)
+    w.field_str("color", "#ffffff")
+    w.field_str("background", "#0c0c0ed9")
+    w.field_str("highlight", highlight)
+    if !c.words.is_empty() {
+        w.key("wordTimes")
+        w.begin_array()
+        for t in c.words { w.u64(t) }
+        w.end_array()
+    }
     w.end_object()
-    let group = try { std.json.Value.parse(w.finish())? } catch { _ => fail crimson_err("bad_srt", "Could not make caption layers.") }
-    p.layers.push(group)
 }
 
 priv fn subrip(cues: Vec<Caption>) -> str fails { CrimsonError } {
@@ -177,6 +227,56 @@ test "SRT round trips nested clips and clamps the last cue to the edit" {
     let rows: Vec<Caption> = []
     collect_captions(group, 0, 9000, 0, mut rows)
     assert rows.len() == 1 && rows[0].start_ms == 475 && rows[0].end_ms == 1225
+}
+
+test "long captions keep the project clock and word highlights across Motion groups" {
+    let p = Project { id: "film", name: "Film", shots: [Shot { id: "s", name: "Talk", duration_ms: 3_600_000 }] }
+    let cues: Vec<Caption> = []
+    for i in 0u64..1_001u64 {
+        let at = i * 3500 + 125
+        cues.push(Caption { start_ms: at, end_ms: at + 1250, text: "Line $i", words: [0, 675] })
+    }
+    provide { std.sys.Clock.Fixed } {
+        add_generated_captions(mut p, cues)?
+        let saved = std.json.decode<Project>(std.json.encode(p))?
+        assert saved.layers.len() == 2
+        assert ms_of(saved.layers[0], "start_ms") == 125 && ms_of(saved.layers[0], "duration_ms") == 999 * 3500 + 1250
+        assert ms_of(saved.layers[1], "start_ms") == 3_500_125 && ms_of(saved.layers[1], "duration_ms") == 1250
+        assert subrip(visible_captions(saved))? == subrip(cues)?
+        // Importing an SRT alongside the generated captions does not claim it for Words.
+        add_caption_layers(mut p, read_subrip(subrip(cues)?, 3_600_000)?)?
+        assert p.layers.len() == 4
+        let ids = Set.new<str>()
+        for i in 0..p.layers.len() {
+            let group = p.layers[i]
+            assert ids.insert(json_text(group, "id"))
+            assert mcp_arg_bool(group, "fromWords", false) == (i < 2)
+            let .Some(items) = group.get_view("layers") else { assert false; return }
+            assert items.len() == (if i % 2 == 0 { 1000 } else { 1 })
+            for j in 0..items.len() {
+                let .Some(c) = items.at_view(j) else { assert false; return }
+                assert ids.insert(json_text(c, "id"))
+                assert ms_of(c, "start_ms") == j * 3500
+                assert mcp_arg_bool(c, "fromWords", false) == (i < 2)
+                if i < 2 { assert c.get_view("wordTimes") is .Some(words) && words.encode() == "[0,675]" }
+                else { assert c.get_view("wordTimes").is_none() }
+            }
+        }
+    }
+}
+
+test "long captions reject a bad final group without changing existing layers" {
+    let p = Project { id: "film", name: "Film", shots: [Shot { id: "s", name: "Talk", duration_ms: 9000 }] }
+    let cue = Caption { start_ms: 100, end_ms: 1200, text: "Hello" }
+    provide { std.sys.Clock.Fixed } {
+        add_caption_layers(mut p, [cue.clone()])?
+        let before = p.layers.clone()
+        let cues = Vec.filled(CAPTIONS_PER_GROUP, cue.clone())
+        cues.push(Caption { start_ms: 4000, end_ms: 3500, text: "Backwards" })
+        assert (try add_generated_captions(mut p, cues)).is_err()
+        assert (try add_caption_layers(mut p, Vec.filled(CAPTIONS_PER_IMPORT + 1, cue.clone()))).is_err()
+        assert p.layers == before
+    }
 }
 
 test "a spoken word can be read on the dark box in every brand color" {

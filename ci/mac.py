@@ -5,6 +5,7 @@ work = os.environ.get("CRIMSON_TEST_TMP", "/tmp")
 env = {**os.environ, "PATH": os.path.expanduser("~/.blood/bin:") + os.environ["PATH"], "NODE_PATH": f"{work}/jsdom/node_modules",
        **{f"{k}_API_KEY": "no key" for k in ("GEMINI", "OPENAI", "OPENCODE", "ANTHROPIC")}}
 tests = {"color": ["python3", "tests/test_color.py"], "studio": ["python3", "tests/test_studio.py"], "e2e": ["tests/test_e2e.sh"],
+  "captions": ["python3", "tests/test_captions.py"],
   "bridges": ["python3", "-m", "unittest", "tests/test_bridges.py", "tests/test_website_motion.py"], "providers": ["python3", "tests/test_providers.py"],
   "transcribe": ["python3", "tests/test_transcribe.py"], "zen_video": ["python3", "tests/test_zen_video.py"], "documents": ["tests/test_documents.sh"],
   "films": ["python3", "tests/test_films.py"], "capture": ["tests/test_capture.sh"], "motion": ["tests/test_motion.sh"], "voice": ["tests/test_voice.sh"], "panels": ["tests/test_panels.sh"],

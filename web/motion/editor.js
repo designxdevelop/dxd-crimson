@@ -442,12 +442,13 @@
     const duration = Math.min(3000, s.duration - s.head);
     return M.newLayer(kind, s.head, duration, s.brand, ratio());
   }
-  function add(...items) {
+  function add(item) { insertLayers([item], true); }
+  function insertLayers(items, nest) {
     if (!items.length) return;
     pause();
     mark();
     const selected = current();
-    if (selected.item.type === 'group' && !locked(selected) && selected.depth < 9 &&
+    if (nest && selected.item.type === 'group' && !locked(selected) && selected.depth < 9 &&
         items.every(layer => layer.start_ms >= selected.at && layer.start_ms < selected.until)) {
       for (const layer of items) {
         layer.duration_ms = Math.min(layer.duration_ms, selected.until - layer.start_ms);
@@ -550,9 +551,12 @@
         if (warnings.length) toast('Lottie import — ' + warnings.join(', ') + '.', true);
       } else {
         const items = imports.captions(raw, s.duration, s.brand);
-        const group = { ...M.newLayer('group', 0, s.duration), name: file.name, layers: items };
-        s.collapsed.add(group.id); add(group);
-        toast('Imported ' + items.length + ' captions. Expand the group to edit cues.');
+        const groups = imports.captionGroups(items, file.name, s.duration);
+        for (const group of groups) s.collapsed.add(group.id);
+        // A selected group may be shorter than the imported subtitles.
+        insertLayers(groups, false);
+        toast('Imported ' + items.length + ' captions. ' + (groups.length > 1
+          ? 'Expand any of the ' + groups.length + ' groups to edit cues.' : 'Expand the group to edit cues.'));
       }
     } catch (err) { toast(err.message, true); }
   });
@@ -684,12 +688,19 @@
     return part === 'right' ? [min - len, e.end - e.until] : [e.start - e.at, e.end - e.until];
   }
   const common = rooms => [Math.max(...rooms.map(r => r[0])), Math.min(...rooms.map(r => r[1]))];
-  function slide(by) {
+  function slide(by, repeat) {
     const list = picked();
     if (!list.length) return;
+    // Step from the displayed frame, even when an imported cue starts between frames.
+    // Apply one offset so the layers keep their spacing.
+    const at = (list.find(e => e.item.id === s.selected) || list[0]).at;
+    const from = M.frameMS(at, s.fps);
     const [lo, hi] = common(list.map(e => room(e)));
+    by = M.clamp(M.frameMS(from + by, s.fps) - at, lo, hi);
+    if (!by) return;
+    // A new press starts a new undo step even if Command swallowed the last keyup.
+    if (!repeat) s.history.merge = '';
     pause(); mark('slide');
-    by = M.clamp(by, lo, hi);
     for (const e of list) Object.assign(e.item, { start_ms: e.at - e.start + by, duration_ms: e.until - e.at });
     redraw();
   }
@@ -2939,6 +2950,7 @@
       else if (code === 'KeyX') cutOut();
       else if (code === 'KeyV') paste(alt);
       else if (code === 'KeyA') selectAll(shift);
+      else if (!alt && s.selected && (code === 'ArrowLeft' || code === 'ArrowRight')) slide(code === 'ArrowLeft' ? -frames : frames, e.repeat);
       else if (code === 'ArrowUp' || code === 'ArrowDown') {
         const list = listed(), i = list.findIndex(l => l.item.id === s.selected);
         choose(list[M.clamp(i < 0 ? 0 : i + (code === 'ArrowUp' ? -1 : 1), 0, list.length - 1)]?.item.id, false);
@@ -2955,7 +2967,7 @@
     else if (open || close) toHead(open ? 'in' : 'out', alt);
     else if ((code === 'KeyI' || code === 'KeyO') && s.selected) seek(code === 'KeyI' ? current().at : current().until - frame);
     else if (code === 'PageUp' || code === 'PageDown') {
-      if (alt) slide(code === 'PageUp' ? -Math.round(frames) : Math.round(frames));
+      if (alt) slide(code === 'PageUp' ? -frames : frames, e.repeat);
       else seek(s.head + (code === 'PageUp' ? -frames : frames));
     }
     else if (code === 'Backspace' || code === 'Delete') s.keys.length ? removeKeys() : layerOp('remove');

@@ -178,6 +178,20 @@ def verify(tmp):
         media(request, project, movie, "video/quicktime")
         media(request, project, first, "image/png")
 
+        # Even when a silent output comes first, a missing linked voice must
+        # stop the whole batch before any project writes or replacement renders.
+        clean = request("GET", BASE)["project"]
+        missing = {"id": "line", "name": "Interview", "track": "voice", "duration_ms": 150,
+                   "path": (project / "assets" / "offline.wav").as_posix()}
+        request("PUT", BASE, {**clean, "audio_clips": [missing]})
+        files = (manifest, movie, first)
+        intact = [(path.stat().st_mtime_ns, path.read_bytes()) for path in files]
+        for make in [False, True]:
+            error = request("POST", BASE + "/assemble", {"make": make, "deliveries": deliveries[::-1]}, status=409)
+            assert "missing_audio" in str(error) and "Interview" in str(error), error
+            assert [(path.stat().st_mtime_ns, path.read_bytes()) for path in files] == intact
+        request("PUT", BASE, {**request("GET", BASE)["project"], "audio_clips": clean["audio_clips"]})
+
         before = manifest.read_bytes()
         patch.write_text(json.dumps({"motions": {"unknown": motion}, "layers": []}))
         run(env, BINARY, "motion", "reel", "--file", patch, success=False)

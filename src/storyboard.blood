@@ -6,6 +6,7 @@ namespace dxd_crimson
 /// What a storyboard brings to a project.
 @derive(std.Json)
 pub struct Plan {
+    pub direction: str = "",
     pub shots: Vec<Shot> = [],
     pub audio: Vec<AudioClip> = [],
     pub cast: Vec<CastMember> = [],
@@ -19,6 +20,7 @@ pub struct Plan {
 
 /// Puts a storyboard in the place of the edit.
 pub fn apply_plan(mut p: Project, plan: Plan) {
+    p.story_direction = plan.direction.clone()
     let fresh = Brand {}
     if plan.brand is .Some(b) && (p.shots.is_empty() || p.brand == fresh) { p.brand = b.clone() }
     recast(mut p, plan)
@@ -31,8 +33,10 @@ pub fn apply_plan(mut p: Project, plan: Plan) {
     for c in plan.audio {
         let clip = c.clone()
         clip.id = next_audio_id(p)
+        if clip.track == "voice" { clip.planned_ms = .Some(clip.start_ms) }
         p.audio_clips.push(clip)
     }
+    fit_narration(mut p)
 }
 
 /// Whoever has a part again keeps their look, voice and picture. Whoever has none goes, unless the user put them there:
@@ -78,8 +82,10 @@ priv struct DraftBrand { pub name: str = "", pub tagline: str = "", pub color: s
 
 @derive(std.Json)
 priv struct Draft {
-    /// The one of STYLES it was planned in.
+    /// The direction chosen for this particular brief, shared by all sections.
     pub base: str = "",
+    /// Derived from the editor's selection, never from a provider's answer.
+    pub calm: bool = false,
     pub bpm: u64 = 128,
     /// How long the video should be. 0 leaves it at what its shots come to.
     pub seconds: f64 = 0.0,
@@ -91,7 +97,7 @@ priv struct Draft {
     pub brand: DraftBrand = DraftBrand {},
 }
 
-priv const DIRECTOR: str = r#"Plan a finished video shot by shot. Follow the brief first. Invent an approach specific to its subject. Choose the opening, imagery, pacing, transitions and ending yourself unless the brief specifies them.
+priv const DIRECTOR: str = r#"Plan a finished video from the brief. In "base", state the creative direction in one short sentence specific to this subject and audience. Let that idea guide the shots, sound and editing. Give each shot a purpose. Repeat a visual idea or camera move only when it serves the story. Honor the choices the user has already made.
 
 TIME
 Give this request’s length in "seconds". The storyboard timing settings take precedence over a time in the brief. If unspecified, use 7.5 for an intro, 15 for a teaser, 60 for a story and 30 otherwise. Choose "bpm" from 60 to 180. Give each shot a whole number of beats. The total should equal seconds × bpm / 60.
@@ -100,11 +106,11 @@ KINDS OF SHOT
 Use any combination that serves the brief.
 - title_card: "look" can be still, soft (up to nine words), stack (three to seven), quote (up to fourteen), slam (two to six), rows (one to four), or a 3D title in gold, molten or fog (one to six words, 4 to 7 seconds). Use "plain" or "brand" for "ground".
 - website: film a supplied "url" with "motion" scroll, hold or fly. For wall, list six to ten supplied URLs in "pages".
-- baku_3d: choose "look" world for a continuous 3D landscape shot (4 to 8 seconds). Describe the setting, light and camera in "prompt". Use film for people, interiors, forests or cities. Other looks are device_showcase for a page at "url", title_monolith for 3D lettering and product_turntable for an abstract object.
+- baku_3d: choose "look" world for a continuous 3D environment shot (4 to 8 seconds). Describe only this shot in "prompt". Put transitions in "enter". Use film for people and subjects outside the renderer’s capabilities. Other looks are device_showcase for a page at "url", title_monolith for 3D lettering and product_turntable for an abstract object.
 - gemini_veo: generated film, 3 to 8 seconds or up to 10 for a story. Describe one camera setup, action, light, movement and ambient sound in "prompt".
 - gemini_image: generated still. Describe the picture in "prompt" and choose "motion" push_in, pull_out, left or right.
 Keep generated footage and images free of lettering, logos and fabricated depictions of real clients or staff.
-"enter" can be cut, fade ("fade_ms" up to 3000), punch or flash. "through" is available after a world for film, a website or another world. If used, describe where the camera passes into the next shot in the world's prompt. "flow" continues film from the final frame of a world or another film.
+"enter" can be cut, fade ("fade_ms" up to 3000), punch or flash. "flow" continues film from the final frame of a world or another film.
 
 WORDS AND AUDIO
 Use only facts from the brief and supplied sources. Never invent claims, figures, clients, results or quotations. Keep "headline" to six words unless the title look specifies otherwise and "subheadline" to seven. Omit subheadlines for slam and rows.
@@ -148,12 +154,12 @@ priv fn storyboard_voices(config: ProviderConfig) -> Vec<str> {
 
 /// Responses and Messages both require closed objects. Unused fields take an
 /// empty value so the same schema and typed Draft work with every planner.
-priv fn draft_schema(config: ProviderConfig) -> str {
+priv fn draft_schema(config: ProviderConfig, through: bool) -> str {
     let voices = storyboard_voices(config)
     let schema = r#"{
         "type":"object","additionalProperties":false,
         "properties":{
-            "base":{"type":"string","enum":["calm","upbeat","cinematic","hype"]},
+            "base":{"type":"string","description":"Creative direction for this particular video"},
             "bpm":{"type":"integer"},
             "seconds":{"type":"number"},
             "cast":{"type":"array","items":{
@@ -172,7 +178,7 @@ priv fn draft_schema(config: ProviderConfig) -> str {
                     "look":{"type":"string","enum":["","soft","stack","quote","slam","rows","still","gold","molten","fog","world","device_showcase","title_monolith","product_turntable"]},
                     "ground":{"type":"string","enum":["","plain","brand"]},
                     "motion":{"type":"string","enum":["","wall","fly","scroll","hold","push_in","pull_out","left","right"]},
-                    "enter":{"type":"string","enum":["cut","fade","punch","flash","through","flow"]},
+                    "enter":{"type":"string","enum":ENTRANCES},
                     "fade_ms":{"type":"integer"},
                     "prompt":{"type":"string"},
                     "headline":{"type":"string"},
@@ -195,11 +201,57 @@ priv fn draft_schema(config: ProviderConfig) -> str {
         },
         "required":["base","bpm","seconds","cast","shots","voice","delivery","music","brand"]
     }"#
-    schema.replace("VOICES", std.json.encode(voices))
+    let entrances = if through { r#"["cut","fade","punch","flash","flow","through"]"# } else { r#"["cut","fade","punch","flash","flow"]"# }
+    schema.replace("ENTRANCES", entrances).replace("VOICES", std.json.encode(voices))
 }
 
-priv fn director_prompt(p: Project, brief: str, shot_count: u64, site: Option<Site>) -> str needs { std.sys.Clock } {
-    let out = "$DIRECTOR${style_brief(p.style, any_style())}$STORY"
+// Through changes how the world itself is built. Offer it only for a requested join.
+priv const THROUGH_RULE: str = "\nFor the requested Through transition, set the next shot’s entrance to \"through\". It can follow a world and must lead to film, a website or another world.\n"
+
+priv fn through_requested(text: str) -> bool {
+    for sentence in std.text.lower(text).replace("!", ".").replace("?", ".").split(".") {
+        if !sentence.contains("through") { continue }
+        let words = sentence.replace("’", "'").split_whitespace()
+        if ["no", "not", "don't", "never", "avoid", "without", "stop"].any(|w| words.contains(w)) { continue }
+        if sentence.contains("through transition") || sentence.contains("transition through") || describes_join(sentence) { return true }
+    }
+    false
+}
+
+priv fn describes_join(sentence: str) -> bool {
+    let .Ok(at) = try sentence.find("through ") else { return false }
+    let rest = sentence[at..sentence.len()]
+    ["into the next shot", "into the next scene", "into the next clip"].any(|s| rest.contains(s))
+}
+
+/// An out-of-schema join can also be written into the end of a generated
+/// description. Discard only that clause, leaving the subject and any earlier
+/// motion alone. Never run this on a user's own shot or an intentional join.
+priv fn world_without_join(prompt: str) -> str {
+    let words = prompt.split_whitespace()
+    let end = words.len()
+    if end < 5 || !describes_join(std.text.lower(prompt)) { return prompt.clone() }
+    let last = plain_word(words[end - 1])
+    if !["shot", "scene", "clip"].any(|w| last == w) { return prompt.clone() }
+    let at = end - 4
+    if std.text.lower(std.text.join(words.slice(at, end - 1), " ")) != "into the next" { return prompt.clone() }
+    while at > 0 {
+        at -= 1
+        if words[at].ends_with(".") { break }
+        if std.text.lower(words[at]) != "through" { continue }
+        let start = at
+        while start > 0 && !words[start - 1].ends_with(",") && !words[start - 1].ends_with(".") { start -= 1 }
+        if start > 0 && words.slice(start, at).any(|w| std.text.lower(w) == "camera") { at = start }
+        let scene = std.text.join(words.slice(0, at), " ")
+        if scene.ends_with(",") { scene = scene[0..scene.len() - 1].clone() }
+        if !scene.is_empty() { return if scene.ends_with(".") { scene } else { "$scene." } }
+        break
+    }
+    prompt.clone()
+}
+
+priv fn director_prompt(p: Project, brief: str, shot_count: u64, site: Option<Site>) -> str {
+    let out = "$DIRECTOR${style_brief(p.style)}$STORY"
     out.push("\nLeave unused fields empty. Do not invent website addresses.\n")
     out.push("\nTHE BRIEF\n${brief.trim()}\n")
     if shot_count > 0 { out.push("Use exactly $shot_count shots.\n") }
@@ -268,7 +320,8 @@ pub fn plan_sections(root: str, repo_root: str, p: Project, brief: str, shot_cou
     let fps = if p.format.fps == 0 { 30u64 } else { p.format.fps }
     let total = story_goal(p.story_length, 0)
     let duration = 0u64
-    let schema = draft_schema(p.provider)
+    let through = through_requested(brief) || through_requested(p.style)
+    let schema = draft_schema(p.provider, through)
     for i in 0..parts {
         let count = share_of(shot_count, i, parts)
         let span = share_of(total, i, parts)
@@ -277,10 +330,19 @@ pub fn plan_sections(root: str, repo_root: str, p: Project, brief: str, shot_cou
             say("Planning section ${i + 1} of $parts")
         }
         let prompt = director_prompt(shared, brief, count, site)
+        if through { prompt.push(THROUGH_RULE) }
         if parts > 1 { prompt.push(section_prompt(i, parts, total, span, previous, notes)) }
         let (answer, used) = ask_planner(root, p.provider, prompt, schema, [])?
         if !used.is_empty() { if !tokens.is_empty() { tokens.push(", ") }; tokens.push(used) }
         let draft = decode_storyboard(answer, shared.style)?
+        // A provider may return an entrance outside the schema. Keep automatic
+        // plans from turning the preceding world into a transition effect.
+        if !through {
+            for d in mut draft.shots {
+                if d.enter == "through" { d.enter = "cut" }
+                if d.kind == "baku_3d" { d.prompt = world_without_join(d.prompt) }
+            }
+        }
         if count > 0 && draft.shots.len() != count && p.story_length != (StoryLength {}) {
             fail crimson_err("wrong_count", "The planner returned ${draft.shots.len()} shots for a section that needs $count. Try Auto for the shot count.")
         }
@@ -288,7 +350,6 @@ pub fn plan_sections(root: str, repo_root: str, p: Project, brief: str, shot_cou
             draft.voice = project_voice(p.provider, draft.voice)
             base = draft.base.clone()
             first_brand = draft.brand.clone()
-            if shared.style.is_empty() { shared.style = base.clone() }
         } else {
             draft.voice = previous.voice.clone()
             draft.delivery = previous.delivery.clone()
@@ -332,6 +393,7 @@ pub fn plan_sections(root: str, repo_root: str, p: Project, brief: str, shot_cou
     let n = plan.shots.len()
     let usage = if tokens.is_empty() { "" } else { " ($tokens)" }
     let actual = compute_timeline(Project { id: "", name: "", format: Format { fps }, shots: plan.shots.clone() }).total_ms
+    plan.direction = base.clone()
     let log = "${provider_label(id)} ($model) planned $n shots, ${clock(actual)} long${if base.is_empty() { "" } else { ", $base" }}$usage. ${plan.note}".trim()
     (move plan, log)
 }
@@ -349,8 +411,8 @@ priv fn decode_storyboard(answer: str, style: str) -> Draft fails { CrimsonError
             || shot.pages.len() > 64 || shot.prompt.len() > 16384 || shot.say.len() > 4096
             || shot.headline.len() > 1024 || shot.subheadline.len() > 2048 || shot.credit.len() > 1024 || shot.dialogue.len() > 4096 || shot.cast.len() > 24 { fail invalid }
     }
-    // A style that was picked is not up to the planner.
-    draft.base = preset_of(if preset_of(style).is_empty() { draft.base } else { style })
+    draft.base = style_named(first_line(draft.base))
+    draft.calm = preset_of(style) == "calm"
     draft
 }
 
@@ -358,7 +420,7 @@ priv fn plan_from(draft: Draft, site: Option<Site>, fps: u64) -> Plan {
     let plan = Plan {}
     let bpm = std.num.max(60u64, std.num.min(draft.bpm, 180u64))
     let music = draft.music.trim()
-    let (calm, tempo) = (draft.base == "calm", bpm)
+    let (calm, tempo) = (draft.calm, bpm)
     if calm {
         // Music for a faster plan plays at half of its tempo: the cuts still land on it.
         if bpm > 100 { tempo = bpm / 2; bpm = tempo * 2 }
@@ -498,9 +560,18 @@ priv fn measured(shots: Vec<DraftShot>, seconds: f64, story: bool, bpm: u64) -> 
         beats.push(if made { std.num.clamp(own, least, most) } else { own })
     }
     for i in 0..shots.len() {
-        // The picture stays until the last line is over, and in a story until every one is.
+        // Every narrator gets to finish before the next line, even in an edit without a cast.
+        if shots[i].say.is_empty() { continue }
         let (need, room) = line_over(shots, beats, i, bpm)
-        if !shots[i].say.is_empty() && need > room && (story || i + 1 == shots.len()) { beats[i] += need - room }
+        if need <= room { continue }
+        // Let the read bridge silent shots without asking for impossible lengths of film.
+        let missing = need - room
+        for j in i..shots.len() {
+            if missing == 0 || (j > i && (!shots[j].say.is_empty() || !shots[j].dialogue.is_empty())) { break }
+            let add = std.num.min(missing, high[j] - beats[j])
+            beats[j] += add
+            missing -= add
+        }
     }
     let planned = beats.clone()
     let sum: u64 = 0
@@ -659,7 +730,38 @@ test "a draft becomes a cut on the beat, with its narration in place" {
     p.brand.name = "Mine"
     apply_plan(mut p, plan)
     assert p.brand.name == "Mine"
-    assert (try std.json.Value.parse(draft_schema(ProviderConfig {}))) is .Ok(_)
+    assert (try std.json.Value.parse(draft_schema(ProviderConfig {}, false))) is .Ok(_)
+}
+
+test "a brief sets its own direction without a preset or a preselected world transition" {
+    let p = Project { id: "t", name: "T" }
+    let brief = "A misty nocturnal cemetery on a dark obsidian hillside with stone monoliths and neon-green fireflies."
+    let other = director_prompt(p, "An observational portrait of a printmaker.", 0, .None)
+    let prompt = director_prompt(p, brief, 0, .None)
+    assert prompt.contains(brief) && !other.contains("fireflies")
+    for request in [prompt, other, edit_rules(p, "Rethink the framing."), talk_request(p, "a", "A wider shot.", [], false)] {
+        assert !request.contains("THE STYLE") && !request.contains("one thing that cannot be")
+        assert !request.contains("through an opening") && !request.contains("archway") && !request.contains("camera passes")
+    }
+    let schema = draft_schema(p.provider, false)
+    assert !schema.contains("\"through\"") && !schema.contains("\"hype\"")
+    assert !through_requested("Look through the trees. Cut to the next scene.")
+    assert !through_requested("Do not fly through anything into the next shot.")
+    assert !through_requested("Don't use a Through transition.")
+    assert !through_requested("Watch through a window. Dissolve into the next scene.")
+    assert through_requested("Move through the curtain into the next shot.")
+    let scene = "Fireflies drifting through low fog, cool moonlight overhead."
+    assert world_without_join(scene) == scene
+    assert world_without_join("Fireflies drifting through low fog, cool moonlight overhead, slow forward tracking camera gliding straight through a glowing green archway into the next shot.") == scene
+    assert world_without_join("Look through an archway at a sculptor.") == "Look through an archway at a sculptor."
+    assert through_requested("Use a Through transition") && draft_schema(p.provider, true).contains("\"through\"")
+    let idea = "Follow a single firefly as it briefly illuminates the inscriptions."
+    apply_plan(mut p, Plan { direction: idea.clone() })
+    assert p.story_direction == idea && !director_prompt(p, "A portrait of a printmaker.", 0, .None).contains(idea)
+    apply_plan(mut p, Plan {})
+    assert p.story_direction.is_empty() && p.style.is_empty()
+    let draft = decode_storyboard(std.json.encode(Draft { base: idea.clone(), shots: [DraftShot { kind: "baku_3d", look: "world", prompt: brief }] }), "")?
+    assert draft.base == idea && section_prompt(1, 2, 200000, 100000, draft, []).contains(idea)
 }
 
 test "the full storyboard prompt leaves the opening and shot mix to the brief" {
@@ -705,6 +807,20 @@ priv fn long_film(shots: u64, beats: u64, seconds: f64) -> Draft {
         })
     }
     d
+}
+
+test "Auto preserves room for early voiceovers without a cast, including a drop before the first word" {
+    let draft = Draft { bpm: 120, shots: [
+        DraftShot { beats: 1, sound: "Drop: kick", say: "One two three four." },
+        DraftShot { beats: 1, say: "Five six." },
+        DraftShot { beats: 1, say: "Seven." },
+    ] }
+    let plan = plan_from(draft, .None, 30)
+    assert plan.audio.map(|c| c.start_ms) == [500u64, 3000, 4500]
+    assert length_of(plan.shots) == 5500
+    // Even an overlong planner response cannot extend generated film indefinitely.
+    let film: Vec<DraftShot> = [DraftShot { kind: "gemini_veo", beats: 2, say: "One. Two. Three. Four. Five. Six. Seven. Eight. Nine. Ten." }, DraftShot { beats: 1 }]
+    assert measured(film, 0.0, false, 120) == [16u64, 2]
 }
 
 test "a long film has the length it was asked for, and time for every word" {
@@ -784,16 +900,16 @@ test "planning again keeps who is still there, and whoever the user brought" {
 }
 
 test "provider storyboard matches voice choices to the selected speech engine" {
-    let openai = draft_schema(ProviderConfig { voices: "openai" })
+    let openai = draft_schema(ProviderConfig { voices: "openai" }, false)
     assert (try std.json.Value.parse(openai)).is_ok()
     assert openai.contains("\"marin\"") && !openai.contains("\"Kore\"")
-    let gemini = draft_schema(ProviderConfig { voices: "gemini" })
+    let gemini = draft_schema(ProviderConfig { voices: "gemini" }, false)
     assert gemini.contains("\"Kore\"") && !gemini.contains("\"marin\"")
     let zen = ProviderConfig { voices: "zen" }
-    assert draft_schema(zen).contains("\"Kore\"")
+    assert draft_schema(zen, false).contains("\"Kore\"")
     for (model, name) in [("grok-voice-tts-1.0", "eve"), ("kokoro-82m", "af_heart"), ("sonic-3", "helpful woman"), ("voxtral-tts-3", "en_paul_neutral")] {
         zen.zen_voice_model = model.clone()
-        let schema = draft_schema(zen)
+        let schema = draft_schema(zen, false)
         assert schema.contains(std.json.encode(name)) && !schema.contains("\"Kore\"")
         assert project_voice(zen, "") == name
     }
@@ -858,10 +974,11 @@ test "calm holds whatever the planner answers" {
             assert tempo_of(p) == tempo.to_f64() && push_of(p) == 0
         }
     }
-    // The same when the brief led the planner to calm. Every other style keeps what it was given.
+    // The provider's direction never activates a preset or overrides a user's choice.
     assert decode_storyboard(std.json.encode(loud), "")?.base == "hype" && decode_storyboard(std.json.encode(loud), "loud")?.base == "hype"
     loud.base = "calm"
-    assert decode_storyboard(std.json.encode(loud), "")?.base == "calm" && decode_storyboard(std.json.encode(loud), "upbeat")?.base == "upbeat"
+    loud.calm = true
+    assert !decode_storyboard(std.json.encode(loud), "")?.calm && !decode_storyboard(std.json.encode(loud), "upbeat")?.calm
     // A fade takes as long as it was planned to.
     let slow = plan_from(Draft { bpm: 72, shots: [DraftShot { headline: "One", look: "soft", ground: "brand", enter: "fade", fade_ms: 1200 }, DraftShot { headline: "Two", enter: "punch", fade_ms: 1200 }] }, .None, 30)
     assert slow.shots[0].template == "soft_accent" && fade_ms(slow.shots[0]) == 1200 && slow.shots[1].transition_ms == 0

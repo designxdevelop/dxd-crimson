@@ -97,7 +97,7 @@ crimson captions launch --transcribe --layers
 crimson captions launch
 ```
 
-The first command imports a UTF-8 SRT up to 2 MiB. The second starts paid transcription. Omit `--layers` from either to save only the sidecar. An editable group holds up to 1,000 cues. The last command exports visible Motion captions. The CLI prints the saved SRT path.
+The first command imports a UTF-8 SRT up to 2 MiB. The second starts paid transcription. Omit `--layers` from either to save only the sidecar. Each import or generation can add up to 10,000 editable cues in groups of 1,000. The last command exports visible Motion captions. The CLI prints the saved SRT path.
 
 Choose `whisper-large-v3-turbo` or `whisper-large-v3` with `crimson provider launch --caption-model MODEL`. Crimson uses the returned segment or word times and refuses an untimed transcript.
 
@@ -114,7 +114,7 @@ crimson plan launch --brief "Introduce the studio in 15 seconds" --style upbeat
 crimson opencode direct launch --prompt "Slow the opening down. Give shot-01 a two-word headline and let shot-02 fade in."
 ```
 
-`--style` is `calm`, `upbeat`, `cinematic`, `hype` or your own words, and stays with the project. Without one the brief decides, and when the brief does not say how the video should feel, Crimson draws one of the four at random. Presets describe the mood. The planner chooses the opening, shots and music for your brief. A calm video never punches, flashes or rushes, whatever the model answers: Crimson checks the plan. `--shots 8` asks for that many shots.
+Choose **From the brief** for a direction specific to your video. A long storyboard carries that direction into each section. You can also choose `--style calm`, `upbeat`, `cinematic`, `hype` or your own words. The choice stays with the project. The calm preset avoids punches, flashes and fast cuts. Use `--shots 8` to ask for eight shots.
 
 For offline work use `crimson plan launch --template`. A Gemini project without a key also receives the starter storyboard through the CLI. An explicit OpenAI, Anthropic or Zen selection with no key fails without changing providers.
 

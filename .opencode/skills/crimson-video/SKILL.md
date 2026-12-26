@@ -75,7 +75,7 @@ Use `kind` `baku_3d` with `template` `world` for a custom 3D environment. Descri
 
 When nobody writes a scene, `crimson_make_clip` and `crimson render` have the storyboard model write it, look at it and correct it, for about 20 cents.
 
-Two ways join worlds and film into one take. They are the `transition` of the second shot:
+Use a continuous join when requested. Set the `transition` on the second shot.
 
 - `through` shows the next shot in an opening in the world. Make the following film first, two seconds longer than its shot, so it can start before the cut.
 - `flow` continues a film or world from its last frame. Describe what happens next in the new film's `prompt`.

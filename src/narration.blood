@@ -1,0 +1,209 @@
+namespace dxd_crimson
+
+// Only a narrator placed by Crimson may move when a read comes back. Older
+// projects, imported sound and any line the editor moved keep their positions.
+priv fn active_voice(c: AudioClip) -> bool {
+    c.track == "voice" && c.volume > 0 && (c.source_ms == 0 || c.trim_in_ms < c.source_ms)
+}
+
+priv fn planned_voice(c: AudioClip) -> bool { c.planned_ms.is_some() && active_voice(c) }
+
+priv fn voice_length(p: Project, tl: TimelineSummary, ix: u64) -> u64 {
+    let c = p.audio_clips[ix]
+    if c.duration_ms > 0 { return c.duration_ms }
+    if c.source_ms > c.trim_in_ms { return c.source_ms - c.trim_in_ms }
+    frames_to_ms(audio_span(p, tl, ix).1, tl.fps)
+}
+
+/// Dialogue stays with its picture, even while the film is still being made.
+/// When placing a new voice all existing voices count. When fitting a group of
+/// reads only the editor's own placements are fixed.
+priv fn speech_blocks(p: Project, tl: TimelineSummary, all: bool) -> Vec<(u64, u64)> {
+    let blocks: Vec<(u64, u64)> = []
+    if !p.muted.contains("video") {
+        for i in 0..p.shots.len() {
+            let s = p.shots[i]
+            if s.volume > 0 && !s.dialogue.is_empty() && !retimed(s.motion) && !spoken(p, s).is_empty() {
+                blocks.push((tl.shots[i].start_ms, tl.shots[i].end_ms))
+            }
+        }
+    }
+    for i in 0..p.audio_clips.len() {
+        let c = p.audio_clips[i]
+        if !active_voice(c) || (!all && c.planned_ms.is_some()) { continue }
+        blocks.push((c.start_ms, c.start_ms + voice_length(p, tl, i)))
+    }
+    blocks.sort_by(|a, b| a.0.cmp(b.0))
+    blocks
+}
+
+priv fn voice_after(blocks: Vec<(u64, u64)>, at: u64, ms: u64) -> u64 {
+    let start = at
+    for (a, b) in blocks {
+        if b <= start { continue }
+        if start < a && ms <= a - start { break }
+        start = b
+    }
+    start
+}
+
+/// First gap at or after the requested cue, in milliseconds. A voice can be
+/// added before there is any picture, so the end of the timeline is open.
+pub fn voice_start(p: Project, at: u64, ms: u64) -> u64 {
+    voice_after(speech_blocks(p, compute_timeline(p), true), at, ms)
+}
+
+priv fn voice_before(blocks: Vec<(u64, u64)>, by: u64, ms: u64) -> Option<u64> {
+    let (end, i) = (by, blocks.len())
+    while i > 0 {
+        i -= 1
+        if ms > end { return .None }
+        let (a, b) = blocks[i]
+        if a < end && b > end - ms { end = a }
+    }
+    if ms > end { .None } else { .Some(end - ms) }
+}
+
+/// Work from the original cues on every merge so late completions and shorter
+/// retakes lead to the same edit. Reserve space from the end first, then stay
+/// on cue wherever possible. Never trim speech or stretch the picture.
+pub fn fit_narration(mut p: Project) {
+    let lines: Vec<(u64, u64)> = []
+    for i in 0..p.audio_clips.len() {
+        let c = p.audio_clips[i]
+        if planned_voice(c) { lines.push((c.planned_ms ?? c.start_ms, i)) }
+    }
+    if lines.is_empty() { return }
+    lines.sort_by(|a, b| a.0.cmp(b.0))
+    let tl = compute_timeline(p)
+    let blocks = speech_blocks(p, tl, false)
+    let latest: Vec<u64> = []
+    let (end, i) = (tl.total_ms, lines.len())
+    while i > 0 {
+        i -= 1
+        let .Some(at) = voice_before(blocks, end, voice_length(p, tl, lines[i].1)) else { break }
+        latest.push(at)
+        end = at
+    }
+    let cursor: u64 = 0
+    for j in 0..lines.len() {
+        let (cue, ix) = lines[j]
+        let ms = voice_length(p, tl, ix)
+        let want = std.num.max(cursor, cue)
+        let start = voice_after(blocks, want, ms)
+        // A small overrun before a conversation can often be solved by
+        // starting a little earlier, without sending the line past the scene.
+        if start > want && want > cursor && voice_before(blocks, want + ms, ms) is .Some(earlier)
+            && earlier >= cursor && want - earlier < start - want { start = earlier }
+        // When it cannot all fit, keep every word in sequence on the timeline.
+        // Delivery will point out the line which runs past the picture.
+        if latest.len() == lines.len() { start = std.num.min(start, latest[lines.len() - 1 - j]) }
+        p.audio_clips[ix].start_ms = start
+        cursor = start + ms
+    }
+}
+
+priv fn check_narration(p: Project, total_ms: u64) fails { CrimsonError } {
+    if total_ms == 0 || p.muted.contains("voice") { return }
+    for c in p.audio_clips {
+        if !planned_voice(c) || c.path.is_empty() || c.duration_ms == 0 { continue }
+        if c.start_ms >= total_ms || c.duration_ms > total_ms - c.start_ms {
+            let name = if c.name.trim().is_empty() { c.id.clone() } else { first_line(c.name) }
+            fail crimson_err("voice_timing", "“$name” runs past the end of the picture. Shorten the read, move the line or extend the picture before exporting.")
+        }
+    }
+}
+
+test "voice placement finds the first whole gap around fixed reads, pending voices and film dialogue" {
+    let old = std.json.decode<AudioClip>(r#"{"id":"old","track":"voice","start_ms":2000,"duration_ms":1000}"#)?
+    assert old.planned_ms.is_none()
+    let p = Project { id: "p", name: "P", shots: [
+        Shot { id: "open", name: "Open", duration_ms: 3000 },
+        Shot { id: "talk", name: "Talk", kind: "gemini_veo", dialogue: "Hello.", duration_ms: 2000 },
+    ], audio_clips: [
+        AudioClip { id: "next", track: "voice", start_ms: 5000, prompt: "One two three four five six." },
+        old, AudioClip { id: "first", track: "voice", duration_ms: 1250 },
+        AudioClip { id: "ambience", duration_ms: 8000 },
+        AudioClip { id: "off", track: "voice", duration_ms: 9000, volume: 0 },
+        AudioClip { id: "trimmed", track: "voice", source_ms: 2000, trim_in_ms: 2000 },
+    ] }
+    assert voice_start(p, 0, 750) == 1250
+    assert voice_start(p, 0, 751) == 7400
+    assert voice_start(p, 3200, 100) == 7400
+    p.muted = ["video"]
+    assert voice_start(p, 1500, 1600) == 3000
+}
+
+priv fn voice_take(c: AudioClip, ms: u64) -> AudioClip {
+    AudioClip { path: "/${c.id}.wav", source_ms: ms, duration_ms: ms, status: "ready", render_key: audio_render_key(c), ..c.clone() }
+}
+
+test "an out of order read is placed by measured length, survives a save and returns to its cue on a shorter take" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let p = Project { id: "lines", name: "Lines" }
+        let plan = Plan { shots: [Shot { id: "picture", name: "Picture", duration_ms: 6000 }], audio: [
+            AudioClip { id: "a", track: "voice", prompt: "One." },
+            AudioClip { id: "b", track: "voice", prompt: "Two.", start_ms: 1000 },
+            AudioClip { id: "c", track: "voice", prompt: "Three.", start_ms: 5000 },
+            AudioClip { id: "music", start_ms: 270, duration_ms: 5300 },
+            AudioClip { id: "effect", track: "effect", start_ms: 610, duration_ms: 770 },
+        ] }
+        apply_plan(mut p, plan)
+        let voices = p.audio_clips.clone()
+        assert apply_audio_media(mut p, voice_take(voices[2], 1500))
+        assert apply_audio_media(mut p, voice_take(voices[1], 1250))
+        assert apply_audio_media(mut p, voice_take(voices[0], 2713))
+        let _ = save_project("/mem", move p)?
+        let saved = load_project("/mem", "lines")?
+        assert saved.audio_clips.map(|c| c.start_ms) == [0u64, 2713, 4500, 270, 610]
+        assert saved.audio_clips[1].planned_ms == .Some(1000)
+        assert saved.audio_clips[3] == voices[3] && saved.audio_clips[4] == voices[4]
+        assert apply_audio_media(mut saved, voice_take(voices[0], 750))
+        assert saved.audio_clips[1].start_ms == 1000
+        // A nudge made while the next take was being generated wins over the old cue.
+        move_audio(mut saved, 1, 75, 30)
+        assert apply_audio_media(mut saved, voice_take(voices[1], 1300))
+        assert saved.audio_clips[1].start_ms == 2500 && saved.audio_clips[1].planned_ms.is_none()
+    }
+}
+
+test "an overlong final read is kept and called out at delivery instead of overlapping or being cut off" {
+    let p = Project { id: "p", name: "P", shots: [Shot { id: "shot", name: "Shot", duration_ms: 3000 }], audio_clips: [
+        AudioClip { id: "fixed", track: "voice", duration_ms: 1500 },
+        AudioClip { id: "end", track: "voice", name: "Closing", start_ms: 2000, planned_ms: .Some(2000) },
+    ] }
+    let take = voice_take(p.audio_clips[1], 1500)
+    assert apply_audio_media(mut p, take)
+    assert p.audio_clips[1].start_ms == 1500
+    check_narration(p, 3000)?
+    let longer = voice_take(p.audio_clips[1], 1700)
+    assert apply_audio_media(mut p, longer)
+    assert p.audio_clips[1].start_ms == 2000 && p.audio_clips[1].duration_ms == 1700
+    assert compute_timeline(p).total_ms == 3000
+    assert (try check_narration(p, 3000)) is .Err(e) && e.code == "voice_timing" && e.message.contains("Closing")
+    p.muted = ["voice"]
+    check_narration(p, 3000)?
+}
+
+test "a read can start a little earlier instead of skipping over a whole conversation" {
+    let p = Project { id: "p", name: "P", shots: [
+        Shot { id: "a", name: "Open", duration_ms: 3000 },
+        Shot { id: "b", name: "Talk", duration_ms: 4000, kind: "gemini_veo", dialogue: "Come in." },
+        Shot { id: "c", name: "End", duration_ms: 4000 },
+    ], audio_clips: [
+        AudioClip { id: "line", track: "voice", planned_ms: .Some(1250), start_ms: 1250 },
+        AudioClip { id: "last", track: "voice", planned_ms: .Some(7200), start_ms: 7200, duration_ms: 800 },
+    ] }
+    let longer = voice_take(p.audio_clips[0], 2000)
+    assert apply_audio_media(mut p, longer)
+    assert p.audio_clips.map(|c| c.start_ms) == [1000u64, 7200]
+}
+
+test "a shorter delivery of footage leaves room for the last read" {
+    let film = Shot { id: "shot", name: "Shot", kind: "gemini_veo", duration_ms: 5000 }
+    let p = Project { id: "short", name: "Short", shots: [film.clone()], audio_clips: [
+        AudioClip { id: "line", track: "voice", planned_ms: .Some(3500), start_ms: 3500, duration_ms: 1250 },
+    ] }
+    assert apply_shot_media(mut p, Shot { source_ms: 4000, video_path: "new.mp4", ..film })
+    assert compute_timeline(p).total_ms == 4000 && p.audio_clips[0].start_ms == 2750
+}

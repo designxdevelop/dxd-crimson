@@ -12,6 +12,8 @@ Choose **Canvas** to change the project's working size or frame rate. **Export**
 
 For several versions, add each configuration to the batch. You can render up to 12 versions of one cut. Save a preset to reuse a configuration. The project keeps its exports in `exports/`. **Copy to folder…** in the desktop app creates a new folder for the last batch and any available subtitle and timeline files, keeping earlier copies intact.
 
+A final movie needs every linked sound that plays in the cut. If a file is missing, Crimson names it and stops the batch before replacing the previous master. Restore it, use **Find** in Media, remake a generated sound or mute the track. Drafts, PNG sequences and graphics-only deliveries can proceed without the sound. If an automatically placed voice runs past the picture, shorten the line, adjust its position or extend the edit.
+
 ## Check the export
 
 When a movie finishes, open **Export** and look under the last export. Select a time to seek to that point in the edit. Crimson checks each movie in a batch. A check runs locally, and an unavailable decoder or a failed check leaves the saved movie intact. A PNG sequence skips these checks.

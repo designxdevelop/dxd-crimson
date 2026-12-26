@@ -38,10 +38,27 @@ const MotionImports = ((M) => {
         if (times.length) layer.wordTimes = times;
       }
       result.push(layer);
-      if (result.length > 1000) throw Error('Split the file into sections of at most 1,000 captions.');
+      if (result.length > 10000) throw Error('Add up to 10,000 captions at a time.');
     }
     if (!result.length) throw Error('No SRT or WebVTT cues fall inside this timeline.');
     return result;
+  }
+
+  // A child runs on its group's clock. Cues may overlap or arrive out of order.
+  function captionGroups(cues, name, duration) {
+    const size = 1000, count = Math.ceil(cues.length / size);
+    const groups = [];
+    for (let i = 0; i < count; i++) {
+      const part = cues.slice(i * size, (i + 1) * size);
+      const start = count === 1 ? 0 : Math.min(...part.map(c => c.start_ms));
+      const end = count === 1 ? duration : Math.max(...part.map(c => c.start_ms + c.duration_ms));
+      groups.push({
+        ...M.newLayer('group', start, end - start),
+        name: count === 1 ? name : name + ' ' + (i + 1) + ' of ' + count,
+        layers: part.map(c => ({ ...c, start_ms: c.start_ms - start })),
+      });
+    }
+    return groups;
   }
 
   // Lottie layer and group transforms are applied to children expressed in
@@ -256,7 +273,7 @@ const MotionImports = ((M) => {
       width: M.round(Math.min(100, 100 * w / h / aspect)), height: M.round(Math.min(100, 100 * h / w * aspect)) };
     return { layer: root, warnings: [...warnings] };
   }
-  return { captions, lottie };
+  return { captions, captionGroups, lottie };
 })(typeof module !== 'undefined' ? require('./model.js') : MotionModel);
 
 if (typeof module !== 'undefined') module.exports = MotionImports;

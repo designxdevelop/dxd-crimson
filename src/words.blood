@@ -397,19 +397,116 @@ pub fn edit_words(root: str, repo_root: str, mut p: Project, ask: WordsAsk) -> s
         did.push("Put captions on top of the video")
     }
     let after = compute_timeline(p).total_ms
-    if after != before { did.push("The video is ${seconds_text(before - after)} seconds shorter") }
+    if after != before {
+        did.push("The video is ${seconds_text(before - after)} seconds shorter")
+        if needs_caption_review(p) { did.push(CAPTION_REVIEW.clone()) }
+    }
     "${if did.is_empty() { "" } else { "${std.text.join(did, ". ")}.\n\n" }}${if now.is_empty() { "Nobody says anything in this video." } else { said_text(now, p.format.fps) }}"
 }
 
-/// The words as captions, instead of the ones that are there.
+/// Refresh only the captions made by Words. Imported subtitles can be a translation.
 pub fn add_word_captions(mut p: Project, said: Vec<Said>) needs { std.sys.Clock } fails { CrimsonError } {
     let next = p.clone()
-    next.layers = next.layers.filter(|l| !has_captions(l))
-    add_caption_layers(mut next, said_captions(said, p.format.fps))?
+    next.layers = []
+    for l in p.layers {
+        if without_word_captions(l) is .Some(kept) { next.layers.push(kept) }
+    }
+    add_generated_captions(mut next, said_captions(said, p.format.fps))?
+    next.exports.subtitles = ""
     p = next
 }
 
-pub fn has_captions(l: std.json.Value) -> bool { json_text(l, "id").starts_with("subtitles-") }
+/// Before fromWords, only Words wrote both a native subtitle id and inline times.
+priv fn word_caption(l: std.json.Value) -> bool {
+    if layer_kind(l) != "caption" { return false }
+    if mcp_arg_bool(l, "fromWords", false) { return true }
+    if json_text(l, "id").starts_with("subtitle-") && l.get_view("wordTimes") is .Some(times) { return times.len() > 0 }
+    false
+}
+
+priv const CAPTION_REVIEW: str = "Review edited captions in Motion. Some text no longer matches its word timings"
+
+priv fn needs_caption_review(p: Project) -> bool { p.layers.any(|l| find_word_caption(l, true)) }
+
+pub fn has_captions(l: std.json.Value) -> bool { find_word_caption(l, false) }
+
+priv fn find_word_caption(l: std.json.Value, mismatched: bool) -> bool {
+    if layer_kind(l) != "group" {
+        if !word_caption(l) { return false }
+        if !mismatched { return true }
+        let .Some(times) = l.get_view("wordTimes") else { return true }
+        return times.len() != json_text(l, "text").split_whitespace().len()
+    }
+    if !mismatched && mcp_arg_bool(l, "fromWords", false) { return true }
+    if l.get_view("layers") is .Some(children) {
+        for i in 0..children.len() {
+            if children.at_view(i) is .Some(child) && find_word_caption(child, mismatched) { return true }
+        }
+    }
+    false
+}
+
+priv fn without_word_captions(l: std.json.Value) -> Option<std.json.Value> {
+    if word_caption(l) { return .None }
+    if layer_kind(l) != "group" || !has_captions(l) { return .Some(l.clone()) }
+    let children: Vec<std.json.Value> = []
+    for child in list_of(l, "layers") {
+        if without_word_captions(child) is .Some(kept) { children.push(kept) }
+    }
+    if children.is_empty() { return .None }
+    let group = l.clone()
+    set_json(mut group, "layers", json_list(children))
+    if mcp_arg_bool(l, "fromWords", false) { set_json(mut group, "fromWords", .Bool { value: false }) }
+    .Some(group)
+}
+
+/// Rebuild highlights from their original frames. Comparing truncated milliseconds
+/// can drop the word immediately after the cut after just two consecutive edits.
+/// If a manual rewrite broke the one-to-one mapping, don't guess which words to erase.
+priv fn cut_caption_words(mut out: std.json.Value, original: std.json.Value, from: u64, to: u64, fps: u64) -> bool {
+    let times = list_of(original, "wordTimes")
+    let words = json_text(original, "text").split_whitespace()
+    let (first, after) = (ms_to_nearest_frame(from, fps), ms_to_nearest_frame(to, fps))
+    if times.is_empty() || times.len() != words.len() { return true }
+    let kept: Vec<str> = []
+    let highlights: Vec<std.json.Value> = []
+    for i in 0..times.len() {
+        let at = ms_to_nearest_frame(times[i].as_u64() ?? 0, fps)
+        if at >= first && at < after { continue }
+        kept.push(words[i].clone())
+        highlights.push(if at < first { times[i].clone() } else { std.json.Value.from_u64(frames_to_ms(at - after + first, fps)) })
+    }
+    if kept.is_empty() { return false }
+    if kept.len() != words.len() {
+        set_json(mut out, "text", .Str { value: std.text.join(kept, " ") })
+    }
+    set_json(mut out, "wordTimes", json_list(highlights))
+    true
+}
+
+test "word cuts keep styling, handle legacy captions and leave unrelated text alone" {
+    let legacy = a_layer(r#"{"type":"caption","id":"subtitle-17-1","text":"One two three.","duration_ms":1800,"font":"Georgia","wordTimes":[0,500,1000]}"#)
+    let middle = cut_layer(legacy, 500, 1000, 1800, 30)
+    assert json_text(middle[0], "text") == "One three." && json_text(middle[0], "font") == "Georgia"
+    assert middle[0].get_view("wordTimes") is .Some(times) && times.to_owned().encode() == "[0,500]"
+    let first = cut_layer(middle[0], 0, 500, 1300, 30)
+    assert json_text(first[0], "text") == "three." && ms_of(first[0], "duration_ms") == 800
+    // A cue's reading time can outlast its final word.
+    assert cut_layer(first[0], 0, 400, 800, 30).is_empty()
+    let imported = a_layer(r#"{"type":"caption","id":"layer-1","text":"Un deux trois.","duration_ms":1800,"wordTimes":[0,500,1000]}"#)
+    assert json_text(cut_layer(imported, 500, 1000, 1800, 30)[0], "text") == "Un deux trois."
+    let custom = legacy.clone()
+    set_json(mut custom, "text", .Str { value: "Rewritten." })
+    assert json_text(cut_layer(custom, 500, 1000, 1800, 30)[0], "text") == "Rewritten."
+    assert find_word_caption(custom, true) && !find_word_caption(legacy, true) && !find_word_caption(imported, true)
+    let group = a_layer(r#"{"type":"group","id":"subtitles-17","start_ms":3000,"duration_ms":1800}"#)
+    set_json(mut group, "layers", json_list([legacy, imported.clone()]))
+    assert has_captions(group)
+    let kept = without_word_captions(group) ?? .Null
+    assert list_of(kept, "layers") == [imported] && !has_captions(kept)
+    let shortened = cut_layer(group, 3500, 4000, 6000, 30)
+    assert json_text(list_of(shortened[0], "layers")[0], "text") == "One three."
+}
 
 /// Captions of a natural length, with the moment of every word.
 pub fn said_captions(said: Vec<Said>, fps: u64) -> Vec<Caption> {
@@ -421,7 +518,7 @@ pub fn said_captions(said: Vec<Said>, fps: u64) -> Vec<Caption> {
             let last = out.len() - 1
             let c = out[last].clone()
             if from < c.end_ms + PAUSE_MS && to < c.start_ms + 3500 && c.text.len() + w.text.len() < 42 && !c.text.ends_with(".") && !c.text.ends_with("!") && !c.text.ends_with("?") {
-                out[last].words.push(std.num.max(from, c.start_ms) - c.start_ms)
+                for _ in w.text.split_whitespace() { out[last].words.push(std.num.max(from, c.start_ms) - c.start_ms) }
                 out[last].text = "${c.text} ${w.text}"
                 out[last].end_ms = std.num.max(to, c.end_ms)
                 continue
@@ -429,7 +526,7 @@ pub fn said_captions(said: Vec<Said>, fps: u64) -> Vec<Caption> {
             // Two at once would lie on top of each other.
             if from < c.end_ms { out[last].end_ms = std.num.max(from, c.start_ms + 1) }
         }
-        out.push(Caption { start_ms: from, end_ms: std.num.max(to, from + 1), text: w.text.clone(), words: [0] })
+        out.push(Caption { start_ms: from, end_ms: std.num.max(to, from + 1), text: w.text.clone(), words: Vec.filled(w.text.split_whitespace().len(), 0u64) })
     }
     // Long enough to read, but not into the next one.
     for i in 0..out.len() {

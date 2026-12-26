@@ -425,6 +425,36 @@ pub fn resolve_media_lengths(mut p: Project) needs { std.sys.Env, std.sys.Fs, st
     }
 }
 
+/// A linked sound with no duration yet plays to the end of its file. Check it even
+/// before probing the file. An empty path belongs to a sound not made yet.
+priv fn linked_sound(p: Project, c: AudioClip, total_ms: u64) -> bool {
+    !c.path.is_empty() && c.volume > 0 && c.start_ms < total_ms && !p.muted.contains(sound_lane(c.track))
+        && (c.source_ms == 0 || c.trim_in_ms < c.source_ms)
+}
+
+priv fn needs_linked_audio(d: Delivery) -> bool { !d.graphics_only && d.codec != "png" && d.quality != "draft" }
+
+priv fn check_audio_files(p: Project, total_ms: u64) needs { std.sys.Fs } fails { CrimsonError } {
+    for c in p.audio_clips {
+        if !linked_sound(p, c, total_ms) { continue }
+        if (try std.sys.Fs.stat(c.path)) is .Ok(file) && file.kind == .File && file.len > 0 { continue }
+        let name = if c.name.trim().is_empty() { c.id.clone() } else { first_line(c.name) }
+        let file = std.path.file_name(c.path) ?? c.path
+        let fix = if c.prompt.is_empty() { "Relink $file with Find in Media" } else { "Restore $file or make the sound again" }
+        fail crimson_err("missing_audio", "Audio for “$name” is missing. $fix, or mute the ${sound_lane(c.track)} track.")
+    }
+}
+
+/// Check the entire batch before spending money on any shots or writing its first file.
+pub fn check_export_audio(p: Project, deliveries: Vec<Delivery>) needs { std.sys.Fs } fails { CrimsonError } {
+    if p.audio_clips.is_empty() { return }
+    let required = if deliveries.is_empty() { needs_linked_audio(p.delivery) } else { deliveries.any(|d| needs_linked_audio(d)) }
+    if !required { return }
+    let total_ms = compute_timeline(p).total_ms
+    check_audio_files(p, total_ms)?
+    check_narration(p, total_ms)?
+}
+
 /// A point on a clip's gain curve: straight lines in between, timeline clock.
 @derive(std.Json)
 pub struct GainPoint {
@@ -447,9 +477,9 @@ pub fn fades_of(c: AudioClip, ms: u64) -> (u64, u64) {
 /// curve, which is why they sound the same. Empty when the clip makes no sound.
 pub fn audio_envelope(p: Project, ix: u64, total_ms: u64) -> Vec<GainPoint> {
     let c = p.audio_clips[ix]
+    if !linked_sound(p, c, total_ms) || c.duration_ms == 0 { return [] }
     let start = c.start_ms
-    let end = if start + c.duration_ms > total_ms { total_ms } else { start + c.duration_ms }
-    if c.path.is_empty() || c.volume == 0 || end <= start || p.muted.contains(sound_lane(c.track)) { return [] }
+    let end = start + std.num.min(c.duration_ms, total_ms - start)
     let music = c.track == "music"
     let (fade_in, fade_out) = fades_of(c, end - start)
     // Lines run from point to point, so the last one needs a place to start falling.
@@ -609,6 +639,10 @@ pub fn export_media(
     let (num, den) = delivery_rate(d.rate, cut.format.fps)?
     let tl = compute_timeline(cut)
     if tl.total_frames == 0 { fail crimson_err("empty_video", "There are no frames in this video.") }
+    if needs_linked_audio(d) {
+        check_audio_files(cut, tl.total_ms)?
+        check_narration(cut, tl.total_ms)?
+    }
     ensure_project_dirs(root, p.id)?
     let assets = project_subdir(root, p.id, "assets")?
     for layer in p.layers { check_layers(layer, assets, 0)? }
@@ -685,20 +719,25 @@ pub fn export_media(
         cuts.push(Cut { path, info, trim_ms: s.trim_in_ms, frames, volume: gain })
         pictures.push(PictureClip { path: picture, frames, in_ms: s.trim_in_ms, motion_offset_ms: s.motion_offset_ms, motion_span_ms: s.motion_span_ms, len_ms: frames_to_ms(frames, tl.fps), fps: tl.fps, fade_ms: fade_ms(s), motion: s.motion.clone() })
     }
-    for ix in 0..cut.audio_clips.len() {
-        let c = cut.audio_clips[ix]
-        if !c.path.is_empty() && !(std.sys.Fs.exists(c.path) ?? false) {
-            log.push_str("${c.name}: ${c.path} is missing, left out\n")
-            cut.audio_clips[ix].path = ""
-        } else if c.track == "over" && !(probe_media(c.path) ?? MediaInfo {}).audio {
-            cut.audio_clips[ix].path = ""
-        }
-    }
     encode_picture(PicturePlan {
         fps: tl.fps, num, den, frames: tl.total_frames, width: output.width, height: output.height,
         path: video.clone(), clips: pictures, delivery: d.clone(), layers: cut.layers.clone(), live,
     })?
-    if !png && !d.graphics_only { run_ffmpeg(mix_args(cut, cuts, tl.total_ms, video), part, 3600, true)? }
+    if !png && !d.graphics_only {
+        // A drive can disappear while the picture is being made. Only a draft may leave out a linked sound.
+        if needs_linked_audio(d) { check_audio_files(cut, tl.total_ms)? }
+        for ix in 0..cut.audio_clips.len() {
+            let c = cut.audio_clips[ix]
+            if !linked_sound(cut, c, tl.total_ms) { continue }
+            if d.quality == "draft" && !(std.sys.Fs.exists(c.path) ?? false) {
+                log.push_str("${c.name}: ${c.path} is missing, left out\n")
+                cut.audio_clips[ix].path = ""
+            } else if c.track == "over" && !(probe_media(c.path) ?? MediaInfo {}).audio {
+                cut.audio_clips[ix].path = ""
+            }
+        }
+        run_ffmpeg(mix_args(cut, cuts, tl.total_ms, video), part, 3600, true)?
+    }
     let ready = if png || d.graphics_only { video.clone() } else { part.clone() }
     try { std.sys.Fs.rename(ready, master)? } catch { e => fail crimson_err("fs_error", "failed finishing $master: $e") }
     let count = std.num.max(1u64, (tl.total_frames * num + tl.fps * den / 2) / (tl.fps * den))
@@ -748,6 +787,52 @@ test "probe reads length, sound and colour" {
     let still = read_probe("{\"streams\":[{\"codec_type\":\"video\"}],\"format\":{}}")
     assert still == .Some(MediaInfo { video: true })
     assert read_probe("{}") == .None
+}
+
+test "a final export needs linked audio before rendering and again before mixing" {
+    provide { std.sys.MemFs } {
+        let p = Project {
+            id: "tour", name: "Tour", shots: [Shot { id: "a", name: "Start", duration_ms: 1000 }],
+            audio_clips: [AudioClip { id: "v", name: "Intro", track: "voice", path: "/mem/intro.wav" }],
+        }
+        // Missing metadata must not make a missing file look like a zero-length sound.
+        let error = try check_export_audio(p, [])
+        assert error is .Err(e) && e.code == "missing_audio" && e.message.contains("Intro") && e.message.contains("intro.wav") && e.message.contains("mute")
+        let silent = Delivery { codec: "prores4444", graphics_only: true }
+        let png = Delivery { codec: "png" }
+        let draft = Delivery { quality: "draft" }
+        check_export_audio(p, [silent, png.clone(), draft.clone()])?
+        p.delivery = draft
+        check_export_audio(p, [])?
+        assert (try check_export_audio(p, [png, Delivery {}])).is_err()
+        std.sys.Fs.make_dir_all("/mem")?
+        std.sys.write_text("/mem/intro.wav", "")?
+        assert (try check_export_audio(p, [Delivery {}])).is_err()
+        std.sys.write_text("/mem/intro.wav", "audio")?
+        check_export_audio(p, [Delivery {}])?
+        std.sys.Fs.remove("/mem/intro.wav")?
+        assert (try check_audio_files(p, 1000)).is_err()
+    }
+}
+
+test "muted, trimmed out, unmade and off-timeline sounds do not block export" {
+    provide { std.sys.MemFs } {
+        let p = Project {
+            id: "tour", name: "Tour", shots: [Shot { id: "a", name: "Start", duration_ms: 1000 }],
+            muted: ["music"],
+            audio_clips: [
+                AudioClip { id: "unmade", track: "voice", prompt: "Hello" },
+                AudioClip { id: "bed", track: "music", path: "/mem/music.wav", duration_ms: 1000 },
+                AudioClip { id: "quiet", track: "voice", path: "/mem/quiet.wav", volume: 0, duration_ms: 500 },
+                AudioClip { id: "trim", track: "effect", path: "/mem/trim.wav", source_ms: 250, trim_in_ms: 250 },
+                AudioClip { id: "late", track: "effect", path: "/mem/late.wav", start_ms: 1000, duration_ms: 500 },
+            ],
+        }
+        check_export_audio(p, [])?
+        for i in 0..p.audio_clips.len() { assert audio_envelope(p, i, 1000).is_empty() }
+        p.audio_clips[4].start_ms = 999
+        assert (try check_export_audio(p, [])) is .Err(e) && e.message.contains("late.wav")
+    }
 }
 
 test "music fades out with the video and ducks under a voice" {

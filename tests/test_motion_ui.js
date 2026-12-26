@@ -4,7 +4,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const M = require('../web/motion/model.js');
-const { captions, lottie } = require('../web/motion/imports.js');
+const { captions, captionGroups, lottie } = require('../web/motion/imports.js');
 const near = (a, b, epsilon = .0001) => assert.ok(Math.abs(a - b) < epsilon, a + ' ≠ ' + b);
 
 test('timeline uses the same rounded millisecond boundaries as the editor', () => {
@@ -182,6 +182,21 @@ test('SRT/WebVTT imports use absolute cue time and local inline timestamps', () 
   assert.deepEqual(line.wordTimes, [0, 900]);
   assert.equal(line.text, 'Watch this');
   assert.throws(() => captions('bad', 4000), /No SRT/);
+});
+
+test('long subtitles keep absolute cue times, even for out-of-order cues and local highlights', () => {
+  const line = '00:01.200 --> 00:03.300\nWatch <00:02.100>this\n\n';
+  const tail = '00:05.100 --> 00:06.000\nSix\n\n00:04.000 --> 00:04.500\nFive';
+  const cues = captions(line.repeat(1000) + tail, 8000);
+  const [old] = captionGroups(cues.slice(0, 1000), 'demo.vtt', 8000);
+  assert.deepEqual([old.name, old.start_ms, old.duration_ms, old.layers[0].start_ms], ['demo.vtt', 0, 8000, 1200]);
+  const groups = captionGroups(cues, 'demo.vtt', 8000);
+  assert.deepEqual(groups.map(g => [g.start_ms, g.duration_ms, g.layers.length]), [[1200, 2100, 1000], [4000, 2000, 2]]);
+  assert.deepEqual(groups[0].layers[999].wordTimes, [0, 900]);
+  assert.deepEqual(groups.flatMap(g => g.layers.map(c => g.start_ms + c.start_ms)), cues.map(c => c.start_ms));
+  assert.equal(new Set([...groups, ...cues].map(c => c.id)).size, 1004);
+  assert.equal(captions(line.repeat(10000), 8000).length, 10000);
+  assert.throws(() => captions(line.repeat(10001), 8000), /10,000/);
 });
 
 test('Bodymovin imports only supported artwork and transform keys as native layers', () => {

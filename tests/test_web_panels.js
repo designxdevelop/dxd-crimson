@@ -433,6 +433,26 @@ test('Studio provider defaults and explicit CLI overrides survive the browser br
   }
 });
 
+test('Motion imports 1,001 cues in one undo step and applies both groups', { skip }, async t => {
+  const app = await studio(t);
+  const view = await app.open('motion', 'motion');
+  const raw = '00:01.000 --> 00:02.000\nEarly\n\n'.repeat(1000) + '00:03.000 --> 00:03.500\nLast';
+  const input = view.el('#file');
+  Object.defineProperty(input, 'files', { value: [{ name: 'long.vtt', size: raw.length, text: async () => raw }] });
+  input.dispatchEvent(new view.child.Event('change', { bubbles: true }));
+  await app.flush();
+  assert.equal(view.el('[data-op=undo]').disabled, false);
+  view.click('[data-op=undo]');
+  await app.flush();
+  assert.equal(view.el('[data-op=undo]').disabled, true);
+  assert.equal(app.last('/preview').layers.length, 0);
+  view.click('[data-op=redo]');
+  view.click('[data-op=apply]');
+  await app.flush();
+  assert.deepEqual(app.project.layers.map(g => [g.start_ms, g.layers.length]), [[1000, 1000], [3000, 1]]);
+  assert.equal(app.project.layers[1].layers[0].text, 'Last');
+});
+
 test('Studio opens the Motion editor and applies only confirmed edits', { skip }, async t => {
   const app = await studio(t);
   const view = await app.open('motion', 'motion');
@@ -456,6 +476,88 @@ test('Studio opens the Motion editor and applies only confirmed edits', { skip }
   assert.equal(app.project.layers[0].overrides['9:16'].x, 32);
   assert.equal(app.project.shots[0].motion.keyframes[0].time, 1000);
   assert.equal(app.el('#dlg-editor').open, false);
+});
+
+function motionKey(view, code, { target = '#tracks', type = 'keydown', ...mods } = {}) {
+  const event = new view.child.KeyboardEvent(type, { code, bubbles: true, cancelable: true, ...mods });
+  view.el(target).dispatchEvent(event);
+  return event.defaultPrevented;
+}
+
+test('Motion nudges selected layers together by frame and undoes a held arrow once', { skip }, async t => {
+  const app = await studio(t, p => {
+    p.layers = ['A', 'B', 'Locked'].map((id, i) => ({
+      id, type: 'text', text: id, start_ms: i * 200, duration_ms: 3000, locked: i === 2,
+    }));
+  });
+  const view = await app.open('layers', 'motion');
+  view.change('#time', '1.5', 'change');
+  const starts = () => app.last('/preview').layers.map(l => l.start_ms);
+  assert.equal(motionKey(view, 'ArrowRight', { metaKey: true }), false); // No layer selected.
+  motionKey(view, 'KeyA', { ctrlKey: true });
+  motionKey(view, 'ArrowLeft', { ctrlKey: true });
+  assert.equal(view.el('[data-op=undo]').disabled, true); // A is already at frame zero.
+  for (let i = 0; i < 3; i++) {
+    assert.equal(motionKey(view, 'ArrowRight', { metaKey: true, repeat: i > 0 }), true);
+  }
+  motionKey(view, 'ArrowRight', { type: 'keyup' });
+  await app.flush();
+  assert.deepEqual(starts(), [100, 300, 400]); // At 30 fps, three nudges take exactly 100 ms.
+  view.click('[data-op=undo]');
+  await app.flush();
+  assert.deepEqual(starts(), [0, 200, 400]);
+  assert.equal(view.el('[data-op=undo]').disabled, true);
+  motionKey(view, 'ArrowRight', { ctrlKey: true, shiftKey: true });
+  motionKey(view, 'ArrowRight', { ctrlKey: true, shiftKey: true });
+  view.click('[data-op=undo]'); // Distinct presses stay separate even without an intervening keyup.
+  await app.flush();
+  assert.deepEqual(starts(), [333, 533, 400]);
+  motionKey(view, 'ArrowLeft', { metaKey: true });
+  view.click('[data-op=apply]');
+  await app.flush();
+  assert.deepEqual(app.project.layers.map(l => [l.start_ms, l.duration_ms]), [[300, 3000], [500, 3000], [400, 3000]]);
+});
+
+test('Motion steps an imported cue from its displayed frame and stops at its group edge', { skip }, async t => {
+  const app = await studio(t, p => {
+    p.layers = [{ id: 'g', type: 'group', name: 'Subtitles', start_ms: 1000, duration_ms: 1000, layers: [
+      { id: 'c', type: 'caption', text: 'Test cue', start_ms: 50, duration_ms: 800, wordTimes: [0, 300] },
+    ] }];
+  });
+  const view = await app.open('layers', 'motion');
+  view.click('[title="Open Subtitles"]');
+  view.click('[data-row="c"] button.name');
+  view.change('#time', '1.5', 'change');
+  motionKey(view, 'ArrowRight', { ctrlKey: true });
+  await app.flush();
+  assert.equal(app.last('/preview').layers[0].layers[0].start_ms, 100); // Frame 32 to 33.
+  motionKey(view, 'ArrowRight', { ctrlKey: true, shiftKey: true });
+  view.click('[data-op=apply]');
+  await app.flush();
+  const [group] = app.project.layers;
+  assert.equal(group.start_ms, 1000);
+  assert.equal(group.layers[0].start_ms, 200);
+  assert.deepEqual(group.layers[0].wordTimes, [0, 300]);
+});
+
+test('Motion keeps text navigation, spatial arrows and the existing Alt+Page shortcut', { skip }, async t => {
+  const app = await studio(t);
+  const view = await app.open('motion', 'motion');
+  view.click('[data-menu=text]');
+  view.click('#menu [title="Title"]');
+  view.change('#time', '1.5', 'change');
+  await app.flush();
+  assert.match(view.el('#shortcuts').textContent, /Ctrl\+←/);
+  assert.equal(motionKey(view, 'ArrowRight', { metaKey: true, target: '#words' }), false);
+  assert.equal(motionKey(view, 'ArrowRight', { ctrlKey: true, target: '#time' }), false);
+  assert.equal(motionKey(view, 'ArrowRight', { ctrlKey: true, altKey: true }), false);
+  motionKey(view, 'ArrowRight');
+  motionKey(view, 'PageDown', { altKey: true });
+  view.click('[data-op=apply]');
+  await app.flush();
+  const [layer] = app.project.layers;
+  assert.ok(Math.abs((layer.x - 50) * app.project.format.width / 100 - 1) < .001);
+  assert.equal(layer.start_ms, 33);
 });
 
 test('Ctrl-click toggles a second Motion layer on Windows and Linux', { skip }, async t => {

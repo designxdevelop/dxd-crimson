@@ -10,7 +10,7 @@ crimson render teaser
 
 `plan` uses your storyboard model. Add `--template` to begin with a starter storyboard and no key.
 
-The brief decides how the video feels, and if it does not say, Crimson picks a style at random. Or say it yourself: `--style calm`, `upbeat`, `cinematic`, `hype`, or your own words, like `--style "quiet nature documentary"`. The app has the same choice beside **Create storyboard**.
+With no saved style, the planner develops a direction from the brief. Choose a preset with `--style calm`, `upbeat`, `cinematic` or `hype`, or give your own direction with `--style "quiet nature documentary"`. Use `--style ""` to clear a saved style. The app has the same choice beside **Create storyboard**.
 
 ## One command for everything
 
@@ -26,6 +26,8 @@ crimson update
 ```
 
 `setup` gets missing copies of Python, Chrome, Baku and Blender. Windows and Linux also download the Words speech model. The app runs setup in the background and keeps its own tools in `~/Library/Application Support/Crimson/tools` on Mac, `%LOCALAPPDATA%\Crimson\tools` on Windows and `$XDG_DATA_HOME/crimson/tools` (normally `~/.local/share/crimson/tools`) on Linux. See [Linux ARM64 and other platform differences](platform-parity.md).
+
+For `audio voice` and `audio import --track voice`, an omitted `--at` finds the first gap long enough for the line around existing voices and dialogue. Give a time in milliseconds, including `--at 0`, to place it exactly. The agent tools use `start_ms` for the same choice.
 
 `words` writes down what is said and [cuts the video by its text](editing.md#cut-the-words):
 

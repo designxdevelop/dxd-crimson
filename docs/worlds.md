@@ -1,6 +1,8 @@
-# Fly through worlds
+# 3D worlds
 
-The best shots are places nobody has been to. Crimson builds them in Blender and renders them like photographs: a stone gate in the open sea, letters as tall as houses in the dunes, a moon that fills the sky, your website on a screen the size of a building. Between them it films what lives, with AI video, and joins the two into one take:
+Crimson builds a continuous 3D shot in Blender from your description. With **From the brief**, the planner chooses the setting, scale, framing and movement for the subject. Review the prompt in the storyboard and edit it before making the shot.
+
+A regular cut lets the shot end on its own. For a continuous join, select the following clip and choose its transition.
 
 - **Through.** A world ends at an opening, and the next clip is already running behind it. The camera flies in, and there is no cut to see.
 - **Flow.** A film begins with the last picture of the clip before it, and goes on from there.

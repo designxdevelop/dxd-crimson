@@ -22,6 +22,7 @@ pub enum Sheet {
 @derive(Eq, Copy)
 pub enum Act {
     Play, Pause, Faster, Rewind, Step(i64), PrevCut, NextCut, Home, End,
+    NudgeSelection { by: i64, repeat: bool },
     Split, Duplicate, Delete, Animate, Undo, Redo, Snap, ZoomIn, ZoomOut, Fit, Leave,
     /// Deletes, and lets what comes later move up.
     DeleteGap,
@@ -208,6 +209,8 @@ pub struct Studio {
     pub missing: Vec<str> = [],
     /// Files that were just imported and are still to be copied into the project.
     pub to_copy: Vec<str> = [],
+    /// Consecutive adds from Media at this frame continue after the selected import.
+    pub sound_origin: Option<u64> = .None,
     pub wall_ms: u64 = 0,
     pub health: Option<HealthReport> = .None,
     /// Completed key edits take precedence over startup scans still in flight.
@@ -593,6 +596,7 @@ pub fn touched(mut s: Studio) {
 priv fn on_timeline(p: Project, id: str) -> bool { find_shot_index(p, id).is_some() || find_audio_index(p, id).is_some() || find_layer_index(p, id).is_some() }
 
 pub fn select(mut s: Studio, id: str) {
+    s.sound_origin = .None
     s.also = []
     if s.sel != id {
         s.sel = id.clone()
@@ -605,6 +609,7 @@ pub fn select(mut s: Studio, id: str) {
 
 /// Puts the playhead on a frame.
 pub fn go(mut s: Studio, frame: u64) {
+    s.sound_origin = .None
     s.head = if frame > s.tl.total_frames { s.tl.total_frames } else { frame }
     s.seek = .Some(s.head)
 }
@@ -689,18 +694,21 @@ pub fn act(mut s: Studio, a: Act) {
 
 priv fn edit(mut s: Studio, a: Act) {
     match a {
+        .NudgeSelection { by, repeat } => nudge_selection(mut s, by, repeat),
         .Undo | .Redo => {
             let before = s.sel.clone()
             let exports = s.p.exports.clone()
-            if s.hist.step(mut s.p, mut s.sel, a is .Undo) {
-                // An export is a file on disk, not an edit.
+            if s.hist.step(mut s.p, mut s.sel, mut s.also, a is .Undo) {
+                // A cut changes the SRT clock. Undo can restore the previous
+                // sidecar without going back to an earlier movie export.
+                if s.tl.total_frames != compute_timeline(s.p).total_frames { exports.subtitles = s.p.exports.subtitles.clone() }
                 s.p.exports = exports
                 s.pending_length = .None
                 s.length_error = ""
                 s.typing = .None
                 touched(mut s)
                 let id = if s.sel.is_empty() { before } else { s.sel.clone() }
-                select(mut s, if on_timeline(s.p, id) { id } else { "" })
+                if s.also.is_empty() { select(mut s, if on_timeline(s.p, id) { id } else { "" }) } else { s.panel = .Clip }
             }
         },
         .Split => {
@@ -862,9 +870,12 @@ pub fn add_clip(mut s: Studio, kind: str) {
     s.hist.mark(s.p, s.sel, "")
     if kind == "voice" || kind == "music" || kind == "effect" {
         let id = next_audio_id(s.p)
+        let head = frames_to_ms(s.head, s.tl.fps)
+        let at = if kind == "voice" { voice_start(s.p, head, 2000) } else if kind == "music" { 0 } else { head }
         s.p.audio_clips.push(AudioClip {
             id: id.clone(), track: kind.clone(), name: plain_name(kind),
-            voice: project_voice(s.p.provider, ""), start_ms: if kind == "music" { 0 } else { frames_to_ms(s.head, s.tl.fps) }, volume: usual_volume(kind),
+            voice: project_voice(s.p.provider, ""), start_ms: at, volume: usual_volume(kind),
+            planned_ms: if kind == "voice" { .Some(at) } else { .None },
         })
         touched(mut s)
         select(mut s, id)
@@ -1016,10 +1027,11 @@ priv fn set_sound_field(mut p: Project, ix: u64, field: Field, text: str) {
             let plain = plain_name(c.track)
             if c.name == short_title(c.prompt, plain) { p.audio_clips[ix].name = short_title(text, plain) }
             p.audio_clips[ix].prompt = text.clone()
+            if p.audio_clips[ix].planned_ms.is_some() { fit_narration(mut p) }
         },
         .Voice => { p.audio_clips[ix].voice = text.clone() },
         .Delivery => { p.audio_clips[ix].style = text.clone() },
-        .Track => { p.audio_clips[ix].track = text.clone() },
+        .Track => { p.audio_clips[ix].track = text.clone(); p.audio_clips[ix].planned_ms = .None },
         .Length => {
             // Halfway through typing it is no length yet.
             let _ = try set_sound_seconds(mut p.audio_clips[ix], text)
@@ -1305,7 +1317,8 @@ priv fn on_event(mut s: Studio, j: Job, e: JobEvent) needs { std.sys.Fs, std.sys
     if e.health is .Some(h) { s.health = .Some(h.clone()) }
     if e.provider is .Some(status) && e.error.is_empty() { key_changed(mut s, status) }
     if e.exports is .Some(x) && j.project == s.p.id {
-        s.p.exports = x.clone()
+        // Subtitle work can finish independently while the movie is rendering.
+        s.p.exports = Exports { subtitles: s.p.exports.subtitles.clone(), ..x.clone() }
         touched(mut s)
     }
     if !e.moved.is_empty() && !s.home && main_id(j.project) == main_id(s.p.id) { media_moved(mut s, e.moved) }
@@ -1373,11 +1386,13 @@ priv fn on_event(mut s: Studio, j: Job, e: JobEvent) needs { std.sys.Fs, std.sys
         let message = "SRT ready for Resolve"
         if !e.captions.is_empty() {
             let next = s.p.clone()
-            if (try add_caption_layers(mut next, e.captions)) is .Ok(_) {
+            if (try add_caption_layers(mut next, e.captions)) is .Err(error) {
+                message = "SRT saved. ${error.message}"
+            } else {
                 s.hist.mark(s.p, s.sel, "")
                 s.p = next
                 message = "Captions added to Motion. SRT ready for Resolve."
-            } else { message = "SRT saved. Split into groups of 1,000 cues for Motion." }
+            }
         }
         touched(mut s)
         say_file(mut s, message, false, e.log)
@@ -1395,7 +1410,8 @@ priv fn on_event(mut s: Studio, j: Job, e: JobEvent) needs { std.sys.Fs, std.sys
         say(mut s, first_line(e.log), false)
     } else if j.kind == "plan" {
         let note = if e.plan is .Some(plan) { plan.note.clone() } else { "" }
-        say(mut s, "Here is a storyboard. ${if note.is_empty() { "Change anything, then choose Make all. " } else { "" }}${making_costs(s.p)} $note".trim(), false)
+        let review = if s.p.story_direction.is_empty() { "Review the shots" } else { "Review the direction in Ideas and the shots on the timeline" }
+        say(mut s, "$review before Make all. ${making_costs(s.p)} $note".trim(), false)
         s.note_until = s.now + 14_000 * MS
     } else if j.kind == "direct" {
         s.answer = e.log.trim()
@@ -2032,10 +2048,36 @@ priv fn set_picture(mut s: Studio, path: str) needs { std.sys.Fs, std.sys.Clock,
     }
 }
 
+priv fn next_sound_start(s: Studio) -> u64 {
+    let head = frames_to_ms(s.head, s.tl.fps)
+    if s.sound_origin != .Some(s.head) || !s.also.is_empty() { return head }
+    let .Some(ix) = s.sound() else { return head }
+    let previous = s.p.audio_clips[ix]
+    std.num.max(head, previous.start_ms + previous.duration_ms)
+}
+
+priv fn select_import(mut s: Studio, id: str) {
+    touched(mut s)
+    show_clip(mut s, id)
+    if s.sound().is_some() { s.sound_origin = .Some(s.head) }
+}
+
+priv fn insert_sound_file(mut p: Project, path: str, mut at: u64, ms: u64) -> str {
+    let track = track_for(ms)
+    let id = next_audio_id(p)
+    p.audio_clips.push(AudioClip {
+        id: id.clone(), track: track.clone(), name: file_title(path), path: path.clone(), start_ms: at,
+        source_ms: ms, duration_ms: ms, volume: usual_volume(track), status: "ready",
+    })
+    at += ms
+    id
+}
+
 priv fn add_files(mut s: Studio, paths: [str]) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if s.locked() || paths.is_empty() { return }
     s.hist.mark(s.p, s.sel, "")
     let last = ""
+    let next_sound = next_sound_start(s)
     let new: Vec<MediaItem> = []
     for path in paths {
         let .Some(info) = probe_media(path) else {
@@ -2055,15 +2097,12 @@ priv fn add_files(mut s: Studio, paths: [str]) needs { std.sys.Env, std.sys.Fs, 
             }
             let _ = try s.p.shots.insert(s.insert_at(), move clip)
         } else if info.audio {
-            let track = track_for(info.ms)
-            last = next_audio_id(s.p)
-            s.p.audio_clips.push(AudioClip {
-                id: last.clone(), track: track.clone(), name: file_title(path), path: path.clone(), start_ms: frames_to_ms(s.head, s.tl.fps),
-                source_ms: info.ms, duration_ms: info.ms, volume: usual_volume(track), status: "ready",
-            })
+            // One import is a sequence, even when different file lengths put
+            // successive sounds on different rows. Keep the exact media clock.
+            next_sound = std.num.max(next_sound, frames_to_ms(s.head, s.tl.fps))
+            last = insert_sound_file(mut s.p, path, mut next_sound, info.ms)
         }
-        touched(mut s)
-        show_clip(mut s, last)
+        select_import(mut s, last)
     }
     // Deleted from the timeline, it is still at hand. If the list cannot be written, the clip itself is there all the same.
     if (try add_media(s.root, s.p.id, new)) is .Ok(all) { set_media(mut s, all) }
@@ -2663,6 +2702,102 @@ priv fn over_fixture() -> Studio {
     s
 }
 
+priv fn on_nudge_key(mut s: Studio, move msg: StudioMsg, move cmds: ui.Cmds<StudioMsg>) -> ui.Cmds<StudioMsg> {
+    if msg is .Do(a) { act(mut s, a) }
+    if msg is .Press { .. } { cmds.focus(timeline_id()) }
+    cmds
+}
+
+test "timeline nudges use Command arrows only when the timeline has the keyboard" {
+    let s = over_fixture()
+    select(mut s, "audio-02")
+    let scene = ui.Scene.open<StudioMsg>(2048u64, s.w, s.h)
+    let _ = scene.step_outline_with(s, mut ui.FakeShell {}, ui.OutlineText {}, draw_studio)
+    let .Some(lanes) = scene.rect_of(timeline_id()) else { assert false; return }
+    let (x, y) = (lanes.x + 30.0, lanes.y + 8.0)
+    scene.input_with(mut s, ui.Input.Down { x, y }, draw_studio, on_nudge_key)
+    scene.input_with(mut s, ui.Input.Up { x, y }, draw_studio, on_nudge_key)
+    assert scene.focused() == timeline_id()
+    let right = ui.Input.Key { key: .Right, mods: ui.Mods { cmd: true } }
+    let ten = ui.Input.Key { key: .Right, mods: ui.Mods { cmd: true, shift: true } }
+    scene.input_with(mut s, right, draw_studio, on_nudge_key)
+    scene.input_with(mut s, ten, draw_studio, on_nudge_key)
+    assert audio_span(s.p, s.tl, 1).0 == 11 && s.head == 0 && s.hist.undo.len() == 2
+    scene.input_with(mut s, ui.Input.Key { key: .Left, mods: ui.Mods { cmd: true } }, draw_studio, on_nudge_key)
+    scene.input_with(mut s, ui.Input.Key { key: .Right, mods: ui.Mods { shift: true } }, draw_studio, on_nudge_key)
+    scene.input_with(mut s, ui.Input.Key { key: .Left, mods: ui.Mods {} }, draw_studio, on_nudge_key)
+    assert audio_span(s.p, s.tl, 1).0 == 10 && s.head == 9 && s.hist.undo.len() == 3
+    let name = window_id().child("body").child("side").child("head").child("title").child("rename")
+    let .Some(box) = scene.rect_of(name) else { assert false; return }
+    scene.input_with(mut s, ui.Input.Down { x: box.x + 6.0, y: box.y + 6.0 }, draw_studio, on_nudge_key)
+    scene.input_with(mut s, ui.Input.Up { x: box.x + 6.0, y: box.y + 6.0 }, draw_studio, on_nudge_key)
+    assert scene.focused() == name
+    scene.input_with(mut s, right, draw_studio, on_nudge_key)
+    scene.input_with(mut s, ten, draw_studio, on_nudge_key)
+    assert audio_span(s.p, s.tl, 1).0 == 10 && s.head == 9 && s.hist.undo.len() == 3
+}
+
+test "timeline nudges keep frame spacing and undo a held key in one step" {
+    for fps in [24u64, 30u64, 60u64] {
+        let s = over_fixture()
+        s.p.format.fps = fps
+        s.tl = compute_timeline(s.p)
+        s.p.audio_clips[1].planned_ms = .Some(0)
+        let was = s.p.clone()
+        pick(mut s, ["film", "audio-02"])
+        s.speed = 100
+        s.head = 5
+        act(mut s, .NudgeSelection { by: -1, repeat: false })
+        assert s.p == was && s.hist.undo.is_empty()
+        for i in 0..fps { act(mut s, .NudgeSelection { by: 1, repeat: i > 0 }) }
+        assert s.p.audio_clips[1].start_ms == 1000 && s.p.audio_clips[1].planned_ms.is_none()
+        assert ms_of(s.p.layers[0], "start_ms") == 2000 && s.p.audio_clips[0] == was.audio_clips[0]
+        assert s.hist.undo.len() == 1 && s.speed == 0 && s.head == 5 && s.seek == .Some(5)
+        let moved = s.p.clone()
+        select(mut s, "audio-01")
+        act(mut s, .Undo)
+        assert s.p == was && s.picked() == ["film", "audio-02"]
+        act(mut s, .Redo)
+        assert s.p == moved
+    }
+}
+
+test "timeline nudges respect locked layers, main clips and the first and last frames" {
+    let s = over_fixture()
+    let next = Act.NudgeSelection { by: 10, repeat: false }
+    let was = s.p.clone()
+    act(mut s, next)
+    assert s.p == was && s.hist.undo.is_empty()
+    select(mut s, "shot-01")
+    act(mut s, next)
+    assert s.p == was && s.note.is_some() && s.hist.undo.is_empty()
+    assert !menu_items(s).any(|row| row.0 == "earlier")
+    pick(mut s, ["shot-01", "audio-02", "film"])
+    s.jobs = [Job { kind: "direct", project: s.p.id.clone(), target: "", label: "Director" }]
+    assert menu_items(s).any(|row| row.0 == "later" && row.3)
+    act(mut s, next)
+    s.jobs = []
+    s.sheet = .Settings
+    act(mut s, next)
+    s.sheet = .None
+    s.writing = .Some(.Brief)
+    act(mut s, next)
+    s.writing = .None
+    assert s.p == was && s.hist.undo.is_empty()
+    set_json(mut s.p.layers[0], "locked", std.json.Value.parse("true") ?? .Null)
+    act(mut s, next)
+    assert s.hist.undo.is_empty() && s.p.audio_clips == was.audio_clips
+    set_json(mut s.p.layers[0], "locked", std.json.Value.parse("false") ?? .Null)
+    assert menu_items(s).any(|row| row.0 == "earlier" && !row.3)
+    act(mut s, .NudgeSelection { by: 1, repeat: false })
+    assert s.p.shots == was.shots && s.note is .Some(note) && note.text.contains("Main clips")
+    act(mut s, .NudgeSelection { by: -10, repeat: false })
+    assert audio_span(s.p, s.tl, 1).0 == 0 && layer_span(s.p, s.tl, 0).0 == 30
+    for i in 0..7 { act(mut s, next) }
+    assert audio_span(s.p, s.tl, 1).0 == 59 && layer_span(s.p, s.tl, 0).0 == 89
+    assert s.hist.undo.len() == 8 && s.p.shots == was.shots
+}
+
 test "several clips are picked, moved, copied and deleted together" {
     let s = over_fixture()
     s.snapping = false
@@ -3179,6 +3314,8 @@ test "a style is picked or written, and both are the one the project keeps" {
     let body = window_id().child("body")
     s.panel = .Ideas
     assert on_screen(s, [prompt_id(.Brief), prompt_id(.Ask), body.child("side").child("fields").child("style").child("From the brief"), body.child("side").child("fields").child("words")])
+    s.p.story_direction = "Follow a print from sketch to paper."
+    assert on_screen(s, [body.child("side").child("fields").child("direction")])
     let row = body.child("viewer").child("stage").child("welcome").child("style")
     assert on_screen(new_studio("/nowhere", "/nowhere", Project { id: "e", name: "E" }), [row.child("chips").child("Calm"), row.child("words")])
 }
@@ -3210,6 +3347,44 @@ test "every clip can fade in, and a planned fade keeps its length" {
     assert fade_ms(s.p.shots[2]) == 500 && s.p.shots[2].transition_ms == 900
     set_field(mut s, .Entrance, "cut")
     assert fade_ms(s.p.shots[2]) == 0 && s.p.shots[2].transition_ms == 0
+}
+
+test "an import keeps consecutive audio files apart across different sound tracks" {
+    let s = studio_fixture()
+    let at: u64 = 350
+    let _ = insert_sound_file(mut s.p, "one.wav", mut at, 1381)
+    let _ = insert_sound_file(mut s.p, "two.wav", mut at, 10035)
+    let _ = insert_sound_file(mut s.p, "three.wav", mut at, 720)
+    assert s.p.audio_clips[1].track == "effect" && s.p.audio_clips[2].track == "music"
+    assert s.p.audio_clips.map(|c| c.start_ms) == [0u64, 350, 1731, 11766] && at == 12486
+}
+
+test "successive Media adds continue the import until a seek or selection starts a new one" {
+    let s = studio_fixture()
+    go(mut s, 15)
+    for (path, start, duration) in [("a.wav", 500u64, 1381u64), ("b.wav", 1881, 10035), ("c.wav", 11916, 550)] {
+        let at = next_sound_start(s)
+        assert at == start
+        let id = insert_sound_file(mut s.p, path, mut at, duration)
+        select_import(mut s, id)
+    }
+    assert next_sound_start(s) == 12466
+    go(mut s, 3)
+    go(mut s, 15)
+    assert next_sound_start(s) == 500
+    s.sound_origin = .Some(s.head)
+    select(mut s, "audio-01")
+    assert next_sound_start(s) == 500
+}
+
+test "adding voices at the same playhead leaves room for the previous line" {
+    let s = studio_fixture()
+    add_clip(mut s, "voice")
+    set_field(mut s, .Prompt, "Hello.")
+    add_clip(mut s, "voice")
+    assert s.p.audio_clips[1].track == "voice" && s.p.audio_clips[1].start_ms == 0
+    assert s.p.audio_clips[2].start_ms >= speech_ms("Hello.")
+    assert s.p.audio_clips[0].start_ms == 0 && s.p.audio_clips[0].track == "music"
 }
 
 test "a sound effect is described, gets a length and is made for nothing" {

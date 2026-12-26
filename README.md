@@ -39,7 +39,7 @@ All of it is in the [release notes](https://github.com/designxdevelop/dxd-crimso
 ## What you can make
 
 - **Film scenes** with people who look the same in every shot, and speak. Plan a [film](docs/films.md) up to an hour long by setting a storyboard target.
-- **[3D worlds](docs/worlds.md)** as big as a landscape, rendered locally for free. Fly through one, and come out in the next scene.
+- **[3D worlds](docs/worlds.md)** built from your shot description and rendered locally for free.
 - **Any look.** Clay, anime, a 1930s cartoon, a woodblock print. Keep the moment and change the word.
 - **Voices, music and sound effects.** Type a line and pick a voice. Describe a track, or a thunderclap. The music dips when someone speaks.
 - **[Movie titles](docs/titles.md)** in gold, molten metal or light, and whole title sequences with credits. Rendered locally for free.
@@ -68,6 +68,8 @@ Everything you make lands on [one timeline](docs/editing.md). Trim it, split it,
 **Don't like a clip? Tell it.** Select it and type what should be different: "make it night", "slower", "turn this into film". Crimson changes the clip, says what making it again costs, and keeps every take, so you can go back to the first one. Or press **Claude Code** next to the box, and it opens knowing which clip you mean.
 
 ## Storyboard and rendering controls
+
+Leave **From the brief** selected to let the planner develop a direction for your video. Review the direction in **Ideas** and the shots on the timeline before **Make all**. See the [1.1.1 fixes and proposed 1.2.0 roadmap](docs/roadmap.md).
 
 In **Ideas**, pick a target of **1:30**, **3:00**, **5:00** or **30:00**, or type any duration up to one hour in **Minimum**, **Target** or **Maximum**. Leave a field empty to give the planner room. **Auto** clears the three fields. **Timed outline** makes an editable timeline locally at no charge. AI storyboards longer than two minutes use several planning requests. The window shows how many before you start.
 

@@ -93,6 +93,7 @@ pub fn move_together(mut p: Project, tl: TimelineSummary, ids: Vec<str>, by: i64
     let least: i64 = 1_000_000_000
     for id in ids { if later_span(p, tl, id) is .Some((start, _)) { least = std.num.min(least, start.to_i64()) } }
     let d = std.num.max(by, -least)
+    if d == 0 { return }
     for id in ids {
         let .Some((start, _)) = later_span(p, tl, id) else { continue }
         set_start(mut p, id, (start.to_i64() + d).to_u64(), tl.fps)
@@ -182,8 +183,10 @@ pub fn cut_time(mut p: Project, from: u64, to: u64) -> u64 {
         }
     }
     let layers: Vec<std.json.Value> = []
-    for l in p.layers { layers.append_cloned(cut_layer(l, frames_to_ms(a, tl.fps), frames_to_ms(b, tl.fps), tl.total_ms)) }
+    for l in p.layers { layers.append_cloned(cut_layer(l, frames_to_ms(a, tl.fps), frames_to_ms(b, tl.fps), tl.total_ms, tl.fps)) }
     p.layers = layers
+    // Leave the last file on disk, but don't hand it out with the shorter edit.
+    p.exports.subtitles = ""
     b - a
 }
 
@@ -218,6 +221,7 @@ pub fn paste_clips(mut p: Project, fps: u64, c: Copied, index: u64, at: u64) -> 
     for sound in c.sounds {
         let s = sound.clone()
         s.id = next_audio_id(p)
+        s.planned_ms = .None
         s.start_ms = frames_to_ms(pasted_at(s.start_ms, c.from, at, fps), fps)
         out.push(s.id.clone())
         p.audio_clips.push(move s)
@@ -246,6 +250,8 @@ pub fn audio_span(p: Project, tl: TimelineSummary, ix: u64) -> (u64, u64) {
     let start = ms_to_nearest_frame(c.start_ms, tl.fps)
     let len = if c.duration_ms > 0 {
         ms_to_nearest_frame(c.duration_ms, tl.fps)
+    } else if c.track == "voice" && c.planned_ms.is_some() && !c.prompt.trim().is_empty() {
+        ms_to_nearest_frame(speech_ms(c.prompt), tl.fps)
     } else if c.track == "voice" {
         // About 150 words a minute.
         let ms = c.prompt.split_whitespace().len() * 400
@@ -273,6 +279,7 @@ pub fn timeline_frames(p: Project, tl: TimelineSummary) -> u64 {
 }
 
 pub fn move_audio(mut p: Project, ix: u64, to: u64, fps: u64) {
+    p.audio_clips[ix].planned_ms = .None
     p.audio_clips[ix].start_ms = frames_to_ms(to, fps)
 }
 
@@ -285,6 +292,7 @@ pub fn trim_audio_start(mut p: Project, tl: TimelineSummary, ix: u64, to: u64) {
     let hi = start + len - MIN_CLIP_FRAMES
     let at = if to < lo { lo } else if to > hi { hi } else { to }
     p.audio_clips[ix].trim_in_ms = frame_to_trim_ms(trim + at - start, tl.fps)
+    p.audio_clips[ix].planned_ms = .None
     p.audio_clips[ix].start_ms = frames_to_ms(at, tl.fps)
     p.audio_clips[ix].duration_ms = frames_to_ms(start + len - at, tl.fps)
 }
@@ -297,6 +305,7 @@ pub fn trim_audio_end(mut p: Project, tl: TimelineSummary, ix: u64, to: u64) {
     let trim = trim_ms_to_frame(c.trim_in_ms, tl.fps)
     let len = if to > start + MIN_CLIP_FRAMES { to - start } else { MIN_CLIP_FRAMES }
     if have > trim + MIN_CLIP_FRAMES && len > have - trim { len = have - trim }
+    p.audio_clips[ix].planned_ms = .None
     p.audio_clips[ix].duration_ms = frames_to_ms(len, tl.fps)
 }
 
@@ -333,6 +342,7 @@ pub fn split_clip(mut p: Project, tl: TimelineSummary, id: str, at: u64) -> Opti
     let .Some(ix) = find_audio_index(p, id) else { return .None }
     let (start, len) = audio_span(p, tl, ix)
     if p.audio_clips[ix].path.is_empty() || at < start + MIN_CLIP_FRAMES || at + MIN_CLIP_FRAMES > start + len { return .None }
+    p.audio_clips[ix].planned_ms = .None
     let tail = p.audio_clips[ix].clone()
     tail.id = next_audio_id(p)
     let new_id = tail.id.clone()
@@ -374,6 +384,7 @@ pub fn duplicate_clip(mut p: Project, tl: TimelineSummary, id: str) -> Option<st
     let (start, len) = audio_span(p, tl, ix)
     let twin = p.audio_clips[ix].clone()
     twin.id = next_audio_id(p)
+    twin.planned_ms = .None
     twin.start_ms = frames_to_ms(start + len, tl.fps)
     let new_id = twin.id.clone()
     let _ = try p.audio_clips.insert(ix + 1, move twin)
@@ -400,7 +411,8 @@ pub fn with_fields(clip: str, set: std.json.Value, allowed: str) -> str fails { 
     w.begin_object()
     for i in 0..keys.len() {
         w.key(keys[i])
-        if fields.contains(keys[i]) && set.get_view(keys[i]) is .Some(v) { used += 1; w.raw(v.encode())? } else { w.raw(values[i].encode())? }
+        if keys[i] == "planned_ms" && (set.get_view("start_ms").is_some() || set.get_view("duration_ms").is_some() || set.get_view("trim_in_ms").is_some()) { w.raw("null")? }
+        else if fields.contains(keys[i]) && set.get_view(keys[i]) is .Some(v) { used += 1; w.raw(v.encode())? } else { w.raw(values[i].encode())? }
     }
     w.end_object()
     if used != set.len() { fail crimson_err("bad_field", "set can change: ${allowed.replace(" ", ", ")}") }
@@ -488,7 +500,9 @@ pub fn apply_shot_media(mut p: Project, done: Shot) -> bool {
         if done.source_ms > s.trim_in_ms { s.duration_ms = std.num.min(s.duration_ms, done.source_ms - s.trim_in_ms) }
     }
     if !draft { keep_take(mut s, done) }
+    let shorter = s.duration_ms < p.shots[ix].duration_ms
     replace_shot_at(mut p.shots, ix, move s)
+    if shorter { fit_narration(mut p) }
     true
 }
 
@@ -522,6 +536,7 @@ pub fn apply_audio_media(mut p: Project, done: AudioClip) -> bool {
     p.audio_clips[ix].render_key = done.render_key.clone()
     p.audio_clips[ix].status = done.status.clone()
     p.audio_clips[ix].last_error = done.last_error.clone()
+    if done.track == "voice" { fit_narration(mut p) }
     true
 }
 
@@ -529,6 +544,7 @@ pub fn apply_audio_media(mut p: Project, done: AudioClip) -> bool {
 pub struct Snapshot {
     pub p: Project,
     pub sel: str,
+    pub also: Vec<str> = [],
 }
 
 pub struct History {
@@ -540,19 +556,23 @@ pub struct History {
 
 /// Remembers the project before a change. Repeating the same non-empty tag adds nothing.
 pub fn History.mark(mut h: History, p: Project, sel: str, tag: str) {
+    h.mark_selection(p, sel, [], tag)
+}
+
+pub fn History.mark_selection(mut h: History, p: Project, sel: str, also: Vec<str>, tag: str) {
     h.redo = []
     if !tag.is_empty() && h.tag == tag { return }
     h.tag = tag.clone()
-    h.undo.push(Snapshot { p: p.clone(), sel: sel.clone() })
+    h.undo.push(Snapshot { p: p.clone(), sel: sel.clone(), also: also.clone() })
     if h.undo.len() > 100 { let _ = h.undo.try_remove(0) }
 }
 
-/// Swaps the project for the one before (or, forward, after) it.
-pub fn History.step(mut h: History, mut p: Project, mut sel: str, back: bool) -> bool {
+/// Swaps the project and its selection for the ones before (or, forward, after) it.
+pub fn History.step(mut h: History, mut p: Project, mut sel: str, mut also: Vec<str>, back: bool) -> bool {
     let next = if back { h.undo.try_pop() } else { h.redo.try_pop() }
     h.tag = ""
     if move next is .Some(snap) {
-        let now = Snapshot { p: std.mem.replace(mut p, move snap.p), sel: std.mem.replace(mut sel, move snap.sel) }
+        let now = Snapshot { p: std.mem.replace(mut p, move snap.p), sel: std.mem.replace(mut sel, move snap.sel), also: std.mem.replace(mut also, move snap.also) }
         if back { h.redo.push(move now) } else { h.undo.push(move now) }
         return true
     }
@@ -740,12 +760,13 @@ test "undo keeps finished footage and folds typing into one step" {
     assert apply_shot_media(mut p, done)
     h.keep_shot(done)
 
-    assert h.step(mut p, mut sel, true) && sel == "shot-02"
+    let also: Vec<str> = []
+    assert h.step(mut p, mut sel, mut also, true) && sel == "shot-02"
     assert p.shots[1].headline == "Hello" && p.shots[1].video_path == "/new.mp4" && p.shots[1].duration_ms == 1000
-    assert h.step(mut p, mut sel, true)
+    assert h.step(mut p, mut sel, mut also, true)
     assert p.shots[1].headline.is_empty() && p.shots[1].video_path.is_empty()
-    assert !h.step(mut p, mut sel, true)
-    assert h.step(mut p, mut sel, false) && h.step(mut p, mut sel, false)
+    assert !h.step(mut p, mut sel, mut also, true)
+    assert h.step(mut p, mut sel, mut also, false) && h.step(mut p, mut sel, mut also, false)
     assert p.shots[1].duration_ms == 700 && sel == "shot-03"
 }
 
@@ -771,9 +792,9 @@ test "a world keeps the newest scene" {
 }
 
 test "an agent changes a clip by its field names" {
-    let clip = std.json.encode(AudioClip { id: "audio-01", prompt: "Hello.", style: "calm" })
+    let clip = std.json.encode(AudioClip { id: "audio-01", prompt: "Hello.", style: "calm", planned_ms: .Some(0) })
     let c = std.json.decode<AudioClip>(with_fields(clip, std.json.Value.parse("{\"prompt\":\"Yo.\",\"start_ms\":500}")?, AUDIO_FIELDS)?)?
-    assert c.id == "audio-01" && c.prompt == "Yo." && c.style == "calm" && c.start_ms == 500
+    assert c.id == "audio-01" && c.prompt == "Yo." && c.style == "calm" && c.start_ms == 500 && c.planned_ms.is_none()
     for wrong in ["{\"text\":\"Yo.\"}", "{\"id\":\"x\"}", "{\"prompt\":\"a\",\"path\":\"/etc/passwd\"}"] {
         let refused: Option<str> = try with_fields(clip, std.json.Value.parse(wrong)?, AUDIO_FIELDS)
         assert refused.is_none()

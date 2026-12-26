@@ -24,6 +24,7 @@ For a website clip filmed by Crimson, use [Website motion](website-motion.md) to
 - Click a layer to select it. Shift-click selects all up to there, Command-click one more. A box dragged over empty lanes does the same. Selected layers move, trim, copy and delete together, on the canvas too. The inspector changes the first one.
 - Use the inspector arrows or ⌘[ and ⌘] to change the order. ⌘G groups the selected layers, or one layer with its neighbor below. New items added with a group selected go inside it if their start time falls in its range.
 - **[** and **]** move the start or the end of a layer to the playhead. With Option they trim it there. ⇧⌘D splits it. Trimming the start leaves the animation where it is in time.
+- Press **⌘←** or **⌘→** to move selected layers in time by one frame, or ten with Shift. Use Ctrl on Windows and Linux. Plain arrows move layers on the canvas.
 
 ## Animate a property
 
@@ -52,7 +53,7 @@ Presets replace the tracks they animate. Undo restores the original keys. A shot
 ## Import artwork and captions
 
 - **Image** copies a local asset into the project. Web Studio rasterizes to PNG with a maximum long edge of 4096 pixels. The desktop app keeps the original file.
-- **Text → Import SRT or VTT…** places a group on the project clock. Only cues inside the cut are included. Expand the group and double-click text on the canvas to edit it. Inline WebVTT timestamps can drive word highlighting.
+- **Text → Import SRT or VTT…** accepts files up to 2 MiB with up to 10,000 cues inside the cut. Motion groups them in batches of 1,000 and keeps the original timing. Undo removes the whole import. Expand a group and double-click text on the canvas to edit it. Inline WebVTT timestamps can drive word highlighting.
 - **More → Import Lottie JSON…** converts simple Bodymovin shapes, solids, text and transform keys to editable layers. Curved paths are sampled. Animated artwork can use its first shape or color. Parenting, precompositions, expressions, media assets and 3D effects are unsupported. Check the converted artwork against the source.
 
 Press **?** for shortcuts. The [motion data reference](motion.md) describes the saved properties and timing.

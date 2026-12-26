@@ -87,6 +87,12 @@ def mock_curl(work, args):
                 ffmpeg("-f", "lavfi", "-i", f"testsrc=s=320x180:r=24:d={seconds}", "-f", "lavfi", "-i", f"sine=440:d={seconds}",
                        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", film)
             block = {"type": "video", "data": base64.b64encode(film.read_bytes()).decode()}
+        elif call["kind"] == "audio":
+            call["prompt"] = body["input"][0]["content"][0]["text"]
+            seconds = 2.25 if call["prompt"] == "First." else 1.25
+            wav = work / "read.wav"
+            ffmpeg("-f", "lavfi", "-i", f"sine=440:r=24000:d={seconds}", wav)
+            block = {"type": "audio", "data": base64.b64encode(wav.read_bytes()).decode()}
         elif call["kind"] == "music":
             call["prompt"] = body["input"]
             # Every packaged encoder supports AAC. The mock needs only a duration.
@@ -94,6 +100,7 @@ def mock_curl(work, args):
             block = {"type": "audio", "data": base64.b64encode((work / "bed.m4a").read_bytes()).decode()}
         else:
             call["prompt"] = body["input"] if isinstance(body["input"], str) else json.dumps(body["input"])
+            call["schema"] = body["response_format"]["schema"]
             block = {"type": "text", "text": (work / "answer.json").read_text()}
         answer = {"status": (work / "status").read_text() if (work / "status").exists() else "completed",
                   "steps": [{"type": "model_output", "content": [block]}], "usage": {"input_tokens": 10, "output_tokens": 20}}
@@ -320,6 +327,39 @@ ANSWER = {
 }
 
 
+def test_world_direction_comes_from_this_brief(b):
+    b.run("init", "hillside")
+    scene = ("A misty nocturnal cemetery on a dark obsidian hillside with minimalist geometric stone monoliths, "
+             "soft neon-green fireflies drifting through low volumetric fog, cool moonlight overhead.")
+    direction = "Trace a single firefly as it lights up a different inscription at each stop."
+    unwanted = scene[:-1] + ", slow forward tracking camera gliding straight through a glowing green archway into the next shot."
+    reply = {"base": direction, "bpm": 90, "shots": [
+        {"name": "Hillside", "kind": "baku_3d", "look": "world", "beats": 8, "prompt": unwanted},
+        {"name": "Close", "kind": "gemini_veo", "beats": 8, "prompt": "Close-up of the inscription.", "enter": "through"},
+    ]}
+    (b.work / "answer.json").write_text(json.dumps(reply))
+    said = b.run("plan", "hillside", "--brief", scene)
+    request, = b.paid()
+    schema = request["schema"]["properties"]
+    assert "enum" not in schema["base"] and direction in said
+    assert "through" not in schema["shots"]["items"]["properties"]["enter"]["enum"]
+    assert scene in request["prompt"] and "THE STYLE" not in request["prompt"]
+    # A provider can still return an entrance outside the allowed list.
+    project = b.load("hillside")
+    assert project["story_direction"] == direction
+    assert project["shots"][0]["prompt"] == scene
+    assert project["shots"][1]["transition"] == "cut" and not project["style"]
+    job = b.run("world", "hillside", "shot-01")
+    assert scene in job and all(word not in job for word in ["s.opening(", "archway", "Into the next clip"])
+    b.run("plan", "hillside", "--brief", scene + " Use a Through transition.", "--style", "Etched woodcuts")
+    request, = b.paid()
+    assert "Etched woodcuts" in request["prompt"]
+    assert direction not in request["prompt"]
+    assert "through" in request["schema"]["properties"]["shots"]["items"]["properties"]["enter"]["enum"]
+    assert b.load("hillside")["shots"][0]["prompt"] == unwanted
+    assert "s.opening(" in b.run("world", "hillside", "shot-01")
+
+
 def test_a_story_from_one_sentence(b):
     b.run("init", "story")
     (b.work / "answer.json").write_text(json.dumps(ANSWER))
@@ -390,6 +430,55 @@ def test_a_cast_is_made_once(b):
     b.edit("film", other_words)
     b.run("render", "film")
     assert kinds(b.paid()) == ["video"], "New words keep the first frame"
+
+
+def test_voice_imports_pick_free_time_unless_given_an_explicit_start(b):
+    b.run("init", "timing")
+    path = b.work / "line.wav"
+    ffmpeg("-f", "lavfi", "-i", "sine=440:r=24000:d=1.25", path)
+    for args in [[], [], ["--at", "0"]]:
+        b.run("audio", "import", "timing", "--track", "voice", "--file", str(path), *args)
+    arguments = {"project_id": "timing", "path": str(path), "track": "voice"}
+    for extra in [{}, {"start_ms": 0}]:
+        ask = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+               "params": {"name": "crimson_add_sound", "arguments": {**arguments, **extra}}}
+        b.run("mcp", stdin=json.dumps(ask) + "\n")
+    assert [c["start_ms"] for c in b.load("timing")["audio_clips"]] == [0, 1250, 0, 2500, 0]
+    assert not b.paid()
+
+
+def test_real_voice_lengths_move_the_following_line(b):
+    b.run("init", "reads")
+    (b.work / "answer.json").write_text(json.dumps({"bpm": 120, "shots": [
+        {"kind": "title_card", "headline": "First", "beats": 2, "say": "First."},
+        {"kind": "title_card", "headline": "Second", "beats": 8, "say": "Second."},
+    ]}))
+    b.run("plan", "reads", "--brief", "Two cards and a narrator.")
+    assert [c["start_ms"] for c in b.load("reads")["audio_clips"]] == [0, 1000]
+    b.run("render", "reads", "--preview")
+    assert kinds(b.paid()) == ["text", "audio", "audio"]
+    made = b.load("reads")
+    a, b_line = made["audio_clips"]
+    assert a["duration_ms"] == a["source_ms"] == 2250
+    assert b_line["planned_ms"] == 1000 and b_line["start_ms"] == 2250 and b_line["duration_ms"] == 1250
+    assert Path(made["exports"]["master_mp4"]).is_file()
+
+
+def test_missing_audio_stops_export_before_any_paid_render(b):
+    b.run("init", "missing")
+    master = b.file("missing").parent / "exports/missing-master.mp4"
+    master.write_bytes(b"last good export")
+    voice = {"id": "vo", "track": "voice", "name": "Opening line", "path": str(b.work / "gone.wav")}
+    batch = [{"codec": "png"}, {"codec": "h264"}]
+    b.edit("missing", film(audio_clips=[voice], presets=batch, exports={"master_mp4": str(master)}))
+    original = b.load("missing")
+    spec = {"kind": "export", "root": str(b.work / "home"), "repo_root": str(b.program),
+            "project": original, "deliveries": batch}
+    for message in (b.run("render", "missing", ok=False), b.run("job", stdin=json.dumps(spec), ok=False),
+                    b.run("assemble", "missing", "--batch", ok=False)):
+        assert "Opening line" in message and "gone.wav" in message and "mute" in message, message
+    assert b.paid() == [] and b.load("missing") == original
+    assert list(master.parent.iterdir()) == [master] and master.read_bytes() == b"last good export"
 
 
 def test_nothing_paid_for_is_lost(b):
