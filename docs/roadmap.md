@@ -1,5 +1,9 @@
 # Crimson roadmap
 
+## 1.3 · Proposed
+
+Read the [1.3 scope and acceptance checks](1.3.md) and [Shaders from prompts](shaders-from-prompts.md). Start with a targeted material change across two shots, then protect the budget and preserve progress across restarts.
+
 ## 1.2.0 · Cinemify Storyboard and local films
 
 - **Direction.** Describe the whole film once. Review the creative bible and each proposed change before applying it. Exclude an individual shot or keep its original method.
@@ -38,7 +42,7 @@ The goal is to turn a long recording into several editable shorts, keep the orig
 6. **[Browse and build fades and transitions](#fades-and-transitions).** Preview a transition on the two clips at the cut, adjust it and save it to a personal library for reuse across projects.
 7. **[Expand the 3D scene presets](#3d-scene-presets).** Pick a scene type, preview different looks with the current shot and customize the one you like.
 
-**Recommended first milestone** is the local selection workflow in item 2. Use it to verify a quote starts and ends on the intended words, captions follow the cut and the source timeline stays untouched. Highlight suggestions can then use the same editing operation.
+**First milestone for shorts.** Start with the local selection workflow in item 2. Verify that a quote starts and ends on the intended words, captions follow the cut and the source timeline stays untouched. Highlight suggestions can then use the same editing operation.
 
 ### Fades and transitions
 
