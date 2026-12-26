@@ -14,7 +14,7 @@ tests = {"color": ["python3", "tests/test_color.py"], "studio": ["python3", "tes
   "direction": ["python3", "tests/test_direction.py"],
   "film_permissions": ["python3", "tests/test_film_permissions.py"],
   "web_device": ["python3", "tests/test_web_device.py"],
-  "web_provider": ["python3", "tests/test_web_provider_preview.py"],
+  # Provider preview needs the transport double from test_story_length.py --with-mock.
   "prop_assets": ["python3", "tests/test_prop_assets.py"],
   "surface_assets": ["python3", "tests/test_surface_assets.py"],
   "import_mesh": ["python3", "tests/test_import_mesh.py"],

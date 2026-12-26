@@ -267,6 +267,7 @@ class Bench:
             raise AssertionError((self.work / "failure").read_text())
         assert (out.returncode == 0) == ok, out.stdout[-3000:] + out.stderr[-3000:]
         assert not any(k in out.stdout + out.stderr for k in KEYS.values())
+        self.stdout, self.stderr = out.stdout, out.stderr
         return out.stdout + out.stderr
 
     def file(self, pid):
@@ -396,7 +397,10 @@ def test_a_story_from_one_sentence(b):
     assert [l["text"] for l in p["layers"]] == ["Directed by", "Ida Berg"]
     assert not [a for a in p["audio_clips"] if a["track"] == "voice"], "The narrator talks over the dialogue"
     # 5 + 5 + 5 + 7 seconds of film, 2 pictures, 4 first frames, 3 pictures of the cast and the music.
-    assert said.rstrip().endswith("Making it costs about $1.91."), said
+    # The writing estimate goes to stderr before planning. The video estimate
+    # must remain the last line on stdout, including for callers piping it.
+    assert "up to one writing request. Provider charges may apply." in b.stderr, b.stderr
+    assert b.stdout.rstrip().endswith("Making it costs about $1.91."), b.stdout
 
     # All of it for one word, and nothing twice.
     b.run("render", "story", "--preview", "--budget", "2")
