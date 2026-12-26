@@ -7,7 +7,43 @@ pub fn story_parts(length: StoryLength) -> u64 {
     std.num.max(1u64, (wanted + 119_999) / 120_000)
 }
 
+/// A production response includes geometry, lighting and animation alongside
+/// the paper edit. Budget those requests by time AND by the requested count.
+/// Plain paper edits and already-authored file exchanges keep their contract.
+pub fn writer_parts(p: Project, count: u64) -> u64 {
+    if !p.prefer_local_3d { return story_parts(p.story_length) }
+    let wanted = story_goal(p.story_length, 0)
+    std.num.max((wanted + 29_999) / 30_000, writing_passes(count))
+}
+
 priv fn share_of(all: u64, index: u64, parts: u64) -> u64 { all * (index + 1) / parts - all * index / parts }
+
+/// Work in whole frames from the *remaining* film. A section with three
+/// requested shots gets three shares, not the same time as one with four.
+/// Flexible ranges may stretch or shrink. Never turn a ceiling into a target.
+priv fn production_span(length: StoryLength, count: u64, i: u64, parts: u64, elapsed: u64, fps: u64) -> StoryLength fails { CrimsonError } {
+    if length == (StoryLength {}) { return length }
+    let slots = if count == 0 { parts } else { count }
+    let remaining = slots - slots * i / parts
+    let here = share_of(slots, i, parts)
+    let floor = story_frames(length.min_ms, fps)
+    let ceiling = story_frame_limit(if length.max_ms == 0 { STORY_LIMIT_MS } else { length.max_ms }, fps)
+    if floor > ceiling { fail crimson_err("story_length", "Widen the length range to include a whole frame at $fps fps.") }
+    let aim = std.num.clamp(ms_to_nearest_frame(length.target_ms, fps), floor, ceiling)
+    let exact = length.target_ms > 0 && length.min_ms == 0 && length.max_ms == 0
+    let limit = if exact { aim } else { ceiling }
+    if elapsed >= limit || remaining > limit - elapsed {
+        fail crimson_err("story_length", "Choose fewer shots or a longer running time. Each shot needs at least one frame.")
+    }
+    let low = (floor - std.num.min(floor, elapsed)) * here / remaining
+    let goal = (aim - std.num.min(aim, elapsed)) * here / remaining
+    let high = (ceiling - elapsed) * here / remaining
+    StoryLength {
+        min_ms: frames_to_ms(low, fps),
+        target_ms: if length.target_ms == 0 { 0 } else { frames_to_ms(std.num.max(goal, 1u64), fps) },
+        max_ms: if length.max_ms == 0 { 0 } else { frames_to_ms(high, fps) },
+    }
+}
 
 pub fn check_story_request(length: StoryLength, count: u64) fails { CrimsonError } {
     check_story_length(length)?
@@ -32,9 +68,14 @@ pub fn story_guidance(length: StoryLength) -> str {
     out
 }
 
-priv fn section_prompt(i: u64, parts: u64, total: u64, span: u64, previous: Draft, notes: Vec<str>) -> str {
-    let from = total * i / parts
-    let text = "\nSECTION ${i + 1} OF $parts\nThis is one continuous ${story_clock(total)} video. Write ONLY the part from ${clock(from)} to ${clock(from + span)}. Return ${seconds_text(span)} in seconds. Follow a single arc across all $parts sections. "
+priv fn section_prompt(i: u64, parts: u64, total: u64, from: u64, span: u64, previous: Draft, notes: Vec<str>) -> str {
+    let text = "\nSECTION ${i + 1} OF $parts\n"
+    if span == 0 {
+        text.push("Write ONLY this part of one continuous video, starting at ${clock(from)}. Return the seconds for this part alone. Any timing settings above are for this part. ")
+    } else {
+        text.push("This is one continuous ${story_clock(total)} video. Write ONLY the part from ${clock(from)} to ${clock(from + span)}. Return ${seconds_text(span)} in seconds. ")
+    }
+    text.push("Follow a single arc across all $parts sections. ")
     text.push(if i == 0 { "Open the story. Set up the next section without a recap or a closing." }
         else if i + 1 == parts { "Resolve the arc. Put the ending and any requested credits here." }
         else { "Continue the story with new material. No introductions, recaps, endings or credits." })
@@ -47,7 +88,11 @@ priv fn section_prompt(i: u64, parts: u64, total: u64, span: u64, previous: Draf
 
 /// Resolve every local time and id once. Partial sections never replace the user's current edit.
 priv fn append_section(mut out: Plan, section: Plan, index: u64, start_ms: u64) {
-    if index == 0 { out.brand = section.brand.clone() }
+    if index == 0 {
+        out.brand = section.brand.clone()
+        out.bible = section.bible.clone()
+    }
+    out.worlds.append_cloned(section.worlds)
     for m in section.cast {
         if !out.cast.any(|other| same_name(m.name, other.name)) { out.cast.push(m.clone()) }
     }
@@ -80,7 +125,8 @@ pub fn story_outline(p: Project, brief: str, count: u64) -> Plan fails { Crimson
     if length == (StoryLength {}) { return plan }
     let goal = story_goal(length, length_of(plan.shots))
     let n = if count > 0 { count } else { std.num.max(1u64, (goal + 4999) / 5000) }
-    let blocks = brief.lines().map(|l| l.trim()).filter(|l| !l.is_empty())
+    let show = show_site(p.site_use, brief)
+    let blocks = brief.lines().map(|l| if show { l.trim() } else { without_addresses(l) }).filter(|l| !l.is_empty())
     let starter = std.mem.take(mut plan.shots)
     for i in 0..n {
         let opening = i == 0
@@ -101,6 +147,16 @@ pub fn story_outline(p: Project, brief: str, count: u64) -> Plan fails { Crimson
     plan
 }
 
+test "a timed story keeps reference addresses off the cards" {
+    let p = Project { id: "press", name: "Press", site_use: "story", story_length: StoryLength { target_ms: 20000 } }
+    let brief = "https://press.example/\nWet ink\nNight shift — press.example/history\nSunrise"
+    let plan = story_outline(p, brief, 4)?
+    assert plan.shots.all(|s| s.kind == "title_card" && !s.headline.contains("press.example"))
+    assert plan.shots[1].headline.contains("Night shift")
+    p.site_use = "show"
+    assert story_outline(p, brief, 4)?.shots[1].kind == "website"
+}
+
 test "story sections distribute shots and times and keep film and credit ids unique" {
     let length = StoryLength { target_ms: 1_800_000 }
     assert story_parts(length) == 15 && story_parts(StoryLength { target_ms: 180000 }) == 2
@@ -117,4 +173,54 @@ test "story sections distribute shots and times and keep film and credit ids uni
     assert plan.cast.len() == 1 && plan.shots[2].id == "shot-03" && plan.audio[2].start_ms == 20500
     assert json_text(plan.credits[0], "id") != json_text(plan.credits[1], "id")
     assert mcp_arg_u64(plan.credits[2], "start_ms", 0) == 21300
+}
+
+test "local writing requests budget the shot count and time without altering paper exchanges" {
+    let p = Project { id: "ink", name: "Ink", prefer_local_3d: true }
+    assert writer_parts(p, 0) == 1 && writer_parts(p, 8) == 1 && writer_parts(p, 9) == 2
+    p.story_length = StoryLength { max_ms: 120_000 }
+    assert writer_parts(p, 0) == 1 && writer_parts(p, 24) == 3
+    p.story_length.min_ms = 60_001
+    assert writer_parts(p, 0) == 3
+    p.story_length.target_ms = 120_000
+    assert writer_parts(p, 0) == 4 && writer_parts(p, 24) == 4 && writer_parts(p, 33) == 5
+    assert story_parts(p.story_length) == 1
+    p.prefer_local_3d = false
+    assert writer_parts(p, 24) == 1
+    p.story_length = StoryLength { target_ms: 300_000 }
+    assert writer_parts(p, 60) == 3
+}
+
+test "local section clocks keep exact total frames with unequal shot counts" {
+    // Fifteen eight-second takes fit. Giving all sections thirty seconds
+    // would ask the first three Baku angles for ten seconds apiece.
+    let length = StoryLength { target_ms: 120_000 }
+    assert production_span(length, 15, 0, 4, 0, 24)?.target_ms == 24_000
+    assert production_span(length, 15, 1, 4, 576, 24)?.target_ms == 32_000
+    for fps in [24u64, 25, 30, 60] {
+        let cuts = 0u64
+        let frames = 0u64
+        let odd = StoryLength { target_ms: 119_937 }
+        for i in 0..4u64 {
+            let span = production_span(odd, 25, i, 4, frames, fps)?
+            frames += story_frames(span.target_ms, fps)
+            cuts += share_of(25, i, 4)
+        }
+        assert frames == ms_to_nearest_frame(odd.target_ms, fps) && cuts == 25
+    }
+}
+
+test "automatic production timing preserves actual edits and range boundaries" {
+    assert production_span(StoryLength {}, 16, 1, 2, 700, 24)? == StoryLength {}
+    let limit = StoryLength { max_ms: 60_011 }
+    let a = production_span(limit, 16, 0, 2, 0, 24)?
+    let b = production_span(limit, 16, 1, 2, 480, 24)?
+    assert a == StoryLength { max_ms: 30_000 } && b == StoryLength { max_ms: 40_000 }
+    let span = StoryLength { min_ms: 50_005, target_ms: 55_005, max_ms: 65_005 }
+    let end = production_span(span, 0, 1, 2, 648, 24)?
+    assert story_frames(end.min_ms, 24) + 648 == 1201
+    assert story_frames(end.target_ms, 24) + 648 == 1320
+    assert story_frames(end.max_ms, 24) + 648 == 1560
+    assert (try production_span(StoryLength { min_ms: 60_001, max_ms: 60_002 }, 0, 0, 3, 0, 24)).is_err()
+    assert (try production_span(StoryLength { target_ms: 50 }, 24, 0, 3, 0, 24)).is_err()
 }

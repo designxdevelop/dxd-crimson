@@ -1,0 +1,173 @@
+namespace dxd_crimson
+
+/// A picker can hand us a photo, named PBR channels or both. Interpret
+/// complete suffix tokens only. A filename such as "normal lighting.jpg"
+/// describes a colour image, not a normal map.
+priv fn strip_texture_size(mut words: Vec<str>) {
+    while !words.is_empty() {
+        let last = words[words.len() - 1]
+        if !["1k", "2k", "4k", "8k", "16k", "256", "512", "1024", "2048", "4096", "8192",
+             "512x512", "1024x1024", "2048x2048", "4096x4096", "8192x8192", "8bit", "16bit",
+             "png", "jpeg", "jpg"].any(|v| v == last) { break }
+        let _ = words.try_pop()
+    }
+}
+
+priv fn picked_map(path: str) -> (str, str) fails { CrimsonError } {
+    let name = std.path.file_name(path) ?? ""
+    let ext = std.path.extension(name) ?? ""
+    let stem = if ext.is_empty() { name.clone() } else { name[0..name.len() - ext.len() - 1].clone() }
+    let normalized = std.text.lower(stem).replace("_", " ").replace("-", " ").replace(".", " ")
+    let words: Vec<str> = normalized.split_whitespace().map(|w| w.clone())
+    strip_texture_size(mut words)
+    let n = words.len()
+    let last = if n == 0 { "" } else { words[n - 1].clone() }
+    let pair = if n < 2 { "" } else { "${words[n - 2]}$last" }
+    let count = 1u64
+    let tag = last.clone()
+    if ["basecolor", "basecolour", "ambientocclusion", "normalgl", "norgl", "nrmgl", "normalopengl",
+        "normaldx", "nordx", "nrmdx", "normaldirectx", "directxnormal", "dxnormal",
+        "metallicroughness", "roughnessmetallic"].any(|v| v == pair) {
+        count = 2
+        tag = pair
+    }
+    let channel = if ["diff", "diffuse", "albedo", "color", "colour", "basecolor", "basecolour"].any(|s| s == tag) { "color" }
+        else if ["normal", "nor", "nrm", "normalgl", "norgl", "nrmgl", "normalopengl"].any(|s| s == tag) { "normal" }
+        else if tag == "rough" || tag == "roughness" { "roughness" }
+        else if tag == "metal" || tag == "metallic" || tag == "metalness" { "metallic" }
+        else if tag == "ao" || tag == "occlusion" || tag == "ambientocclusion" { "ao" }
+        else if tag == "disp" || tag == "displacement" || tag == "height" { "height" }
+        else if ["arm", "orm", "rma", "mra", "mrao", "rmao", "aorm", "metallicroughness", "roughnessmetallic",
+                 "occlusionroughnessmetallic", "packed"].any(|s| s == tag) {
+            fail crimson_err("bad_surface", "‘$name’ looks like a packed map. Choose separate roughness, metallic and ambient occlusion images.")
+        } else if ["normaldx", "nordx", "nrmdx", "normaldirectx", "directxnormal", "dxnormal", "dx", "directx"].any(|s| s == tag) {
+            fail crimson_err("bad_surface", "‘$name’ looks like a DirectX map. Choose the OpenGL normal map or invert its green channel and name it _nor_gl.")
+        } else if ["gloss", "glossiness", "spec", "specular", "opacity", "alpha", "emission", "emissive", "mask"].any(|s| s == tag) {
+            fail crimson_err("bad_surface", "‘$name’ looks like an unsupported map. Use color, normal, roughness, metallic, AO or height.")
+        } else { count = 0; "color" }
+    words.truncate(n - count)
+    strip_texture_size(mut words)
+    (std.text.join(words, "-"), channel)
+}
+
+priv fn available_surface_id(p: Project, asset: SurfaceAsset) -> str {
+    let taken = Set.new<str>()
+    for a in p.surfaces {
+        if a == (SurfaceAsset { id: a.id.clone(), ..asset.clone() }) { return a.id.clone() }
+        let _ = taken.insert(std.text.lower(a.id))
+    }
+    let id = asset.id.clone()
+    let suffix = 2u64
+    while taken.contains(id) {
+        let end = "-$suffix"
+        let len = std.num.min(asset.id.len(), 64 - end.len())
+        id = "${asset.id[0..len]}$end"
+        suffix += 1
+    }
+    id
+}
+
+/// Stage immutable files after saving pending edits. Return the proposed
+/// catalog and selected ID. The live editor accepts the result on success.
+pub fn add_texture_set(root: str, p: Project, files: [str]) -> (Project, str)
+    needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    if files.is_empty() || files.len() > 6 {
+        fail crimson_err("bad_surface", "Choose one photo or up to six maps for a single material.")
+    }
+    let inputs = Map.new<str, str>()
+    let common = ""
+    for path in files {
+        let (name, channel) = picked_map(path)?
+        let mixed_folders = name.is_empty() && (std.path.parent(path) ?? "") != (std.path.parent(files[0]) ?? "")
+        if !inputs.is_empty() && (name != common || mixed_folders) {
+            fail crimson_err("bad_surface", "Choose one material at a time. Give the maps a shared name, such as stone_color and stone_normal.")
+        }
+        if inputs.contains(channel) {
+            fail crimson_err("bad_surface", "Choose only one $channel map. Use _color, _normal, _roughness, _metallic, _ao or _height to label each file.")
+        }
+        common = name
+        inputs.insert(channel, path.clone())
+    }
+    let slug = slugify(common)
+    let id = if slug == "project" && common != "project" { "surface" } else { slug[0..std.num.min(64u64, slug.len())].clone() }
+    import_surface(root, p, if surface_id(id) { id } else { "surface-$id" }, inputs, true)?
+}
+
+test "surface picker recognizes complete map suffixes and preserves an ordinary photo" {
+    for (name, expected) in [
+        ("Sea Slate_diff_2k.jpg", "color"), ("SEA_SLATE-ALBEDO.PNG", "color"), ("sea-slate.color.jpg", "color"),
+        ("sea_slate_4K-PNG_BaseColor.png", "color"), ("sea-slate.jpg", "color"),
+        ("sea_slate_nor_gl_2k.png", "normal"), ("sea slate normal.png", "normal"), ("sea_slate_2K_NormalGL.png", "normal"),
+        ("sea.Slate-rough.png", "roughness"), ("sea-slate_roughness_4K.png", "roughness"),
+        ("sea_slate_metal.png", "metallic"), ("sea slate metallic.png", "metallic"),
+        ("sea_slate_AO.jpg", "ao"), ("sea-slate Ambient Occlusion.jpg", "ao"),
+        ("sea_slate_disp_2k_16bit.png", "height"), ("sea slate_height_4096x4096.png", "height"),
+    ] {
+        let (label, channel) = picked_map(name)?
+        assert label == "sea-slate" && channel == expected
+    }
+    assert picked_map("Normal Lighting.jpg")? == ("normal-lighting", "color")
+    assert picked_map("Armchair.png")? == ("armchair", "color")
+}
+
+test "surface picker rejects ambiguous and unsupported maps before touching the library" {
+    provide { std.sys.Host } {
+        let scratch = std.r#test.TempDir.with_prefix("crimson-map-choice-")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let root = real_path(scratch.path())
+        let p = save_project(root, Project { id: "coast", name: "Coast" })?
+        for (files, hint) in [
+            ("", "one photo"), ("a b c d e f g", "six maps"),
+            ("sea_diff.jpg sea_color.png", "one color"), ("oak_color.jpg ash_rough.png", "one material"),
+            ("oak_arm_2k.jpg", "packed"), ("oak_ORM.png", "packed"), ("oak_MetallicRoughness.png", "packed"),
+            ("sea_nor_dx_2k.jpg", "OpenGL"), ("sea_NormalDX.png", "OpenGL"), ("sea_Normal_DirectX.png", "OpenGL"),
+            ("ash_gloss.png", "unsupported"),
+        ] {
+            let paths = files.split_whitespace().map(|name| "$root/$name")
+            let .Err(error) = try add_texture_set(root, p, paths) else { assert false; return }
+            assert error.code == "bad_surface" && error.message.contains(hint)
+        }
+        assert load_project(root, "coast")? == p && std.sys.Fs.list("$root/projects/coast/assets")?.is_empty()
+    }
+}
+
+test "surface picker binds each channel once and versions a changed map without overwriting" {
+    provide { std.sys.Host } {
+        let scratch = std.r#test.TempDir.with_prefix("crimson-map-set-")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let home = real_path(scratch.path())
+        let root = "$home/Film.crimson"
+        let p = save_project(root, Project { id: "coast", name: "Coast" })?
+        let paths: Vec<str> = []
+        for i in 0..SURFACE_MAPS.len() {
+            let path = "$home/Wet Slate_${SURFACE_MAPS[i]}_2k.png"
+            let raw = image.png_encode(image.Image { w: 1, h: 1, pixels: [i.to_u8(), 80, 90, 255] })?
+            std.sys.Fs.write(path, raw)?
+            paths.push(path)
+        }
+        let (proposed, id) = add_texture_set(root, p, paths)?
+        assert load_project(root, p.id)?.surfaces.is_empty()
+        let first = save_project(root, move proposed)?
+        assert id == "wet-slate" && first.surfaces.len() == 1
+        let scene = std.json.Value.parse(r#"{"materials":[{"texture":{"source":"wet-slate"}}]}"#)?
+        let channels = scene_field(surface_files(root, first, scene)?, id)
+        for i in 0..SURFACE_MAPS.len() {
+            let source = read_surface(paths[i], "original")?
+            let stored = read_surface(json_text(channels, SURFACE_MAPS[i]), "copy")?
+            assert std.bytes.eq(source.view_of(), stored.view_of())
+        }
+        // A second window can receive the same selection in a different order.
+        let reverse = paths.clone()
+        reverse.reverse()
+        let (again, same) = add_texture_set(root, p, reverse)?
+        assert again == first && same == id
+        std.sys.Fs.write(paths[0], image.png_encode(image.Image { w: 1, h: 1, pixels: [212, 97, 75, 255] })?)?
+        let (updated, version) = add_texture_set(root, p, paths)?
+        let next = save_project(root, move updated)?
+        assert version == "wet-slate-2" && next.surfaces.len() == 2 && next.surfaces[0] == first.surfaces[0]
+        assert next.surfaces[1].normal == first.surfaces[0].normal && next.surfaces[1].color != first.surfaces[0].color
+        assert scene_field(surface_files(root, next, scene)?, id) == channels
+        assert add_texture_set(root, next, paths)?.1 == version
+        assert std.sys.Fs.list("$root/projects/coast/assets")?.len() == 7
+    }
+}

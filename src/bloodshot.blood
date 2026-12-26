@@ -9,6 +9,9 @@ pub struct BloodshotSettings {
     pub light: u64 = 100,
     pub roughness: u64 = 22,
     pub samples: u64 = 8,
+    /// Absent on legacy takes. Keep their encoded settings and media keys byte-for-byte.
+    @std.Json(omit_empty: true)
+    pub design: Option<std.json.Value> = .None,
 }
 
 pub const STUDIO_SHAPES: [(str, str); 3] = [("monolith", "Monolith"), ("perfume", "Perfume"), ("vessel", "Vessel")]
@@ -25,19 +28,183 @@ pub fn studio_scene(s: Shot) -> bool {
 
 /// A generated Blender file in renders/ is an output. Hand-authored scenes must keep their inputs.
 pub fn can_use_bloodshot(s: Shot) -> bool {
-    studio_scene(s) && s.script_path.is_empty() && (s.image_path.is_empty() || s.template == "device_showcase") && (s.blend_path.is_empty() || slashes(s.blend_path).contains("/renders/"))
+    studio_scene(s) && s.script_path.is_empty() && (s.image_path.is_empty() || s.template == "device_showcase") && (s.blend_path.is_empty() || output_blend(s.blend_path))
 }
 
-pub fn check_bloodshot(s: Shot) fails { CrimsonError } {
-    if !can_use_bloodshot(s) {
-        fail crimson_err("bad_bloodshot_scene", "Bloodshot handles Product, Lettering and Screen. Keep custom scenes in Blender or Baku.")
+/// Decode the model's proposal strictly before the JSON derive can discard unknown fields.
+pub fn studio_settings(data: std.json.Value) -> BloodshotSettings fails { CrimsonError } {
+    let .Object { keys, .. } = data else { fail studio_error("Use an object for Bloodshot settings.") }
+    for i in 0..keys.len() {
+        if !["shape", "orbit", "light", "roughness", "samples", "design"].any(|k| k == keys[i]) {
+            fail studio_error("Bloodshot does not support '${keys[i]}'. Put studio controls under design.")
+        }
     }
-    let cfg = s.bloodshot ?? BloodshotSettings {}
+    if data.get_view("design") is .Some(d) && !(d is .Object { .. }) {
+        fail studio_error("Bloodshot design must be an object.")
+    }
+    let .Ok(cfg) = try std.json.decode<BloodshotSettings>(data.encode()) else {
+        fail studio_error("Use a shape name and whole numbers for orbit, light, roughness and samples.")
+    }
+    check_studio_settings(cfg)?
+    cfg
+}
+
+priv fn studio_error(message: str) -> CrimsonError { crimson_err("bad_studio_design", message) }
+
+/// The film's public numeric controls. Camera angles in degrees, linear mix factors in 0..1.
+priv fn studio_range(key: str) -> (f64, f64) fails { CrimsonError } {
+    match key {
+        "metallic" | "coat" | "relief" | "wear" | "transmission" | "halo" | "print" | "level" |
+        "fuzz" | "wetness" | "weathering" => (0.0, 1.0),
+        "diffusion" => (0.0, 0.18),
+        "ior" => (1.01, 2.5),
+        "dispersion" => (0.0, 0.05),
+        "anisotropy" | "offset" => (-1.0, 1.0),
+        "film_nm" => (0.0, 1400.0),
+        "texture_scale" => (0.1, 256.0),
+        "label_width" => (0.1, 0.76),
+        "label_y" => (0.25, 0.75),
+        "flutes" => (0.0, 72.0),
+        "depth" => (0.0, 0.16),
+        "lift" => (0.0, 1.2),
+        "temperature" => (1800.0, 12000.0),
+        "key_angle" | "sweep" | "twist" | "yaw" => (-180.0, 180.0),
+        "softness" => (0.3, 6.0),
+        "rim_power" | "fill" | "wall" => (0.0, 3.0),
+        "floor" => (0.05, 1.0),
+        "lens" => (20.0, 180.0),
+        "aperture" => (0.0, 32.0),
+        "elevation" => (0.0, 60.0),
+        "crane" => (-45.0, 45.0),
+        "arc" => (-60.0, 60.0),
+        "distance" => (0.6, 2.5),
+        "dolly" => (-0.5, 0.4),
+        "aim" => (-0.5, 1.5),
+        "focus" | "rack" => (-1.5, 1.5),
+        "shutter" => (0.0, 360.0),
+        "exposure" => (-4.0, 4.0),
+        "contrast" => (0.6, 1.5),
+        "bloom" | "vignette" => (0.0, 0.6),
+        "grain" => (0.0, 0.06),
+        _ => fail studio_error("Bloodshot design does not support '$key'. Choose Baku for a custom scene."),
+    }
+}
+
+priv fn studio_number(d: std.json.Value, key: str, fallback: f64) -> f64 {
+    if d.get_view(key) is .Some(v) { v.as_f64() ?? fallback } else { fallback }
+}
+
+priv fn profile_side(a: Vec<f64>, b: Vec<f64>, c: Vec<f64>) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+priv fn profile_cross(a: Vec<f64>, b: Vec<f64>, c: Vec<f64>, d: Vec<f64>) -> bool {
+    for k in 0..2 {
+        if std.num.max(a[k], b[k]) < std.num.min(c[k], d[k]) || std.num.max(c[k], d[k]) < std.num.min(a[k], b[k]) { return false }
+    }
+    profile_side(a, b, c) * profile_side(a, b, d) <= 0.0 && profile_side(c, d, a) * profile_side(c, d, b) <= 0.0
+}
+
+priv fn check_profile(data: std.json.Value) fails { CrimsonError } {
+    let bad = studio_error("Give the vessel 4–64 [radius, height] pairs. Start at [0,0], walk out and up, then return to the axis. Maximum radius 1.5 and height 3.5.")
+    if data.len() < 4 || data.len() > 64 || data.encode().len() > 4096 { fail bad }
+    let .Ok(points) = try std.json.decode<Vec<Vec<f64>>>(data.encode()) else { fail bad }
+    let area = 0.0f64
+    for i in 0..points.len() {
+        let p = points[i]
+        if p.len() != 2 || !(p[0] >= 0.0 && p[0] <= 1.5 && p[1] >= 0.0 && p[1] <= 3.5) { fail bad }
+        if i == 0 { if p[0] != 0.0 || p[1] != 0.0 { fail bad }; continue }
+        let prev = points[i - 1]
+        if (prev[0].to_f32() == p[0].to_f32() && prev[1].to_f32() == p[1].to_f32()) || (i + 1 < points.len() && p[0] == 0.0) { fail bad }
+        for j in 1..(i - 1) {
+            if profile_cross(points[j-1], points[j], prev, p) {
+                fail studio_error("The vessel profile crosses itself. Keep the inside wall clear of the outside.")
+            }
+        }
+        area += prev[0] * p[1] - prev[1] * p[0]
+    }
+    if points[points.len() - 1][0] != 0.0 || area < 0.001 { fail bad }
+}
+
+priv fn check_design(d: std.json.Value, shape: str) fails { CrimsonError } {
+    let .Object { keys, values } = d else { fail studio_error("Bloodshot design must be an object.") }
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        let val = values.get(i)
+        if key.starts_with("label") && (shape == "vessel" || d.get_view("label").is_none()) {
+            fail studio_error("Use label text on a perfume bottle or monolith.")
+        }
+        if ["body", "trim", "rim", "backdrop", "glow", "label_color", "liquid"].any(|k| k == key) {
+            let color = val.as_str() ?? ""
+            if color.len() != 7 || !color.starts_with("#") || parse_hex(color).is_none() {
+                fail studio_error("Give $key a #RRGGBB color.")
+            }
+        } else if key == "label" {
+            let text = val.as_str() ?? ""
+            if text.trim().is_empty() || text.len() > 96 || text.contains("\n") || text.contains("\r") {
+                fail studio_error("Set a short, single-line foil label up to 96 UTF-8 bytes.")
+            }
+        } else if key == "profile" {
+            if shape != "vessel" { fail studio_error("A turned profile needs the vessel shape.") }
+            check_profile(val)?
+        } else if key == "texture" {
+            if !"standard enamel paper pigment bark tarnish agate knit plain twill satin kilim".split(" ").contains(val.as_str() ?? "") {
+                fail studio_error("Unsupported Bloodshot texture. Choose a studio texture or design the material in Baku.")
+            }
+        } else if key == "frame_safe" {
+            if val.as_bool().is_none() { fail studio_error("Set frame_safe to true or false.") }
+        } else {
+            let (lo, hi) = studio_range(key)?
+            let n = val.as_f64() ?? (lo - 1.0)
+            if !(n >= lo && n <= hi) { fail studio_error("Set $key between $lo and $hi.") }
+            if (key == "flutes" || key == "shutter") && val.as_u64().is_none() { fail studio_error("Give $key a whole number.") }
+            if key == "aperture" && n > 0.0 && n < 1.0 { fail studio_error("Use f/1–32 or 0 for pinhole focus.") }
+            if key == "lift" && shape != "perfume" { fail studio_error("Only the perfume stopper can lift.") }
+            if ["flutes", "twist", "depth"].any(|k| k == key) && shape == "monolith" { fail studio_error("Use fluting on a vessel or perfume cap.") }
+        }
+    }
+    let pitch = studio_number(d, "elevation", 8.0) + studio_number(d, "crane", 0.0)
+    if pitch < 0.0 || pitch > 60.0 { fail studio_error("The crane must finish between 0° and 60° above the product.") }
+    let transmission = studio_number(d, "transmission", 0.0)
+    if studio_number(d, "twist", 0.0) != 0.0 && (studio_number(d, "flutes", 0.0) == 0.0 || studio_number(d, "depth", 0.014) == 0.0) {
+        fail studio_error("Give the profile visible flutes to twist.")
+    }
+    if studio_number(d, "aperture", 8.0) == 0.0 && studio_number(d, "rack", 0.0) != 0.0 {
+        fail studio_error("A focus pull needs a nonzero aperture.")
+    }
+    if transmission <= 0.0 && (d.get_view("ior").is_some() || d.get_view("dispersion").is_some()) {
+        fail studio_error("Use positive transmission with an index of refraction or dispersion.")
+    }
+    if transmission > 0.0 && (studio_number(d, "diffusion", 0.0) > 0.0 || studio_number(d, "fuzz", 0.0) > 0.0) {
+        fail studio_error("Use diffusion or fuzz on an opaque surface. Choose Baku for a set with separate materials.")
+    }
+    if d.get_view("liquid").is_some() || d.get_view("level").is_some() {
+        if shape != "perfume" || transmission <= 0.0 || studio_number(d, "level", 0.0) <= 0.0 {
+            fail studio_error("Add liquid to a perfume bottle with positive transmission and level.")
+        }
+    }
+}
+
+pub fn check_studio_settings(cfg: BloodshotSettings) fails { CrimsonError } {
     if !STUDIO_SHAPES.any(|item| item.0 == cfg.shape) { fail crimson_err("bad_shape", "Choose monolith, perfume or vessel.") }
     if cfg.orbit < -180 || cfg.orbit > 180 { fail crimson_err("bad_orbit", "Orbit must be between −180° and 180°.") }
     if cfg.light < 10 || cfg.light > 300 { fail crimson_err("bad_light", "Light must be between 10% and 300%.") }
     if cfg.roughness < 5 || cfg.roughness > 95 { fail crimson_err("bad_roughness", "Roughness must be between 5% and 95%.") }
     if cfg.samples < 1 || cfg.samples > 64 { fail crimson_err("bad_samples", "Choose between 1 and 64 samples per pixel.") }
+    if cfg.design is .Some(d) { check_design(d, cfg.shape)? }
+}
+
+pub fn check_bloodshot(s: Shot) fails { CrimsonError } {
+    if !can_use_bloodshot(s) {
+        fail crimson_err("bad_bloodshot_scene", "Bloodshot handles Product, Lettering and Screen. Choose Baku for a custom scene.")
+    }
+    let cfg = s.bloodshot ?? BloodshotSettings {}
+    check_studio_settings(cfg)?
+    if !product_scene(s) && cfg.design is .Some(d) {
+        for key in ["profile", "flutes", "depth", "twist", "lift", "halo", "transmission", "label"] {
+            if d.get_view(key).is_some() { fail studio_error("The '$key' control needs a Product shot.") }
+        }
+    }
     if s.duration_ms == 0 || s.duration_ms > 3_600_000 || s.trim_in_ms > 3_600_000 - s.duration_ms {
         fail crimson_err("bad_duration", "A Bloodshot shot can run for up to one hour including the trim.")
     }
@@ -63,26 +230,319 @@ priv fn unit_percent(value: u64) -> str { "${value / 100}.${pad2(value % 100)}" 
 
 priv fn bloodshot_args(p: Project, s: Shot, preview: bool, path: str) -> Vec<str> {
     let cfg = s.bloodshot ?? BloodshotSettings {}
-    let (w, h, fps, _) = render_size(p.format, s, preview)
-    let samples = if preview { std.num.min(cfg.samples, 2u64) } else { cfg.samples }
+    let (w, h, fps, samples) = directed_size(p, s, preview)
     // Bloodshot rounds up, so use the start of the last frame interval that rounds to our frame count.
     let frames = std.num.max(ms_to_nearest_frame(s.duration_ms, fps), 1u64)
     let duration = frames_to_ms(frames, fps)
     let color = said_color(p.brand.primary_color, "#ff2e4c")
-    [
+    let args: Vec<str> = [
         "--render", path.clone(), "--size", "${w}x$h", "--fps", "$fps", "--no-audio",
         "--set", "duration=${duration}ms", "--set", "shape=${cfg.shape}", "--set", "orbit=${cfg.orbit}",
         "--set", "light=${unit_percent(cfg.light)}", "--set", "roughness=${unit_percent(cfg.roughness)}",
         "--set", "color=$color", "--set", "samples=$samples",
     ]
+    if cfg.design is .Some(d) && d is .Object { keys, values } {
+        args.append_cloned(["--set", "directed=true"])
+        if p.render_3d.quality == "preview" { args.append_cloned(["--set", "fast_opaque=true"]) }
+        // Keys and scalar types come from check_design. No command string or shell.
+        for i in 0..keys.len() {
+            let key = keys[i]
+            if key == "frame_safe" || key == "label" { continue }
+            let value = values[i].as_str() ?? values[i].encode()
+            if key == "shutter" { args.append_cloned(["--shutter-deg", value]); continue }
+            args.append_cloned(["--set", "$key=$value"])
+        }
+    }
+    args
 }
 
-pub fn bloodshot_render_shot(repo_root: str, p: Project, s: Shot, preview: bool, base: str) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+@derive(std.Json)
+priv struct StudioScout { subjects: Vec<StudioSightline> }
+
+@derive(Copy, std.Json)
+priv struct StudioSightline {
+    frames: u64, in_frame: u64, tightest: u64, behind_eye: bool,
+    min_margin_px: Option<f64>, zoom_to_90pct: Option<f64>,
+}
+
+/// Project the animated subject bounds through the real lens at every frame.
+/// A single gate adjustment preserves perspective, blocking, focus and relative motion.
+priv fn scout_studio(bin: str, mut args: Vec<str>, design: std.json.Value, reviews: u64) -> str
+    needs { std.sys.Process } fails { CrimsonError } {
+    if reviews == 0 { return "" }
+    let protect = reviews >= 2 && design.get_view("frame_safe") is .Some(flag) && flag.as_bool() == .Some(true)
+    let log = ""
+    let gate = 1.0f64
+    for pass in 0..2 {
+        let inspect: Vec<str> = ["--scout"]
+        for i in 2..args.len() { inspect.push(args[i].clone()) }
+        let report = run_cmd(bin, inspect, "", 90)?
+        let result = try std.json.decode<StudioScout>(report.stdout)
+        if exit_code_of(report.status) != 0 || result.is_err() {
+            fail crimson_err("studio_review", "Could not check the camera path. ${report.stderr.trim()}")
+        }
+        let .Ok(data) = result else { break }
+        if data.subjects.is_empty() { fail studio_error("There was no subject for Bloodshot to check.") }
+        let subject = data.subjects[0]
+        log.push("\nCamera check · ${subject.in_frame}/${subject.frames} frames inside the gate")
+        if subject.min_margin_px is .Some(margin) { log.push(" · closest edge ${std.f64.round(margin)} px at frame ${subject.tightest + 1}") }
+        if !protect || (!subject.behind_eye && subject.frames == subject.in_frame) { return log }
+        let zoom = subject.zoom_to_90pct ?? 0.0
+        if subject.behind_eye || pass == 1 || zoom <= 0.0 || gate / zoom > 8.0 {
+            fail studio_error("The subject leaves the safe frame. Widen the lens, move the camera back or turn off frame_safe for a deliberate crop.$log")
+        }
+        gate = gate / zoom
+        log.push("\nOpened the gate to ${std.f64.round(gate * 100.0)}% to keep the whole subject in view.")
+        args.append_cloned(["--set", "gate=$gate"])
+    }
+    log
+}
+
+// Letter spacing is an optical choice. Do not repeat the same name below it.
+priv fn mark_name(text: str) -> str {
+    std.text.lower(text.trim()).replace(" ", "").replace("\t", "").replace("\n", "").replace("\r", "").replace(" ", "").replace(" ", "")
+}
+
+/// Only refractive scenes use sections. These use spatial filtering with a fixed
+/// sample key. Temporal denoising needs a continuous history in the same process.
+/// Keep about 100 million primary paths per section and cap the number of files.
+priv fn studio_span(cfg: BloodshotSettings, frames: u64, w: u64, h: u64, spp: u64) -> u64 {
+    let .Some(d) = cfg.design else { return frames }
+    if studio_number(d, "transmission", 0.0) <= 0.0 || spp <= 2 { return frames }
+    if cfg.orbit == 0 && !["arc", "dolly", "sweep", "lift", "crane", "rack", "halo", "grain"].any(|k| studio_number(d, k, 0.0) != 0.0) {
+        return frames
+    }
+    std.num.clamp<u64>(100_000_000u64 / (w * h * spp), (frames + 127) / 128, frames)
+}
+
+priv fn expose_studio(bin: str, args: Vec<str>, say: |str| -> ()) -> u64
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CrimsonError } {
+    let retries = 0u64
+    loop {
+        // A failed encoder can leave a partial MP4 at its output path.
+        if retries > 0 { remove_if_exists(args[1]) }
+        let result = run_cmd(bin, args, "", 3600)?
+        if exit_code_of(result.status) == 0 { return retries }
+        let message = "${result.stderr.trim()} ${result.stdout.trim()}"
+        if !message.contains("Impacting Interactivity") {
+            fail crimson_err("bloodshot_failed", "Bloodshot could not render this shot. $message")
+        }
+        if retries >= 2 {
+            fail crimson_err("bloodshot_busy", "Metal interrupted rendering after two retries. Stop other GPU renders or choose a smaller preview. $message")
+        }
+        retries += 1
+        say("Metal is busy · retry $retries of 2 for this section")
+        std.sys.Clock.sleep(std.time.seconds(if retries == 1 { 1 } else { 3 }))
+    }
+}
+
+priv struct StudioTake { project: str, shot: str, frames: u64, fps: u64, span: u64 }
+
+/// A new take gets a new destination. The actual lens gate, film binary and
+/// rasterized art must still match, even when the file names are unchanged.
+priv fn studio_recipe(bin: str, args: Vec<str>, take: StudioTake) -> str needs { std.sys.Fs, std.sys.Env } {
+    let .Ok(film) = try file_sha256(bin) else { return "" }
+    let recipe = args.clone()
+    recipe[1] = std.path.parent(args[1]) ?? ""
+    for i in 2..recipe.len() {
+        let arg = args[i]
+        if arg.starts_with("artwork=") {
+            let .Ok(art) = try file_sha256(arg[8..arg.len()]) else { return "" }
+            recipe[i] = "artwork=$art"
+        }
+    }
+    recipe.append_cloned(["sections-v1", film, take.project.clone(), take.shot.clone(), "${take.frames}", "${take.span}"])
+    // These upstream overrides are inherited by the child film. Changed
+    // sampling, glossy filtering or denoising must never mix into a partial take.
+    // Preserve existing checkpoint keys when no overrides were supplied.
+    for name in ["SPP", "BOUNCES", "ADAPTIVE_ERROR", "FILTER_GLOSSY", "NO_QUARTET",
+        "DENOISE", "DENOISE_AUX", "DENOISE_F32", "DENOISE_QUALITY", "OIDN_LIB"] {
+        if std.sys.Env.var("BLOODSHOT_$name") is .Some(value) { recipe.push("$name=$value") }
+    }
+    let hash = std.crypto.Sha256.new()
+    hash.update(std.bytes.of_str(std.json.encode(recipe)))
+    std.enc.hex_32(hash.finish())
+}
+
+/// Sixteen slots in the app cache, each retaining at most 128 MiB. A collision
+/// can evict an older attempt, never share its pictures. The sibling lock file
+/// outlives the slot and the operating system releases the lock on interruption.
+priv fn studio_slot(key: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if key.is_empty() || !is_full_path(home_dir()) { return "" }
+    let root = std.path.join(cache_dir(), "bloodshot-sections")
+    if (try std.sys.Fs.make_dir_all(root)).is_err() || real_path(root) != root { return "" }
+    std.path.join(root, "slot-${key[0..1]}")
+}
+
+priv fn studio_turn(slot: str, key: str) -> (str, Option<std.os.Fd>) needs { std.sys.Fs, std.sys.Env } {
+    if slot.is_empty() { return ("", .None) }
+    let turn = try { take_turn("$slot.lock")? } catch { std.sys.IoError { .. } => return ("", .None) }
+    if move turn is .Some(fd) {
+        let fresh = (std.sys.Env.var("CRIMSON_BLOODSHOT_FRESH") ?? "") == "1"
+        return (studio_cache(slot, key, fresh), .Some(move fd))
+    }
+    ("", .None)
+}
+
+priv fn close_studio_turn(move held: Option<std.os.Fd>) needs { std.sys.Fs } {
+    if move held is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+}
+
+priv fn studio_cache(slot: str, key: str, fresh: bool) -> str needs { std.sys.Fs } {
+    let dir = std.path.join(slot, key)
+    if (try std.sys.Fs.stat(slot)) is .Ok(s) {
+        if s.kind != .Dir { return "" }
+        if !fresh && (try std.sys.Fs.stat(dir)) is .Ok(job) && job.kind == .Dir { return dir }
+        if (try std.sys.Fs.remove_tree(slot)).is_err() { return "" }
+    }
+    if (try std.sys.Fs.make_dir_all(dir)).is_ok() { dir } else { "" }
+}
+
+/// Bind the bytes to this recipe and frame range. Swapping two complete
+/// sections (even with their matching seals) must never change the edit.
+priv fn studio_seal(saved: str, digest: str) -> str {
+    let hash = std.crypto.Sha256.new()
+    hash.update(std.bytes.of_str("$saved:$digest"))
+    std.enc.hex_32(hash.finish())
+}
+
+/// An MP4 by itself is never a checkpoint. The seal is the last atomic write.
+/// Copy verified bytes into a private working directory before concatenating.
+priv fn restored_section(saved: str, path: str, limit: u64) -> bool needs { std.sys.Fs } {
+    let .Ok(info) = try std.sys.Fs.stat(saved) else { return false }
+    if info.kind != .File || info.len == 0 || info.len > limit { return false }
+    let .Ok(seal) = try std.sys.Fs.stat("$saved.sha256") else { return false }
+    if seal.kind != .File || seal.len != 64 { return false }
+    if (try std.sys.Fs.copy_file_with(saved, path, std.sys.CopyOptions {})).is_err() { return false }
+    let .Ok(digest) = try file_sha256(path) else { return false }
+    (std.sys.Fs.read_text("$saved.sha256") ?? "") == studio_seal(saved, digest)
+}
+
+priv fn save_section(path: str, saved: str, limit: u64) -> bool needs { std.sys.Fs } {
+    if size_of(path) > limit { return false }
+    let .Ok(digest) = try file_sha256(path) else { return false }
+    if (try std.sys.Fs.copy_file_with(path, saved, std.sys.CopyOptions {})).is_err() { return false }
+    (try std.sys.Fs.write_atomic("$saved.sha256", std.bytes.of_str(studio_seal(saved, digest)))).is_ok()
+}
+
+/// Base the estimate on this take's measured work. Verified sections can be
+/// restored out of order and are effectively free. Do not time them as renders.
+priv fn studio_step(start: u64, frames: u64, resumed: u64, spent: u64) -> str {
+    let frame = "Frame ${start + 1} of $frames"
+    let left = if start > resumed && start < frames { (spent / (start - resumed)) * (frames - start) } else { 0u64 }
+    let estimate = if left >= 1000 { ", ${about(left)} left" } else { "" }
+    "$frame$estimate · Bloodshot · Metal"
+}
+
+test "Metal estimates only time spent rendering actual sections" {
+    assert studio_step(0, 96, 0, 0) == "Frame 1 of 96 · Bloodshot · Metal"
+    assert !studio_step(8, 12, 8, 0).contains("left")
+    let line = studio_step(9, 12, 8, 20_000)
+    assert line.contains("60 seconds left") && frames_said(line) == .Some(0.75)
+    assert !studio_step(11, 12, 8, 1200).contains("left")
+}
+
+priv fn studio_frames(bin: str, args: Vec<str>, take: StudioTake, cache: str, say: |str| -> (), picture: |str, u64, u64| -> ()) -> str
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { CrimsonError } {
+    let path = args[1]
+    let (frames, fps, span) = (take.frames, take.fps, take.span)
+    errdefer remove_if_exists(path)
+    let retries = 0u64
+    let log = ""
+    if span >= frames {
+        say(studio_step(0, frames, 0, 0))
+        retries = expose_studio(bin, args, |t| say(t))?
+    } else {
+        // Section names are generated here. Paths and user text never enter
+        // FFmpeg's concat language. Copy the H.264 packets without re-encoding.
+        let probe = ffprobe_beside(need_ffmpeg()?)
+        let count = (frames + span - 1) / span
+        let limit = 134_217_728u64 / count
+        // A worker can outlive the editor. Even after a hard stop its private
+        // output path cannot overwrite a later attempt's working section.
+        let work = if cache.is_empty() { "$path.parts" } else { std.path.join(cache, "work") }
+        if !cache.is_empty() && (std.sys.Fs.exists(work) ?? false) && (try std.sys.Fs.remove_tree(work)).is_err() {
+            fail studio_error("Could not remove the interrupted render's temporary files.")
+        }
+        let dir = std.path.join(work, "${std.sys.Process.pid()}")
+        if (try std.sys.Fs.create_dir(work)).is_err() { fail studio_error("Could not create a temporary folder for the render.") }
+        defer { let _ = try std.sys.Fs.remove_tree(work) }
+        if (try std.sys.Fs.create_dir(dir)).is_err() { fail studio_error("Could not create a private render folder.") }
+        let list = "ffconcat version 1.0\n"
+        let start = 0u64
+        let resumed = 0u64
+        let spent = 0u64
+        let skipped = 0u64
+        let shown = 0u64
+        while start < frames {
+            let end = std.num.min(frames, start + span)
+            let section = args.clone()
+            section[1] = "$dir/p$start.mp4"
+            section.append_cloned(["--from", "f$start", "--to", "f$end"])
+            let saved = "$cache/p$start.mp4"
+            let part = section[1]
+            let range = "frames ${start + 1}–$end of $frames"
+            if !cache.is_empty() && restored_section(saved, part, limit) && valid_section(probe, part, args[3], end - start, fps) {
+                resumed += end - start
+                say("Bloodshot · resumed $range from a verified section")
+            } else {
+                remove_if_exists(part)
+                if !cache.is_empty() {
+                    remove_if_exists("$saved.sha256")
+                    remove_if_exists(saved)
+                }
+                say(studio_step(start, frames, resumed, spent))
+                let began = now_ms()
+                retries += try { expose_studio(bin, section, |t| say(t))? } catch {
+                    e => {
+                        if !cache.is_empty() && start > 0 {
+                            fail crimson_err(e.code, "${e.message} Retry the same shot to resume any verified sections.")
+                        }
+                        fail e.clone()
+                    },
+                }
+                if !cache.is_empty() && studio_recipe(bin, args, take) != (std.path.file_name(cache) ?? "") {
+                    fail crimson_err("bloodshot_changed", "The Bloodshot film or artwork changed during rendering. Render again to use the new version.")
+                }
+                if !valid_section(probe, part, args[3], end - start, fps) {
+                    fail crimson_err("bloodshot_failed", "Bloodshot could not verify the picture or timing of $range. Retry to render this section again.")
+                }
+                let finished = now_ms()
+                if finished > began { spent += finished - began }
+                if !cache.is_empty() && !save_section(part, saved, limit) {
+                    skipped += 1
+                    if skipped == 1 { say("Bloodshot · some sections could not be saved for recovery. Rendering continues.") }
+                }
+            }
+            // Only verified sections, before temporary files disappear.
+            if end < frames && now_ms() >= shown + 1000 {
+                picture(part, start + 1, frames)
+                shown = now_ms()
+            }
+            list.push("file p$start.mp4\nduration ${(end - start).to_f64() / fps.to_f64()}\n")
+            start = end
+        }
+        let manifest = "$dir/list.ffconcat"
+        if (try std.sys.write_text(manifest, list)).is_err() { fail studio_error("Could not write the list of rendered sections.") }
+        // AVFoundation can change its B-frame delay at a section boundary.
+        // Keep the presentation order and use one continuous decoder clock.
+        let timestamps = "setts=pts=round(PTS*TB*$fps)/($fps*TB):dts=(N-3)/($fps*TB):duration=1/($fps*TB)"
+        run_ffmpeg(["-f", "concat", "-safe", "1", "-i", manifest, "-map", "0:v:0", "-an", "-c:v", "copy",
+            "-bsf:v", timestamps, "-video_track_timescale", "${fps * 1000}", "-movflags", "+faststart"], path, 600, true)?
+        log.push(" · $count sections")
+        if resumed > 0 { log.push(" · resumed $resumed of $frames frames") }
+        if skipped > 0 { log.push(" · $skipped sections outside recovery cache") }
+    }
+    if retries > 0 { log.push(" · $retries Metal retries") }
+    log
+}
+
+pub fn bloodshot_render_shot(repo_root: str, p: Project, s: Shot, preview: bool, base: str, say: |str| -> (), picture: |str, u64, u64| -> ()) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
     let .Some(bin) = bloodshot_bin() else {
         fail crimson_err("missing_bloodshot", "This copy of Crimson lacks the Bloodshot renderer. Choose Baku under Renderer, or build it with scripts/build-bloodshot.sh.")
     }
-    let (w, h, _, _) = render_size(p.format, s, preview)
+    let (w, h, fps, samples) = directed_size(p, s, preview)
     let sized = p.clone()
     sized.format.width = w
     sized.format.height = h
@@ -92,14 +552,18 @@ pub fn bloodshot_render_shot(repo_root: str, p: Project, s: Shot, preview: bool,
     defer remove_if_exists(art)
     let overlay_shot = s.clone()
     let scene = if s.template == "title_monolith" { "lettering" } else if s.template == "device_showcase" { "screen" } else { "product" }
-    if scene == "lettering" {
+    let label = if s.bloodshot is .Some(settings) && settings.design is .Some(d) && d.get_view("label") is .Some(text) {
+        text.as_str() ?? ""
+    } else { "" }
+    if scene == "lettering" || !label.is_empty() {
         let cfg = card_config(sized, s, "mask")
-        cfg.headline = shown_headline(p, s)
+        cfg.headline = if label.is_empty() { shown_headline(p, s) } else { label.clone() }
+        if !label.is_empty() { cfg.width = 1920; cfg.height = 1080 }
         if cfg.headline.trim().is_empty() { fail crimson_err("no_title", "Give this scene a headline to turn into 3D lettering.") }
         cfg.subheadline = ""
         cfg.droplet = false
         if !try_render_card_png(repo_root, cfg, "$art.json", art)? { fail crimson_err("no_title", "The title could not be drawn.") }
-        overlay_shot.headline = ""
+        if label.is_empty() || mark_name(label) == mark_name(s.headline) { overlay_shot.headline = "" }
     } else if scene == "screen" {
         if s.image_path.is_empty() {
             let cfg = card_config(sized, s, "card")
@@ -122,17 +586,31 @@ pub fn bloodshot_render_shot(repo_root: str, p: Project, s: Shot, preview: bool,
     defer remove_if_exists(plain)
     let video = if overlay { plain.clone() } else { out.clone() }
     let args = bloodshot_args(p, s, preview, video)
-    if scene != "product" { args.append_cloned(["--set", "scene=$scene", "--set", "artwork=${real_path(art)}"]) }
-    let result = run_cmd(bin, args, "", 3600)?
-    if exit_code_of(result.status) != 0 {
-        remove_if_exists(out)
-        fail crimson_err("bloodshot_failed", "Bloodshot could not render this shot. ${result.stderr.trim()} ${result.stdout.trim()}")
+    if scene != "product" || !label.is_empty() { args.append_cloned(["--set", "scene=$scene", "--set", "artwork=${real_path(art)}"]) }
+    let review = if s.bloodshot is .Some(cfg) && cfg.design is .Some(design) {
+        scout_studio(bin, mut args, design, p.render_3d.review)?
+    } else { "" }
+    if !review.is_empty() { say(review.trim()) }
+    let frames = std.num.max(ms_to_nearest_frame(s.duration_ms, fps), 1u64)
+    let span = studio_span(s.bloodshot ?? BloodshotSettings {}, frames, w, h, samples)
+    let take = StudioTake { project: p.id.clone(), shot: s.id.clone(), frames, fps, span }
+    let key = if span < frames { studio_recipe(bin, args, take) } else { "" }
+    let slot = studio_slot(key)
+    let (cache, held) = studio_turn(slot, key)
+    defer close_studio_turn(move held)
+    if span < frames {
+        say(if cache.is_empty() { "Bloodshot · recovery cache busy or unavailable. Rendering independently." }
+            else { "Bloodshot · checking for verified sections to resume" })
     }
+    let report = studio_frames(bin, args, take, cache, |t| say(t), |path, at, n| picture(path, at, n))?
     if overlay {
         run_ffmpeg(["-i", plain.clone(), "-i", words.clone(), "-filter_complex", "[0:v][1:v]overlay=0:0:format=auto,$TO_709[v]", "-map", "[v]", "-an"], out, 600, false)?
     }
+    if !cache.is_empty() && (try std.sys.Fs.remove_tree(slot)).is_err() {
+        say("Bloodshot · render saved. Could not clear its recovery cache.")
+    }
     let label = if scene == "product" { (s.bloodshot ?? BloodshotSettings {}).shape } else { scene }
-    "Bloodshot · ${w}×$h · $label"
+    "Bloodshot · ${w}×$h · ${samples} samples · $label$report$review"
 }
 
 test "Bloodshot keeps advanced inputs with their renderer and makes simple scenes switchable" {
@@ -200,4 +678,100 @@ test "3D scene defaults, fallbacks and an explicit choice of renderer survive th
     set_field(mut s, .Look, "world")
     set_field(mut s, .Look, "title_monolith")
     assert s.p.shots[0].kind == "baku_3d"
+}
+
+test "Bloodshot direction keeps legacy keys stable and forwards validated structured controls" {
+    assert mark_name("V E S P E R") == mark_name("Vesper") && mark_name("V E S P E R") != mark_name("Vesper No. 8")
+    let plain = BloodshotSettings {}
+    assert !std.json.encode(plain).contains("design")
+    assert studio_settings(std.json.Value.parse(std.json.encode(plain))?)? == plain
+    let settings = studio_settings(std.json.Value.parse(r#"{"shape":"vessel","design":{"profile":[[0,0],[1,0],[0.9,2],[0,2]],"flutes":9,"twist":35,"lens":85,"shutter":120,"frame_safe":true}}"#)?)?
+    let p = Project { id: "p", name: "P", format: Format { width: 1920, height: 1080, fps: 24 } }
+    let shot = Shot { id: "s", name: "Object", kind: "bloodshot_3d", template: "product_turntable", duration_ms: 250 }
+    shot.bloodshot = .Some(BloodshotSettings { shape: "vessel" })
+    let old = shot_render_key(p, shot)
+    shot.bloodshot = .Some(settings)
+    assert shot_render_key(p, shot) != old
+    check_bloodshot(shot)?
+    let args = bloodshot_args(p, shot, false, "Product take.mp4")
+    assert args.contains("directed=true") && args.contains("lens=85") && args.contains("profile=[[0,0],[1,0],[0.9,2],[0,2]]")
+    assert args.contains("--shutter-deg") && args.contains("120") && !args.contains("frame_safe=true")
+    assert !args.contains("fast_opaque=true")
+    p.render_3d.quality = "preview"
+    let preview = bloodshot_args(p, shot, false, "Proxy.mp4")
+    assert preview.contains("fast_opaque=true") && preview.contains("1280x720")
+    shot.template = "title_monolith"
+    assert (try check_bloodshot(shot)).is_err()
+}
+
+test "Bloodshot glass sections have bounded work while opaque and locked camera holds remain continuous" {
+    let glass = studio_settings(std.json.Value.parse(r#"{"shape":"perfume","design":{"transmission":1,"level":0.8}}"#)?)?
+    assert studio_span(glass, 48, 1920, 1080, 8) == 6
+    assert studio_span(glass, 48, 640, 360, 2) == 48
+    assert studio_span(BloodshotSettings {}, 48, 1920, 1080, 8) == 48
+    glass.orbit = 0
+    assert studio_span(glass, 48, 1920, 1080, 8) == 48
+}
+
+test "Bloodshot checkpoint identity ignores new take names and tracks film, framing, artwork and frame ranges" {
+    provide { std.sys.Host } {
+        let dir = "${temp_dir()}/crimson-studio-${std.sys.Process.pid()}-${now_ms()}"
+        std.sys.Fs.create_dir(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let film = "$dir/film"
+        std.sys.write_text(film, "film 1")?
+        std.sys.write_text("$dir/a", "foil")?
+        std.sys.write_text("$dir/b", "foil")?
+        let args: Vec<str> = ["--render", "$dir/new.mp4", "--set", "artwork=$dir/a", "--set", "gate=1.1"]
+        let take = StudioTake { project: "reel", shot: "amber", frames: 48, fps: 24, span: 6 }
+        let key = studio_recipe(film, args, take)
+        assert key.len() == 64
+        args[1] = "$dir/retry.mp4"
+        args[3] = "artwork=$dir/b"
+        assert studio_recipe(film, args, take) == key
+        args[5] = "gate=1.2"
+        assert studio_recipe(film, args, take) != key
+        args[5] = "gate=1.1"
+        take.span = 8
+        assert studio_recipe(film, args, take) != key
+        take.span = 6
+        take.shot = "other"
+        assert studio_recipe(film, args, take) != key
+        take.shot = "amber"
+        std.sys.write_text("$dir/b", "ink!")?
+        assert studio_recipe(film, args, take) != key
+        args[3] = "artwork=$dir/a"
+        std.sys.write_text(film, "film 2")?
+        assert studio_recipe(film, args, take) != key
+        assert studio_recipe("$dir/missing", args, take).is_empty()
+
+        let slot = "$dir/slot"
+        let cache = studio_cache(slot, key, false)
+        assert !cache.is_empty() && !save_section(film, "$cache/p0.mp4", 5)
+        assert save_section(film, "$cache/p0.mp4", 6)
+        assert restored_section("$cache/p0.mp4", "$dir/good", 6)
+        std.sys.Fs.rename("$cache/p0.mp4", "$cache/p6.mp4")?
+        std.sys.Fs.rename("$cache/p0.mp4.sha256", "$cache/p6.mp4.sha256")?
+        assert !restored_section("$cache/p6.mp4", "$dir/bad", 6)
+        assert studio_cache(slot, "next", false) == std.path.join(slot, "next")
+        assert !std.sys.Fs.exists(cache)?
+    }
+}
+
+test "Bloodshot rejects unsupported studio controls, crossed profiles and unsafe geometry before launch" {
+    for raw in [
+        r#"{"renderer":"some-program"}"#, r#"{"design":null}"#, r#"{"design":{"script":"run"}}"#,
+        r#"{"design":{"gate":1}}"#, r#"{"design":{"artwork":"/tmp/untrusted"}}"#, r#"{"design":{"texture":"unavailable"}}"#,
+        r#"{"design":{"ior":1.8}}"#, r#"{"design":{"fuzz":0.2,"transmission":1}}"#,
+        r#"{"design":{"body":"bad"}}"#, r#"{"design":{"lens":0}}"#, r#"{"design":{"shutter":360.5}}"#,
+        r#"{"design":{"frame_safe":"true"}}"#, r#"{"design":{"aperture":0.8}}"#, r#"{"design":{"elevation":2,"crane":-10}}"#,
+        r#"{"design":{"lift":0.4}}"#, r#"{"design":{"label":"  "}}"#, r#"{"design":{"level":0.5}}"#,
+        r#"{"shape":"vessel","design":{"profile":[[0,0],[0.7,0],[0.8,1],[0.9,2]]}}"#,
+        r#"{"shape":"vessel","design":{"profile":[[0,0],[1,0],[0.2,2],[1,2],[0,1]]}}"#,
+        r#"{"shape":"vessel","design":{"profile":[[0,0],[1,0],[1,0],[0,1]]}}"#,
+        r#"{"shape":"vessel","design":{"profile":[[0,0],[2,0],[0.7,1],[0,1]]}}"#
+    ] {
+        let data = std.json.Value.parse(raw)?
+        assert (try studio_settings(data)).is_err()
+    }
 }

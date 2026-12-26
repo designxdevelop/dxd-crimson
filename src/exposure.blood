@@ -1,0 +1,129 @@
+namespace dxd_crimson
+
+/// Optional, artist-defined meter. No renderer infers a correct luminance
+/// from the subject, genre or histogram. One decision covers the whole shot.
+priv struct MeterTarget {
+    lower: f64, upper: f64, limit: f64, exposure: f64,
+    at: u64, change: bool,
+}
+
+@derive(std.Json)
+priv struct Reading {
+    pub first: f64,
+    pub trial: Option<f64> = .None,
+}
+
+priv fn meter_target(p: BakuParams) -> Option<MeterTarget> {
+    let finish = scene_field(p.scene, "finish")
+    let meter = scene_field(finish, "meter")
+    let range = scene_field(meter, "range")
+    if meter.is_null() || p.frames == 0 || range.len() != 2 { return .None }
+    let .Some(a) = range.at_view(0) else { return .None }
+    let .Some(b) = range.at_view(1) else { return .None }
+    let low = a.as_f64() ?? -1.0
+    let high = b.as_f64() ?? -1.0
+    let at = scene_field(meter, "at").as_f64() ?? 0.5
+    let ev = scene_field(finish, "exposure").as_f64() ?? 0.0
+    let limit = scene_field(meter, "limit").as_f64() ?? 1.0
+    if !(0.0 <= low && low < high && high <= 1.0 && at >= 0.0 && at <= 1.0 &&
+        limit >= 0.01 && limit <= 2.0 && ev >= -20.0 && ev <= 20.0) { return .None }
+    .Some(MeterTarget { lower: low, upper: high, limit, exposure: ev,
+        at: 1 + std.f64.round(at * (p.frames - 1).to_f64()).to_u64(), change: p.review == 2 })
+}
+
+priv fn meter_error(m: MeterTarget, luma: f64) -> f64 {
+    std.num.max(0.0, std.num.max(m.lower - luma, luma - m.upper))
+}
+
+/// A transfer curve and tone map are not a linear light meter. Use this
+/// estimate only to propose a trial and measure the actual image again.
+priv fn trial_exposure(m: MeterTarget, first: f64) -> f64 {
+    if !m.change || meter_error(m, first) == 0.0 { return m.exposure }
+    let aim = (m.lower + m.upper) / 2.0
+    let stops = 2.0 * std.f64.log10(aim / std.num.max(0.001, first)) / std.f64.log10(2.0)
+    let step = std.num.clamp(std.f64.round(stops * 100.0) / 100.0, -m.limit, m.limit)
+    std.num.clamp(m.exposure + step, -20.0, 20.0)
+}
+
+priv fn keep_trial(m: MeterTarget, data: Reading) -> bool {
+    if data.trial is .Some(second) { meter_error(m, second) < meter_error(m, data.first) }
+    else { false }
+}
+
+priv fn set_meter_ev(b: Bench, value: f64) needs { std.sys.Process } fails { CrimsonError } {
+    // Only a finite, bounded number crosses into this fixed host command.
+    if !(value >= -20.0 && value <= 20.0) { fail scene_error("Invalid exposure reading.") }
+    let code = "import bpy from 'bpy'; bpy.context.scene.view_settings.exposure = ${std.json.encode(value)};"
+    let _ = b.ask(30, ["script.run", "--code", code])?
+}
+
+priv fn read_meter(b: Bench, dir: str, p: BakuParams, frame: u64) -> f64 needs { std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    let (w, h) = scaled_frame(p.width, p.height, 320)
+    let path = std.path.join(dir, "meter.png")
+    defer remove_if_exists(path)
+    // Baku restores frame, samples and dimensions after this call. The CPU
+    // preview cannot acquire or evict a busy production GPU worker.
+    let data = b.ask(120, ["render.frame", "--frame", "$frame", "--path", path.clone(), "--attach", "none",
+        "--device", "CPU", "--samples", "4", "--width", "${std.num.max(4u64, w)}", "--height", "${std.num.max(4u64, h)}"])?
+    let mean = scene_field(scene_field(data, "stats"), "mean_luma").as_f64() ?? -1.0
+    if !(mean >= 0.0 && mean <= 1.0) { fail scene_error("Baku returned no usable luminance. Recheck the meter or turn off exposure review.") }
+    mean
+}
+
+priv fn meter_percent(v: f64) -> str { "${std.f64.round(v * 100.0).to_u64()}%" }
+
+priv fn meter_message(m: MeterTarget, r: Reading) -> str {
+    let word = "Frame ${m.at} · mean brightness ${meter_percent(r.first)} · target ${meter_percent(m.lower)}–${meter_percent(m.upper)}."
+    if r.trial is .Some(v) {
+        let choice = if keep_trial(m, r) { "Kept the closer exposure" } else { "Restored the original exposure" }
+        word.push(" Trial ${meter_percent(v)}. $choice for the whole shot.")
+    } else if meter_error(m, r.first) > 0.0 {
+        word.push(" Outside the requested range. Original exposure kept.")
+    }
+    word
+}
+
+/// Save the evidence with the frame checkpoint. On resume, an interrupted
+/// sequence must keep the identical exposure, including after a GPU retry.
+priv fn expose_take(b: Bench, dir: str, p: BakuParams, say: |str| -> ()) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    let .Some(m) = meter_target(p) else { return "" }
+    if p.review == 0 { return "The requested exposure check is off in Local quality." }
+    let file = std.path.join(dir, "exposure.json")
+    if (std.sys.Fs.exists(file) ?? false) {
+        let prior = std.sys.Fs.read_text(file) ?? ""
+        let invalid = scene_error("The exposure checkpoint is unreadable. Start a fresh take before resuming this shot.")
+        let .Ok(r) = (try std.json.decode<Reading>(prior)) else { fail invalid }
+        let other = r.trial ?? r.first
+        if !(r.first >= 0.0 && r.first <= 1.0 && other >= 0.0 && other <= 1.0) { fail invalid }
+        if keep_trial(m, r) { set_meter_ev(b, trial_exposure(m, r.first))? }
+        return "Reused exposure check. ${meter_message(m, r)}"
+    }
+    say("Checking light at frame ${m.at} with a small local render")
+    let r = Reading { first: read_meter(b, dir, p, m.at)? }
+    let ev = trial_exposure(m, r.first)
+    if ev != m.exposure {
+        say("Checking one exposure adjustment at frame ${m.at}")
+        set_meter_ev(b, ev)?
+        r.trial = .Some(read_meter(b, dir, p, m.at)?)
+        if !keep_trial(m, r) { set_meter_ev(b, m.exposure)? }
+    }
+    try { std.sys.Fs.write_atomic(file, std.bytes.of_str(std.json.encode(r)))? } catch {
+        std.sys.IoError { .. } => fail crimson_err("fs_error", "Could not save the exposure decision. Check disk space and try again."),
+    }
+    meter_message(m, r)
+}
+
+test "exposure trials respect intent, limits and the closer image" {
+    let m = MeterTarget { lower: 0.3, upper: 0.4, exposure: -2.0, limit: 0.5, at: 5, change: true }
+    assert trial_exposure(m, 0.35) == -2.0 && trial_exposure(m, 0.0) == -1.5
+    assert trial_exposure(m, 0.96) == -2.5
+    assert keep_trial(m, Reading { first: 0.14, trial: .Some(0.22) })
+    assert !keep_trial(m, Reading { first: 0.2, trial: .Some(0.71) })
+    assert !keep_trial(m, Reading { first: 0.0, trial: .Some(0.0) })
+    m.change = false
+    assert trial_exposure(m, 1.0) == -2.0
+    m.change = true
+    m.exposure = 19.9
+    assert trial_exposure(m, 0.01) == 20.0
+}

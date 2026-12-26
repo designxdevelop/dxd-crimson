@@ -1,0 +1,340 @@
+namespace dxd_crimson
+
+/// The index in the source glTF materials array is the stable handle.
+/// Display names are local hints and need not be unique.
+@derive(std.Json, std.Eq)
+pub struct PropSlot {
+    pub slot: u64,
+    pub name: str,
+}
+
+/// Project-local copies of verified, self-contained glTF binaries. The
+/// director sees IDs, costs and numeric slots only. No path comes from a
+/// model's instructions, a nested glTF reference or the original import.
+@derive(std.Json, std.Eq)
+pub struct PropAsset {
+    pub id: str,
+    pub file: str,
+    pub facts: ModelFacts,
+    @std.Json(omit_empty: true)
+    pub slots: Vec<PropSlot> = [],
+}
+
+priv const PROP_LIMIT: u64 = 64
+priv const PROP_PIXELS: u64 = 128000000
+
+priv fn prop_id(id: str) -> bool {
+    surface_id(id)
+}
+
+priv fn prop_basename(file: str) -> bool {
+    if file.len() != 73 || !file.starts_with("prop-") || !file.ends_with(".glb") { return false }
+    for i in 5..69 {
+        let b = file.byte(i)
+        if !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'f') { return false }
+    }
+    true
+}
+
+priv fn check_props(p: Project) fails { CrimsonError } {
+    if p.props.len() > PROP_LIMIT { fail crimson_err("bad_model", "Use up to $PROP_LIMIT imported 3D models per timeline.") }
+    let names = Set.new<str>()
+    for a in p.props {
+        if !prop_id(a.id) || !names.insert(a.id.clone()) {
+            fail crimson_err("bad_model", "Each 3D model needs a distinct ID of up to 64 letters, digits, underscores or hyphens. Start with a letter or digit.")
+        }
+        let f = a.facts
+        if !prop_basename(a.file) || f.meshes == 0 || f.meshes > 256 || f.triangles < f.meshes || f.triangles > GLB_MAX_TRIANGLES ||
+            f.pixels > GLB_MAX_PIXELS || !valid_prop_slots(a.slots) {
+            fail crimson_err("bad_model", "Reimport ‘${a.id}’ from a complete GLB with embedded images.")
+        }
+    }
+}
+
+priv fn prop_sources(scene: std.json.Value) -> Set<str> {
+    let ids = Set.new<str>()
+    if scene.get_view("objects") is .Some(items) && items is .List { items: objects } {
+        for i in 0..objects.len() {
+            if json_text(objects[i], "type") == "model" { let _ = ids.insert(json_text(objects[i], "asset")) }
+        }
+    }
+    ids
+}
+
+priv fn bound_props(p: Project, scene: std.json.Value) -> Vec<PropAsset> {
+    if p.props.is_empty() { return [] }
+    let wanted = prop_sources(scene)
+    let used = p.props.filter(|a| wanted.contains(a.id))
+    used.sort_by(|a, b| a.id.cmp(b.id))
+    used
+}
+
+priv fn prop_catalog(assets: [PropAsset]) -> std.json.Value {
+    prop_catalog_data(assets, false)
+}
+
+priv fn prop_catalog_data(assets: [PropAsset], local_names: bool) -> std.json.Value {
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    for a in assets {
+        keys.push(a.id.clone())
+        let fields: Vec<str> = ["meshes", "triangles", "pixels"]
+        let facts: Vec<std.json.Value> = [std.json.Value.from_u64(a.facts.meshes), std.json.Value.from_u64(a.facts.triangles), std.json.Value.from_u64(a.facts.pixels)]
+        if !a.slots.is_empty() {
+            let slots = a.slots.map(|s| std.json.Value.from_u64(s.slot))
+            fields.push("slots")
+            facts.push(.List { items: slots.items })
+            if local_names {
+                let labels = a.slots.map(|s| std.json.Value.Str { value: s.name.clone() })
+                fields.push("slotNames")
+                facts.push(.List { items: labels.items })
+            }
+        }
+        values.push(.Object { keys: fields.items, values: facts.items })
+    }
+    .Object { keys: keys.items, values: values.items }
+}
+
+priv fn prop_preflight(mut w: std.json.Writer, p: Project, scene: std.json.Value) {
+    let used = bound_props(p, scene)
+    if used.is_empty() { return }
+    w.field("models", prop_catalog(used))
+    w.field_str("model_key", direction_hash(std.json.encode(used)))
+}
+
+/// Missing prop references must also stop a proposal when the optional
+/// local JS validator isn't installed. The bridge validates the full scene.
+priv fn check_prop_links(batch: [str]) fails { CrimsonError } {
+    for row in batch {
+        if !row.contains("\"model\"") && !row.contains("\"finishes\"") { continue }
+        let .Ok(input) = try std.json.Value.parse(row) else { fail scene_error("Cannot read the model requirements for this shot.") }
+        let .Some(view) = input.get_view("scene") else { continue }
+        let catalog = scene_field(input, "models")
+        let ids = prop_sources(view)
+        for id in ids.items_view() {
+            if !prop_id(id) || catalog.get_view(id).is_none() {
+                fail scene_error("Baku shot ${json_text(input, "id")} needs the model ‘$id’. Import a .glb file or choose a model from Media.")
+            }
+        }
+        check_model_finishes(view, catalog, "Baku shot ${std.json.encode(json_text(input, "id"))} · ")?
+    }
+}
+
+priv fn read_prop(path: str, id: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { CrimsonError } {
+    let .Ok(raw) = try std.sys.Fs.read_regular_bounded_nofollow(path, ASSET_BYTES) else {
+        fail crimson_err("bad_model", "Cannot read ‘$id’. Choose a local GLB file up to 64 MiB. File links are unsupported.")
+    }
+    raw
+}
+
+priv fn prop_filename(raw: [u8]) -> str {
+    "prop-${std.enc.hex_32(std.crypto.sha256(raw))}.glb"
+}
+
+priv fn verified_prop_bytes(path: str, id: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { CrimsonError } {
+    let bytes = read_prop(path, id)?
+    if real_path(path) != path || (std.path.file_name(path) ?? "") != prop_filename(bytes.view_of()) {
+        fail glb_error("The project copy of ‘$id’ changed. Restore its original GLB in assets before rendering or copying.")
+    }
+    bytes
+}
+
+priv fn verify_prop(dir: str, a: PropAsset) needs { std.sys.Fs } fails { CrimsonError } {
+    let bytes = verified_prop_bytes(std.path.join(dir, a.file), a.id)?
+    // Projects saved before slot discovery have no inventory. Their original
+    // model still works, and reimporting the same file fills in the labels.
+    let valid = if a.slots.is_empty() { model_facts(bytes.view_of())? == a.facts } else {
+        let (facts, slots) = glb_details(bytes.view_of())?
+        facts == a.facts && slots == a.slots
+    }
+    if !valid {
+        fail glb_error("The model details for ‘${a.id}’ changed. Reimport its original GLB before rendering or copying.")
+    }
+}
+
+priv fn check_prop_copy(root: str, p: Project, mut verified: Set<str>) needs { std.sys.Fs } fails { CrimsonError } {
+    if p.props.is_empty() { return }
+    let dir = local_asset_dir(root, p, false)?
+    check_props(p)?
+    for a in p.props {
+        if verified.insert("${a.file}|${std.json.encode(a.facts)}|${std.json.encode(a.slots)}") { verify_prop(dir, a)? }
+    }
+}
+
+priv fn prop_files(root: str, p: Project, scene: std.json.Value) -> std.json.Value needs { std.sys.Fs } fails { CrimsonError } {
+    let ids = prop_sources(scene)
+    if ids.len() == 0 { return .Null }
+    check_props(p)?
+    let dir = local_asset_dir(root, p, false)?
+    let used = bound_props(p, scene)
+    let out = prop_catalog(used)
+    let pixels = 0u64
+    for id in ids.items_view() {
+        let .Some(at) = used.find_index(|a| a.id == id) else {
+            fail scene_error("This shot needs the model ‘$id’. Import a .glb file or choose a model from Media.")
+        }
+        let a = used[at]
+        pixels += a.facts.pixels
+        if pixels > PROP_PIXELS { fail scene_error("This shot uses more than 128 megapixels in embedded GLB images. Use smaller textures or fewer models.") }
+        verify_prop(dir, a)?
+        let info = scene_field(out, id)
+        set_json(mut info, "path", .Str { value: std.path.join(dir, a.file) })
+        set_json(mut out, id, move info)
+    }
+    out
+}
+
+priv fn prop_name(path: str) -> str {
+    let name = std.path.file_name(path) ?? ""
+    let stem = if name.len() > 4 && std.text.lower(name).ends_with(".glb") { name[0..name.len() - 4].clone() } else { name.clone() }
+    let id = slugify(stem.replace(".", " "))
+    if !prop_id(id) || (id == "project" && stem != "project") { "model" } else { id }
+}
+
+/// Source files keep the same name on reimport. A new version never silently
+/// changes a product on an earlier take. The editor offers a fresh ID.
+priv fn available_prop_id(props: [PropAsset], a: PropAsset) -> str {
+    let taken = Set.new<str>()
+    for b in props {
+        if a.file == b.file && a.facts == b.facts { return b.id.clone() }
+        let _ = taken.insert(std.text.lower(b.id))
+    }
+    let id = a.id.clone()
+    let n = 2u64
+    while taken.contains(std.text.lower(id)) {
+        let tail = "-$n"
+        let end = std.num.min(a.id.len(), 64 - tail.len())
+        id = "${a.id[0..end]}$tail"
+        n += 1
+    }
+    id
+}
+
+/// Only direct user selection and the local command can introduce files.
+/// The worker stages immutable bytes. The editor commits the manifest after
+/// reconciling any edits that happened while it was validating a model.
+priv fn import_props(root: str, p: Project, paths: [str], requested: str) -> Vec<PropAsset>
+    needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    let desktop = requested.is_empty()
+    if paths.is_empty() || paths.len() > 8 { fail crimson_err("bad_model", "Import one to eight GLB models at a time.") }
+    if !desktop && (!prop_id(requested) || paths.len() != 1) {
+        fail crimson_err("bad_model", "Use one GLB file and an ID of up to 64 letters, digits, underscores or hyphens. Start with a letter or digit.")
+    }
+    let dir = local_asset_dir(root, p, true)?
+    let staged: Vec<AssetCopy> = []
+    let ready: Vec<PropAsset> = []
+    let total = 0u64
+    for path in paths {
+        let name = if desktop { prop_name(path) } else { requested.clone() }
+        let raw = read_prop(path, name)?
+        total += raw.len()
+        if total > SET_BYTES { fail crimson_err("bad_model", "Import up to 256 MiB of GLB files at once.") }
+        let file = prop_filename(raw.view_of())
+        if staged.any(|item| item.file == file) { continue }
+        let (facts, slots) = try { glb_details(raw.view_of())? } catch {
+            CrimsonError { message, .. } => fail crimson_err("bad_model", "‘$name’ · $message")
+        }
+        ready.push(PropAsset { id: name, file: file.clone(), facts, slots })
+        staged.push(AssetCopy { file, raw })
+    }
+    let busy = crimson_err("bad_model", "The project changed during the model import. Try again after the other edit finishes.")
+    let lock = std.path.join(project_dir(root, p.id)?, ".surface-import.lock")
+    let .Ok(fd) = try std.sys.Fs.open(lock, .ReadWriteCreateNoFollow) else { fail busy }
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Ok(info) = try std.sys.Fs.stat_fd(fd) else { fail busy }
+    if info.kind != .File || (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)).is_err() { fail busy }
+    let next = load_project(root, p.id)?
+    if local_asset_dir(root, next, false)? != dir { fail busy }
+    let before = next.props.clone()
+    for i in 0..ready.len() {
+        if desktop { ready[i].id = available_prop_id(next.props, ready[i]) }
+        let id = ready[i].id
+        if next.props.find_index(|a| a.id == id) is .Some(at) {
+            if next.props[at].file != ready[i].file || next.props[at].facts != ready[i].facts {
+                fail crimson_err("bad_model", "‘$id’ is already a different model. Use a new ID to keep earlier shots intact.")
+            }
+            next.props[at].slots = ready[i].slots.clone()
+        } else { next.props.push(ready[i].clone()) }
+    }
+    check_props(next)?
+    let created: Vec<str> = []
+    errdefer rollback_assets(created)
+    for copy in staged {
+        if copy_asset_bytes(dir, copy)? { created.push(std.path.join(dir, copy.file)) }
+    }
+    if !desktop && next.props != before {
+        let current = load_project(root, next.id)?
+        if current.updated_at_ms != next.updated_at_ms || current.props != before { fail busy }
+        let _ = save_project(root, move next)?
+    }
+    ready
+}
+
+priv fn asset_arguments(args: [str], can_add: bool, move usage: CrimsonError) -> (str, str, bool) fails { CrimsonError } {
+    let id = ""
+    let file = ""
+    let add = false
+    let index = 2u64
+    while index < args.len() {
+        let arg = args[index]
+        index += 1
+        if arg == "--json" { continue }
+        if can_add && arg == "--add" && !add { add = true; continue }
+        if arg == "--workspace" || arg == "--file" {
+            if index >= args.len() || args[index].starts_with("--") || args[index].is_empty() { fail usage }
+            if arg == "--file" {
+                if !file.is_empty() { fail usage }
+                file = args[index].clone()
+            }
+            index += 1
+        } else if !id.is_empty() || arg.is_empty() || arg.starts_with("--") { fail usage }
+        else { id = arg.clone() }
+    }
+    if add {
+        if id.is_empty() || !file.is_empty() { fail usage }
+    } else if id.is_empty() != file.is_empty() { fail usage }
+    (id, file, add)
+}
+
+pub fn panorama_command(root: str, p: Project, args: [str]) -> str needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    let usage = crimson_err("usage", "Use crimson panorama PROJECT [ID --file LIGHTING.hdr] [--json].")
+    let (id, file, _) = asset_arguments(args, false, move usage)?
+    if !id.is_empty() {
+        let changed = import_panorama(root, p.clone(), id, file)?
+        if changed.panoramas != p.panoramas {
+            let current = load_project(root, p.id)?
+            if current.updated_at_ms != p.updated_at_ms || current.panoramas != p.panoramas {
+                fail crimson_err("bad_panorama", "The project changed during import. Try again after the other edit finishes.")
+            }
+            let _ = save_project(root, move changed)?
+        }
+        if has_flag(args, "--json") { let added: Vec<str> = [id]; return std.json.encode(added) }
+        return "Lighting ‘$id’ is ready in ${p.name}."
+    }
+    let names = panorama_catalog(p)
+    if has_flag(args, "--json") { return std.json.encode(names) }
+    if names.is_empty() { return "No imported lighting. Use crimson panorama ${p.id} ID --file LIGHTING.hdr." }
+    std.text.join(names, "\n")
+}
+
+pub fn prop_command(root: str, p: Project, args: [str]) -> str needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    let usage = crimson_err("usage", "Use crimson prop PROJECT [ID --file MODEL.glb | ID --add] [--json].")
+    let (id, file, add) = asset_arguments(args, true, move usage)?
+    if add {
+        let clip = prop_shot(p, id)?
+        let next = p.clone()
+        next.shots.push(clip.clone())
+        let _ = save_project(root, move next)?
+        if has_flag(args, "--json") { return std.json.encode(clip) }
+        return "Added $id to ${p.name} as ${clip.id}."
+    }
+    if !id.is_empty() {
+        let saved = import_props(root, p, [file], id)?
+        if has_flag(args, "--json") { return prop_catalog_data(saved, true).encode() }
+        return "Model ‘$id’ is ready in ${p.name}."
+    }
+    if has_flag(args, "--json") { return prop_catalog_data(p.props, true).encode() }
+    if p.props.is_empty() { return "No imported models. Use crimson prop ${p.id} ID --file MODEL.glb." }
+    let lines = p.props.map(|a| "${a.id}  ${a.facts.meshes} meshes, ${a.facts.triangles} triangles")
+    std.text.join(lines, "\n")
+}

@@ -1,0 +1,350 @@
+namespace dxd_crimson
+
+/// A local RGBE environment map. Store only the content-addressed basename
+/// in the project. The writer sees the ID, never the original path or bytes.
+@derive(std.Json, std.Eq)
+pub struct PanoramaAsset {
+    pub id: str,
+    pub file: str,
+}
+
+priv const PANORAMA_LIMIT: u64 = 64
+
+priv fn panorama_error(message: str) -> CrimsonError { crimson_err("bad_panorama", message) }
+
+priv fn bundled_panorama(source: str) -> bool { source == "studio_window" || source == "coastal_dusk" }
+
+priv fn panorama_id(id: str) -> bool { surface_id(id) && !bundled_panorama(id) }
+
+priv fn panorama_basename(file: str) -> bool {
+    if file.len() != 77 || !file.starts_with("panorama-") || !file.ends_with(".hdr") { return false }
+    for i in 9..73 {
+        let b = file.byte(i)
+        if !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'f') { return false }
+    }
+    true
+}
+
+pub fn check_panoramas(p: Project) fails { CrimsonError } {
+    if p.panoramas.len() > PANORAMA_LIMIT { fail panorama_error("Use up to $PANORAMA_LIMIT HDR environments per timeline.") }
+    let ids = Set.new<str>()
+    for a in p.panoramas {
+        if !panorama_id(a.id) || !ids.insert(a.id.clone()) {
+            fail panorama_error("Give each HDR environment a unique, unreserved ID. Use up to 64 letters, numbers, hyphens or underscores. Start with a letter or number.")
+        }
+        if !panorama_basename(a.file) { fail panorama_error("Reimport ‘${a.id}’ from a local Radiance HDR panorama.") }
+    }
+}
+
+pub fn panorama_catalog(p: Project) -> Vec<str> { p.panoramas.map(|a| a.id.clone()) }
+
+priv fn panorama_source(scene: std.json.Value) -> Option<str> {
+    let .Some(environment) = scene.get_view("environment") else { return .None }
+    let .Some(panorama) = environment.get_view("panorama") else { return .None }
+    .Some(json_text(panorama, "source"))
+}
+
+/// Match scene_spec.js on machines without Node. Validate the resolved
+/// environment, after the shot has cleared any inherited sky or backdrop.
+pub fn check_panorama_scene(p: Project, scene: std.json.Value) fails { CrimsonError } {
+    let .Some(env) = scene.get_view("environment") else { return }
+    let .Some(pano) = env.get_view("panorama") else { return }
+    let label = "environment.panorama"
+    let .Object { keys, values } = pano else { fail scene_error("$label needs an object with a source ID.") }
+    let visible = false
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let (lo, hi) = match key {
+            "source" => continue,
+            "visible" => {
+                let .Some(flag) = values[i].as_bool() else { fail scene_error("$label.visible must be true or false.") }
+                visible = flag
+                continue
+            },
+            "strength" => (0.0f64, 100.0f64),
+            "turn" => (-3600.0f64, 3600.0f64),
+            _ => fail scene_error("$label.$key is unsupported. Use source, strength, turn or visible.")
+        }
+        let n = values[i].as_f64() ?? (lo - 1.0)
+        if !(lo <= n && n <= hi) { fail scene_error("$label.$key must be a number between $lo and $hi.") }
+    }
+    if env.get_view("sky").is_some() { fail scene_error("$label cannot combine with a sky. Clear the inherited sky with \"sky\":null.") }
+    if visible && ["color", "zenith", "strength"].any(|k| env.get_view(k).is_some()) {
+        fail scene_error("$label is visible. Clear environment color, zenith and strength with null, or set visible to false.")
+    }
+    let source = json_text(pano, "source")
+    if bundled_panorama(source) { return }
+    if !panorama_id(source) { fail scene_error("Choose a named HDR environment for environment.panorama.source.") }
+    if !p.panoramas.any(|a| a.id == source) {
+        fail scene_error("This shot needs the HDR environment ‘$source’. Import its .hdr file or choose an available environment.")
+    }
+}
+
+/// Append to the scene identity. Importing an unrelated panorama must not
+/// invalidate the other shots, including pre-existing projects.
+pub fn panorama_scene_hash(p: Project, scene: std.json.Value) -> str {
+    let .Some(source) = panorama_source(scene) else { return "" }
+    if bundled_panorama(source) { return "|panorama-v1 $source" }
+    if p.panoramas.find_index(|a| a.id == source) is .Some(i) { return "|panorama-v1 ${p.panoramas[i].file}" }
+    ""
+}
+
+priv fn hdr_line(raw: [u8], mut at: u64) -> str fails { CrimsonError } {
+    let start = at
+    let stop = std.num.min(raw.len(), std.num.min(start + 2048, 16_384u64))
+    while at < stop && raw[at] != 10 {
+        if raw[at] == 0 { fail panorama_error("Binary data in the HDR header. Re-export as a Radiance RGBE image.") }
+        at += 1
+    }
+    if at >= stop { fail panorama_error("Missing or oversized Radiance HDR header.") }
+    let end = if at > start && raw[at - 1] == 13 { at - 1 } else { at }
+    at += 1
+    let .Ok(line) = try std.text.from_utf8_slice(raw[start..end]) else { fail panorama_error("Unreadable Radiance HDR header.") }
+    line
+}
+
+priv fn hdr_metadata(row: str) -> bool {
+    // No command-line forms or external files. Calibration may accompany
+    // a map, but malformed values must never become a non-finite exposure.
+    for (key, count) in [("GAMMA=", 1u64), ("EXPOSURE=", 1), ("PIXASPECT=", 1), ("COLORCORR=", 3), ("PRIMARIES=", 8)] {
+        if !row.starts_with(key) { continue }
+        let values = row[key.len()..row.len()].split_whitespace()
+        if values.len() != count { return false }
+        for word in values {
+            let .Ok(n) = try std.num.parse_f64(word) else { return false }
+            if !std.f64.is_finite(n) || n.abs() > 1.0e30 || (count == 1 && n <= 0.0) { return false }
+        }
+        return true
+    }
+    ["VIEW=", "CAPDATE=", "GMT=", "SOFTWARE="].any(|s| row.starts_with(s)) &&
+        !row.contains("/") && !row.contains("\\") && !row.contains("!")
+}
+
+priv fn hdr_size(raw: [u8], mut at: u64) -> (u64, u64) fails { CrimsonError } {
+    let magic = hdr_line(raw, mut at)?
+    let bad = panorama_error("Use a Radiance .hdr panorama with FORMAT=32-bit_rle_rgbe.")
+    if magic != "#?RADIANCE" && magic != "#?RGBE" { fail bad }
+    let format = false
+    loop {
+        let row = hdr_line(raw, mut at)?
+        if row.is_empty() { break }
+        if row.starts_with("#") { continue }
+        if row == "FORMAT=32-bit_rle_rgbe" {
+            if format { fail bad }
+            format = true
+        } else if !hdr_metadata(row) {
+            fail panorama_error("Use a Radiance RGBE image with valid calibration and no file or command references.")
+        }
+    }
+    if !format { fail bad }
+    let parts = hdr_line(raw, mut at)?.split_whitespace()
+    let size = panorama_error("Use a 2:1 equirectangular HDR panorama up to 8192 × 4096 pixels, oriented −Y then +X.")
+    if parts.len() != 4 || parts[0] != "-Y" || parts[2] != "+X" { fail size }
+    let h = std.num.parse_u64(parts[1]) ?? 0
+    let w = std.num.parse_u64(parts[3]) ?? 0
+    if h == 0 || h > 4096 || w != h * 2 { fail size }
+    (w, h)
+}
+
+/// Modern RGBE stores four separately coded channels per scanline. Walk
+/// the packet lengths without expanding even an 8K panorama in memory.
+priv fn hdr_channels(raw: [u8], mut at: u64, width: u64) -> bool {
+    let n = raw[at + 2].to_u64() * 256 + raw[at + 3].to_u64()
+    if n != width { return false }
+    at += 4
+    for _ in 0..4u64 {
+        let left = width
+        while left > 0 {
+            if at >= raw.len() { return false }
+            let code = raw[at].to_u64()
+            at += 1
+            let run = if code > 128 { code - 128 } else { code }
+            if run == 0 || run > left { return false }
+            at += if code > 128 { 1 } else { code }
+            if at > raw.len() { return false }
+            left -= run
+        }
+    }
+    true
+}
+
+/// Older writers use literal RGBE pixels and 1,1,1,count packets that
+/// repeat the preceding pixel. Counts can span two packets for these sizes.
+priv fn hdr_pixels(raw: [u8], mut at: u64, width: u64) -> bool {
+    let left = width
+    let place = 1u64
+    let needs_high_byte = false
+    while left > 0 {
+        if at + 4 > raw.len() { return false }
+        if raw[at] == 1 && raw[at + 1] == 1 && raw[at + 2] == 1 {
+            if left == width || place > 256 { return false }
+            let run = raw[at + 3].to_u64() * place
+            if run > left || (run == 0 && (place != 1 || left < 256)) { return false }
+            needs_high_byte = run == 0
+            left -= run
+            place *= 256
+        } else {
+            if needs_high_byte { return false }
+            left -= 1
+            place = 1
+        }
+        at += 4
+    }
+    true
+}
+
+priv fn verify_hdr(raw: [u8]) fails { CrimsonError } {
+    if raw.len() > ASSET_BYTES { fail panorama_error("Keep each HDR environment within 64 MiB.") }
+    let at = 0u64
+    let (width, height) = hdr_size(raw, mut at)?
+    let bad = panorama_error("The Radiance HDR image is incomplete or has invalid pixel data. Re-export the panorama.")
+    for _ in 0..height {
+        if at + 4 > raw.len() { fail bad }
+        let modern = width >= 8 && raw[at] == 2 && raw[at + 1] == 2 && raw[at + 2] < 128
+        let ok = if modern { hdr_channels(raw, mut at, width) } else { hdr_pixels(raw, mut at, width) }
+        if !ok { fail bad }
+    }
+    if at != raw.len() { fail bad }
+}
+
+priv fn panorama_dir(root: str, p: Project, importing: bool) -> str needs { std.sys.Fs } fails { CrimsonError } {
+    let .Ok(dir) = try local_asset_dir(root, p, importing) else {
+        fail panorama_error("Use a local project with a real assets directory. The project and its assets cannot be file links.")
+    }
+    dir
+}
+
+priv fn read_panorama(path: str, id: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { CrimsonError } {
+    let bad = panorama_error("Cannot read ‘$id’. Choose a local .hdr file up to 64 MiB without file links.")
+    // The bounded reader protects the file itself. Also check any directory
+    // names in the selection before passing its path to that reader.
+    let part = std.path.parent(path) ?? ""
+    while !part.is_empty() {
+        let .Ok(info) = try std.sys.Fs.lstat(part) else { fail bad }
+        if info.kind != .Dir { fail bad }
+        let parent = std.path.parent(part) ?? ""
+        if parent == part { break }
+        part = parent
+    }
+    let .Ok(raw) = try std.sys.Fs.read_regular_bounded_nofollow(path, ASSET_BYTES) else { fail bad }
+    try { verify_hdr(raw.view_of())? } catch {
+        CrimsonError { message, .. } => fail panorama_error("‘$id’ · $message")
+    }
+    raw
+}
+
+priv fn panorama_filename(raw: [u8]) -> str { "panorama-${std.enc.hex_32(std.crypto.sha256(raw))}.hdr" }
+
+priv fn verified_panorama(dir: str, a: PanoramaAsset) -> str needs { std.sys.Fs } fails { CrimsonError } {
+    let path = std.path.join(dir, a.file)
+    let bytes = read_panorama(path, a.id)?
+    if real_path(path) != path || panorama_filename(bytes.view_of()) != a.file {
+        fail panorama_error("The project copy of ‘${a.id}’ changed. Restore its original HDR in assets before rendering or copying.")
+    }
+    path
+}
+
+pub fn panorama_file(root: str, p: Project, scene: std.json.Value) -> str needs { std.sys.Fs } fails { CrimsonError } {
+    let .Some(id) = panorama_source(scene) else { return "" }
+    check_panorama_scene(p, scene)?
+    if bundled_panorama(id) { return "" }
+    check_panoramas(p)?
+    let .Some(at) = p.panoramas.find_index(|a| a.id == id) else { fail panorama_error("Missing HDR environment ‘$id’.") }
+    verified_panorama(panorama_dir(root, p, false)?, p.panoramas[at])?
+}
+
+/// A project copy includes HDRs even if no current camera uses them. Every
+/// timeline in the project references the same assets folder.
+pub fn check_panorama_copy(root: str, p: Project, mut verified: Set<str>) needs { std.sys.Fs } fails { CrimsonError } {
+    if p.panoramas.is_empty() { return }
+    check_panoramas(p)?
+    let dir = panorama_dir(root, p, false)?
+    for a in p.panoramas {
+        if verified.insert(a.file.clone()) { let _ = verified_panorama(dir, a)? }
+    }
+}
+
+priv fn panorama_name(path: str) -> str {
+    let name = std.path.file_name(path) ?? ""
+    let stem = if name.len() > 4 && std.text.lower(name).ends_with(".hdr") { name[0..name.len() - 4].clone() } else { name.clone() }
+    let id = slugify(stem.replace(".", " "))
+    if !panorama_id(id) || (id == "project" && stem != "project") { "environment" } else { id }
+}
+
+/// Reimporting a file returns its current name. A new version gets a new
+/// name instead of unexpectedly relighting an earlier shot.
+pub fn available_panorama_id(existing: [PanoramaAsset], a: PanoramaAsset) -> str {
+    let taken = Set.new<str>()
+    for b in existing {
+        if a.file == b.file { return b.id.clone() }
+        let _ = taken.insert(std.text.lower(b.id))
+    }
+    let id = a.id.clone()
+    let n = 2u64
+    while taken.contains(std.text.lower(id)) {
+        let tail = "-$n"
+        let end = std.num.min(a.id.len(), 64 - tail.len())
+        id = "${a.id[0..end]}$tail"
+        n += 1
+    }
+    id
+}
+
+/// Stage a whole selection before writing any files. Only the caller
+/// commits the project after checking for edits made while the worker ran.
+pub fn import_panoramas(root: str, p: Project, paths: [str], requested: str) -> Vec<PanoramaAsset>
+    needs { std.sys.Fs } fails { CrimsonError } {
+    let desktop = requested.is_empty()
+    if paths.is_empty() || paths.len() > 8 { fail panorama_error("Import one to eight HDR environments at a time.") }
+    if !desktop && (paths.len() != 1 || !panorama_id(requested)) {
+        fail panorama_error("Use one .hdr file and an unreserved ID of up to 64 letters, numbers, hyphens or underscores. Start with a letter or number.")
+    }
+    check_panoramas(p)?
+    let staged: Vec<AssetCopy> = []
+    let ready: Vec<PanoramaAsset> = []
+    let assets = p.panoramas.clone()
+    let total = 0u64
+    for path in paths {
+        let name = if desktop { panorama_name(path) } else { requested.clone() }
+        let raw = read_panorama(path, name)?
+        total += raw.len()
+        if total > SET_BYTES { fail panorama_error("Import up to 256 MiB of HDR environments at once.") }
+        let file = panorama_filename(raw.view_of())
+        if staged.any(|item| item.file == file) { continue }
+        let a = PanoramaAsset { id: name, file: file.clone() }
+        if desktop { a.id = available_panorama_id(assets, a) }
+        if assets.find_index(|item| item.id == a.id) is .Some(i) {
+            if assets[i] != a { fail panorama_error("‘${a.id}’ is already a different environment. Choose another ID to keep earlier shots intact.") }
+        } else {
+            if assets.len() >= PANORAMA_LIMIT { fail panorama_error("Use up to $PANORAMA_LIMIT imported HDR environments per timeline.") }
+            assets.push(a.clone())
+        }
+        ready.push(a)
+        staged.push(AssetCopy { file, raw })
+    }
+    let dir = panorama_dir(root, p, true)?
+    let busy = panorama_error("Cannot import HDR environments while another asset import is active. Try again when it finishes.")
+    let lock = std.path.join(project_dir(root, p.id)?, ".surface-import.lock")
+    let .Ok(fd) = try std.sys.Fs.open(lock, .ReadWriteCreateNoFollow) else { fail busy }
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Ok(info) = try std.sys.Fs.stat_fd(fd) else { fail busy }
+    if info.kind != .File || (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)).is_err() { fail busy }
+    if panorama_dir(root, p, false)? != dir { fail busy }
+    let created: Vec<str> = []
+    errdefer rollback_assets(created)
+    for item in staged {
+        let .Ok(written) = try copy_asset_bytes(dir, item) else {
+            fail panorama_error("Cannot save the HDR environment. Check the assets folder, stored file and write permissions.")
+        }
+        if written { created.push(std.path.join(dir, item.file)) }
+    }
+    ready
+}
+
+pub fn import_panorama(root: str, move p: Project, name: str, path: str) -> Project needs { std.sys.Fs } fails { CrimsonError } {
+    let assets = import_panoramas(root, p, [path.clone()], name)?
+    for a in assets {
+        if !p.panoramas.any(|item| item.id == a.id) { p.panoramas.push(a.clone()) }
+    }
+    p
+}

@@ -1,0 +1,132 @@
+namespace dxd_crimson
+
+/// A local requirement can wait on a blank world or on a cloud shot that
+/// doesn't yet have a local treatment. In either case the useful next
+/// action is to open that shot, never to start a render or charge a writer.
+priv fn waiting_for_scene(p: Project, sh: Shot) -> bool {
+    wants_local(p, sh) && (sh.kind == "gemini_veo" || sh.kind == "gemini_image" || scene_needed(p, sh))
+}
+
+pub fn Studio.pending_setup(s: Studio) -> Option<u64> {
+    s.p.shots.find_index(|sh| waiting_for_scene(s.p, sh) && s.due(sh) && s.making(sh.id) is .No)
+}
+
+priv fn show_setup(mut s: Studio, id: str) {
+    if !on_timeline(s.p, id) { return }
+    s.speed = 0
+    show_clip(mut s, id)
+    s.board.converting = ""
+    s.aside = s.small()
+}
+
+/// A moving draft is always a local operation, even on a mixed timeline.
+/// This is a positive list, not a price check. A provider with an unknown
+/// price can never become a free preview by accident.
+pub fn local_picture(p: Project, sh: Shot) -> bool {
+    if sh.kind == "title_card" || sh.kind == "media" { return true }
+    if sh.kind == "website" { return !sh.prompt.trim().is_empty() }
+    if !scene_renderer(sh.kind) { return false }
+    if is_world(sh) && !is_directed(sh) { return !sh.script_path.is_empty() && !still_due(p, sh) }
+    if sh.template == "directed" && !is_directed(sh) { return false }
+    true
+}
+
+/// Keep a skipped dependency out of a Through shot, too. Reusing a finished
+/// film costs nothing. Starting, updating or re-buying one is out of scope.
+pub fn preview_ids(p: Project, todo: [str]) -> Vec<str> {
+    let eligible: Vec<str> = []
+    let skip = Set.new<str>()
+    for id in todo {
+        let .Some(at) = find_shot_index(p, id) else { continue }
+        let sh = p.shots[at]
+        if !local_picture(p, sh) || (waits_for(p, at) is .Some(other) && skip.contains(p.shots[other].id)) {
+            let _ = skip.insert(id.clone())
+        } else { eligible.push(id.clone()) }
+    }
+    eligible
+}
+
+priv fn preview_film(mut s: Studio, mut pool: Vec<std.sys.IoChild>) needs { std.sys.Env, std.sys.Process } {
+    if s.busy() || s.p.shots.is_empty() { return }
+    s.speed = 0
+    let due = shots_to_render(s.p, true)
+    if due.is_empty() { go(mut s, 0); s.speed = 100; return }
+    let todo = preview_ids(s.p, due)
+    if todo.is_empty() { return say(mut s, "No local scenes are ready. Choose a clip to build or convert. No video was ordered.", false) }
+    if due.len() != todo.len() {
+        let left = due.len() - todo.len()
+        say(mut s, "Previewing ${todo.len()} local clips. $left need a setup or another method.", false)
+    }
+    start(mut s, mut pool, JobSpec { kind: "local-preview", project: s.p.clone(), preview: true }, "Local preview", 0)
+}
+
+test "a movie preview never orders a text, image, voice or video job on a mixed board" {
+    let p = Project { id: "film", name: "Test", prefer_local_3d: true, shots: [
+        Shot { id: "blank", name: "No setup", kind: "baku_3d", template: "world", prompt: "Build me" },
+        Shot { id: "film", name: "Generated", kind: "gemini_veo", prompt: "A film", render_override: "keep" },
+        Shot { id: "glass", name: "Glass", kind: "bloodshot_3d" },
+        Shot { id: "still", name: "Still", kind: "gemini_image", render_override: "keep" },
+        Shot { id: "title", name: "The End", headline: "Fin" },
+    ] }
+    let ids = preview_ids(p, shots_to_render(p, true))
+    assert ids == ["glass", "title"]
+    assert (try check_local_batch(p, ids)).is_ok()
+    p.prefer_local_3d = false
+    assert preview_ids(p, shots_to_render(p, true)) == ids
+    p.shots[0].script_path = "assets/world.js"
+    p.shots[1].transition = "through"
+    assert !preview_ids(p, shots_to_render(p, true)).contains("blank")
+}
+
+/// The Web Studio and CLI need a playable file. The native editor plays
+/// the same individual clips on its timeline without this extra encode.
+pub fn local_cut(root: str, repo: str, move p: Project) -> AssembleResp
+    needs { Av, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    resolve_media_lengths(mut p)
+    let due = shots_to_render(p, true)
+    let todo = preview_ids(p, due)
+    check_local_batch(p, todo)?
+    preflight_scenes(repo, p, todo, true)?
+    let log = ""
+    for id in todo {
+        let .Some(i) = find_shot_index(p, id) else { fail scene_error("The storyboard changed. Preview the latest edit.") }
+        let shot = p.shots[i]
+        if !local_picture(p, shot) { fail scene_error("Choose a local setup for ‘${shot.name}’.") }
+        // Bypass stills, cast, audio and model-written scripts, even if a
+        // generated clip was explicitly enabled by the editor elsewhere.
+        let (done, notes) = render_shot_media(root, repo, p, shot, ShotRequest { preview: true }, |_| {}, |_, _, _| {})?
+        let now = read_revision(root, p.id, .Some("${p.updated_at_ms}"))?
+        if !apply_shot_media(mut now, done) { fail scene_error("The shot changed. Preview the latest edit.") }
+        p = save_project(root, move now)?
+        log.push("$id · $notes\n")
+    }
+    if todo.len() != due.len() {
+        let rest = due.filter(|id| !todo.contains(id))
+        let held = std.text.join(rest, ", ")
+        fail crimson_err("needs_setup", "Previewed ${todo.len()} local clips. Build or convert $held to preview the whole film. No media was ordered.")
+    }
+    let draft = p.clone()
+    let (w, h) = scaled_frame(p.format.width, p.format.height, if p.render_3d.quality == "preview" { 1280 } else { 640 })
+    draft.delivery = Delivery { width: w, height: h, quality: "draft" }
+    let (output, detail) = write_delivery(root, repo, draft, "", false, true)?
+    log.push(detail)
+    AssembleResp { ok: true, project: move p, master_mp4: output.master_mp4.clone(), contact_sheet: output.contact_sheet.clone(), log }
+}
+
+test "review an unresolved local shot without starting a job or opting into video" {
+    let first = Shot { id: "one", name: "Door", kind: "gemini_veo", render_override: "keep", prompt: "The door swings." }
+    let second = Shot { id: "two", name: "Desk", kind: "gemini_veo", prompt: "The papers stir." }
+    let s = new_studio("/unused", "/unused", Project { id: "ad", name: "Morning", prefer_local_3d: true, shots: [first, second] })
+    assert s.pending_setup() == .Some(1u64)
+    s.speed = 100
+    show_setup(mut s, "two")
+    assert s.head == s.tl.shots[1].start_frame && s.speed == 0
+    assert s.sel == "two" && s.panel is .Clip && s.queue.is_empty() && !s.busy()
+    assert (try check_local_route(s.p, s.p.shots[1])).is_err()
+    assert !waiting_for_scene(s.p, s.p.shots[0])
+    s.p.shots[1].render_override = "keep"
+    assert s.pending_setup().is_none()
+    s.p.shots[1].render_override = "local"
+    s.p.prefer_local_3d = false
+    assert s.pending_setup() == .Some(1u64)
+}

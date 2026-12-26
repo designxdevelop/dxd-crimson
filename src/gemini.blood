@@ -386,20 +386,34 @@ priv fn read_interaction(body: str, kind: str) -> Option<(str, str)> {
     found
 }
 
-/// Everything the model wrote.
-priv fn read_text(body: str) -> str {
+/// A failed interaction can still contain a syntactically complete draft.
+/// Check the envelope before reading any text, including on long replies.
+priv fn gemini_writer_response(body: str, key: str) -> (str, str) fails { CrimsonError } {
+    let bad = crimson_err("gemini_empty", "Gemini returned no usable answer. Try again.")
+    let .Ok(v) = try std.json.Value.parse(body) else { fail bad }
+    let status = json_text(v, "status")
+    if status == "incomplete" {
+        fail crimson_err("cut_off", "The answer was cut off before its end, so nothing was changed. Ask for a shorter video or fewer clips.")
+    }
+    // Early saved replies have just steps. An explicit failure always wins.
+    if (v.get_view("status").is_some() && status != "completed") || (v.get_view("error") is .Some(err) && !err.is_null()) {
+        fail crimson_err("provider_response", "Gemini did not complete the writing request. Your edit is unchanged.")
+    }
     let out = ""
-    let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => return out }
-    let .Some(steps) = v.get_view("steps") else { return out }
+    let .Some(steps) = v.get_view("steps") else { fail bad }
     for i in 0..steps.len() {
         let .Some(step) = steps.at_view(i) else { continue }
         if json_text(step, "type") != "model_output" { continue }
         let .Some(content) = step.get_view("content") else { continue }
         for k in 0..content.len() {
-            if content.at_view(k) is .Some(block) { out.push(json_text(block, "text")) }
+            let .Some(block) = content.at_view(k) else { continue }
+            if block.get_view("type").is_some() && json_text(block, "type") != "text" { continue }
+            if block.get_view("thought") is .Some(flag) && flag.as_bool() == .Some(true) { continue }
+            out.push(json_text(block, "text"))
         }
     }
-    out
+    if out.trim().is_empty() || out.contains(key) { fail bad }
+    (out, token_count(v))
 }
 
 /// Asks for an answer in the shape of `schema`, a JSON schema. `refs` are pictures to look at.
@@ -442,17 +456,11 @@ pub fn gemini_answer(prompt: str, schema: str, model: str, scratch_dir: str, ref
     w.end_object()
     w.end_object()
     let answer = gemini_curl_post("${GEMINI_API_BASE}/interactions", api_key, w.finish(), scratch_dir, 600)?
-    if (try std.json.Value.parse(answer)) is .Ok(v) && json_text(v, "status") == "incomplete" {
-        fail crimson_err("cut_off", "The answer was cut off before its end, so nothing was changed. Ask for a shorter video or fewer clips.")
-    }
-    let text = read_text(answer)
-    if text.trim().is_empty() || text.contains(api_key) { fail crimson_err("gemini_empty", "Gemini returned no usable answer. Try again.") }
-    (text, token_count(answer))
+    gemini_writer_response(answer, api_key)?
 }
 
 /// "4021 tokens in, 6210 out": what the price is made of. Thinking counts as output.
-priv fn token_count(answer: str) -> str {
-    let v = try { std.json.Value.parse(answer)? } catch { std.json.Bad { .. } => return "" }
+priv fn token_count(v: std.json.Value) -> str {
     let .Some(u) = v.get_view("usage") else { return "" }
     let sum: [u64; 2] = [0, 0]
     for (key, side) in [("input_tokens", 0u64), ("total_input_tokens", 0), ("output_tokens", 1), ("total_output_tokens", 1), ("thoughts_tokens", 1), ("total_thought_tokens", 1)] {
@@ -641,6 +649,23 @@ test "extract gemini base64 shapes" {
     let j2 = "{\"candidates\":[{\"content\":{\"parts\":[{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"QUJD\"}}]}}]}"
     let v2 = std.json.Value.parse(j2)?
     assert extract_gemini_image_b64(v2) == Option.Some("QUJD")
+}
+
+test "Gemini writer rejects failed replies even with a complete body and only reads model text" {
+    let key = "synthetic"
+    let answer = r#"{"status":"completed","steps":[{"type":"user_input","content":[{"text":"private"}]},
+      {"type":"model_output","content":[{"type":"thought","text":"private"},{"type":"text","thought":true,"text":"private"},
+        {"type":"text","text":"{\"shots\":"},{"type":"text","text":"[]}"}]}],"usage":{"input_tokens":30,"output_tokens":18}}"#
+    let (text, usage) = gemini_writer_response(answer, key)?
+    assert text == "{\"shots\":[]}" && usage == "30 tokens in, 18 out"
+    for status in ["incomplete", "failed", "cancelled", "in_progress", "requires_action"] {
+        let .Err(e) = try gemini_writer_response(answer.replace("completed", status), key) else { assert false; return }
+        assert e.code == (if status == "incomplete" { "cut_off" } else { "provider_response" })
+        assert !e.message.contains("private")
+    }
+    let legacy = r#"{"steps":[{"type":"model_output","content":[{"text":"{}"}]}]}"#
+    assert gemini_writer_response(legacy, key)? == ("{}", "")
+    assert (try gemini_writer_response(legacy.replace("{}", key), key)).is_err()
 }
 
 test "speech, music and video answers are read the same way" {

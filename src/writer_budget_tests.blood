@@ -1,0 +1,116 @@
+namespace dxd_crimson
+
+test "local writer builds its paper edit before the required matching production" {
+    let p = Project { id: "cut", name: "Cut", prefer_local_3d: true }
+    let schema = std.json.Value.parse(film_schema(p, false, false))?
+    let .Object { keys, .. } = scene_field(schema, "properties") else { assert false; return }
+    let required = list_of(schema, "required")
+    assert keys.len() == required.len() && keys[keys.len() - 1] == "production"
+    assert required[required.len() - 1].as_str() == .Some("production")
+    assert director_prompt(p, "A continuous story.", 15, .None).contains("shot-15")
+}
+
+test "local writer rejects a missing production and a short list even with automatic timing" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.Process.Test, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let p = Project { id: "cut", name: "Cut", prefer_local_3d: true }
+        let raw = r#"{"shots":[{"kind":"baku_3d","look":"world","prompt":"Lift the latch."}]}"#
+        let incomplete = try develop_story("/mem", "/mem", p, "Enter.", 1, .None, .File(raw.clone()), "", |_| {})
+        assert incomplete is .Err(e) && e.code == "needs_setup"
+        let titles = r#"{"shots":[{"kind":"title_card","headline":"Enter."}]}"#
+        let short = try develop_story("/mem", "/mem", p, "Enter.", 15, .None, .File(titles.clone()), "", |_| {})
+        assert short is .Err(e) && e.code == "wrong_count"
+        let (cards, _) = develop_story("/mem", "/mem", p, "Enter.", 1, .None, .File(titles), "", |_| {})?
+        assert cards.shots[0].kind == "title_card"
+        p.prefer_local_3d = false
+        let (legacy, _) = develop_story("/mem", "/mem", p, "Enter.", 1, .None, .File(raw), "", |_| {})?
+        assert legacy.shots[0].template == "world"
+    }
+}
+
+test "local writer keeps an unsupported beat blocked even with a stock product look" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.Process.Test, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let p = Project { id: "cut", name: "Cut", prefer_local_3d: true }
+        let raw = r#"{"shots":[{"kind":"baku_3d","look":"product_turntable","prompt":"The keeper speaks."}],
+            "production":{"bible":"One room.","worlds":[],"shots":[{"id":"shot-01","treatment":"Stay on her face.",
+            "renderer":"","template":"","world":"","reset_world":false,"scene_json":"","bloodshot_json":"","limitation":"Needs lip sync."}]}}"#
+        let (plan, _) = develop_story("/mem", "/mem", p, "A conversation.", 1, .None, .File(raw), "", |_| {})?
+        let s = plan.shots[0]
+        assert s.prompt == "The keeper speaks." && s.local_issue == "Needs lip sync."
+        assert scene_needed(p, s) && !local_picture(p, s) && (try check_local_route(p, s)).is_err()
+    }
+}
+
+test "local writer preserves sync dialogue for explicit video conversion and keeps the narrated cutaway" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.Process.Test, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let p = Project { id: "cut", name: "Cut", prefer_local_3d: true }
+        let raw = r#"{"bpm":90,"shots":[{"kind":"baku_3d","look":"world","prompt":"Face the keeper.","dialogue":"Sam: Hello."},
+            {"kind":"baku_3d","look":"world","prompt":"Turn the vase.","say":"It was handmade."}],
+            "production":{"bible":"One room.","worlds":[],"shots":[{"id":"shot-01","treatment":"Stay on Sam.",
+            "renderer":"bloodshot_3d","template":"product_turntable","world":"","reset_world":false,"scene_json":"","bloodshot_json":"{}","limitation":""},
+            {"id":"shot-02","treatment":"Cut to the vase.","renderer":"bloodshot_3d","template":"product_turntable",
+            "world":"","reset_world":false,"scene_json":"","bloodshot_json":"{\"shape\":\"vessel\"}","limitation":""}]}}"#
+        let (plan, _) = develop_story("/mem", "/mem", p, "A conversation.", 2, .None, .File(raw), "", |_| {})?
+        apply_plan(mut p, plan)
+        assert p.shots[0].local_issue.contains("sync") && scene_needed(p, p.shots[0])
+        assert p.shots[1].kind == "bloodshot_3d" && p.shots[1].dialogue.is_empty() && local_picture(p, p.shots[1])
+        assert p.audio_clips.len() == 1 && p.audio_clips[0].prompt == "It was handmade."
+        let opted = convert_shot(p, "shot-01", "video")?
+        assert opted.shots[0].dialogue == "Sam: Hello." && !wants_local(opted, opted.shots[0])
+        assert opted.audio_clips == p.audio_clips && opted.shots[1] == p.shots[1]
+        let back = convert_shot(opted, "shot-01", "local")?
+        assert back.shots[0].dialogue == "Sam: Hello." && scene_needed(back, back.shots[0])
+    }
+}
+
+test "local writer imports Tideline and fifteen matched shots from a single response" {
+    provide { std.sys.Host } {
+        let repo = resolve_repo_root()
+        let raw = read_scene(std.path.join(repo, "examples/direction/tideline/reply.json"))?
+        let p = Project { id: "tide", name: "Tide", prefer_local_3d: true, format: Format { fps: 24 } }
+        let (original, _) = develop_story("", repo, p, "Salt wind.", 3, .None, .File(raw.clone()), "", |_| {})?
+        assert original.worlds.len() == 1 && original.shots[2].kind == "bloodshot_3d"
+        // Extend the shared location with camera-only changes. Crossing the
+        // single-digit ID boundary must preserve the order and the set clock.
+        let edit = std.json.decode<Draft>(raw)?
+        let wire = std.json.decode<WireBoard>(edit.production.encode())?
+        let .Some(product) = edit.shots.try_remove(2) else { assert false; return }
+        let .Some(final) = wire.shots.try_remove(2) else { assert false; return }
+        for i in 3..15u64 {
+            edit.shots.push(edit.shots[1].clone())
+            wire.shots.push(WireShot { id: "shot-${pad2(i)}", scene_json: "{\"camera\":{\"lens\":${i + 117}}}", ..wire.shots[1].clone() })
+        }
+        edit.shots.push(move product)
+        final.id = "shot-15"
+        wire.shots.push(move final)
+        edit.production = std.json.Value.parse(std.json.encode(wire))?
+        p.story_length = StoryLength { target_ms: 60_000 }
+        let (plan, _) = develop_story("", repo, p, "Salt wind.", 15, .None, .File(std.json.encode(edit)), "", |_| {})?
+        apply_plan(mut p, plan)
+        assert p.shots.len() == 15 && p.worlds.len() == 1 && p.audio_clips.is_empty()
+        assert compute_timeline(p).total_frames == 1440 && elapsed_in_set(p, p.shots[13]) == 52_000
+        assert p.shots[14].kind == "bloodshot_3d" && p.shots.all(|s| local_picture(p, s))
+        // A physical renderer error in the first section must stop the next
+        // writing request. Repeating this reply exercises section boundaries.
+        if (try baku_checker(repo)).is_ok() {
+            p.story_length = StoryLength { target_ms: 180_000 }
+            wire.shots[12].scene_json = r#"{"camera":{"lens":9999}}"#
+            edit.production = std.json.Value.parse(std.json.encode(wire))?
+            let calls = 0u64
+            let failed = try develop_story("", repo, p, "Salt wind.", 30, .None, .File(std.json.encode(edit)), "", |step| {
+                if step.starts_with("Planning section") { calls += 1 }
+            })
+            assert failed is .Err(e) && e.message.contains("lens")
+            assert calls == 1
+        }
+    }
+}
+
+test "malformed local planning flags cannot select the ordinary writer" {
+    assert (try check_plan_flags(["plan", "film", "--on-device", "--preview", "--brief", "A=Z&day=1"])).is_ok()
+    assert (try check_plan_flags(["plan", "film", "--local", "--approve-writing", "4", "--approve-writing", "0"])).is_err()
+    assert (try check_plan_flags(["plan", "film", "--local", "--approve-writing=0"])).is_err()
+    assert (try check_plan_flags(["plan", "film", "--local", "--preview=true"])).is_err()
+    assert (try check_plan_flags(["plan", "film", "--on-devcie"])).is_err()
+    assert (try check_plan_flags(["plan", "film", "--brief", "--preview"])).is_err()
+    assert (try check_plan_flags(["plan", "film", "--min"])).is_err()
+}

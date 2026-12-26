@@ -45,17 +45,8 @@ echo "==> 1. Building release Blood native Metal GPU binary..."
 # Both the main app and the optional preview include the same renderer. A clean
 # checkout can bootstrap it, while repeat builds reuse the compiled film offline.
 if [[ "$(uname -m)" == arm64 ]]; then
-  film=bridges/bloodshot/crimson_studio
-  if [[ -n "${CRIMSON_BLOODSHOT_SOURCE:-}" ]]; then
-    ./scripts/build-bloodshot.sh
-  elif [[ ! -x "$film" || ! -s bridges/bloodshot/NOTICE.txt || "$film.blood" -nt "$film" ]]; then
-    if [[ -d "$HOME/.local/share/bloodshot/0.1.0/pkg/ui" ]]; then
-      ./scripts/build-bloodshot.sh
-    else
-      ./scripts/build-bloodshot.sh --fetch
-    fi
-  fi
-  test -x "$film" && test -s bridges/bloodshot/NOTICE.txt || { echo "Bloodshot packaging failed." >&2; exit 1; }
+  ./scripts/build-bloodshot.sh --ensure
+  test -x bridges/bloodshot/crimson_studio && test -s bridges/bloodshot/NOTICE.txt || { echo "Bloodshot packaging failed." >&2; exit 1; }
 fi
 
 APP="${ROOT}/dist/Crimson.app"
@@ -101,6 +92,12 @@ if [[ -z "${IDENTITY}" ]]; then
   IDENTITY="-"
 fi
 
+if [[ "${IDENTITY}" != "-" ]]; then
+  # build.sh may have reused a pair of tools already in the checkout. Stage
+  # the exact pair that produced the Mac source receipt before signing.
+  ./scripts/build-ffmpeg.sh --release "${APP}/Contents/Resources/bridges/ffmpeg"
+fi
+
 echo "==> 4. Signing Crimson.app with identity: ${IDENTITY}"
 xattr -cr "${APP}" 2>/dev/null || true
 
@@ -108,7 +105,7 @@ if [[ "${IDENTITY}" == "-" ]]; then
   codesign --force --deep --sign - --entitlements "${ROOT}/macos/Crimson.entitlements" "${APP}"
 else
   # Sign main executable and bundle with hardened runtime + secure timestamp
-  tools=(speech/listen speech/whisper-cli ffmpeg/ffmpeg ffmpeg/ffprobe)
+  tools=(speech/listen speech/whisper-cli director/director local-sound/score ffmpeg/ffmpeg ffmpeg/ffprobe)
   if [[ -x bridges/bloodshot/crimson_studio ]]; then tools+=(bloodshot/crimson_studio); fi
   for tool in "${tools[@]}"; do
     codesign --force --options runtime --timestamp --sign "${IDENTITY}" "${APP}/Contents/Resources/bridges/${tool}"

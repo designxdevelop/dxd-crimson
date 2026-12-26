@@ -144,6 +144,10 @@
       text('hint', hint.join(' '));
       const messages = [];
       const batch = queue.length ? queue : [d];
+      if (data.native && batch.every(p => p.graphics_only) && data.unmade > 0) {
+        const price = data.variable ? ' Provider charges vary.' : data.cents > 0 ? ' Estimated cost $' + (data.cents / 100).toFixed(2) + '.' : '';
+        messages.push('Send to Resolve also makes all missing clips.' + price);
+      }
       if (batch.some(p => !p.graphics_only)) {
         if (data.unmade > 0) {
           let note = data.unmade + (data.unmade === 1 ? ' clip will be made first' : ' clips will be made first');

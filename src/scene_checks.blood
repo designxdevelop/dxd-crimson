@@ -1,0 +1,145 @@
+namespace dxd_crimson
+
+// Checks common to the director, shared worlds and both offline bridges.
+// A patch can be incomplete. Validate the composed scene after inheritance,
+// including the final visit, even on machines without a Python or Node runtime.
+priv fn check_view(v: std.json.Value, s: Shot) fails { CrimsonError } {
+    check_scene_data(v)?
+    check_view_links(v, s)?
+}
+
+// A safe, bounded view can still need a missing entity from an earlier shot.
+// Keep those diagnostics separate so later edits can repair the relationship.
+priv fn check_view_links(v: std.json.Value, s: Shot) fails { CrimsonError } {
+    let camera = scene_field(v, "camera")
+    if scene_field(v, "version").as_u64() != .Some(1u64) || !camera.is_object() {
+        fail scene_error("‘${s.name}’ needs scene version 1 and a camera. Check the shared set and shot changes.")
+    }
+    for key in ["position", "target"] {
+        let .List { items } = scene_field(camera, key) else { fail scene_error("‘${s.name}’ needs camera.$key as three numbers.") }
+        if items.len() != 3 || items[0].as_f64().is_none() || items[1].as_f64().is_none() || items[2].as_f64().is_none() {
+            fail scene_error("‘${s.name}’ needs camera.$key as three numbers.")
+        }
+    }
+    let materials = Set.new<str>()
+    if v.get_view("materials") is .Some(data) && data is .List { items } {
+        for i in 0..items.len() { let _ = materials.insert(json_text(items[i], "id")) }
+    }
+    let parents = Map.new<str, str>()
+    if v.get_view("objects") is .Some(data) && data is .List { items } {
+        for i in 0..items.len() {
+            let id = json_text(items[i], "id")
+            if json_text(items[i], "type").is_empty() { fail scene_error("‘${s.name}’ · ‘$id’ needs a geometry type. Check the set or an earlier removal.") }
+            if items[i].get_view("material").is_some() && !materials.contains(json_text(items[i], "material")) {
+                fail scene_error("‘${s.name}’ · ‘$id’ refers to a missing material.")
+            }
+            let curve = json_text(items[i], "type") == "curve" && !mcp_arg_bool(items[i], "closed", false)
+            check_draw(items[i], id, curve)?
+            if items[i].get_view("flutes") is .Some(ribs) { check_flutes(items[i], ribs, id)? }
+            if items[i].get_view("keys") is .Some(keys) && keys is .List { items: states } {
+                for j in 0..states.len() { check_draw(states[j], id, curve)? }
+            }
+            if items[i].get_view("finishes") is .Some(finish) {
+                if json_text(items[i], "type") != "model" { fail scene_error("‘$id’ needs an imported model for material slots.") }
+                let .List { items: rows } = finish else { fail scene_error("‘$id’ needs a list of material slots.") }
+                for j in 0..rows.len() {
+                    if !materials.contains(json_text(rows[j], "material")) {
+                        fail scene_error("‘${s.name}’ · a finish on ‘$id’ refers to a missing material.")
+                    }
+                }
+            }
+            parents.insert(id, json_text(items[i], "parent"))
+        }
+        for i in 0..items.len() {
+            let id = json_text(items[i], "id")
+            let ref = json_text(items[i], "source")
+            if !ref.is_empty() && (ref == id || parents.lookup(ref).is_none()) {
+                fail scene_error("‘${s.name}’ · check the source of instance ‘$id’.")
+            }
+            let parent = json_text(items[i], "parent")
+            let depth = 0u64
+            while !parent.is_empty() {
+                let .Some(next) = parents.lookup(parent) else { fail scene_error("‘${s.name}’ · ‘$id’ is missing parent ‘$parent’.") }
+                depth += 1
+                if parent == id || depth > items.len() { fail scene_error("‘${s.name}’ · ‘$id’ is in a circular parent chain.") }
+                parent = next.clone()
+            }
+        }
+    }
+    let subject = json_text(scene_field(v, "review"), "subject")
+    if !subject.is_empty() && parents.lookup(subject).is_none() { fail scene_error("‘${s.name}’ · review subject ‘$subject’ is missing.") }
+    let target = json_text(camera, "subject")
+    if s.kind == "baku_3d" && !target.is_empty() && !parents.contains(target) {
+        fail scene_error("‘${s.name}’ · camera subject ‘$target’ is missing.")
+    }
+}
+
+/// Shared with the timeline index and the validator. Keep the last pose of
+/// each set, not a separate copy of an entire room for every camera angle.
+priv fn next_view(p: Project, s: Shot, last: Map<str, std.json.Value>) -> std.json.Value fails { CrimsonError } {
+    let base = if !s.world.is_empty() && !s.reset_world && s.world_pose.is_none() && last.get_view(s.world) is .Some(previous) {
+        check_editable(s)?
+        if !p.worlds.any(|w| w.id == s.world && w.renderer == s.kind) { fail scene_error("Shared sets cannot mix renderers.") }
+        previous.to_owned()
+    } else { world_base(p, s)? }
+    in_view(move base, s)?
+}
+
+priv fn check_flutes(shape: std.json.Value, ribs: std.json.Value, id: str) fails { CrimsonError } {
+    if json_text(shape, "type") != "lathe" { fail scene_error("‘$id’ needs a lathe profile to form flutes.") }
+    let .List { items: profile } = scene_field(shape, "profile") else { fail scene_error("‘$id’ needs radius and height pairs for fluting.") }
+    let .Object { keys, values } = ribs else { fail scene_error("‘$id’ needs a flutes object with count and depth.") }
+    if ribs.get_view("count").is_none() || ribs.get_view("depth").is_none() { fail scene_error("‘$id’ needs flutes.count and flutes.depth.") }
+    for i in 0..keys.len() {
+        let ok = match keys[i] {
+            "count" => values[i].as_u64() is .Some(count) && count >= 2 && count <= 72,
+            "depth" => mix_number(values[i], 0.0001, 0.4),
+            "phase" | "twist" => mix_number(values[i], -360.0, 360.0),
+            "crest" => mix_number(values[i], 0.25, 8.0),
+            "weights" => {
+                let .List { items } = values[i] else { fail scene_error("‘$id’ needs a list of flute weights.") }
+                let visible = false
+                if items.len() == profile.len() {
+                    for j in 0..items.len() {
+                        if !mix_number(items[j], 0.0, 1.0) { fail scene_error("‘$id’ needs flute weights from 0 to 1.") }
+                        if (items[j].as_f64() ?? 0.0) > 0.0 && profile[j] is .List { items: point } && point.len() == 2 &&
+                            (point[0].as_f64() ?? 0.0) > 0.0 { visible = true }
+                    }
+                }
+                visible
+            },
+            _ => false,
+        }
+        if !ok { fail scene_error("‘$id’ has an invalid flutes.${keys[i]}. Use 2–72 flutes, a fractional depth up to 0.4 and one weight per profile point.") }
+    }
+}
+
+priv fn check_draw(value: std.json.Value, id: str, curve: bool) fails { CrimsonError } {
+    if value.get_view("draw") is .Some(amount) && (!curve || !mix_number(amount, 0.0, 1.0)) {
+        fail scene_error("‘$id’ needs an open curve and draw between 0 and 1 to reveal a path.")
+    }
+}
+
+test "a drawn line retains its exact reach at the next cut" {
+    let wire = std.json.Value.parse(r#"{"version":1,"camera":{"position":[0,-4,1],"target":[0,0,1]},"objects":[{"id":"ink","type":"curve","points":[[0,0,0],[1,0,0]],"radius":0.02,"draw":0,"keys":[{"t":0.5,"draw":0.3},{"t":1,"draw":0.75}]}]}"#)?
+    let sh = Shot { id: "trace", name: "Trace", kind: "baku_3d", scene: wire.clone() }
+    check_view(wire, sh)?
+    let held = end_scene(wire.clone())?
+    let .List { items } = scene_field(held, "objects") else { fail scene_error("lost line") }
+    assert scene_field(items[0], "draw").as_f64() == .Some(0.75) && items[0].get_view("keys").is_none()
+    for invalid in [r#"{"closed":true}"#, r#"{"draw":1.1}"#, r#"{"keys":[{"t":1,"draw":-2}]}"#, r#"{"type":"group"}"#] {
+        let patch = std.json.Value.parse("{\"objects\":[{\"id\":\"ink\",${invalid[1..]}]}")?
+        assert (try check_view(scene_patch(wire, patch, true)?, sh)) is .Err(_)
+    }
+}
+
+test "only a lathe can carry flutes and weights match its composed profile" {
+    let shape = std.json.Value.parse(r#"{"type":"lathe","profile":[[0,0],[1,0],[1,2]]}"#)?
+    let ribs = std.json.Value.parse(r#"{"count":32,"depth":0.05,"twist":45,"weights":[0,0,1]}"#)?
+    check_flutes(shape, ribs, "vase")?
+    for raw in [r#"{"count":24,"depth":0.04,"weights":[1,0,0]}"#, r#"{"count":24,"depth":0.04,"weights":[1,1]}"#,
+            r#"{"count":24,"depth":0.04,"twist":405}"#, r#"{"count":24,"depth":0.04,"render":"delegate"}"#] {
+        let invalid = std.json.Value.parse(raw)?
+        assert (try check_flutes(shape, invalid, "vase")).is_err()
+    }
+}

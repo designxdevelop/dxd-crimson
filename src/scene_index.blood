@@ -1,0 +1,81 @@
+namespace dxd_crimson
+
+/// Keep expensive scene resolution out of native redraw. This cache is never
+/// decoded from (or written to) a project. One pass through the timeline keeps
+/// at most one working scene per set; only small digests survive the pass.
+pub struct SceneIndex {
+    pub source: str,
+    pub views: Map<str, str>,
+}
+
+priv fn scene_source(p: Project) -> str {
+    if !p.shots.any(|s| is_directed(s)) { return "" }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field("worlds", p.worlds)
+    if !p.surfaces.is_empty() { w.field("surfaces", p.surfaces) }
+    if !p.props.is_empty() { w.field("props", p.props) }
+    if !p.panoramas.is_empty() { w.field("panoramas", p.panoramas) }
+    w.field("timebase", p.format.fps)
+    w.field("rate", pose_rate(p))
+    w.key("shots")
+    w.begin_array()
+    for s in p.shots {
+        if !is_directed(s) { continue }
+        w.begin_object()
+        w.field_str("id", s.id)
+        w.field_str("renderer", s.kind)
+        w.field_str("set", s.world)
+        w.field_bool("reset", s.reset_world)
+        w.field("pose", s.world_pose)
+        w.field_str("take", s.scene_take)
+        w.field("offset", s.trim_in_ms)
+        w.field("duration", s.duration_ms)
+        w.field("span", s.scene_span_ms)
+        if retimed(s.motion) {
+            w.field("speed", scene_field(s.motion, "speed"))
+            w.field("end", scene_field(s.motion, "endSpeed"))
+            w.field("reverse", scene_field(s.motion, "reverse"))
+            w.field("retime_offset", s.motion_offset_ms)
+            w.field("retime_span", s.motion_span_ms)
+        }
+        w.field_bool("file", custom_source(s))
+        w.field("data", s.scene)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    direction_hash(w.finish())
+}
+
+priv fn index_scenes(p: Project, source: str) -> SceneIndex fails { CrimsonError } {
+    let views = Map.new<str, str>()
+    let last = Map.new<str, std.json.Value>()
+    for s in p.shots {
+        if !is_directed(s) { continue }
+        let scene = next_view(p, s, last)?
+        views.insert(s.id.clone(), surface_scene_hash(p, scene))
+        if s.world.is_empty() { continue }
+        if !continues_take(p, s) { last.insert(s.world.clone(), cut_pose(p, s, move scene)?) }
+        else if s.world_pose.is_some() {
+            // A split uses one source animation. The next piece must start
+            // at the held base too, even when only this piece owns the pin.
+            last.insert(s.world.clone(), world_base(p, s)?)
+        }
+    }
+    SceneIndex { source: source.clone(), views }
+}
+
+pub fn refresh_views(mut s: Studio) {
+    let key = scene_source(s.p)
+    if key.is_empty() { s.scene_index = .None; return }
+    if s.scene_index is .Some(idx) && idx.source == key { return }
+    s.scene_index = try index_scenes(s.p, key)
+}
+
+pub fn Studio.due(s: Studio, sh: Shot) -> bool {
+    if is_directed(sh) && s.scene_index is .Some(idx) && idx.views.lookup(sh.id) is .Some(id) {
+        return due_with_view(s.p, sh, id)
+    }
+    shot_needs_render(s.p, sh)
+}

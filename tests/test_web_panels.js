@@ -68,11 +68,15 @@ async function studio(t, prepare = () => {}) {
     models: [{ id: 'gemini', models: ['gemini-synthetic'], error: '' }],
     estimate: { cents: 125, unmade: 2, silent: 1, variable: false },
   };
-  w.fetch = async (url, { method, body }) => {
+  w.fetch = async (url, { method, body, headers }) => {
     const data = body ? JSON.parse(body) : null;
     calls.push({ url, method, data });
+    const revision = headers?.['x-crimson-revision'];
+    if (config.enforceVersions && method === 'PUT' && revision !== String(project.updated_at_ms)) {
+      return { ok: false, status: 409, text: async () => JSON.stringify({ error: 'This film changed in another window.' }) };
+    }
     const reply = result => ({ ok: true, text: async () => JSON.stringify(result) });
-    if (url === '/api/health') return reply({ tools: config.tools, providers: [
+    if (url === '/api/health') return reply({ tools: config.tools, on_device_writer: config.deviceWriter, providers: [
       { id: 'gemini', status: 'ready', name: 'Google Gemini' },
       { id: 'openai', status: 'needs_api_key', name: 'OpenAI' },
       { id: 'zen', status: 'ready', name: 'OpenCode Zen' },
@@ -82,17 +86,77 @@ async function studio(t, prepare = () => {}) {
     if (url === '/api/models') return reply(config.models);
     if (url === path) {
       if (method === 'PUT') Object.assign(project, data, { updated_at_ms: project.updated_at_ms + 1 });
+      return reply({ project, timeline, direction_scope: config.scope });
+    }
+    if (url === path + '/shots/intro/convert' && method === 'POST') {
+      if (data.updated_at_ms !== project.updated_at_ms) {
+        return { ok: false, text: async () => JSON.stringify({ error: 'The edit changed.' }) };
+      }
+      assert.equal(data.to, 'local');
+      const shot = project.shots[0];
+      Object.assign(shot, { kind: 'baku_3d', template: 'world', render_override: 'local', prompt: shot.headline, video_path: '', alternatives: [{ ...shot }] });
+      project.updated_at_ms++;
+      return reply({ project, timeline });
+    }
+    if (url === path + '/shots/intro/materials') {
+      if (method === 'GET') return reply({ id: 'intro', source: 'unchanged-room',
+        scans: [{ id: 'dark_rock', label: 'Scanned rock' }, { id: 'scan:jute', label: 'Woven jute' }], entries: [
+        ...(project.props?.length ? [{ id: 'prop-finish-0', imported: 'Ash', model: 'rail', slot: 0, usage: 'rail · slot 0',
+            color: '', roughness: '0.5', texture: '', scale: '1', amount: '1', unlit: false }] : []),
+        { id: 'wall', usage: 'hall, stairwell', color: '#cde8f4', roughness: '0.45', texture: '', scale: '1', amount: '1', unlit: false },
+        { id: 'flat paint', color: '#999900', roughness: '', texture: 'scan:jute', metric: true, scale: '0.3', amount: '1', unlit: true },
+      ] });
+      return reply({ project, timeline });
+    }
+    if (url === path + '/shots/intro/optics') {
+      if (method === 'GET') return reply({ id: 'intro', source: 'camera-from-hall', animated: true, orthographic: false,
+        ...(project.shots[0].scene?.camera?.fit ? { fitted: true, lens: '' } : { lens: '48' }), aperture: '2.8', focus: '2.85', exposure: '0' });
       return reply({ project, timeline });
     }
     if (url === path + '/shots/intro' && method === 'PUT') {
-      project.shots[0] = data;
+      Object.assign(project.shots[0], data);
       project.updated_at_ms++;
       return reply({ project, timeline });
     }
     if (url === path + '/motion-image') return reply({ path: '/tmp/projects/sample/assets/imported.png' });
     if (url === path + '/estimate') return reply(config.estimate);
+    if (url === path + '/preview-film' && method === 'POST') {
+      return reply({ ok: true, project, timeline, log: 'Local preview', master_mp4: '/tmp/projects/sample/exports/sample-local-preview.mp4' });
+    }
     if (url === path + '/cinemify' && method === 'POST' && config.cinemify) return reply(await config.cinemify());
+    if (url === path + '/cinemify-storyboard' && method === 'POST' && config.storyboard) {
+      try { return reply(await config.storyboard(data)); }
+      catch (e) { return { ok: false, text: async () => JSON.stringify({ error: e.message }) }; }
+    }
+    if (url === path + '/direction' && method === 'POST') {
+      if (config.refuse) return { ok: false, text: async () => JSON.stringify({ error: config.refuse }) };
+      if (data.updated_at_ms !== project.updated_at_ms) {
+        return { ok: false, text: async () => JSON.stringify({ error: 'The project changed.' }) };
+      }
+      const { creative_direction, creative_bible, prefer_local_3d, render_3d } = data;
+      if (data.worlds) project.worlds = data.worlds;
+      Object.assign(project, { creative_direction, creative_bible: data.proposal?.bible ?? creative_bible, prefer_local_3d, render_3d, updated_at_ms: project.updated_at_ms + 1 });
+      return reply({ project, timeline });
+    }
+    if (url === '/api/plan-info' && method === 'POST') {
+      return reply(await config.planInfo(data));
+    }
+    if (url === path + '/provider-preview' && method === 'POST' && !data.approval) {
+      const routed = data.via === 'opencode';
+      return reply({
+        provider: routed ? 'opencode' : project.provider.active,
+        model: routed ? project.provider.opencode_model : project.provider.gemini_text_model,
+        requests: 1, source: 'quote-source', updated_at_ms: project.updated_at_ms, ...config.quote,
+      });
+    }
+    if ((url === path + '/make-local-preview' || url === path + '/provider-preview') && method === 'POST') {
+      config.previewRevision = revision;
+      if (config.writerError) return { ok: false, status: 409, text: async () => JSON.stringify({ error: config.writerError }) };
+      Object.assign(project, { prefer_local_3d: true, story_length: data.story_length, brief: data.brief, updated_at_ms: project.updated_at_ms + 1 });
+      return reply({ ok: true, project, timeline, master_mp4: '/tmp/exports/local-story.mp4', note: config.previewNote });
+    }
     if (url === path + '/plan' && method === 'POST') {
+      config.writingRequests = headers?.['x-crimson-writing-requests'];
       project.story_length = data.story_length;
       project.prefer_local_3d = data.prefer_local_3d;
       return reply({ ok: true, project, timeline });
@@ -191,7 +255,7 @@ test('storyboard durations save independently and round-trip through the offline
   el('#plan-form').requestSubmit();
   await app.flush();
   assert.deepEqual(app.last('/plan'), {
-    brief: 'A synthetic project', style: '', via: 'template', shot_count: 0, prefer_local_3d: false,
+    brief: 'A synthetic project', style: '', via: 'template', shot_count: 0, prefer_local_3d: false, creative_direction: '',
     story_length: { min_ms: 90125, target_ms: 180000, max_ms: 3600000 },
   });
   click('#btn-plan');
@@ -242,7 +306,7 @@ test('Cinemify reviews one saved-model suggestion and appends only the edited di
   await app.flush();
   assert.deepEqual(app.last('/plan'), {
     brief: original + '\n\nStart close.\nPull back.', style: 'Natural light', prefer_local_3d: true,
-    story_length: { min_ms: 0, target_ms: 90000, max_ms: 0 }, via: 'provider', shot_count: 0,
+    story_length: { min_ms: 0, target_ms: 90000, max_ms: 0 }, via: 'provider', shot_count: 0, creative_direction: '',
   });
 });
 
@@ -358,7 +422,7 @@ test('storyboard presets estimate provider requests and Auto clears the duration
   assert.equal(el('#duration-presets [aria-pressed=true]').textContent, 'Auto');
   change('#story-min', '1');
   change('#story-max', '1h');
-  for (const [ms, label, count] of [[90000, '1:30', 1], [180000, '3:00', 2], [300000, '5:00', 3], [1800000, '30:00', 15]]) {
+  for (const [ms, label, count] of [[90000, '1:30', 1], [120000, '2:00', 1], [180000, '3:00', 2], [300000, '5:00', 3], [1800000, '30:00', 15]]) {
     click('[data-ms="' + ms + '"]');
     assert.equal(el('#story-target').value, label);
     assert.equal(el('#story-min').value, '1');
@@ -429,7 +493,7 @@ test('manual storyboard counts keep the single-section allowance and scale to on
 });
 
 test('Web Studio persists Bloodshot product settings and disables constraints on other renderers', { skip }, async t => {
-  const app = await studio(t);
+  const app = await studio(t, p => Object.assign(p.shots[0], { kind: 'baku_3d', template: 'world' }));
   const { el, change, click } = app;
   const field = name => '#shot-form [name="bloodshot.' + name + '"]';
   assert.ok(el('#product-settings').hidden && el('#product-settings').disabled);
@@ -987,6 +1051,20 @@ test('Studio refetches model choices before a render can charge another provider
   assert.match(app.el('#shot-provider').textContent, /OpenCode Zen · veo-3.1/);
 });
 
+test('a second tab cannot turn an approved local render into a paid clip at the same provider', { skip }, async t => {
+  const app = await studio(t, project => {
+    project.prefer_local_3d = true;
+    Object.assign(project.shots[0], { kind: 'bloodshot_3d', template: 'product', render_override: 'local' });
+  });
+  Object.assign(app.project.shots[0], { kind: 'gemini_veo', template: '', render_override: 'keep', prompt: 'New footage' });
+  app.project.updated_at_ms++;
+  app.click('#btn-render-shot');
+  await app.flush();
+  assert.equal(app.last('/render'), undefined);
+  assert.match(app.el('#status-text').textContent, /another window/);
+  assert.match(app.el('#shot-provider').textContent, /Provider charges/);
+});
+
 const options = (view, id) => [...view.el(id).options].map(o => o.value);
 const select = (view, id, value) => {
   assert.ok(options(view, id).includes(value), 'Missing ' + id + ' choice ' + value);
@@ -1191,4 +1269,883 @@ test('invalid custom IDs stay out of inherited labels, stored kits and project s
   assert.equal(app.project.provider.zen_model, 'gpt-5.4-mini');
   assert.ok(!app.w.localStorage.getItem('crimson.kits.v1').includes(fake));
   assert.ok(!JSON.stringify(app.calls).includes(fake));
+});
+
+const board = p => {
+  p.creative_direction = 'A storm seen from inside the lighthouse.';
+  p.creative_bible = 'Cold light.';
+  Object.assign(p.shots[0], { kind: 'gemini_veo', prompt: 'The lamp turns.', direction: 'Stay low.' });
+  p.shots.push({ id: 'end', name: 'End', kind: 'baku_3d', template: 'world', duration_ms: 2000, prompt: 'The sea settles.' });
+};
+const suggested = () => ({
+  source: 'model', bible: 'Cold light, one warm lamp.', target: '', log: '', future: { keep: true },
+  shots: [
+    { id: 'intro', treatment: 'Low, close to the glass.', renderer: 'blender_3d', template: 'directed', world: 'tower',
+      reset_world: false, scene: { version: 1, seed: 7 }, bloodshot: null, limitation: 'No rain on the lens.', future: 1 },
+    { id: 'end', treatment: 'Pull back.', renderer: '', template: '', world: '', reset_world: false, scene: null, bloodshot: null, limitation: '' },
+  ],
+  worlds: [{ id: 'tower', renderer: 'blender_3d', scene: { version: 1 }, future: 2 }],
+});
+const posts = app => app.calls.filter(c => c.method !== 'GET').map(c => c.url.split('/').at(-1));
+
+test('Cinemify Storyboard reviews the whole board and applies only the edited, unskipped shots', { skip }, async t => {
+  const app = await studio(t, board);
+  const { click, el, change } = app;
+  app.config.storyboard = suggested;
+  click('#btn-direction');
+  await app.flush();
+  assert.ok(el('#dlg-direction').open);
+  assert.deepEqual(posts(app), [], 'Opening sends nothing');
+  assert.match(el('#direction-hint').textContent, /Google Gemini · example · One or more text requests, depending on board length\. Charges may apply\. No media/);
+  assert.equal(el('#direction-references').checked, false);
+  assert.match(el('#direction-references-label').textContent, /Google Gemini/);
+  change('#direction-form [name=creative_direction]', 'Inside the lighthouse, waiting.');
+  click('#direction-request');
+  click('#direction-request');
+  await app.flush();
+  const asked = {
+    updated_at_ms: 1, creative_direction: 'Inside the lighthouse, waiting.', creative_bible: 'Cold light.', prefer_local_3d: false,
+    render_3d: { samples: 0, long_edge: 0, fps: 0, quality: 'auto', review: 0 }, include_references: false, include_frames: false, shot_id: '', instruction: '',
+  };
+  assert.deepEqual(app.last('/cinemify-storyboard'), asked);
+  assert.deepEqual(posts(app), ['cinemify-storyboard']);
+  const row = '#review-shots [data-id=intro] ';
+  const text = el(row).textContent;
+  assert.match(text, /The lamp turns\./);
+  assert.match(text, /Your direction takes precedence: Stay low\./);
+  assert.match(text, /Limitation: No rain/);
+  assert.match(text, /Saved for when Prefer Local 3D is on.*charges may apply/);
+  change('#direction-bible', 'One warm lamp.');
+  change(row + 'textarea', 'Lower still.');
+  change(row + 'details textarea', '[1]');
+  click('#direction-apply');
+  assert.match(el('#direction-error').textContent, /“Intro” must be a JSON object/);
+  assert.deepEqual(posts(app), ['cinemify-storyboard']);
+  change(row + 'details textarea', '{"version":1,"seed":9}');
+  click('#review-shots [data-id=end] .review-head input');
+  // jsdom, like a browser, reports the checkbox change on its own.
+  assert.equal(el('#direction-apply').textContent, 'Apply to 1 shot');
+  el('#direction-form').requestSubmit();
+  assert.deepEqual(posts(app), ['cinemify-storyboard'], 'Enter does not apply a review');
+  click('#direction-apply');
+  await app.flush();
+  const proposal = suggested();
+  proposal.bible = 'One warm lamp.';
+  Object.assign(proposal.shots[0], { treatment: 'Lower still.', scene: { version: 1, seed: 9 }, manual: true });
+  assert.deepEqual(app.last('/direction'), { ...asked, proposal, skip: ['end'] });
+  assert.equal(el('#dlg-direction').open, false);
+  assert.equal(app.project.shots[0].prompt, 'The lamp turns.');
+});
+
+test('direction, local quality and shared worlds save without a provider or a text request', { skip }, async t => {
+  const app = await studio(t, p => {
+    board(p);
+    p.provider.active = 'openai';
+    p.worlds = [{ id: 'tower', renderer: 'blender_3d', scene: { version: 1 } }];
+  });
+  const { click, el, change } = app;
+  click('#btn-direction');
+  await app.flush();
+  assert.ok(el('#direction-request').disabled && !el('#direction-save').disabled);
+  assert.match(el('#direction-hint').textContent, /Connect OpenAI/);
+  assert.ok(el('#direction-custom').hidden);
+  click('#direction-form [name=prefer_local_3d]');
+  assert.match(el('#direction-local-help').textContent, /Shots without a local setup pause/);
+  change('#direction-form [name="render_3d.quality"]', 'custom');
+  change('#direction-form [name="render_3d.review"]', '2');
+  const samples = '#direction-form [name="render_3d.samples"]', edge = '#direction-form [name="render_3d.long_edge"]';
+  for (const [field, bad] of [[samples, '1025'], [samples, '1.5'], [edge, '63']]) {
+    change(field, bad);
+    el('#direction-form').requestSubmit();
+    assert.equal(el(field).getAttribute('aria-invalid'), 'true', bad);
+    assert.ok(el('#direction-quality').open);
+    change(field, '');
+  }
+  change(samples, '256');
+  change('#world-list textarea', '{');
+  click('#direction-save');
+  assert.match(el('#direction-error').textContent, /World “tower” is not valid JSON/);
+  assert.deepEqual(posts(app), []);
+  change('#world-list textarea', '{"version":1,"seed":4}');
+  click('#direction-save');
+  await app.flush();
+  assert.deepEqual(posts(app), ['direction']);
+  const sent = app.last('/direction');
+  assert.deepEqual(sent.render_3d, { samples: 256, long_edge: 0, fps: 0, quality: 'custom', review: 2 });
+  assert.equal(sent.prefer_local_3d, true);
+  assert.ok(!('proposal' in sent) && !('skip' in sent));
+  assert.deepEqual(app.project.worlds, [{ id: 'tower', renderer: 'blender_3d', scene: { version: 1, seed: 4 } }]);
+  assert.equal(app.project.render_3d.samples, 256, 'The world save keeps the new settings');
+  assert.equal(el('#dlg-direction').open, false);
+});
+
+test('a changed board or provider stops the paid storyboard request and keeps the edited vision', { skip }, async t => {
+  const app = await studio(t, board);
+  const { click, el, change } = app;
+  app.config.storyboard = suggested;
+  click('#btn-direction');
+  await app.flush();
+  change('#direction-form [name=creative_direction]', 'My edit');
+  Object.assign(app.project, { creative_bible: 'From the Mac app', updated_at_ms: 9 });
+  click('#direction-request');
+  await app.flush();
+  assert.match(el('#direction-error').textContent, /changed in another window/);
+  assert.equal(el('#direction-form [name=creative_direction]').value, 'My edit');
+  assert.equal(el('#direction-form [name=creative_bible]').value, 'From the Mac app');
+  app.project.provider.gemini_text_model = 'pricier';
+  click('#direction-request');
+  await app.flush();
+  assert.match(el('#direction-hint').textContent, /pricier/);
+  assert.deepEqual(posts(app), []);
+  click('#direction-request');
+  await app.flush();
+  assert.equal(app.last('/cinemify-storyboard').updated_at_ms, 9);
+
+  // A stale review must stay pinned to its own version, even on a second try.
+  app.project.updated_at_ms = 12;
+  for (let i = 0; i < 2; i++) {
+    click('#direction-apply');
+    await app.flush();
+    assert.equal(app.last('/direction').updated_at_ms, 9);
+    assert.match(el('#direction-error').textContent, /changed since this review/);
+    assert.ok(!el('#direction-review').hidden);
+  }
+  click('#direction-discard');
+  assert.ok(el('#direction-review').hidden && !el('#direction-request').disabled);
+  assert.equal(el('#direction-form [name=creative_direction]').value, 'My edit');
+  click('#direction-save');
+  await app.flush();
+  assert.equal(app.last('/direction').updated_at_ms, 12);
+  assert.equal(app.project.creative_direction, 'My edit');
+});
+
+test('stopping, late replies, provider errors and closing never change the board', { skip }, async t => {
+  const app = await studio(t, board);
+  const { click, el, change } = app;
+  let late;
+  app.config.storyboard = () => new Promise(resolve => { late = resolve; });
+  click('#btn-direction');
+  await app.flush();
+  click('#direction-request');
+  await app.flush();
+  assert.ok(el('#direction-setup').disabled && el('#direction-save').disabled && !el('#direction-stop').hidden);
+  assert.match(el('#direction-hint').textContent, /Charges may still apply/);
+  click('#direction-stop');
+  late(suggested());
+  await app.flush();
+  assert.ok(el('#direction-review').hidden && !el('#direction-setup').disabled);
+  app.config.storyboard = () => { throw Error('Quota reached'); };
+  click('#direction-request');
+  await app.flush();
+  assert.equal(el('#direction-error').textContent, 'Quota reached');
+  app.config.storyboard = () => ({ bible: 'Only this' });
+  click('#direction-request');
+  await app.flush();
+  assert.match(el('#direction-error').textContent, /no storyboard to review/);
+  app.config.storyboard = suggested;
+  click('#direction-request');
+  await app.flush();
+  const answers = [false, true];
+  app.w.confirm = () => answers.shift();
+  const escape = () => el('#dlg-direction').dispatchEvent(new app.w.Event('cancel', { cancelable: true }));
+  escape();
+  assert.ok(el('#dlg-direction').open && !el('#direction-review').hidden);
+  escape();
+  assert.equal(el('#dlg-direction').open, false);
+  assert.deepEqual(answers, []);
+  assert.ok(!posts(app).includes('direction'));
+  click('#btn-direction');
+  await app.flush();
+  assert.ok(el('#direction-review').hidden);
+  change('#direction-form [name=creative_direction]', ' ');
+  assert.ok(el('#direction-request').disabled);
+});
+
+test('one shot can be changed by request without touching the shared look', { skip }, async t => {
+  const app = await studio(t, board);
+  const { click, el, change } = app;
+  app.config.storyboard = () => {
+    const reply = suggested();
+    return { ...reply, bible: 'Cold light.', target: 'intro', shots: [reply.shots[0]] };
+  };
+  click('#btn-shot-direction');
+  await app.flush();
+  assert.ok(el('#direction-board').hidden && el('#direction-save').hidden && el('#direction-request').disabled);
+  el('#direction-form').requestSubmit();
+  change('#direction-instruction', 'Let the fog clear first');
+  click('#direction-references');
+  click('#direction-request');
+  await app.flush();
+  const { shot_id, instruction, include_references, creative_direction } = app.last('/cinemify-storyboard');
+  assert.deepEqual([shot_id, instruction, include_references], ['intro', 'Let the fog clear first', true]);
+  assert.equal(creative_direction, app.project.creative_direction);
+  assert.ok(el('#review-look').hidden);
+  const renderer = '#review-shots [data-id=intro] select';
+  change(renderer, 'bloodshot_3d', 'change');
+  assert.match(el('#review-shots [data-id=intro]').textContent, /made for Saved 3D scene and will not be used/);
+  const apply = '#review-shots [data-id=intro] .review-head input';
+  click(apply);
+  assert.ok(el('#direction-apply').disabled, 'Nothing is left to apply');
+  click(apply);
+  click('#direction-apply');
+  await app.flush();
+  const sent = app.last('/direction');
+  assert.equal(sent.shot_id, 'intro');
+  const { renderer: engine, template, scene, bloodshot, world } = sent.proposal.shots[0];
+  assert.deepEqual([engine, template, scene, bloodshot, world], ['bloodshot_3d', 'product_turntable', null, { shape: 'monolith', orbit: 54, light: 100, roughness: 22, samples: 8 }, '']);
+  assert.deepEqual(posts(app), ['cinemify-storyboard', 'direction']);
+});
+
+test('shot direction, scene JSON and Bloodshot designs save by hand, and a broken scene stays a draft', { skip }, async t => {
+  const app = await studio(t, p => {
+    p.prefer_local_3d = true;
+    Object.assign(p.shots[0], { kind: 'gemini_veo', independent: true, reset_world: false, scene: { version: 1 }, local_issue: 'Needs a character rig.',
+      bloodshot: { orbit: 10, design: { parts: [1] } } });
+  });
+  const { click, el, change, w } = app;
+  const field = name => '#shot-form [name="' + name + '"]';
+  assert.ok(el(field('independent')).checked && !el(field('reset_world')).checked);
+  assert.deepEqual(JSON.parse(el(field('scene')).value), { version: 1 });
+  assert.match(el('#shot-local-issue').textContent, /character rig/);
+  assert.match(el('#shot-local-issue').textContent, /needs a local setup/);
+  assert.match(el('#shot-method').textContent, /Local 3D/);
+  assert.match(el('#btn-shot-direction').textContent, /Build scene/);
+  assert.ok(el('#btn-render-shot').hidden);
+  assert.ok(el('#convert-methods [data-to="video"]'));
+  assert.equal(el('#shot-local-issue').closest('details'), null, 'The reason stays visible');
+  assert.ok(el('#shot-provider').hidden, 'No charge applies while the shot waits for local 3D');
+  change(field('render_override'), 'keep');
+  assert.match(el('#shot-local-note').textContent, /charges may apply even with Prefer Local 3D on/);
+  assert.ok(!el('#shot-provider').hidden);
+  change(field('direction'), 'Hold the lamp.');
+  click(field('reset_world'));
+  change(field('scene'), '{"version":');
+  assert.match(el('#scene-error').textContent, /not valid JSON/);
+  w.dispatchEvent(new w.KeyboardEvent('keydown', { key: 's', metaKey: true, cancelable: true }));
+  await app.flush();
+  assert.deepEqual(posts(app), []);
+  assert.match(el('#status-text').textContent, /Scene JSON for “Intro” is not valid JSON/);
+  assert.equal(el(field('scene')).value, '{"version":');
+  assert.equal(el(field('direction')).value, 'Hold the lamp.');
+  change(field('scene'), '');
+  click(field('reset_world'));
+  el('#shot-form').requestSubmit();
+  await app.flush();
+  const shot = app.last('/shots/intro');
+  assert.deepEqual([shot.scene, shot.independent, shot.reset_world, shot.render_override, shot.direction], [null, true, false, 'keep', 'Hold the lamp.'], 'Studio products cannot replay shared worlds');
+  assert.equal(shot.kind, 'gemini_veo');
+  assert.ok(el('#studio-method').hidden);
+});
+
+test('editing Bloodshot optics preserves an existing design and Baku still offers directed scenes', { skip }, async t => {
+  const shotApp = await studio(t, p => Object.assign(p.shots[0], {
+    kind: 'bloodshot_3d', template: 'product_turntable', bloodshot: { orbit: 10, design: { parts: [1] } },
+  }));
+  assert.equal(shotApp.el('#btn-optics').hidden, false);
+  shotApp.click('#btn-optics');
+  await shotApp.flush();
+  const camera = shotApp.el('#optics-form');
+  assert.equal(shotApp.el('#optics-focus-label').textContent, 'Focus offset (cm)');
+  assert.equal(camera.elements.focus.min, '-15');
+  assert.equal(camera.elements.lens.max, '180');
+  assert.equal(camera.elements.exposure.min, '-4');
+  shotApp.change('#optics-form [name=focus]', '-2.5');
+  shotApp.click('#optics-apply');
+  await shotApp.flush();
+  assert.equal(shotApp.last('/optics').focus, '-2.5');
+  shotApp.change('#shot-form [name="bloodshot.orbit"]', '40');
+  shotApp.el('#shot-form').requestSubmit();
+  await shotApp.flush();
+  const shot = shotApp.last('/shots/intro');
+  assert.deepEqual([shot.bloodshot.orbit, shot.bloodshot.design], [40, { parts: [1] }]);
+  const { el } = await studio(t, p => Object.assign(p.shots[0], { kind: 'baku_3d', template: 'world' }));
+  const field = name => '#shot-form [name="' + name + '"]';
+  assert.ok([...el(field('template')).options].some(o => o.value === 'directed'));
+});
+
+test('a Bloodshot review edits its own settings, and follows the scene to another renderer only when rewritten', { skip }, async t => {
+  const app = await studio(t, board);
+  const { click, el, change } = app;
+  app.config.storyboard = () => ({ bible: '', worlds: [], shots: [{ id: 'intro', treatment: 'Metal', renderer: 'bloodshot_3d',
+    template: 'product_turntable', world: '', reset_world: false, scene: null, bloodshot: { orbit: 20, design: { a: 1 } }, limitation: '' }] });
+  const review = async () => {
+    click('#btn-direction');
+    await app.flush();
+    click('#direction-request');
+    await app.flush();
+    assert.deepEqual(JSON.parse(el('#review-shots fieldset details textarea').value), { orbit: 20, design: { a: 1 } });
+  };
+  const apply = async () => {
+    click('#direction-apply');
+    await app.flush();
+    const { renderer, template, scene, bloodshot } = app.last('/direction').proposal.shots[0];
+    return { renderer, template, scene, bloodshot };
+  };
+  await review();
+  change('#review-shots fieldset details textarea', '{"orbit":30}');
+  assert.deepEqual(await apply(), { renderer: 'bloodshot_3d', template: 'product_turntable', scene: null, bloodshot: { orbit: 30 } });
+  await review();
+  change('#review-shots select', 'baku_3d', 'change');
+  change('#review-shots fieldset details textarea', '{"version":1}');
+  assert.deepEqual(await apply(), { renderer: 'baku_3d', template: 'directed', scene: { version: 1 }, bloodshot: null });
+});
+
+test('AI Plan sends an edited creative direction with the plan', { skip }, async t => {
+  const app = await studio(t, p => { p.brief = 'A film'; p.creative_direction = 'Quiet.'; });
+  app.click('#btn-plan');
+  assert.equal(app.el('#plan-form [name=creative_direction]').value, 'Quiet.');
+  app.change('#plan-form [name=creative_direction]', 'Quiet, then loud.');
+  app.click('#plan-shots');
+  await app.flush();
+  assert.equal(app.last('/plan').creative_direction, 'Quiet, then loud.');
+});
+
+test('visual review is one-shot consent and never added to board requests or media generation', { skip }, async t => {
+  const app = await studio(t, p => {
+    board(p);
+    p.shots[0].video_path = '/project/renders/lamp.mp4';
+  });
+  const { click, el } = app;
+  app.config.storyboard = () => {
+    const reply = suggested();
+    return { ...reply, target: 'intro', shots: [reply.shots[0]] };
+  };
+  click('#btn-shot-direction');
+  await app.flush();
+  assert.ok(!el('#direction-take').hidden && !el('#direction-frames').checked);
+  click('#direction-frames');
+  assert.equal(el('#direction-request').textContent, 'Review this take');
+  click('#direction-request');
+  await app.flush();
+  const body = app.last('/cinemify-storyboard');
+  assert.equal(body.shot_id, 'intro');
+  assert.equal(body.include_frames, true);
+  assert.equal(body.include_references, false);
+  assert.ok(!el('#direction-frames').checked);
+  assert.equal(JSON.stringify(body).includes('/project/renders'), false);
+});
+
+test('a shot waiting for a local setup can request it without having to retype its brief', { skip }, async t => {
+  const app = await studio(t, p => { board(p); p.prefer_local_3d = true; });
+  app.click('#btn-shot-direction');
+  await app.flush();
+  assert.ok(app.el('#direction-take').hidden);
+  assert.equal(app.el('#direction-request').textContent, 'Suggest local setup');
+  assert.ok(!app.el('#direction-request').disabled);
+});
+
+test('a GLB with embedded surfaces opens Materials even without a scene palette', { skip }, async t => {
+  const app = await studio(t, p => {
+    board(p);
+    p.props = [{ id: 'rail' }];
+    Object.assign(p.shots[0], { kind: 'baku_3d', template: 'directed', scene: { version: 1, camera: {},
+      objects: [{ type: 'model', id: 'rail', asset: 'rail' }] } });
+  });
+  const { click, el, change } = app;
+  assert.ok(!el('#btn-materials').hidden);
+  click('#btn-materials');
+  await app.flush();
+  assert.equal(el('#materials-form [name=surface]').selectedOptions[0].textContent, 'Ash · rail · slot 0');
+  assert.match(el('#material-hint').textContent, /replaces this finish/);
+  change('#materials-form [name=texture]', 'scan:jute', 'change');
+  click('#materials-apply');
+  await app.flush();
+  const patch = app.last('/materials').entries[0];
+  assert.equal(patch.texture, 'scan:jute');
+  assert.equal(patch.slot, 0);
+  assert.equal(patch.model, 'rail');
+});
+
+test('local materials keep edits across selections and protect the next angle without a writing call', { skip }, async t => {
+  const app = await studio(t, p => {
+    board(p);
+    for (const shot of p.shots) Object.assign(shot, { kind: 'baku_3d', template: 'directed', world: 'hall' });
+    p.surfaces = [{ id: 'wool', color: 'mapped.jpg' }, { id: 'ridge', normal: 'detail.png' }];
+  });
+  const { click, el, change } = app;
+  assert.ok(!el('#btn-materials').hidden);
+  click('#btn-materials');
+  await app.flush();
+  assert.ok(el('#dlg-materials').open);
+  assert.ok(el('#material-map').hidden);
+  assert.deepEqual(Array.from(el('#materials-form [name=surface]').options, o => o.textContent),
+    ['wall · hall, stairwell', 'flat paint']);
+  const rock = '#material-samples button[value=dark_rock]';
+  assert.equal(el(rock + ' img').getAttribute('src'), '/surfaces/dark_rock.png');
+  click(rock);
+  assert.equal(el(rock).getAttribute('aria-pressed'), 'true');
+  assert.equal(el('#materials-form [name=texture]').value, 'dark_rock');
+  assert.ok(!el('#material-tint-match').hidden && el('#materials-form [name=match_color]').checked);
+  change('#materials-form [name=texture]', 'wool', 'change');
+  assert.equal(el(rock).getAttribute('aria-pressed'), 'false');
+  assert.ok(el('#material-tint-match').hidden && !el('#materials-form [name=match_color]').checked);
+  assert.ok(!el('#material-map').hidden);
+  change('#materials-form [name=scale]', '1.75');
+  change('#materials-form [name=roughness]', '0.27');
+  change('#materials-form [name=surface]', '1', 'change');
+  assert.ok(el('#material-roughness').hidden);
+  assert.ok(!el('#materials-form [name=texture]').querySelector('[value=ridge]'));
+  assert.equal(el('#materials-form [name=texture]').value, 'scan:jute');
+  assert.equal(el('#material-samples [aria-pressed=true]').title, 'Woven jute');
+  assert.equal(el('#material-samples [aria-pressed=true] img').getAttribute('src'), '/surfaces/scan-jute.png');
+  assert.equal(el('#materials-form [name=texture]').selectedOptions[0].textContent, 'Woven jute');
+  assert.equal(el('#map-scale-unit').textContent, 'Tile width (m)');
+  click('#materials-form [name=match_color]');
+  change('#materials-form [name=scale]', '0.42');
+  change('#materials-form [name=color]', '#224466');
+  change('#materials-form [name=surface]', '0', 'change');
+  assert.equal(el('#materials-form [name=scale]').value, '1.75');
+  click('#materials-form [name=only_here]');
+  click('#materials-apply');
+  await app.flush();
+  const body = app.last('/materials');
+  assert.equal(body.only_here, true);
+  assert.equal(body.entries[0].texture, 'wool');
+  assert.equal(body.entries[0].roughness, '0.27');
+  assert.equal(body.entries[1].color, '#224466');
+  assert.equal(body.entries[0].match_color, false);
+  assert.equal(body.entries[1].match_color, true);
+  assert.equal(body.entries[1].scale, '0.42');
+  assert.equal(el('#map-scale-unit').textContent, 'Repeats');
+  assert.ok(!el('#dlg-materials').open);
+});
+
+test('the lens panel reads the inherited camera and preserves fractional f-stops without a planner call', { skip }, async t => {
+  const app = await studio(t, p => {
+    board(p);
+    Object.assign(p.shots[0], { kind: 'blender_3d', template: 'directed', world: 'hall', scene: { camera: { roll: 0.25 } } });
+    Object.assign(p.shots[1], { kind: 'blender_3d', template: 'directed', world: 'hall' });
+  });
+  const { click, el, change } = app;
+  assert.ok(!el('#btn-optics').hidden);
+  click('#btn-optics');
+  await app.flush();
+  const form = el('#optics-form');
+  assert.ok(el('#dlg-optics').open);
+  assert.equal(form.elements.lens.value, '48');
+  assert.match(el('#optics-context').textContent, /Later keyframes/);
+  assert.equal(el('#optics-scope').hidden, false);
+  assert.equal(form.elements.only_here.checked, false);
+  click('#optics-form [name=only_here]');
+  change('#optics-form [name=aperture]', '1.8');
+  change('#optics-form [name=exposure]', '-0.33');
+  click('#optics-apply');
+  await app.flush();
+  const changeSet = app.last('/optics');
+  assert.equal(changeSet.only_here, true);
+  assert.deepEqual([changeSet.source, changeSet.lens, changeSet.aperture, changeSet.focus, changeSet.exposure],
+    ['camera-from-hall', '48', '1.8', '2.85', '-0.33']);
+  assert.ok(!el('#dlg-optics').open);
+});
+
+test('a fitted model keeps automatic framing until a focal length is entered', { skip }, async t => {
+  const app = await studio(t, p => {
+    board(p);
+    Object.assign(p.shots[0], { kind: 'baku_3d', template: 'directed', scene: { camera: { subject: 'vase', fit: .7 } } });
+  });
+  const { click, el, change } = app;
+  click('#btn-optics');
+  await app.flush();
+  const lens = el('#optics-form [name=lens]');
+  assert.equal(lens.placeholder, 'Fit subject');
+  assert.equal(lens.required, false);
+  assert.equal(lens.value, '');
+  change('#optics-form [name=aperture]', '4');
+  click('#optics-apply');
+  await app.flush();
+  assert.equal(app.last('/optics').lens, '');
+  click('#btn-optics');
+  await app.flush();
+  change('#optics-form [name=lens]', '82.5');
+  click('#optics-apply');
+  await app.flush();
+  assert.equal(app.last('/optics').lens, '82.5');
+});
+
+test('a stale shot form cannot replace an applied local setup with its old paid method', { skip }, async t => {
+  const app = await studio(t, p => { p.shots[0].kind = 'gemini_veo'; });
+  app.config.enforceVersions = true;
+  const field = '#shot-form [name=name]';
+  app.change(field, 'The moth');
+  Object.assign(app.project.shots[0], { kind: 'blender_3d', template: 'directed', world: 'garden', scene: { camera: { lens: 50 } } });
+  app.project.updated_at_ms++;
+  app.click('#shot-form [type=submit]');
+  await app.flush();
+  assert.match(app.el('#status-text').textContent, /another window/);
+  assert.equal(app.el(field).value, 'The moth');
+  assert.equal(app.el('#shot-form [name=kind]').value, 'blender_3d');
+  app.click('#shot-form [type=submit]');
+  await app.flush();
+  assert.equal(app.project.shots[0].kind, 'blender_3d');
+  assert.equal(app.project.shots[0].name, 'The moth');
+  assert.equal(app.project.shots[0].scene.camera.lens, 50);
+  assert.equal(app.project.shots[0].world, 'garden');
+});
+
+test('a single-shot review can preserve the next visit and never leaks that choice into a new review', { skip }, async t => {
+  const app = await studio(t, p => {
+    board(p);
+    for (const shot of p.shots) Object.assign(shot, { kind: 'blender_3d', template: 'directed', world: 'tower' });
+  });
+  app.config.storyboard = () => {
+    const result = suggested();
+    return { ...result, bible: 'Cold light.', target: 'intro', shots: [result.shots[0]], worlds: [] };
+  };
+  const { click, change, el } = app;
+  click('#btn-shot-direction');
+  await app.flush();
+  change('#direction-instruction', 'Frame the windows tighter.');
+  click('#direction-request');
+  await app.flush();
+  assert.ok(!el('#review-scope').hidden);
+  click('#review-only-here');
+  click('#direction-apply');
+  await app.flush();
+  assert.equal(app.last('/direction').proposal.only_here, true);
+  app.config.storyboard = suggested;
+  click('#btn-direction');
+  await app.flush();
+  click('#direction-request');
+  await app.flush();
+  assert.ok(el('#review-scope').hidden);
+  assert.equal(el('#review-only-here').checked, false);
+});
+
+test('Cinemify shows the billed pass count and includes hand edits only for one review', { skip }, async t => {
+  const app = await studio(t, board);
+  const { click, el } = app;
+  app.config.scope = { automatic: 0, manual: 2, requests: 1, with_manual: 1 };
+  app.config.storyboard = body => ({ ...suggested(), include_manual: body.include_manual });
+  click('#btn-direction');
+  await app.flush();
+  assert.match(el('#direction-hint').textContent, /Bible only · 1 writing request/);
+  assert.equal(el('#direction-manual').checked, false);
+  assert.equal(el('#direction-manual-row').hidden, false);
+  click('#direction-manual');
+  assert.match(el('#direction-hint').textContent, /2 shots · 1 writing request/);
+  click('#direction-request');
+  await app.flush();
+  assert.equal(app.last('/cinemify-storyboard').include_manual, true);
+  assert.equal(el('#direction-review').hidden, false);
+  click('#direction-discard');
+  assert.equal(el('#direction-manual').checked, false);
+  assert.match(el('#direction-hint').textContent, /Bible only/);
+  click('#direction-save');
+  await app.flush();
+  assert.equal(app.last('/direction').include_manual, undefined);
+});
+
+test('Convert shot saves edits first, restores the choice of website and offers a local build without a media call', { skip }, async t => {
+  const app = await studio(t, p => Object.assign(p.shots[0], { kind: 'website', prompt: 'https://work.example', video_path: 'renders/site.mp4' }));
+  const { el, change, click } = app;
+  assert.ok(el('#studio-method').hidden);
+  change('#shot-form [name=headline]', 'The foundry at dawn');
+  click('#btn-convert');
+  assert.equal(el('#btn-convert').getAttribute('aria-expanded'), 'true');
+  assert.equal(el('#convert-methods').querySelector('[data-to=website], [data-to=media]'), null);
+  click('#convert-methods [data-to=local]');
+  await app.flush();
+  assert.equal(app.last('/convert').to, 'local');
+  assert.equal(el('#btn-convert').getAttribute('aria-expanded'), 'false');
+  assert.ok(el('#convert-methods [data-to=website]'));
+  assert.equal(el('#shot-form [name=prompt]').value, 'The foundry at dawn');
+  assert.match(el('#btn-shot-direction').textContent, /Build scene/);
+  assert.ok(el('#btn-render-shot').hidden);
+  assert.equal(app.last('/cinemify-storyboard'), undefined);
+  assert.equal(app.last('/render'), undefined);
+});
+
+test('link usage is an optional choice and resets for a different website', { skip }, async t => {
+  const app = await studio(t);
+  const { el, change, click } = app;
+  click('#btn-plan');
+  assert.ok(el('#site-mode').hidden);
+  change('#plan-form [name=brief]', 'An ad for a.example');
+  assert.ok(!el('#site-mode').hidden);
+  assert.equal(el('#plan-form [name=site_use]').value, '');
+  change('#plan-form [name=site_use]', 'show');
+  change('#plan-form [name=brief]', 'An ad for a.example at noon');
+  assert.equal(el('#plan-form [name=site_use]').value, 'show');
+  change('#plan-form [name=brief]', 'An ad for b.example');
+  assert.equal(el('#plan-form [name=site_use]').value, '');
+  change('#plan-form [name=site_use]', 'story');
+  change('#plan-form [name=via]', 'template');
+  el('#plan-form').requestSubmit();
+  await app.flush();
+  assert.equal(app.last('/plan').site_use, 'story');
+});
+
+test('Local 3D defaults to a whole-film preview endpoint that cannot use provider jobs', { skip }, async t => {
+  const app = await studio(t, p => { p.prefer_local_3d = true; });
+  assert.ok(app.el('#preview-quality').checked);
+  assert.equal(app.el('#btn-render-all').textContent, 'Preview film');
+  app.click('#btn-render-all');
+  await app.flush();
+  assert.deepEqual(app.last('/preview-film'), {});
+  assert.equal(app.last('/render-all'), undefined);
+  assert.equal(app.last('/estimate'), undefined);
+  assert.match(app.el('#viewer-caption').textContent, /local-preview.mp4/);
+  app.click('#preview-quality');
+  assert.equal(app.el('#btn-render-all').textContent, 'Render All');
+});
+
+test('planning a two-minute local scene list quotes four provider requests and counts extra shots', { skip }, async t => {
+  const app = await studio(t, p => { p.brief = 'The watchmaker'; });
+  const { click, el, change } = app;
+  click('#btn-plan');
+  click('[name=prefer_local_3d]');
+  assert.equal(el('#plan-form').querySelector('[value=device]'), null);
+  assert.equal(el('#plan-shots').textContent, 'Board only');
+  assert.ok(!el('#plan-preview').hidden);
+  click('[data-ms="120000"]');
+  assert.match(el('#plan-hint').textContent, /4 text requests. Writing may cost money/);
+  change('[name=shot_count]', '33');
+  assert.match(el('#plan-hint').textContent, /5 text requests/);
+  change('#plan-form [name=via]', 'template');
+  assert.doesNotMatch(el('#plan-hint').textContent, /charges/);
+  assert.ok(el('#plan-preview').hidden);
+  change('#plan-form [name=via]', 'provider');
+  el('#plan-form').requestSubmit();
+  await app.flush();
+  assert.ok(el('#dlg-plan').open);
+  assert.ok(app.calls.every(c => c.method === 'GET'));
+  click('#plan-shots');
+  await app.flush();
+  assert.equal(app.config.writingRequests, '5');
+  assert.equal(app.last('/plan').shot_count, 33);
+  assert.equal(app.last('/make-local-preview'), undefined);
+  assert.equal(app.last('/provider-preview'), undefined);
+});
+
+async function enableDeviceWriter(app) {
+  app.config.deviceWriter = true;
+  app.click('#btn-doctor');
+  await app.flush();
+}
+
+test('a spoken brief turns into a local preview with no requests to a paid planner', { skip }, async t => {
+  const app = await studio(t);
+  await enableDeviceWriter(app);
+  const { click, el, change } = app;
+  click('#btn-plan');
+  assert.equal(el('#plan-form').querySelector('[value=device]'), null);
+  click('[name=prefer_local_3d]');
+  assert.equal(el('#plan-form [name=via]').value, 'provider');
+  assert.match(el('#local-3d-help').textContent, /On this Mac/);
+  change('#plan-form [name=via]', 'device');
+  assert.ok(el('#cinemify').hidden && el('#cinemify-request').disabled);
+  assert.ok(el('#plan-preview').hidden && el('#plan-preview').disabled);
+  assert.ok(!el('#plan-score').hidden && el('#plan-score-input').checked);
+  assert.equal(el('#plan-shots').textContent, 'Make local preview');
+  assert.ok(el('#plan-shots').disabled);
+  const brief = 'Make a two minute brand film for watches.example';
+  let noticed;
+  const parsed = new Promise(resolve => { noticed = resolve; });
+  app.config.planInfo = data => {
+    noticed(data);
+    return { story_length: { target_ms: 120000 } };
+  };
+  change('#plan-form [name=brief]', brief);
+  assert.ok(el('#plan-shots').disabled);
+  assert.deepEqual(await parsed, { brief });
+  await app.flush();
+  assert.equal(el('#story-target').value, '2:00');
+  assert.equal(el('#duration-presets [aria-pressed=true]').textContent, '2:00');
+  assert.equal(app.project.story_length, undefined);
+  change('#plan-form [name=site_use]', 'show');
+  assert.ok(el('#plan-shots').disabled);
+  assert.match(el('#plan-hint').textContent, /Tell the story/);
+  el('#plan-form').requestSubmit();
+  assert.ok(el('#dlg-plan').open);
+  change('#plan-form [name=site_use]', 'story');
+  click('#plan-score-input');
+  click('#cinemify-request');
+  click('#plan-shots');
+  await app.flush();
+  assert.deepEqual(app.calls.filter(c => c.method !== 'GET').map(c => c.url),
+    ['/api/plan-info', '/api/projects/sample/make-local-preview']);
+  const body = app.last('/make-local-preview');
+  assert.equal(body.via, 'device');
+  assert.equal(body.prefer_local_3d, true);
+  assert.equal(body.brief, brief);
+  assert.equal(body.site_use, 'story');
+  assert.ok(body.silent);
+  assert.equal(body.story_length.target_ms, 120000);
+  assert.equal(app.config.previewRevision, '1');
+  assert.match(el('#viewer-caption').textContent, /local-story.mp4/);
+  assert.equal(el('#btn-render-all').textContent, 'Preview film');
+});
+
+test('manual duration wins even if a spoken duration arrives later', { skip }, async t => {
+  const app = await studio(t);
+  const { click, el, change } = app;
+  let begin, complete;
+  const called = new Promise(resolve => { begin = resolve; });
+  app.config.planInfo = () => new Promise(resolve => { complete = resolve; begin(); });
+  click('#btn-plan');
+  change('#plan-form [name=brief]', 'A two minute video');
+  await called;
+  click('[data-ms="90000"]');
+  assert.ok(!el('#plan-shots').disabled);
+  complete({ story_length: { target_ms: 120000 } });
+  await app.flush();
+  assert.equal(el('#story-target').value, '1:30');
+  change('#plan-form [name=brief]', 'A three minute video');
+  assert.ok(!el('#plan-shots').disabled);
+  change('#plan-form [name=via]', 'template');
+  click('#plan-shots');
+  await app.flush();
+  assert.equal(app.last('/plan').story_length.target_ms, 90000);
+  assert.equal(app.calls.filter(c => c.url === '/api/plan-info').length, 1);
+});
+
+test('device writer errors preserve the draft and local route, with imported audio left alone', { skip }, async t => {
+  const app = await studio(t, p => {
+    p.prefer_local_3d = true;
+    p.audio_clips = [{ path: 'assets/voice.wav', track: 'voice', duration_ms: 5000 }];
+  });
+  await enableDeviceWriter(app);
+  const { click, el, change } = app;
+  click('#btn-plan');
+  change('#plan-form [name=brief]', 'A gull takes off');
+  change('#plan-form [name=via]', 'device');
+  assert.ok(el('#plan-score').hidden);
+  app.config.writerError = 'Apple Intelligence is unavailable on this Mac.';
+  click('#plan-shots');
+  await app.flush();
+  assert.ok(el('#dlg-plan').open);
+  assert.equal(el('#plan-error').textContent, app.config.writerError);
+  assert.equal(el('#plan-form [name=brief]').value, 'A gull takes off');
+  assert.equal(el('#plan-form [name=via]').value, 'device');
+  assert.equal(app.last('/plan'), undefined);
+  assert.equal(app.last('/cinemify'), undefined);
+  change('#plan-form [name=via]', 'provider');
+  assert.ok(!el('#cinemify').hidden && !el('[name=prefer_local_3d]').disabled);
+  assert.equal(el('#plan-shots').textContent, 'Board only');
+});
+
+test('device limits are visible before writing, a missing optional score leaves a playable preview', { skip }, async t => {
+  const app = await studio(t, p => {
+    p.prefer_local_3d = true;
+    p.brief = 'Fold a paper swan';
+    p.audio_clips = [{ path: 'assets/draft.wav', track: 'music', duration_ms: 5000, local_draft: 'v1' }];
+  });
+  await enableDeviceWriter(app);
+  const { click, el, change } = app;
+  click('#btn-plan');
+  change('#plan-form [name=via]', 'device');
+  assert.ok(!el('#plan-score').hidden);
+  assert.ok(el('[data-ms="180000"]').disabled);
+  change('#story-target', '2:01');
+  assert.ok(el('#plan-shots').disabled);
+  assert.match(el('#plan-hint').textContent, /2:00 and 24 shots/);
+  click('[data-ms="120000"]');
+  change('[name=shot_count]', '12');
+  assert.ok(el('#plan-shots').disabled);
+  assert.match(el('#plan-hint').textContent, /2 to 8 seconds/);
+  change('[name=shot_count]', '24');
+  assert.ok(!el('#plan-shots').disabled);
+  app.config.previewNote = 'No draft sound. Sound engine missing.';
+  click('#plan-shots');
+  await app.flush();
+  assert.equal(app.last('/make-local-preview').silent, false);
+  assert.match(el('#status-text').textContent, /No draft sound/);
+  assert.match(el('#viewer-caption').textContent, /local-story.mp4/);
+});
+
+test('a pending inspector edit cannot silently replace a newer film with a local plan', { skip }, async t => {
+  const app = await studio(t, p => { p.prefer_local_3d = true; p.brief = 'Make a film about rain'; });
+  await enableDeviceWriter(app);
+  const { click, el, change } = app;
+  change('[name="format.aspect"]', '9:16');
+  click('#btn-plan');
+  change('#plan-form [name=via]', 'device');
+  app.project.updated_at_ms += 1;
+  click('#plan-shots');
+  await app.flush();
+  assert.equal(app.last('/make-local-preview'), undefined);
+  assert.ok(app.calls.every(c => c.method === 'GET'));
+  assert.match(el('#status-text').textContent, /changed in another window/);
+  assert.equal(el('[name="format.aspect"]').value, '9:16');
+});
+
+test('local 3D preview confirms the exact text writer and count, with no paid media actions', { skip }, async t => {
+  const app = await studio(t, p => { p.prefer_local_3d = true; p.brief = 'A letter from a.example'; });
+  const { click, el, change, w } = app;
+  const decisions = [];
+  w.confirm = message => { decisions.push(message); return decisions.length > 1; };
+  app.config.quote = { requests: 4 };
+  click('#btn-plan');
+  click('[data-ms="120000"]');
+  change('#plan-form [name=site_use]', 'story');
+  change('#plan-form [name=creative_direction]', 'Warm paper and black ink');
+  assert.equal(el('#plan-preview').textContent, 'Preview in local 3D');
+  click('#plan-preview');
+  await app.flush();
+  assert.equal(decisions.length, 1);
+  assert.match(decisions[0], /Google Gemini · example/);
+  assert.match(decisions[0], /Up to 4 text requests/);
+  assert.match(decisions[0], /No paid video, images or audio/);
+  assert.ok(el('#dlg-plan').open);
+  assert.equal(app.last('/provider-preview').approval, undefined);
+  assert.equal(app.project.updated_at_ms, 1);
+  assert.equal(el('#plan-form [name=brief]').value, 'A letter from a.example');
+  click('#plan-score-input');
+  click('#plan-preview');
+  await app.flush();
+  const posts = app.calls.filter(c => c.method === 'POST');
+  assert.equal(posts.length, 3);
+  assert.ok(posts.every(c => c.url.endsWith('/provider-preview')));
+  const { approval, ...approved } = posts[2].data;
+  assert.deepEqual(approved, posts[1].data);
+  assert.deepEqual(approval, { provider: 'gemini', model: 'example', requests: 4, updated_at_ms: 1, source: 'quote-source' });
+  assert.ok(approved.prefer_local_3d && approved.silent);
+  assert.equal(approved.site_use, 'story');
+  assert.equal(approved.creative_direction, 'Warm paper and black ink');
+  assert.equal(approved.story_length.target_ms, 120000);
+  assert.equal(app.config.previewRevision, '1');
+  assert.match(el('#viewer-caption').textContent, /local-story.mp4/);
+});
+
+test('a changed model route or request count cannot silently authorize a local preview', { skip }, async t => {
+  const app = await studio(t, p => { p.prefer_local_3d = true; p.brief = 'A moonrise'; });
+  let approvals = 0;
+  app.w.confirm = () => { approvals += 1; return true; };
+  app.click('#btn-plan');
+  for (const quote of [{ provider: 'openai' }, { requests: 2 }, { updated_at_ms: 2 }, { source: '' }]) {
+    app.config.quote = quote;
+    app.click('#plan-preview');
+    await app.flush();
+    assert.equal(approvals, 0);
+    assert.ok(app.el('#dlg-plan').open);
+    assert.match(app.el('#plan-error').textContent, /estimate changed/);
+  }
+  assert.ok(app.calls.filter(c => c.method === 'POST').every(c => c.url.endsWith('/provider-preview') && !c.data.approval));
+});
+
+test('missing text provider and failed local setup never fall back to a different route', { skip }, async t => {
+  const app = await studio(t, p => { p.prefer_local_3d = true; p.brief = 'A scroll'; p.provider.active = 'openai'; });
+  const { click, el, change, w } = app;
+  app.config.tools.opencode = { available: true };
+  click('#btn-doctor');
+  await app.flush();
+  click('#btn-plan');
+  assert.ok(el('#plan-preview').disabled);
+  assert.match(el('#plan-hint').textContent, /Connect OpenAI/);
+  click('#plan-preview');
+  assert.ok(app.calls.every(c => c.method === 'GET'));
+  change('#plan-form [name=via]', 'opencode');
+  assert.ok(!el('#plan-preview').disabled);
+  let approval;
+  w.confirm = message => { approval = message; return true; };
+  app.config.writerError = 'Shot 2 needs a local setup. No media was ordered.';
+  click('#plan-preview');
+  await app.flush();
+  assert.match(approval, /OpenCode CLI · example\/demo/);
+  assert.ok(el('#dlg-plan').open);
+  assert.equal(el('#plan-form [name=via]').value, 'opencode');
+  assert.equal(el('#plan-error').textContent, app.config.writerError);
+  assert.equal(app.last('/provider-preview').approval.provider, 'opencode');
+  assert.equal(app.last('/provider-preview').via, 'opencode');
+  assert.ok(app.calls.filter(c => c.method === 'POST').every(c => c.url.endsWith('/provider-preview')));
 });

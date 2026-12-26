@@ -1,0 +1,200 @@
+namespace dxd_crimson
+
+priv fn cup_sequence() -> Project {
+    let set = std.json.Value.parse(r#"{"version":1,"camera":{"position":[0,-6,2],"target":[0,0,1],"lens":46},"objects":[]}"#) ?? .Null
+    let place = std.json.Value.parse(r#"{"objects":[{"id":"cup","type":"box","size":[1,1,1],"keys":[{"t":1,"position":[1,0,0]}]}]}"#) ?? .Null
+    let lift = std.json.Value.parse(r#"{"objects":[{"id":"cup","keys":[{"t":1,"position":[1,0,2]}]}]}"#) ?? .Null
+    let tip = std.json.Value.parse(r#"{"objects":[{"id":"cup","rotation":[30,0,0]}]}"#) ?? .Null
+    Project { id: "cup", name: "Cup",
+        worlds: [SceneWorld { id: "kitchen", renderer: "baku_3d", scene: set.clone() }],
+        shots: [
+            Shot { id: "a", name: "Place", kind: "baku_3d", world: "kitchen", scene: place, trim_in_ms: 140 },
+            Shot { id: "b", name: "Lift", kind: "baku_3d", world: "kitchen", scene: lift },
+            Shot { id: "c", name: "Tip", kind: "baku_3d", world: "kitchen", scene: tip },
+            Shot { id: "d", name: "Elsewhere", kind: "baku_3d", scene: set },
+        ] }
+}
+
+test "deleting a set contributor holds the first surviving pose and leaves its animation live" {
+    let original = cup_sequence()
+    let cut = original.clone()
+    let _ = cut.shots.try_remove(0)
+    preserve_cut_poses(original, mut cut)
+    validate_board_setup(cut)?
+    assert cut.shots[0].world_pose.is_some() && cut.shots[1].world_pose.is_none()
+    assert elapsed_in_set(cut, cut.shots[0]) == 3140
+    assert elapsed_in_set(cut, cut.shots[1]) == 6140
+    for i in 0..3 {
+        assert resolve_scene(cut, cut.shots[i])? == resolve_scene(original, original.shots[i + 1])?
+        assert shot_render_key(cut, cut.shots[i]) == shot_render_key(original, original.shots[i + 1])
+    }
+    let changed = cut.clone()
+    changed.shots[0].scene = std.json.Value.parse(r#"{"objects":[{"id":"cup","position":[4,1,2]}]}"#)?
+    validate_setup_change(cut, changed)?
+    assert resolve_scene(changed, changed.shots[1])?.encode().contains("[4,1,2]")
+    assert changed.shots[1].world_pose.is_none()
+}
+
+test "reordering preserves changed predecessors by ID and respects resets and cutaways" {
+    let original = cup_sequence()
+    let reset = Shot { id: "e", name: "Again", kind: "baku_3d", world: "kitchen", reset_world: true }
+    original.shots.push(reset.clone())
+    let cut = original.clone()
+    cut.shots = [original.shots[1].clone(), original.shots[3].clone(), original.shots[2].clone(), original.shots[0].clone(), reset]
+    preserve_cut_poses(original, mut cut)
+    validate_board_setup(cut)?
+    for s in cut.shots {
+        let ix = find_shot_index(original, s.id) ?? 99
+        assert shot_render_key(cut, s) == shot_render_key(original, original.shots[ix])
+    }
+    assert cut.shots[0].world_pose.is_some() && cut.shots[3].world_pose.is_some()
+    assert cut.shots[1].world_pose.is_none() && cut.shots[2].world_pose.is_none() && cut.shots[4].world_pose.is_none()
+    let other = original.clone()
+    let _ = other.shots.try_remove(3)
+    preserve_cut_poses(original, mut other)
+    assert other.shots.all(|s| s.world_pose.is_none())
+}
+
+test "a previously damaged board allows an unrelated lens and one repair at a time" {
+    let broken = cup_sequence()
+    let _ = broken.shots.try_remove(0)
+    assert (try validate_board_setup(broken)).is_err()
+    let lens = broken.clone()
+    lens.shots[2].scene = scene_patch(lens.shots[2].scene, std.json.Value.parse(r#"{"camera":{"lens":80}}"#)?, true)?
+    validate_setup_change(broken, lens)?
+    let one = lens.clone()
+    one.shots[0].scene = .Null
+    validate_setup_change(lens, one)?
+    assert (try resolve_scene(one, one.shots[0])).is_ok() && (try resolve_scene(one, one.shots[1])).is_err()
+    let both = one.clone()
+    both.shots[0].scene = cup_sequence().shots[0].scene.clone()
+    preserve_untouched_poses(one, mut both, ["c"], "b", false)
+    assert both.shots[1].world_pose.is_none()
+    validate_setup_change(one, both)?
+    validate_board_setup(both)?
+    let bad = one.clone()
+    bad.shots[1].scene = std.json.Value.parse(r#"{"objects":[{"id":"cup","rotation":[0,4,0]}]}"#)?
+    assert (try validate_setup_change(one, bad)).is_err()
+    let worse = one.clone()
+    worse.shots[2].scene = .Null
+    worse.shots[2].world = "missing"
+    assert (try validate_setup_change(one, worse)).is_err()
+    assert (try validate_setup_change(cup_sequence(), broken)).is_err()
+}
+
+test "inheritance errors stay within one set until a reset and cannot hide a new broken join" {
+    let broken = cup_sequence()
+    broken.shots[0].scene = std.json.Value.parse(r#"{"objects":[{"id":"absent","remove":true}]}"#)?
+    broken.shots[2].reset_world = true
+    broken.shots[2].scene = .Null
+    let changed = broken.clone()
+    changed.shots[2].scene = std.json.Value.parse(r#"{"camera":{"lens":85}}"#)?
+    validate_setup_change(broken, changed)?
+    assert (try resolve_scene(changed, changed.shots[1])).is_err()
+    assert resolve_scene(changed, changed.shots[2])?.encode().contains("\"lens\":85")
+    changed.shots[3].transition = "flow"
+    assert (try validate_setup_change(broken, changed)).is_err()
+    provide { std.sys.Host } {
+        let repo = resolve_repo_root()
+        preflight_scenes(repo, broken, ["c", "d"], false)?
+        assert (try preflight_scenes(repo, broken, ["b"], false)).is_err()
+        assert (try preflight_setups(repo, broken)).is_err()
+    }
+}
+
+test "retained split segments keep the original shared set and a single running clock" {
+    let original = cup_sequence()
+    let at = compute_timeline(original).shots[1].start_frame + original.format.fps
+    let _ = split_clip(mut original, compute_timeline(original), "b", at)
+    assert original.shots.len() == 5
+    let cut = original.clone()
+    let _ = cut.shots.try_remove(0)
+    preserve_cut_poses(original, mut cut)
+    validate_setup_change(original, cut)?
+    validate_board_setup(cut)?
+    let index = index_scenes(cut, scene_source(cut))?
+    for i in 0..3 {
+        assert elapsed_in_set(cut, cut.shots[i]) == elapsed_in_set(original, original.shots[i+1])
+        assert index.views.lookup(cut.shots[i].id) is .Some(hash) && hash == scene_identity(original, original.shots[i+1])
+    }
+}
+
+test "renderer preflight accepts an old nested problem but never hides a new one in the same batch" {
+    provide { std.sys.Host } {
+        let repo = resolve_repo_root()
+        for engine in ["baku_3d", "blender_3d"] {
+            let baku = engine == "baku_3d"
+            if baku {
+                if (try baku_checker(repo)).is_err() { continue }
+            } else if resolve_python3().is_none() || !(std.sys.Fs.exists(std.path.join(repo, "bridges/blender/scene_spec.py")) ?? false) { continue }
+            let before = cup_sequence()
+            for shot in mut before.shots { shot.kind = engine.clone() }
+            before.worlds[0].renderer = engine.clone()
+            before.shots[3].scene = resolve_scene(before, before.shots[0])?
+            before.shots[1].scene = std.json.Value.parse(r#"{"camera":{"lens":9001}}"#)?
+            let moved = before.clone()
+            assert remove_clip(mut moved, "a")
+            preflight_setup_change(repo, before, moved)?
+            let changed = before.clone()
+            changed.shots[0].scene = merge_shot_patch(changed.shots[0], std.json.Value.parse(r#"{"camera":{"position":[2,-6,2]}}"#)?)?
+            preflight_setup_change(repo, before, changed)?
+            assert (try preflight_scenes(repo, changed, ["b"], false)).is_err()
+            changed.shots[3].scene = scene_patch(changed.shots[3].scene, std.json.Value.parse(r#"{"camera":{"lens":9002}}"#)?, true)?
+            let result = try preflight_setup_change(repo, before, changed)
+            let label = if baku { "\"d\"" } else { "'d'" }
+            assert result is .Err(e) && e.message.contains("lens") && e.message.contains(label)
+            let direct = before.clone()
+            direct.shots[1].scene = std.json.Value.parse(r#"{"camera":{"lens":9500}}"#)?
+            assert (try preflight_setup_change(repo, before, direct)).is_err()
+        }
+    }
+}
+
+test "pending local poses survive a deletion and do not change the paid route or the active shot" {
+    let original = cup_sequence()
+    let paper = Project { id: "film", name: "Paper edit", worlds: original.worlds.clone() }
+    let ideas: Vec<ShotTreatment> = []
+    for s in original.shots {
+        paper.shots.push(Shot { id: s.id.clone(), name: s.name.clone(), kind: "gemini_image", trim_in_ms: s.trim_in_ms,
+            prompt: "Show the cup", image_path: "still.png", video_path: "previous.mp4" })
+        ideas.push(ShotTreatment { id: s.id.clone(), world: s.world.clone(), scene: s.scene.clone(),
+            treatment: "Use the kitchen set", renderer: "baku_3d", template: "directed" })
+    }
+    let pass = BoardPreview { source: board_source(paper), bible: "Stay by the stove.", shots: ideas }
+    let waiting = apply_board(paper, pass, [])?
+    let before = with_standby(waiting)?
+    assert remove_clip(mut waiting, "a")
+    assert !waiting.prefer_local_3d
+    assert waiting.shots[0].kind == "gemini_image" && waiting.shots[0].video_path == "previous.mp4"
+    assert waiting.shots[0].world_pose.is_none() && waiting.shots[0].standby is .Some(idea) && idea.world_pose.is_some()
+    assert waiting.shots[1].standby is .Some(idea) && idea.world_pose.is_none()
+    let saved = std.json.decode<Project>(std.json.encode(waiting))?
+    let local = with_standby(saved)?
+    validate_board_setup(local)?
+    for i in 0..2 {
+        assert resolve_scene(local, local.shots[i])? == resolve_scene(before, before.shots[i+1])?
+        assert elapsed_in_set(local, local.shots[i]) == elapsed_in_set(before, before.shots[i+1])
+    }
+    pass.shots[0].world_pose = local.shots[0].world_pose.clone()
+    assert (try apply_board(paper, pass, [])).is_err()
+}
+
+test "lens edits and directed repairs work on a partially broken edit and reject a bad replacement atomically" {
+    let broken = cup_sequence()
+    let _ = broken.shots.try_remove(0)
+    let lens = read_optics(broken, "d")?
+    lens.lens = "78"
+    let adjusted = apply_optics(broken, lens)?
+    assert std.num.parse_f64(read_optics(adjusted, "d")?.lens)? == 78.0
+    let before = adjusted.clone()
+    let incomplete = std.json.Value.parse(r#"{"objects":[{"id":"cup","position":[3,1,2]}]}"#)?
+    assert (try update_scene_data(mut adjusted, 0, incomplete, false, .None, .None)).is_err()
+    assert adjusted == before
+    let step = BoardPreview { source: board_source(adjusted), bible: "", target: "b", shots: [
+        ShotTreatment { id: "b", treatment: "Place the cup back on the table.", renderer: "baku_3d",
+            template: "directed", world: "kitchen", scene: cup_sequence().shots[0].scene.clone() }] }
+    let fixed = apply_board(adjusted, step, [])?
+    validate_board_setup(fixed)?
+    assert resolve_scene(fixed, fixed.shots[1])?.encode().contains("[1,0,0]")
+    assert fixed.shots[1].world_pose.is_none()
+}

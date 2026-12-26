@@ -1,14 +1,15 @@
 'use strict';
 
 const DEFAULT_MODEL = ''; // Use the project's Director route unless a one-time CLI model is supplied.
-const KIND_CODE = { website: 'WEBSITE', gemini_image: 'IMAGE', gemini_veo: 'VIDEO', bloodshot_3d: 'BLOODSHOT', baku_3d: 'BAKU', blender_3d: 'BLENDER', title_card: 'TITLE', media: 'MEDIA' };
+const KIND_CODE = { website: 'WEBSITE', gemini_image: 'IMAGE', gemini_veo: 'VIDEO', bloodshot_3d: 'BLOODSHOT', baku_3d: 'BAKU', blender_3d: 'SAVED 3D', title_card: 'TITLE', media: 'MEDIA' };
 const PRODUCT_DEFAULTS = { shape: 'monolith', orbit: 54, light: 100, roughness: 22, samples: 8 };
 const TEMPLATES = {
   bloodshot_3d: ['product_turntable', 'title_monolith', 'device_showcase'],
-  baku_3d: ['world', 'product_turntable', 'title_monolith', 'device_showcase', 'gold', 'molten', 'fog'],
-  blender_3d: ['product_hero', 'title_card', 'image_card_3d'],
+  baku_3d: ['world', 'product_turntable', 'title_monolith', 'device_showcase', 'gold', 'molten', 'fog', 'directed'],
+  blender_3d: ['product_hero', 'title_card', 'image_card_3d', 'directed'],
   title_card: ['title_card', 'title_accent', ...['soft', 'slam', 'stack', 'rows', 'quote'].flatMap((look) => [look, `${look}_accent`])],
 };
+const RENDERERS = { baku_3d: 'Baku 3D', blender_3d: 'Saved 3D scene', bloodshot_3d: 'Bloodshot 3D' };
 const CHIPS = [
   ['Slow it down', 'Slow this video down: let every shot stand for three seconds or more, and fade softly from one to the next.'],
   ['Write a Baku 3D hero shot', 'Write a Baku 3D hero shot for this project: pick the best Baku template, or write a custom Psychoscript, then set its prompt, headline and camera motion.'],
@@ -22,7 +23,7 @@ const store = {
   projectDraft: {}, // dotted path -> value not saved yet
   outputs: {},      // newest export paths reported by the server
   shotOut: {},      // shot id -> output_path of the last render
-  providers: [], opencodeReady: false, batchIndex: 0, busy: null, rev: Date.now(), loadSeq: 0,
+  providers: [], opencodeReady: false, deviceWriter: false, batchIndex: 0, busy: null, rev: Date.now(), loadSeq: 0,
 };
 
 /* ---------- helpers ---------- */
@@ -73,8 +74,29 @@ function readOpencode(output) {
   return { text: text.join('\n').trim(), tools };
 }
 
+const isCloud = (shot) => ['gemini_image', 'gemini_veo'].includes(shot?.kind);
+/** Mirrors wants_local in render_profile.blood. */
+const wantsLocal = (shot, prefer) => shot.render_override === 'local' || (prefer && shot.render_override !== 'keep');
+const pretty = (json) => (json && typeof json === 'object' ? JSON.stringify(json, null, 2) : json || '');
+/** Scene data is optional. Blank clears it, and only a JSON object is accepted. */
+function readScene(text, label = 'Scene JSON') {
+  if (text === null || typeof text === 'object') return text;
+  if (!text.trim()) return null;
+  let scene;
+  try { scene = JSON.parse(text); } catch (e) { throw Error(`${label} is not valid JSON. ${e.message}`); }
+  if (!scene || typeof scene !== 'object' || Array.isArray(scene)) throw Error(`${label} must be a JSON object, starting with {.`);
+  return scene;
+}
+
 const shots = () => store.project?.shots || [];
 const savedShot = (id) => shots().find((s) => s.id === id);
+// A reset or a held pose already isolates that visit from this edit.
+function affectsLaterShot(id, world) {
+  const at = shots().findIndex(s => s.id === id);
+  if (at < 0 || !world) return false;
+  const next = shots().slice(at + 1).find(s => s.world === world);
+  return Boolean(next && !next.reset_world && !next.world_pose);
+}
 const viewShot = (id) => { const s = savedShot(id); return s && { ...s, ...store.shotDrafts[id] }; };
 const timing = (id) => store.timeline?.shots?.find((t) => t.id === id);
 const exportsNow = () => ({ ...store.project?.exports, ...store.outputs });
@@ -112,6 +134,16 @@ async function api(method, path, body, signal) {
     init.headers = { 'content-type': 'application/json' };
     init.body = JSON.stringify(body ?? {});
   }
+  const changed = method === 'PUT' || method === 'DELETE' ||
+    (method === 'POST' && /\/(shots|plan|make-local-preview|provider-preview|render|render-all|assemble|convert|preview-film)$/.test(path));
+  if (method === 'POST' && path.endsWith('/plan') && body && body.via !== 'template') {
+    // Stop before billing if a newer server would split this brief differently.
+    init.headers['x-crimson-writing-requests'] = String(writerParts(body.story_length, body.shot_count, body.prefer_local_3d));
+  }
+  if (changed && store.project) {
+    const revision = method === 'PUT' && body?.shots ? body.updated_at_ms : store.project.updated_at_ms;
+    if (revision != null) init.headers = { ...init.headers, 'x-crimson-revision': String(revision) };
+  }
   let res;
   try { res = await fetch(path, init); } catch { throw new Error('Studio server is not reachable. Check that crimson is still running.'); }
   const text = await res.text();
@@ -130,7 +162,7 @@ const shotPath = (pid, sid, rest = '') => projectPath(pid, `/shots/${encodeURICo
 /** Takes a server response into the store, unless the user has moved to another project meanwhile. */
 function accept(pid, res) {
   if (store.project?.id !== pid || !res) return;
-  if (res.project?.shots) { store.project = res.project; store.outputs = {}; }
+  if (res.project?.shots) { store.project = res.project; store.directionScope = res.direction_scope; store.outputs = {}; }
   if (res.timeline) store.timeline = res.timeline;
   for (const k of ['master_mp4', 'contact_sheet', 'fcpxml_path', 'edl_path']) if (res[k]) store.outputs[k] = res[k];
   for (const id of Object.keys(store.shotDrafts)) if (!savedShot(id)) delete store.shotDrafts[id];
@@ -148,11 +180,14 @@ function finish(pid, res, label, failure) {
 const refetch = async (pid) => accept(pid, await api('GET', projectPath(pid)));
 
 /** Saves pending edits so every job runs on what the inspector shows. */
-async function flush(pid) {
+async function flush(pid, requireCurrent = false) {
   for (const id of Object.keys(store.shotDrafts)) {
     const draft = store.shotDrafts[id];
     const body = { ...savedShot(id), ...draft };
     if (typeof body.cast === 'string') body.cast = body.cast.split(',').map((n) => n.trim()).filter(Boolean);
+    if ('scene' in draft) body.scene = readScene(draft.scene, `Scene JSON for “${body.name}”`); // a bad scene stays a draft
+    else delete body.scene;
+    if (!('bloodshot' in draft)) delete body.bloodshot;
     delete store.shotDrafts[id];
     try { accept(pid, await api('PUT', shotPath(pid, id), body)); } catch (e) {
       store.shotDrafts[id] = { ...draft, ...store.shotDrafts[id] };
@@ -164,6 +199,9 @@ async function flush(pid) {
   // Preserve settings and rendered assets changed by the Mac app or Director
   // since this form was opened. Apply only the fields this form edited.
   const { project: body } = await api('GET', projectPath(pid));
+  if (requireCurrent && body.updated_at_ms !== store.project.updated_at_ms) {
+    throw Error('The film changed in another window. Review the current storyboard before replacing it.');
+  }
   const oldAspect = body.format.aspect;
   for (const [path, value] of Object.entries(draft)) setPath(body, path, value);
   if (draft['format.aspect'] && draft['format.aspect'] !== oldAspect) {
@@ -181,12 +219,28 @@ async function flush(pid) {
 
 // Rendering, planning and the built-in Director use the provider saved on the
 // server. Do not charge a different account than the one the user just saw.
-async function beforeGeneration(pid) {
-  const reviewed = JSON.stringify(store.project.provider);
-  await flush(pid);
+function reviewedMethods() {
+  return JSON.stringify([
+    Boolean(store.project.prefer_local_3d), store.project.takes_each || 1,
+    shots().map(({ id }) => {
+      const shot = viewShot(id);
+      return [id, shot.kind, shot.render_override || '', shot.template || '', shot.transition === 'flow',
+        shot.duration_ms, shot.image_path || '', shot.after || '', shot.script_path || ''];
+    }),
+  ]);
+}
+
+async function beforeGeneration(pid, requireCurrent = false) {
+  const providers = JSON.stringify(store.project.provider);
+  const methods = reviewedMethods();
+  await flush(pid, requireCurrent);
+  const revision = store.project?.updated_at_ms;
   await refetch(pid);
-  if (JSON.stringify(store.project.provider) !== reviewed) {
+  if (JSON.stringify(store.project.provider) !== providers) {
     throw Error('The providers changed in another window. Review the updated models before retrying.');
+  }
+  if (store.project.id !== pid || revision !== store.project.updated_at_ms || methods !== reviewedMethods()) {
+    throw Error('The film changed in another window. Review the current shots and costs before retrying.');
   }
 }
 
@@ -269,6 +323,15 @@ function paintControls() {
   }
   if (busy) setStatus(store.busy.label, 'busy');
   paintClock();
+  const preview = $('preview-quality');
+  if (store.project && (preview.dataset.project !== store.project.id || preview.dataset.local !== String(Boolean(store.project.prefer_local_3d)))) {
+    preview.dataset.project = store.project.id;
+    preview.dataset.local = String(Boolean(store.project.prefer_local_3d));
+    preview.checked = Boolean(store.project.prefer_local_3d);
+  }
+  const local = localPreviewSelected();
+  $('btn-render-all').textContent = local ? 'Preview film' : 'Render All';
+  $('btn-render-all').title = local ? 'Render moving local clips and play the cut. No model or media requests.' : 'Render missing shots and audio. Generated media may incur provider charges.';
   const select = $('project-select');
   select.replaceChildren(...store.projects.map((p) => h('option', { value: p.id }, p.name || p.id)));
   if (!store.projects.length) select.append(h('option', { value: '' }, 'No projects'));
@@ -281,6 +344,7 @@ function fill(form, valueOf) {
   for (const el of form.elements) {
     if (!el.name) continue;
     const value = String(valueOf(el.name) ?? '');
+    if (el.type === 'checkbox') { el.checked = value === 'true'; continue; }
     if (el.tagName === 'SELECT' && value && ![...el.options].some((o) => o.value === value)) el.append(h('option', { value }, value));
     if (el.value !== value) el.value = value;
   }
@@ -324,20 +388,73 @@ function paintShots() {
   if (focusKey) [...list.querySelectorAll('[data-key]')].find((el) => el.dataset.key === focusKey)?.focus();
 }
 
+const MEDIUMS = { local: 'Local 3D', video: 'AI video', image: 'AI image', website: 'Website', title: 'Title', media: 'Original media' };
+function mediumOf(shot) {
+  if (shot.kind === 'baku_3d' && ['gold', 'molten', 'fog'].includes(shot.template)) return 'title';
+  return ({ website: 'website', gemini_image: 'image', gemini_veo: 'video', title_card: 'title', media: 'media' })[shot.kind] || 'local';
+}
+function needsScene(shot) {
+  return wantsLocal(shot, store.project.prefer_local_3d) && (isCloud(shot) ||
+    (shot.kind === 'baku_3d' && shot.template === 'world' && !shot.script_path && !shot.world && !shot.scene));
+}
+
+function paintConversion(shot) {
+  const now = mediumOf(shot);
+  const panel = $('shot-convert');
+  const blank = needsScene(shot);
+  const key = [store.project.id, shot.id, now, blank].join('/');
+  if (panel.dataset.forShot !== key) {
+    panel.hidden = true;
+    panel.dataset.forShot = key;
+    $('btn-convert').setAttribute('aria-expanded', 'false');
+    $('btn-convert').textContent = 'Convert shot';
+  }
+  const choices = Object.entries(MEDIUMS).filter(([kind]) =>
+    (kind !== now || (blank && isCloud(shot))) &&
+    (kind !== 'local' || !blank || shot.alternatives?.some(alt => mediumOf(alt) === 'local')) &&
+    (kind !== 'media' || shot.alternatives?.some(alt => mediumOf(alt) === kind)));
+  const list = $('convert-methods');
+  const version = choices.map(([key]) => key).join('/');
+  if (list.dataset.version !== version) {
+    list.dataset.version = version;
+    list.replaceChildren(...choices.map(([to, label]) => {
+      const btn = h('button', { type: 'button' }, label);
+      btn.dataset.to = to;
+      btn.dataset.op = '';
+      btn.disabled = Boolean(store.busy);
+      return btn;
+    }));
+  }
+  $('shot-method').textContent = blank ? 'Local 3D · Needs setup' : now === 'local' ? RENDERERS[shot.kind] : MEDIUMS[now];
+  $('btn-shot-direction').textContent = blank ? 'Build scene…' : 'Cinemify this shot…';
+  $('btn-render-shot').hidden = blank;
+  // Direct controls stay available for unrendered studio templates. Switching
+  // a finished shot or directed set always goes through the conversion API.
+  const method = $('shot-form').elements.kind;
+  $('studio-method').hidden = !['baku_3d', 'bloodshot_3d'].includes(shot.kind) ||
+    now !== 'local' || Boolean(shot.scene || shot.world || shot.video_path || shot.script_path || shot.bloodshot?.design);
+  if (method.dataset.forShot !== key) {
+    method.replaceChildren(new Option('Baku', 'baku_3d'), new Option('Bloodshot', 'bloodshot_3d'));
+    method.dataset.forShot = key;
+  }
+}
+
 function paintInspector() {
   const shot = viewShot(store.shotId);
   $('shot-form').hidden = !shot;
   $('inspector-empty').hidden = Boolean(shot);
   if (!shot) return;
   const form = $('shot-form');
+  paintConversion(shot);
   form.elements.template.replaceChildren(...(TEMPLATES[shot.kind] || []).map((t) => new Option(t.replaceAll('_', ' '), t)));
   form.elements.cast.placeholder = (store.project.cast || []).map((m) => m.name).join(', ') || 'This video has no cast';
   const product = { ...PRODUCT_DEFAULTS, ...shot.bloodshot };
-  fill(form, (name) => name.startsWith('bloodshot.') ? product[name.slice(10)] : (Array.isArray(shot[name]) ? shot[name].join(', ') : shot[name]));
+  fill(form, (name) => name.startsWith('bloodshot.') ? product[name.slice(10)] : name === 'scene' ? pretty(shot.scene) : (Array.isArray(shot[name]) ? shot[name].join(', ') : shot[name]));
   for (const el of form.querySelectorAll('[data-for]')) el.hidden = !el.dataset.for.split(' ').includes(shot.kind);
   $('product-settings').disabled = shot.kind !== 'bloodshot_3d';
   $('product-shape').hidden = shot.template !== 'product_turntable';
   if (shot.kind === 'gemini_veo') paintFirstFrame(shot);
+  paintShotDirection(shot);
   const [state, label] = shotState(shot);
   $('inspector-id').textContent = shot.id;
   $('inspector-status').textContent = label;
@@ -346,6 +463,36 @@ function paintInspector() {
   $('shot-error').textContent = shot.last_error || '';
   const t = timing(shot.id);
   $('shot-tc').textContent = t ? `${t.start_tc} to ${t.end_tc}, ${t.frames} frames` : '';
+}
+
+function paintShotDirection(shot) {
+  // Say why Render Shot will refuse without making the user open the shot controls.
+  const local = wantsLocal(shot, store.project.prefer_local_3d);
+  const studioLens = shot.kind === 'bloodshot_3d' && shot.bloodshot?.design;
+  $('btn-optics').hidden = !studioLens && (!['baku_3d', 'blender_3d'].includes(shot.kind) || !(shot.world || shot.scene));
+  $('scene-controls').hidden = $('btn-optics').hidden;
+  $('btn-materials').hidden = $('btn-optics').hidden || shot.kind !== 'baku_3d' || !(shot.world || shot.scene?.materials?.length || shot.scene?.objects?.some(obj => obj.type === "model"));
+  $('shot-scene-hint').hidden = !shot.world && !shot.scene && !shot.bloodshot;
+  $('rejoin-set').hidden = !shot.world_pose;
+  const issue = $('shot-local-issue');
+  issue.textContent = [shot.local_issue, shot.world_pose && !shot.rejoin_world && !shot.reset_world && 'The previous edit preserved this shot’s starting pose. Rejoin the current set under Shared world & scene.', isCloud(shot) && local &&
+    'This shot needs a local setup. Choose Build scene or Convert shot.'].filter(Boolean).join(' ');
+  issue.hidden = !issue.textContent;
+  const report = $('shot-render-notes');
+  report.textContent = shot.render_notes && shot.kind.endsWith('_3d') ? 'Last render · ' + shot.render_notes : '';
+  if (shot.video_path && isCloud(shot) && (shot.treatment || shot.direction ||
+      (!shot.independent && (store.project.creative_direction || store.project.creative_bible)))) {
+    report.textContent = 'Editing direction keeps your existing take. Render this shot again to use the latest notes.';
+  }
+  report.hidden = !report.textContent;
+  const note = $('shot-local-note');
+  note.classList.toggle('warn', isCloud(shot) && !local);
+  note.textContent = !isCloud(shot) || local ? '' : 'This shot uses its provider, and charges may apply' + (shot.render_override === 'keep' && store.project.prefer_local_3d ? ' even with Prefer Local 3D on.' : '.');
+  $('world-ids').replaceChildren(...(store.project.worlds || []).map((w) => h('option', { value: w.id })));
+  let problem = '';
+  try { readScene(shot.scene ?? null); } catch (e) { problem = e.message; }
+  $('scene-error').textContent = problem;
+  $('shot-form').elements.scene.setAttribute('aria-invalid', String(Boolean(problem)));
 }
 
 function paintFirstFrame(shot) {
@@ -534,12 +681,14 @@ async function loadProjects() {
 
 function openProject(res) {
   if ($('dlg-plan').open) $('dlg-plan').close();
-  Object.assign(store, { project: res.project, timeline: res.timeline || null, shotId: res.project.shots?.[0]?.id || '', shotDrafts: {}, projectDraft: {}, outputs: {}, shotOut: {}, batchIndex: 0, rev: Date.now() });
+  closeDirection(true);
+  Object.assign(store, { project: res.project, directionScope: res.direction_scope, timeline: res.timeline || null, shotId: res.project.shots?.[0]?.id || '', shotDrafts: {}, projectDraft: {}, outputs: {}, shotOut: {}, batchIndex: 0, rev: Date.now() });
   history.replaceState(null, '', `#${encodeURIComponent(res.project.id)}`);
   $('director-form').reset();
   $('director-form').elements.model.setCustomValidity('');
   $('plan-form').elements.via.value = 'provider';
   $('plan-form').elements.shot_count.value = '0';
+  $('plan-score-input').checked = true;
   $('transcript').replaceChildren(h('p', { className: 'dim' }, 'Ask for changes to pacing, copy, or shots. The Director works on the open project.'));
   if (store.tab !== 'console') store.tab = 'shot';
   paint();
@@ -637,6 +786,18 @@ function newMedia(pid) {
   store.batchIndex = 0;
   store.shotOut = {};
 }
+
+function localPreviewSelected() {
+  return Boolean(store.project?.prefer_local_3d && $('preview-quality').checked);
+}
+
+const previewFilm = () => job('Local preview', async pid => {
+  await flush(pid);
+  const res = await api('POST', projectPath(pid, '/preview-film'), {});
+  newMedia(pid);
+  if (res.master_mp4 && store.project?.id === pid) store.tab = 'master';
+  finish(pid, res, 'Local preview');
+}, { poll: true });
 
 const renderAll = () => job('Render all shots', async (pid) => {
   await beforeGeneration(pid);
@@ -847,7 +1008,7 @@ async function panelMessage(event) {
       const override = $('director-form').elements.model;
       override.value = '';
       override.setCustomValidity('');
-      $('plan-form').elements.via.value = 'provider';
+      if ($('plan-form').elements.via.value !== 'device') $('plan-form').elements.via.value = 'provider';
       paintProvider();
     }
     if (p.kind === 'motion') {
@@ -933,13 +1094,91 @@ function storyClock(ms) {
 }
 
 const storyFields = { min_ms: 'story-min', target_ms: 'story-target', max_ms: 'story-max' };
+// Mirror writer_parts. The server checks the quoted number again before
+// starting any paid writing, including when a newer brief parser is running.
+function writerParts(length = {}, count = 0, local = false) {
+  const goal = length.target_ms || length.min_ms || 0;
+  return local ? Math.max(1, Math.ceil(goal / 30000), Math.ceil((count || 0) / 8))
+    : Math.max(1, Math.ceil(goal / 120000));
+}
+
+let durationRequest, inferredDuration = false;
+function clearDurationRequest() {
+  if (durationRequest) {
+    clearTimeout(durationRequest.timer);
+    durationRequest.controller.abort();
+    durationRequest = null;
+  }
+  inferredDuration = false;
+}
+
+// Use the native parser for spoken time, without saving the form or sending
+// it to a writer. A manually edited field always wins over an earlier reply.
+function suggestDuration() {
+  if (inferredDuration) $('story-target').value = '';
+  clearDurationRequest();
+  const brief = $('plan-form').elements.brief.value;
+  if (!/\b(?:seconds?|secs?|minutes?|mins?|hours?|hrs?)\b|\d\s*[smh:]/i.test(brief) ||
+      Object.values(storyFields).some(id => storyTime($(id).value) !== 0)) return;
+  const request = durationRequest = { controller: new AbortController() };
+  request.timer = setTimeout(async () => {
+    try {
+      const info = await api('POST', '/api/plan-info', { brief }, request.controller.signal);
+      if (durationRequest !== request || !$('dlg-plan').open) return;
+      if (info.story_length?.target_ms) {
+        inferredDuration = true;
+        $('story-target').value = storyClock(info.story_length.target_ms);
+      }
+    } catch { /* Auto still works on submit. The server checks the request count. */ }
+    finally {
+      if (durationRequest === request) {
+        durationRequest = null;
+        readLength();
+        paintCinemify();
+      }
+    }
+  }, 180);
+}
+
 function showLength(length = {}) {
+  clearDurationRequest();
   for (const [key, id] of Object.entries(storyFields)) $(id).value = storyClock(length?.[key]);
+  suggestDuration();
   readLength();
+  paintCinemify();
+}
+
+function deviceProblem() {
+  const { site_use, brief, shot_count } = $('plan-form').elements;
+  if (!store.deviceWriter) return 'The writer on this Mac is unavailable. Check Apple Intelligence and try again.';
+  if (!brief.value.trim()) return 'Describe the film to make a local preview.';
+  if (site_use.value === 'show') return 'Choose Tell the story for a local film. For a page tour, choose another planner.';
+  const count = shot_count.valueAsNumber || 0;
+  const target = storyTime($('story-target').value) || (count ? count * 5000 : 30000);
+  const goal = Math.min(storyTime($('story-max').value) || 3600000, Math.max(storyTime($('story-min').value), target));
+  if (goal > 120000 || count > 24) {
+    return 'Write up to 2:00 and 24 shots at a time on this Mac. Choose a shorter section.';
+  }
+  if (goal < 2000 || (count && (goal < count * 2000 || goal > count * 8000))) {
+    return 'Allow 2 to 8 seconds per local shot. Adjust the duration or use Auto for shots.';
+  }
+  return '';
+}
+
+function providerPreviewSelected() {
+  const { via, prefer_local_3d } = $('plan-form').elements;
+  return prefer_local_3d.checked && ['provider', 'opencode'].includes(via.value);
+}
+
+function previewWriterProblem() {
+  const { via } = $('plan-form').elements;
+  if (via.value === 'opencode') return store.opencodeReady ? '' : 'Connect OpenCode to write a preview.';
+  const planner = textPlanner();
+  return planner.missing ? 'Connect ' + providerName(planner.id) + ' in Providers to write a preview.' : '';
 }
 
 function readLength(report = false, savingOnly = false) {
-  const { via, shot_count } = $('plan-form').elements;
+  const { via, shot_count, prefer_local_3d } = $('plan-form').elements;
   const error = $('plan-error'), hint = $('plan-hint');
   error.hidden = true;
   for (const input of $('plan-form').querySelectorAll('[aria-invalid]')) input.removeAttribute('aria-invalid');
@@ -955,11 +1194,17 @@ function readLength(report = false, savingOnly = false) {
   // Match story_parts and check_story_request. A maximum alone is just a ceiling.
   const goal = target_ms || min_ms || 0;
   const sections = Math.max(1, Math.ceil(goal / 120000));
-  const offline = via.value === 'template';
-  hint.classList.toggle('warn', !offline && sections > 1);
-  hint.textContent = (offline ? 'The free template creates a timed outline offline. ' :
-    sections > 1 ? 'This plan uses ' + sections + ' requests. Provider charges may apply. ' : '') +
-    'Aim for at least 5 seconds per shot.';
+  const requests = writerParts(length, shot_count.valueAsNumber, prefer_local_3d.checked);
+  const device = via.value === 'device', offline = via.value === 'template';
+  const preview = providerPreviewSelected();
+  const problem = device ? deviceProblem() : preview && previewWriterProblem();
+  hint.classList.toggle('warn', Boolean(problem || (!offline && !device && requests > 1)));
+  hint.textContent = problem || (durationRequest ? 'Checking the running time…' :
+    device ? 'Write and render a preview MP4 on this Mac. No provider charges.' :
+    offline ? 'The free template creates a timed outline offline.' :
+    preview ? 'Up to ' + requests + ' text request' + (requests === 1 ? '' : 's') + '. Writing may cost money. Video renders here.' :
+    requests > 1 ? 'This plan uses ' + requests + ' requests. Provider charges may apply.' :
+    'Aim for at least 5 seconds per shot.');
 
   function invalid(input, message) {
     if (report) {
@@ -989,15 +1234,48 @@ function readLength(report = false, savingOnly = false) {
 // adding it to the text field should save drafts or replace any shots.
 let suggestion = null;
 
-function paintCinemify() {
-  const { brief, style, via, prefer_local_3d } = $('plan-form').elements;
+function textPlanner() {
   const settings = store.project?.provider || {};
   const id = settings.active || 'gemini';
   const model = settings[id === 'gemini' ? 'gemini_text_model' : id + '_model'];
-  const provider = [providerName(id), model].filter(Boolean).join(' · ');
   const info = store.providers.find(p => p.id === id);
-  const missing = info && info.status !== 'ready';
-  const offline = via.value === 'template';
+  return { id, provider: [providerName(id), model].filter(Boolean).join(' · '), missing: Boolean(info && info.status !== 'ready') };
+}
+
+function refreshSiteChoice(edited = false) {
+  const { brief, site_use } = $('plan-form').elements;
+  const row = $('site-mode');
+  // Only a disclosure hint. The server owns URL parsing and tour intent.
+  const link = brief.value.match(/\b(?:https?:\/\/[^\s]+|(?:[\w-]+\.)+[a-z]{2,}(?:\/\S*)?)/i)?.[0] || '';
+  if (!link || (edited && row.dataset.link !== link)) site_use.value = '';
+  row.dataset.link = link;
+  row.hidden = !link;
+  $('site-help').textContent = site_use.value === 'show' ? 'Allow shots of the linked pages.'
+    : site_use.value === 'story' ? 'Use the site for research. Keep the pages off screen.'
+      : 'Ads and stories use the content. Ask for a page tour to show the website.';
+}
+
+function paintCinemify() {
+  const { brief, style, via, prefer_local_3d } = $('plan-form').elements;
+  const { id, provider, missing } = textPlanner();
+  const device = via.value === 'device';
+  const showDevice = store.deviceWriter && prefer_local_3d.checked;
+  const option = via.querySelector('[value=device]');
+  if (showDevice && !option) via.add(new Option('On this Mac · $0', 'device'));
+  if (!showDevice && !device) option?.remove();
+  const preview = providerPreviewSelected();
+  $('cinemify').hidden = device;
+  $('plan-shots').textContent = device ? 'Make local preview' : preview ? 'Board only' : 'Plan Shots';
+  $('plan-shots').classList.toggle('primary', !preview);
+  $('plan-preview').hidden = !preview;
+  for (const button of $('duration-presets').children) button.disabled = device && Number(button.dataset.ms) > 120000;
+  const imported = store.project?.audio_track || store.project?.audio_clips?.some(c => c.path && !c.render_key && !c.local_draft);
+  $('plan-score').hidden = !(device || preview) || Boolean(imported);
+  $('local-3d-help').textContent = device
+    ? ($('site-mode').hidden ? '' : 'Links are read online for research. ') + 'Choose another planner to turn off local 3D.'
+    : showDevice ? 'Choose On this Mac in Planner for a $0 film preview.'
+    : 'Use local renders where possible. Generated shots in the plan wait for a local setup, or for you to choose Keep current method.';
+  const offline = via.value === 'template' || device;
   const action = $('cinemify-request');
   const reviewing = Boolean(suggestion?.ready);
   const pending = suggestion && !reviewing;
@@ -1015,8 +1293,11 @@ function paintCinemify() {
   $('cinemify-add').disabled = !reviewing || !$('cinemify-direction').value.trim();
   // Keep the source intact until the user accepts or discards the addition.
   brief.readOnly = style.readOnly = Boolean(suggestion);
-  via.disabled = prefer_local_3d.disabled = $('story-length').disabled = Boolean(suggestion);
-  $('save-duration').disabled = $('plan-shots').disabled = Boolean(store.busy || suggestion);
+  via.disabled = $('story-length').disabled = Boolean(suggestion);
+  prefer_local_3d.disabled = Boolean(suggestion || device);
+  $('save-duration').disabled = Boolean(store.busy || suggestion || durationRequest);
+  $('plan-shots').disabled = $('save-duration').disabled || Boolean(device && deviceProblem());
+  $('plan-preview').disabled = !preview || $('save-duration').disabled || !brief.value.trim() || Boolean(previewWriterProblem());
 }
 
 function clearSuggestion() {
@@ -1032,10 +1313,11 @@ async function cinemifyBrief() {
   const dialog = $('dlg-plan');
   const { brief, style, via, prefer_local_3d } = $('plan-form').elements;
   const pid = store.project?.id;
-  if (!dialog.open || !pid || suggestion || store.busy || via.value === 'template' || $('cinemify-request').disabled) return;
+  if (!dialog.open || !pid || suggestion || store.busy || via.value === 'template' || via.value === 'device' || $('cinemify-request').disabled) return;
   const story_length = readLength(true, true);
   if (!story_length || !brief.value.trim()) return;
   const body = { brief: brief.value, style: style.value, story_length, prefer_local_3d: prefer_local_3d.checked };
+  if ($('plan-form').elements.site_use.value || store.project.site_use) body.site_use = $('plan-form').elements.site_use.value;
   const aspect = store.projectDraft['format.aspect'];
   const reviewed = JSON.stringify(store.project.provider);
   const request = { controller: new AbortController() };
@@ -1071,13 +1353,645 @@ async function cinemifyBrief() {
   }
 }
 
-const plan = (body) => job('AI Plan', async (pid) => {
-  if (body.via === 'template') await flush(pid);
-  else await beforeGeneration(pid);
-  const res = await api('POST', projectPath(pid, '/plan'), body);
-  newMedia(pid);
-  finish(pid, res, 'AI Plan');
-});
+/* ---------- Cinemify Storyboard ---------- */
+
+// One open dialog: { project, shotId, worlds, request }. `project` is the version
+// the form was filled from, so a save or review never lands on newer edits unseen.
+// `request` holds the preview call, then its reply while the user reviews it.
+let direction = null;
+
+const directionFields = () => [...$('direction-form').elements].filter(el => el.name);
+const fieldText = el => el.type === 'checkbox' ? String(el.checked) : el.value;
+function savedText(project, el) {
+  const saved = getPath(project, el.name);
+  return el.type === 'checkbox' ? String(saved === true) : String(saved || (el.name === 'render_3d.quality' ? 'auto' : ''));
+}
+const isEdited = el => fieldText(el) !== savedText(direction.project, el);
+
+/** Loads the newest project into the form. Fields the user has edited keep their text. */
+function rebaseDirection() {
+  const kept = new Map(directionFields().filter(isEdited).map(el => [el.name, fieldText(el)]));
+  const worlds = new Map(direction.worlds.filter(w => w.edited()).map(w => [w.world.id, w.input.value]));
+  fillDirection(kept, worlds);
+}
+
+function fillDirection(kept = new Map(), worldText = new Map()) {
+  const project = direction.project = store.project;
+  direction.scope = store.directionScope;
+  $('direction-manual').checked = false;
+  const fields = new Map(directionFields().map(el => [el.name, el]));
+  fill($('direction-form'), name => kept.get(name) ?? savedText(project, fields.get(name)));
+  direction.worlds = worldEditors($('world-list'), project.worlds);
+  for (const w of direction.worlds) if (worldText.has(w.world.id)) w.input.value = worldText.get(w.world.id);
+  $('direction-worlds').hidden = !direction.worlds.length;
+}
+
+function worldEditors(box, worlds) {
+  const rows = (Array.isArray(worlds) ? worlds : []).map(world => {
+    const input = h('textarea', { className: 'mono', rows: 6, spellcheck: false, value: pretty(world.scene) });
+    const original = input.value;
+    const edited = () => input.value !== original;
+    return { world, input, edited, read: () => edited() ? { ...world, scene: readScene(input.value, `World “${world.id}”`) } : world };
+  });
+  box.replaceChildren(...rows.map(({ world, input }) =>
+    h('label', {}, [world.id, RENDERERS[world.renderer] || world.renderer].filter(Boolean).join(' · '), input)));
+  return rows;
+}
+
+/** Everything both endpoints take. Throws with the field to fix. */
+function directionBody() {
+  const { project, shotId } = direction;
+  const { elements } = $('direction-form');
+  const render_3d = { samples: 0, long_edge: 0, fps: 0, ...project.render_3d,
+    quality: elements['render_3d.quality'].value, review: Number(elements['render_3d.review'].value) };
+  if (render_3d.quality === 'custom') {
+    for (const [key, low, high, label] of [['samples', 1, 1024, 'samples'], ['long_edge', 64, 8192, 'pixels on the long edge'], ['fps', 1, 120, 'frames per second']]) {
+      const input = elements['render_3d.' + key];
+      const n = Number(input.value);
+      if (input.validity.badInput || !Number.isInteger(n) || (n !== 0 && (n < low || n > high))) {
+        throw Object.assign(Error(`Use ${low} to ${high} ${label}, or leave it blank for Auto.`), { input });
+      }
+      render_3d[key] = n;
+    }
+  }
+  return {
+    updated_at_ms: project.updated_at_ms, creative_direction: elements.creative_direction.value,
+    creative_bible: elements.creative_bible.value, prefer_local_3d: elements.prefer_local_3d.checked, render_3d,
+    include_references: $('direction-references').checked, include_frames: Boolean(shotId && $('direction-frames').checked), shot_id: shotId, instruction: shotId ? $('direction-instruction').value.trim() : '',
+  };
+}
+
+function directionError(err) {
+  for (const el of $('direction-form').querySelectorAll('[aria-invalid]')) el.removeAttribute('aria-invalid');
+  $('direction-error').hidden = !err;
+  $('direction-error').textContent = err?.message || '';
+  if (!err?.input) return;
+  for (let el = err.input.closest('details'); el; el = el.parentElement.closest('details')) el.open = true;
+  err.input.setAttribute('aria-invalid', 'true');
+  err.input.focus();
+}
+
+function paintDirection() {
+  if (!direction) return;
+  const { shotId, request } = direction;
+  const { elements } = $('direction-form');
+  const { id, provider, missing } = textPlanner();
+  const busy = Boolean(store.busy);
+  const reviewing = Boolean(request?.preview);
+  const pending = Boolean(request && !reviewing);
+  const shot = shotId && savedShot(shotId);
+  $('direction-title').textContent = shotId ? `Cinemify ${shot?.name || 'shot'}` : 'Cinemify Storyboard';
+  $('direction-intro').textContent = reviewing ? 'Edit anything below. Nothing changes until you apply it, and your original prompts stay.' :
+    shotId ? 'Describe a change to this shot. Shared set changes can carry into later angles.' :
+    'Describe the film. Review its creative bible and each shot before applying changes. Your original prompts stay.';
+  $('direction-setup').hidden = $('direction-actions').hidden = reviewing;
+  $('direction-setup').disabled = pending || busy;
+  const scope = !shotId && direction.scope;
+  $('direction-manual-row').hidden = !scope?.manual;
+  $('direction-manual-label').textContent = scope?.manual ?
+    `Include ${scope.manual} hand-edited shot${scope.manual === 1 ? '' : 's'} this time` : '';
+  const manual = scope?.manual && $('direction-manual').checked;
+  const total = scope && scope.automatic + (manual ? scope.manual : 0);
+  const passes = scope && (manual ? scope.with_manual : scope.requests);
+  const plan = passes ? `${total ? total === 1 ? '1 shot' : total + ' shots' : 'Bible only'} · ${passes} writing request${passes === 1 ? '' : 's'}` :
+    'One or more text requests, depending on board length';
+  $('direction-board').hidden = Boolean(shotId);
+  $('direction-change').hidden = !shotId;
+  const custom = elements['render_3d.quality'].value === 'custom';
+  $('direction-custom').hidden = $('direction-custom').disabled = !custom;
+  const quality = elements['render_3d.quality'].value;
+  const mode = {
+    auto: 'Full-size export with fewer samples on generated scenes. Choose Final for finer detail.',
+    draft: 'Check timing and composition at up to 640 px and 8 fps.',
+    preview: 'Review lighting and motion at up to 1280 px and 24 fps.',
+    final: 'Use the full canvas and project frame rate. Allow extra render time.',
+    custom: 'Leave fields blank for Auto. Bloodshot supports up to 64 samples.'
+  }[quality];
+  const review = Number(elements['render_3d.review'].value);
+  const check = review === 2 ? 'Refine can adjust framing or exposure once when requested.' :
+    review === 1 ? 'Inspect reports local scene checks without changing the shot.' : 'Checks run on this computer.';
+  const draft = $('preview-quality').checked && !['draft', 'preview'].includes(quality);
+  $('direction-quality-hint').textContent = [mode, check, draft && 'Preview quality is on in the toolbar. Turn it off for these settings.'].filter(Boolean).join(' ');
+  $('direction-local-help').textContent = elements.prefer_local_3d.checked
+    ? 'Shots without a local setup pause. Choose “Keep current method” on a shot to allow its provider. Generate audio separately.'
+    : 'Generated shots keep using their provider. Accepted local setups are saved for when you turn this on.';
+  const canReview = Boolean(shot?.video_path);
+  $('direction-take').hidden = !canReview;
+  $('direction-frames').disabled = !canReview;
+  $('direction-frames-label').textContent = `Share 3 frames of this take with ${providerName(id)} for a visual review`;
+  const reviewTake = canReview && $('direction-frames').checked;
+  const needsSetup = shot && wantsLocal(shot, elements.prefer_local_3d.checked) && (isCloud(shot) || shot.local_issue);
+  $('direction-references-label').textContent = `Share reference images with ${providerName(id)}`;
+
+  const action = $('direction-request');
+  action.textContent = reviewTake ? 'Review this take' : needsSetup ? 'Suggest local setup' : shotId ? 'Suggest this change' : 'Cinemify Storyboard';
+  action.hidden = pending;
+  $('direction-stop').hidden = !pending;
+  const wanting = shotId ? !reviewTake && !needsSetup && !$('direction-instruction').value.trim() && 'Describe the change first.' :
+    !elements.creative_direction.value.trim() && 'Describe your vision first.';
+  action.disabled = Boolean(busy || request || missing || wanting);
+  const hint = pending ? `Waiting for ${providerName(id)}. Charges may still apply if you stop waiting.` :
+    missing ? `Connect ${providerName(id)} in Providers to use Cinemify. You can still edit and save by hand.` :
+    wanting || (reviewTake ? `${provider} · One request with 3 frames. Charges may apply. You review the changes first.` :
+      `${provider} · ${shotId ? 'One writing request' : plan}. Charges may apply. No media is made.`);
+  if ($('direction-hint').textContent !== hint) $('direction-hint').textContent = hint;
+
+  $('direction-review').hidden = $('direction-discard').hidden = $('direction-apply').hidden = !reviewing;
+  $('direction-cancel').hidden = reviewing;
+  $('direction-save').hidden = reviewing || Boolean(shotId);
+  $('direction-cancel').disabled = $('direction-discard').disabled = $('direction-apply').disabled = busy;
+  $('direction-save').disabled = busy || pending;
+  if (reviewing) {
+    const count = request.rows.filter(row => row.apply.checked).length;
+    $('direction-review').disabled = busy;
+    $('direction-apply').disabled = busy || (!count && $('review-look').hidden);
+    $('direction-apply').textContent = count ? `Apply to ${count} shot${count === 1 ? '' : 's'}` : 'Apply shared look only';
+  }
+}
+
+async function openDirection(shotId = '') {
+  if (direction || store.busy || !store.project) return;
+  let pid;
+  // Review the saved board, including edits still pending in the inspector.
+  const ready = await job('Open Cinemify', async id => {
+    pid = id;
+    await flush(id);
+    await refetch(id);
+  });
+  if (!ready || direction || store.project?.id !== pid || (shotId && !savedShot(shotId))) return;
+  direction = { project: store.project, shotId, worlds: [], request: null };
+  $('direction-instruction').value = '';
+  $('direction-references').checked = false;
+  $('direction-frames').checked = false;
+  directionError();
+  fillDirection();
+  paintDirection();
+  $('dlg-direction').showModal();
+  (shotId ? $('direction-instruction') : $('direction-form').elements.creative_direction).focus();
+}
+
+function closeDirection(force = false) {
+  if (!direction) return;
+  if (!force) {
+    if (store.busy) return;
+    const edited = directionFields().some(isEdited) || direction.worlds.some(w => w.edited()) || $('direction-instruction').value.trim();
+    if (direction.request?.preview ? !confirm('Discard this review? Its text requests have already been sent.')
+      : edited && !confirm('Discard your unsaved direction?')) return;
+  }
+  direction.request?.controller.abort();
+  direction = null;
+  $('dlg-direction').close();
+}
+
+function clearReview() {
+  if (!direction) return;
+  direction.request?.controller.abort();
+  direction.request = null;
+  $('review-shots').replaceChildren();
+  rebaseDirection();
+  paintDirection();
+}
+
+/** One proposed shot. `read` returns the whole proposal with only the edited fields replaced. */
+function reviewShot(item, prefer) {
+  const shot = savedShot(item.id) || {};
+  const index = shots().indexOf(shot);
+  const name = shot.name || item.id;
+  const apply = h('input', { type: 'checkbox', checked: true, 'aria-label': `Apply to ${name}` });
+  const treatment = h('textarea', { rows: 3, value: item.treatment || '' });
+  const proposed = item.renderer || '';
+  const renderer = h('select', {}, h('option', { value: '' }, `Unchanged (${RENDERERS[shot.kind] || KIND_CODE[shot.kind] || 'current method'})`),
+    ...Object.entries(RENDERERS).filter(([id]) => id !== 'blender_3d' || shot.kind === id || proposed === id).map(([value, label]) => h('option', { value }, label)));
+  if (proposed && !RENDERERS[proposed]) renderer.append(h('option', { value: proposed }, proposed));
+  renderer.value = proposed;
+  const world = h('input', { className: 'mono', value: item.world || '', spellcheck: false });
+  const reset = h('input', { type: 'checkbox', checked: item.reset_world === true });
+  // Bloodshot keeps its scene in its own settings. The other two share one format.
+  const engine = proposed || shot.kind;
+  const slot = kind => kind === 'bloodshot_3d' ? 'bloodshot' : 'scene';
+  const scene = h('textarea', { className: 'mono', rows: 8, spellcheck: false, value: pretty(item[slot(engine)]) });
+  const sceneText = scene.value;
+  const note = h('p', { className: 'hint' });
+  const fields = h('fieldset', { className: 'plain', 'aria-label': name },
+    h('label', {}, 'Treatment', treatment),
+    shot.direction ? h('p', { className: 'hint' }, `Your direction takes precedence: ${shot.direction}`) : '',
+    h('label', {}, 'Renderer', renderer), note,
+    item.limitation ? h('p', { className: 'hint warn' }, `Limitation: ${item.limitation}`) : '',
+    h('details', { className: 'more' }, h('summary', {}, 'Shared world & scene'),
+      h('label', {}, 'Shared world ID', world),
+      h('label', { className: 'check' }, reset, ' Start the world fresh here'),
+      h('label', {}, 'Scene JSON', scene)));
+  function paintRow() {
+    fields.disabled = !apply.checked;
+    const keep = shot.render_override === 'keep';
+    const cloud = isCloud(shot);
+    const local = wantsLocal(shot, prefer);
+    const swapped = renderer.value !== proposed;
+    const route = !apply.checked ? (cloud && local ? 'Skipped. This shot will not render until it has a local setup or you choose Keep current method.' : '') :
+      keep ? 'Set to Keep current method, so its renderer stays.' + (cloud ? ' Provider charges may apply.' : '') :
+      !cloud ? '' :
+      !local ? (renderer.value ? 'Saved for when Prefer Local 3D is on. ' : '') + 'This shot uses its provider for now, and charges may apply.' :
+      renderer.value ? 'Replaces the generated shot with a local render.' : 'Without a local renderer, this shot will not render while local 3D is on.';
+    note.textContent = [route, apply.checked && swapped && (item.scene || item.bloodshot || item.world) &&
+      `The suggested scene was made for ${RENDERERS[engine] || 'another renderer'} and will not be used.`].filter(Boolean).join(' ');
+    note.classList.toggle('warn', swapped || (cloud && (keep || !local || !renderer.value || !apply.checked)));
+  }
+  apply.onchange = () => { paintRow(); paintDirection(); };
+  renderer.onchange = paintRow;
+  paintRow();
+  const row = h('li', { 'data-id': item.id },
+    h('div', { className: 'review-head' }, index < 0 ? '' : h('span', { className: 'mono dim' }, String(index + 1).padStart(2, '0')),
+      h('strong', {}, name), h('label', { className: 'check' }, apply, ' Apply')),
+    shot.prompt ? h('details', { className: 'more' }, h('summary', {}, 'Original prompt'), h('p', { className: 'review-prompt' }, shot.prompt)) : '', fields);
+  function read() {
+    if (!apply.checked) return item;
+    const next = { ...item, treatment: treatment.value, world: world.value.trim(), reset_world: reset.checked };
+    let edited;
+    if (scene.value !== sceneText) {
+      try { edited = readScene(scene.value, `Scene JSON for “${name}”`); } catch (e) { throw Object.assign(e, { input: scene }); }
+    }
+    next.renderer = renderer.value;
+    if (next.treatment !== (item.treatment || '') || next.world !== (item.world || '') ||
+        next.reset_world !== Boolean(item.reset_world) || next.renderer !== proposed || edited !== undefined) next.manual = true;
+    const chosen = renderer.value;
+    if (!chosen) return Object.assign(next, { template: '', world: '', reset_world: false, scene: null, bloodshot: null });
+    if (chosen !== engine) {
+      // Scenes and worlds belong to one renderer. Carry over only what the user rewrote.
+      Object.assign(next, { scene: null, bloodshot: null, world: next.world === (item.world || '') ? '' : next.world });
+    }
+    if (edited !== undefined) next[slot(chosen)] = edited;
+    if (chosen !== engine) {
+      const templates = TEMPLATES[renderer.value] || [''];
+      next.template = templates.includes('directed') ? 'directed' : templates[0];
+      if (chosen === 'bloodshot_3d') {
+        next.bloodshot ??= { ...PRODUCT_DEFAULTS };
+        next.world = '';
+        next.reset_world = false;
+      } else if (!next.scene && !next.world) {
+        throw Object.assign(Error('Give “' + name + '” a scene or shared world for ' + RENDERERS[chosen] + '.'), { input: scene });
+      }
+      next.limitation = '';
+    }
+    return next;
+  }
+  return { id: item.id, apply, row, treatment, read };
+}
+
+function showReview(request, preview) {
+  const { body } = request;
+  const bible = typeof preview.bible === 'string' ? preview.bible : body.creative_bible;
+  $('direction-bible').value = bible;
+  // A single-shot change normally keeps the shared look. Show it only if it moved.
+  $('review-look').hidden = Boolean(body.shot_id) && bible === body.creative_bible;
+  request.rows = preview.shots.map(item => reviewShot(item, body.prefer_local_3d));
+  $('review-shots').replaceChildren(...request.rows.map(r => r.row));
+  const current = body.shot_id && savedShot(body.shot_id);
+  $('review-scope').hidden = !current || !(affectsLaterShot(current.id, current.world) ||
+    (wantsLocal(current, body.prefer_local_3d) && affectsLaterShot(current.id, preview.shots[0]?.world)));
+  $('review-only-here').checked = Boolean(preview.only_here);
+  request.worlds = worldEditors($('review-world-list'), preview.worlds);
+  $('review-worlds').hidden = !request.worlds.length;
+  const left = body.shot_id ? 0 : Math.max(0, shots().length - preview.shots.length);
+  $('review-note').textContent = [!preview.shots.length && 'No shot changes were suggested.',
+    left && `${left} shot${left === 1 ? ' is' : 's are'} kept out of whole-board changes.`].filter(Boolean).join(' ');
+  request.preview = preview;
+  if (preview.log) log('Cinemify', preview.log);
+  paintDirection();
+  $('dlg-direction').scrollTop = 0;
+  ($('review-look').hidden ? request.rows[0]?.treatment : $('direction-bible'))?.focus();
+}
+
+async function requestDirection() {
+  paintDirection();
+  if (!direction || $('direction-request').disabled) return;
+  const opened = direction;
+  const pid = opened.project.id;
+  directionError();
+  let body;
+  try {
+    body = directionBody();
+    const world = opened.worlds.find(w => w.edited());
+    if (world) throw Object.assign(Error('Save your shared world edits before asking for a review.'), { input: world.input });
+  } catch (err) { directionError(err); return; }
+  if (!opened.shotId && opened.scope?.manual && $('direction-manual').checked) body.include_manual = true;
+  $('direction-manual').checked = false;
+  const request = opened.request = { controller: new AbortController(), body };
+  // Sharing a take is consent for one request, even if it fails or is discarded.
+  $('direction-frames').checked = false;
+  const active = () => direction === opened && opened.request === request && store.project?.id === pid;
+  paintDirection();
+  try {
+    // The review must describe the board and provider the user is looking at.
+    const fresh = await api('GET', projectPath(pid), undefined, request.controller.signal);
+    if (!active()) return;
+    if (fresh.project.updated_at_ms !== body.updated_at_ms || JSON.stringify(fresh.project.provider) !== JSON.stringify(opened.project.provider)) {
+      accept(pid, fresh);
+      throw Error('The project or its providers changed in another window. The latest version is loaded and your edits are still here. Review them, then try again.');
+    }
+    const preview = await api('POST', projectPath(pid, '/cinemify-storyboard'), body, request.controller.signal);
+    if (!active()) return;
+    if (Boolean(preview.include_manual) !== Boolean(body.include_manual)) throw Error('The returned review has a different scope. Request a new review.');
+    if (!Array.isArray(preview.shots) || !preview.shots.every(s => typeof s?.id === 'string')) throw Error('The provider returned no storyboard to review.');
+    showReview(request, preview);
+  } catch (err) {
+    if (!active()) return;
+    if (err.log) log('Cinemify', err.log, true);
+    clearReview();
+    directionError(err);
+  }
+}
+
+async function sendDirection(label, body, worlds) {
+  const opened = direction;
+  directionError();
+  const saved = await job(label, async pid => {
+    const res = await api('POST', projectPath(pid, '/direction'), worlds ? { ...body, worlds } : body);
+    finish(pid, res, label);
+  });
+  if (direction !== opened) return;
+  if (saved) { closeDirection(true); return; }
+  const err = Error($('status-text').textContent);
+  // A review stays pinned to the version it was written for. Resending it
+  // against a newer one could undo somebody else's edit.
+  if (store.project.updated_at_ms !== opened.project.updated_at_ms) {
+    if (opened.request) err.message += ' The project has changed since this review. Copy anything you need, discard it and ask for a new one.';
+    else { rebaseDirection(); err.message += ' The latest version is loaded and your edits are still here. Review them, then save again.'; }
+  }
+  directionError(err);
+  paintDirection();
+}
+
+function saveDirection() {
+  if (!direction || direction.request || direction.shotId || store.busy) return;
+  let body, worlds;
+  try {
+    body = { ...directionBody(), include_references: false, include_frames: false };
+    worlds = direction.worlds.some(w => w.edited()) && direction.worlds.map(w => {
+      try { return w.read(); } catch (e) { throw Object.assign(e, { input: w.input }); }
+    });
+  } catch (err) { directionError(err); return; }
+  return sendDirection('Save direction', body, worlds);
+}
+
+function applyDirection() {
+  const request = direction?.request;
+  if (!request?.preview || store.busy) return;
+  const bible = $('direction-bible').value;
+  let proposal;
+  try {
+    proposal = { ...request.preview, bible, shots: request.rows.map(r => r.read()) };
+    if (!$('review-scope').hidden) proposal.only_here = $('review-only-here').checked;
+    if (request.worlds.length) {
+      proposal.worlds = request.worlds.map(w => { try { return w.read(); } catch (e) { throw Object.assign(e, { input: w.input }); } });
+    }
+  } catch (err) { directionError(err); return; }
+  return sendDirection('Apply direction', { ...request.body, include_frames: false, include_references: false, proposal,
+    skip: request.rows.filter(r => !r.apply.checked).map(r => r.id) });
+}
+
+// Read the inherited camera on the server, using the same pose and cut
+// semantics as the renderers. An older form can never update a newer edit.
+function wireMaterials() {
+  const dialog = $('dlg-materials');
+  const form = $('materials-form');
+  const fields = form.elements;
+  const error = $('materials-error');
+  let edit, entry;
+  const samples = $('material-samples');
+  const stock = () => (edit.scans || []).some(item => item.id === fields.texture.value);
+  const refresh = () => {
+    const mapped = Boolean(fields.texture.value);
+    for (const sample of samples.children) sample.setAttribute('aria-pressed', String(sample.value === fields.texture.value));
+    $('material-tint-match').hidden = !stock() || (!fields.color.value && !fields.match_color.checked);
+    $('material-map').hidden = $('material-map').disabled = !mapped;
+    fields.color.placeholder = mapped ? '#ffffff' : '#bbbbbb';
+    $('material-hint').textContent = [
+      mapped && !fields.match_color.checked && 'White (#ffffff) keeps the image colors. A new texture uses only its available channels.',
+      entry.imported && 'Changing a setting replaces this finish. The original model stays intact.',
+      entry.animated && 'Later material keys stay in place.',
+      'Preview the shot to see changes.'
+    ].filter(Boolean).join(' ');
+  };
+  const remember = () => {
+    for (const key of ['color', 'roughness', 'texture', 'scale', 'amount']) entry[key] = fields[key].value;
+    entry.match_color = stock() && fields.match_color.checked;
+  };
+  const show = () => {
+    entry = edit.entries[Number(fields.surface.value)];
+    const options = [new Option('From scene', '')];
+    if (savedShot(edit.id).image_path) options.push(new Option('Clip image', 'artwork'));
+    for (const asset of store.project.surfaces || []) {
+      if (!entry.unlit || asset.color) options.push(new Option(asset.id, asset.id));
+    }
+    for (const scan of edit.scans || [{ id: 'dark_rock', label: 'Scanned rock' }]) {
+      options.push(new Option(scan.label, scan.id));
+    }
+    $('map-scale-unit').textContent = entry.metric ? 'Tile width (m)' : 'Repeats';
+    fields.scale.max = entry.metric ? '10000' : '1000';
+    if (!options.some(o => o.value === entry.texture)) options.push(new Option(entry.texture + ' (missing)', entry.texture));
+    fields.texture.replaceChildren(...options);
+    for (const key of ['color', 'roughness', 'texture', 'scale', 'amount']) fields[key].value = entry[key];
+    fields.match_color.checked = Boolean(entry.match_color);
+    $('material-roughness').hidden = fields.roughness.disabled = entry.unlit;
+    refresh();
+  };
+  fields.texture.onchange = () => {
+    const tint = fields.color.value.trim().toLowerCase();
+    if (!stock()) fields.match_color.checked = false;
+    else if (!entry.texture && tint && tint !== '#ffffff') fields.match_color.checked = true;
+    refresh();
+  };
+  fields.color.oninput = fields.match_color.onchange = refresh;
+  fields.surface.onchange = () => {
+    if (!form.reportValidity()) {
+      fields.surface.value = String(edit.entries.indexOf(entry));
+      return;
+    }
+    remember();
+    show();
+  };
+  $('btn-materials').onclick = async () => {
+    const id = store.shotId;
+    const ok = await job('Read materials', async pid => {
+      await flush(pid);
+      edit = await api('GET', shotPath(pid, id, '/materials'));
+    });
+    if (!ok || !edit?.entries?.length || store.shotId !== id || edit.id !== id) return;
+    const shot = savedShot(id);
+    $('materials-context').textContent = shot.name + ' · Objects using a material change together.';
+    // The select also includes imported maps and remains usable without thumbnails.
+    const scans = (edit.scans || []).filter(({id}) => /^(dark_rock|scan:[a-z0-9_-]+)$/.test(id));
+    samples.hidden = !scans.length;
+    samples.replaceChildren(...scans.map(({id, label}) => h('button', {
+      type: 'button', title: label, 'aria-label': label, value: id,
+      onclick() {
+        if (fields.texture.value === id) return;
+        fields.texture.value = id;
+        fields.texture.dispatchEvent(new Event('change'));
+      }
+    }, h('img', { alt: '', src: '/surfaces/' + id.replace(':', '-') + '.png',
+      onerror() {
+        this.parentElement.remove();
+        samples.hidden = !samples.childElementCount;
+      }
+    }))));
+    $('materials-scope').hidden = !affectsLaterShot(id, shot.world);
+    fields.only_here.checked = false;
+    fields.surface.replaceChildren(...edit.entries.map((m, i) => new Option([m.imported || m.part_name || m.id, m.usage].filter(Boolean).join(' · '), String(i))));
+    fields.surface.value = String(Math.max(0, edit.entries.findIndex(m => m.imported || m.part_name)));
+    error.hidden = true;
+    show();
+    dialog.showModal();
+  };
+  dialog.oncancel = e => { if (store.busy) e.preventDefault(); };
+  form.onsubmit = async e => {
+    e.preventDefault();
+    if (!edit || !dialog.open || store.shotId !== edit.id || store.busy) return;
+    error.hidden = true;
+    remember();
+    const body = { ...edit, only_here: !$('materials-scope').hidden && fields.only_here.checked };
+    const controls = [...form.querySelectorAll('button,input,select')].filter(el => !el.disabled);
+    for (const el of controls) el.disabled = true;
+    const ok = await job('Apply materials', async pid => {
+      const result = await api('POST', shotPath(pid, edit.id, '/materials'), body);
+      accept(pid, result);
+    });
+    for (const el of controls) el.disabled = false;
+    if (ok) { dialog.close(); edit = entry = null; }
+    else { error.textContent = $('status-text').textContent; error.hidden = false; }
+  };
+}
+
+function wireOptics() {
+  const dialog = $('dlg-optics');
+  const form = $('optics-form');
+  const error = $('optics-error');
+  let edit;
+  $('btn-optics').onclick = async () => {
+    const id = store.shotId;
+    const ok = await job('Read lens settings', async pid => {
+      await flush(pid);
+      edit = await api('GET', shotPath(pid, id, '/optics'));
+    });
+    if (!ok || !edit || store.shotId !== id || edit.id !== id) return;
+    const shot = savedShot(id);
+    const baku = shot.kind === 'baku_3d';
+    const studio = shot.kind === 'bloodshot_3d';
+    $('optics-camera').hidden = $('optics-camera').disabled = edit.orthographic;
+    $('optics-focus-label').textContent = studio ? 'Focus offset (cm)' : 'Focus (metres)';
+    form.elements.focus.placeholder = studio ? 'At front' : 'At target';
+    $('optics-context').textContent = [shot.name,
+      edit.orthographic && 'Orthographic camera. Change its width in Scene JSON.',
+      studio && 'Positive offsets focus behind the front face.',
+      edit.animated && (studio ? 'The focus pull keeps its travel.' : 'The starting values change. Later keyframes stay in place.'),
+      affectsLaterShot(id, shot.world) && 'Later angles inherit these settings by default.'
+    ].filter(Boolean).join(' · ');
+    $('optics-scope').hidden = !affectsLaterShot(id, shot.world);
+    form.elements.only_here.checked = Boolean(edit.only_here);
+    form.elements.lens.required = !edit.fitted;
+    form.elements.lens.placeholder = edit.fitted ? 'Fit subject' : '';
+    form.elements.lens.min = studio ? 20 : baku ? 4 : 1;
+    form.elements.lens.max = studio ? 180 : baku ? 400 : 5000;
+    form.elements.aperture.min = studio ? 1 : 0.1;
+    form.elements.aperture.max = studio ? 32 : baku ? 128 : 1024;
+    form.elements.focus.max = studio ? 15 : baku ? 10000 : 100000;
+    form.elements.focus.min = studio ? -15 : baku ? 0.0001 : 0.001;
+    form.elements.exposure.min = studio ? -4 : -20;
+    form.elements.exposure.max = studio ? 4 : 20;
+    for (const key of ['lens', 'aperture', 'focus', 'exposure']) form.elements[key].value = edit[key];
+    error.hidden = true;
+    dialog.showModal();
+  };
+  dialog.oncancel = e => { if (store.busy) e.preventDefault(); };
+  form.onsubmit = async e => {
+    e.preventDefault();
+    if (!edit || !dialog.open || store.shotId !== edit.id || store.busy) return;
+    error.hidden = true;
+    const body = { ...edit, only_here: !$('optics-scope').hidden && form.elements.only_here.checked };
+    for (const key of ['lens', 'aperture', 'focus', 'exposure']) body[key] = form.elements[key].value;
+    const buttons = form.querySelectorAll('button');
+    for (const button of buttons) button.disabled = true;
+    const ok = await job('Set lens and exposure', async pid => {
+      const result = await api('POST', shotPath(pid, edit.id, '/optics'), body);
+      accept(pid, result);
+    });
+    for (const button of buttons) button.disabled = false;
+    if (ok) { dialog.close(); edit = null; }
+    else { error.textContent = $('status-text').textContent; error.hidden = false; }
+  };
+}
+
+function wireDirection() {
+  $('btn-direction').onclick = () => openDirection();
+  $('btn-shot-direction').onclick = () => openDirection(store.shotId);
+  $('direction-request').onclick = requestDirection;
+  $('direction-stop').onclick = $('direction-discard').onclick = () => {
+    directionError();
+    clearReview();
+    $('direction-request').focus();
+  };
+  $('direction-apply').onclick = applyDirection;
+  $('direction-cancel').onclick = () => closeDirection();
+  $('direction-form').onsubmit = e => { e.preventDefault(); saveDirection(); }; // Enter never sends a paid request
+  $('direction-form').oninput = () => { directionError(); paintDirection(); };
+  $('dlg-direction').addEventListener('cancel', e => { e.preventDefault(); closeDirection(); });
+  $('dlg-direction').onclose = () => { if (!$('dlg-direction').open) closeDirection(true); };
+}
+
+async function approvePreview(pid, body) {
+  const quote = await api('POST', projectPath(pid, '/provider-preview'), body);
+  const provider = body.via === 'opencode' ? 'opencode' : textPlanner().id;
+  if (quote.provider !== provider || !quote.model || !quote.source ||
+      quote.updated_at_ms !== store.project.updated_at_ms ||
+      quote.requests !== writerParts(body.story_length, body.shot_count, true)) {
+    throw Error('The storyboard or writing estimate changed. Review the updated settings before continuing.');
+  }
+  const writer = provider === 'opencode' ? 'OpenCode CLI' : providerName(provider);
+  const count = quote.requests + ' text request' + (quote.requests === 1 ? '' : 's');
+  const message = writer + ' · ' + quote.model + '\nUp to ' + count + '. Writing charges may apply.\n\n' +
+    'Replace the storyboard and render the preview here? No paid video, images or audio will be ordered.';
+  return confirm(message) ? quote : null;
+}
+
+async function plan(body, providerPreview = false) {
+  const device = body.via === 'device';
+  const preview = device || providerPreview;
+  const label = device ? 'Writing and rendering on this Mac' : providerPreview ? 'Writing shots and rendering local 3D' : 'AI Plan';
+  const original = store.project;
+  let revision = original.updated_at_ms;
+  let note, cancelled = false;
+  const ok = await job(label, async pid => {
+    if (device || body.via === 'template') await flush(pid, device);
+    else await beforeGeneration(pid, providerPreview);
+    revision = store.project.updated_at_ms;
+    if (providerPreview) {
+      const approval = await approvePreview(pid, body);
+      if (!approval) { cancelled = true; return; }
+      body.approval = approval;
+    }
+    const route = device ? '/make-local-preview' : providerPreview ? '/provider-preview' : '/plan';
+    const res = await api('POST', projectPath(pid, route), body);
+    if (preview && res.ok !== false && !res.master_mp4) throw Error('The local preview returned no film. Check the saved shots before retrying.');
+    note = res.note;
+    newMedia(pid);
+    if (preview && res.master_mp4 && store.project?.id === pid) store.tab = 'master';
+    finish(pid, res, label);
+  }, { poll: preview });
+  if (ok && preview && note) setStatus('Preview ready. ' + note, 'warn');
+  // An unavailable writer should leave the brief ready for correction. A
+  // saved board with a failed render instead stays on screen for Preview film.
+  if ((cancelled || !ok) && preview && store.project?.id === original.id && store.project.updated_at_ms === revision) {
+    $('dlg-plan').showModal();
+    paintCinemify();
+    if (cancelled) {
+      setStatus('Preview cancelled. No writing requests sent.');
+      $('plan-preview').focus();
+      return;
+    }
+    $('plan-error').textContent = $('status-text').textContent;
+    $('plan-error').hidden = false;
+  }
+}
 
 function turn(who, text, { log: detail, error } = {}) {
   const el = h('div', { className: `turn ${who === 'You' ? 'you' : ''} ${error ? 'err' : ''}` }, h('span', {}, who), h('pre', {}, text));
@@ -1132,10 +2046,13 @@ function mediaProvider(kind, image, settings) {
 function paintMediaProvider() {
   const shot = viewShot(store.shotId);
   const note = $('shot-provider');
-  note.hidden = !['gemini_veo', 'gemini_image'].includes(shot?.kind);
+  // A shot held for local 3D never reaches its provider. The local note explains why.
+  note.hidden = !isCloud(shot) || wantsLocal(shot, store.project.prefer_local_3d);
   if (note.hidden) return;
   // A clip with a cast begins with a picture of it.
-  const still = shot.image_path || shot.cast?.length;
+  const flow = shot.transition === 'flow' && shots()[0]?.id !== shot.id;
+  const generated = shot.image_key && /(?:^|[\\/])first-frame-[^\\/]+$/.test(shot.image_path);
+  const still = flow || (!generated && shot.image_path) || shot.cast?.length || shot.after;
   const route = mediaProvider(shot.kind, still, store.project.provider || {});
   const info = store.providers.find(provider => provider.id === route.id);
   const missing = info && info.status !== 'ready';
@@ -1148,6 +2065,7 @@ function paintMediaProvider() {
 
 function paintProvider() {
   if ($('dlg-plan').open) paintCinemify();
+  paintDirection();
   const settings = store.project?.provider || {};
   const id = settings.active || 'gemini';
   const info = store.providers.find(provider => provider.id === id);
@@ -1174,8 +2092,8 @@ function paintProvider() {
 async function loadHealth() {
   const pill = (label, state, title) => h('li', { className: `pill ${state}`, title }, label);
   try {
-    const { tools = {}, providers = [] } = await api('GET', '/api/health');
-    const names = { chrome: 'Google Chrome', opencode: 'OpenCode', bloodshot: 'Bloodshot', baku: 'Baku', blender: 'Blender', resolve: 'Resolve', ffmpeg: 'FFmpeg' };
+    const { tools = {}, providers = [], on_device_writer } = await api('GET', '/api/health');
+    const names = { chrome: 'Google Chrome', opencode: 'OpenCode', bloodshot: 'Bloodshot', baku: 'Baku', resolve: 'Resolve', ffmpeg: 'FFmpeg' };
     $('doctor').replaceChildren(
       ...Object.entries(names).map(([id, label]) => {
         const t = tools[id] || {};
@@ -1184,6 +2102,8 @@ async function loadHealth() {
     $('bloodshot-missing').hidden = Boolean(tools.bloodshot?.available);
     store.providers = providers;
     store.opencodeReady = Boolean(tools.opencode?.available);
+    store.deviceWriter = on_device_writer === true;
+    if ($('dlg-plan').open) readLength();
     paintProvider();
   } catch (e) {
     $('doctor').replaceChildren(pill('Server offline', 'warn', e.message));
@@ -1198,6 +2118,7 @@ const formBody = (form) => Object.fromEntries([...form.elements].filter((el) => 
 
 function onShotInput({ target }) {
   if (!target.name || !store.shotId) return;
+  if (target.name === 'kind' && ($('studio-method').hidden || !['baku_3d', 'bloodshot_3d'].includes(target.value))) return;
   if (target.type === 'number' && !target.validity.valid) return; // keep the last valid number
   const draft = (store.shotDrafts[store.shotId] ??= {});
   if (target.name.startsWith('bloodshot.')) {
@@ -1206,6 +2127,11 @@ function onShotInput({ target }) {
   if (target.name === 'kind') {
     const allowed = TEMPLATES[draft.kind];
     if (allowed && !allowed.includes(viewShot(store.shotId).template)) draft.template = allowed[0];
+    if (draft.kind !== savedShot(store.shotId).kind && (savedShot(store.shotId).scene || savedShot(store.shotId).world)) {
+      Object.assign(draft, { scene: null, world: '', reset_world: false, template: allowed?.[0] || '' });
+    }
+  } else if (target.name === 'template' && draft.template !== 'directed' && (viewShot(store.shotId).scene || viewShot(store.shotId).world)) {
+    Object.assign(draft, { scene: null, world: '', reset_world: false });
   }
   paint();
 }
@@ -1231,12 +2157,17 @@ function wire() {
   $('btn-plan').onclick = () => {
     $('plan-form').elements.brief.value = store.projectDraft.brief ?? store.project.brief ?? '';
     $('plan-form').elements.style.value = store.project.style || '';
-    $('plan-form').elements.prefer_local_3d.checked = store.project.prefer_local_3d === true;
+    $('plan-form').elements.creative_direction.value = store.project.creative_direction || '';
+    $('plan-form').elements.prefer_local_3d.checked = store.project.prefer_local_3d === true || $('plan-form').elements.via.value === 'device';
+    $('plan-form').elements.site_use.value = store.project.site_use || '';
+    refreshSiteChoice();
     clearSuggestion();
     showLength(store.projectDraft.story_length ?? store.project.story_length);
     $('dlg-plan').showModal();
   };
-  $('dlg-plan').onclose = () => { if (!$('dlg-plan').open) clearSuggestion(); };
+  $('dlg-plan').onclose = () => {
+    if (!$('dlg-plan').open) { clearDurationRequest(); clearSuggestion(); }
+  };
   $('cinemify-request').onclick = cinemifyBrief;
   $('cinemify-stop').onclick = $('cinemify-discard').onclick = () => {
     clearSuggestion();
@@ -1247,6 +2178,8 @@ function wire() {
     if (!suggestion?.ready || !direction || !$('dlg-plan').open) return;
     const brief = $('plan-form').elements.brief;
     brief.value += '\n\n' + direction;
+    suggestDuration();
+    readLength();
     clearSuggestion();
     brief.focus();
     brief.setSelectionRange(brief.value.length, brief.value.length);
@@ -1258,16 +2191,24 @@ function wire() {
     const preset = target.dataset.ms;
     if (!preset) return;
     if (preset === '0') { showLength(); return; }
+    clearDurationRequest();
     if (preset === 'custom') {
       for (const button of $('duration-presets').children) button.setAttribute('aria-pressed', String(button === target));
       $('story-target').focus();
       $('story-target').select();
     } else {
       $('story-target').value = storyClock(Number(preset));
-      readLength();
     }
+    readLength();
+    paintCinemify();
   };
   $('plan-form').oninput = ({ target }) => {
+    if (target.name === 'brief') suggestDuration();
+    if (Object.values(storyFields).includes(target.id)) {
+      if (inferredDuration && target.id !== 'story-target') $('story-target').value = '';
+      clearDurationRequest();
+    }
+    refreshSiteChoice(target.name === 'brief');
     if (target !== $('cinemify-direction')) {
       $('cinemify-error').hidden = true;
       readLength();
@@ -1285,10 +2226,36 @@ function wire() {
       $('plan-error').hidden = false;
     }
   };
-  $('btn-render-all').onclick = renderAll;
+  $('preview-quality').onchange = paintControls;
+  $('btn-render-all').onclick = () => localPreviewSelected() ? previewFilm() : renderAll();
   wirePanels();
+  wireDirection();
+  wireOptics();
+  wireMaterials();
   $('btn-resolve').onclick = () => $('dlg-resolve').showModal();
   $('btn-render-shot').onclick = renderShot;
+  $('btn-convert').onclick = () => {
+    const wasOpen = !$('shot-convert').hidden;
+    $('shot-convert').hidden = wasOpen;
+    $('btn-convert').setAttribute('aria-expanded', String(!wasOpen));
+    $('btn-convert').textContent = wasOpen ? 'Convert shot' : 'Cancel';
+    if (!wasOpen) $('convert-methods').querySelector('button')?.focus();
+  };
+  $('convert-methods').onclick = async ({ target }) => {
+    const to = target.dataset.to;
+    const id = store.shotId;
+    if (!to || !id || !$('shot-form').reportValidity()) return;
+    const ok = await job('Convert shot', async pid => {
+      await flush(pid);
+      const response = await api('POST', shotPath(pid, id, '/convert'), { to, updated_at_ms: store.project.updated_at_ms });
+      delete store.shotOut[id];
+      accept(pid, response);
+    }, { shotId: id });
+    if (ok && store.shotId === id) {
+      $('btn-convert').focus();
+      if (to === 'local' && needsScene(savedShot(id))) $('shot-form').elements.prompt.focus();
+    }
+  };
   $('btn-add-shot').onclick = () => job('Add shot', async (pid) => {
     await flush(pid);
     await createShot(pid, { name: `Shot ${shots().length + 1}`, kind: 'title_card', template: 'title_card', duration_ms: 2000, headline: store.project.brand?.name || '', camera_motion: 'zoom_in' });
@@ -1327,7 +2294,7 @@ function wire() {
     const body = formBody(form);
     if (!(await leaveProject())) return;
     const made = await job('Create project', async () => {
-      const res = await api('POST', '/api/projects', body);
+      const res = await api('POST', '/api/projects', { ...body, device_defaults: true });
       await loadProjects();
       openProject(res);
     });
@@ -1337,11 +2304,22 @@ function wire() {
   };
   $('plan-form').onsubmit = (e) => {
     e.preventDefault();
-    if (suggestion || store.busy || !$('dlg-plan').open) return;
+    if (suggestion || store.busy || durationRequest || !$('dlg-plan').open) return;
     const story_length = readLength(true);
     if (!story_length) return;
+    const body = { ...formBody(e.target), story_length };
+    const providerPreview = e.submitter === $('plan-preview');
+    // With two actions in the form an implicit submit must not choose a
+    // chargeable board write when the user intended to preview the film.
+    if (providerPreviewSelected() && !providerPreview && e.submitter !== $('plan-shots')) return;
+    if (providerPreview && (!providerPreviewSelected() || $('plan-preview').disabled)) return;
+    if (body.via === 'device' || providerPreview) {
+      if (!body.prefer_local_3d || (body.via === 'device' && deviceProblem())) return;
+      body.silent = !$('plan-score-input').checked;
+    }
     $('dlg-plan').close();
-    plan({ ...formBody(e.target), story_length });
+    if (!body.site_use && !store.project.site_use) delete body.site_use;
+    plan(body, providerPreview);
   };
   $('resolve-form').onsubmit = (e) => {
     e.preventDefault();
@@ -1412,7 +2390,7 @@ function wire() {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') { e.preventDefault(); if (hasDrafts()) job('Save edits', flush); }
   });
   addEventListener('resize', paintTimeline);
-  addEventListener('beforeunload', (e) => { if (hasDrafts() || store.busy || panel) e.preventDefault(); });
+  addEventListener('beforeunload', (e) => { if (hasDrafts() || store.busy || panel || direction) e.preventDefault(); });
 }
 
 async function boot() {

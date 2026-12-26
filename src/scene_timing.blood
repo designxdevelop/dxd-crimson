@@ -1,0 +1,101 @@
+namespace dxd_crimson
+
+priv fn timeline_scene(s: Shot) -> bool { is_directed(s) || s.kind == "bloodshot_3d" }
+
+priv fn remember_scene_span(mut s: Shot) {
+    if timeline_scene(s) {
+        s.scene_span_ms = std.num.max(s.scene_span_ms, s.trim_in_ms + s.duration_ms)
+    }
+}
+
+/// Duration edits coming from forms and partial API writes must keep the
+/// same animation range as trims made directly on the timeline.
+priv fn keep_source_span(old: Shot, mut edited: Shot) {
+    if !timeline_scene(old) || old.kind != edited.kind || old.video_path != edited.video_path { return }
+    if edited.trim_in_ms + edited.duration_ms < old.trim_in_ms + old.duration_ms {
+        edited.scene_span_ms = std.num.max(edited.scene_span_ms, render_span(old))
+    }
+}
+
+/// Time *at* the next cut, distinct from the preceding frame's frozen pose.
+/// This is the first time sample of the next visit to a procedural world.
+/// Conform to the source clock on a ramp and never run past available media.
+priv fn set_time_at_cut(p: Project, s: Shot) -> u64 {
+    if !retimed(s.motion) { return s.trim_in_ms + s.duration_ms }
+    let fps = if p.format.fps == 0 || p.format.fps > 240 { 30u64 } else { p.format.fps }
+    let count = edit_frame_count(s, fps)
+    let bounded = std.num.clamp(presented_source_ms(p, s, count), 0.0, render_span(s).to_f64())
+    std.f64.round(bounded).to_u64()
+}
+
+/// Render the original action, then trim the resulting footage. Compressing a
+/// three-second camera move into the head of a split would double its speed.
+pub fn render_span(s: Shot) -> u64 {
+    let required = s.trim_in_ms + s.duration_ms
+    if !timeline_scene(s) { return required }
+    std.num.max(required, std.num.min(s.scene_span_ms, 3_600_000u64))
+}
+
+/// A cutaway pauses this set. Only its next visit can resume a split take.
+/// Another camera on the same set, or a new copy of the take, ends the run.
+pub fn continues_take(p: Project, s: Shot) -> bool {
+    if s.scene_take.is_empty() { return false }
+    let .Some(ix) = find_shot_index(p, s.id) else { return false }
+    for i in ix + 1..p.shots.len() {
+        let next = p.shots[i]
+        if !s.world.is_empty() && (next.world != s.world || !is_directed(next)) { continue }
+        return s.scene_take == next.scene_take && next.kind == s.kind && next.world == s.world &&
+            next.trim_in_ms > s.trim_in_ms && next.reset_world == s.reset_world
+    }
+    false
+}
+
+priv fn reusable_segment(p: Project, s: Shot, preview: bool) -> Option<Shot> needs { std.sys.Fs } {
+    if s.scene_take.is_empty() || !timeline_scene(s) { return .None }
+    let key = shot_render_key(p, s)
+    let draft = rough_cut(p, preview)
+    for other in p.shots {
+        if other.id == s.id || s.scene_take != other.scene_take || shot_is_draft(other) != draft { continue }
+        if !matches_media(p, s, key, other) { continue }
+        if other.source_ms + 70 < render_span(s) || other.video_path.is_empty() { continue }
+        let have: Option<bool> = try std.sys.Fs.exists(other.video_path)
+        if have ?? false { return .Some(other.clone()) }
+    }
+    .None
+}
+
+/// A take stores the picture key from the actual render. Its ID changes
+/// when saved, so re-evaluating it as if it were a new shot would give the
+/// wrong clock in a shared world. Compare against the live edit instead.
+priv fn matches_finished_take(s: Shot, t: Shot, key: str) -> bool {
+    !key.is_empty() && t.render_key == key && t.kind == s.kind && t.status == "rendered" &&
+        t.last_error.is_empty() && t.video_path.ends_with(".mp4") &&
+        !shot_is_draft(t) && t.source_ms + 70 >= render_span(s) && render_span(t) == render_span(s)
+}
+
+/// Going from Final to a draft and back, or undoing a lens or material
+/// experiment, can recover an exact local take. Do not restore its notes,
+/// trim, animation overrides or edit decisions. A deliberate remake of the
+/// current picture and a live screen capture must still make new media.
+priv fn prior_local_take(root: str, p: Project, s: Shot) -> Option<Shot>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let baku = s.kind == "baku_3d" && is_directed(s)
+    if s.takes.is_empty() || (!baku && s.kind != "bloodshot_3d") || screen_site(s).is_some() ||
+        !s.image_path.is_empty() || !entrance(s).is_empty() || rough_cut(p, false) { return .None }
+    let key = shot_render_key(p, s)
+    if s.render_key == key && !s.video_path.is_empty() { return .None }
+    let .Ok(renders) = try project_subdir(root, p.id, "renders") else { return .None }
+    let n = s.takes.len()
+    for offset in 0..n {
+        let t = s.takes[n - offset - 1]
+        if !matches_finished_take(s, t, key) || !is_within_dir(t.video_path, renders) { continue }
+        if !t.blend_path.is_empty() && (!t.blend_path.ends_with(".blend") || !is_within_dir(t.blend_path, renders) ||
+            !(std.sys.Fs.exists(t.blend_path) ?? false)) { continue }
+        let .Ok(ffmpeg) = try need_ffmpeg() else { return .None }
+        let (w, h, rate, _) = directed_size(p, s, false)
+        let count = if baku { scene_frames(p.format, render_span(s), rate) }
+            else { std.num.max(1u64, ms_to_nearest_frame(render_span(s), rate)) }
+        if verify_movie(ffprobe_beside(ffmpeg), t.video_path, "${w}x$h", count, rate, baku) { return .Some(t.clone()) }
+    }
+    .None
+}

@@ -1,0 +1,102 @@
+namespace dxd_crimson
+
+// Resolve each set in edit order. An invalid operation (e.g. removing an
+// already missing object) interrupts that set until a reset or a held pose.
+// A bad *view* can still have a usable end state. A later delta can supply
+// the missing geometry, parent or camera, just as resolve_scene permits.
+priv struct SetWalk {
+    last: Map<str, std.json.Value>,
+    blocked: Map<str, str>,
+}
+
+priv fn set_walk() -> SetWalk {
+    SetWalk { last: Map.new<str, std.json.Value>(), blocked: Map.new<str, str>() }
+}
+
+priv fn visit_setup(mut walk: SetWalk, p: Project, s: Shot) -> std.json.Value fails { CrimsonError } {
+    let shared = !s.world.is_empty()
+    if shared {
+        if s.reset_world || s.world_pose.is_some() {
+            let _ = walk.blocked.remove(s.world)
+            let _ = walk.last.remove(s.world)
+        } else if walk.blocked.lookup(s.world) is .Some(reason) { fail scene_error(reason.clone()) }
+    }
+    let advances = shared && !continues_take(p, s)
+    let build: Result<std.json.Value, CrimsonError> = try {
+        let view = next_view(p, s, walk.last)?
+        // Guard the growing set before expanding its motion tracks.
+        check_scene_data(view)?
+        let end = if advances { cut_pose(p, s, view.clone())? } else { end_scene(view.clone())? }
+        if advances {
+            walk.last.insert(s.world.clone(), move end)
+        } else if shared && s.world_pose.is_some() {
+            walk.last.insert(s.world.clone(), world_base(p, s)?)
+        }
+        move view
+    }
+    match move build {
+        .Err(e) => {
+            if advances { walk.blocked.insert(s.world.clone(), e.message.clone()) }
+            fail move e
+        },
+        .Ok(view) => {
+            check_view_links(view, s)?
+            move view
+        },
+    }
+}
+
+// Direct edits must produce a working shot, even if they would trigger the
+// same diagnostic as yesterday. Only an untouched delta can have an old
+// problem while the editor repairs another part of the timeline.
+priv fn same_authored_setup(old: Shot, s: Shot) -> bool {
+    old.kind == s.kind && old.world == s.world && old.reset_world == s.reset_world &&
+        (old.scene == s.scene || scene_text(old.scene) == scene_text(s.scene)) &&
+        custom_source(old) == custom_source(s)
+}
+
+priv fn same_delta(old: Shot, s: Shot) -> bool {
+    old.world_pose == s.world_pose && same_authored_setup(old, s)
+}
+
+priv struct SetupIssue { ix: u64, reason: str }
+
+priv fn setup_reason(s: Shot, error: CrimsonError) -> str {
+    let prefix = "‘${s.name}’ "
+    if error.message.starts_with(prefix) { return error.message[prefix.len()..].clone() }
+    error.message.clone()
+}
+
+priv fn existing_setup_issues(p: Project) -> Map<str, SetupIssue> {
+    let issues = Map.new<str, SetupIssue>()
+    let walk = set_walk()
+    for i in 0..p.shots.len() {
+        let s = p.shots[i]
+        if is_directed(s) && (try visit_setup(mut walk, p, s)) is .Err(e) {
+            issues.insert(s.id.clone(), SetupIssue { ix: i, reason: setup_reason(s, e) })
+        }
+    }
+    issues
+}
+
+/// Gate edits against their source project. Never relax the persisted data
+/// format, transition rules or a new camera, entity, track or dependency.
+/// The common case needs just one forward pass and no baseline scene cache.
+pub fn validate_setup_change(before: Project, after: Project) fails { CrimsonError } {
+    check_direction_data(after)?
+    preserve_joins(before, after)?
+    let walk = set_walk()
+    let issues = Map.new<str, SetupIssue>()
+    let compared = false
+    for s in after.shots {
+        if !is_directed(s) { continue }
+        if (try visit_setup(mut walk, after, s)) is .Err(e) {
+            if !compared {
+                issues = existing_setup_issues(before)
+                compared = true
+            }
+            let .Some(old) = issues.lookup(s.id) else { fail e.clone() }
+            if !same_delta(before.shots[old.ix], s) || old.reason != setup_reason(s, e) { fail e.clone() }
+        }
+    }
+}

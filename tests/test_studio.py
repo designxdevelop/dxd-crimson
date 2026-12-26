@@ -136,6 +136,14 @@ def verify(tmp):
         for resource in ["motion/model.js", "output/output.js"]:
             _, script = request("GET", "/" + resource, raw=True)
             assert script == (repo / "web" / resource).read_bytes()
+        samples = list((repo / "web/surfaces").glob("*.png"))
+        assert len(samples) >= 8
+        for image in samples:
+            headers, data = request("GET", "/surfaces/" + image.name, raw=True)
+            assert headers["Content-Type"] == "image/png" and data == image.read_bytes()
+            assert data[:8] == b"\x89PNG\r\n\x1a\n" and data[16:24] == bytes.fromhex("0000010000000060")
+        request("GET", "/surfaces/app.js", status=404)
+        request("GET", "/surfaces/scan-missing.png", status=404)
         data = request("GET", BASE)["project"]
         data["shots"] = [{"id": "noise", "kind": "media", "name": "Grain", "video_path": footage.as_posix(),
                           "duration_ms": 200, "status": "ready"}]
@@ -166,6 +174,17 @@ def verify(tmp):
         assert saved["layers"] == layers and saved["shots"][0]["motion"] == motion
         assert saved["shots"][0]["video_path"] == footage.as_posix()
         assert json.loads(manifest.read_text())["layers"][0]["path"] == "assets/" + logo.name
+        # Preview is separate from delivery. Reassembling identical footage
+        # must not rewrite its source, a prior export or the saved edit.
+        keep = manifest.read_bytes()
+        result = request("POST", BASE + "/preview-film", {})
+        assert result["ok"] and result["master_mp4"].endswith("reel-local-preview.mp4")
+        film = Path(result["master_mp4"])
+        assert film.is_file() and manifest.read_bytes() == keep
+        video = json.loads(run(env, "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_streams", "-of", "json", film))["streams"][0]
+        assert (video["width"], video["height"], int(video["nb_frames"])) == (640, 426, FRAMES)
+        assert b"reel-local-preview.mp4" in run(env, BINARY, "preview-film", "reel")
+        assert manifest.read_bytes() == keep
 
         deliveries = [{"codec": "prores422hq"}, {"codec": "png"}]
         job = request("POST", BASE + "/assemble", {"make": False, "deliveries": deliveries})

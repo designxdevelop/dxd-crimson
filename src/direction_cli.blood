@@ -1,0 +1,194 @@
+namespace dxd_crimson
+
+/// All input files on this path are data. Only the operator supplies paths.
+priv fn direction_file(path: str) -> std.json.Value needs { std.sys.Fs } fails { CrimsonError } {
+    let raw = read_scene(path)?
+    let .Ok(data) = (try std.json.Value.parse(raw)) else { fail scene_error("Expected valid JSON in $path.") }
+    data
+}
+
+priv fn strict_count(args: [str], flag: str, fallback: u64) -> u64 fails { CrimsonError } {
+    if !has_flag(args, flag) { return fallback }
+    let value = flag_val(args, flag, "")
+    let parsed: Option<u64> = try std.num.parse_u64(value)
+    let .Some(n) = parsed else { fail crimson_err("bad_quality", "Give $flag a whole number.") }
+    n
+}
+
+priv fn direction_flags(args: [str], p: Project) -> DirectionReq needs { std.sys.Fs } fails { CrimsonError } {
+    let form = DirectionReq {}
+    if has_flag(args, "--file") {
+        let data = read_scene(flag_val(args, "--file", ""))?
+        let .Ok(input) = (try std.json.decode<DirectionReq>(data)) else { fail crimson_err("bad_direction", "Expected a direction JSON object.") }
+        form = input
+    }
+    if has_flag(args, "--vision") { form.creative_direction = flag_opt(args, "--vision") }
+    if has_flag(args, "--bible") { form.creative_bible = flag_opt(args, "--bible") }
+    if has_flag(args, "--vision-file") { form.creative_direction = .Some(read_scene(flag_val(args, "--vision-file", ""))?) }
+    if has_flag(args, "--bible-file") { form.creative_bible = .Some(read_scene(flag_val(args, "--bible-file", ""))?) }
+    if has_flag(args, "--local") && has_flag(args, "--no-local") { fail crimson_err("usage", "Choose --local or --no-local.") }
+    if has_flag(args, "--local") { form.prefer_local_3d = .Some(true) }
+    if has_flag(args, "--no-local") { form.prefer_local_3d = .Some(false) }
+    let r = form.render_3d ?? p.render_3d.clone()
+    r.quality = flag_val(args, "--quality", r.quality)
+    r.long_edge = strict_count(args, "--long-edge", r.long_edge)?
+    r.samples = strict_count(args, "--samples", r.samples)?
+    r.fps = strict_count(args, "--fps", r.fps)?
+    r.review = strict_count(args, "--review", r.review)?
+    if r.quality != "custom" && ["--long-edge", "--samples", "--fps"].any(|flag| has_flag(args, flag)) {
+        fail crimson_err("bad_quality", "Choose --quality custom to control the long edge, samples or frame rate.")
+    }
+    form.render_3d = .Some(r)
+    form
+}
+
+pub fn edit_direction_cli(root: str, args: [str], p: Project) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let next = if args.len() == 2 || (args.len() == 3 && args[2] == "--json") { p.clone() } else {
+        let form = direction_flags(args, p)?
+        save_direction(root, p, form)?
+    }
+    let data = DirectionReq { updated_at_ms: next.updated_at_ms, creative_direction: .Some(next.creative_direction),
+        creative_bible: .Some(next.creative_bible), prefer_local_3d: .Some(next.prefer_local_3d),
+        render_3d: .Some(next.render_3d), worlds: .Some(next.worlds) }
+    std.json.encode(data)
+}
+
+/// Dry run shared by the CLI and MCP. No project writes, media access or
+/// provider requests. The reply is bound to the edit that produced the request.
+pub fn offline_cinemify(repo: str, p: Project, target: str, instruction: str, source: str, response: Option<str>, include_manual: bool, frames: [Reference]) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    if include_manual && !target.is_empty() { fail crimson_err("bad_shot", "Use include_manual only for a whole storyboard.") }
+    let ids = selected_targets(p, target, include_manual)
+    if !target.is_empty() && ids.is_empty() { fail crimson_err("bad_shot", "Select an editable shot.") }
+    let out = BoardPreview { source: proposal_source(p, include_manual), bible: p.creative_bible.clone(), target: target.clone(), include_manual }
+    if response is .Some(raw) {
+        if source != out.source { fail crimson_err("stale_direction", "Pass the current source from the request. A changed board needs a new response.") }
+        read_board_reply(mut out, p, raw, ids, true)?
+        review_continuity(repo, p, mut out)?
+        return std.json.encode(out)
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("source", out.source)
+    let prompt = board_prompt(p, out, renderer_guides(repo, p.shots.any(|s| s.kind == "blender_3d"))?, ids, instruction, 0)?
+    if !frames.is_empty() {
+        prompt.push(TAKE_CRITIQUE)
+        w.key("frames")
+        w.begin_array()
+        for f in frames {
+            w.begin_object()
+            w.field_str("label", f.label)
+            w.field_str("mime", f.mime)
+            w.field_str("data", f.data)
+            w.end_object()
+        }
+        w.end_array()
+    }
+    w.field_str("prompt", prompt)
+    w.field("schema", std.json.Value.parse(board_schema(p)) ?? .Null)
+    w.end_object()
+    w.finish()
+}
+
+pub fn cinemify_cli(root: str, repo: str, args: [str], p: Project) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { CrimsonError } {
+    let target = flag_val(args, "--shot", "")
+    let instruction = flag_val(args, "--change", "")
+    let modes: Vec<bool> = [has_flag(args, "--apply"), has_flag(args, "--request"), has_flag(args, "--response")]
+    let frames = has_flag(args, "--review-frames")
+    let include_manual = has_flag(args, "--include-manual")
+    if include_manual && (!target.is_empty() || modes[0]) { fail crimson_err("usage", "Use --include-manual when requesting a board-wide proposal. Apply keeps its original scope.") }
+    if frames && (target.is_empty() || modes[0] || modes[2]) {
+        fail crimson_err("usage", "Use --review-frames with --shot ID for one writing request. Add --request to export the three pictures locally. Omit the flag when responding or applying.")
+    }
+    if modes.count(|yes| yes) > 1 { fail crimson_err("usage", "Choose one of --request, --response FILE or --apply FILE.") }
+    if has_flag(args, "--apply") {
+        let raw = read_scene(flag_val(args, "--apply", ""))?
+        let .Ok(proposal) = (try std.json.decode<BoardPreview>(raw)) else { fail crimson_err("bad_direction", "Expected a reviewed proposal from crimson cinemify.") }
+        if has_flag(args, "--only-here") { proposal.only_here = true }
+        let skip: Vec<str> = []
+        for item in flag_val(args, "--skip", "").split(",") { if !item.trim().is_empty() { skip.push(item.trim()) } }
+        let saved = save_direction(root, p, DirectionReq { proposal: .Some(proposal), skip })?
+        return std.json.encode(saved)
+    }
+    if has_flag(args, "--only-here") { fail crimson_err("usage", "Use --only-here when applying a single-shot proposal with --apply.") }
+    if has_flag(args, "--request") || has_flag(args, "--response") {
+        let response: Option<str> = if has_flag(args, "--response") { .Some(read_scene(flag_val(args, "--response", ""))?) } else { .None }
+        // An explicit CLI request is the only offline route that reads a take.
+        // MCP remains text only. Output pictures are data with no file paths.
+        let pictures: Vec<Reference> = if frames { take_frames(root, p, target)? } else { [] }
+        return offline_cinemify(repo, p, target, instruction, flag_val(args, "--source", ""), response, include_manual, pictures)?
+    }
+    if !target.is_empty() && board_targets(p, target).is_empty() { fail crimson_err("bad_shot", "Select an editable shot.") }
+    std.sys.Stdio.eprintln("${provider_label(p.provider.active)} · ${writing_passes(selected_targets(p, target, include_manual).len())} writing request(s). Provider charges may apply. This only returns a proposal.")
+    let preview = cinemify_board(root, repo, p, target, instruction, has_flag(args, "--references"), frames, include_manual, |t| std.sys.Stdio.eprintln(t))?
+    std.json.encode(preview)
+}
+
+/// A hand-written change is deliberately detached from automatic replacement.
+/// A later single-shot direction pass may revise it explicitly. The caller
+/// supplies only parsed data, validates on a copy and controls when to commit.
+pub fn update_scene_data(mut p: Project, ix: u64, data: std.json.Value, patch: bool, world: Option<str>, reset: Option<bool>) fails { CrimsonError } {
+    update_scoped_scene(mut p, ix, data, patch, world, reset, false)?
+}
+
+priv fn update_scoped_scene(mut p: Project, ix: u64, data: std.json.Value, patch: bool, world: Option<str>, reset: Option<bool>, only_here: bool) fails { CrimsonError } {
+    let s = p.shots[ix].clone()
+    if !scene_renderer(s.kind) || custom_source(s) { fail scene_error("Choose a local shot without an attached program or .blend.") }
+    if !data.is_object() && (!data.is_null() || patch || (world.is_none() && reset.is_none())) {
+        fail scene_error("Use a JSON object for an editable scene.")
+    }
+    keep_shown(mut s, false)
+    if world is .Some(name) { if name != s.world { s.world_pose = .None }; s.world = name.clone() }
+    if reset is .Some(value) { s.reset_world = value; s.world_pose = .None }
+    if s.kind == "bloodshot_3d" {
+        if data.is_null() || !s.world.is_empty() || s.reset_world { fail scene_error("Bloodshot needs studio JSON instead of a set.") }
+        let base = std.json.Value.parse(std.json.encode(s.bloodshot ?? BloodshotSettings {})) ?? .Null
+        s.bloodshot = .Some(studio_settings(if patch { scene_patch(base, data, false)? } else { data.clone() })?)
+        check_bloodshot(s)?
+    } else {
+        if !data.is_null() {
+            check_scene_data(data)?
+            s.scene = if patch { merge_shot_patch(s, data)? } else { data.clone() }
+        }
+        if !is_directed(s) { fail scene_error("Give this shot a scene or choose a shared set.") }
+        s.template = "directed"
+    }
+    s.local_issue = ""
+    s.standby = .None
+    s.standby_key = ""
+    s.setup_key = ""
+    let proposed = p.clone()
+    replace_shot_at(mut proposed.shots, ix, move s)
+    if only_here { isolate_visit(p, mut proposed, ix) }
+    validate_setup_change(p, proposed)?
+    p = move proposed
+}
+
+pub fn edit_scene_cli(root: str, args: [str], move p: Project) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let .Some(ix) = find_shot_index(p, args[2]) else { fail crimson_err("shot_not_found", "Choose a shot in this storyboard.") }
+    if has_flag(args, "--recover") {
+        if ["--file", "--patch", "--world", "--reset", "--continue", "--delta", "--only-here"].any(|flag| has_flag(args, flag)) {
+            fail crimson_err("usage", "Recover a finished take separately from changing the scene.")
+        }
+        let next = recover_blender_take(root, resolve_repo_root(), p, ix, flag_val(args, "--recover", ""))?
+        return std.json.encode(next.shots[ix])
+    }
+    let file = flag_val(args, "--file", "")
+    let patch = flag_val(args, "--patch", "")
+    if !file.is_empty() && !patch.is_empty() { fail crimson_err("usage", "Choose --file for a full setup or --patch for changes.") }
+    let world = flag_opt(args, "--world")
+    let reset: Option<bool> = if has_flag(args, "--continue") { .Some(false) } else if has_flag(args, "--reset") { .Some(true) } else { .None }
+    if !file.is_empty() || !patch.is_empty() || world.is_some() || reset.is_some() {
+        let data = if !file.is_empty() { direction_file(file)? } else if !patch.is_empty() { direction_file(patch)? } else { std.json.Value.Null }
+        if !file.is_empty() && data.is_null() { fail scene_error("Use a JSON object for an editable scene.") }
+        let before = p.clone()
+        update_scoped_scene(mut p, ix, data, !patch.is_empty(), world, reset, has_flag(args, "--only-here"))?
+        preflight_setup_change(resolve_repo_root(), before, p)?
+        p = save_project(root, move p)?
+    }
+    let s = p.shots[ix]
+    if s.kind == "bloodshot_3d" { return std.json.encode(s.bloodshot ?? BloodshotSettings {}) }
+    if has_flag(args, "--delta") { return s.scene.encode() }
+    resolve_scene(p, s)?.encode()
+}

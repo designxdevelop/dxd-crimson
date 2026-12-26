@@ -128,10 +128,30 @@ pub fn unnamed(s: Shot, text: str) -> str {
     out
 }
 
+/// Flow starts on the last included picture. A full take keeps its existing
+/// key, including when a faster source rate leaves extra pictures at the end.
+/// A tail trim changes the duration of the source animation relative to the
+/// cut, and a retime can move the handoff without changing the cut at all.
+priv fn flow_sample(p: Project, b: Shot, end: u64) -> str {
+    let span = render_span(b)
+    if span == end && b.trim_in_ms == 0 && !retimed(b.motion) { return "" }
+    let phase = pose_time(p, b)
+    if span == end {
+        let full = Shot { id: "", name: "", kind: b.kind.clone(), duration_ms: end }
+        if phase == pose_time(p, full) { return "" }
+    }
+    "|sample ${std.json.encode(phase)}|$span@${pose_rate(p)}"
+}
+
 pub fn film_key(p: Project, s: Shot) -> str {
     let out = "${unnamed(s, s.prompt)}|${picked_frame(s)}${cast_key(p, s)}"
-    // Footage is dear: a new length, grade or brand color of the clip before does not buy it again.
-    if flows_from(p, s) is .Some(b) { out.push("|flow ${if is_world(b) { "${std.path.file_name(b.script_path) ?? ""} ${b.headline}" } else { std.path.file_name(b.video_path) ?? "" }}") }
+    // A new grade, filename or brand color should not buy the film again.
+    if flows_from(p, s) is .Some(b) {
+        if is_directed(b) {
+            let end = b.trim_in_ms + b.duration_ms
+            out.push("|directed flow ${scene_identity(p, b)}|${elapsed_in_set(p, b)}|$end${flow_sample(p, b, end)}")
+        } else { out.push("|flow ${if is_world(b) { "${std.path.file_name(b.script_path) ?? ""} ${b.headline}" } else { std.path.file_name(b.video_path) ?? "" }}") }
+    }
     for (who, words) in spoken(p, s) {
         // Somebody who is only heard counts with their voice, whatever they look like.
         let place = if s.cast.find_index(|n| same_name(n, who)) is .Some(i) { "@$i" } else { "" }
@@ -143,7 +163,7 @@ pub fn film_key(p: Project, s: Shot) -> str {
 /// Something is made for this clip before the clip itself: the picture it moves over, the first frame of a film with a
 /// cast, or the scene of a world.
 pub fn has_still(p: Project, s: Shot) -> bool {
-    if is_world(s) { return own_scene(s).is_empty() }
+    if is_world(s) { return !is_directed(s) && own_scene(s).is_empty() }
     s.kind == "gemini_image" || (s.kind == "gemini_veo" && flows_from(p, s).is_none() && picked_frame(s).is_empty() && (made_after(s) || !cast_of(p, s).is_empty()))
 }
 
@@ -160,7 +180,7 @@ pub fn new_still(p: Project, s: Shot) -> bool { has_still(p, s) && (still_due(p,
 
 /// Who has to get a picture before that still can be made.
 pub fn missing_cast(p: Project, s: Shot) -> Vec<str> {
-    if !new_still(p, s) || !takes_pictures(p.provider) { return [] }
+    if wants_local(p, s) || !new_still(p, s) || !takes_pictures(p.provider) { return [] }
     cast_of(p, s).filter(|m| needs_picture(m)).map(|m| m.name.clone())
 }
 
@@ -199,6 +219,7 @@ priv const BEFORE: str = "This shot before"
 /// Outside of films the words go as they are.
 pub fn film_prompt(p: Project, s: Shot) -> str {
     let action = if s.prompt.is_empty() { "${p.brand.name} commercial motion shot: ${s.headline}" } else { s.prompt.clone() }
+    action.push(shot_notes(p, s))
     let lines = spoken(p, s)
     let (flows, lead) = (flows_from(p, s).is_some(), film_lead(p, s))
     if p.cast.is_empty() && lines.is_empty() && !flows && lead == 0 { return action }
@@ -262,14 +283,24 @@ pub fn make_portrait(root: str, p: Project, m: CastMember) -> (CastMember, str) 
 /// that each can be kept before the next one fails. `again` asks for another still of a clip that is finished.
 pub fn next_still(root: str, repo_root: str, mut p: Project, ix: u64, mut again: bool, say: |str| -> ()) -> Option<JobEvent> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
     let s = p.shots[ix].clone()
-    if is_world(s) { return next_scene(root, repo_root, mut p, ix, mut again, |t| say(t))? }
-    if !has_still(p, s) || (!again && !still_due(p, s) && (std.sys.Fs.exists(s.image_path) ?? false)) { return .None }
+    check_local_route(p, s)?
+    if is_world(s) {
+        if wants_local(p, s) || is_directed(s) { return .None }
+        return next_scene(root, repo_root, mut p, ix, mut again, |t| say(t))?
+    }
+    if !has_still(p, s) { return .None }
+    if !again && !still_due(p, s) {
+        if !(std.sys.Fs.exists(s.image_path) ?? false) {
+            fail crimson_err("no_picture", "The saved picture for ‘${s.name}’ is missing. Relink it or clear the picture to request a new one.")
+        }
+        return .None
+    }
     let cast = cast_of(p, s)
     let refs: Vec<Reference> = []
     if takes_pictures(p.provider) {
         for m in cast {
             let there = std.sys.Fs.exists(m.picture) ?? false
-            if needs_picture(m) || (!there && !own_picture(m)) {
+            if needs_picture(m) {
                 let (done, log) = make_portrait(root, p, m)?
                 if find_member(p, m.name) is .Some(at) { p.cast[at] = done.clone() }
                 return .Some(JobEvent { cast: [done], log })
@@ -289,6 +320,7 @@ pub fn next_still(root: str, repo_root: str, mut p: Project, ix: u64, mut again:
     let tmp = std.path.join(root, "tmp")
     s.image_path = std.path.join(project_subdir(root, p.id, "assets")?, "${if film { FIRST_FRAME } else { "" }}${s.id}-${now_ms()}-${std.sys.Process.pid()}.png")
     s.image_key = shot_image_key(p, s)
+    s.media_direction = notes_stamp(p, s)
     let log = if cast.is_empty() && !made_after(s) { project_image(p.provider, image_prompt(p, s), "", p.format, tmp, s.image_path)? }
         else { film_image(p.provider, still_prompt(p, s), refs, if film { small(film_shape(p.provider, p.format.aspect)) } else { p.format.clone() }, tmp, s.image_path)? }
     if !cast.is_empty() && !takes_pictures(p.provider) { log.push("\nThis picture model only reads: it was told what the cast looks like, but not shown.") }

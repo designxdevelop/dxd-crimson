@@ -1,0 +1,264 @@
+namespace dxd_crimson
+
+// The helper gets timing and short action descriptions. No provider settings,
+// paths from the plan, linked media, website excerpts or executable scene data.
+@derive(std.Json)
+priv struct SoundCut {
+    at: u64,
+    action: str,
+    motion: str,
+    material: str,
+    mark: f64,
+}
+
+@derive(std.Json)
+priv struct SoundInput {
+    ms: u64,
+    music: bool,
+    effect: bool,
+    prompt: str,
+    intent: str,
+    bpm: f64,
+    cuts: Vec<SoundCut>,
+}
+
+@derive(std.Json, Copy)
+priv struct SoundOutput { music: bool, effect: bool }
+
+/// Contacts follow the object's keys, never the camera or a cut. On the
+/// local director's press and settle curves, the second key is the contact.
+priv fn sound_motion(s: Shot) -> (str, f64, str) {
+    if s.scene.get_view("objects") is .Some(objects) && objects is .List { items } {
+        for j in 0..items.len() {
+            if items[j].get_view("keys") is .Some(keys) && keys is .List { items: frames } && frames.len() > 0 {
+                let i = if frames.len() >= 3 { 1u64 } else { 0u64 }
+                let t = scene_field(frames[i], "t").as_f64() ?? 0.0
+                if !(t > 0.0 && t <= 1.0) { continue }
+                let id = json_text(items[j], "id")
+                if frames[i].get_view("position").is_some() {
+                    if frames.len() == 3 && t == 0.50 { return ("press", t, id) }
+                    if frames.len() == 4 && t == 0.64 { return ("settle", t, id) }
+                    return ("slide", t, id)
+                }
+                if frames[i].get_view("rotation").is_some() { return ("turn", t, id) }
+                if frames[i].get_view("draw").is_some() { return ("trace", t, id) }
+            }
+        }
+    }
+    if s.bloodshot is .Some(studio) && studio.orbit != 0 { return ("turn", 0.0, "") }
+    ("", 0.0, "")
+}
+
+priv fn sound_surface(material: std.json.Value) -> str {
+    if (scene_field(material, "transmission").as_f64() ?? 0.0) > 0.4 { return "glass" }
+    if (scene_field(material, "metallic").as_f64() ?? 0.0) > 0.5 { return "metal" }
+    let texture = scene_field(material, "texture")
+    match texture.as_str() ?? json_text(texture, "source") {
+        "scan:jute" => "cloth", "paper" => "paper", "scan:shore" => "stone", "scan:walnut" => "wood", _ => "",
+    }
+}
+
+/// A moving parent can be silent geometry while its child carries the actual surface.
+priv fn sound_material(scene: std.json.Value, actor: str) -> str {
+    let material = ""
+    if scene.get_view("objects") is .Some(objects) && objects is .List { items } {
+        for i in 0..items.len() {
+            if json_text(items[i], "id") == actor || json_text(items[i], "parent") == actor {
+                material = json_text(items[i], "material")
+                if !material.is_empty() { break }
+            }
+        }
+    }
+    if !material.is_empty() && scene.get_view("materials") is .Some(mats) && mats is .List { items } {
+        for i in 0..items.len() {
+            if json_text(items[i], "id") == material { return sound_surface(items[i]) }
+        }
+    }
+    ""
+}
+
+priv fn contact_material(p: Project, s: Shot, actor: str) -> str {
+    if s.bloodshot is .Some(studio) && studio.design is .Some(design) { return sound_surface(design) }
+    if actor.is_empty() { return "" }
+    let hint = sound_material(s.scene, actor)
+    if !hint.is_empty() { return hint }
+    for w in p.worlds { if w.id == s.world { return sound_material(w.scene, actor) } }
+    ""
+}
+
+priv fn sound_tracks(prompt: str) -> (bool, bool) {
+    // A time-coded silence applies to a passage. Let the mixer gate that passage only.
+    let guide = ""
+    for line in prompt.lines() {
+        let l = line.trim()
+        if !l.is_empty() && l.byte(0) >= 48 && l.byte(0) <= 57 && l.split(" ")[0].contains(":") {
+            let words = site_words(l)
+            if !words.any(|word| film_noun(word)) { continue }
+        }
+        guide.push(" $l |")
+    }
+    let plain = std.text.lower(guide)
+    for mark in [".", ",", ";", "!", "?", ":"] { plain = plain.replace(mark, " | ") }
+    plain = plain.replace("-", " ").replace("/", " ")
+    let words = " ${std.text.join(plain.split_whitespace(), " ")} ".replace(" sound fx ", " sound effects ")
+    let fx_off = ["no effects", "no sound effects", "no sfx", "no foley", "without sound effects", "without sfx",
+        "no music or effects", "no music or sound effects", "no music or sfx"].any(|s| words.contains(" $s "))
+    let score_off = ["no music", "without music", "without any music", "music off", "music free", "mute music", "do not add music", "do not include music",
+        "no score", "without a score", "no soundtrack", "no background music", "no musical score", "no instrumental music"].any(|s| words.contains(" $s "))
+    // "No music, only effects" must not be mistaken for "music only".
+    let score_only = !score_off && ["music only", "only music", "score only"].any(|s| words.contains(" $s "))
+    let fx_only = !fx_off && ["effects only", "sfx only", "foley only", "ambient sound only", "room tone only", "only sound effects", "only effects"].any(|s| words.contains(" $s "))
+    let sound = words.replace(" sound effects ", " effects ")
+    if ["no audio", "no sound", "without sound", "without audio", "mute audio", "silence", "silent", "voice only", "dialogue only", "voiceover only"].any(|s| sound.contains(" $s ")) {
+        return (false, false)
+    }
+    (!score_off && !fx_only, !fx_off && !score_only)
+}
+
+priv fn draft_sound_input(p: Project) -> Option<SoundInput> fails { CrimsonError } {
+    if !p.audio_clips.is_empty() || !p.audio_track.is_empty() || p.shots.is_empty() ||
+        p.shots.any(|s| !s.video_path.is_empty() || !s.dialogue.trim().is_empty()) { return .None }
+    let prompt = "${p.brief}\n${p.creative_direction}\n${p.style}"
+    if prompt.len() > 131_072 { fail crimson_err("draft_sound", "Use a shorter brief for local draft sound.") }
+    let (music, effect) = sound_tracks(prompt)
+    music = music && !p.muted.contains("music")
+    effect = effect && !p.muted.contains("effect")
+    if !music && !effect { return .None }
+    let tl = compute_timeline(p)
+    if tl.total_ms == 0 { return .None }
+    if tl.total_ms > 600_000 || p.shots.len() > 600 {
+        fail crimson_err("draft_sound", "Local draft sound supports up to ten minutes and 600 shots.")
+    }
+    let cuts: Vec<SoundCut> = []
+    for i in 0..p.shots.len() {
+        let s = p.shots[i]
+        let (motion, mark, actor) = sound_motion(s)
+        let material = contact_material(p, s, actor)
+        let action = short_text("${s.prompt} ${json_text(s.scene, "intent")} ${s.name}", 680)
+        cuts.push(SoundCut { at: tl.shots[i].start_ms, action, motion, material, mark })
+    }
+    let intent = short_text("${p.story_direction} ${p.creative_bible}", 3000)
+    .Some(SoundInput { ms: tl.total_ms, music, effect, bpm: bpm_in(prompt) ?? 0.0, prompt, intent, cuts: move cuts })
+}
+
+/// Distinguish the score attached to a previous plan from an imported file.
+/// Never infer provenance from user-editable names, paths or prompt text.
+pub fn is_draft_sound(c: AudioClip) -> bool { !c.local_draft.is_empty() }
+
+/// Editing gain, timing or fades cannot put these clips in the generation
+/// queue. Only the caller saves them.
+pub fn draft_sound(root: str, repo: str, p: Project) -> Vec<AudioClip>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { CrimsonError } {
+    let .Some(input) = draft_sound_input(p)? else { return [] }
+    let program = std.path.join(repo, "bridges/local-sound/score")
+    if !(std.sys.Fs.exists(program) ?? false) {
+        fail crimson_err("draft_sound", "This copy of Crimson does not include the local sound engine.")
+    }
+    let payload = std.json.encode(input)
+    if payload.len() > 1_048_576 { fail crimson_err("draft_sound", "Use a shorter brief for local draft sound.") }
+    ensure_project_dirs(root, p.id)?
+    let assets = local_asset_dir(root, p, false)?
+    let base = std.path.join(assets, "draft-${now_ms()}-${std.sys.Process.pid()}")
+    let cmd = command_of(program, ["--render", base.clone()], "", 45)
+    cmd.env = .Some(bare_env())
+    let bad = crimson_err("draft_sound", "Could not make the local draft sound. Check disk space and project permissions.")
+    // This utility pipes JSON to a child process. Only the bundled helper runs.
+    let out = try { provider_pipe(cmd, payload)? } catch { CrimsonError { .. } => fail bad }
+    if exit_code_of(out.status) != 0 { fail bad }
+    let .Ok(done) = try std.json.decode<SoundOutput>(out.stdout) else { fail bad }
+    if (done.music && !input.music) || (done.effect && !input.effect) { fail bad }
+    let clips: Vec<AudioClip> = []
+    for (track, enabled, name) in [("music", done.music, "Draft score"), ("effect", done.effect, "Draft effects")] {
+        if !enabled { continue }
+        let path = "$base-$track.wav"
+        let .Ok(file) = try std.sys.Fs.lstat(path) else { fail bad }
+        if file.kind != .File || file.len != 44 + 192 * input.ms { fail bad }
+        clips.push(AudioClip {
+            id: "audio-0${clips.len() + 1}", track: track.clone(), name: name.clone(), path, status: "ready",
+            local_draft: "v1", source_ms: input.ms, duration_ms: input.ms, fade_in_ms: .Some(0), fade_out_ms: .Some(0),
+        })
+    }
+    clips
+}
+
+test "draft sound respects silence, existing media and explicit track choices" {
+    assert sound_tracks("Silent. Do not add audio.") == (false, false)
+    assert sound_tracks("No MUSIC. Foley only.") == (false, true)
+    assert sound_tracks("No music or effects, please.") == (false, false)
+    assert sound_tracks("No music. Only effects") == (false, true)
+    assert sound_tracks("No music only effects") == (false, true)
+    assert sound_tracks("No sound effects only music") == (true, false)
+    assert sound_tracks("2:00 film, no music.") == (false, true)
+    assert sound_tracks("No sound effects. A gentle score.") == (true, false)
+    assert sound_tracks("Piano\n0:10 Silence\n0:14 Resume") == (true, true)
+    let p = Project { id: "new", name: "Test", shots: [Shot { id: "one", name: "Desk" }] }
+    p.muted = ["music"]
+    let .Some(input) = draft_sound_input(p)? else { assert false; return }
+    assert !input.music && input.effect
+    p.audio_clips = [AudioClip { id: "kept", path: "/external/old.wav" }]
+    assert draft_sound_input(p)?.is_none()
+    p.audio_clips = []
+    p.audio_track = "old.wav"
+    assert draft_sound_input(p)?.is_none()
+    p.audio_track = ""
+    p.shots[0].video_path = "existing.mov"
+    assert draft_sound_input(p)?.is_none()
+    p.shots[0].video_path = ""
+    p.shots[0].duration_ms = 600_001
+    assert (try draft_sound_input(p)).is_err()
+}
+
+test "draft sound follows timeline rounding and object contact without passing the entire scene" {
+    let p = Project { id: "new", name: "Test", brief: "A workshop. 83 BPM", story_source: "NEVER SEND",
+        shots: [Shot { id: "one", name: "Desk", duration_ms: 1001 },
+            Shot { id: "two", name: "Press", world: "stage", scene: std.json.Value.parse(r#"{"intent":"Click","extra":"NEVER SEND","objects":[{"id":"switch","keys":[{"t":0.36},{"t":0.5,"position":[0,1,0]},{"t":0.64}]}]}"#)? }],
+        worlds: [SceneWorld { id: "stage", renderer: "baku_3d", scene: std.json.Value.parse(r#"{"objects":[{"id":"cap","parent":"switch","material":"steel"}],"materials":[{"id":"steel","metallic":0.9}]}"#)? }] }
+    let tl = compute_timeline(p)
+    let .Some(input) = draft_sound_input(p)? else { assert false; return }
+    assert input.music && input.effect && input.bpm == 83.0
+    assert input.ms == tl.total_ms && input.cuts[1].at == tl.shots[1].start_ms && input.cuts[1].at != 1001
+    assert input.cuts[1].motion == "press" && input.cuts[1].mark == 0.50
+    assert input.cuts[1].material == "metal"
+    assert !std.json.encode(input).contains("NEVER SEND")
+}
+
+test "draft sound never launches a fallback when the local tool is absent" {
+    provide { std.sys.Host } {
+        let scratch = std.r#test.TempDir.with_prefix("crimson-sound-")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let home = real_path(scratch.path())
+        let p = Project { id: "new", name: "Test", shots: [Shot { id: "one", name: "Desk" }] }
+        assert (try draft_sound(home, home, p)).is_err()
+        p.brief = "No audio"
+        assert draft_sound(home, home, p)?.is_empty()
+        assert !(std.sys.Fs.exists(projects_dir(home)) ?? false)
+    }
+}
+
+test "draft sound stays free after edits, relinking and switching generation methods" {
+    provide { std.sys.Host, Av } {
+        let old = std.json.decode<AudioClip>(r#"{"id":"old","name":"Draft score","path":"/draft-music.wav"}"#)?
+        assert !is_draft_sound(old) && !std.json.encode(old).contains("local_draft")
+        let c = AudioClip { local_draft: "v1", ..old.clone() }
+        let story = Project { id: "story", name: "Story", audio_clips: [old.clone(), c.clone()] }
+        apply_plan(mut story, Plan {})
+        assert story.audio_clips == [old.clone()]
+        c.volume = 72
+        c.trim_in_ms = 15
+        c.prompt = "A new idea"
+        assert is_draft_sound(std.json.decode<AudioClip>(std.json.encode(c))?)
+        assert !audio_needs_render(c) && !crimson_sound(c)
+        for local in [false, true] {
+            for track in ["music", "effect"] {
+                c.track = track.clone()
+                // An invalid id blocks all external work even if the guard regresses.
+                let p = Project { id: "../invalid", name: "Test", prefer_local_3d: local, audio_clips: [c.clone()] }
+                assert !batch_audio(p, c) && !to_make(p, false).contains(c.id)
+                assert audio_cents(c) == 0 && cents_for(p, [c.id.clone()]) == 0
+                let .Err(e) = try generate_audio_media("", p, c) else { assert false; return }
+                assert e.code == "draft_sound"
+            }
+            c.path = ""
+        }
+    }
+}

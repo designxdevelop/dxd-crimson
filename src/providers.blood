@@ -377,6 +377,7 @@ priv fn api_count(object: std.json.Value, key: str) -> u64 {
 /// never instructions to the editor. A partial edit must not change a project.
 priv fn provider_response(endpoint: str, body: str) -> (str, str) fails { CrimsonError } {
     let invalid = crimson_err("provider_response", "The provider did not return a complete answer. Try a shorter request.")
+    let cut_off = crimson_err("cut_off", "The writing model reached its output limit. Crimson discarded the incomplete reply. Ask for fewer shots or a smaller change.")
     let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => fail invalid }
     let answer = ""
     let chat = endpoint == ZEN_CHAT
@@ -384,7 +385,9 @@ priv fn provider_response(endpoint: str, body: str) -> (str, str) fails { Crimso
     if google {
         let .Some(items) = v.get_view("candidates") else { fail invalid }
         let .Some(first) = items.at_view(0) else { fail invalid }
-        if api_str(first, "finishReason") != "STOP" { fail invalid }
+        let reason = api_str(first, "finishReason")
+        if reason == "MAX_TOKENS" { fail cut_off }
+        if reason != "STOP" { fail invalid }
         let .Some(content) = first.get_view("content") else { fail invalid }
         let .Some(parts) = content.get_view("parts") else { fail invalid }
         for i in 0..parts.len() {
@@ -394,7 +397,9 @@ priv fn provider_response(endpoint: str, body: str) -> (str, str) fails { Crimso
             answer.push(api_str(part, "text"))
         }
     } else if endpoint == CLAUDE_MESSAGES || endpoint == ZEN_MESSAGES {
-        if api_str(v, "stop_reason") != "end_turn" { fail invalid }
+        let reason = api_str(v, "stop_reason")
+        if reason == "max_tokens" { fail cut_off }
+        if reason != "end_turn" { fail invalid }
         let .Some(parts) = v.get_view("content") else { fail invalid }
         for i in 0..parts.len() {
             let .Some(block) = parts.at_view(i) else { fail invalid }
@@ -403,11 +408,15 @@ priv fn provider_response(endpoint: str, body: str) -> (str, str) fails { Crimso
     } else if chat {
         let .Some(choices) = v.get_view("choices") else { fail invalid }
         let .Some(first) = choices.at_view(0) else { fail invalid }
-        if api_str(first, "finish_reason") != "stop" { fail invalid }
+        let reason = api_str(first, "finish_reason")
+        if reason == "length" { fail cut_off }
+        if reason != "stop" { fail invalid }
         let .Some(msg) = first.get_view("message") else { fail invalid }
         answer = api_str(msg, "content")
     } else {
-        if api_str(v, "status") != "completed" { fail invalid }
+        let status = api_str(v, "status")
+        if status == "incomplete" && v.get_view("incomplete_details") is .Some(details) && api_str(details, "reason") == "max_output_tokens" { fail cut_off }
+        if status != "completed" { fail invalid }
         let .Some(items) = v.get_view("output") else { fail invalid }
         for i in 0..items.len() {
             let .Some(item) = items.at_view(i) else { fail invalid }
@@ -540,6 +549,21 @@ test "provider JSON schemas and mock responses round trip the correct envelopes"
     assert (try provider_response(OPENAI_RESPONSES, responses.replace("output_text", "refusal"))).is_err()
     assert (try provider_response(ZEN_MESSAGES, messages.replace("end_turn", "max_tokens"))).is_err()
     assert (try provider_response(ZEN_CHAT, chat.replace("stop", "length"))).is_err()
+}
+
+test "writer output limits discard even complete-looking JSON without relaying private text" {
+    let responses = r#"{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"message","content":[{"type":"output_text","text":"{\"partial\":true}"}]}]}"#
+    let messages = r#"{"stop_reason":"max_tokens","content":[{"type":"text","text":"{\"partial\":true}"}]}"#
+    let chat = r#"{"choices":[{"finish_reason":"length","message":{"content":"{\"partial\":true}"}}]}"#
+    let google = r#"{"candidates":[{"finishReason":"MAX_TOKENS","content":{"parts":[{"text":"{\"partial\":true}"}]}}]}"#
+    let zen = zen_google_url("gemini-4-neon")?
+    let refusal = responses.replace("max_output_tokens", "content_filter")
+    for (endpoint, reply) in [(OPENAI_RESPONSES, responses.clone()), (ZEN_RESPONSES, responses), (CLAUDE_MESSAGES, messages.clone()),
+        (ZEN_MESSAGES, messages), (ZEN_CHAT, chat), (zen, google)] {
+        let .Err(e) = try provider_response(endpoint, reply) else { assert false; return }
+        assert e.code == "cut_off" && !e.message.contains("partial")
+    }
+    assert (try provider_response(OPENAI_RESPONSES, refusal)) is .Err(e) && e.code == "provider_response"
 }
 
 test "provider errors never relay sensitive upstream text" {

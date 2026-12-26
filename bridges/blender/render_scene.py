@@ -7,6 +7,8 @@
 
 Config keys (all optional): headline, subheadline, droplet, primary_color, accent_color, bg_color, image_path,
 width, height, fps, frames, samples, engine (BLENDER_EEVEE | CYCLES) and, for a PNG, frame.
+Supply scene (SCENE.md) instead of a template to render a directed set with Cycles.
+quality is draft, preview, final or custom. review=1 checks, review=2 allows opted-in repairs.
 In render_blend mode only the keys that are present override the file's own settings.
 
 MP4 output is always a PNG sequence encoded by FFmpeg, so it depends neither on Blender's video
@@ -14,6 +16,7 @@ output nor on a display. Prints one line prefixed CRIMSON_JSON: and exits non-ze
 Blender may print after that line: scan for the prefix instead of reading the last line.
 """
 import argparse
+from contextlib import ExitStack
 import json
 import math
 import os
@@ -23,6 +26,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 import bpy
 from mathutils import Vector
@@ -61,6 +65,21 @@ def load_config(path):
     if not isinstance(cfg, dict):
         raise ValueError("config must be a JSON object")
     cfg = {k: v for k, v in cfg.items() if v is not None}
+    if "scene" in cfg:
+        for key, maximum in {"width": 16384, "height": 16384, "fps": 240, "frames": 864000,
+                             "samples": 65536}.items():
+            x = cfg.get(key, DEFAULTS[key])
+            if type(x) is not int or not 1 <= x <= maximum:
+                raise ValueError(f"config.{key} must be an integer from 1 to {maximum}")
+        if cfg.get("engine", "CYCLES") != "CYCLES":
+            raise ValueError("Directed Blender shots use Cycles")
+        if "frame" in cfg and (type(cfg["frame"]) is not int or not 1 <= cfg["frame"] <= cfg.get("frames", DEFAULTS["frames"])):
+            raise ValueError("config.frame must be a frame number in this shot")
+        if type(cfg.get("elapsed_ms", 0)) is not int or not 0 <= cfg.get("elapsed_ms", 0) <= 10**12:
+            raise ValueError("config.elapsed_ms must be a nonnegative world clock in milliseconds")
+        cache_id = cfg.get("cache_id", "")
+        if not isinstance(cache_id, str) or not re.fullmatch(r"[a-zA-Z0-9._-]{0,120}", cache_id):
+            raise ValueError("config.cache_id must be a short identifier, without paths")
     for key in ("width", "height", "fps", "frames", "samples"):
         if key in cfg:
             cfg[key] = int(cfg[key])
@@ -82,6 +101,8 @@ def rgba(value):
 
 class Rig:
     """The config plus the helpers every template builds with."""
+
+    rgba = staticmethod(rgba)
 
     def __init__(self, cfg):
         c = {**DEFAULTS, **cfg}
@@ -402,6 +423,43 @@ TEMPLATES = {"product_hero": product_hero, "title_card": title_card, "image_card
 
 # ---------- render ----------
 
+def progress(message):
+    """Small events for the editor. A closed parent cannot spoil a take."""
+    try:
+        print("CRIMSON_STEP:" + message, flush=True)
+    except OSError:
+        pass
+
+
+def configure_device(scene):
+    """Use actual Cycles devices. No preferences are saved outside this process."""
+    if scene.render.engine != "CYCLES":
+        return "scene"
+    scene.render.use_persistent_data = True
+    requested = os.environ.get("CRIMSON_BLENDER_DEVICE", "AUTO").upper()
+    if requested != "CPU":
+        try:
+            prefs = bpy.context.preferences.addons["cycles"].preferences
+            available = {kind for kind, *_ in prefs.get_device_types(bpy.context)}
+            for kind in ("METAL", "OPTIX", "CUDA", "HIP", "ONEAPI"):
+                if kind not in available or requested not in ("AUTO", "GPU", kind):
+                    continue
+                prefs.compute_device_type = kind
+                prefs.refresh_devices()
+                names = [d.name for d in prefs.devices if d.type == kind]
+                if names:
+                    for device in prefs.devices:
+                        device.use = device.type == kind
+                    scene.cycles.device = "GPU"
+                    scene.cycles.denoising_use_gpu = True
+                    return f"{kind} · {', '.join(names)}"
+        except (KeyError, RuntimeError, TypeError, AttributeError) as err:
+            print(f"Cycles device unavailable ({err}). Using CPU.", flush=True)
+    scene.cycles.device = "CPU"
+    scene.cycles.denoising_use_gpu = False
+    return "CPU"
+
+
 def find_ffmpeg():
     path = os.environ.get("FFMPEG_BIN") or shutil.which("ffmpeg") or next(
         (p for p in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg") if os.access(p, os.X_OK)), None)
@@ -426,34 +484,101 @@ def apply_overrides(scene, cfg):
         scene.eevee.taa_render_samples = scene.cycles.samples = cfg["samples"]
 
 
+def shoot(scene, on_retry=None, **options):
+    try:
+        result = bpy.ops.render.render(**options)
+    except RuntimeError as err:
+        if scene.render.engine == "CYCLES" and scene.cycles.device == "GPU":
+            print(f"Cycles GPU failed ({err}). Retrying locally on CPU.", flush=True)
+            scene.cycles.device = "CPU"
+            scene.cycles.denoising_use_gpu = False
+        elif scene.render.engine != "CYCLES":
+            print(f"{scene.render.engine} failed ({err}). Retrying locally in Cycles.", flush=True)
+            scene.render.engine = "CYCLES"
+        else:
+            raise
+        if on_retry:
+            on_retry()
+        result = bpy.ops.render.render(**options)
+    if "FINISHED" not in result:
+        raise RuntimeError("Blender cancelled this render")
+
+
 def render_still(scene, path):
     scene.render.filepath = path
-    try:
-        bpy.ops.render.render(write_still=True)
-    except RuntimeError as err:
-        if scene.render.engine == "CYCLES":
-            raise
-        print(f"{scene.render.engine} failed ({err}); falling back to Cycles", flush=True)
-        scene.render.engine = "CYCLES"
-        bpy.ops.render.render(write_still=True)
+    shoot(scene, write_still=True)
     if not os.path.isfile(path):
         raise RuntimeError(f"Blender wrote no image at frame {scene.frame_current}")
 
 
-def render(scene, cfg, out, default_frame):
+def directed_animation(scene, cfg, device, out, tmp, cleanup):
+    from scene_cache import checkpoint
+
+    r = scene.render
+    assets = set()
+    if any(o["type"] == "text" for o in cfg["scene"]["objects"]):
+        assets.update(bpy.path.abspath(font.filepath) for font in bpy.data.fonts
+                      if font.users and os.path.isfile(bpy.path.abspath(font.filepath)))
+    if any(layer["pattern"] in ("normal", "image") for mat in cfg["scene"].get("materials", [])
+           for layer in mat.get("layers", [])):
+        assets.add(cfg["image_path"])
+    runtime = {
+        "blender": bpy.app.build_hash.decode(), "device": "CPU" if scene.cycles.device == "CPU" else device,
+        "raster": [r.resolution_x, r.resolution_y, int(r.image_settings.color_depth), scene.frame_end],
+        "review": [scene.camera.data.shift_x, scene.camera.data.shift_y, scene.view_settings.exposure],
+    }
+    cache = cleanup.enter_context(checkpoint(out, cfg, runtime, sorted(assets), tmp))
+    resumed = cache.count
+    r.filepath = str(cache.folder / "f######")
+    if r.filepath != str(cache.folder / "f######"):
+        raise ValueError("Choose a shorter local output path for this Blender render")
+
+    def restart():
+        nonlocal resumed
+        resumed = 0
+        cache.invalidate()
+        scene.frame_start = 1
+        progress("cpu")
+
+    def started(current, *_):
+        progress(f"frame {current.frame_current} {current.frame_end}")
+
+    if resumed < scene.frame_end:
+        # Keep Cycles' persistent acceleration structures and shaders across the shot.
+        scene.frame_start = resumed + 1
+        if resumed:
+            progress(f"resumed {resumed}")
+        bpy.app.handlers.render_pre.append(started)
+        bpy.app.handlers.render_write.append(cache.written)
+        try:
+            shoot(scene, animation=True, on_retry=restart)
+        finally:
+            bpy.app.handlers.render_write.remove(cache.written)
+            bpy.app.handlers.render_pre.remove(started)
+            scene.frame_start = 1
+    for frame in range(1, scene.frame_end + 1):
+        if not (cache.folder / f"f{frame:06d}.png").is_file():
+            raise RuntimeError(f"Blender did not finish frame {frame}")
+    return str(cache.folder), resumed
+
+
+def render(scene, cfg, out, default_frame, device):
     r = scene.render
     # A .blend saved for video output only offers movie formats until the media type changes.
     r.image_settings.media_type = "IMAGE"
     r.image_settings.file_format = "PNG"
     r.image_settings.color_mode = "RGB"
-    r.image_settings.color_depth = "8"
+    r.image_settings.color_depth = "16" if "scene" in cfg and cfg.get("quality") == "final" else "8"
+    if "scene" in cfg:
+        r.image_settings.compression = 15
     r.use_file_extension = True
     r.use_multiview = False
     if not scene.camera:
         raise RuntimeError("the scene has no active camera")
     width, height = (n * r.resolution_percentage // 100 for n in (r.resolution_x, r.resolution_y))
 
-    with tempfile.TemporaryDirectory(prefix="crimson-") as tmp:
+    resumed = 0
+    with tempfile.TemporaryDirectory(prefix="crimson-") as tmp, ExitStack() as cleanup:
         if out.lower().endswith(".png"):
             count = 1
             scene.frame_set(int(cfg.get("frame", default_frame)))
@@ -465,14 +590,22 @@ def render(scene, cfg, out, default_frame):
             count = len(frames)
             if not count:
                 raise RuntimeError("the frame range is empty")
-            for i, frame in enumerate(frames):
-                scene.frame_set(frame)
-                render_still(scene, os.path.join(tmp, f"f{i:05d}.png"))
+            if "scene" in cfg:
+                folder, resumed = directed_animation(scene, cfg, device, out, tmp, cleanup)
+                pattern = "f%06d.png"
+            else:
+                folder = tmp
+                for i, frame in enumerate(frames):
+                    progress(f"frame {i + 1} {count}")
+                    scene.frame_set(frame)
+                    render_still(scene, os.path.join(tmp, f"f{i:05d}.png"))
+                pattern = "f%05d.png"
             width, height = width // 2 * 2, height // 2 * 2  # yuv420p needs even sides
             done = os.path.join(tmp, "clip.mp4")
+            progress("encode")
             run = subprocess.run(
-                [ffmpeg, "-v", "error", "-nostdin", "-y", "-framerate", f"{r.fps / r.fps_base:.6f}",
-                 "-i", os.path.join(tmp, "f%05d.png"),
+                [ffmpeg, "-v", "error", "-nostdin", "-y", "-xerror", "-framerate", f"{r.fps / r.fps_base:.6f}",
+                 "-start_number", str(frames[0] if "scene" in cfg else 0), "-i", os.path.join(folder, pattern),
                  # setparams: the sRGB label of Blender's PNGs would win over the options below.
                  "-vf", f"crop={width}:{height}:0:0,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=color_trc=bt709",
                  "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
@@ -482,10 +615,11 @@ def render(scene, cfg, out, default_frame):
                 raise RuntimeError(f"ffmpeg failed: {run.stderr.strip()[-800:]}")
         os.makedirs(os.path.dirname(out), exist_ok=True)
         shutil.move(done, out)  # only a finished file ever replaces the previous render
-    return {"frames": count, "width": width, "height": height, "engine": r.engine}
+    return {"frames": count, "width": width, "height": height, "engine": r.engine, "resumed_frames": resumed}
 
 
 def main():
+    started = time.perf_counter()
     argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
     args = parse_args(argv)
     out = os.path.abspath(args.out)
@@ -493,12 +627,33 @@ def main():
         raise ValueError("--out must end in .png or .mp4")
     cfg = load_config(args.config)
 
+    review, device = [], "scene"
     if args.mode == "template":
-        TEMPLATES[args.template](Rig(cfg))
-        scene = bpy.context.scene
+        rig = Rig(cfg)
+        scene = rig.scene
+        if "scene" in cfg:
+            # Resolve only siblings of this trusted bridge, never a project or asset directory.
+            sys.dont_write_bytecode = True
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            from directed_scene import build
+            objects = build(rig, cfg)
+        else:
+            TEMPLATES[args.template](rig)
+        device = configure_device(scene)
+        print(f"Crimson Blender · {device}", flush=True)
+        progress("device " + device.split(" · ")[0])
+        if "scene" in cfg and cfg.get("review"):
+            from scene_review import evaluate
+            progress("inspect")
+            review = evaluate(scene, cfg, objects, render_still)
+            if scene.cycles.device == "CPU" and device != "CPU":
+                progress("cpu")
+            scene["crimson_review"] = json.dumps(review)
         default_frame = (scene.frame_start + scene.frame_end) // 2
         blend = os.path.abspath(args.save_blend) if args.save_blend else ""
     else:
+        if "scene" in cfg:
+            raise ValueError("Choose either a directed scene or an existing .blend for this shot")
         if not bpy.data.filepath:
             raise ValueError("render_blend needs a .blend: blender -b file.blend --python render_scene.py -- ...")
         scene = bpy.context.scene
@@ -508,7 +663,13 @@ def main():
     if args.save_blend:
         os.makedirs(os.path.dirname(blend), exist_ok=True)
         bpy.ops.wm.save_as_mainfile(filepath=blend, copy=True)
-    return {"ok": True, "out": out, "blend": blend, **render(scene, cfg, out, default_frame)}
+    ready = time.perf_counter()
+    media = render(scene, cfg, out, default_frame, device)
+    if scene.render.engine == "CYCLES" and scene.cycles.device == "CPU":
+        device = "CPU"
+    return {"ok": True, "out": out, "blend": blend, "device": device, "review": review,
+            "build_seconds": round(ready - started, 3), "render_seconds": round(time.perf_counter() - ready, 3),
+            **media}
 
 
 if __name__ == "__main__":

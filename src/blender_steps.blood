@@ -1,0 +1,109 @@
+namespace dxd_crimson
+
+/// Only small, explicitly recognized events enter the editor. Blender also
+/// writes detailed sample logs to these pipes. Keep a bounded diagnostic tail
+/// and the one final bridge report instead of buffering a feature-length job.
+priv struct CyclesSteps {
+    device: str = "Blender",
+    first: u64 = 0,
+    began: u64 = 0,
+    tail: str = "",
+    report: str = "",
+}
+
+priv fn cycles_step(mut state: CyclesSteps, line: str, count: u64, now: u64) -> str {
+    if line.starts_with("CRIMSON_JSON:") {
+        state.report = line[13..line.len()].trim()
+        return ""
+    }
+    if !line.starts_with("CRIMSON_STEP:") {
+        if line.len() <= 4096 {
+            if state.tail.len() + line.len() > 8192 { state.tail = "" }
+            state.tail.push("$line\n")
+        }
+        return ""
+    }
+    let parts = line[13..line.len()].trim().split(" ")
+    if parts.len() == 2 && parts[0] == "device" {
+        if ["CPU", "METAL", "OPTIX", "CUDA", "HIP", "ONEAPI"].any(|name| name == parts[1]) {
+            state.device = "Cycles · ${parts[1]}"
+            return state.device.clone()
+        }
+    }
+    if parts.len() == 1 && parts[0] == "cpu" {
+        state.device = "Cycles · CPU"
+        state.first = 0
+        return "Blender · retrying on the CPU"
+    }
+    if parts.len() == 1 && parts[0] == "inspect" { return "${state.device} · checking the scene" }
+    if parts.len() == 1 && parts[0] == "encode" { return "Blender · encoding $count frames" }
+    if parts.len() == 2 && parts[0] == "resumed" {
+        let n = std.num.parse_u64(parts[1]) ?? 0
+        if n > 0 && n < count { return "Blender · recovered $n verified frames" }
+    }
+    if parts.len() != 3 || parts[0] != "frame" || (std.num.parse_u64(parts[2]) ?? 0) != count { return "" }
+    let at = std.num.parse_u64(parts[1]) ?? 0
+    if at == 0 || at > count { return "" }
+    let left = ""
+    if state.first == 0 || at <= state.first {
+        state.first = at
+        state.began = now
+    } else if now > state.began {
+        let ms = (now - state.began) * (count + 1 - at) / (at - state.first)
+        if ms >= 1000 { left = ", ${about(ms)} left" }
+    }
+    "Frame $at of $count$left · ${state.device}"
+}
+
+priv fn follow_cycles(cmd: std.sys.Command, count: u64, say: |str| -> ()) -> std.sys.Output
+    needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    // In the desktop app the editor already owns the job's process group.
+    // Preserve that group so Stop also terminates the renderer and encoder.
+    let args = std.os.args()
+    let group = args.is_empty() || args[0] != "job"
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: group, reset_sigpipe: true,
+    })?
+    defer child.abort()
+    let buf = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    let state = CyclesSteps {}
+    let timeout = 86_400_000_000_000u64
+    loop {
+        buf.clear()
+        let eof = child.read_stdout_within(mut buf, timeout)? == 0
+        for byte in buf.view_of() {
+            if byte == 10u8 {
+                if line.len() <= 262144 {
+                    let step = cycles_step(mut state, std.text.from_utf8_lossy(line.view_of()), count, now_ms())
+                    if !step.is_empty() { say(step) }
+                }
+                line.clear()
+            } else if line.len() <= 262144 { line.push_byte(byte) }
+        }
+        if eof { break }
+    }
+    if !line.is_empty() && line.len() <= 262144 {
+        let _ = cycles_step(mut state, std.text.from_utf8_lossy(line.view_of()).trim(), count, now_ms())
+    }
+    let status = child.wait_within(timeout)? ?? std.sys.Exit.Unknown
+    let stdout = if state.report.is_empty() { "" } else { "CRIMSON_JSON:${state.report}" }
+    std.sys.Output { status, stdout, stderr: state.tail.clone() }
+}
+
+test "Cycles events are bounded and a resumed estimate counts only fresh frames" {
+    let state = CyclesSteps {}
+    assert cycles_step(mut state, "CRIMSON_STEP:device METAL", 96, 1200) == "Cycles · METAL"
+    assert cycles_step(mut state, "CRIMSON_STEP:resumed 45", 96, 1200).contains("45 verified")
+    let opening = cycles_step(mut state, "CRIMSON_STEP:frame 46 96", 96, 4000)
+    assert opening == "Frame 46 of 96 · Cycles · METAL"
+    let progress = cycles_step(mut state, "CRIMSON_STEP:frame 48 96", 96, 6000)
+    assert progress.contains("49 seconds left") && frames_said(progress).is_some()
+    for line in ["CRIMSON_STEP:frame 0 96", "CRIMSON_STEP:frame 3 2", "CRIMSON_STEP:frame 97 96", "CRIMSON_STEP:device custom", "Some other: Frame 2 of 96"] {
+        assert cycles_step(mut state, line, 96, 7000).is_empty()
+    }
+    assert cycles_step(mut state, "CRIMSON_STEP:cpu", 96, 7800).contains("CPU")
+    assert cycles_step(mut state, "CRIMSON_STEP:frame 1 96", 96, 8200) == "Frame 1 of 96 · Cycles · CPU"
+    assert cycles_step(mut state, "CRIMSON_JSON:{\"ok\":true}", 96, 9000).is_empty()
+    assert state.report == "{\"ok\":true}"
+}

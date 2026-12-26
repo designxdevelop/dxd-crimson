@@ -1,10 +1,10 @@
 # Local 3D with Bloodshot
 
-The Apple silicon app bundles one compiled film from [Bloodshot v0.1.0](https://github.com/anomalyco/bloodshot/tree/fcfc2446f558688f4ff8ae17f29515c391dec8b8). The editor sends settings and local artwork to that film. It renders with Metal and returns a clip to the normal Crimson timeline. Editing and rendering these shots require no account or provider key.
+The Apple silicon app bundles one compiled film from the [approved Bloodshot revision](release.json). The editor sends settings and local artwork to that film. It renders with Metal and returns a clip to the normal Crimson timeline. Editing and rendering these shots require no account or provider key.
 
 ## Choose a scene
 
-On Apple silicon with the film installed, **3D** starts with **Product**. New storyboards also choose Bloodshot when these stock scenes fit. Existing shots retain their renderer. Use **Renderer** to make a new take with Baku or Blender.
+On Apple silicon with the film installed, **3D** starts with **Product**. New storyboards choose Bloodshot first when the subject fits the studio. Existing shots retain their renderer. Choose Baku in **Renderer** to build a larger set.
 
 | Scene | Inputs | Renderer |
 | --- | --- | --- |
@@ -12,11 +12,10 @@ On Apple silicon with the film installed, **3D** starts with **Product**. New st
 | Lettering | The headline in your brand font, extruded as a 3D object | Bloodshot |
 | Screen | A picture, a website capture or a title on a physical display | Bloodshot |
 | World, Gold, Molten, Light | Authored set, atmosphere, cinematic title or custom scene script | Baku |
-| Custom Blender scene | Your own `.blend` file | Blender |
 
-A website capture loads the requested page in Chrome. Local text, pictures and products render offline. Set **Orbit** from −180° to 180° to control the camera move. **Light** adjusts brightness from 10% to 300%. **Roughness** ranges from 5% to 95%. **Samples** ranges from 1 to 64. Higher values generally reduce noise and take more time.
+A website capture loads the requested page in Chrome. Local text, pictures and products render offline. Set **Orbit** from −180° to 180° to turn the subject. In a directed shot, use `arc` for camera travel. **Light** adjusts brightness from 10% to 300%. **Roughness** ranges from 5% to 95%. **Samples** ranges from 1 to 64. Higher values generally reduce noise and take more time.
 
-**Quick preview** uses an eight-frame-per-second draft, a 640-pixel long edge and up to two samples. The final render uses the project format and your sample count. **Compare takes** can play two saved takes side by side or with a draggable split. **Blind** hides their names and randomizes the sides until you reveal them.
+**Preview film** on a local Auto storyboard uses up to 640 pixels, 24 fps and six samples. Explicit Draft uses up to eight frames per second and two samples. At export, Auto caps an unchanged writer-designed studio shot at 24 samples. Final uses the project format and your sample count. **Compare takes** can play two saved takes side by side or with a draggable split. **Blind** hides their names and randomizes the sides until you reveal them.
 
 ## Build on Apple silicon
 
@@ -32,9 +31,34 @@ open dist/Crimson.app
 open "dist/Crimson Studio Preview.app"
 ```
 
-The default prepared source is `~/.local/share/bloodshot/0.1.0`. Set `CRIMSON_BLOODSHOT_SOURCE` to choose another prepared checkout, or run `./scripts/build-bloodshot.sh --fetch` to rebuild from the pinned archive. The build copies sources and dependencies into a temporary directory, keeping Bloodshot's compiler separate from Crimson's. The app includes the executable and license notices. No compiler, sample assets or developer checkout is needed at runtime. Projects store ordinary clip data and rendered media. They cannot select an executable or supply film code.
+The default prepared source is `~/.local/share/bloodshot/<version>`. Set `CRIMSON_BLOODSHOT_SOURCE` to choose another prepared checkout of the approved revision, or run `./scripts/build-bloodshot.sh --fetch` to rebuild from the pinned archive. The build copies sources and dependencies into a temporary directory, keeping Bloodshot's compiler separate from Crimson's. The app includes the executable and license notices. No compiler, sample assets or developer checkout is needed at runtime. Projects store ordinary clip data and rendered media. They cannot select an executable or supply film code.
 
 The preview uses its own bundle identifier and a home in `~/Movies/Crimson Studio Preview`. Use **Open Project** to open an existing document in the preview. Work on copies if you also use an older release, which cannot recreate Bloodshot shots. A Mac without the renderer can play the saved footage. Choose another compatible renderer before making a new take. A request that explicitly selects an unavailable renderer reports the missing dependency.
+
+## Try a future Bloodshot revision
+
+Point this command at a **trusted, prepared checkout**. The example uses the currently tested source. The checkout must already contain its packages and pinned compiler. The comparison runs its build scripts, so only use sources you trust.
+
+```sh
+./scripts/build-bloodshot.sh --candidate "$HOME/.local/share/bloodshot/0.1.0"
+```
+
+The command reads the checkout's `workspace.blood` and `scripts/BLOOD_SHA`, builds Crimson's film in a disposable copy and prints the location of a separate candidate directory. It does not run setup, fetch a new release, install the app, or replace the working film. The default comparison uses the film inside `/Applications/Crimson.app`. To use another local baseline, add `--baseline "$PWD/bridges/bloodshot/crimson_studio"`. Python 3 and FFmpeg are needed for the report. The script can use Crimson's bundled FFmpeg.
+
+- Inspect `stock.png` and `glass.png`. Columns are frames 0, 12 and 23. Rows show the baseline, the candidate and the absolute RGB difference amplified four times. A black difference means the decoded pixels match. If the baseline predates directed glass, that sheet shows the candidate alone.
+- Read `report.json` for binary fingerprints, compiler, control changes, geometry counts, render timings and RGB differences. The one-second turn uses 320×180, 24 fps and two samples. Wall time includes startup. Mean warm time uses the last two frame reads including evaluation, tracing and readback. Repeat on an idle GPU before judging speed. A visual difference calls for review. Nothing promotes automatically.
+- To try the candidate in a project, point `CRIMSON_BLOODSHOT_BIN` at the candidate's absolute `crimson_studio` path for a single command. Keep the printed directory until review is complete. It lives under the system temporary directory.
+
+### Update the approved version
+
+1. Check the upstream revision and review scheduler changes. The default build refuses a changed Metal header. If upstream has addressed the issue, try the **candidate only** with `--no-metal-patch`. Repeat full-resolution glass and long motion tests before retiring the guard.
+2. Update [release.json](release.json) in one edit. Set `version`, the full Git `revision`, and the `compiler` directory from the report. Set `archive_sha256` from the verified GitHub codeload tarball for that exact revision, using `shasum -a 256`. A local source directory without Git metadata is reported as unverified. The pinned archive is the reproducible source for a clean build.
+3. For a retained patch, review [metal-budget.patch](metal-budget.patch) against the new source and set `metal_header_sha256` to the digest of the original `src/mac/pathtrace_strips.h`. To explicitly approve upstream scheduling, set the value to `""`. A missing key is an error. Rerun the candidate without overrides to exercise the approved configuration.
+4. Run `python3 tests/test_bloodshot_upgrade.py --report /path/to/report.json`. Once approved, `./scripts/build-bloodshot.sh --fetch` checks the archive and rebuilds the working film. Run the studio checks below before packaging. The Mac app build automatically rechecks changes to the pin, film, builder or active patch.
+
+### Measured upgrade check
+
+On an M2 Max, a prepared v0.1.0 rebuild matched the working film's SHA-256 and all three decoded stock frames from the installed release. With a concurrent Blender job, baseline and candidate wall times were 287 ms and 3,199 ms for three frames. Mean warm reads were 10.4 and 31.0 ms. A separate unpatched trial against the working film matched all three stock and three glass frames. These small checks verify interchange and comparison behavior. They do not establish a speed trend, full-resolution scheduling safety or compatibility with a future upstream release.
 
 ## Use the command line
 
@@ -48,6 +72,81 @@ bin/crimson render study --shot bottle --budget 0
 ```
 
 For lettering use `--template title_monolith --headline "Crimson"`. For a display use `--template device_showcase --image "/absolute/path/to/screen.png"`. In project JSON and the API, put `shape`, `orbit`, `light`, `roughness` and `samples` inside the shot's `bloodshot` object. Developers can set `CRIMSON_BLOODSHOT_BIN` to the absolute path of a locally built Crimson Studio film.
+
+## Direct a product shot
+
+The optional `bloodshot.design` object turns on the directed studio. Older takes keep their original camera, glowing ring, geometry, lights and render keys. A new design starts with a stationary camera. Set `orbit` to zero for a stationary subject, too.
+
+Try the [amber bottle](../../examples/direction/bloodshot/amber.json) or [twisted vessel](../../examples/direction/bloodshot/prism.json) on the shot above. The file holds the complete `bloodshot` object. A patch changes only the fields it names.
+
+```sh
+bin/crimson direction study --local --quality preview --review 2
+bin/crimson scene study bottle --file examples/direction/bloodshot/amber.json
+bin/crimson render study --shot bottle --budget 0
+printf '%s\n' '{"design":{"lift":0.68,"aim":0.58,"distance":1.5}}' > reveal.json
+bin/crimson scene study bottle --patch reveal.json
+bin/crimson direction study --quality final
+bin/crimson render study --shot bottle --budget 0
+```
+
+The [studio control reference](SCENE.md) also supplies the model with supported fields and limits. Use the same profile, body, trim, label and physical dimensions across angles. Copy the setup to the next shot and change the lens, starting yaw or lighting. A shot can photograph one product, title or screen. Use a shared Baku set for several objects, imported meshes or a larger environment.
+
+The bottle can hold a separately tinted body of liquid behind thick glass. Its fill level stays fixed during a turn. The stopper, with its two metal bands, lifts clear of the atomizer. A foil label follows the face through the turn. The brand font controls the lettering. An identical headline with different tracking or capitalization is suppressed in the lower third. For a new turned shape, trace the outline in radius and height and return along the inside wall for a hollow vessel. Flutes deform both surfaces. The film builds geometry once per render process and reuses it over the shot.
+
+The key can travel through the shot. Subject-linked reflection cards put strips of light on the silhouette without reflecting on the floor. A colored `glow` adds a luminous gradient to the cove. A physical lens uses a 24 mm sensor height and 10 cm scene units. Grain, bloom, print response and vignette are opt-in.
+
+### Matching movement at a cut
+
+Directed shots land on the exact starting and ending poses. A one-frame shot holds its start. Interior frames center the shutter on the eased move and evaluate the key light at the center. Exposure spans at most 4% of the move to avoid distorting a very short turn. A trimmed section uses the original shot clock. Stock shots without a `design` retain their original timing.
+
+For example, a bottle starting at `yaw: 34` with `orbit: -36` finishes at −2°. Set the next shot's yaw to −2° to hold that pose while changing the lens. For natural motion, try a small turn against a broad source, with a steady camera while the stopper rises. A luminous backdrop helps define a clear bottle at modest sample counts.
+
+### Review and render cost
+
+- Review 1 projects the subject bounds through each frame of the moving camera and reports the closest edge. Review 2 with `frame_safe: true` can widen the gate once, then checks again. It preserves the lens, camera position, focus and saved settings. Leave it off for an intentional close-up. This geometric check cannot judge artistic quality, detect occlusion or assess exposure.
+- Draft uses up to two paths per pixel. Preview fits within 1280 pixels at up to 24 fps and eight paths. On a glowing set with glass, an eight-path preview can use four paths on opaque surfaces. Final keeps the shot budget. At 16 or more samples, adaptive error thresholds help spend the extra work where needed. Dispersion can be noisy at low sample counts.
+- Opaque motion at 3–12 samples uses short temporal history and spatial filtering. Refractive shots use a fixed sampling key with spatial filtering, eight bounces for solid glass and twelve for glass plus liquid. Expensive moving glass shots run in sections on the same source clock. FFmpeg copies the packets into a single clip with one continuous decoder clock.
+- For glass and fluted vessels, the tracer softens the two brightest isolated path outliers when at least four samples are available. Repeated reflections raise the threshold. The reconstruction follows surface normals, depth and object boundaries. Every flute gets the same number of samples around its crest, shoulders and valleys.
+- The build checks the pinned Metal header and applies [a small scheduling patch](metal-budget.patch) inside the temporary build copy. It bounds hardware ray-tracing dispatch size. On software ray tracing a narrow exception lets two complete rows share a dispatch when they fit within 12.5% of the usual ray budget. This avoids a mostly empty dispatch on the tested 1080p glass shots. Changing the pixel group can change adaptive sampling and fine noise. The prepared source stays untouched.
+
+### Studio geometry and lighting
+
+**Turned metal.** For an opaque `vessel` with `metallic` above 0.5, a low side card draws out the flutes and a tilted rear card reflects across the top. Set `rim_power` to zero to remove the cards. At shallow bevels, the broader face has more influence on the surface normal so a thin fillet does not bend the reflection across a flat dial.
+
+With `texture` set to `standard`, raise `relief` for fine concentric machining marks. Try `metallic` 0.95, `roughness` 27, `anisotropy` 0.7 and `relief` 0.6. The marks follow the profile through the turn. `texture_scale` adjusts their density. A single 1×1024 linear map varies roughness around the chosen finish without adding geometry. Zero relief leaves the finish uniform.
+
+**Clear glass.** With transmission, roughness 5–10 and zero dispersion, the tracer keeps the front reflection separate while it filters the light passing through the glass. This preserves narrow strip reflections over the liquid. It can take more time at the same sample count. Frosted and dispersive glass retain their usual tracing path.
+
+A sweep of light over a stationary bottle can leave the bottle, label and camera static. The studio submits motion endpoints only for a moving camera or part. For foil on a curved product, it can turn the actual ink coverage into narrow runs of opaque triangles. Rays then skip the clear spaces between letters. The film retains the dense alpha-mask path if the contour budget would be exceeded. A screen or a full-color graphic still uses its original artwork.
+
+The [development checks](../../docs/local-render-validation.md) compare the two paths on the same lens, exposure and frame. Retest both the face-on label and a turn when upgrading Bloodshot. A faster label path does not eliminate the cost of tracing a hollow bottle and the liquid inside it.
+
+### Resume an interrupted glass shot
+
+**Render the same shot again at the same settings.** A transient Metal interactivity error retries the affected section up to twice. If rendering stops, Crimson keeps completed sections locally and checks them on the next attempt. Progress identifies the frame ranges recovered and the clip's render notes give the total. A finished clip releases its checkpoints, so requesting another take after success starts a new render.
+
+Crimson hashes the studio executable and the effective render arguments, including the adjusted camera gate, source timing, sample count and actual rasterized foil artwork. New temporary filenames are ignored. A new project location, timeline, shot, film build or rendered input starts a different job. Lower thirds are drawn separately and can be updated without invalidating the underlying glass. Every saved section has a SHA-256 seal bound to its job and frame range. Crimson decodes the section locally and checks the codec, dimensions, exact frame count and presentation times before saving or reusing it. Partial output, damaged sections and unsealed files are rendered again.
+
+The Mac app uses `~/Library/Caches/com.designxdevelop.crimson/bloodshot-sections`. Sixteen lock-protected slots each retain up to 128 MiB of checkpoints, divided among the shot's sections. Large sections can finish without being cached. Temporary working media requires additional space. Another job may evict an inactive slot. If a slot is busy or the cache is unavailable, Crimson renders independently. A hard stop can leave temporary files until the slot is used again. With no renders in progress, you can remove that cache directory. For a fresh CLI attempt, run `CRIMSON_BLOODSHOT_FRESH=1 bin/crimson render study --shot bottle --budget 0`.
+
+Drafts at two samples or fewer, locked holds and opaque shots stay in a single process. This preserves frame reuse and temporal denoising history. These render from the beginning after interruption.
+
+### Checks and observations
+
+Run `python3 tests/test_directed_bloodshot.py` for settings, targeted edits and rejection tests. Add `--metal` to render both examples through Crimson, including reframing. Add `--sections` for the full multi-section frame count and presentation clock check. The existing `tests/test_bloodshot.py` covers all three stock subjects.
+
+A small motion check on an M2 Max compared frames 12–15 at 480×270 and 20 fps. Warm reads exclude the first frame of each run.
+
+- Amber at eight samples and a zero-degree shutter. A two-second original and a 2.05-second revised shot align the moving poses. At the bottle heel (115×44 pixels from x=161, y=186), the mean absolute second difference in 8-bit luma fell from 10.7 to 8.3 levels. Peak luma went from 200 to 199. Warm reads averaged 348 and 350 ms per frame.
+- Prism at 12 samples and a 180° shutter. Holding the revised geometry and timing fixed, the filter reduced isolated bright pixels on the moving flutes from 146 to 129. The count covers a 109×87 region from x=192, y=102 and includes pixels more than ten luma levels above all eight neighbors. Both variants averaged about 123 ms per warm frame.
+
+These measurements cover four frames per variant. Motion contributes to the luma differences. Small sparkles remain around glass and in polished grooves.
+
+On Apple silicon, `python3 tests/test_bloodshot_recovery.py` interrupts a real 640×360, 40-sample perfume turn after ten frames. It checks lock contention, fresh attempts, invalid files and changed inputs, then verifies that only the last two frames run on retry. It compares the decoded pixels of the recovered section with the first ten frames of the delivered clip and checks every presentation timestamp.
+
+On the M2 Max, one interrupted attempt took 54.44 seconds to reach the second section. Retrying took 9.39 seconds for the two remaining frames and assembly. The ten recovered frames matched their original decoded pixels exactly and all twelve frames landed on the 24 fps clock. Two independently rendered takes varied slightly, by up to 0.54 mean luma levels per frame on a 0–255 scale. Timings depend on scene complexity and GPU load.
+
+On an M2 Max, a two-second 24 fps perfume turn at 960×540 and eight samples took 12.66 seconds in the released studio and 61.15 seconds with the hollow glass, refractive liquid, tracked foil and new lighting. The same directed turn at 1920×1080 took 213.2 seconds in eight sections with the GPU available. All 48 decoded frames matched their source sections and landed at 24 fps. A locked 12-frame test reused 11 frames. These are local observations, and concurrent GPU jobs caused interruptions. The Apple9 hardware tracing path still needs measurement on a compatible machine.
 
 ## Plan a longer edit
 

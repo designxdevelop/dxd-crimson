@@ -1,0 +1,322 @@
+namespace dxd_crimson
+
+// Uses the same controls and scroll container as the rest of Ideas. The
+// editable prompt widgets must be direct children for the native text layer.
+
+priv fn board_info(mut v: ui.View<StudioMsg>, key: str, words: str, warn: bool) {
+    para(mut v, key, words, 12.0, ui.FACE_REGULAR, if warn { WARN } else { MUTED }, false)
+}
+
+priv fn board_toggle(mut v: ui.View<StudioMsg>, key: str, words: str, active: bool, msg: StudioMsg) {
+    btn(mut v, key, if active { "checkmark" } else { "circle" }, words, Face { tone: .Quiet, h: 28.0 }, msg)
+    v.describe(if active { ui.SELECTED } else { 0u8 }, words)
+}
+
+priv fn renderer_label(kind: str) -> str {
+    if kind == "baku_3d" { "Baku" } else if kind == "blender_3d" { "Saved 3D scene" }
+    else if kind == "bloodshot_3d" { "Bloodshot" } else if kind == "gemini_image" { "Generated image" }
+    else if kind == "gemini_veo" { "Generated video" } else { "Current method" }
+}
+
+priv fn board_request_note(s: Studio, mut v: ui.View<StudioMsg>, shot: str) {
+    let scope = if shot.is_empty() { board_scope(s.p) } else { BoardScope { automatic: 1 } }
+    let manual = shot.is_empty() && scope.manual > 0 && s.board.include_manual
+    let n = if manual { scope.with_manual } else { scope.requests }
+    let count = scope.automatic + (if manual { scope.manual } else { 0 })
+    let provider = provider_label(s.p.provider.active)
+    let label = if count == 0 { "Shared notes only" } else if count == 1 { "1 shot" } else { "$count shots" }
+    if scope.manual > 0 {
+        let what = if scope.manual == 1 { "Include 1 hand edit" } else { "Include ${scope.manual} hand edits" }
+        board_toggle(mut v, "revisit", what, manual, StudioMsg.Board(.Manual))
+    }
+    board_info(mut v, "board_cost", "$label · $provider · $n writing ${if n == 1 { "request" } else { "requests" }}. Fees may apply.", false)
+    if (s.board.more || !shot.is_empty()) && (s.p.shots.any(|sh| !sh.image_path.is_empty() || !sh.after.is_empty()) || s.p.cast.any(|member| !member.picture.is_empty())) {
+        board_toggle(mut v, "share", "Share pictures with $provider", s.board.references, StudioMsg.Board(.References))
+    }
+}
+
+priv fn quality_control(s: Studio, mut v: ui.View<StudioMsg>, name: str, field: Field, n: u64) {
+    v.row("$field", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        label(mut v, "title", name)
+        v.space()
+        line_field(s, mut v, "value", "Auto", field, if n == 0 { "" } else { "$n" }, pt(105.0))
+    }
+}
+
+priv fn rendering_options(s: Studio, mut v: ui.View<StudioMsg>) {
+    let r = s.p.render_3d
+    let names = [("auto", "Auto"), ("draft", "Draft"), ("preview", "Preview"), ("final", "Final"), ("custom", "Custom")]
+    let mode = "Auto"
+    for (key, label) in names { if key == r.quality { mode = label.clone() } }
+    btn(mut v, "options", if s.board.options { "chevron.down" } else { "chevron.right" }, "Local quality · $mode", Face { wide: true }, StudioMsg.Board(.Options))
+    if !s.board.options { return }
+    v.grid("quality", ui.Box { gap: 5.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+        for (key, name) in names { chip(mut v, key, name, r.quality == key, StudioMsg.Set { field: .Quality, text: key.clone() }) }
+    }
+    let hint = if r.quality == "draft" { "Check timing and framing at up to 640 pixels and 8 fps." }
+        else if r.quality == "preview" { "Review motion and lighting at up to 1280 pixels and 24 fps." }
+        else if r.quality == "final" { "Full canvas and frame rate. Allow extra time for fine surfaces and motion." }
+        else if r.quality == "custom" { "Use 0 for automatic. Bloodshot supports up to 64 samples." }
+        else { "Full-size export with fewer samples on generated scenes. Choose Final for finer detail." }
+    board_info(mut v, "scale", hint, false)
+    if r.quality == "custom" {
+        quality_control(s, mut v, "Samples", .RenderSamples, r.samples)
+        quality_control(s, mut v, "Long edge in pixels", .RenderLong, r.long_edge)
+        quality_control(s, mut v, "Frames per second", .RenderFps, r.fps)
+    }
+    label(mut v, "review_label", "Scene checks")
+    v.grid("checks", ui.Box { gap: 5.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+        for (n, name) in [(0u64, "Off"), (1u64, "Inspect"), (2u64, "Refine")] {
+            chip(mut v, name, name, r.review == n, StudioMsg.Set { field: .Checks, text: "$n" })
+        }
+    }
+    board_info(mut v, "explanation", "Inspect checks the scene locally. Refine can make one framing or exposure correction when requested.", false)
+}
+
+priv fn medium_picker(s: Studio, mut v: ui.View<StudioMsg>) {
+    v.grid("choices", ui.Box { gap: 6.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+        chip(mut v, "local", "Local 3D", s.p.prefer_local_3d, StudioMsg.RenderMode(true))
+        chip(mut v, "video", "AI video", !s.p.prefer_local_3d, StudioMsg.RenderMode(false))
+    }
+}
+
+priv fn convert_controls(s: Studio, mut v: ui.View<StudioMsg>, sh: Shot) {
+    let opened = s.board.converting == sh.id
+    let now = shot_medium(sh)
+    let waiting = waiting_for_scene(s.p, sh)
+    let name = if waiting { "Local 3D · Needs setup" } else if now == "local" { renderer_label(sh.kind) } else { medium_label(now) }
+    v.row("source", ui.Box { gap: 5.0, align: .Center }) { mut v =>
+        label(mut v, "method", name)
+        v.space()
+        btn(mut v, "switch", if opened { "chevron.up" } else { "chevron.down" }, if opened { "Cancel" } else { "Convert shot" }, Face { tone: .Quiet, h: 28.0, off: !(s.making(sh.id) is .No) }, StudioMsg.Board(.Convert))
+    }
+    if !opened { return }
+    v.grid("convert", ui.Box { gap: 6.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+        for (key, title) in SHOT_MEDIA {
+            if now != key || (waiting && (key == "image" || key == "video")) {
+                if waiting && key == "local" && !sh.alternatives.any(|alt| shot_medium(alt) == "local") { continue }
+                btn(mut v, key, "", title, Face { wide: true, h: 36.0 }, StudioMsg.Convert(key.clone()))
+            }
+        }
+        if now != "media" && sh.alternatives.any(|alt| alt.kind == "media") {
+            btn(mut v, "media", "", "Original media", Face { wide: true, h: 36.0 }, StudioMsg.Convert("media"))
+        }
+    }
+    board_info(mut v, "restore", "Keeps timing and previous takes. AI video and images can cost money when you render.", false)
+}
+
+pub fn direction_controls(s: Studio, mut v: ui.View<StudioMsg>) {
+    label(mut v, "vision_label", "Creative direction")
+    if s.p.creative_direction.trim().is_empty() && !s.board.more {
+        let note = if s.p.creative_bible.trim().is_empty() { s.p.story_direction.clone() } else { s.p.creative_bible.clone() }
+        if !note.trim().is_empty() { board_info(mut v, "direction", clipped(note.trim().replace("\n", " "), 140), false) }
+    }
+    prompt_box(s, mut v, .Vision, 92.0)
+    medium_picker(s, mut v)
+    if s.p.prefer_local_3d {
+        let blocked = s.p.shots.count(|sh| waiting_for_scene(s.p, sh) && s.due(sh))
+        let exceptions = s.p.shots.count(|sh| !wants_local(s.p, sh) && (sh.kind == "gemini_image" || sh.kind == "gemini_veo"))
+        if blocked > 0 { board_info(mut v, "waiting", "$blocked ${if blocked == 1 { "shot needs" } else { "shots need" }} a local setup. Cinemify can build it.", true) }
+        if exceptions > 0 { board_info(mut v, "override", "$exceptions ${if exceptions == 1 { "shot uses" } else { "shots use" }} paid generation. Local preview skips new purchases.", true) }
+        if pending_sound(s.p) { board_info(mut v, "sound", LOCAL_SOUND, true) }
+    } else {
+        board_info(mut v, "cloud", "New AI footage can cost money. Convert shot changes an existing clip’s type.", false)
+    }
+    if s.big_job() is .Some(at) && s.jobs[at].kind == "board" {
+        busy_row(mut v, "cinemifying", "Directing the storyboard", "board")
+        board_info(mut v, "board_stage", s.plan_step(), false)
+    } else {
+        let scope = board_scope(s.p)
+        let protected = scope.automatic == 0 && scope.manual > 0 && !s.board.include_manual
+        if protected { board_info(mut v, "protected", "Your shots have hand edits. Include them to review changes before applying.", false) }
+        if scope.manual > 0 { board_request_note(s, mut v, "") }
+        let title = if protected { "Develop direction only" } else { "Cinemify Storyboard" }
+        btn(mut v, "cinemify_board", "sparkles", title, Face { tone: .Main, h: 36.0, wide: true, off: s.big_job().is_some() || s.suggestion.is_some() }, StudioMsg.Board(.Suggest))
+        if scope.manual == 0 { board_request_note(s, mut v, "") }
+    }
+    if !s.p.prefer_local_3d {
+        let all = all_price(s, false)
+        if !all.is_empty() { btn(mut v, "all", "", all, Face { wide: true, h: 36.0 }, StudioMsg.MakeAll) }
+    }
+    btn(mut v, "details", if s.board.more { "chevron.down" } else { "chevron.right" }, "More options", Face { tone: .Quiet, h: 28.0 }, StudioMsg.Board(.More))
+    if !s.board.more { return }
+    if !s.p.story_direction.is_empty() { board_info(mut v, "direction", s.p.story_direction, false) }
+    label(mut v, "book", "Shared direction")
+    prompt_box(s, mut v, .Bible, 150.0)
+    board_info(mut v, "propagate", "Cinemify updates the shots. Your original words stay in the project.", false)
+    rendering_options(s, mut v)
+}
+
+pub fn proposal_controls(s: Studio, mut v: ui.View<StudioMsg>, review: BoardPreview) {
+    let n = review.shots.len()
+    let single = !review.target.is_empty()
+    if !review.log.is_empty() { board_info(mut v, "review_log", review.log, false) }
+    if !single {
+        label(mut v, "book_label", "Shared direction")
+        prompt_box(s, mut v, .ProposedBible, 142.0)
+        let locked = s.p.shots.len() - std.num.min(n, s.p.shots.len())
+        if locked > 0 { board_info(mut v, "protected", "$locked independent or manually directed setups stay as edited.", false) }
+    }
+    if n > 0 && s.board.at < n {
+        let at = s.board.at
+        let row = review.shots[at]
+        let skip = s.board.skip.contains(row.id)
+        if !single {
+            v.row("pages", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                btn(mut v, "prev", "", "Previous", Face { off: at == 0 }, StudioMsg.Board(.Page(if at > 0 { at - 1 } else { 0 })))
+                v.space()
+                label(mut v, "count", "${at + 1} / $n")
+                v.space()
+                btn(mut v, "next", "", "Next", Face { off: at + 1 >= n }, StudioMsg.Board(.Page(at + 1)))
+            }
+        }
+        if find_shot_index(s.p, row.id) is .Some(ix) {
+            let shot = s.p.shots[ix]
+            para(mut v, "title", shot.name, 14.0, ui.FACE_SEMIBOLD, TEXT, false)
+            if !shot.prompt.is_empty() { board_info(mut v, "original", shot.prompt, false) }
+            if !shot.direction.is_empty() { board_info(mut v, "note", "Your exception · ${shot.direction}", false) }
+            let standby = !scene_renderer(shot.kind) && !wants_local(s.p, shot)
+            let actor = if row.renderer.is_empty() { renderer_label(shot.kind) } else { renderer_label(row.renderer) }
+            let world = if row.world.is_empty() { "" } else { " · ${row.world}${if row.reset_world { " from start" } else { "" }}" }
+            label(mut v, "method", "$actor$world")
+            if single && !standby && (next_visit(s.p, ix, shot.world).is_some() || next_visit(s.p, ix, row.world).is_some()) {
+                board_toggle(mut v, "limit_change", "Keep later shots unchanged", review.only_here, StudioMsg.Board(.LimitReview))
+            }
+            if standby && !row.renderer.is_empty() { board_info(mut v, "standby", "Local version saved for later. This shot still uses its provider until you enable Prefer Local 3D.", true) }
+        }
+        prompt_box(s, mut v, .ProposedShot, 107.0)
+        if !row.limitation.is_empty() { board_info(mut v, "issue", row.limitation, true) }
+        if !single { board_toggle(mut v, "included", "Apply to this shot", !skip, StudioMsg.Board(.Skip)) }
+    }
+    let label = if single { "Apply change" } else if n == s.board.skip.len() { "Save direction" } else { "Apply to ${n - s.board.skip.len()}" }
+    v.row("board_actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        btn(mut v, "apply", "", label, Face { tone: .Main, off: s.locked() || (!single && review.bible.trim().is_empty()) }, StudioMsg.Board(.Apply))
+        btn(mut v, "discard", "", "Discard", Face { tone: .Quiet }, StudioMsg.Board(.Discard))
+    }
+    board_info(mut v, "untouched", "Your original prompts stay. Apply can be undone in one step.", false)
+}
+
+priv fn revision_box(s: Studio, mut v: ui.View<StudioMsg>, sh: Shot) {
+    label(mut v, "request", "Request a change")
+    prompt_box(s, mut v, .Revision, 76.0)
+    let share = s.board.share_take == sh.id && !sh.video_path.is_empty()
+    if !sh.video_path.is_empty() {
+        board_toggle(mut v, "share_take", "Share 3 frames with ${provider_label(s.p.provider.active)}", share, StudioMsg.Board(.Frames))
+    }
+    btn(mut v, "revise", "sparkles", if share { "Review this take" } else { "Cinemify this shot" }, Face { wide: true, off: s.big_job().is_some() || s.board.preview.is_some() }, StudioMsg.Board(.Revise))
+    board_request_note(s, mut v, sh.id)
+}
+
+pub fn shot_direction_controls(s: Studio, mut v: ui.View<StudioMsg>, sh: Shot) {
+    let local = wants_local(s.p, sh)
+    let cloud = sh.kind == "gemini_veo" || sh.kind == "gemini_image"
+    if waiting_for_scene(s.p, sh) {
+        label(mut v, "goal", "What happens in this shot?")
+        prompt_box(s, mut v, .Prompt, 100.0)
+        btn(mut v, "build", "sparkles", "Build scene", Face { tone: .Main, wide: true, off: s.busy() || sh.prompt.trim().is_empty() }, StudioMsg.Board(.Revise))
+        board_request_note(s, mut v, sh.id)
+        if !sh.local_issue.is_empty() && !sh.local_issue.starts_with("Describe this scene") { board_info(mut v, "issue", sh.local_issue, true) }
+    } else if !sh.local_issue.is_empty() { board_info(mut v, "issue", sh.local_issue, true) }
+    if waiting_notes(s.p, sh) {
+        board_info(mut v, "next_take", "Direction changed. Export keeps this take. Make another take to use the new notes.", false)
+    }
+    if scene_revision(sh) {
+        revision_box(s, mut v, sh)
+        lens_panel(s, mut v, sh)
+    }
+    let opened = s.board.open == sh.id
+    btn(mut v, "shot_notes", if opened { "chevron.down" } else { "chevron.right" }, "Shot options", Face { wide: true }, StudioMsg.Board(.Shot))
+    if !opened { return }
+    if scene_revision(sh) && !sh.prompt.is_empty() {
+        label(mut v, "current", "Original action")
+        prompt_box(s, mut v, .Prompt, 76.0)
+    }
+    if scene_renderer(sh.kind) && !sh.render_notes.is_empty() {
+        board_info(mut v, "last_render", "Last render · ${sh.render_notes}", false)
+    }
+    label(mut v, "shot_method", "Render this shot")
+    v.grid("method", ui.Box { gap: 5.0 }, [.Fr { n: 1.0 }, .Fr { n: 0.85 }, .Fr { n: 1.28 }]) { mut v =>
+        for (key, name) in [("", "Inherit"), ("local", "Local 3D"), ("keep", "Keep method")] {
+            chip(mut v, name, name, sh.render_override == key, StudioMsg.Set { field: .Method, text: key.clone() })
+        }
+    }
+    if !local && cloud { board_info(mut v, "provider", "This shot uses its provider. Fees may apply.", true) }
+    board_toggle(mut v, "independent", "Direct independently", sh.independent, StudioMsg.Set { field: .Independent, text: "" })
+    if sh.independent { board_info(mut v, "independent_note", "Ignores the shared direction. Board-wide edits skip this shot.", false) }
+    if !sh.world.is_empty() {
+        if sh.world_pose.is_some() {
+            board_info(mut v, "held", "The last board edit preserved this shot’s starting pose.", false)
+            btn(mut v, "resume_set", "", "Rejoin the current set", Face { wide: true }, StudioMsg.Set { field: .ResetSet, text: "" })
+        } else {
+            board_toggle(mut v, "reset", "Reset this set at the cut", sh.reset_world, StudioMsg.Set { field: .ResetSet, text: "" })
+        }
+    }
+    label(mut v, "exception", "Shot exception")
+    prompt_box(s, mut v, .ShotNote, 72.0)
+    if !sh.treatment.is_empty() {
+        label(mut v, "treatment", "Shot direction")
+        prompt_box(s, mut v, .Treatment, 96.0)
+        if protected_setup(sh) { board_info(mut v, "manual", "Protected from board-wide rewrites.", false) }
+    }
+    if !custom_source(sh) && (scene_renderer(sh.kind) || cloud) {
+        if !scene_revision(sh) && !waiting_for_scene(s.p, sh) { revision_box(s, mut v, sh) }
+        if is_directed(sh) || sh.kind == "bloodshot_3d" {
+            let editing = s.board.data_id == sh.id
+            btn(mut v, "data", "", if editing { "Close scene data" } else { "Edit scene data" }, Face { wide: true }, StudioMsg.Board(.Data))
+            if editing {
+                if s.shot() is .Some(ix) && next_visit(s.p, ix, sh.world).is_some() {
+                    board_toggle(mut v, "limit_data", "Keep later shots unchanged", s.board.local_data, StudioMsg.Board(.LimitData))
+                }
+                prompt_box(s, mut v, .Geometry, 190.0)
+                btn(mut v, "apply_data", "", "Apply scene changes", Face { wide: true, off: s.locked() || s.board.original == s.board.data }, StudioMsg.Board(.ApplyData))
+            }
+        }
+    }
+    air(mut v, "shot_direction_end")
+}
+
+priv fn scene_revision(sh: Shot) -> bool {
+    !custom_source(sh) && (is_directed(sh) || (sh.kind == "bloodshot_3d" && sh.bloodshot is .Some(cfg) && cfg.design.is_some()))
+}
+
+priv fn optical_control(s: Studio, mut v: ui.View<StudioMsg>, name: str, hint: str, field: Field, value: str) {
+    v.row("$field", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        label(mut v, "name", name)
+        v.space()
+        line_field(s, mut v, "value", hint, field, value, pt(128.0))
+    }
+}
+
+priv fn lens_panel(s: Studio, mut v: ui.View<StudioMsg>, sh: Shot) {
+    let lens = s.board.optics
+    let active = lens.id == sh.id
+    let paint = s.board.materials.id == sh.id
+    if sh.kind == "baku_3d" && (paint || sh.scene.get_view("materials").is_some() || !sh.world.is_empty() || (!s.p.props.is_empty() && prop_sources(sh.scene).len() > 0)) {
+        v.grid("scene_controls", ui.Box { gap: 6.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+            btn(mut v, "lens", if active { "chevron.down" } else { "chevron.right" }, "Camera", Face { wide: true }, StudioMsg.Board(.Optics))
+            btn(mut v, "surfaces", if paint { "chevron.down" } else { "chevron.right" }, "Materials", Face { wide: true }, StudioMsg.Board(.Materials))
+        }
+        if paint { material_picker(s, mut v, sh) }
+    } else {
+        btn(mut v, "lens", if active { "chevron.down" } else { "chevron.right" }, "Lens & exposure", Face { wide: true }, StudioMsg.Board(.Optics))
+    }
+    if !active { return }
+    if lens.orthographic {
+        board_info(mut v, "ortho", "This camera is orthographic. Edit its width in Scene data.", false)
+    } else {
+        optical_control(s, mut v, "Focal length (mm)", if lens.fitted { "Fit subject" } else { "50" }, .Focal, lens.lens)
+        optical_control(s, mut v, "Aperture (f-stop)", "Deep focus", .Aperture, lens.aperture)
+        if sh.kind == "bloodshot_3d" {
+            optical_control(s, mut v, "Focus offset (cm)", "At front", .FocusMetres, lens.focus)
+        } else { optical_control(s, mut v, "Focus (metres)", "At target", .FocusMetres, lens.focus) }
+    }
+    optical_control(s, mut v, "Exposure (EV)", "0", .Exposure, lens.exposure)
+    if sh.kind == "bloodshot_3d" {
+        let help = if lens.animated { "The focus pull keeps its travel." } else { "Leave the aperture blank for deep focus." }
+        board_info(mut v, "studio_focus", "Positive offsets focus behind the front face. $help", false)
+    } else if lens.animated { board_info(mut v, "keys", "These are starting values. Later keyframes keep their timing and values.", false) }
+    if find_shot_index(s.p, sh.id) is .Some(ix) && next_visit(s.p, ix, sh.world).is_some() {
+        board_toggle(mut v, "limit_lens", "Keep later shots unchanged", lens.only_here, StudioMsg.Board(.LimitOptics))
+    }
+    btn(mut v, "apply_lens", "", "Apply settings", Face { tone: .Main, wide: true, off: s.locked() }, StudioMsg.Board(.ApplyOptics))
+}

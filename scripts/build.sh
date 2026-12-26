@@ -26,6 +26,20 @@ if [[ "$(uname)" == Darwin && ( ! bridges/speech/listen -nt bridges/speech/liste
     -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker macos/Listener.plist -o bridges/speech/listen
 fi
 
+if [[ "$(uname)" == Darwin ]]; then
+  for bridge in director/director local-sound/score; do
+    output="bridges/${bridge}"
+    sources=("bridges/${bridge%/*}"/*.swift)
+    for source in "${sources[@]}"; do
+      if [[ ! -x "$output" || "$source" -nt "$output" ]]; then
+        echo "==> Building $output..."
+        swiftc -O -whole-module-optimization -parse-as-library -target arm64-apple-macos15.0 "${sources[@]}" -o "$output"
+        break
+      fi
+    done
+  done
+fi
+
 if [[ "$(uname)" == Darwin && ! bridges/speech/whisper-cli -nt scripts/build-speech.py ]]; then
   echo "==> Building the offline fallback for Words..."
   python3 scripts/build-speech.py

@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
-from stand_in import EXE, clean_env, stand_in
+from stand_in import EXE, clean_env, copy_package, stand_in
 import shutil
 import subprocess
 import sys
@@ -139,7 +139,11 @@ def mock_baku(work, args):
         # The real one starts an empty Blender here when it may, and renders that.
         assert command == "session.reset" or not start, f"{command} may start an empty Blender"
         if command != "session.reset":
-            wrong("CONNECTION_ERROR")
+            wrong("CONNECTION_ERROR", f"session '{name}' is not running (and --no-start was passed)")
+    if command == "session.ping":
+        assert not start, "A liveness check started a new session"
+        return sys.stdout.write(json.dumps({"pong": True, "running": json.loads(scene.read_text()).get("running")}))
+    blank = []
     ahead = json.loads(trouble.read_text()) if trouble.exists() else []
     if ahead and ahead[0][0] == command:
         code = ahead.pop(0)[1]
@@ -150,10 +154,24 @@ def mock_baku(work, args):
         if code == "NO_CARD":
             scene.write_text(json.dumps({**json.loads(scene.read_text()), "card": False}))
             wrong("INVALID_STATE", "No GPU backend could be initialised; the scene is still available on CPU")
-        if code:
+        if code == "MISMATCH":
+            wrong("INVALID_STATE", "render base differs after load: expected aaa, got bbb")
+        if code == "HOLD":
+            held = work / "held"
+            held.touch()
+            until = time.monotonic() + 20
+            while held.exists() and time.monotonic() < until:
+                time.sleep(.05)
+            assert not held.exists(), "Timed out waiting for the other render"
+        elif code.startswith("BLANK "):
+            blank = [int(frame) for frame in code.split()[1:]]
+        elif code:
             wrong(code)
     if command == "session.reset":
         scene.write_text(json.dumps({**given, "card": not scene.exists() or json.loads(scene.read_text())["card"]}))
+    if command == "session.open":
+        shutil.copyfile(given["path"], scene)
+        return sys.stdout.write("{}")
     size = json.loads(scene.read_text())
     if command == "session.info":
         return sys.stdout.write(json.dumps({"gpu": {"enabled": size["card"]}}))
@@ -164,12 +182,15 @@ def mock_baku(work, args):
             ffmpeg("-f", "lavfi", "-i", f"color=red:s={size['width']}x{size['height']}", "-frames:v", "1", picture)
     if command == "script.run":
         source = Path(given["path"]).read_text()
-        assert source.startswith("const PARAMS = ") and f'"card":{json.dumps(size["card"])}' in source, source[:900]
+        assert source.startswith("const PARAMS = ") and f'"card":{json.dumps(size["card"])}' in source.replace(r'\"', '"'), source[:900]
         scene.write_text(json.dumps({**size, "built": True}))
         return sys.stdout.write(json.dumps({"result": {"arrival": 3}}))
     if command == "render.sequence":
-        for n in range(int(given["frame_start"]), int(given["frame_end"]) + 1):
+        span = range(int(given["frame_start"]), int(given["frame_end"]) + 1)
+        for n in span:
             shutil.copyfile(picture, Path(given["out_dir"]) / f"frame_{n:04}.png")
+        device = "CPU" if given.get("device") == "CPU" or not size["card"] else "METAL"
+        return sys.stdout.write(json.dumps({"device": device, "frames_rendered": len(span), "blank_frames": blank}))
     elif "path" in given:
         shutil.copyfile(picture if command == "render.frame" else scene, given["path"])
     sys.stdout.write("{}")
@@ -211,8 +232,7 @@ def build(work):
     blood = shutil.which("blood") or str(Path.home() / ".blood" / "bin" / "blood")
     for part in ("src", "native", "bridges", "web", "fonts"):
         shutil.copytree(ROOT / part, work / part)
-    for part in ("package.blood", "package.lock"):
-        shutil.copyfile(ROOT / part, work / part)
+    copy_package(ROOT, work)
     double = stand_in(work, "curl", __file__, "--mock")
     stand_in(work, "baku", __file__, "--baku")
     codex = stand_in(work, "codex", __file__, "--codex")
@@ -710,7 +730,7 @@ def test_a_world_gets_finished_whatever_baku_says(b):
     # No place on the graphics card, twice; an error for no reason; a Blender that dies. Nobody has to know.
     b.baku(["render.frame", "SESSION_CAPACITY"], ["render.frame", "SESSION_CAPACITY"], ["render.frame", "INVALID_STATE"], ["render.frame", ""], ["render.frame", "DEATH"])
     said = b.run("world", "w", "gate", "--scene", str(scene))
-    assert "Waiting for the graphics card" in said and "Starting Blender again" in said and "has this scene now" in said, said
+    assert "Waiting for the graphics card" in said and "Restarting Baku" in said and "has this scene now" in said, said
     assert [c["do"] for c in b.baku()].count("session.reset") == 2
     # A scene that is wrong is wrong, and is not tried again.
     b.baku(["script.run", "SCRIPT_ERROR"])
@@ -720,8 +740,8 @@ def test_a_world_gets_finished_whatever_baku_says(b):
     b.baku(["render.sequence", ""], ["render.sequence", "SESSION_CAPACITY"], ["render.sequence", "INVALID_STATE"], ["render.sequence", ""], ["render.sequence", "DEATH"])
     b.run("render", "w", "--shot", "gate")
     calls = b.baku()
-    assert frames(calls) == [(1, 4), (5, 8), (5, 8), (5, 8), (9, 12), (9, 12), (9, 12), (9, 12)], frames(calls)
-    assert calls[0]["do"] == "session.shutdown", "Somebody else's render of this clip may still be running"
+    assert frames(calls) == [(1, 4), (5, 8), (5, 8), (5, 8), (9, 12), (9, 12)], frames(calls)
+    assert calls[0]["do"] == "session.ping", "Check for a surviving render without closing it"
     clip = b.load("w")["shots"][0]
     assert picture_size(clip["video_path"]) == "1920,1080,24/1,12" and Path(clip["blend_path"]).exists()
     renders = b.file("w").parent / "renders"
@@ -732,20 +752,20 @@ def test_a_world_gets_finished_whatever_baku_says(b):
     def longer(p):
         p["shots"][0]["duration_ms"] = 1000
     b.edit("w", longer)
-    b.baku(["render.sequence", ""], *[["render.sequence", "INVALID_STATE"]] * 6)
+    b.baku(["render.sequence", ""], *[["render.sequence", "INVALID_STATE"]] * 2)
     b.run("render", "w", "--shot", "gate", ok=False)
     assert frames(b.baku())[-1] == (5, 8) and len(list(renders.glob("gate-*-frames/frame_*.png"))) == 4
     b.run("render", "w", "--shot", "gate")
-    assert frames(b.baku())[0] == (4, 7), "It does not start over"
+    assert frames(b.baku())[0] == (5, 8), "Even frame 4 was already checked"
     assert picture_size(b.load("w")["shots"][0]["video_path"]) == "1920,1080,24/1,24" and not list(renders.glob("*-frames"))
 
     # Without a graphics card that works, the same Blender goes on with the processor: a new one would try the card again.
     # Extend past the existing footage so this is a repair, not a request for a new take.
     b.edit("w", lambda p: p["shots"][0].update(duration_ms=1200))
-    b.baku(*[["render.sequence", "NO_CARD"]] * 3)
+    b.baku(["render.sequence", "NO_CARD"], ["render.sequence", "BLANK 2"])
     b.run("render", "w", "--shot", "gate")
     calls = [c["do"] for c in b.baku()]
-    assert calls.count("session.reset") == 2 and calls.count("session.shutdown") == 2 and calls[0] == calls[-1] == "session.shutdown", calls
+    assert calls.count("session.reset") == 2 and calls.count("session.shutdown") == 1 and calls[0] == "session.ping" and calls[-1] == "session.shutdown", calls
 
     # Pictures of another scene are of no use, and go.
     b.edit("w", lambda p: p["shots"][0].update(duration_ms=1500))
@@ -755,6 +775,117 @@ def test_a_world_gets_finished_whatever_baku_says(b):
     b.edit("w", lambda p: p["shots"][0].update(headline="Go on"))
     b.run("render", "w", "--shot", "gate")
     assert frames(b.baku())[0] == (1, 4) and not list(renders.glob("*-frames"))
+
+
+def directed_baku_world(b):
+    b.run("init", "night")
+    stage = {"version": 1, "objects": [{"id": "star", "type": "box", "size": [1, 1, 1]}],
+             "camera": {"position": [0, -4, 1], "target": [0, 0, 0]}}
+    b.edit("night", lambda p: p.update(
+        render_3d={"quality": "custom", "long_edge": 320, "fps": 24, "samples": 2},
+        worlds=[{"id": "sky", "renderer": "baku_3d", "scene": stage}],
+        shots=[{"id": "moon", "name": "Moon", "kind": "baku_3d", "world": "sky", "duration_ms": 500}]))
+
+
+def test_baku_reopens_only_before_pixels_and_checks_only_suspect_frames(b):
+    directed_baku_world(b)
+    render = ["render", "night", "--shot", "moon"]
+    b.baku(["render.sequence", "MISMATCH"], ["render.sequence", "MISMATCH"],
+           ["render.sequence", "BLANK 2 3"], ["render.sequence", "BLANK 2 3"],
+           ["render.sequence", "BLANK 5 8"])
+    b.run(*render)
+    calls = b.baku()
+    assert [c["do"] for c in calls].count("session.open") == 2
+    assert frames(calls) == [(1, 4)] * 3 + [(2, 3), (5, 8), (5, 5), (8, 8), (9, 12)], frames(calls)
+    assert [c.get("device", "AUTO") for c in calls if c["do"] == "render.sequence"] == [
+        "AUTO", "AUTO", "AUTO", "CPU", "AUTO", "CPU", "CPU", "CPU"]
+    assert b.paid() == []
+    # A persistently incompatible GPU mirror is bounded. It can never restart the planner or the shot.
+    b.edit("night", lambda p: p["shots"][0].update(duration_ms=1000))
+    b.baku(*[["render.sequence", "MISMATCH"]] * 4)
+    b.run(*render)
+    calls = b.baku()
+    assert [c["do"] for c in calls].count("session.open") == 3
+    assert [c["do"] for c in calls].count("script.run") == 1
+    assert [c.get("device", "AUTO") for c in calls if c["do"] == "render.sequence"] == ["AUTO"] * 4 + ["CPU"] * 6
+    assert b.paid() == []
+
+
+def test_baku_can_stop_and_recover_during_a_checkpoint_reload(b):
+    directed_baku_world(b)
+    render = ["render", "night", "--shot", "moon"]
+    b.baku(["render.sequence", ""], ["render.sequence", "MISMATCH"], ["session.open", "JOB_CANCELLED"])
+    assert "stopped" in b.run(*render, ok=False)
+    calls = b.baku(["render.sequence", "MISMATCH"], ["session.open", "INTERNAL_ERROR"])
+    assert frames(calls) == [(1, 4), (5, 8)]
+    b.run(*render)
+    calls = b.baku()
+    assert frames(calls) == [(5, 8), (5, 8), (9, 12)], frames(calls)
+    assert [c.get("device", "AUTO") for c in calls if c["do"] == "render.sequence"] == ["AUTO", "CPU", "CPU"]
+    assert [c["do"] for c in calls].count("script.run") == 2 and b.paid() == []
+
+
+def test_baku_all_black_legacy_world_is_checked_across_resumes(b):
+    b.run("init", "fade")
+    b.edit("fade", lambda p: p.update(render_3d={"quality": "custom", "long_edge": 320, "fps": 24, "samples": 2},
+                                      shots=[{"id": "door", "name": "Door", "kind": "baku_3d", "template": "world",
+                                              "prompt": "A door opens.", "duration_ms": 500}]))
+    scene = b.work / "door.js"
+    scene.write_text("return 1;\n")
+    b.run("world", "fade", "door", "--scene", str(scene))
+    render = ["render", "fade", "--shot", "door"]
+    # A full chunk of intentional darkness can open a clip.
+    b.baku(*[["render.sequence", "BLANK 1 2 3 4"]] * 2, ["render.sequence", "JOB_CANCELLED"])
+    assert "stopped" in b.run(*render, ok=False)
+    b.baku(*[["render.sequence", "BLANK 5 6 7 8"]] * 2, *[["render.sequence", "BLANK 9 10 11 12"]] * 2)
+    assert "Nothing can be seen" in b.run(*render, ok=False)
+    assert frames(b.baku()) == [(5, 8), (5, 8), (9, 12), (9, 12)]
+    b.run(*render)
+    assert frames(b.baku()) == [(9, 12)] and b.paid() == []
+
+
+def test_two_baku_renders_cannot_reset_each_other(b):
+    directed_baku_world(b)
+    spec = json.dumps({"kind": "shot", "root": str(b.work / "home"), "repo_root": str(b.program),
+                       "project": b.load("night"), "target": "moon"})
+    b.baku(["render.sequence", "HOLD"])
+    held = b.work / "held"
+    with ThreadPoolExecutor(1) as pool:
+        first = pool.submit(b.run, "job", stdin=spec)
+        try:
+            until = time.monotonic() + 15
+            while not held.exists() and not first.done() and time.monotonic() < until:
+                time.sleep(.05)
+            assert held.exists(), first.result() if first.done() else "The first render did not start"
+            marker, = (b.file("night").parent / "renders").glob(".baku-*.lock.pid")
+            previous = marker.read_text()
+            assert int(previous) > 0
+            assert "already rendering" in b.run("job", stdin=spec, ok=False)
+        finally:
+            held.unlink(missing_ok=True)
+        events = [json.loads(line[1:]) for line in first.result().splitlines() if line.startswith("@{")]
+    calls = b.baku()
+    assert frames(calls) == [(1, 4), (5, 8), (9, 12)]
+    commands = [c["do"] for c in calls]
+    for command in ["session.reset", "session.shutdown"]:
+        assert commands.count(command) == 1, commands
+    assert picture_size(events[-1]["shot"]["video_path"]) == "320,180,24/1,12"
+    assert not marker.exists()
+    # After the client dies its lock disappears, but Blender can still be rendering.
+    session = next(c["session"] for c in calls if c["do"] == "session.reset")
+    orphan = b.work / f"{session}.session"
+    marker.write_text(previous)
+    orphan.write_text(json.dumps({"running": {"command": "render.sequence"}, "card": True}))
+    assert "already rendering" in b.run("job", stdin=spec, ok=False)
+    assert [c["do"] for c in b.baku()] == ["session.ping"] and orphan.exists()
+    assert marker.read_text() == previous
+    orphan.write_text(json.dumps({"card": True}))
+    b.run("job", stdin=spec)
+    # A delayed shutdown addressed to the orphan cannot hit this new session.
+    fresh = b.baku()
+    assert fresh[0]["do"] == "session.ping" and fresh[0]["session"] == session
+    assert all(c["session"] != session for c in fresh[1:])
+    assert orphan.exists() and not marker.exists() and b.paid() == []
 
 
 def test_a_world_in_4k(b):
@@ -795,6 +926,44 @@ def test_a_scene_is_paid_for_once(b):
     b.run("render", "pay", "--shot", "a")
     assert kinds(b.paid()) == ["text"] * 3 and b.load("pay")["shots"][0]["status"] == "rendered"
     assert not list(b.work.glob("*.session"))
+
+
+def test_missing_cache_is_not_permission_to_buy_it_again(b):
+    b.run("init", "cached", "--size", "320x180")
+    shot = {"id": "iris", "kind": "gemini_image", "render_override": "keep", "name": "Iris", "duration_ms": 700, "prompt": "An iris."}
+    b.edit("cached", lambda p: p.update(prefer_local_3d=True, shots=[shot]))
+    for args in [("--budget=0",), ("--budget",), ("--shot",), ("--shot=iris", "--budget=0"),
+                 ("--budget", "2", "--budget", "0"), ("--local",), ("--takes", "words")]:
+        b.run("render", "cached", *args, ok=False)
+        assert b.paid() == []
+    b.run("render", "cached", "--shot=Iris", "--budget=.03")
+    assert kinds(b.paid()) == ["picture"]
+    still = Path(b.load("cached")["shots"][0]["image_path"])
+    still.unlink()
+    b.edit("cached", lambda p: p["shots"][0].update(camera_motion="push_in"))
+    out = b.run("render", "cached", "--shot", "iris", "--budget", "0", ok=False)
+    assert "saved picture" in out and "missing" in out and b.paid() == [], out
+
+
+def test_edits_during_local_batch_cannot_purchase_video(b):
+    directed_baku_world(b)
+    b.edit("night", lambda p: p["shots"].append({"id": "last", "name": "End", "kind": "title_card", "duration_ms": 500, "headline": "End"}))
+    b.baku(["render.sequence", "HOLD"])
+    held = b.work / "held"
+    with ThreadPoolExecutor(1) as pool:
+        first = pool.submit(b.run, "render", "night", "--budget=0", ok=False)
+        try:
+            until = time.monotonic() + 20
+            while not held.exists() and not first.done() and time.monotonic() < until:
+                time.sleep(.05)
+            assert held.exists(), first.result() if first.done() else "The first render did not start"
+            changed = b.run("convert", "night", "last", "video")
+            assert json.loads(changed)["shots"][1]["kind"] == "gemini_veo"
+        finally:
+            held.unlink(missing_ok=True)
+        note = first.result()
+    assert "changed" in note and b.paid() == [], note
+    assert b.load("night")["shots"][1]["kind"] == "gemini_veo"
 
 
 def test_three_takes_of_everything(b):

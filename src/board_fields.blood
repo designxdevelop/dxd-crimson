@@ -1,0 +1,330 @@
+namespace dxd_crimson
+
+/// Only the saved direction and reviewed setups belong in project history.
+/// A response, image-sharing consent and unfinished JSON stay in this window.
+pub struct BoardPanel {
+    pub preview: Option<BoardPreview> = .None,
+    pub at: u64 = 0,
+    pub skip: Vec<str> = [],
+    pub pane: u64 = 0,
+    pub more: bool = false,
+    pub plan_options: bool = false,
+    pub converting: str = "",
+    pub options: bool = false,
+    pub references: bool = false,
+    pub include_manual: bool = false,
+    /// Consent applies once to one selected shot.
+    pub share_take: str = "",
+    pub open: str = "",
+    pub optics: LensEdit = LensEdit {},
+    pub materials: MaterialEdit = MaterialEdit {},
+    pub material_index: u64 = 0,
+    pub material_start: u64 = 0,
+    pub choosing_material: bool = false,
+    pub choosing_map: bool = false,
+    pub edit_id: str = "",
+    pub revision: str = "",
+    pub data_id: str = "",
+    pub local_data: bool = false,
+    pub data: str = "",
+    pub original: str = "",
+}
+
+@derive(Eq, Copy)
+pub enum BoardAction {
+    Pane(u64), Convert, More, PlanOptions, Site(bool),
+    Options, References, Manual, Frames, Suggest, Revise, Apply, Discard, Skip,
+    Page(u64), Shot, Data, ApplyData, Optics, ApplyOptics, LimitReview, LimitOptics, LimitData,
+    Materials, Material(u64), MaterialPage(u64), ChooseMaterial, ChooseMap, ApplyMaterials, LimitMaterials,
+}
+
+pub fn local_job(p: Project, id: str) -> bool {
+    find_shot_index(p, id) is .Some(ix) && scene_renderer(p.shots[ix].kind)
+}
+
+pub fn quality_number(mut s: Studio, field: Field, text: str) -> str {
+    let parsed: Option<u64> = try std.num.parse_u64(text)
+    let value = parsed ?? 0
+    let r = s.p.render_3d.clone()
+    if field is .RenderSamples { r.samples = value }
+    if field is .RenderLong { r.long_edge = value }
+    if field is .RenderFps { r.fps = value }
+    if (!text.is_empty() && parsed.is_none()) || (try check_render_profile(r)).is_err() {
+        if field is .RenderLong && value > 0 && value < 64 { return "${s.p.render_3d.long_edge}" }
+        say(mut s, "Use 0 for automatic, up to 1024 samples, 64–8192 pixels and 1–120 fps.", true)
+        return if field is .RenderFps { "${s.p.render_3d.fps}" } else if field is .RenderLong { "${s.p.render_3d.long_edge}" } else { "${s.p.render_3d.samples}" }
+    }
+    s.p.render_3d = r
+    if text.is_empty() { "" } else { "$value" }
+}
+
+pub fn edit_review(mut s: Studio, field: Field, text: str) {
+    if field is .Revision { s.board.revision = text.clone(); s.board.edit_id = s.sel.clone(); return }
+    if field is .Geometry {
+        if s.board.data_id == s.sel { s.board.data = text.clone() }
+        return
+    }
+    if std.mem.take(mut s.board.preview) is .Some(review) {
+        if field is .ProposedBible && review.target.is_empty() { review.bible = text.clone() }
+        if field is .ProposedShot && s.board.at < review.shots.len() {
+            review.shots[s.board.at].treatment = text.clone()
+            review.shots[s.board.at].manual = true
+        }
+        s.board.preview = .Some(move review)
+    }
+}
+
+priv fn take_board(mut s: Studio, move next: Project) {
+    s.hist.mark_selection(s.p, s.sel, s.also, "")
+    s.p = move next
+    s.writing = .None
+    s.typing = .None
+    touched(mut s)
+}
+
+pub fn direct_choice(mut s: Studio, field: Field, value: str) {
+    if s.locked() { return }
+    let .Some(at) = s.shot() else { return }
+    let next = s.p.clone()
+    if field is .Independent { next.shots[at].independent = !s.p.shots[at].independent }
+    if field is .ResetSet {
+        next.shots[at].reset_world = s.p.shots[at].world_pose.is_none() && !s.p.shots[at].reset_world
+        next.shots[at].world_pose = .None
+    }
+    if field is .Method { next.shots[at].render_override = value.clone() }
+    if (try activate_setups(mut next, s.sel)) is .Err(e) { return say(mut s, e.message, true) }
+    if (try validate_setup_change(s.p, next)) is .Err(e) { return say(mut s, e.message, true) }
+    take_board(mut s, move next)
+}
+
+pub fn receive_board(mut s: Studio, j: Job, e: JobEvent) {
+    if !e.done || s.home || j.project != s.p.id { return }
+    if !e.error.is_empty() { return say(mut s, first_line(e.error), true) }
+    let .Some(review) = e.board else { return say(mut s, "No direction was returned. The edit is unchanged.", true) }
+    if review.source != proposal_source(s.p, review.include_manual) { return say(mut s, "The edit changed. Run Cinemify Storyboard again.", false) }
+    s.board.preview = .Some(review.clone())
+    s.board.at = 0
+    s.board.skip = []
+    s.writing = .None
+    s.panel = .Ideas
+    s.aside = s.small()
+}
+
+pub fn dismiss_board(mut s: Studio) {
+    s.board.preview = .None
+    s.board.at = 0
+    s.board.skip = []
+    if s.writing is .Some(.ProposedShot | .ProposedBible) { s.writing = .None }
+}
+
+priv fn request_board(mut s: Studio, mut pool: Vec<std.sys.IoChild>, single: bool) needs { std.sys.Env, std.sys.Process } {
+    if s.big_job().is_some() || s.board.preview.is_some() || s.suggestion.is_some() { return }
+    if !s.has_key() {
+        s.sheet = .Settings
+        return say(mut s, "Connect ${provider_label(s.p.provider.active)} to write a proposal. You can save direction without a key.", false)
+    }
+    let id = if single { s.sel.clone() } else { "" }
+    let text = if single { s.written(.Revision).trim() } else { "" }
+    if single && id.is_empty() { return say(mut s, "Select a shot to revise.", false) }
+    let include_frames = single && s.board.share_take == id
+    let spec = JobSpec { kind: "board", project: s.p.clone(), target: id, text, include_references: s.board.references, include_frames, include_manual: !single && s.board.include_manual }
+    s.board.include_manual = false
+    s.board.references = false
+    s.board.share_take = ""
+    s.writing = .None
+    start(mut s, mut pool, move spec, "Directing the storyboard", 0)
+}
+
+pub fn accept_board(mut s: Studio) {
+    let .Some(preview) = s.board.preview else { return }
+    if s.locked() { return }
+    let result = try apply_board(s.p, preview, s.board.skip)
+    if result is .Err(e) { return say(mut s, e.message, true) }
+    let .Ok(next) = move result else { return }
+    let count = preview.shots.len() - s.board.skip.len()
+    let target = preview.target.clone()
+    dismiss_board(mut s)
+    s.board.data_id = ""
+    s.board.revision = ""
+    take_board(mut s, move next)
+    if !target.is_empty() { select(mut s, target); s.board.open = "" }
+    say(mut s, "Applied direction to $count ${if count == 1 { "shot" } else { "shots" }}. Undo restores the previous edit.", false)
+}
+
+priv fn editable_data(shot: Shot) -> str {
+    let raw = if shot.kind == "bloodshot_3d" { std.json.encode(shot.bloodshot ?? BloodshotSettings {}) }
+        else if shot.scene.is_null() { "{}" } else { shot.scene.encode() }
+    std.json.format_pretty(raw) ?? raw
+}
+
+priv fn scene_change(s: Studio, ix: u64) -> Project fails { CrimsonError } {
+    if s.board.data_id != s.sel || s.board.original != editable_data(s.p.shots[ix]) { fail scene_error("This setup changed. Reopen scene data to edit the current version.") }
+    let .Ok(data) = (try std.json.Value.parse(s.board.data)) else { fail scene_error("This scene is not valid JSON. Check the edit and try again.") }
+    let p = s.p.clone()
+    if !data.is_object() { fail scene_error("Use a JSON object for the scene or studio design.") }
+    update_scoped_scene(mut p, ix, data, false, .None, .None, s.board.local_data)?
+    p
+}
+
+pub fn board_action(mut s: Studio, mut pool: Vec<std.sys.IoChild>, action: BoardAction) needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    match action {
+        .Pane(to) => { s.board.pane = to; s.writing = .None },
+        .Convert => {
+            s.menu = .None
+            s.writing = .None
+            s.panel = .Clip
+            s.aside = s.small()
+            s.board.converting = if s.board.converting == s.sel { "" } else { s.sel.clone() }
+        },
+        .More => { s.board.more = !s.board.more; s.writing = .None },
+        .PlanOptions => { s.board.plan_options = !s.board.plan_options; s.writing = .None },
+        .Site(show) => {
+            if s.locked() { return }
+            s.hist.mark(s.p, s.sel, "")
+            s.p.site_use = if show { "show" } else { "story" }
+            touched(mut s)
+        },
+        .Manual => { s.board.include_manual = !s.board.include_manual },
+        .Options => { s.board.options = !s.board.options },
+        .References => { s.board.references = !s.board.references },
+        .Frames => { s.board.share_take = if s.board.share_take == s.sel { "" } else { s.sel.clone() } },
+        .Suggest => request_board(mut s, mut pool, false),
+        .Revise => request_board(mut s, mut pool, true),
+        .Discard => dismiss_board(mut s),
+        .Apply => accept_board(mut s),
+        .Page(n) => if s.board.preview is .Some(review) && n < review.shots.len() { s.board.at = n; s.writing = .None },
+        .Skip => if s.board.preview is .Some(review) && s.board.at < review.shots.len() {
+            let id = review.shots[s.board.at].id.clone()
+            if s.board.skip.contains(id) { s.board.skip = s.board.skip.filter(|x| x != id) }
+            else { s.board.skip.push(id) }
+        },
+        .Shot => { s.board.open = if s.board.open == s.sel { "" } else { s.sel.clone() } },
+        .Materials => toggle_materials(mut s),
+        .Material(at) => if at < s.board.materials.entries.len() {
+            s.board.material_index = at
+            s.board.choosing_material = false
+            s.board.choosing_map = false
+            s.writing = .None
+        },
+        .MaterialPage(start) => if start < s.board.materials.entries.len() {
+            s.board.material_start = start
+        },
+        .ChooseMaterial => {
+            s.board.material_start = (s.board.material_index / MATERIAL_PAGE) * MATERIAL_PAGE
+            s.board.choosing_material = !s.board.choosing_material
+            s.board.choosing_map = false
+            s.writing = .None
+        },
+        .ChooseMap => { s.board.choosing_map = !s.board.choosing_map; s.writing = .None },
+        .LimitMaterials => { s.board.materials.only_here = !s.board.materials.only_here },
+        .ApplyMaterials => save_materials(mut s),
+        .Optics => toggle_lens(mut s),
+        .ApplyOptics => save_lens(mut s),
+        .LimitOptics => { s.board.optics.only_here = !s.board.optics.only_here },
+        .LimitData => { s.board.local_data = !s.board.local_data },
+        .LimitReview => if std.mem.take(mut s.board.preview) is .Some(review) {
+            if !review.target.is_empty() { review.only_here = !review.only_here }
+            s.board.preview = .Some(move review)
+        },
+        .Data => if s.shot() is .Some(ix) {
+            if s.board.data_id == s.sel { s.board.data_id = ""; s.writing = .None }
+            else {
+                s.board.data_id = s.sel.clone()
+                s.board.local_data = false
+                s.board.data = editable_data(s.p.shots[ix])
+                s.board.original = s.board.data.clone()
+            }
+        },
+        .ApplyData => if s.shot() is .Some(ix) && !s.locked() {
+            match (try scene_change(s, ix)) {
+                .Err(e) => say(mut s, e.message, true),
+                .Ok(p) => {
+                    s.board.data_id = ""
+                    take_board(mut s, move p)
+                    say(mut s, "Scene updated. Make another take to see it.", false)
+                },
+            }
+        },
+    }
+}
+
+pub fn edit_lens_field(mut s: Studio, field: Field, text: str) {
+    if s.sel != s.board.optics.id { return }
+    match field {
+        .Focal => { s.board.optics.lens = text.clone() },
+        .Aperture => { s.board.optics.aperture = text.clone() },
+        .FocusMetres => { s.board.optics.focus = text.clone() },
+        .Exposure => { s.board.optics.exposure = text.clone() },
+        _ => {},
+    }
+}
+
+priv fn toggle_lens(mut s: Studio) {
+    if s.board.optics.id == s.sel { s.board.optics = LensEdit {}; return }
+    s.board.materials = MaterialEdit {}
+    match (try read_optics(s.p, s.sel)) {
+        .Err(e) => say(mut s, e.message, true),
+        .Ok(data) => { s.board.optics = data.clone(); s.writing = .None },
+    }
+}
+
+priv fn save_lens(mut s: Studio) {
+    if s.locked() || s.board.optics.id != s.sel { return }
+    match (try apply_optics(s.p, s.board.optics)) {
+        .Err(e) => say(mut s, e.message, true),
+        .Ok(p) => {
+            s.board.optics = LensEdit {}
+            if p != s.p {
+                take_board(mut s, move p)
+                say(mut s, "Lens settings applied. Make a new take to see the change.", false)
+            }
+        },
+    }
+}
+
+priv fn convert_selected(mut s: Studio, to: str) {
+    if s.locked() || s.big_job().is_some() || !(s.making(s.sel) is .No) { return say(mut s, "Finish or stop the current job before converting.", false) }
+    let .Some(ix) = s.shot() else { return }
+    if shot_medium(s.p.shots[ix]) == to && !waiting_for_scene(s.p, s.p.shots[ix]) { s.board.converting = ""; return }
+    let result = try convert_shot(s.p, s.sel, to)
+    let next = match move result {
+        .Err(e) => return say(mut s, e.message, true),
+        .Ok(p) => move p,
+    }
+    s.board.converting = ""
+    s.board.open = ""
+    s.board.data_id = ""
+    s.board.edit_id = ""
+    s.board.optics = LensEdit {}
+    s.board.materials = MaterialEdit {}
+    s.board.revision = ""
+    s.board.share_take = ""
+    take_board(mut s, move next)
+    let custom = to == "image" || to == "video"
+    let note = if custom { "Nothing ordered. Check the price before making the clip." } else { "Undo restores your edit." }
+    say(mut s, "${medium_label(to)} · $note", false)
+}
+
+test "desktop conversions change one selected shot and undo without queueing a purchase" {
+    let s = new_studio("/nowhere", "", Project { id: "t", name: "Test", prefer_local_3d: true,
+        shots: [Shot { id: "a", name: "Box", kind: "website", prompt: "https://example.com" }] })
+    select(mut s, "a")
+    let was = s.p.clone()
+    convert_selected(mut s, "video")
+    assert s.p.shots[0].kind == "gemini_veo" && s.queue.is_empty() && s.jobs.is_empty() && s.sel == "a"
+    act(mut s, .Undo)
+    assert s.p.shots == was.shots
+}
+
+test "converting a held video back to AI video asks for no new media and remains reversible" {
+    let c = Shot { id: "a", name: "A", kind: "gemini_veo", prompt: "She waves.", dialogue: "Hi." }
+    let s = new_studio("/nowhere", "", Project { id: "p", name: "Film", prefer_local_3d: true, shots: [c.clone()] })
+    select(mut s, "a")
+    assert s.pending_setup().is_some()
+    convert_selected(mut s, "video")
+    assert s.p.shots[0].render_override == "keep" && s.p.shots[0].dialogue == "Hi."
+    assert s.pending_setup().is_none() && s.queue.is_empty() && s.jobs.is_empty()
+    assert s.p.shots[0].alternatives.is_empty() && s.p.prefer_local_3d
+    act(mut s, .Undo)
+    assert s.p.shots[0] == c && s.pending_setup().is_some()
+}

@@ -1,0 +1,180 @@
+namespace dxd_crimson
+
+/// The first shot introduces a prop. Removing it twice is invalid. The next
+/// shot moves a second prop from the position it inherited from the first.
+priv fn copy_room() -> Project {
+    let room = std.json.Value.parse(r#"{"version":1,"camera":{"position":[0,-7,2],"target":[0,0,1],"lens":42},"objects":[{"id":"cart","type":"box","position":[0,0,0]}]}"#) ?? .Null
+    let place = std.json.Value.parse(r#"{"objects":[{"id":"door","type":"box"},{"id":"cart","position":[1,0,0]}]}"#) ?? .Null
+    let roll = std.json.Value.parse(r#"{"objects":[{"id":"door","remove":true},{"id":"cart","ease":"linear","keys":[{"t":1,"position":[3,0,0]}]}],"camera":{"keys":[{"t":1,"lens":72}]}}"#) ?? .Null
+    let reverse = std.json.Value.parse(r#"{"camera":{"position":[2,4,1]}}"#) ?? .Null
+    Project { id: "copy", name: "Reprise", format: Format { fps: 25 },
+        worlds: [SceneWorld { id: "room", renderer: "baku_3d", scene: room }],
+        shots: [
+            Shot { id: "place", name: "Place", kind: "baku_3d", world: "room", scene: place, duration_ms: 1000 },
+            Shot { id: "roll", name: "Roll", kind: "baku_3d", world: "room", scene: roll, duration_ms: 2000 },
+            Shot { id: "reverse", name: "Reverse", kind: "baku_3d", world: "room", scene: reverse, duration_ms: 1000 },
+        ] }
+}
+
+priv fn check_copied_camera(before: Project, old: u64, after: Project, now: u64) fails { CrimsonError } {
+    let s = before.shots[old]
+    let copy = after.shots[now]
+    assert resolve_scene(after, copy)? == resolve_scene(before, s)?
+    assert elapsed_in_set(after, copy) == elapsed_in_set(before, s)
+    assert shot_render_key(after, copy) == shot_render_key(before, s)
+    let index = index_scenes(after, scene_source(after))?
+    assert index.views.lookup(copy.id) == .Some(scene_identity(before, s))
+}
+
+test "copy scene duplicate replays sparse changes from the same original start" {
+    let original = copy_room()
+    let p = original.clone()
+    let twin = duplicate_clip(mut p, compute_timeline(p), "roll") ?? ""
+    assert twin == p.shots[2].id && !twin.is_empty()
+    assert p.shots[2].world_pose.is_some() && p.shots[3].world_pose.is_none()
+    validate_board_setup(p)?
+    check_copied_camera(original, 1, p, 1)?
+    check_copied_camera(original, 1, p, 2)?
+    check_copied_camera(original, 2, p, 3)?
+    let copy = resolve_scene(p, p.shots[2])?.encode()
+    assert copy.contains("[1,0,0]") && copy.contains("[3,0,0]") && !copy.contains("door")
+}
+
+test "copy scene clipboard freezes only the start of a run and protects the destination" {
+    let original = copy_room()
+    let block = copy_clips(original, compute_timeline(original), ["reverse", "roll"])
+    assert block.shots[0].world_pose.is_some() && block.shots[1].world_pose.is_none()
+    let p = original.clone()
+    assert remove_clip(mut p, "place") && remove_clip(mut p, "roll")
+    let ids = paste_clips(mut p, 25, block, 0, 0)
+    assert ids.len() == 2
+    validate_board_setup(p)?
+    check_copied_camera(original, 1, p, 0)?
+    check_copied_camera(original, 2, p, 1)?
+    check_copied_camera(original, 2, p, 2)?
+    p.shots[0].scene = std.json.Value.parse(r#"{"camera":{"lens":101}}"#)?
+    assert resolve_scene(p, p.shots[1])?.encode().contains("\"lens\":101")
+    check_copied_camera(original, 2, p, 2)?
+
+    // A paste between two ordinary, live visits protects the first original
+    // successor. Drag-copy then moves those copies as one block.
+    let thru = original.clone()
+    let selected = copy_clips(thru, compute_timeline(thru), ["place", "reverse"])
+    let fresh = paste_clips(mut thru, 25, selected, 1, 0)
+    validate_board_setup(thru)?
+    check_copied_camera(original, 2, thru, 2)?
+    check_copied_camera(original, 1, thru, 3)?
+    check_copied_camera(original, 2, thru, 4)?
+    assert thru.shots[3].world_pose.is_some() && thru.shots[4].world_pose.is_none()
+    move_shots(mut thru, fresh, 5)
+    validate_board_setup(thru)?
+    check_copied_camera(original, 1, thru, 1)?
+    check_copied_camera(original, 2, thru, 2)?
+    check_copied_camera(original, 0, thru, 3)?
+    check_copied_camera(original, 2, thru, 4)?
+}
+
+test "copy scene dragging a sparse action across its creator preserves both cuts" {
+    let p = copy_room()
+    let s = new_studio("", "", p.clone())
+    let g = Gesture { grip: .Body, id: "roll", ids: ["roll"], x0: 0.0, x: 1.0,
+        copy: true, base: s.p.clone(), base_tl: s.tl.clone() }
+    copy_out(mut s, mut g)
+    assert g.before == .Some(p.clone()) && g.ids == [s.sel.clone()] && g.id == s.sel
+    check_copied_camera(p, 1, s.p, 2)?
+    move_shots(mut s.p, g.ids, 0)
+    validate_board_setup(s.p)?
+    check_copied_camera(p, 1, s.p, 0)?
+    for i in 0..3 { check_copied_camera(p, i, s.p, i + 1)? }
+}
+
+test "copy scene a title or a visit to another set pauses a split take" {
+    let p = copy_room()
+    let tail = split_clip(mut p, compute_timeline(p), "roll", 50) ?? ""
+    assert tail == p.shots[2].id && elapsed_in_set(p, p.shots[3]) == 3000
+    let s = new_studio("", "", p.clone())
+    s.sel = "roll"
+    add_clip(mut s, "title")
+    assert s.p.shots[2].kind == "title_card" && continues_take(s.p, s.p.shots[1])
+    assert scene_source(p) == scene_source(s.p)
+    check_copied_camera(p, 1, s.p, 1)?
+    check_copied_camera(p, 2, s.p, 3)?
+    check_copied_camera(p, 3, s.p, 4)?
+    let garden = s.p.worlds[0].clone()
+    garden.id = "garden"
+    s.p.worlds.push(garden)
+    s.p.shots[2] = Shot { id: "cut", name: "Outside", kind: "baku_3d", world: "garden" }
+    validate_board_setup(s.p)?
+    assert continues_take(s.p, s.p.shots[1])
+    check_copied_camera(p, 2, s.p, 3)?
+    check_copied_camera(p, 3, s.p, 4)?
+    assert remove_clip(mut s.p, "place")
+    validate_board_setup(s.p)?
+    check_copied_camera(p, 1, s.p, 0)?
+    check_copied_camera(p, 2, s.p, 2)?
+    check_copied_camera(p, 3, s.p, 3)?
+}
+
+test "copy scene split copies share a new take group and never join their source" {
+    let original = copy_room()
+    let tail = split_clip(mut original, compute_timeline(original), "roll", 50) ?? ""
+    let copies = copy_clips(original, compute_timeline(original), ["roll", tail])
+    let p = original.clone()
+    let _ = paste_clips(mut p, 25, copies, 3, 0)
+    assert p.shots[3].scene_take != "" && p.shots[3].scene_take != p.shots[1].scene_take
+    assert p.shots[3].scene_take == p.shots[4].scene_take && continues_take(p, p.shots[3])
+    validate_board_setup(p)?
+    check_copied_camera(original, 1, p, 3)?
+    check_copied_camera(original, 2, p, 4)?
+    check_copied_camera(original, 3, p, 5)?
+    let _ = paste_clips(mut p, 25, copies, 5, 0)
+    assert p.shots[3].scene_take != p.shots[5].scene_take && p.shots[5].scene_take == p.shots[6].scene_take
+    let single = original.clone()
+    let _ = duplicate_clip(mut single, compute_timeline(single), "roll")
+    assert single.shots[1].scene_take != single.shots[2].scene_take && !continues_take(single, single.shots[2])
+    validate_board_setup(single)?
+    check_copied_camera(original, 1, single, 2)?
+    check_copied_camera(original, 2, single, 3)?
+    check_copied_camera(original, 3, single, 4)?
+}
+
+test "copy scene preserves a deferred local setup without changing the current medium" {
+    let original = copy_room()
+    let paper = Project { id: "paper", name: "Paper", worlds: original.worlds.clone(), format: original.format.clone() }
+    let ideas: Vec<ShotTreatment> = []
+    for s in original.shots {
+        paper.shots.push(Shot { id: s.id.clone(), name: s.name.clone(), kind: "gemini_image", prompt: "A cart.", duration_ms: s.duration_ms })
+        ideas.push(ShotTreatment { id: s.id.clone(), world: s.world.clone(), scene: s.scene.clone(),
+            treatment: "Frame the cart.", renderer: "baku_3d", template: "directed" })
+    }
+    let waiting = apply_board(paper, BoardPreview { source: board_source(paper), bible: "Track the cart.", shots: ideas }, [])?
+    let before = with_standby(waiting)?
+    let _ = duplicate_clip(mut waiting, compute_timeline(waiting), "roll")
+    assert waiting.shots[2].kind == "gemini_image" && waiting.shots[2].world_pose.is_none()
+    assert waiting.shots[2].standby is .Some(idea) && idea.world_pose.is_some()
+    let local = with_standby(std.json.decode<Project>(std.json.encode(waiting))?)?
+    validate_board_setup(local)?
+    check_copied_camera(before, 1, local, 2)?
+    check_copied_camera(before, 2, local, 3)?
+}
+
+test "swap a named element without leaking old geometry or losing its links" {
+    let p = copy_room()
+    let layout = std.json.Value.parse(r#"{"objects":[{"id":"cart","type":"box","size":[2,1,1],"bevel":0.02},{"id":"cargo","type":"sphere","parent":"cart","size":[0.3,0.3,0.3]}]}"#)?
+    p.worlds[0].scene = scene_patch(p.worlds[0].scene, layout, true)?
+    let view = resolve_scene(p, p.shots[0])?
+    let swap = std.json.Value.parse(r#"{"objects":[{"id":"cart","type":"torus","position":[1,0,0],"radius":0.5,"tube":0.05,"replace":true}]}"#)?
+    p.shots[0].scene = merge_shot_patch(p.shots[0], swap)?
+    let resize = std.json.Value.parse(r#"{"objects":[{"id":"cart","tube":0.08}]}"#)?
+    p.shots[0].scene = merge_shot_patch(p.shots[0], resize)?
+    let now = resolve_scene(p, p.shots[0])?
+    assert now == scene_patch(scene_patch(view, swap, true)?, resize, true)?
+    let later = resolve_scene(p, p.shots[2])?.encode()
+    assert later.contains(r#""type":"torus""#) && later.contains(r#""tube":0.08"#)
+    assert later.contains(r#""parent":"cart""#) && later.contains(r#""position":[3,0,0]"#)
+    assert !later.contains("bevel") && !later.contains("replace")
+    assert p.worlds[0].scene.encode().contains("bevel")
+    for bad in [r#"{"objects":[{"id":"cart","replace":true}]}"#, r#"{"materials":[{"id":"gel","replace":false,"roughness":0.4}]}"#, r#"{"lights":[{"id":"beam","replace":true,"remove":true}]}"#] {
+        assert (try check_scene_data(std.json.Value.parse(bad)?)).is_err()
+    }
+}

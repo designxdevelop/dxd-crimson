@@ -1,0 +1,257 @@
+namespace dxd_crimson
+
+// Use the same schema as the renderer, in a bounded process with only the
+// resolved JSON and the bundled checker. A Mac does not need Node or Baku
+// installed to validate proposed edits, imports and an entire render queue.
+priv fn baku_checker(repo: str) -> (str, Vec<str>)
+    needs { std.sys.Env, std.sys.Fs } fails { CrimsonError } {
+    let kit = std.path.join(repo, "bridges/baku")
+    let spec = std.path.join(kit, "scene_spec.js")
+    let node = std.path.join(kit, "validate.mjs")
+    let mac = std.path.join(kit, "validate.jxa")
+    let missing = crimson_err("missing_validator", "The Baku scene checker is missing. Restore Crimson’s bundled bridges before editing or rendering 3D scenes.")
+    if !(std.sys.Fs.exists(spec) ?? false) { fail missing }
+    // A Node installation on PATH avoids the Apple script host startup.
+    if (std.sys.Fs.exists(node) ?? false) && find_binary(["node"]) is .Some(bin) {
+        return (bin.clone(), [node])
+    }
+    if std.os.target() is .MacOs {
+        if !(std.sys.Fs.exists(mac) ?? false) { fail missing }
+        if !(std.sys.Fs.exists("/usr/bin/osascript") ?? false) {
+            fail crimson_err("missing_validator", "The system JavaScript host is unavailable. Restore /usr/bin/osascript or install Node to check Baku scenes.")
+        }
+        return ("/usr/bin/osascript", ["-l", "JavaScript", mac, spec])
+    }
+    if !(std.sys.Fs.exists(node) ?? false) { fail missing }
+    let fallback = if std.os.target() is .Windows { "${env_dir("ProgramFiles", "C:/Program Files")}/nodejs/node.exe" } else { "/usr/local/bin/node" }
+    if find_binary([fallback]) is .Some(bin) {
+        return (bin.clone(), [node])
+    }
+    fail crimson_err("missing_validator", "Install Node.js and make node available on PATH to check Baku scenes before editing or rendering.")
+}
+
+// No geometry, plug-ins, model calls or GPU workers are started here.
+priv fn preflight_chunk(repo: str, engine: str, batch: Vec<str>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    if batch.is_empty() { return }
+    let baku = engine == "baku_3d"
+    let (bin, args) = if baku {
+        try { baku_checker(repo)? } catch {
+            issue => {
+                // Keep usable resource diagnostics for damaged installations,
+                // but never approve an edit on partial resource checks alone.
+                check_texture_links(batch)?
+                check_prop_links(batch)?
+                fail issue
+            }
+        }
+    } else {
+        let validator = std.path.join(repo, "bridges/blender/scene_spec.py")
+        if !(std.sys.Fs.exists(validator) ?? false) { return }
+        let .Some(python) = resolve_python3() else { return }
+        let options: Vec<str> = ["-I", "-S", validator]
+        (python, options)
+    }
+    let data = "[${std.text.join(batch, ",")}]"
+    let file = std.path.join(temp_dir(), "crimson-scenes-${std.sys.Process.pid()}-${now_ms()}-${direction_hash(data)}.json")
+    try { std.sys.Fs.write_atomic(file, std.bytes.of_str(data))? } catch {
+        e => fail crimson_err("fs_error", "Could not prepare the scene check: $e")
+    }
+    defer remove_if_exists(file)
+    args.push(file.clone())
+    let result = run_cmd(bin, args, "", 30)?
+    if exit_code_of(result.status) != 0 {
+        let why = first_line(result.stderr).trim()
+        fail scene_error(if why.is_empty() { "The $engine scene check did not finish. The edit is unchanged." } else { why })
+    }
+}
+
+priv fn preflight_input(p: Project, s: Shot, view: std.json.Value, preview: bool) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", s.id)
+    w.field("scene", view)
+    let image = !s.image_path.is_empty()
+    if s.kind == "baku_3d" {
+        let (_, _, fps, _) = directed_size(p, s, preview)
+        w.field("frames", scene_frames(p.format, render_span(s), fps))
+        w.field_str("headline", s.headline)
+        w.field_bool("image_path", image)
+        surface_preflight(mut w, p, view)
+        prop_preflight(mut w, p, view)
+        if !p.panoramas.is_empty() && !scene_field(scene_field(view, "environment"), "panorama").is_null() {
+            w.field("panoramas", panorama_catalog(p))
+        }
+        w.field_bool("clip", opens_into(p, s).is_some())
+    } else { w.field_bool("has_image", image) }
+    w.end_object()
+    w.finish()
+}
+
+// The fingerprint includes more than the shot's delta. Changing an inherited
+// object, a caption, artwork, Through join or frame budget can invalidate a
+// renderer instruction in an otherwise untouched shot.
+priv struct PriorCheck { ix: u64, fingerprint: str }
+priv fn prior_checks(p: Project) -> Map<str, PriorCheck> {
+    let walk = set_walk()
+    let prior = Map.new<str, PriorCheck>()
+    for i in 0..p.shots.len() {
+        let s = p.shots[i]
+        if !is_directed(s) { continue }
+        if (try visit_setup(mut walk, p, s)) is .Ok(v) {
+            prior.insert(s.id.clone(), PriorCheck { ix: i, fingerprint: direction_hash(preflight_input(p, s, v, false)) })
+        }
+    }
+    prior
+}
+
+priv struct SetupBatch {
+    rows: Vec<str> = [],
+    indices: Vec<u64> = [],
+    bytes: u64 = 0,
+}
+
+// The two offline tools include the failing shot in their first line.
+// Use exact labels only to order known failures. An unfamiliar spelling
+// (for example Python quoting an apostrophe) falls back to narrowing the
+// range. A diagnostic can never turn a failed render check into a pass.
+priv fn failure_slot(after: Project, batch: SetupBatch, error: CrimsonError, start: u64, end: u64) -> Option<u64> {
+    for i in start..end {
+        let s = after.shots[batch.indices[i]]
+        let label = if s.kind == "baku_3d" { "Baku shot ${std.json.encode(s.id)} · " }
+            else { "Blender shot '${s.id}' · " }
+        if error.message.starts_with(label) { return .Some(i) }
+    }
+    .None
+}
+
+// Keep a single chronological window, with at most one process per renderer
+// on the common path. Both validators stop at their first failure. Narrow
+// only a failing range if two engines disagree about which shot came first,
+// or an edit might have inherited a diagnostic that masks a new one.
+priv fn check_setup_range(repo: str, before: Project, after: Project, batch: SetupBatch, editing: bool, start: u64, end: u64)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    if start == end { return }
+    let baku: Vec<str> = []
+    let blender: Vec<str> = []
+    for i in start..end {
+        if after.shots[batch.indices[i]].kind == "baku_3d" { baku.push(batch.rows[i].clone()) }
+        else { blender.push(batch.rows[i].clone()) }
+    }
+    let errors: Vec<CrimsonError> = []
+    for engine in ["baku_3d", "blender_3d"] {
+        let rows = if engine == "baku_3d" { std.mem.take(mut baku) } else { std.mem.take(mut blender) }
+        if (try preflight_chunk(repo, engine, rows)) is .Err(e) {
+            let prefix = if engine == "baku_3d" { "Baku shot " } else { "Blender shot " }
+            if e.code != "bad_scene" || !e.message.starts_with(prefix) { fail e.clone() }
+            errors.push(e.clone())
+        }
+    }
+    if errors.is_empty() { return }
+    if !editing && errors.len() == 1 { fail errors[0].clone() }
+    if errors.len() == 2 && failure_slot(after, batch, errors[0], start, end) is .Some(a) &&
+        failure_slot(after, batch, errors[1], start, end) is .Some(b) {
+        if a < b { let _ = errors.try_remove(1) } else { let _ = errors.try_remove(0) }
+        if !editing { fail errors[0].clone() }
+    }
+    if errors.len() == 1 && failure_slot(after, batch, errors[0], start, end) is .Some(bad) {
+        let s = after.shots[batch.indices[bad]]
+        let .Some(ix) = find_shot_index(before, s.id) else { fail errors[0].clone() }
+        if !same_delta(before.shots[ix], s) { fail errors[0].clone() }
+    }
+    if end - start > 1 {
+        let mid = (start + end) / 2
+        check_setup_range(repo, before, after, batch, editing, start, mid)?
+        check_setup_range(repo, before, after, batch, editing, mid, end)?
+        if !editing { fail errors[0].clone() }
+        return
+    }
+    // A single inherited failure is excusable only on a repair. Compare
+    // the previous renderer diagnostic, including the shot and field.
+    let error = errors[0]
+    let s = after.shots[batch.indices[start]]
+    let .Some(ix) = find_shot_index(before, s.id) else { fail error.clone() }
+    let old = before.shots[ix]
+    if !same_delta(old, s) { fail error.clone() }
+    let .Ok(view) = (try resolve_scene(before, old)) else { fail error.clone() }
+    let previous = preflight_input(before, old, view, false)
+    let .Err(issue) = (try preflight_chunk(repo, s.kind, [previous])) else { fail error.clone() }
+    if issue.code != error.code || issue.message != error.message { fail error.clone() }
+}
+
+/// Bound expanded JSON as well as the shot count. A large setup can occupy
+/// its own window. Small shared sets usually take one call per renderer.
+priv fn preflight_views(repo: str, before: Project, p: Project, ids: Vec<str>, preview: bool, editing: bool)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let scope = setup_scope(p, ids)
+    if !p.shots.any(|s| is_directed(s) && (editing || scope.wanted.contains(s.id))) { return }
+    let prior = if editing { prior_checks(before) } else { Map.new<str, PriorCheck>() }
+    let batch = SetupBatch {}
+    let walk = set_walk()
+    for i in 0..p.shots.len() {
+        let s = p.shots[i]
+        if !is_directed(s) { continue }
+        let selected = editing || scope.wanted.contains(s.id)
+        if !selected && !affects_setup(scope, s, i) { continue }
+        let resolved = try visit_setup(mut walk, p, s)
+        if !selected { continue }
+        if resolved is .Err(e) {
+            // validate_setup_change has already rejected any new failures.
+            // Actual renders must pass unconditionally.
+            if editing { continue }
+            check_setup_range(repo, before, p, batch, editing, 0, batch.rows.len())?
+            fail e.clone()
+        }
+        let .Ok(view) = move resolved else { continue }
+        let row = preflight_input(p, s, view, preview)
+        // The editor can create a held start that yields exactly the old
+        // view. That should not resurrect an unrelated renderer diagnostic.
+        if prior.lookup(s.id) is .Some(old) && same_authored_setup(before.shots[old.ix], s) && old.fingerprint == direction_hash(row) { continue }
+        if s.kind == "baku_3d" && (try check_panorama_scene(p, view)) is .Err(issue) {
+            check_setup_range(repo, before, p, batch, editing, 0, batch.rows.len())?
+            fail scene_error("Baku shot ${std.json.encode(s.id)} · ${issue.message}")
+        }
+        if batch.rows.len() >= 128 || batch.bytes + row.len() > 2_000_000 {
+            check_setup_range(repo, before, p, batch, editing, 0, batch.rows.len())?
+            batch = SetupBatch {}
+        }
+        batch.bytes += row.len()
+        batch.rows.push(move row)
+        batch.indices.push(i)
+    }
+    check_setup_range(repo, before, p, batch, editing, 0, batch.rows.len())?
+}
+
+pub fn preflight_scenes(repo: str, p: Project, ids: Vec<str>, preview: bool)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    if !ids.is_empty() { preflight_views(repo, p, p, ids, preview, false)? }
+}
+
+priv fn with_standby(p: Project) -> Project fails { CrimsonError } {
+    let local = p.clone()
+    if p.shots.any(|s| s.standby.is_some()) {
+        local.prefer_local_3d = true
+        activate_local(mut local)?
+    }
+    move local
+}
+
+priv fn preflight_setups(repo: str, p: Project)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let local = with_standby(p)?
+    let ids = local.shots.filter(|s| is_directed(s)).map(|s| s.id.clone())
+    preflight_scenes(repo, local, ids, false)?
+}
+
+/// Proposed scene data and changed effective inputs receive the same checks
+/// as a render. A valid edit can coexist with an unrelated old set problem.
+pub fn preflight_setup_change(repo: str, before: Project, after: Project)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    validate_setup_change(before, after)?
+    preflight_views(repo, before, after, [], false, true)?
+    if !after.shots.any(|s| s.standby.is_some()) { return }
+    let local = with_standby(after)?
+    let old = with_standby(before)?
+    validate_setup_change(old, local)?
+    preflight_views(repo, old, local, [], false, true)?
+}

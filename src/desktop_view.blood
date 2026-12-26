@@ -99,7 +99,7 @@ priv fn cents_text(c: u64) -> str { if c < 100 { "$c¢" } else { "$$${c / 100}.$
 
 /// "Make image · 3¢", or just "Make image" when it is free.
 priv fn story_price(p: Project, label: str) -> str {
-    if story_parts(p.story_length) > 1 { return "$label · ${provider_label(p.provider.active)}" }
+    if brief_requests(p) > 1 { return "$label · ${provider_label(p.provider.active)}" }
     "$label · ${if p.provider.active == "gemini" { PLAN_PRICE } else { provider_label(p.provider.active) }}"
 }
 
@@ -107,8 +107,9 @@ priv fn variable_provider(p: Project, id: str) -> str {
     let source = ""
     if find_shot_index(p, id) is .Some(ix) {
         let shot = p.shots[ix]
+        if wants_local(p, shot) { return "" }
         if shot.kind == "gemini_image" && shot_cents(p, shot) > 0 { source = p.provider.images.clone() }
-        if shot.kind == "gemini_veo" { let (id, _) = video_route(p.provider, has_still(p, shot) || !shot.image_path.is_empty()); source = id }
+        if shot.kind == "gemini_veo" { let (id, _) = video_route(p.provider, video_has_frame(p, shot)); source = id }
     }
     if find_audio_index(p, id) is .Some(ix) && p.audio_clips[ix].track == "voice" { source = p.provider.voices.clone() }
     if id.starts_with(CAST_JOB) { source = p.provider.images.clone() }
@@ -224,7 +225,7 @@ priv fn line_field(s: Studio, mut v: ui.View<StudioMsg>, key: str, hint: str, fi
 pub fn prompt_id(f: Field) -> ui.Id {
     let body = window_id().child("body")
     if f is .Pitch | .PitchDirection { return body.child("viewer").child("stage").child("welcome").child("$f") }
-    if f is .Prompt | .Dialogue | .Talk { return clip_id().child("$f") }
+    if f is .Prompt | .Dialogue | .Talk | .ShotNote | .Treatment | .Revision | .Geometry { return clip_id().child("$f") }
     body.child("side").child("fields").child("$f")
 }
 
@@ -319,7 +320,7 @@ pub fn draw_studio(s: Studio, mut v: ui.View<StudioMsg>) {
                         if s.aside || !s.small() { side_panel(s, mut v) }
                     }
                     if s.small() { transport(s, mut v) }
-                    timeline_panel(s, mut v)
+                    if s.has_tracks() { timeline_panel(s, mut v) }
                 }
             }
         }
@@ -407,7 +408,7 @@ priv fn project_home(s: Studio, mut v: ui.View<StudioMsg>) {
                 else if !s.setup.is_empty() {
                     if s.setup == "Everything is ready" { symbol(mut v, "ready", "checkmark", 11.0, TEXT); v.spacer("ready_gap", pt(4.0), pt(1.0)) }
                     txt(mut v, "setup", s.setup, 12.5, ui.FACE_MEDIUM, MUTED)
-                } else { txt(mut v, "version", "Crimson $VERSION", 12.0, ui.FACE_REGULAR, FAINT) }
+                } else { txt(mut v, "version", if s.preview_build { "Crimson Preview" } else { "Crimson $VERSION" }, 12.0, ui.FACE_REGULAR, FAINT) }
             }
         }
         v.spacer("below", pt(1.0), pt(std.f32.max(30.0, (s.h - 640.0) * 0.38)))
@@ -461,7 +462,13 @@ priv fn top_bar(s: Studio, mut v: ui.View<StudioMsg>) {
         if !tight || std.os.target() is .MacOs { icon_btn(mut v, "settings", "Settings", "gearshape", 32.0, 14.0, false, StudioMsg.Open(.Settings)) }
         v.spacer("gap", pt(6.0), pt(1.0))
         let all = all_price(s, small)
-        if !all.is_empty() && !(tight && s.busy()) {
+        if s.p.prefer_local_3d && !s.p.shots.is_empty() && s.big_job().is_none() && s.p.shots.any(|sh| scene_renderer(sh.kind) && s.due(sh) && local_picture(s.p, sh)) {
+            btn(mut v, "play_cut", "play.fill", if tight { "Preview" } else { "Preview film" }, Face { tone: .Main, off: s.busy() }, StudioMsg.PreviewFilm)
+        } else if s.pending_setup() is .Some(ix) {
+            if s.sel != s.p.shots[ix].id || !(s.panel is .Clip) || (s.small() && !s.aside) {
+                btn(mut v, "setup_shot", "", if tight { "Review" } else { "Review shot" }, Face { tone: .Main, off: s.busy() }, StudioMsg.ShowSetup(s.p.shots[ix].id.clone()))
+            }
+        } else if !all.is_empty() && !(tight && s.busy()) {
             btn(mut v, "all", "", all, Face { tone: .Main }, StudioMsg.MakeAll)
             v.spacer("then", pt(4.0), pt(1.0))
         }
@@ -499,15 +506,26 @@ priv fn work_pill(s: Studio, mut v: ui.View<StudioMsg>) {
         ui.kit.spinner(mut v, "spin", 12.0, rgb(CRIMSON))
         if long is .Some(ix) {
             let j = s.jobs[ix]
-            if !narrow { txt(mut v, "what", clipped(if j.step.is_empty() { j.label } else { j.step }, 28), 12.5, ui.FACE_MEDIUM, TEXT) }
-            let part = job_progress(j)
-            if part is .Some(p) {
-                if !s.small() { bar(mut v, "bar", p, 72.0) }
-                txt(mut v, "part", percent(part), 12.0, ui.FACE_TABULAR_MONO, MUTED)
+            if j.clips is .Some(clips) {
+                txt(mut v, "what", clip_caption(clips, j.step, s.w, j.kind == "local-preview"), 12.5, ui.FACE_MEDIUM, TEXT)
+            } else {
+                let caption = render_caption(j.step, narrow)
+                if !caption.is_empty() && s.w >= 900.0 {
+                    txt(mut v, "what", caption, 12.5, ui.FACE_MEDIUM, TEXT)
+                } else if !narrow { txt(mut v, "what", clipped(if j.step.is_empty() { j.label } else { j.step }, 28), 12.5, ui.FACE_MEDIUM, TEXT) }
+                let part = if s.w < 900.0 && !caption.is_empty() { frames_said(j.step) } else { job_progress(j) }
+                if part is .Some(p) {
+                    if !s.small() { bar(mut v, "bar", p, 72.0) }
+                    txt(mut v, "part", percent(part), 12.0, ui.FACE_TABULAR_MONO, MUTED)
+                }
             }
             icon_btn(mut v, "stop", "Stop ${j.label}", "xmark", 24.0, 10.0, false, StudioMsg.Stop(j.kind.clone()))
         } else {
-            if !s.small() { txt(mut v, "what", if making == 1 { "Making 1 clip" } else { "Making $making clips" }, 12.5, ui.FACE_MEDIUM, TEXT) }
+            if !s.small() {
+                let caption = if making == 1 && s.jobs.find_index(|j| j.kind == "shot") is .Some(at) { render_caption(s.jobs[at].step, narrow) } else { "" }
+                let work = if !caption.is_empty() { caption } else if making == 1 { "Making 1 clip" } else { "Making $making clips" }
+                txt(mut v, "what", work, 12.5, ui.FACE_MEDIUM, TEXT)
+            }
             icon_btn(mut v, "stop", "Stop making clips", "xmark", 24.0, 10.0, false, StudioMsg.StopAll)
         }
     }
@@ -531,9 +549,9 @@ priv fn rail(s: Studio, mut v: ui.View<StudioMsg>) {
         tile(mut v, h, "record", if s.recording { "Stop" } else { "Record" }, if s.recording { "stop.circle.fill" } else { "record.circle" }, s.recording, StudioMsg.Tool("capture"))
         tile(mut v, h, "motion", "Motion", "point.topleft.down.curvedto.point.bottomright.up", false, StudioMsg.Tool("motion"))
         tile(mut v, h, "website", "Website", "globe", false, StudioMsg.Add("website"))
-        tile(mut v, h, "image", "Image", "photo", false, StudioMsg.Add("gemini_image"))
-        tile(mut v, h, "video", "Video", "video", false, StudioMsg.Add("gemini_veo"))
-        tile(mut v, h, "scene", "3D", "cube", false, StudioMsg.Add(if s.bloodshot_ready { "bloodshot_3d" } else { "baku_3d" }))
+        tile(mut v, h, "image", "AI image", "photo", false, StudioMsg.Add("gemini_image"))
+        tile(mut v, h, "video", "AI video", "video", false, StudioMsg.Add("gemini_veo"))
+        tile(mut v, h, "scene", "3D", "cube", false, StudioMsg.Add("local"))
         tile(mut v, h, "title", "Title", "textformat", false, StudioMsg.Add("title_card"))
         tile(mut v, h, "voice", "Voice", "waveform", false, StudioMsg.Add("voice"))
         tile(mut v, h, "music", "Music", "music.note", false, StudioMsg.Add("music"))
@@ -567,7 +585,8 @@ priv fn tile(mut v: ui.View<StudioMsg>, h: f32, key: str, name: str, icon: str, 
 /// The room between the rail, the panel and the bars.
 priv fn stage(s: Studio) -> (f32, f32) {
     let w = s.w - rail_w(s) - if s.small() { 1.0 } else { SIDE_W + 2.0 }
-    let h = s.h - TOP_H - timeline_h(s) - 2.0 - if s.small() { TRANSPORT_H + 1.0 } else { TRANSPORT_H }
+    let controls = if s.small() { TRANSPORT_H + 1.0 } else if s.has_tracks() { TRANSPORT_H } else { 0.0 }
+    let h = s.h - TOP_H - timeline_h(s) - 2.0 - controls
     (w, h)
 }
 
@@ -586,8 +605,20 @@ priv fn viewer(s: Studio, mut v: ui.View<StudioMsg>) {
             } else {
                 let st = v.style(ui.Style { bg: .Some(rgb(0u32)), clip_children: true })
                 v.stack("picture", ui.Box { w: pt(w), h: pt(h), style: st }) { mut v =>
-                    if ui.ExternalSlot.new(SLOT_VIEWER) is .Some(slot) { v.image("video", ui.Size { w, h }, ui.ImageId.external(slot)) }
-                    if s.showing() is .Some(ix) && s.p.shots[ix].video_path.is_empty() { slate(s, mut v, s.p.shots[ix], w, h) }
+                    if !s.monitor.label.is_empty() {
+                        v.image("render", ui.Size { w, h }, s.monitor.id)
+                        let inset = v.style(ui.Style { pad: ui.Insets.xy(8.0, 8.0) })
+                        v.row("monitor", ui.Box { w: .Hug, style: inset }) { mut v =>
+                            let badge = v.style(ui.Style { bg: .Some(rgb(ROOT).with_alpha(0.8)), radius: 3.0, pad: ui.Insets.xy(7.0, 4.0) })
+                            v.row("progress", ui.Box { w: .Hug, style: badge }) { mut v =>
+                                let time = if live_job(s) is .Some(at) && s.jobs[at].clips is .Some(clips) { clips.shot_time.clone() } else { "" }
+                                txt(mut v, "frame", proof_caption(s.monitor.label, time, w), 11.0, ui.FACE_MEDIUM, TEXT)
+                            }
+                        }
+                    } else {
+                        if ui.ExternalSlot.new(SLOT_VIEWER) is .Some(slot) { v.image("video", ui.Size { w, h }, ui.ImageId.external(slot)) }
+                        if s.showing() is .Some(ix) && s.p.shots[ix].video_path.is_empty() { slate(s, mut v, s.p.shots[ix], w, h) }
+                    }
                 }
                 v.on_input(|move e: ui.InputEvent| -> ui.Reply<StudioMsg> {
                     match e.kind {
@@ -598,7 +629,7 @@ priv fn viewer(s: Studio, mut v: ui.View<StudioMsg>) {
                 })
             }
         }
-        if !s.small() { transport(s, mut v) }
+        if !s.small() && s.has_tracks() { transport(s, mut v) }
     }
 }
 
@@ -625,7 +656,20 @@ priv fn slate(s: Studio, mut v: ui.View<StudioMsg>, sh: Shot, w: f32, h: f32) {
             },
             .Waiting => txt(mut v, "state", "Next in line", 12.5, ui.FACE_MEDIUM, MUTED),
             .No => {
-                let all = s.todo().len() > 1
+                if waiting_for_scene(s.p, sh) {
+                    if s.sel == sh.id && s.panel is .Clip && (!s.small() || s.aside) {
+                        txt(mut v, "pending", "Local 3D · Needs setup", 12.5, ui.FACE_MEDIUM, MUTED)
+                    } else { btn(mut v, "setup_shot", "", "Review shot", Face { h: 34.0 }, StudioMsg.ShowSetup(sh.id.clone())) }
+                    return
+                }
+                if scene_renderer(sh.kind) && local_picture(s.p, sh) {
+                    let engine = renderer_label(sh.kind)
+                    let (w, h, rate, _) = directed_size(s.p, sh, true)
+                    let label = "$engine · ${seconds_text(sh.duration_ms)} s · Preview ${w}×$h · $rate fps"
+                    para(mut v, "local", label, 12.5, ui.FACE_MEDIUM, MUTED, true)
+                    return
+                }
+                let all = s.todo().len() > 1 && s.pending_setup().is_none()
                 if all { btn(mut v, "all", "", all_price(s, w < 300.0), Face { tone: .Main, h: 38.0 }, StudioMsg.MakeAll) }
                 if sh.kind != "title_card" {
                     btn(mut v, "make", "", clip_price(s.p, sh.id, if all && w < 220.0 { "Only this" } else { "${if all { "Only this" } else { "Make" }} ${kind_word(sh)}" }, cents_for(s.p, [sh.id.clone()])), Face { tone: if all { .Quiet } else { .Main } }, StudioMsg.Make(sh.id.clone()))
@@ -677,6 +721,29 @@ priv fn style_chips(s: Studio, mut v: ui.View<StudioMsg>) {
 
 priv fn pitch_w(s: Studio) -> f32 { std.f32.min(PITCH_W, stage(s).0 - 32.0) }
 
+priv fn uses_device(s: Studio) -> bool {
+    s.p.prefer_local_3d && s.device_writer && !s.external_writer
+}
+
+priv fn brief_requests(p: Project) -> u64 {
+    writer_parts(Project { story_length: suggested_length(p.story_length, p.brief), prefer_local_3d: p.prefer_local_3d, id: "", name: "" }, 0)
+}
+
+priv fn device_block(s: Studio) -> str {
+    if !uses_device(s) { return "" }
+    if site_in(s.p.brief).is_some() && show_site(s.p.site_use, s.p.brief) {
+        return "Choose Tell the story for local 3D. To show pages, switch writers in Creative options."
+    }
+    let length = suggested_length(s.p.story_length, s.p.brief)
+    if (try device_length(length, 0)) is .Err(e) { return e.message.clone() }
+    ""
+}
+
+priv fn local_plan_action(s: Studio, preview: bool) -> StudioMsg {
+    if uses_device(s) { return StudioMsg.LocalPlan { preview, writer: "device", requests: 0 } }
+    StudioMsg.LocalPlan { preview, writer: s.p.provider.active.clone(), requests: brief_requests(s.p) }
+}
+
 /// The original brief stays above this editor. The welcome screen and Ideas
 /// share one unsaved draft, including when a narrow window changes panels.
 priv fn camera_controls(s: Studio, mut v: ui.View<StudioMsg>, field: Field) {
@@ -695,16 +762,47 @@ priv fn camera_controls(s: Studio, mut v: ui.View<StudioMsg>, field: Field) {
         }
         return
     }
-    v.col("camera", ui.Box { gap: 5.0 }) { mut v =>
-        let provider = provider_label(s.p.provider.active)
-        para(mut v, "request", "$provider · 1 text request. Fees may apply.", 12.0, ui.FACE_REGULAR, MUTED, false)
-        v.grid("choices", ui.Box { w: .Hug, gap: 8.0, align: .Center }, [.Auto, .Auto]) { mut v =>
-            btn(mut v, "suggest", "", "Cinemify my prompt", Face { off: busy.is_some() || s.p.brief.trim().is_empty() || !s.length_error.is_empty() }, StudioMsg.Cinemify)
-            btn(mut v, "local", if s.p.prefer_local_3d { "checkmark" } else { "circle" }, "Prefer local 3D", Face { tone: .Quiet, off: s.locked() }, StudioMsg.PreferLocal)
-            v.describe(if s.p.prefer_local_3d { ui.SELECTED } else { 0u8 }, "Prefer local 3D")
+    let empty = s.p.shots.is_empty()
+    if empty { film_choices(s, mut v) }
+    btn(mut v, "more_plan", if s.board.plan_options { "chevron.down" } else { "chevron.right" }, "Creative options", Face { tone: .Quiet }, StudioMsg.Board(.PlanOptions))
+    if s.board.plan_options || !s.length_error.is_empty() {
+        if !uses_device(s) {
+            v.row("suggestion", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                btn(mut v, "suggest", "", "Cinemify my prompt", Face { off: busy.is_some() || s.p.brief.trim().is_empty() || !s.length_error.is_empty() }, StudioMsg.Cinemify)
+                if field is .PitchDirection && !s.small() { label(mut v, "cost", "Optional · 1 writing request") }
+            }
         }
-        if s.p.prefer_local_3d {
-            para(mut v, "preference", "The plan may still include generated shots.", 12.0, ui.FACE_REGULAR, MUTED, false)
+    }
+}
+
+priv fn film_choices(s: Studio, mut v: ui.View<StudioMsg>) {
+    v.col("camera", ui.Box { gap: 7.0 }) { mut v =>
+        medium_picker(s, mut v)
+        if site_in(s.p.brief).is_some() {
+            let show = show_site(s.p.site_use, s.p.brief)
+            v.grid("source", ui.Box { gap: 6.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+                chip(mut v, "story", "Tell the story", !show, StudioMsg.Board(.Site(false)))
+                chip(mut v, "tour", "Show the website", show, StudioMsg.Board(.Site(true)))
+            }
+            board_info(mut v, "how", if show { "The film can show the pages you linked." } else { "Use the site for research. Keep the pages off screen." }, false)
+        }
+        if s.device_writer && s.p.prefer_local_3d {
+            v.row("writer", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                label(mut v, "who", "Writer")
+                chip(mut v, "mac", "This Mac", !s.external_writer, StudioMsg.ExternalWriter(false))
+                chip(mut v, "other", provider_label(s.p.provider.active), s.external_writer, StudioMsg.ExternalWriter(true))
+            }
+        }
+        let goal = suggested_length(s.p.story_length, s.p.brief).target_ms
+        let span = if goal > 0 { "${story_clock(goal)} · " } else { "" }
+        if uses_device(s) {
+            let why = device_block(s)
+            if !why.is_empty() { board_info(mut v, "request", why, true) }
+            else { board_info(mut v, "request", "${span}Local writing, 3D and draft sound · $$0", false) }
+        } else {
+            let n = brief_requests(s.p)
+            let method = if s.p.prefer_local_3d { "Local video · $$0." } else { "AI footage costs extra when you make clips." }
+            board_info(mut v, "request", "${span}${provider_label(s.p.provider.active)} · $n writing ${if n == 1 { "request" } else { "requests" }}. Fees may apply. $method", false)
         }
     }
 }
@@ -712,28 +810,37 @@ priv fn camera_controls(s: Studio, mut v: ui.View<StudioMsg>, field: Field) {
 priv fn welcome(s: Studio, mut v: ui.View<StudioMsg>) {
     let available = stage(s).1
     v.scroll("welcome", ui.Box { w: pt(pitch_w(s)), max_h: available, gap: 10.0 }) { mut v =>
-        if !s.low() && available >= 492.0 { signature(mut v) }
         let roomy = available > 525.0
-        if available >= 600.0 { v.spacer("air", pt(1.0), pt(26.0)) }
         para(mut v, "title", "What are we making?", 34.0, ui.FACE_USER, TEXT, false)
         prompt_box(s, mut v, .Pitch, if roomy { 104.0 } else { 82.0 })
         camera_controls(s, mut v, .PitchDirection)
         if s.suggestion.is_some() { return }
-        v.row("style", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-            v.grid("chips", ui.Box { w: .Hug, gap: 6.0 }, [.Auto, .Auto, .Auto, .Auto, .Auto]) { mut v => style_chips(s, mut v) }
-            if !s.small() { line_field(s, mut v, "words", "Or a style of your own", .StyleWords, s.style_words(), .Fill) }
+        if s.board.plan_options || !s.length_error.is_empty() {
+            v.row("style", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                v.grid("chips", ui.Box { w: .Hug, gap: 6.0 }, [.Auto, .Auto, .Auto, .Auto, .Auto]) { mut v => style_chips(s, mut v) }
+                if !s.small() { line_field(s, mut v, "words", "Or a style of your own", .StyleWords, s.style_words(), .Fill) }
+            }
+            if s.small() { line_field(s, mut v, "words", "Or a style of your own", .StyleWords, s.style_words(), .Fill) }
+            length_controls(s, mut v)
         }
-        if s.small() { line_field(s, mut v, "words", "Or a style of your own", .StyleWords, s.style_words(), .Fill) }
-        length_controls(s, mut v)
         v.row("go", ui.Box { gap: 14.0, align: .Center }) { mut v =>
             if s.big_job() is .Some(ix) && s.jobs[ix].kind == "plan" {
                 ui.kit.spinner(mut v, "spin", 16.0, rgb(CRIMSON))
                 txt(mut v, "wait", s.plan_step(), 13.0, ui.FACE_MEDIUM, TEXT)
+            } else if s.p.prefer_local_3d {
+                let off = s.busy() || !s.length_error.is_empty() || !device_block(s).is_empty() || s.p.brief.trim().is_empty()
+                btn(mut v, "plan", "play.fill", "Make local preview", Face { tone: .Main, h: 36.0, off }, local_plan_action(s, true))
+                if pitch_w(s) >= 346.0 {
+                    btn(mut v, "paper", "", "Storyboard only", Face { tone: .Quiet, h: 36.0, off }, local_plan_action(s, false))
+                }
+                if s.board.plan_options && s.p.story_length != (StoryLength {}) && pitch_w(s) >= 520.0 {
+                    btn(mut v, "outline", "", "Timed outline", Face { h: 36.0, off: s.busy() || !s.length_error.is_empty() }, StudioMsg.Outline)
+                }
             } else {
                 btn(mut v, "plan", "sparkles", story_price(s.p, "Create storyboard"), Face { tone: .Main, h: 36.0, off: s.big_job().is_some() || !s.length_error.is_empty() }, StudioMsg.Plan)
                 if s.p.story_length != (StoryLength {}) {
                     btn(mut v, "outline", "", "Timed outline", Face { h: 36.0, off: s.big_job().is_some() || !s.length_error.is_empty() }, StudioMsg.Outline)
-                } else { txt(mut v, "or", "or add your first clip from the left", 13.0, ui.FACE_REGULAR, MUTED) }
+                } else if pitch_w(s) >= 475.0 { txt(mut v, "or", "or add your first clip from the left", 13.0, ui.FACE_REGULAR, MUTED) }
             }
         }
     }
@@ -758,8 +865,10 @@ priv fn play_buttons(s: Studio, mut v: ui.View<StudioMsg>) {
 priv fn transport(s: Studio, mut v: ui.View<StudioMsg>) {
     let st = v.style(ui.Style { pad: ui.Insets.xy(if s.small() { 10.0 } else { 20.0 }, 0.0) })
     v.row("transport", ui.Box { h: pt(TRANSPORT_H), align: .Center, style: st }) { mut v =>
-        times(s, mut v, if s.w < 570.0 { .Hug } else { .Fill })
-        play_buttons(s, mut v)
+        if s.has_tracks() {
+            times(s, mut v, if s.w < 570.0 { .Hug } else { .Fill })
+            play_buttons(s, mut v)
+        }
         v.row("shape", ui.Box { justify: .End, align: .Center }) { mut v =>
             if s.speed != 0 && s.speed != 100 { txt(mut v, "speed", "${s.speed / 100}×", 13.0, ui.FACE_MEDIUM, CRIMSON); v.spacer("sg", pt(12.0), pt(1.0)) }
             let f = s.p.format
@@ -811,7 +920,7 @@ priv fn clip_head(s: Studio, mut v: ui.View<StudioMsg>, icon: str, kind: str, na
             symbol(mut v, "icon", icon, 12.0, CRIMSON)
             txt(mut v, "name", kind, 12.5, ui.FACE_MEDIUM, MUTED)
             v.space()
-            if !blend.is_empty() { icon_btn(mut v, "blender", "Open the scene in Blender", "cube.transparent", 28.0, 13.0, false, StudioMsg.OpenBlender(blend.clone())) }
+            if !blend.is_empty() { icon_btn(mut v, "setfile", "Show the saved scene in $FINDER", "cube.transparent", 28.0, 13.0, false, StudioMsg.Reveal(blend.clone())) }
             if !file.is_empty() { icon_btn(mut v, "finder", "Show in $FINDER", "folder", 28.0, 13.0, false, StudioMsg.Reveal(file.clone())) }
             icon_btn(mut v, "copy", "Duplicate", "plus.square.on.square", 28.0, 13.0, false, StudioMsg.Do(.Duplicate))
             icon_btn(mut v, "delete", "Delete", "trash", 28.0, 13.0, false, StudioMsg.Do(.Delete))
@@ -1045,18 +1154,32 @@ priv fn shot_panel(s: Studio, mut v: ui.View<StudioMsg>, sh: Shot) {
     let file = if made { sh.video_path.clone() } else { sh.image_path.clone() }
     clip_head(s, mut v, kind_symbol(if still { "gemini_image" } else { shown_kind(sh) }), kind_name(sh), sh.name, file, sh.blend_path)
     let b = fields_box(mut v)
+    // Keep a focused inspector while changing a scene. A render here would
+    // otherwise use the previous settings. Give small windows the full scroll.
+    if scene_revision(sh) && (s.board.optics.id == sh.id || s.board.materials.id == sh.id) {
+        v.scroll("scene_controls", b) { mut v => lens_panel(s, mut v, sh) }
+        if s.making(sh.id) is .Running(_) {
+            clip_foot(s, mut v, sh.id, s.due(sh), made, false, kind_word(sh), 0, "", shot_is_draft(sh))
+        }
+        return
+    }
+    let within = stage(s).1 < 296.0 || (!sh.last_error.is_empty() && stage(s).1 < 420.0)
     v.scroll("clip", b) { mut v =>
+        convert_controls(s, mut v, sh)
+        if s.board.converting == sh.id { return }
         takes_row(s, mut v, sh)
-        talk_box(s, mut v, sh.id)
-        if sh.kind == "gemini_image" {
+        let needs_scene = waiting_for_scene(s.p, sh)
+        if !scene_revision(sh) && !needs_scene { talk_box(s, mut v, sh.id) }
+        shot_direction_controls(s, mut v, sh)
+        if sh.kind == "gemini_image" && !needs_scene {
             prompt_box(s, mut v, .Prompt, 118.0)
             air(mut v, "a1")
         }
-        if sh.kind == "gemini_veo" {
+        if sh.kind == "gemini_veo" && !needs_scene {
             let own = picked_frame(sh)
-            let (id, model) = video_route(s.p.provider, has_still(s.p, sh) || !own.is_empty())
+            let (id, model) = video_route(s.p.provider, video_has_frame(s.p, sh))
             if id == "zen" {
-                let desc = match (try zen_video_seconds(model, sh.duration_ms)) {
+                let desc = match (try zen_video_seconds(model, sh.duration_ms + film_lead(s.p, sh))) {
                     .Ok(sec) => "Zen · $model · ${sec}s billed per take",
                     .Err(e) => e.message,
                 }
@@ -1099,7 +1222,7 @@ priv fn shot_panel(s: Studio, mut v: ui.View<StudioMsg>, sh: Shot) {
             }
             air(mut v, "a4")
         }
-        if scene {
+        if scene && !is_directed(sh) && (!scene_revision(sh) || s.board.open == sh.id) && (!scene_needed(s.p, sh) || s.board.open == sh.id) {
             label(mut v, "looks_label", "Scene")
             v.grid("looks", ui.Box { gap: 6.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
                 for i in 0..LOOKS.len() { look_tile(s, mut v, i, LOOKS[i].0, LOOKS[i].1, sh.template == LOOKS[i].0, 135.0) }
@@ -1107,12 +1230,12 @@ priv fn shot_panel(s: Studio, mut v: ui.View<StudioMsg>, sh: Shot) {
             air(mut v, "a2")
             if !is_world(sh) { scene_controls(s, mut v, sh) }
         }
-        if is_world(sh) {
+        if is_world(sh) && !is_directed(sh) && !scene_needed(s.p, sh) {
             label(mut v, "world_label", "The place")
             prompt_box(s, mut v, .Prompt, 118.0)
             air(mut v, "a1")
             let times = full_size_takes(s.p.format, sh)
-            if times > 1 {
+            if times > 1 && s.p.render_3d.quality == "auto" {
                 label(mut v, "size_label", "Rendered at")
                 v.row("size", ui.Box { gap: 6.0 }) { mut v =>
                     for full in [false, true] {
@@ -1130,7 +1253,11 @@ priv fn shot_panel(s: Studio, mut v: ui.View<StudioMsg>, sh: Shot) {
             picture_row(mut v, if screen_site(sh).is_some() { "" } else { sh.image_path }, "picture")
             air(mut v, "a0")
         }
-        if scene || title {
+        if is_directed(sh) && (s.board.open == sh.id || !sh.image_path.is_empty()) {
+            label(mut v, "art_label", "Attached artwork")
+            picture_row(mut v, sh.image_path, "picture")
+        }
+        if (scene && ((!scene_revision(sh) && !scene_needed(s.p, sh)) || s.board.open == sh.id || !sh.headline.is_empty())) || title {
             label(mut v, "words_label", "Words")
             // A logo takes the place of the headline.
             let logo = sh.kind == "title_card" && !sh.image_path.is_empty()
@@ -1206,10 +1333,14 @@ priv fn shot_panel(s: Studio, mut v: ui.View<StudioMsg>, sh: Shot) {
             air(mut v, "a7")
             btn(mut v, "animate", "video", "Bring it to life · ${cents_text(28)}", Face { wide: true }, StudioMsg.Do(.Animate))
         }
+        if within && (sh.kind != "media" || still) {
+            clip_foot(s, mut v, sh.id, s.due(sh), made, sh.kind == "title_card" || still, kind_word(sh), cents_for(s.p, [sh.id.clone()]), sh.last_error, shot_is_draft(sh))
+        }
     }
-    if sh.kind == "media" && !still { return }
+    if within || (sh.kind == "media" && !still) { return }
     let noun = kind_word(sh)
-    clip_foot(s, mut v, sh.id, shot_needs_render(s.p, sh), made, sh.kind == "title_card" || still, noun, cents_for(s.p, [sh.id.clone()]), sh.last_error, shot_is_draft(sh))
+    if s.board.converting == sh.id { return }
+    clip_foot(s, mut v, sh.id, s.due(sh), made, sh.kind == "title_card" || still, noun, cents_for(s.p, [sh.id.clone()]), sh.last_error, shot_is_draft(sh))
 }
 
 /// "1080p, 30 fps"
@@ -1254,7 +1385,6 @@ priv fn scene_controls(s: Studio, mut v: ui.View<StudioMsg>, sh: Shot) {
             chip(mut v, "bloodshot", "Bloodshot", studio, StudioMsg.Set { field: .Engine, text: "bloodshot_3d" })
         }
         chip(mut v, "quick", "Baku", sh.kind == "baku_3d", StudioMsg.Set { field: .Engine, text: "baku_3d" })
-        chip(mut v, "cinematic", "Blender", sh.kind == "blender_3d", StudioMsg.Set { field: .Engine, text: "blender_3d" })
     }
     air(mut v, "a6")
     if !studio { return }
@@ -1320,15 +1450,26 @@ priv fn clip_foot(s: Studio, mut v: ui.View<StudioMsg>, id: str, needs_making: b
             },
             .No => {
                 if !error.is_empty() { para(mut v, "error", error, 12.5, ui.FACE_REGULAR, WARN, false) }
-                if needs_making && find_shot_index(s.p, id) is .Some(ix) && studio_scene(s.p.shots[ix]) {
-                    btn(mut v, "preview", "", "Quick preview", Face { wide: true, h: 32.0 }, StudioMsg.PreviewScene(id.clone()))
+                if find_shot_index(s.p, id) is .Some(ix) {
+                    let shot = s.p.shots[ix]
+                    if waiting_for_scene(s.p, shot) { return }
+                    if needs_making && scene_renderer(shot.kind) && local_picture(s.p, shot) {
+                        if made && error.is_empty() { txt(mut v, "t", "Changed since it was made", 12.5, ui.FACE_REGULAR, MUTED) }
+                        v.grid("make_shot", ui.Box { gap: 6.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+                            btn(mut v, "preview", "", "Preview shot", Face { wide: true, h: 36.0, off: s.locked() }, StudioMsg.PreviewScene(id.clone()))
+                            btn(mut v, "make", "", "Render shot", Face { wide: true, h: 36.0, off: s.locked() }, StudioMsg.Make(id.clone()))
+                        }
+                        return
+                    }
                 }
                 if needs_making && (!instant || !error.is_empty()) {
                     if made && error.is_empty() { txt(mut v, "t", "Changed since it was made", 12.5, ui.FACE_REGULAR, MUTED) }
                     btn(mut v, "make", "", clip_price(s.p, id, with_takes(s.p, if made { "Make it again" } else { "Make $noun" }, [id.clone()]), cents), Face { tone: if s.todo().len() > 1 { .Plain } else { .Main }, wide: true, h: 38.0 }, StudioMsg.Make(id.clone()))
                 } else if made && !instant {
-                    if draft { txt(mut v, "t", "Draft quality until you export", 12.5, ui.FACE_REGULAR, MUTED) }
-                    btn(mut v, "make", "", clip_price(s.p, id, if cents > 0 { "Another take" } else { "Make it again" }, cents), Face { wide: true, h: 36.0 }, StudioMsg.Make(id.clone()))
+                    let full = draft && !rough_cut(s.p, false) && find_shot_index(s.p, id) is .Some(ix) && scene_renderer(s.p.shots[ix].kind)
+                    if draft { txt(mut v, "t", if full { "Draft ready. Export renders the full shot." } else { "Draft quality" }, 12.5, ui.FACE_REGULAR, MUTED) }
+                    let action = if cents > 0 { "Another take" } else if full { "Render shot" } else { "Make it again" }
+                    btn(mut v, "make", "", clip_price(s.p, id, action, cents), Face { wide: true, h: 36.0 }, StudioMsg.Make(id.clone()))
                     if cents > 0 && find_shot_index(s.p, id) is .Some(ix) && has_takes(s.p.shots[ix]) {
                         btn(mut v, "more", "", clip_price(s.p, id, "3 more takes", cents * 3), Face { tone: .Quiet, wide: true, h: 30.0 }, StudioMsg.MakeMore { id: id.clone(), times: 3 })
                     }
@@ -1371,6 +1512,14 @@ priv fn sound_panel(s: Studio, mut v: ui.View<StudioMsg>, c: AudioClip) {
             air(mut v, "a2")
         }
         volume_row(mut v, c.volume)
+        if c.track == "music" {
+            v.row("duck", ui.Box { h: pt(34.0), gap: 5.0, align: .Center }) { mut v =>
+                label(mut v, "under", "During speech")
+                v.space()
+                chip(mut v, "lower", "Lower", c.auto_duck, StudioMsg.Set { field: .AutoDuck, text: "on" })
+                chip(mut v, "level", "Keep level", !c.auto_duck, StudioMsg.Set { field: .AutoDuck, text: "off" })
+            }
+        }
         if !c.path.is_empty() {
             let (fin, fout) = fades_of(c, c.duration_ms)
             v.row("fades", ui.Box { h: pt(34.0), gap: 8.0, align: .Center }) { mut v =>
@@ -1566,48 +1715,60 @@ priv fn shape_tiles(mut v: ui.View<StudioMsg>, key: str, now: str, field: Field)
 }
 
 priv fn ideas_panel(s: Studio, mut v: ui.View<StudioMsg>) {
-    head(mut v, "Ideas")
+    head(mut v, if s.board.preview.is_some() { "Review direction" } else { "Ideas" })
     let b = fields_box(mut v)
     let busy = s.big_job()
     let kind = if busy is .Some(ix) { s.jobs[ix].kind.clone() } else { "" }
     v.scroll("fields", b) { mut v =>
-        // A wide empty editor already has the brief and its controls in the viewer.
-        let here = s.aside || !s.p.shots.is_empty()
-        if here {
-            label(mut v, "l1", "Storyboard")
-            prompt_box(s, mut v, .Brief, 100.0)
+        if s.board.preview is .Some(review) {
+            proposal_controls(s, mut v, review)
+            return
+        }
+        let empty = s.p.shots.is_empty()
+        let planning = kind == "plan" || s.suggestion.is_some()
+        let pane = if planning { 1u64 } else if empty && !s.aside { 2u64 } else if empty && s.board.pane == 0 { 1u64 } else { s.board.pane }
+        if !planning && (!empty || s.aside) {
+            v.row("purpose", ui.Box { gap: 5.0 }) { mut v =>
+                if !empty { chip(mut v, "vision", "Direction", pane == 0, StudioMsg.Board(.Pane(0))) }
+                chip(mut v, "plan", if empty { "Plan" } else { "New plan" }, pane == 1, StudioMsg.Board(.Pane(1)))
+                chip(mut v, "ask", "Ask", pane == 2, StudioMsg.Board(.Pane(2)))
+            }
+        }
+        if pane == 0 { direction_controls(s, mut v); return }
+        if pane == 1 {
+            if kind == "plan" { busy_row(mut v, "planning", s.plan_step(), "plan"); return }
+            if empty && !s.aside { return }
+            label(mut v, "l1", "Brief")
+            prompt_box(s, mut v, .Brief, 104.0)
+            if !empty && s.suggestion.is_none() { film_choices(s, mut v) }
             camera_controls(s, mut v, .Direction)
             if s.suggestion.is_some() { return }
-            length_controls(s, mut v)
-            v.grid("style", ui.Box { gap: 6.0 }, [.Fr { n: 1.2 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v => style_chips(s, mut v) }
-            line_field(s, mut v, "words", "Or a style of your own", .StyleWords, s.style_words(), .Fill)
+            if s.board.plan_options || !s.length_error.is_empty() {
+                length_controls(s, mut v)
+                v.grid("style", ui.Box { gap: 6.0 }, [.Fr { n: 1.2 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v => style_chips(s, mut v) }
+                line_field(s, mut v, "words", "Or a style of your own", .StyleWords, s.style_words(), .Fill)
+                if !s.p.prefer_local_3d {
+                    v.row("takes", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        label(mut v, "l", "Takes per clip")
+                        v.space()
+                        v.grid("n", ui.Box { w: pt(136.0), gap: 5.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+                            for n in ["1", "2", "3", "4"] { chip(mut v, n, n, "${s.p.takes_each}" == n, StudioMsg.Set { field: .Takes, text: n.clone() }) }
+                        }
+                    }
+                }
+            }
+            if !empty { board_info(mut v, "warn", "A new plan replaces this timeline. You can undo it.", false) }
+            let off = busy.is_some() || !s.length_error.is_empty() || !device_block(s).is_empty() || s.p.brief.trim().is_empty()
+            if s.p.prefer_local_3d {
+                btn(mut v, "plan", "play.fill", "Make local preview", Face { tone: .Main, wide: true, h: 36.0, off }, local_plan_action(s, true))
+                btn(mut v, "paper", "", "Storyboard only", Face { tone: .Quiet, wide: true, h: 32.0, off }, local_plan_action(s, false))
+            } else {
+                btn(mut v, "plan", "sparkles", story_price(s.p, if empty { "Create storyboard" } else { "New storyboard" }), Face { tone: .Main, wide: true, h: 36.0, off }, StudioMsg.Plan)
+            }
+            if s.p.story_length != (StoryLength {}) { btn(mut v, "outline", "", "Timed outline", Face { wide: true, h: 32.0, off: busy.is_some() || !s.length_error.is_empty() }, StudioMsg.Outline) }
+            if !empty { btn(mut v, "beside", "", "Plan in a new timeline", Face { tone: .Quiet, h: 30.0, off: s.busy() }, StudioMsg.Timeline(.New)) }
+            return
         }
-        v.row("takes", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            label(mut v, "l", "Takes per clip")
-            v.space()
-            v.grid("n", ui.Box { w: pt(136.0), gap: 5.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
-                for n in ["1", "2", "3", "4"] { chip(mut v, n, n, "${s.p.takes_each}" == n, StudioMsg.Set { field: .Takes, text: n.clone() }) }
-            }
-        }
-        if kind == "plan" {
-            busy_row(mut v, "planning", s.plan_step(), "plan")
-        } else {
-            if !s.p.story_direction.is_empty() && !s.p.shots.is_empty() {
-                label(mut v, "directionLabel", "Storyboard direction")
-                para(mut v, "direction", s.p.story_direction, 13.0, ui.FACE_REGULAR, TEXT, false)
-            }
-            let all = all_price(s, false)
-            if !all.is_empty() { btn(mut v, "all", "", all, Face { tone: .Main, wide: true, h: 38.0 }, StudioMsg.MakeAll) }
-            if here {
-                btn(mut v, "plan", "sparkles", story_price(s.p, if s.p.shots.is_empty() { "Create storyboard" } else { "New storyboard" }), Face { wide: true, h: 36.0, off: busy.is_some() || !s.length_error.is_empty() }, StudioMsg.Plan)
-                if s.p.story_length != (StoryLength {}) { btn(mut v, "outline", "", "Timed outline", Face { wide: true, h: 32.0, off: busy.is_some() || !s.length_error.is_empty() }, StudioMsg.Outline) }
-            }
-            if !s.p.shots.is_empty() { para(mut v, "warn", "Replaces the clips you have. You can undo it.", 12.0, ui.FACE_REGULAR, FAINT, false)
-                btn(mut v, "beside", "", "Or plan it in a new timeline", Face { tone: .Quiet, h: 30.0, off: s.busy() }, StudioMsg.Timeline(.New))
-            }
-        }
-        air(mut v, "a1")
-        air(mut v, "a2")
         label(mut v, "l2", "Ask the Director")
         prompt_box(s, mut v, .Ask, 82.0)
         if kind == "direct" {
@@ -1644,7 +1805,9 @@ priv fn busy_row(mut v: ui.View<StudioMsg>, key: str, text: str, kind: str) {
 
 // ---- The timeline --------------------------------------------------------------------------
 
-pub fn timeline_h(s: Studio) -> f32 { TOOLS_H + s.tracks_h() + TIMELINE_FOOT }
+pub fn timeline_h(s: Studio) -> f32 {
+    if s.has_tracks() { TOOLS_H + s.tracks_h() + TIMELINE_FOOT } else { 0.0 }
+}
 
 priv fn timeline_panel(s: Studio, mut v: ui.View<StudioMsg>) {
     let st = v.style(ui.Style { bg: .Some(rgb(PANEL)) })
@@ -1690,7 +1853,7 @@ priv fn tools(s: Studio, mut v: ui.View<StudioMsg>) {
         }
         v.space()
         let all = all_price(s, false)
-        if !all.is_empty() && !small {
+        if !all.is_empty() && !small && s.pending_setup().is_none() && !(s.p.shots.len() == 1 && scene_renderer(s.p.shots[0].kind) && s.p.audio_clips.is_empty()) {
             btn(mut v, "make", "", all, Face { h: 30.0 }, StudioMsg.MakeAll)
             v.spacer("mg", pt(12.0), pt(1.0))
         }
@@ -1759,7 +1922,7 @@ priv fn lanes(s: Studio, mut v: ui.View<StudioMsg>) {
             match c.sort {
                 .Shot => {
                     let sh = s.p.shots[c.ix]
-                    let state = if sh.video_path.is_empty() { "Not made yet" } else if shot_needs_render(s.p, sh) { "Changed" } else { "" }
+                    let state = if sh.video_path.is_empty() { "Not made yet" } else if s.due(sh) { "Changed" } else { "" }
                     clip_label(s, mut v, c, kind_symbol(shown_kind(sh)), sh.name, state, sh.last_error, TEXT)
                 },
                 .Sound => {
@@ -1994,7 +2157,8 @@ priv fn menu_items(s: Studio) -> Vec<(str, str, str, bool, StudioMsg)> {
     if s.also.is_empty() {
         if s.shot() is .Some(ix) {
             let c = s.p.shots[ix]
-            if !c.video_path.is_empty() && has_takes(c) { out.push(("make", clip_price(s.p, c.id, with_takes(s.p, if shot_needs_render(s.p, c) { "Make it again" } else { "Another take" }, [c.id.clone()]), shot_cents(s.p, c)), "", !(s.making(c.id) is .No), StudioMsg.Make(c.id.clone()))) }
+            if !c.video_path.is_empty() && has_takes(c) { out.push(("make", clip_price(s.p, c.id, with_takes(s.p, if s.due(c) { "Make it again" } else { "Another take" }, [c.id.clone()]), shot_cents(s.p, c)), "", !(s.making(c.id) is .No), StudioMsg.Make(c.id.clone()))) }
+            out.push(("convert", "Convert shot…", "", s.locked() || !(s.making(c.id) is .No), StudioMsg.Board(.Convert)))
             out.push(("lift", "Put on top of the video", "", (c.video_path.is_empty() && c.image_path.is_empty()) || s.p.shots.len() < 2, StudioMsg.Do(.Lift)))
         }
         if s.layer() is .Some(ix) {
@@ -2136,7 +2300,7 @@ priv fn sheet_layer(s: Studio, mut v: ui.View<StudioMsg>) {
                         },
                         .About => {
                             sheet_title(mut v, "About", close)
-                            about_sheet(mut v)
+                            about_sheet(mut v, s.preview_build)
                         },
                         .Record => {
                             sheet_title(mut v, "Record Screen", close)
@@ -2214,16 +2378,15 @@ priv fn settings_sheet(s: Studio, mut v: ui.View<StudioMsg>) {
         }
         app_row(mut v, "Chrome", "websites and moving titles", t.chrome.available, coming(now, "Chrome"), "")
         if t.bloodshot.available { app_row(mut v, "Bloodshot", "3D studio scenes", true, "", "") }
-        app_row(mut v, "Baku", "quick 3D scenes", t.baku.available, if linux_arm() { "Import an x64 render" } else { coming(now, "Baku") }, "")
-        app_row(mut v, "Blender", "cinematic 3D scenes", t.blender.available, if linux_arm() { "Install from your distro" } else { coming(now, "Blender") }, "")
+        app_row(mut v, "Baku", "sets, atmosphere and motion", t.baku.available, if linux_arm() { "Import an x64 render" } else { coming(now, "Baku") }, "")
         app_row(mut v, "DaVinci Resolve", "timeline, subtitles and grading", t.resolve.available, "", "https://www.blackmagicdesign.com/products/davinciresolve")
         app_row(mut v, "OpenCode", "external Director", t.opencode.available, "", "https://opencode.ai")
     }
     air(mut v, "a2")
-    label(mut v, "l3", "Crimson $VERSION")
+    label(mut v, "l3", if s.preview_build { "Crimson Preview" } else { "Crimson $VERSION" })
     v.row("version", ui.Box { h: pt(30.0), gap: 8.0, align: .Center }) { mut v =>
         let looking = s.jobs.any(|j| j.kind == "update")
-        let state = if s.app.is_empty() { "Built from source" } else if !s.update.is_empty() { "${s.update} is ready" } else if looking { "Looking for a new version" } else { "Keeps itself up to date" }
+        let state = if s.preview_build { "Local build based on $VERSION" } else if s.app.is_empty() { "Built from source" } else if !s.update.is_empty() { "${s.update} is ready" } else if looking { "Looking for a new version" } else { "Keeps itself up to date" }
         txt(mut v, "s", state, 12.5, ui.FACE_REGULAR, FAINT)
         v.space()
         if !s.update.is_empty() {

@@ -50,6 +50,8 @@ The small movement gives the title character without changing the camera.
 
 Start with one frame. Check the silhouette, the direction of the shadows and what each surface reflects. Then check a short preview for weight and timing. Fix one thing per pass.
 
-For a face in extreme close-up, the model needs eyelids that wrap around the eye, a curved wet cornea, individual lashes and skin texture. A prompt can describe these details. The scene still needs the geometry, materials and animation to produce them. For a custom shot, bring a prepared Blender scene or import a rendered clip.
+For a face in extreme close-up, the model needs eyelids that wrap around the eye, a curved wet cornea, individual lashes and skin texture. A prompt can describe these details. The scene still needs the geometry, materials and animation to produce them. For a custom shot, bring a prepared prop or import a rendered clip. Older standalone scenes still open with the original runtime.
 
-**Prefer local 3D** is a planning preference. The planner may still propose generated shots, and writing a [3D world](worlds.md) may use a model even though the frames render locally. For a strict local edit, check every shot and audio clip before starting a batch.
+For natural material detail, name the scale, shape and type of wear, where the moisture collects and how light grazes the edge. Select a Baku shot and open **Materials** to replace a surface while preserving the camera. Start with a [color image or normal map](baku-scenes.md#textures-and-real-relief), then add geometry where the contour needs to change. Test the same surface in a reverse angle. If an actor crosses the cut, check where their weight lands on the last and first frames.
+
+**Prefer Local 3D** stops clip generation if a shot would need a provider and has no individual permission. Planning and Cinemify still use your writing model. [Direct the storyboard](storyboard-direction.md) to set the film’s visual language and prepare editable local scenes.

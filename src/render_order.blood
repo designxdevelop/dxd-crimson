@@ -1,0 +1,162 @@
+namespace dxd_crimson
+
+/// A queue contains IDs so harmless edits can follow a waiting shot. Never
+/// let reuse of the same ID transfer approval to a different way of making it.
+@derive(std.Json)
+pub struct ClipOrder {
+    pub id: str,
+    pub route: str,
+    pub cents: u64,
+}
+
+pub fn video_has_frame(p: Project, s: Shot) -> bool {
+    flows_from(p, s).is_some() || has_still(p, s) || !picked_frame(s).is_empty()
+}
+
+priv fn clip_order(p: Project, id: str) -> ClipOrder {
+    let route = ""
+    let cents = cents_for(p, [id.clone()])
+    if find_shot_index(p, id) is .Some(ix) {
+        let s = p.shots[ix]
+        route = "${s.kind}|${s.render_override}|${wants_local(p, s)}"
+        if s.kind == "gemini_veo" {
+            route.push("|${video_has_frame(p, s)}|${s.duration_ms + film_lead(p, s)}")
+        }
+    } else if find_audio_index(p, id) is .Some(ix) {
+        route = "audio|${p.audio_clips[ix].track}"
+    } else if id.starts_with(CAST_JOB) {
+        route = "cast"
+        cents = PICTURE_CENTS
+    }
+    if cents > 0 { route.push("|${direction_hash(std.json.encode(p.provider))}") }
+    ClipOrder { id: id.clone(), route, cents }
+}
+
+priv fn approves(order: ClipOrder, current: ClipOrder) -> bool {
+    !order.route.is_empty() && order.id == current.id && order.route == current.route && current.cents <= order.cents
+}
+
+priv fn reserve_make(mut s: Studio, id: str) {
+    if !s.queue.contains(id) {
+        s.reservations = s.reservations.filter(|q| q.id != id)
+        s.reservations.push(clip_order(s.p, id))
+    }
+    s.queue.push(id.clone())
+}
+
+priv fn take_reservation(mut s: Studio, id: str) -> bool {
+    let .Some(ix) = s.reservations.find_index(|q| q.id == id) else { return false }
+    let safe = approves(s.reservations[ix], clip_order(s.p, id))
+    if !safe { s.queue = s.queue.filter(|q| q != id) }
+    if !s.queue.contains(id) { let _ = s.reservations.try_remove(ix) }
+    safe
+}
+
+priv const CHANGED_ORDER: str = "The method, provider or cost changed. Review the clip before making it."
+
+/// Validate future work when the editor re-reads the manifest mid-batch.
+/// A title, a local render or a cached picture can never expand into a paid
+/// request. Completed cast work on an earlier clip may lower the estimate.
+priv fn check_order(original: Project, live: Project, id: str) fails { CrimsonError } {
+    if original.id != live.id || !approves(clip_order(original, id), clip_order(live, id)) {
+        fail crimson_err("stale_direction", CHANGED_ORDER)
+    }
+}
+
+priv fn export_orders(p: Project) -> str {
+    let orders = shots_to_render(p, false).map(|id| clip_order(p, id))
+    direction_hash(std.json.encode(orders))
+}
+
+priv fn check_export_order(s: Studio) fails { CrimsonError } {
+    if s.export_orders != export_orders(s.p) {
+        fail crimson_err("stale_direction", "The clips to make changed. Reopen Export to review the new estimate.")
+    }
+}
+
+test "a queued local render and an automatic title never confer permission to make AI footage" {
+    let s = studio_fixture()
+    let p = Project { id: "bill", name: "One", prefer_local_3d: true, shots: [
+        Shot { id: "a", name: "Product", kind: "bloodshot_3d", template: "product" },
+        Shot { id: "b", name: "End", kind: "title_card" },
+    ] }
+    s.p = p.clone()
+    s.export_orders = export_orders(s.p)
+    assert (try check_export_order(s)).is_ok()
+    reserve_make(mut s, "a")
+    reserve_make(mut s, "a")
+    reserve_make(mut s, "b")
+    let ai = Shot { id: "a", name: "Buy", kind: "gemini_veo", render_override: "keep", prompt: "Cloud.", duration_ms: 4000 }
+    s.p.shots[0] = ai.clone()
+    s.p.shots[1].kind = "gemini_image"
+    s.p.shots[1].render_override = "keep"
+    assert (try check_export_order(s)).is_err()
+    assert (try check_order(p, s.p, "a")).is_err()
+    assert !take_reservation(mut s, "a") && s.queue == ["b"]
+    assert !take_reservation(mut s, "b") && s.queue.is_empty()
+    reserve_make(mut s, "a")
+    s.p.shots[0].name = "Still approved"
+    assert take_reservation(mut s, "a")
+    s.p.provider.videos = "zen"
+    assert !take_reservation(mut s, "a")
+    s.p = p
+    s.p.shots[0].kind = "baku_3d"
+    s.p.shots[0].template = "world"
+    ai.id = "b"
+    ai.transition = "flow"
+    s.p.shots[1] = ai
+    assert video_has_frame(s.p, s.p.shots[1])
+    reserve_make(mut s, "b")
+    s.p.shots[1].transition = "cut"
+    assert !take_reservation(mut s, "b")
+}
+
+/// A misspelled clip or budget cannot expand to the entire timeline at the
+/// default allowance. Normalize before named() so --shot=Name works too.
+/// --workspace is resolved by the global CLI before this point.
+priv fn render_flags(args: [str]) -> Vec<str> fails { CrimsonError } {
+    if args.len() < 2 || args[1].trim().is_empty() || args[1].starts_with("--") { fail crimson_err("usage", usage_of(args[0])) }
+    let out: Vec<str> = [args[0].clone(), args[1].clone()]
+    let used = Set.new<str>()
+    let i = 2u64
+    while i < args.len() {
+        let flag = args[i].clone()
+        let value = ""
+        let inline = false
+        if (try std.text.split_once(flag, "=")) is .Ok(pair) {
+            if pair.before == "--workspace" { fail crimson_err("usage", "Use --workspace DIR with a space.") }
+            inline = true
+            flag = pair.before.clone()
+            value = pair.after.clone()
+        }
+        if !used.insert(flag.clone()) { fail crimson_err("usage", "Give $flag only once.") }
+        i += 1
+        if flag != "--workspace" && args[0] == "preview-film" { fail crimson_err("usage", usage_of(args[0])) }
+        if flag == "--preview" || flag == "--dry-run" {
+            if inline { fail crimson_err("usage", "$flag does not take a value.") }
+            out.push(flag)
+            continue
+        }
+        if flag != "--budget" && flag != "--takes" && flag != "--shot" && flag != "--workspace" {
+            fail crimson_err("usage", "Unknown render option ‘$flag’. Use preview-film for a local preview or render --budget 0 to block paid media.")
+        }
+        if !inline && i < args.len() { value = args[i].clone(); i += 1 }
+        if value.trim().is_empty() || value.starts_with("--") { fail crimson_err("usage", "Give $flag a value.") }
+        if flag != "--workspace" {
+            out.push(flag)
+            out.push(value)
+        }
+    }
+    out
+}
+
+test "a partial or repeated render option never becomes a paid full render" {
+    let ok = render_flags(["render", "p", "--shot=Clip One", "--preview", "--budget=0", "--workspace", "dir"])?
+    assert ok == ["render", "p", "--shot", "Clip One", "--preview", "--budget", "0"]
+    assert render_flags(["preview-film", "p", "--workspace", "dir"])? == ["preview-film", "p"]
+    for bad in ["--shot", "--shot=", "--budget", "--budget=", "--local", "--preview=false", "--shots", "--workspace=dir"] {
+        assert (try render_flags(["render", "p", bad.clone()])).is_err()
+    }
+    assert (try render_flags(["render", "p", "--budget", "--preview"])).is_err()
+    assert (try render_flags(["render", "p", "--budget=1", "--budget", "0"])).is_err()
+}

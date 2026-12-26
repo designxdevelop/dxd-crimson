@@ -1,0 +1,380 @@
+namespace dxd_crimson
+
+/// A reusable, static set. A shot stores only the changes it makes to this set.
+/// Fields are renderer data, never source text to evaluate.
+@derive(std.Json, std.Eq)
+pub struct SceneWorld {
+    pub id: str,
+    pub renderer: str,
+    pub scene: std.json.Value,
+}
+
+@derive(std.Json, std.Eq)
+pub struct ShotTreatment {
+    pub id: str,
+    pub treatment: str = "",
+    pub renderer: str = "",
+    pub template: str = "",
+    pub world: str = "",
+    pub reset_world: bool = false,
+    pub scene: std.json.Value = .Null,
+    pub bloodshot: std.json.Value = .Null,
+    pub limitation: str = "",
+    /// Set by the reviewer, never by the planner.
+    pub manual: bool = false,
+    /// Explicit per-shot patches keep the incoming pose on a board-wide pass.
+    pub preserve_pose: bool = false,
+    /// Snapshot for a deferred local setup affected by a cut or reorder.
+    @std.Json(omit_empty: true)
+    pub world_pose: Option<WorldPose> = .None,
+}
+
+pub fn directed_engine(kind: str) -> bool { kind == "baku_3d" || kind == "blender_3d" }
+
+pub fn is_directed(s: Shot) -> bool {
+    directed_engine(s.kind) && (!s.scene.is_null() || !s.world.is_empty())
+}
+
+pub fn scene_field(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(x) { x.to_owned() } else { .Null }
+}
+
+pub fn scene_error(reason: str) -> CrimsonError { crimson_err("bad_scene", reason) }
+
+/// Scene data from models and imported projects passes through the same gate.
+/// The two bridges additionally validate their own vocabulary, numeric ranges,
+/// hierarchy and work budgets before allocating geometry.
+priv fn scene_tree(v: std.json.Value, depth: u64, mut count: u64) fails { CrimsonError } {
+    count += 1
+    if depth > 18 || count > 100_000 { fail scene_error("This scene is too deeply nested or complex. Use instances or split the set.") }
+    match v {
+        .Object { keys, values } => {
+            let names = Set.new<str>()
+            for i in 0..keys.len() {
+                let key = keys[i]
+                if !names.insert(key.clone()) { fail scene_error("The scene repeats the field '$key'.") }
+                if key.len() > 80 || ["__proto__", "constructor", "prototype", "code", "script", "path", "url", "file", "python", "javascript", "image_path", "script_path", "blend_path"].any(|x| x == key) {
+                    fail scene_error("Unsupported scene field '$key'. Only local data and attached artwork are allowed.")
+                }
+                scene_tree(values[i], depth + 1, mut count)?
+            }
+        },
+        .List { items } => {
+            if items.len() > 16_384 { fail scene_error("A scene list has too many entries. Use instances or a prepared asset.") }
+            for i in 0..items.len() { scene_tree(items[i], depth + 1, mut count)? }
+        },
+        .Str { value } => { if value.len() > 16_384 { fail scene_error("A scene value is too long.") } },
+        .Number { .. } => {
+            let .Some(n) = v.as_f64() else { fail scene_error("Use finite numbers in scenes.") }
+            if !(n >= -1.0e15 && n <= 1.0e15) { fail scene_error("A scene number is outside the supported range.") }
+        },
+        _ => {},
+    }
+}
+
+priv fn entity_list(key: str) -> bool { key == "objects" || key == "materials" || key == "lights" }
+
+pub fn check_scene_data(v: std.json.Value) fails { CrimsonError } {
+    let .Object { keys, values } = v else { fail scene_error("Use a JSON object for an editable scene.") }
+    if v.encode().len() > 1_000_000 { fail scene_error("The scene exceeds 1 MB. Use linked instances or split the set.") }
+    let count = 0u64
+    scene_tree(v, 0, mut count)?
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if entity_list(key) {
+            let .List { items } = values[i] else { fail scene_error("'$key' must be a list of named elements.") }
+            let max = if key == "objects" { 512u64 } else if key == "lights" { 64u64 } else { 128u64 }
+            if items.len() > max { fail scene_error("Use at most $max $key in a scene.") }
+            let ids = Set.new<str>()
+            for n in 0..items.len() {
+                let id = json_text(items[n], "id")
+                if !is_safe_segment(id) || !ids.insert(id.clone()) { fail scene_error("Each entry in $key needs a different, nonempty ID. Check '$id'.") }
+                if items[n].get_view("remove").is_some() && (items[n].len() != 2 || !mcp_arg_bool(items[n], "remove", false)) {
+                    fail scene_error("Remove '$id' with only its id and remove set to true.")
+                }
+                if items[n].get_view("replace").is_some() && (!mcp_arg_bool(items[n], "replace", false) || items[n].len() < 3) {
+                    fail scene_error("To replace '$id', supply its full new definition and set replace to true.")
+                }
+            }
+        } else if key == "version" {
+            if values[i].as_u64() != .Some(1u64) { fail scene_error("This version of Crimson reads version 1 scenes.") }
+        } else if !["intent", "seed", "camera", "environment", "finish", "review"].any(|k| k == key) {
+            fail scene_error("Unknown scene field '$key'. Check the renderer guide.")
+        }
+    }
+}
+
+/// Carry a replacement through edits of a shot's sparse delta. Consume it
+/// only when applying that delta to the incoming set. Otherwise replacing
+/// a mesh with a curve would also keep the old vertices and faces.
+priv fn new_entity(item: std.json.Value, sparse: bool) -> std.json.Value fails { CrimsonError } {
+    if sparse { return item.clone() }
+    let clean = merge_data(.Null, item, false, false)?
+    if !mcp_arg_bool(item, "replace", false) { return move clean }
+    let clear = std.json.Value.parse(r#"{"replace":null}"#) ?? .Null
+    merge_data(clean, clear, false, false)?
+}
+
+/// Named arrays merge by ID, preserving order. Numbers, arrays of coordinates,
+/// keyframes and layers replace their old value. Null clears an optional field.
+priv fn combine_entities(old: std.json.Value, changes: std.json.Value, sparse: bool) -> std.json.Value fails { CrimsonError } {
+    let result: Vec<std.json.Value> = []
+    let remaining = Set.new<str>()
+    let slots = Map.new<str, u64>()
+    let .List { items } = changes else { fail scene_error("Expected a list of named elements.") }
+    for i in 0..items.len() {
+        let id = json_text(items[i], "id")
+        let _ = remaining.insert(id.clone())
+        slots.insert(id, i)
+    }
+    if old is .List { items: original } {
+        for i in 0..original.len() {
+            let id = json_text(original[i], "id")
+            if slots.lookup(id) is .Some(at) {
+                let _ = remaining.remove(id)
+                if mcp_arg_bool(items[at], "remove", false) {
+                    if sparse { result.push(items[at].clone()) }
+                } else if mcp_arg_bool(items[at], "replace", false) {
+                    result.push(new_entity(items[at], sparse)?)
+                } else if sparse && mcp_arg_bool(original[i], "remove", false) {
+                    result.push(items[at].clone())
+                } else { result.push(merge_data(original[i], items[at], false, sparse)?) }
+            } else { result.push(original[i].clone()) }
+        }
+    }
+    for i in 0..items.len() {
+        let id = json_text(items[i], "id")
+        if !remaining.contains(id) { continue }
+        if !sparse && mcp_arg_bool(items[i], "remove", false) { fail scene_error("The set has no '$id' to remove.") }
+        result.push(new_entity(items[i], sparse)?)
+    }
+    .List { items: result.items }
+}
+
+pub fn scene_patch(base: std.json.Value, changes: std.json.Value, root: bool) -> std.json.Value fails { CrimsonError } {
+    merge_data(base, changes, root, false)?
+}
+
+/// A patch to a shared shot is itself a patch. Tombstones must survive until
+/// the inherited objects and optional settings are known at resolution time.
+pub fn merge_shot_patch(s: Shot, changes: std.json.Value) -> std.json.Value fails { CrimsonError } {
+    check_scene_data(changes)?
+    merge_data(s.scene, changes, true, !s.world.is_empty())?
+}
+
+priv fn merge_data(base: std.json.Value, changes: std.json.Value, root: bool, sparse: bool) -> std.json.Value fails { CrimsonError } {
+    let .Object { keys, values } = changes else { return changes.clone() }
+    let names: Vec<str> = []
+    let data: Vec<std.json.Value> = []
+    if base is .Object { keys: prev, values: old } {
+        for i in 0..prev.len() {
+            let key = prev[i]
+            if changes.get_view(key) is .Some(next) {
+                if !sparse && next.is_null() { continue }
+                if root && entity_list(key) { data.push(combine_entities(old[i], next, sparse)?) }
+                else { data.push(merge_data(old[i], next, false, sparse)?) }
+            } else { data.push(old[i].clone()) }
+            names.push(key.clone())
+        }
+    }
+    for i in 0..keys.len() {
+        if (!sparse && values[i].is_null()) || base.get_view(keys[i]).is_some() { continue }
+        names.push(keys[i].clone())
+        if root && entity_list(keys[i]) { data.push(combine_entities(.Null, values[i], sparse)?) }
+        // A nested map may have been added, then edited in this very shot.
+        // Resolve its deletions even when the incoming set has no such map.
+        else if !sparse && values[i].is_object() { data.push(merge_data(.Null, values[i], false, false)?) }
+        else { data.push(values[i].clone()) }
+    }
+    .Object { keys: names.items, values: data.items }
+}
+
+/// Fold every sparse key, not just the last one. A door may move first and turn
+/// later. Both changes have to survive the cut, but neither should play twice.
+priv fn end_pose(move v: std.json.Value) -> std.json.Value fails { CrimsonError } {
+    let .Some(track) = v.get_view("keys") else { return move v }
+    let .List { items } = track.to_owned() else { fail scene_error("Animation keys must be a list.") }
+    let previous = -1.0f64
+    let final_state = Map.new<str, std.json.Value>()
+    final_state.insert("keys", .Null)
+    for i in 0..items.len() {
+        let .Object { keys, values } = items[i] else { fail scene_error("Every animation key needs a normalized time t.") }
+        let t = scene_field(items[i], "t").as_f64() ?? -1.0
+        if t < 0.0 || t > 1.0 || t <= previous { fail scene_error("Animation key times must increase from 0 to 1.") }
+        previous = t
+        for j in 0..keys.len() {
+            let key = keys[j]
+            if key == "t" { continue }
+            if !["position", "rotation", "scale", "color", "power", "strength", "lens", "target", "roll", "focus", "aperture", "bend", "draw",
+                "roughness", "metallic", "transmission", "coat", "coatRoughness", "sheen", "subsurface", "anisotropy", "alpha"].any(|k| k == key) {
+                fail scene_error("Unsupported animated property '$key'.")
+            }
+            final_state.insert(key.clone(), values[j].clone())
+        }
+    }
+    let patch = std.json.Value.parse(std.json.encode(final_state)) ?? .Null
+    scene_patch(v, patch, false)?
+}
+
+priv fn end_scene(move v: std.json.Value) -> std.json.Value fails { CrimsonError } {
+    let .Object { keys, values } = move v else { fail scene_error("A shared set must be a scene object.") }
+    for i in 0..keys.len() {
+        if entity_list(keys[i]) {
+            let old = std.mem.replace(mut values[i], .Null)
+            let .List { items } = move old else { fail scene_error("Expected a list of named elements.") }
+            for j in 0..items.len() {
+                let entity = std.mem.replace(mut items[j], .Null)
+                items[j] = end_pose(move entity)?
+            }
+            values[i] = .List { items }
+        } else if keys[i] == "camera" {
+            let cam = std.mem.replace(mut values[i], .Null)
+            values[i] = end_pose(move cam)?
+        }
+    }
+    .Object { keys, values }
+}
+
+priv fn check_editable(s: Shot) fails { CrimsonError } {
+    if !is_directed(s) { fail scene_error("Choose a Baku or Blender scene first.") }
+    if !s.script_path.is_empty() || (!s.blend_path.is_empty() && !output_blend(s.blend_path)) {
+        fail scene_error("This clip has a custom scene file. Keep the file or clear it before applying an editable scene.")
+    }
+}
+
+/// One immutable set or the end of a previous visit, followed by this cut's
+/// sparse changes. Repeated visits share the same folding rule in every client.
+priv fn world_base(p: Project, s: Shot) -> std.json.Value fails { CrimsonError } {
+    check_editable(s)?
+    if s.world.is_empty() { return .Null }
+    let .Some(at) = p.worlds.find_index(|w| w.id == s.world) else { fail scene_error("Shared set ‘${s.world}’ is missing. Choose a saved set or restore it.") }
+    let world = p.worlds[at]
+    if s.kind != world.renderer { fail scene_error("‘${s.world}’ belongs to ${world.renderer}. Keep one renderer for a shared set.") }
+    if s.world_pose is .Some(pose) && !s.reset_world { return pose.scene.clone() }
+    world.scene.clone()
+}
+
+priv fn in_view(move base: std.json.Value, s: Shot) -> std.json.Value fails { CrimsonError } {
+    if s.scene.is_null() { return move base }
+    scene_patch(base, s.scene, true)?
+}
+
+/// Resolve in edit order, independently of render order. Reordering, resetting
+/// or re-rendering a take never reads mutable global state from a renderer.
+priv fn incoming_pose(p: Project, s: Shot) -> std.json.Value fails { CrimsonError } {
+    let scene = world_base(p, s)?
+    if !s.world.is_empty() && !s.reset_world && s.world_pose.is_none() {
+        let end = find_shot_index(p, s.id) ?? p.shots.len()
+        let start = 0u64
+        for i in 0..end {
+            let shot = p.shots[i]
+            if shot.world == s.world && (shot.reset_world || shot.world_pose.is_some()) {
+                start = i
+                scene = world_base(p, shot)?
+            }
+        }
+        for i in start..end {
+            let earlier = p.shots[i]
+            if earlier.world != s.world || !is_directed(earlier) || continues_take(p, earlier) { continue }
+            if earlier.kind != s.kind { fail scene_error("Shared sets cannot mix renderers.") }
+            scene = cut_pose(p, earlier, in_view(move scene, earlier)?)?
+        }
+    }
+    scene
+}
+
+pub fn resolve_scene(p: Project, s: Shot) -> std.json.Value fails { CrimsonError } {
+    let scene = in_view(incoming_pose(p, s)?, s)?
+    check_view(scene, s)?
+    let _ = end_scene(scene.clone())?
+    scene
+}
+
+pub fn check_direction_data(p: Project) fails { CrimsonError } {
+    check_render_profile(p.render_3d)?
+    let names = Set.new<str>()
+    for world in p.worlds {
+        if !is_safe_segment(world.id) || !names.insert(world.id.clone()) || !directed_engine(world.renderer) {
+            fail scene_error("Each shared set needs a unique name and a compatible 3D scene.")
+        }
+        check_scene_data(world.scene)?
+    }
+    for s in p.shots {
+        if !s.alternatives.is_empty() { check_alternatives(s)? }
+        if s.standby is .Some(waiting) {
+            if waiting.world_pose is .Some(pin) {
+                if waiting.world.is_empty() || waiting.reset_world || pin.elapsed_ms > 604_800_000 { fail scene_error("Review the preserved local setup in ‘${s.name}’.") }
+                check_scene_data(pin.scene)?
+            }
+            if !waiting.scene.is_null() { check_scene_data(waiting.scene)? }
+        }
+        if s.world_pose is .Some(pose) {
+            if s.world.is_empty() || s.reset_world || pose.elapsed_ms > 604_800_000 { fail scene_error("Restore the shared set or release the preserved pose in ‘${s.name}’.") }
+            check_scene_data(pose.scene)?
+        }
+        if s.scene_span_ms > 3_600_000 || s.scene_take.len() > 120 { fail scene_error("Check the source animation length on ‘${s.name}’.") }
+        if s.render_override != "" && s.render_override != "local" && s.render_override != "keep" {
+            fail crimson_err("bad_override", "Choose Follow storyboard, Local 3D or Keep current method.")
+        }
+        if !s.scene.is_null() { check_scene_data(s.scene)? }
+        if (!s.scene.is_null() || !s.world.is_empty()) && !directed_engine(s.kind) {
+            fail scene_error("‘${s.name}’ needs a local 3D setup to use an editable scene.")
+        }
+    }
+}
+
+test "sets share final absolute poses without replaying animation or cross-cutting into another world" {
+    let set = std.json.Value.parse(r#"{"version":1,"camera":{"position":[0,-8,2],"target":[0,0,1],"lens":42},"objects":[{"id":"door","type":"box","position":[0,0,1]},{"id":"rail","type":"cylinder"}],"materials":[{"id":"oak","roughness":0.6}],"lights":[{"id":"lamp","type":"point","power":80}]}"#)?
+    let start = std.json.Value.parse(r#"{"objects":[{"id":"door","keys":[{"t":0.6,"position":[2,0,1]},{"t":1,"rotation":[0,0,52]}]}],"lights":[{"id":"lamp","keys":[{"t":1,"power":0}]}],"camera":{"keys":[{"t":1,"lens":65}]}}"#)?
+    let close = std.json.Value.parse(r#"{"camera":{"position":[3,-1,1]},"objects":[{"id":"rail","remove":true}],"materials":[{"id":"oak","roughness":0.9}]}"#)?
+    let p = Project { id: "film", name: "Film", worlds: [SceneWorld { id: "hall", renderer: "blender_3d", scene: set.clone() }], shots: [
+        Shot { id: "a", name: "Open", kind: "blender_3d", world: "hall", scene: start.clone() },
+        Shot { id: "b", name: "Elsewhere" },
+        Shot { id: "c", name: "Reverse", kind: "blender_3d", world: "hall", scene: close },
+        Shot { id: "d", name: "Flashback", kind: "blender_3d", world: "hall", reset_world: true },
+    ] }
+    check_direction_data(p)?
+    let reverse = resolve_scene(p, p.shots[2])?.encode()
+    assert !reverse.contains("keys") && !reverse.contains("rail")
+    assert reverse.contains("[2,0,1]") && reverse.contains("[0,0,52]") && reverse.contains("\"power\":0")
+    assert reverse.contains("\"lens\":65") && reverse.contains("[3,-1,1]") && reverse.contains("\"roughness\":0.9")
+    assert resolve_scene(p, p.shots[3])? == set
+    assert p.shots[0].scene == start && resolve_scene(p, p.shots[0])?.encode().contains("keys")
+    p.shots[0].world = "missing"
+    assert (try resolve_scene(p, p.shots[0])).is_err()
+    p.shots[0].world = "hall"
+    p.shots[0].kind = "baku_3d"
+    assert (try resolve_scene(p, p.shots[0])).is_err()
+}
+
+test "structured rendering rejects executable fields, duplicate IDs and invalid timelines" {
+    for bad in [r#"{"objects":[{"id":"one"},{"id":"one"}]}"#, r#"{"camera":{"path":"foo"}}"#, r#"{"materials":[{"id":"t","__proto__":1}]}"#, r#"{"objects":[{"id":"t","remove":true,"type":"sphere"}]}"#, r#"{"custom_program":"x"}"#, r#"{"version":2}"#, r#"{"seed":0,"seed":42}"#] {
+        assert (try check_scene_data(std.json.Value.parse(bad)?)).is_err()
+    }
+    for bad in [r#"{"keys":[{"t":0.6},{"t":0.2}]}"#, r#"{"keys":[{"t":1.2}]}"#, r#"{"keys":[{"t":1,"type":"box"}]}"#] {
+        assert (try end_pose(std.json.Value.parse(bad)?)).is_err()
+    }
+}
+
+/// Include the resolved geometry and pose. A cutaway and every shot before an
+/// edit keep their media. A reset also stops invalidation across the break.
+pub fn scene_identity(p: Project, s: Shot) -> str {
+    if (try resolve_scene(p, s)) is .Ok(v) { return surface_scene_hash(p, v) }
+    "invalid:${s.world}:${direction_hash(s.scene.encode())}"
+}
+
+/// Procedural clocks run while the set is on screen. A cutaway pauses the
+/// clock, a reset restarts it. The renderer includes the trimmed lead-in once.
+pub fn elapsed_in_set(p: Project, s: Shot) -> u64 {
+    if s.world.is_empty() || s.reset_world { return 0 }
+    if s.world_pose is .Some(pose) { return pose.elapsed_ms }
+    let ms = 0u64
+    for item in p.shots {
+        if item.id == s.id { break }
+        if item.world != s.world || !is_directed(item) { continue }
+        if item.reset_world { ms = 0 }
+        if item.world_pose is .Some(pose) { ms = pose.elapsed_ms }
+        if !continues_take(p, item) { ms += set_time_at_cut(p, item) }
+    }
+    ms
+}

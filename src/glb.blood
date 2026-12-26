@@ -1,0 +1,575 @@
+namespace dxd_crimson
+
+/// Number of mesh placements and triangles drawn in the one GLB scene.
+/// Images count once per imported asset even when several materials use them.
+@derive(std.Json, std.Eq, Copy)
+pub struct ModelFacts {
+    pub meshes: u64,
+    pub triangles: u64,
+    pub pixels: u64,
+}
+
+priv const GLB_MAX_BYTES: u64 = 64 * 1024 * 1024
+priv const GLB_MAX_TRIANGLES: u64 = 300_000
+priv const GLB_MAX_PIXELS: u64 = 64_000_000
+priv const GLB_MAX_MATERIALS: u64 = 256
+
+priv fn glb_error(reason: str) -> CrimsonError { crimson_err("bad_model", reason) }
+
+/// A GLB can point at other files even when it contains a binary chunk.
+/// Accept only embedded data, including on nodes the camera won't see.
+priv fn glb_tree(v: std.json.Value, depth: u64, extras: bool, mut budget: u64) fails { CrimsonError } {
+    if depth > 24 || budget == 0 { fail glb_error("Simplify the GLB metadata and re-export the model.") }
+    budget -= 1
+    match v {
+        .Object { keys, values } => {
+            let seen = Set.new<str>()
+            for i in 0..keys.len() {
+                let key = keys[i]
+                if key.len() > 256 || !seen.insert(key.clone()) { fail glb_error("GLB fields must be short and unique.") }
+                let word = std.text.lower(key)
+                if ["uri", "url", "path", "filename", "filepath", "file", "data", "script", "code", "__proto__", "prototype", "constructor"].any(|s| s == word) {
+                    fail glb_error("Export one GLB with embedded meshes and PNG or JPEG textures. Remove file references and custom scripts.")
+                }
+                glb_tree(values[i], depth + 1, extras || word == "extras", mut budget)?
+            }
+        },
+        .List { items } => {
+            for i in 0..items.len() { glb_tree(items[i], depth + 1, extras, mut budget)? }
+        },
+        .Str { value } => {
+            if value.len() > 4096 || value.contains("\0") || std.text.lower(value.trim()).starts_with("data:") {
+                fail glb_error("Remove long or encoded metadata. Store images in the binary GLB buffer.")
+            }
+            if extras && (value.contains("/") || value.contains("\\") || std.text.lower(value.trim()).starts_with("file:")) {
+                fail glb_error("Remove file and web references from the GLB's optional metadata.")
+            }
+        },
+        .Number { .. } => {
+            let .Some(n) = v.as_f64() else { fail glb_error("Use finite numbers in the GLB.") }
+            if !std.f64.is_finite(n) || n.abs() > 1.0e30 { fail glb_error("Use finite numbers in the GLB.") }
+        },
+        _ => {},
+    }
+}
+
+priv fn glb_fields(o: std.json.Value, section: str, allowed: [str]) fails { CrimsonError } {
+    let .Object { keys, values } = o else { fail glb_error("Expected an object for GLB $section.") }
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if key == "extras" { continue }
+        if key == "name" && values[i] is .Str { .. } { continue }
+        if !allowed.any(|k| k == key) {
+            fail glb_error("Unsupported GLB field $section.$key. Export a static model with ordinary triangle meshes.")
+        }
+    }
+}
+
+priv fn glb_list(o: std.json.Value, key: str, max: u64) -> [std.json.Value] fails { CrimsonError } {
+    let .Some(v) = o.get_view(key) else {
+        let .Object { values, .. } = o else { fail glb_error("Expected a GLB object.") }
+        return values.view_of()[..0]
+    }
+    let .List { items } = v else { fail glb_error("Expected a GLB list for $key.") }
+    if items.len() == 0 || items.len() > max { fail glb_error("GLB $key needs 1 to $max entries.") }
+    items.view_of()
+}
+
+priv fn glb_uint(v: std.json.Value, key: str, max: u64) -> u64 fails { CrimsonError } {
+    if v.as_u64() is .Some(n) && n <= max { return n }
+    fail glb_error("GLB $key needs a whole number up to $max.")
+}
+
+priv fn glb_num(o: std.json.Value, key: str, max: u64, fallback: u64) -> u64 fails { CrimsonError } {
+    if o.get_view(key) is .Some(value) { return glb_uint(value, key, max)? }
+    fallback
+}
+
+priv fn glb_ref(o: std.json.Value, key: str, count: u64) -> u64 fails { CrimsonError } {
+    if count > 0 && o.get_view(key) is .Some(value) { return glb_uint(value, key, count - 1)? }
+    fail glb_error("Missing GLB $key reference. Export the complete model.")
+}
+
+priv fn glb_bool(o: std.json.Value, key: str) -> bool fails { CrimsonError } {
+    let .Some(v) = o.get_view(key) else { return false }
+    let .Bool { value } = v else { fail glb_error("GLB $key must be true or false.") }
+    value
+}
+
+priv fn glb_vector(o: std.json.Value, key: str, count: u64, lo: f64, hi: f64) -> Vec<f64> fails { CrimsonError } {
+    let out: Vec<f64> = []
+    if o.get_view(key).is_none() { return out }
+    let items = glb_list(o, key, count)?
+    if items.len() != count { fail glb_error("GLB $key requires $count values.") }
+    for i in 0..count {
+        let .Some(n) = items[i].as_f64() else { fail glb_error("GLB $key must contain numbers.") }
+        if n < lo || n > hi { fail glb_error("GLB $key is out of range.") }
+        out.push(n)
+    }
+    out
+}
+
+@derive(Copy)
+priv struct GlbView {
+    start: u64,
+    length: u64,
+    stride: u64,
+    target: u64,
+}
+
+priv fn glb_views(root: std.json.Value, size: u64) -> Vec<GlbView> fails { CrimsonError } {
+    let entries = glb_list(root, "bufferViews", 8192)?
+    let out: Vec<GlbView> = []
+    for i in 0..entries.len() {
+        let v = entries[i]
+        glb_fields(v, "bufferView", ["buffer", "byteOffset", "byteLength", "byteStride", "target"])?
+        let _ = glb_ref(v, "buffer", 1)?
+        let start = glb_num(v, "byteOffset", size, 0)?
+        let length = glb_num(v, "byteLength", size, 0)?
+        let stride = glb_num(v, "byteStride", 252, 0)?
+        let target = glb_num(v, "target", 34963, 0)?
+        if length == 0 || start + length > size ||
+            (v.get_view("byteStride").is_some() && (stride < 4 || stride % 4 != 0)) ||
+            (v.get_view("target").is_some() && target != 34962 && target != 34963) {
+            fail glb_error("Invalid GLB buffer view. Check its byte range, target and stride.")
+        }
+        out.push(GlbView { start, length, stride, target })
+    }
+    out
+}
+
+
+@derive(Copy)
+priv struct GlbAccessor {
+    count: u64, component: u64, width: u64, highest: u64,
+}
+
+/// Validate each binary stream once, even for interleaved vertices and shared
+/// indices. At each draw the actual maximum must fit *that* position stream.
+priv fn glb_scan(data: [u8], start: u64, stride: u64, count: u64, width: u64, size: u64) -> u64 fails { CrimsonError } {
+    if width == 1 {
+        let highest = 0u64
+        for i in 0..count {
+            let at = start + i * stride
+            let n = if size == 4 { std.bytes.load_u32_le(data, at).to_u64() }
+                else if size == 2 { std.bytes.load_u16_le(data, at).to_u64() }
+                else { data[at].to_u64() }
+            highest = std.num.max(highest, n)
+        }
+        if (size == 1 && highest == 255) || (size == 2 && highest == 65535) {
+            fail glb_error("A triangle index uses the reserved restart value. Export the GLB with wider indices.")
+        }
+        return highest
+    }
+    if size == 4 {
+        for i in 0..count {
+            let at = start + i * stride
+            for c in 0..width {
+                let bits = std.bytes.load_u32_le(data, at + c * 4)
+                // Excludes NaNs, infinities and values too large for the
+                // renderer to square safely when computing normals or bounds.
+                if (bits & 0x7fff_ffffu32) > 0x5a00_0000u32 {
+                    fail glb_error("The model contains invalid vertex coordinates. Repair the mesh before exporting.")
+                }
+            }
+        }
+    }
+    0
+}
+
+priv fn glb_accessors(root: std.json.Value, data: [u8], views: [GlbView]) -> Vec<GlbAccessor> fails { CrimsonError } {
+    let entries = glb_list(root, "accessors", 8192)?
+    let result: Vec<GlbAccessor> = []
+    let decoded = 0u64
+    for i in 0..entries.len() {
+        let a = entries[i]
+        glb_fields(a, "accessor", ["bufferView", "byteOffset", "componentType", "normalized", "count", "type", "min", "max"])?
+        let v = views[glb_ref(a, "bufferView", views.len())?]
+        let offset = glb_num(a, "byteOffset", v.length, 0)?
+        let count = glb_num(a, "count", 3 * GLB_MAX_TRIANGLES, 0)?
+        let component = glb_num(a, "componentType", 5126, 0)?
+        let size = match component {
+            5121 => 1u64, 5123 => 2, 5125 | 5126 => 4,
+            _ => fail glb_error("Use unsigned indices and standard float or normalized color and UV attributes in the GLB."),
+        }
+        let width = match json_text(a, "type") {
+            "SCALAR" => 1u64, "VEC2" => 2, "VEC3" => 3, "VEC4" => 4,
+            _ => fail glb_error("Only scalar and vector data are supported on static GLB meshes."),
+        }
+        let normalized = glb_bool(a, "normalized")?
+        let row = size * width
+        let stride = if v.stride > 0 { v.stride } else { row }
+        let start = v.start + offset
+        let indices = width == 1
+        if count == 0 || stride < row || start % size != 0 || offset % size != 0 ||
+            offset + (count - 1) * stride + row > v.length ||
+            (indices && (normalized || component == 5126 || v.target == 34962 || v.stride != 0)) ||
+            (!indices && (v.target == 34963 || component == 5125 || (component == 5126) == normalized)) {
+            fail glb_error("Invalid GLB accessor $i. Check its data type, size, alignment, stride and buffer range.")
+        }
+        // Overlapping views must not multiply decode cost without limit.
+        decoded += count * row
+        if decoded > GLB_MAX_BYTES * 2 { fail glb_error("Simplify the GLB's overlapping mesh data.") }
+        let lo = glb_vector(a, "min", width, -1.0e30, 1.0e30)?
+        let hi = glb_vector(a, "max", width, -1.0e30, 1.0e30)?
+        if !lo.is_empty() && !hi.is_empty() {
+            for axis in 0..width {
+                if lo[axis] > hi[axis] { fail glb_error("Invalid GLB geometry bounds. Recalculate bounds when exporting.") }
+            }
+        }
+        let highest = glb_scan(data, start, stride, count, width, size)?
+        result.push(GlbAccessor { count, component, width, highest })
+    }
+    result
+}
+
+
+priv fn glb_images(doc: std.json.Value, bytes: [u8], views: [GlbView]) -> u64 fails { CrimsonError } {
+    let images = glb_list(doc, "images", 128)?
+    let total = 0u64
+    let compressed = 0u64
+    for i in 0..images.len() {
+        let pic = images[i]
+        glb_fields(pic, "image", ["mimeType", "bufferView"])?
+        let view = views[glb_ref(pic, "bufferView", views.len())?]
+        compressed += view.length
+        if view.stride != 0 || view.target != 0 || compressed > GLB_MAX_BYTES {
+            fail glb_error("Give the GLB textures their own embedded buffer views.")
+        }
+        let raw = bytes[view.start..view.start + view.length]
+        let bad = glb_error("GLB image $i needs an embedded PNG or JPEG up to 8192 pixels per side.")
+        let .Some(header) = image.probe(raw, image.Caps { max_pixels: GLB_MAX_PIXELS }) else { fail bad }
+        if header.w > 8192 || header.h > 8192 { fail bad }
+        let mime = json_text(pic, "mimeType")
+        let valid = match header.format {
+            .Png => mime == "image/png" && raw.len() >= 45 &&
+                std.bytes.load_u32_be(raw, raw.len() - 8) == 0x49454e44u32,
+            .Jpeg => mime == "image/jpeg" && raw.len() >= 4 &&
+                std.bytes.load_u16_be(raw, raw.len() - 2) == 0xffd9u16,
+            _ => false,
+        }
+        if !valid { fail bad }
+        total += header.w.to_u64() * header.h.to_u64()
+        if total > GLB_MAX_PIXELS { fail glb_error("Reduce the embedded GLB textures to 64 million pixels combined.") }
+    }
+    let samplers = glb_list(doc, "samplers", 256)?
+    for i in 0..samplers.len() {
+        let s = samplers[i]
+        glb_fields(s, "sampler", ["wrapS", "wrapT", "magFilter", "minFilter"])?
+        for key in ["wrapS", "wrapT", "magFilter", "minFilter"] {
+            let .Some(v) = s.get_view(key) else { continue }
+            let n = glb_uint(v, key, 65535)?
+            let valid = if key.starts_with("wrap") { n == 33071 || n == 33648 || n == 10497 }
+                else { n == 9728 || n == 9729 || (key == "minFilter" && n >= 9984 && n <= 9987) }
+            if !valid { fail glb_error("Invalid GLB texture setting $key.") }
+        }
+    }
+    let textures = glb_list(doc, "textures", 256)?
+    for i in 0..textures.len() {
+        let tex = textures[i]
+        glb_fields(tex, "texture", ["source", "sampler"])?
+        let _ = glb_ref(tex, "source", images.len())?
+        if tex.get_view("sampler").is_some() { let _ = glb_ref(tex, "sampler", samplers.len())? }
+    }
+    total
+}
+
+priv fn glb_factor(o: std.json.Value, key: str, min: f64, max: f64) fails { CrimsonError } {
+    if o.get_view(key) is .Some(v) {
+        if v.as_f64() is .Some(n) && n >= min && n <= max { return }
+        fail glb_error("GLB material field $key is out of range.")
+    }
+}
+
+priv fn glb_texcoord(t: std.json.Value, count: u64, key: str) -> u64 fails { CrimsonError } {
+    if key == "normalTexture" || key == "clearcoatNormalTexture" {
+        glb_fields(t, key, ["index", "texCoord", "extensions", "scale"])?
+        glb_factor(t, "scale", -1000.0, 1000.0)?
+    } else if key == "occlusionTexture" {
+        glb_fields(t, key, ["index", "texCoord", "extensions", "strength"])?
+        glb_factor(t, "strength", 0.0, 1.0)?
+    } else { glb_fields(t, key, ["index", "texCoord", "extensions"])? }
+    let _ = glb_ref(t, "index", count)?
+    let channel = glb_num(t, "texCoord", 7, 0)?
+    if t.get_view("extensions") is .Some(ext) {
+        glb_fields(ext, "texture extension", ["KHR_texture_transform"])?
+        if ext.get_view("KHR_texture_transform") is .Some(tr) {
+            glb_fields(tr, "texture transform", ["offset", "rotation", "scale", "texCoord"])?
+            let _ = glb_vector(tr, "offset", 2, -1.0e10, 1.0e10)?
+            let _ = glb_vector(tr, "scale", 2, -1.0e10, 1.0e10)?
+            glb_factor(tr, "rotation", -1.0e10, 1.0e10)?
+            channel = glb_num(tr, "texCoord", 7, channel)?
+        }
+    }
+    1u64 << channel
+}
+
+priv const GLB_SURFACES: [str; 9] = [
+    "KHR_materials_unlit", "KHR_materials_ior", "KHR_materials_transmission", "KHR_materials_clearcoat",
+    "KHR_materials_volume", "KHR_materials_specular", "KHR_materials_sheen", "KHR_materials_emissive_strength",
+    "KHR_materials_anisotropy",
+]
+
+priv fn glb_extensions(doc: std.json.Value) fails { CrimsonError } {
+    let used = Set.new<str>()
+    for key in ["extensionsUsed", "extensionsRequired"] {
+        let extensions = glb_list(doc, key, GLB_SURFACES.len() + 1)?
+        let seen = Set.new<str>()
+        for i in 0..extensions.len() {
+            let .Str { value } = extensions[i] else { fail glb_error("GLB $key must list extension names.") }
+            if value != "KHR_texture_transform" && !GLB_SURFACES.any(|s| value == s) {
+                fail glb_error("Unsupported GLB extension '$value'. Export static, uncompressed geometry and standard PBR maps.")
+            }
+            if !seen.insert(value.clone()) { fail glb_error("Remove duplicate entries from GLB $key.") }
+            if key == "extensionsUsed" { let _ = used.insert(value.clone()) }
+            else if !used.contains(value) { fail glb_error("The GLB must declare its required extensions as used.") }
+        }
+    }
+}
+
+priv fn glb_layer(layer: std.json.Value, name: str, textures: u64) -> u64 fails { CrimsonError } {
+    match name {
+        "pbrMetallicRoughness" => glb_fields(layer, name, ["baseColorFactor", "baseColorTexture", "metallicFactor", "roughnessFactor", "metallicRoughnessTexture"])?,
+        "KHR_materials_unlit" => glb_fields(layer, name, [])?,
+        "KHR_materials_ior" => glb_fields(layer, name, ["ior"])?,
+        "KHR_materials_transmission" => glb_fields(layer, name, ["transmissionFactor", "transmissionTexture"])?,
+        "KHR_materials_clearcoat" => glb_fields(layer, name, ["clearcoatFactor", "clearcoatTexture", "clearcoatRoughnessFactor", "clearcoatRoughnessTexture", "clearcoatNormalTexture"])?,
+        "KHR_materials_volume" => glb_fields(layer, name, ["thicknessFactor", "thicknessTexture", "attenuationDistance", "attenuationColor"])?,
+        "KHR_materials_specular" => glb_fields(layer, name, ["specularFactor", "specularTexture", "specularColorFactor", "specularColorTexture"])?,
+        "KHR_materials_sheen" => glb_fields(layer, name, ["sheenColorFactor", "sheenColorTexture", "sheenRoughnessFactor", "sheenRoughnessTexture"])?,
+        "KHR_materials_emissive_strength" => glb_fields(layer, name, ["emissiveStrength"])?,
+        "KHR_materials_anisotropy" => glb_fields(layer, name, ["anisotropyStrength", "anisotropyRotation", "anisotropyTexture"])?,
+        _ => fail glb_error("Unsupported GLB material extension '$name'."),
+    }
+    let .Object { keys, values } = layer else { fail glb_error("Invalid GLB material.") }
+    let uv = 0u64
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if key.ends_with("Texture") { uv |= glb_texcoord(values[i], textures, key)? }
+        else if key == "baseColorFactor" { let _ = glb_vector(layer, key, 4, 0.0, 1.0)? }
+        else if key.ends_with("ColorFactor") || key == "attenuationColor" { let _ = glb_vector(layer, key, 3, 0.0, 1.0)? }
+        else if key == "ior" { glb_factor(layer, key, 1.0, 1.0e10)? }
+        else if key == "attenuationDistance" { glb_factor(layer, key, 1.0e-30, 1.0e30)? }
+        else if key == "anisotropyRotation" { glb_factor(layer, key, -1.0e10, 1.0e10)? }
+        else if key == "thicknessFactor" || key == "emissiveStrength" { glb_factor(layer, key, 0.0, 1.0e10)? }
+        else if key != "extras" && key != "name" { glb_factor(layer, key, 0.0, 1.0)? }
+    }
+    uv
+}
+
+priv fn glb_materials(doc: std.json.Value) -> Vec<u64> fails { CrimsonError } {
+    let textures = glb_list(doc, "textures", 256)?.len()
+    let list = glb_list(doc, "materials", GLB_MAX_MATERIALS)?
+    let masks: Vec<u64> = []
+    for i in 0..list.len() {
+        let m = list[i]
+        glb_fields(m, "material", ["pbrMetallicRoughness", "normalTexture", "occlusionTexture", "emissiveTexture",
+            "emissiveFactor", "alphaMode", "alphaCutoff", "doubleSided", "extensions"])?
+        let _ = glb_vector(m, "emissiveFactor", 3, 0.0, 1.0)?
+        let _ = glb_bool(m, "doubleSided")?
+        glb_factor(m, "alphaCutoff", 0.0, 1.0e10)?
+        if m.get_view("alphaMode").is_some() && !["OPAQUE", "MASK", "BLEND"].any(|mode| mode == json_text(m, "alphaMode")) {
+            fail glb_error("Use OPAQUE, MASK or BLEND for GLB alphaMode.")
+        }
+        let uv = 0u64
+        for key in ["normalTexture", "occlusionTexture", "emissiveTexture"] {
+            if m.get_view(key) is .Some(t) { uv |= glb_texcoord(t, textures, key)? }
+        }
+        if m.get_view("pbrMetallicRoughness") is .Some(pbr) { uv |= glb_layer(pbr, "pbrMetallicRoughness", textures)? }
+        if m.get_view("extensions") is .Some(ext) {
+            glb_fields(ext, "material extension", GLB_SURFACES)?
+            for key in GLB_SURFACES {
+                if ext.get_view(key) is .Some(layer) { uv |= glb_layer(layer, key, textures)? }
+            }
+        }
+        masks.push(uv)
+    }
+    masks
+}
+
+
+priv fn glb_attribute(key: str, attr: GlbAccessor) -> u64 fails { CrimsonError } {
+    if (key == "POSITION" || key == "NORMAL") && attr.width == 3 && attr.component == 5126 { return 0 }
+    if key == "TANGENT" && attr.width == 4 && attr.component == 5126 { return 0 }
+    for i in 0..8u64 {
+        if key == "TEXCOORD_$i" && attr.width == 2 { return 1u64 << i }
+        if key == "COLOR_$i" && (attr.width == 3 || attr.width == 4) { return 0 }
+    }
+    fail glb_error("Unsupported or malformed GLB attribute $key. Use positions, normals, tangents, colors and UVs.")
+}
+
+priv fn glb_primitive(p: std.json.Value, streams: [GlbAccessor], textures: [u64], mut budget: u64) -> u64 fails { CrimsonError } {
+    glb_fields(p, "primitive", ["attributes", "indices", "material", "mode"])?
+    if glb_num(p, "mode", 6, 4)? != 4 { fail glb_error("Triangulate the GLB. Lines, points and strips cannot be imported.") }
+    let .Some(attrs) = p.get_view("attributes") else { fail glb_error("The GLB mesh needs vertex attributes.") }
+    let .Object { keys, values } = attrs else { fail glb_error("Expected a GLB attributes object.") }
+    let vertices = streams[glb_ref(attrs, "POSITION", streams.len())?].count
+    if vertices > budget { fail glb_error("The GLB reuses too many vertices across separate draws. Join or simplify its mesh parts.") }
+    budget -= vertices
+    let uv = 0u64
+    for i in 0..keys.len() {
+        let a = streams[glb_uint(values[i], keys[i], streams.len() - 1)?]
+        if a.count != vertices { fail glb_error("GLB attribute ${keys[i]} needs one value per position.") }
+        uv |= glb_attribute(keys[i], a)?
+    }
+    if p.get_view("material").is_some() {
+        let required = textures[glb_ref(p, "material", textures.len())?]
+        if (uv & required) != required { fail glb_error("The GLB material needs UV coordinates missing from its mesh. Include the UV maps when exporting.") }
+    }
+    let count = vertices
+    if p.get_view("indices").is_some() {
+        let indices = streams[glb_ref(p, "indices", streams.len())?]
+        if indices.width != 1 || indices.highest >= vertices {
+            fail glb_error("The GLB has an invalid triangle index. Repair and triangulate its mesh before exporting.")
+        }
+        count = indices.count
+    }
+    if count % 3 != 0 { fail glb_error("Incomplete GLB triangle. Triangulate the model again.") }
+    count / 3
+}
+
+priv fn glb_meshes(doc: std.json.Value, streams: [GlbAccessor], masks: [u64]) -> Vec<u64> fails { CrimsonError } {
+    let meshes = glb_list(doc, "meshes", 256)?
+    let triangles: Vec<u64> = []
+    let total = 0u64
+    let budget = 2_000_000u64
+    for i in 0..meshes.len() {
+        glb_fields(meshes[i], "mesh", ["primitives"])?
+        let parts = glb_list(meshes[i], "primitives", 256)?
+        let n = 0u64
+        for j in 0..parts.len() {
+            n += glb_primitive(parts[j], streams, masks, mut budget)?
+        }
+        if n == 0 { fail glb_error("The GLB mesh is empty. Include triangle faces in the export.") }
+        total += n
+        if total > GLB_MAX_TRIANGLES { fail glb_error("Simplify the GLB to 300,000 triangles or fewer.") }
+        triangles.push(n)
+    }
+    triangles
+}
+
+priv fn glb_transform(node: std.json.Value) -> f64 fails { CrimsonError } {
+    let mat = glb_vector(node, "matrix", 16, -1.0e10, 1.0e10)?
+    let rot = glb_vector(node, "rotation", 4, -1.0, 1.0)?
+    let pos = glb_vector(node, "translation", 3, -1.0e10, 1.0e10)?
+    let scale = glb_vector(node, "scale", 3, -1.0e10, 1.0e10)?
+    if !mat.is_empty() {
+        if !rot.is_empty() || !pos.is_empty() || !scale.is_empty() || mat[3] != 0.0 || mat[7] != 0.0 || mat[11] != 0.0 || mat[15] != 1.0 {
+            fail glb_error("Give each GLB node either an affine matrix or separate transforms.")
+        }
+        let longest = 0.0
+        for i in 0..3u64 {
+            let a = i * 4
+            let size = mat[a] * mat[a] + mat[a + 1] * mat[a + 1] + mat[a + 2] * mat[a + 2]
+            longest = std.f64.max(longest, size)
+        }
+        return std.f64.sqrt(longest)
+    }
+    if !rot.is_empty() {
+        let n = 0.0
+        for x in rot { n += x * x }
+        if (n - 1.0).abs() > 0.001 { fail glb_error("GLB rotations must use unit quaternions.") }
+    }
+    let largest = if scale.is_empty() { 1.0 } else { 0.0 }
+    for x in scale { largest = std.f64.max(largest, x.abs()) }
+    largest
+}
+
+/// Walk a strict tree. Reusing mesh data is allowed, reusing a child node
+/// would duplicate an unbounded subtree and make its transform ambiguous.
+priv fn glb_nodes(doc: std.json.Value, triangles: [u64], pixels: u64) -> ModelFacts fails { CrimsonError } {
+    let scenes = glb_list(doc, "scenes", 1)?
+    if scenes.is_empty() { fail glb_error("Export exactly one static scene in the GLB.") }
+    let _ = glb_num(doc, "scene", 0, 0)?
+    glb_fields(scenes[0], "scene", ["nodes"])?
+    let nodes = glb_list(doc, "nodes", 256)?
+    let roots = glb_list(scenes[0], "nodes", 256)?
+    if nodes.is_empty() || roots.is_empty() { fail glb_error("Include at least one visible mesh node in the GLB scene.") }
+    let todo: Vec<(u64, u64, f64)> = []
+    for i in 0..roots.len() { todo.push((glb_uint(roots[i], "root node", nodes.len() - 1)?, 0, 1.0)) }
+    let visited = Set.new<u64>()
+    let info = ModelFacts { pixels, meshes: 0, triangles: 0 }
+    let next = 0u64
+    while next < todo.len() {
+        let (index, depth, parent_scale) = todo[next]
+        next += 1
+        if !visited.insert(index) || depth >= 64 {
+            fail glb_error("GLB scene must be a hierarchy without cycles, repeated child nodes or more than 64 levels.")
+        }
+        let node = nodes[index]
+        glb_fields(node, "node", ["children", "matrix", "mesh", "rotation", "scale", "translation"])?
+        let scale = parent_scale * glb_transform(node)?
+        if scale < 1.0e-20 || scale > 1.0e17 { fail glb_error("Apply the GLB transforms at a usable scale before exporting.") }
+        if node.get_view("mesh").is_some() {
+            info.meshes += 1
+            info.triangles += triangles[glb_ref(node, "mesh", triangles.len())?]
+            if info.triangles > GLB_MAX_TRIANGLES { fail glb_error("Simplify the GLB to 300,000 triangles including repeated meshes.") }
+        }
+        let children = glb_list(node, "children", 256)?
+        if todo.len() + children.len() > nodes.len() { fail glb_error("Each GLB scene node must have at most one parent.") }
+        for j in 0..children.len() {
+            todo.push((glb_uint(children[j], "child node", nodes.len() - 1)?, depth + 1, scale))
+        }
+    }
+    if info.meshes == 0 || visited.len() != nodes.len() {
+        fail glb_error("Export a single GLB scene containing all nodes and at least one triangle mesh.")
+    }
+    info
+}
+
+priv fn glb_document(doc: std.json.Value, data: [u8]) -> ModelFacts fails { CrimsonError } {
+    let budget = 200_000u64
+    glb_tree(doc, 0, false, mut budget)?
+    glb_fields(doc, "model", ["asset", "scene", "scenes", "nodes", "meshes", "buffers", "bufferViews", "accessors",
+        "images", "samplers", "textures", "materials", "extensionsUsed", "extensionsRequired"])?
+    let .Some(asset) = doc.get_view("asset") else { fail glb_error("The GLB is missing its asset version.") }
+    glb_fields(asset, "asset", ["version", "minVersion", "generator", "copyright"])?
+    if json_text(asset, "version") != "2.0" || (asset.get_view("minVersion").is_some() && json_text(asset, "minVersion") != "2.0") {
+        fail glb_error("Export the model as glTF Binary (GLB 2.0).")
+    }
+    glb_extensions(doc)?
+    let buffers = glb_list(doc, "buffers", 1)?
+    if buffers.is_empty() { fail glb_error("Include one binary buffer inside the GLB.") }
+    glb_fields(buffers[0], "buffer", ["byteLength"])?
+    let size = glb_num(buffers[0], "byteLength", data.len(), 0)?
+    if size == 0 || size + 3 < data.len() { fail glb_error("GLB binary length does not match the embedded buffer.") }
+    for i in size..data.len() {
+        if data[i] != 0 { fail glb_error("Use zero padding after the GLB binary buffer.") }
+    }
+    let views = glb_views(doc, size)?
+    let accessors = glb_accessors(doc, data, views)?
+    let pixels = glb_images(doc, data, views)?
+    let masks = glb_materials(doc)?
+    let triangles = glb_meshes(doc, accessors, masks)?
+    glb_nodes(doc, triangles, pixels)?
+}
+
+/// Offset of the BIN chunk header, following the sole JSON chunk.
+priv fn glb_binary_offset(raw: [u8]) -> u64 fails { CrimsonError } {
+    let bad = glb_error("Choose a complete GLB 2.0 file up to 64 MiB with embedded meshes and textures.")
+    if raw.len() < 32 || raw.len() > GLB_MAX_BYTES || raw.len() % 4 != 0 ||
+        std.bytes.load_u32_le(raw, 0) != 0x46546c67u32 || std.bytes.load_u32_le(raw, 4) != 2 ||
+        std.bytes.load_u32_le(raw, 8).to_u64() != raw.len() || std.bytes.load_u32_le(raw, 16) != 0x4e4f534au32 { fail bad }
+    let size = std.bytes.load_u32_le(raw, 12).to_u64()
+    let offset = 20 + size
+    if size == 0 || size > 4 * 1024 * 1024 || size % 4 != 0 || offset + 8 >= raw.len() ||
+        std.bytes.load_u32_le(raw, offset + 4) != 0x004e4942u32 ||
+        std.bytes.load_u32_le(raw, offset).to_u64() != raw.len() - offset - 8 { fail bad }
+    offset
+}
+
+priv fn checked_glb(raw: [u8]) -> (ModelFacts, std.json.Value) fails { CrimsonError } {
+    let offset = glb_binary_offset(raw)?
+    let .Ok(text) = try std.text.from_utf8_slice(raw[20..offset]) else {
+        fail glb_error("Choose a complete GLB 2.0 file up to 64 MiB with embedded meshes and textures.")
+    }
+    let .Ok(doc) = try std.json.Value.parse(text) else { fail glb_error("The GLB contains invalid JSON metadata. Re-export it from the source scene.") }
+    let facts = glb_document(doc, raw[offset + 8..])?
+    (facts, doc)
+}
+
+/// Accept only an in-memory GLB 2.0 with one JSON and one binary chunk.
+pub fn model_facts(raw: [u8]) -> ModelFacts fails { CrimsonError } {
+    let (facts, _) = checked_glb(raw)?
+    facts
+}

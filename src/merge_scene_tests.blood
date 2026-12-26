@@ -1,0 +1,127 @@
+namespace dxd_crimson
+
+priv fn merge_study(delta: str) -> Project {
+    let set = std.json.Value.parse(r#"{"version":1,"camera":{"position":[0,-4,1],"target":[0,0,1],"lens":35,"focus":4},"objects":[{"id":"cup","type":"sphere"}],"finish":{"grain":0.1}}"#) ?? .Null
+    Project { id: "study", name: "Still life",
+        worlds: [SceneWorld { id: "room", renderer: "blender_3d", scene: set }],
+        shots: [Shot { id: "a", name: "Wide", kind: "blender_3d", template: "directed", world: "room", scene: std.json.Value.parse(delta) ?? .Null }] }
+}
+
+test "merge scene: window lens and name keep new finish, render notes and pinned pose from disk" {
+    let base = merge_study(r#"{"camera":{"lens":40}}"#)
+    let mine = merge_study(r#"{"camera":{"lens":60}}"#)
+    mine.shots[0].name = "Close"
+    let disk = merge_study(r#"{"camera":{"lens":40},"finish":{"exposure":0.5}}"#)
+    disk.shots[0].world_pose = .Some(WorldPose { scene: base.worlds[0].scene.clone(), elapsed_ms: 800 })
+    disk.shots[0].render_notes = "Checked frame 1"
+    let result = merged(base, mine, disk.clone())?
+    assert result.shots[0].scene == std.json.Value.parse(r#"{"camera":{"lens":60},"finish":{"exposure":0.5}}"#)?
+    assert result.shots[0].name == "Close" && result.shots[0].world_pose == disk.shots[0].world_pose
+    assert result.shots[0].render_notes == "Checked frame 1"
+    // Rejoining a set omits the pose field from JSON. It must stay omitted.
+    let renamed = result.clone()
+    renamed.shots[0].name = "Detail"
+    let unpin = result.clone()
+    unpin.shots[0].world_pose = .None
+    unpin.shots[0].render_notes = ""
+    let updated = merged(result, renamed, move unpin)?
+    assert updated.shots[0].name == "Detail" && updated.shots[0].world_pose.is_none() && updated.shots[0].render_notes.is_empty()
+}
+
+test "merge scene: both add a camera and finish, explicit null clears inheritance and absent inherits" {
+    let base = merge_study("{}")
+    let mine = merge_study(r#"{"camera":{"lens":null},"finish":{"exposure":1}}"#)
+    let disk = merge_study(r#"{"camera":{"lens":55,"focus":null},"finish":{"grain":null}}"#)
+    let result = merged(base, mine, disk.clone())?
+    assert result.shots[0].scene == std.json.Value.parse(r#"{"camera":{"lens":null,"focus":null},"finish":{"exposure":1,"grain":null}}"#)?
+    let resolved = resolve_scene(result, result.shots[0])?
+    let camera = scene_field(resolved, "camera")
+    assert camera.get_view("lens").is_none() && camera.get_view("focus").is_none()
+    assert scene_field(resolved, "finish").get_view("grain").is_none()
+    let reverse = merged(base, disk, move mine)?
+    assert scene_field(scene_field(reverse.shots[0].scene, "camera"), "lens").as_u64() == .Some(55u64)
+}
+
+test "merge scene: remove an override, clear one and edit another in the same object" {
+    let base = merge_study(r#"{"camera":{"lens":40,"focus":null,"roll":3,"aperture":2}}"#)
+    let mine = merge_study(r#"{"camera":{"focus":null,"roll":9,"aperture":2}}"#)
+    let disk = merge_study(r#"{"camera":{"lens":60,"focus":5,"roll":8}}"#)
+    let result = merged(base, mine, move disk)?
+    assert result.shots[0].scene == std.json.Value.parse(r#"{"camera":{"focus":5,"roll":9}}"#)?
+    assert scene_field(scene_field(resolve_scene(result, result.shots[0])?, "camera"), "lens").as_u64() == .Some(35u64)
+}
+
+test "merge scene: named edits combine by ID while coordinates, animation and layers stay atomic" {
+    let base = merge_study("{}")
+    let mine = merge_study(r#"{"objects":[{"id":"cup","position":[1,2,3],"keys":[{"t":1,"scale":[2,2,2]}]}],"materials":[{"id":"clay","layers":[{"pattern":"noise"}]}],"lights":[{"id":"rim","type":"point","power":42}]}"#)
+    let disk = merge_study(r#"{"objects":[{"id":"cup","position":[3,2,1],"rotation":[0,0,2],"keys":[{"t":0.3,"scale":[1,1,1]}]},{"id":"tray","type":"box"}],"materials":[{"id":"clay","layers":[{"pattern":"cells"}],"roughness":0.4}],"lights":[{"id":"fill","type":"point","power":3}]}"#)
+    let result = merged(base, mine, move disk)?
+    let _ = resolve_scene(result, result.shots[0])?
+    let delta = result.shots[0].scene
+    assert scene_field(delta, "objects") == std.json.Value.parse(r#"[{"id":"cup","position":[1,2,3],"keys":[{"t":1,"scale":[2,2,2]}],"rotation":[0,0,2]},{"id":"tray","type":"box"}]"#)?
+    assert scene_field(delta, "materials") == std.json.Value.parse(r#"[{"id":"clay","layers":[{"pattern":"noise"}],"roughness":0.4}]"#)?
+    assert scene_field(delta, "lights") == std.json.Value.parse(r#"[{"id":"rim","type":"point","power":42},{"id":"fill","type":"point","power":3}]"#)?
+}
+
+test "merge scene: a remove marker and a revised object never become a malformed hybrid" {
+    let base = merge_study(r#"{"objects":[{"id":"cup","position":[1,1,1]}]}"#)
+    let remove = merge_study(r#"{"objects":[{"id":"cup","remove":true}]}"#)
+    let move_it = merge_study(r#"{"objects":[{"id":"cup","position":[2,1,1],"rotation":[0,20,0]}]}"#)
+    let gone = merged(base, remove, move_it.clone())?
+    assert gone.shots[0].scene == remove.shots[0].scene
+    let kept = merged(base, move_it, move remove)?
+    assert kept.shots[0].scene == move_it.shots[0].scene
+}
+
+test "merge scene: shared set order and different named object edits survive together" {
+    let base = merge_study("{}")
+    base.worlds[0].scene = scene_patch(base.worlds[0].scene, std.json.Value.parse(r#"{"objects":[{"id":"jar","type":"sphere"},{"id":"tray","type":"box"}]}"#)?, true)?
+    let (mine, disk) = (base.clone(), base.clone())
+    mine.worlds[0].scene = scene_patch(mine.worlds[0].scene, std.json.Value.parse(r#"{"objects":[{"id":"jar","type":"sphere"},{"id":"cup","type":"sphere","scale":[1,1,2]},{"id":"tray","type":"box"}]}"#)?, false)?
+    disk.worlds[0].scene = scene_patch(disk.worlds[0].scene, std.json.Value.parse(r#"{"objects":[{"id":"jar","position":[2,0,0]},{"id":"tray","remove":true},{"id":"fruit","type":"sphere"},{"id":"table","type":"box"}]}"#)?, true)?
+    let result = merged(base, mine, move disk)?
+    let scene = resolve_scene(result, result.shots[0])?
+    assert scene_field(scene, "objects") == std.json.Value.parse(r#"[{"id":"jar","type":"sphere","position":[2,0,0]},{"id":"fruit","type":"sphere"},{"id":"table","type":"box"},{"id":"cup","type":"sphere","scale":[1,1,2]}]"#)?
+}
+
+test "merge scene: new media on both sides keeps both takes, the window selection and cast names" {
+    let base = merge_study("{}")
+    base.cast = [CastMember { name: "Rose" }, CastMember { name: "June" }, CastMember { name: "Sam" }]
+    base.shots[0].cast = ["Rose"]
+    let (mine, disk) = (base.clone(), base.clone())
+    mine.shots[0].cast.push("June")
+    disk.shots[0].cast.push("Sam")
+    mine.shots[0].video_path = "morning.mp4"
+    disk.shots[0].video_path = "evening.mp4"
+    keep_take(mut mine.shots[0], mine.shots[0].clone())
+    keep_take(mut disk.shots[0], disk.shots[0].clone())
+    let result = merged(base, mine, move disk)?
+    let s = result.shots[0]
+    assert s.video_path == "morning.mp4" && s.takes.map(|t| t.video_path.clone()) == ["morning.mp4", "evening.mp4"]
+    assert s.cast == ["Rose", "June", "Sam"]
+}
+
+test "merge scene: a preserved snapshot follows its own set and never overrides a concurrent reset" {
+    let base = merge_study("{}")
+    let other = base.worlds[0].clone()
+    other.id = "other"
+    base.worlds.push(move other)
+    let pin = base.clone()
+    pin.shots[0].world_pose = .Some(WorldPose { scene: base.worlds[0].scene.clone(), elapsed_ms: 400 })
+    let reset = base.clone()
+    reset.shots[0].reset_world = true
+    let result = merged(base, reset, pin.clone())?
+    assert result.shots[0].reset_world && result.shots[0].world_pose.is_none()
+    check_direction_data(result)?
+    let changed = base.clone()
+    changed.shots[0].world = "other"
+    let result = merged(base, pin, changed.clone())?
+    assert result.shots[0].world == "other" && result.shots[0].world_pose.is_none()
+    changed.shots[0].world_pose = .Some(WorldPose { scene: base.worlds[1].scene.clone(), elapsed_ms: 2100 })
+    assert merged(base, pin, changed.clone())?.shots[0].world_pose == changed.shots[0].world_pose
+    // Two snapshots on this same set are indivisible, including the clock.
+    changed.shots[0].world = "room"
+    changed.shots[0].world_pose = .Some(WorldPose { scene: scene_patch(base.worlds[0].scene,
+        std.json.Value.parse(r#"{"finish":{"exposure":2}}"#)?, true)?, elapsed_ms: 2100 })
+    assert merged(base, pin, move changed)?.shots[0].world_pose == pin.shots[0].world_pose
+}

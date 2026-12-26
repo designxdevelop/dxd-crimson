@@ -1,0 +1,209 @@
+namespace dxd_crimson
+
+/// The alternatives are media, not renderers. Choosing Local 3D lets the
+/// director pick the implementation, or returns the shot's last local design.
+pub const SHOT_MEDIA: [(str, str); 5] = [
+    ("local", "Local 3D"), ("video", "AI video"), ("image", "AI image"), ("website", "Website"), ("title", "Title")
+]
+
+pub fn shot_medium(s: Shot) -> str {
+    if is_film_title(s) || s.kind == "title_card" { "title" }
+    else if scene_renderer(s.kind) { "local" }
+    else if s.kind == "gemini_veo" { "video" }
+    else if s.kind == "gemini_image" { "image" }
+    else if s.kind == "website" { "website" }
+    else { "media" }
+}
+
+pub fn medium_label(key: str) -> str {
+    for (kind, name) in SHOT_MEDIA { if kind == key { return name.clone() } }
+    "Original media"
+}
+
+priv fn check_alternatives(shot: Shot) fails { CrimsonError } {
+    let seen = Set.new<str>()
+    for saved in shot.alternatives {
+        if !saved.takes.is_empty() || !saved.alternatives.is_empty() || !seen.insert(shot_medium(saved)) {
+            fail scene_error("Each shot can keep one previous setup per type.")
+        }
+        if !saved.scene.is_null() { check_scene_data(saved.scene)? }
+        if saved.world_pose is .Some(pin) { check_scene_data(pin.scene)? }
+        if saved.kind == "bloodshot_3d" { check_bloodshot(saved)? }
+    }
+}
+
+// Preserve a product name or an authored beat when changing media. Strip
+// page addresses and recorder instructions only on the new alternative.
+priv fn page_subject(text: str) -> str {
+    if show_site("", text) { return "" }
+    without_addresses(text)
+}
+
+priv fn new_medium(p: Project, old: Shot, medium: str) -> Shot fails { CrimsonError } {
+    let s = Shot { id: old.id.clone(), name: old.name.clone(), prompt: old.prompt.clone(),
+        direction: old.direction.clone(), treatment: old.treatment.clone(), headline: old.headline.clone(),
+        subheadline: old.subheadline.clone(), cast: old.cast.clone() }
+    // A URL is for the page recorder, never the action in the replacement
+    // scene. A previous camera treatment or the author's words can seed it.
+    if old.kind == "website" || old.template == "device_showcase" {
+        s.treatment = ""
+        s.direction = page_subject(old.direction)
+        s.headline = page_subject(old.headline)
+        s.subheadline = page_subject(old.subheadline)
+        s.prompt = if !s.direction.is_empty() { s.direction.clone() }
+            else if !s.headline.is_empty() { s.headline.clone() }
+            else if !s.subheadline.is_empty() { s.subheadline.clone() }
+            else if old.name != kind_name(old) { page_subject(old.name) } else { "" }
+    } else if old.kind == "media" || s.prompt.trim().is_empty() {
+        s.prompt = if !old.direction.trim().is_empty() { old.direction.clone() }
+            else if !old.headline.trim().is_empty() { old.headline.clone() }
+            else if !old.treatment.trim().is_empty() { old.treatment.clone() }
+            else if old.name == kind_name(old) { "" } else { old.name.clone() }
+    }
+    if medium == "local" {
+        s.kind = "baku_3d"
+        s.template = "world"
+        s.local_issue = "Describe this scene and choose Build scene to prepare it locally."
+        if old.kind == "gemini_veo" { s.image_path = picked_frame(old) }
+        if old.kind == "gemini_image" || old.kind == "media" { s.image_path = old.image_path.clone() }
+        s.setup_key = setup_fingerprint(s)
+    } else if medium == "video" {
+        s.kind = "gemini_veo"
+        if scene_renderer(old.kind) { s.dialogue = old.dialogue.clone() }
+        if old.kind == "gemini_image" || old.kind == "media" { s.image_path = old.image_path.clone() }
+    } else if medium == "image" {
+        s.kind = "gemini_image"
+    } else if medium == "website" {
+        s.kind = "website"
+        s.prompt = site_in(old.prompt) ?? site_in(p.brief) ?? ""
+        s.camera_motion = "scroll"
+        s.treatment = ""
+    } else if medium == "title" {
+        s.kind = "title_card"
+        s.template = "title_card"
+        if s.headline.trim().is_empty() { s.headline = short_title(s.prompt, page_subject(old.name)) }
+    } else { fail crimson_err("bad_type", "Choose Local 3D, AI video, AI image, Website or Title.") }
+    move s
+}
+
+pub fn scene_needed(p: Project, s: Shot) -> bool {
+    is_world(s) && !is_directed(s) && wants_local(p, s) && still_due(p, s)
+}
+
+pub fn convert_shot(p: Project, id: str, medium: str) -> Project fails { CrimsonError } {
+    let .Some(ix) = find_shot_index(p, id) else { fail crimson_err("bad_shot", "Select an existing picture clip.") }
+    let old = p.shots[ix].clone()
+    let from = shot_medium(old)
+    let next = p.clone()
+    if from == medium {
+        // Local policy can leave an existing provider setup on hold. An
+        // explicit conversion back to that medium keeps its take and timing.
+        // This is a route change only. No model or media job starts here.
+        if (medium == "video" || medium == "image") && wants_local(p, old) {
+            next.shots[ix].render_override = "keep"
+            next.shots[ix].last_error = ""
+            validate_setup_change(p, next)?
+        }
+        return move next
+    }
+    let saved = old.alternatives.find_index(|item| shot_medium(item) == medium)
+    let reuse = medium == "local" && saved.is_none() && old.standby.is_some() && !custom_source(old)
+    let shot = if saved is .Some(at) { old.alternatives[at].clone() }
+        else if reuse { old.clone() }
+        else { new_medium(p, old, medium)? }
+    change_shot_id(mut shot, id.clone())
+    // Preserve the edit and timing, not an in-point into unrelated media.
+    if saved.is_some() && old.duration_ms < shot.duration_ms { remember_scene_span(mut shot) }
+    shot.duration_ms = old.duration_ms
+    shot.name = old.name.clone()
+    shot.transition = old.transition.clone()
+    shot.transition_ms = old.transition_ms
+    shot.independent = old.independent
+    shot.volume = old.volume
+    shot.last_error = ""
+    shot.render_override = if medium == "local" { "local" }
+        else if medium == "video" || medium == "image" { "keep" } else { "" }
+    keep_shown(mut old, shot_needs_render(p, old))
+    shot.takes = std.mem.take(mut old.takes)
+    let others = std.mem.take(mut old.alternatives)
+    shot.alternatives = others.filter(|item| shot_medium(item) != medium && shot_medium(item) != from)
+    shot.alternatives.push(move old)
+    replace_shot_at(mut next.shots, ix, move shot)
+    if reuse {
+        activate_setups(mut next, id)?
+        if !scene_renderer(next.shots[ix].kind) {
+            // A stale standby never becomes an authorized video request.
+            let staged = next.shots[ix].clone()
+            let fresh = new_medium(p, staged, "local")?
+            fresh.duration_ms = staged.duration_ms
+            fresh.transition = staged.transition.clone()
+            fresh.transition_ms = staged.transition_ms
+            fresh.independent = staged.independent
+            fresh.volume = staged.volume
+            fresh.render_override = "local"
+            fresh.takes = std.mem.take(mut staged.takes)
+            fresh.alternatives = std.mem.take(mut staged.alternatives)
+            replace_shot_at(mut next.shots, ix, move fresh)
+        }
+    }
+    isolate_visit(p, mut next, ix)
+    validate_setup_change(p, next)?
+    move next
+}
+
+@derive(std.Json)
+priv struct ConvertChoice {
+    pub to: str,
+    pub updated_at_ms: u64 = 0,
+}
+
+priv fn save_conversion(root: str, repo: str, p: Project, id: str, request: ConvertChoice) -> Project
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    if request.updated_at_ms != 0 && request.updated_at_ms != p.updated_at_ms { fail crimson_err("stale_direction", "This edit has changed. Reopen the shot before converting.") }
+    let next = convert_shot(p, id, request.to)?
+    preflight_setup_change(repo, p, next)?
+    save_project(root, move next)?
+}
+
+test "converting a capture preserves the cut, requires an explicit video choice and remembers the page" {
+    let page = Shot { id: "two", name: "The worker", kind: "website", prompt: "https://example.org/story", headline: "At dawn",
+        transition: "fade", transition_ms: 160, duration_ms: 4120, trim_in_ms: 80, video_path: "renders/page.mp4", source_ms: 4200 }
+    let p = Project { id: "film", name: "Day", prefer_local_3d: true, shots: [Shot { id: "one", name: "First" }, page.clone()] }
+    let a = convert_shot(p, "two", "local")?
+    assert a.shots[0] == p.shots[0] && a.shots[1].prompt == "At dawn" && a.shots[1].kind == "baku_3d"
+    assert a.shots[1].video_path.is_empty() && a.shots[1].trim_in_ms == 0 && a.shots[1].duration_ms == 4120
+    assert a.shots[1].transition == "fade" && scene_needed(a, a.shots[1]) && (try check_local_route(a, a.shots[1])).is_err()
+    let b = convert_shot(a, "two", "video")?
+    assert !wants_local(b, b.shots[1]) && b.shots[1].render_override == "keep" && b.shots[1].kind == "gemini_veo"
+    assert b.prefer_local_3d && b.shots[1].video_path.is_empty()
+    let c = convert_shot(b, "two", "website")?
+    assert c.shots[1].video_path == page.video_path && c.shots[1].prompt == page.prompt && c.shots[1].trim_in_ms == 80
+    assert (try convert_shot(p, "two", "media")).is_err()
+    assert (try convert_shot(p, "two", "bad")).is_err()
+}
+
+test "switching media preserves unrendered local geometry and avoids recursive take lists" {
+    let set = std.json.Value.parse(r#"{"version":1,"camera":{"position":[1,2,3],"target":[0,0,0]},"objects":[{"id":"leaf","type":"box","size":[1,2,1]}]}"#)?
+    let shape = Shot { id: "leaf", name: "Leaf", kind: "baku_3d", template: "directed", scene: set.clone(), prompt: "Catch a leaf." }
+    let p = Project { id: "p", name: "Film", shots: [shape] }
+    for _ in 0..6 {
+        p = convert_shot(p, "leaf", "image")?
+        p = convert_shot(p, "leaf", "title")?
+        p = convert_shot(p, "leaf", "local")?
+    }
+    let s = p.shots[0]
+    assert s.scene == set && is_directed(s) && s.prompt == "Catch a leaf."
+    assert s.alternatives.len() == 2 && s.alternatives.all(|item| item.alternatives.is_empty() && item.takes.is_empty())
+}
+
+test "turning a site into a scene keeps the subject and leaves the old camera on its original take" {
+    let page = Shot { id: "tide", name: "tideline.example", kind: "website", prompt: "https://tideline.example",
+        headline: "First warmth · tideline.example", treatment: "Dolly into the browser, scroll to the footer.",
+        direction: "Show the website in a phone over the water." }
+    let p = Project { id: "film", name: "Day", shots: [page.clone()] }
+    let a = convert_shot(p, "tide", "local")?
+    assert a.shots[0].prompt.starts_with("First warmth") && site_in(a.shots[0].prompt).is_none()
+    assert a.shots[0].treatment.is_empty() && a.shots[0].direction.is_empty()
+    let back = convert_shot(a, "tide", "website")?
+    assert back.shots[0].treatment == page.treatment && back.shots[0].direction == page.direction
+}

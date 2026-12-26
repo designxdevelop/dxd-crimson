@@ -1,0 +1,90 @@
+namespace dxd_crimson
+
+/// A proof from a completed render batch. Only the desktop job stream
+/// carries it. It never becomes source media, a take or a writer reference.
+@derive(std.Json)
+pub struct RenderSample {
+    pub number: u64,
+    pub count: u64,
+    pub jpeg: str,
+}
+
+priv fn usable_sample(sample: RenderSample) -> bool {
+    sample.number > 0 && sample.number <= sample.count &&
+        !sample.jpeg.is_empty() && sample.jpeg.len() <= 350_000
+}
+
+/// The renderer owns the source until this callback returns. The editor
+/// only gets pixels, never a temporary filename it might open too late.
+/// Failure here must never fail or restart a render.
+priv fn monitor_shot(enabled: bool, target: str, path: str, at: u64, total: u64)
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    if !enabled { return }
+    let out = "$path-${std.sys.Process.pid()}-proof.jpg"
+    defer remove_if_exists(out)
+    if (try run_ffmpeg(["-protocol_whitelist", "file", "-i", path.clone(), "-an", "-frames:v", "1",
+        "-vf", "scale='min(iw,720)':'min(ih,720)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+        "-q:v", "4", "-threads", "1"], out, 5, true)).is_err() { return }
+    if size_of(out) > 262_144 { return }
+    let .Ok(raw) = try std.sys.Fs.read(out) else { return }
+    let sample = RenderSample { number: at, count: total, jpeg: std.enc.base64_str(raw, .Standard) }
+    if usable_sample(sample) { report(JobEvent { target: target.clone(), sample: .Some(move sample) }) }
+}
+
+/// One reusable image slot for this window, even during long exports.
+pub struct RenderMonitor {
+    pub id: ui.ImageId = ui.ImageId { raw: 0u32 },
+    pub loaded: str = "",
+    pub label: str = "",
+}
+
+priv fn live_job(s: Studio) -> Option<u64> {
+    if s.home || s.speed != 0 || s.gesture.is_some() || s.jobs.is_empty() { return .None }
+    let .Some(ix) = s.showing() else { return .None }
+    let shot = s.p.shots[ix]
+    if !scene_renderer(shot.kind) { return .None }
+    s.jobs.find_index(|j| j.project == s.p.id && j.now == shot.id && j.sample.is_some())
+}
+
+priv fn show_render(mut s: Studio, mut window: ui.Window) needs { ui.WindowHost } {
+    s.monitor.label = ""
+    let .Some(at) = live_job(s) else { return }
+    let j = s.jobs[at]
+    let .Some(sample) = j.sample else { return }
+    if j.sample_key != s.monitor.loaded {
+        let .Ok(data) = try std.enc.base64_decode_vec(std.bytes.of_str(sample.jpeg), .Standard) else { return }
+        let .Ok(img) = try image.decode(data, image.Caps { max_pixels: 720 * 720 }) else { return }
+        s.monitor.id = window.replace_image(s.monitor.id, img.pixels, img.w.to_u64(), img.h.to_u64())
+        s.monitor.loaded = j.sample_key.clone()
+    }
+    if s.monitor.id.raw != 0u32 { s.monitor.label = "Rendering · frame ${sample.number} of ${sample.count}" }
+}
+
+test "a live render proof follows only the paused shot and leaves no media when a job ends" {
+    let s = studio_fixture()
+    s.p.shots[0].kind = "baku_3d"
+    let initial = s.p.clone()
+    let j = Job { kind: "local-preview", target: "", label: "Local preview", project: s.p.id.clone() }
+    let sample = RenderSample { number: 4, count: 12, jpeg: "aGVsbG8=" }
+    let line = "@${std.json.encode(JobEvent { target: "shot-01", sample: .Some(sample.clone()) })}\n"
+    let _ = parse_job_lines(mut j, line)
+    assert j.sample.is_none()
+    let _ = parse_job_lines(mut j, "@${std.json.encode(JobEvent { target: "shot-01", step: "Frame 1 of 12 · Baku" })}\n")
+    let _ = parse_job_lines(mut j, line[0..13].clone())
+    assert j.sample.is_none()
+    assert parse_job_lines(mut j, line[13..line.len()].clone()).is_empty()
+    assert !j.sample_key.is_empty()
+    s.jobs.push(j.clone())
+    assert live_job(s) == .Some(0u64)
+    s.speed = 100
+    assert live_job(s).is_none()
+    s.speed = 0
+    go(mut s, s.tl.total_frames - 1)
+    assert live_job(s).is_none()
+    let _ = parse_job_lines(mut j, "@${std.json.encode(JobEvent { target: "shot-03", step: "Next" })}\n")
+    assert j.sample.is_none() && j.sample_key.is_empty()
+    let _ = parse_job_lines(mut s.jobs[0], "@${std.json.encode(JobEvent { done: true })}\n")
+    assert s.jobs[0].sample.is_none() && s.p == initial
+    assert !usable_sample(RenderSample { number: 13, ..sample.clone() })
+    assert !usable_sample(RenderSample { jpeg: "", ..sample.clone() })
+}

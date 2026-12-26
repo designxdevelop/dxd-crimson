@@ -1,0 +1,135 @@
+namespace dxd_crimson
+
+/// The rail and Media library take GLB and HDR files. Ordinary imports
+/// still go to the place the user picked. A model first joins the library.
+priv fn pick_media(mut s: Studio, mut pool: Vec<std.sys.IoChild>, library: bool)
+    needs { ui.desktop.Host, Av, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if s.locked() { return }
+    let action = if library { "media" } else { "import" }
+    let picked = pick_files(s, action, "", "Import media, 3D models or HDR lighting", "Import",
+        "Media, GLB and HDR", "${media_types()} glb hdr", true)
+    accept_media(mut s, mut pool, picked, library)
+}
+
+priv fn accept_media(mut s: Studio, mut pool: Vec<std.sys.IoChild>, paths: [str], library: bool)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if s.home || s.locked() || paths.is_empty() { return }
+    let files: Vec<str> = []
+    let models: Vec<str> = []
+    for path in paths {
+        let name = std.text.lower(path)
+        if name.ends_with(".glb") || name.ends_with(".hdr") { models.push(path.clone()) }
+        else { files.push(path.clone()) }
+    }
+    if !models.is_empty() && s.busy() { return say(mut s, "Wait for this job to finish before importing 3D assets.", true) }
+    if !files.is_empty() {
+        if library { import_media(mut s, files) } else { add_files(mut s, files) }
+    }
+    if models.is_empty() { return }
+    save_now(mut s)
+    if s.save_at != 0 { return say(mut s, "Save the project before importing 3D assets.", true) }
+    let spec = JobSpec { kind: "props", project: s.p.clone(), root: s.root.clone(), files: models }
+    start(mut s, mut pool, move spec, "Importing 3D assets", 0)
+}
+
+priv fn receive_props(mut s: Studio, j: Job, e: JobEvent) needs { std.sys.Fs, std.sys.Clock } {
+    if !e.done || s.home || j.project != s.p.id { return }
+    if !e.error.is_empty() { return say(mut s, first_line(e.error), true) }
+    if e.props.is_empty() && e.panoramas.is_empty() { return say(mut s, "The import did not finish.", true) }
+    check_disk(mut s)
+    let next = s.p.clone()
+    let names: Vec<str> = []
+    for a in e.props {
+        let id = available_prop_id(next.props, a)
+        if next.props.find_index(|b| b.id == id) is .Some(ix) {
+            if next.props[ix].file == a.file && next.props[ix].facts == a.facts &&
+                next.props[ix].slots.is_empty() && !a.slots.is_empty() { next.props[ix].slots = a.slots.clone() }
+        } else { next.props.push(PropAsset { id: id.clone(), ..a.clone() }) }
+        names.push(id)
+    }
+    for a in e.panoramas {
+        let id = available_panorama_id(next.panoramas, a)
+        if !next.panoramas.any(|b| b.id == id) { next.panoramas.push(PanoramaAsset { id: id.clone(), ..a.clone() }) }
+        names.push(id)
+    }
+    if next.props != s.p.props || next.panoramas.len() != s.p.panoramas.len() {
+        if (try check_panoramas(next)) is .Err(error) { return say(mut s, error.message, true) }
+        if (try check_props(next)) is .Err(error) { return say(mut s, error.message, true) }
+        take_board(mut s, move next)
+        save_now(mut s)
+        if s.save_at != 0 { return }
+    }
+    let what = if names.len() == 1 { "‘${names[0]}’" } else { "${names.len()} assets" }
+    let tip = if e.panoramas.is_empty() { "Use the model name in Ideas or add a shot from Media." }
+        else { "Use the names from Media in Ideas to direct the scene." }
+    say(mut s, "Imported $what. $tip", false)
+}
+
+/// A local first look at the actual prop, only on explicit Add in Media.
+/// The writer can restage it freely. No model request or render starts here.
+priv fn prop_shot(p: Project, asset: str) -> Shot fails { CrimsonError } {
+    if !p.props.any(|a| a.id == asset) { fail scene_error("Choose an imported model from Media.") }
+    let scene = r##"{
+        "version":1,
+        "objects":[{"type":"model","id":"subject","asset":ASSET,"origin":"base","span":1},
+                   {"type":"mesh","id":"floor","material":"matte","smooth":true,
+                    "vertices":[[-12,-12,0],[12,-12,0],[-12,1,0],[12,1,0],[-12,2,0],[12,2,0],
+                       [-12,2.518,0.068],[12,2.518,0.068],[-12,3,0.268],[12,3,0.268],[-12,3.414,0.586],[12,3.414,0.586],
+                       [-12,3.732,1],[12,3.732,1],[-12,3.932,1.482],[12,3.932,1.482],[-12,4,2],[12,4,2],
+                       [-12,4,12],[12,4,12]],
+                    "faces":[[0,1,3,2],[2,3,5,4],[4,5,7,6],[6,7,9,8],[8,9,11,10],
+                       [10,11,13,12],[12,13,15,14],[14,15,17,16],[16,17,19,18]]}],
+        "materials":[{"id":"matte","color":"#727679","roughness":0.62}],
+        "environment":{"color":"#bcc6d3","strength":0.35},
+        "lights":[{"type":"area","id":"key","position":[-2,-2,3],"target":[0,0,0.45],"size":2.2,"power":235,"color":"#fff4e3"},
+                  {"type":"area","id":"edge","position":[1.8,1.8,2.5],"target":[0,0,0.55],"size":1.6,"power":205,"color":"#e3eeff"}],
+        "camera":{"position":[1.2,-3.3,1.35],"target":[0,0,0.44],"lens":48,"subject":"subject","fit":0.73,
+                  "keys":[{"t":1,"position":[0.41,-3.15,1.05]}]},
+        "finish":{"shutter":0.42}
+    }"##.replace("ASSET", std.json.encode(asset))
+    let .Ok(data) = try std.json.Value.parse(scene) else { fail scene_error("Could not prepare the camera for this model.") }
+    Shot { id: next_shot_id(p), name: asset.clone(), duration_ms: 3000, kind: "baku_3d", template: "directed",
+        scene: data, render_override: "local", prompt: "Photograph the imported model ‘$asset’. Move in a little as the camera comes around to the front." }
+}
+
+priv fn add_prop_shot(mut s: Studio, asset: str) {
+    let result = try prop_shot(s.p, asset)
+    let clip = match move result {
+        .Err(error) => return say(mut s, error.message, true),
+        .Ok(shot) => shot,
+    }
+    let id = clip.id.clone()
+    s.hist.mark(s.p, s.sel, "")
+    if (try s.p.shots.insert(s.insert_at(), move clip)).is_err() { return say(mut s, "Choose a position in the timeline and add the model again.", true) }
+    touched(mut s)
+    show_clip(mut s, id)
+}
+
+priv fn prop_rows(s: Studio, mut v: ui.View<StudioMsg>) {
+    if !s.p.panoramas.is_empty() {
+        v.col("hdri", ui.Box { gap: 4.0 }) { mut v =>
+            label(mut v, "heading", "Lighting")
+            board_info(mut v, "directions", "Name a panorama in Ideas to light the set.", false)
+            for i in 0..s.p.panoramas.len() {
+                v.row_ix(i, ui.Box { h: pt(30.0), gap: 6.0, align: .Center }) { mut v =>
+                    symbol(mut v, "icon", "sun.max", 14.0, MUTED)
+                    one_line(mut v, "name", clipped_name(s.p.panoramas[i].id, 32), 13.0, ui.FACE_MEDIUM, TEXT)
+                }
+            }
+        }
+    }
+    if s.p.props.is_empty() { return }
+    v.col("props", ui.Box { gap: 4.0 }) { mut v =>
+        label(mut v, "models", "3D models")
+        board_info(mut v, "directions", "Name a model in Ideas or add a shot here.", false)
+        for i in 0..s.p.props.len() {
+            let a = s.p.props[i]
+            v.row_ix(i, ui.Box { h: pt(36.0), gap: 6.0, align: .Center }) { mut v =>
+                symbol(mut v, "icon", "cube", 14.0, MUTED)
+                one_line(mut v, "name", clipped_name(a.id, 25), 13.0, ui.FACE_MEDIUM, TEXT)
+                v.space()
+                icon_btn(mut v, "add", "Add ${a.id} to the timeline", "plus", 28.0, 13.0, false, StudioMsg.Media(.AddProp(a.id.clone())))
+            }
+        }
+    }
+}

@@ -78,6 +78,7 @@ export class Stage {
     const P = { width: 1920, height: 1080, fps: 24, frames: 96, samples: 64, primary_color: '#ff2e4c', accent_color: '#f4f4f8', bg_color: '#0b0b10' };
     for (const [k, v] of Object.entries(params)) if (v !== null && v !== undefined && v !== '') P[k] = v;
     this.P = P;
+    this.generators = new Set();
     this.seconds = P.frames / P.fps;
     const s = (this.scene = C.scene);
     const r = s.render;
@@ -126,6 +127,30 @@ export class Stage {
     return ob;
   }
 
+  // Geometry Nodes starts a take at frame 1. Make the first sample land at
+  // the exact set time, independent of this take's fps or render order.
+  clock(g) {
+    const seconds = g.n('GeometryNodeInputSceneTime').outputs.get('Seconds');
+    return this.elapsed === undefined ? seconds : g.math('ADD', seconds, this.elapsed - 1 / this.P.fps);
+  }
+
+  // Keep legacy worlds' animation untouched. Directed shaders use ordinary
+  // editable curves in the saved .blend, including a single-frame take.
+  flow(tree, socket, speed) {
+    if (this.elapsed === undefined) return drive(socket, `frame*${speed / this.P.fps}`);
+    socket.default_value = this.elapsed * speed;
+    if (speed && this.P.frames > 1) {
+      const end = this.elapsed + (this.P.frames - 1) / this.P.fps;
+      animate(tree, socket.path_from_id('default_value'), null,
+        [[1, this.elapsed * speed], [this.P.frames, end * speed]], 'LINEAR');
+    }
+  }
+
+  framesFor(cue, relative) {
+    return cue ? cue.map(t => 1 + (t - this.elapsed) * this.P.fps)
+      : relative.map(t => 1 + t * (this.scene.frame_end - 1));
+  }
+
   /** A physical sky with clouds. sun: degrees over the horizon; turn: where it stands, 0 straight ahead, 90 to the right. */
   sky({ sun = 6, turn = 0, strength = 0.08, air = 1, dust = 1.2, ozone = 1, clouds = 0.5, cloudScale = 1, seed = 0, drift = 0.004, disc = true, haze = 0.0006 } = {}) {
     const rad = Math.PI / 180;
@@ -151,7 +176,7 @@ export class Stage {
       const flat = g.math('ADD', z, 0.1); // a layer of clouds seen from below: far ones are small and close together
       const x = g.math('ADD', g.math('DIVIDE', xyz.get('X'), flat), seed * 3.7);
       const wind = g.n('Value');
-      drive(wind.outputs[0], `frame*${drift / this.P.fps}`);
+      this.flow(tree, wind.outputs[0], drift);
       const y = g.math('ADD', g.math('DIVIDE', xyz.get('Y'), flat), wind.outputs[0]);
       const field = (dx, dy) =>
         g.n('TexNoise', { Vector: g.n('CombineXYZ', { X: g.math('ADD', x, dx), Y: g.math('ADD', y, dy), Z: seed * 1.3 }).outputs[0], Scale: 0.55 * cloudScale, Detail: 12, Roughness: 0.58, Lacunarity: 2.1, Distortion: 0.35 }).outputs[0];
@@ -210,12 +235,36 @@ export class Stage {
 
   /** A flat ground out to the horizon. Points stand close together where the camera passes and thin out behind that. */
   async ground(name, { from, along, fine, deep = 1.022, wide = 1.0145, reach = 9000, side = 7000 }) {
-    const ys = [];
-    for (let y = from; y < along; y += fine) ys.push(y);
-    for (let y = along, d = fine; y < reach; d *= deep) ys.push((y += d));
-    const half = [];
-    for (let x = 0, d = fine * 0.9; x < side; d *= wide) { half.push(x); x += d; }
-    const xs = [...half.slice(1).reverse().map((x) => -x), ...half];
+    let ys = [], xs;
+    if (this.groundPath) {
+      // Put detail under the whole move, not just world zero. Build the grid
+      // once for all frames: the advancing camera cannot reveal a moving seam.
+      const water = name === 'Sea';
+      const draft = this.P.quality === 'draft';
+      const slope = (draft ? 0.064 : this.P.quality === 'preview' ? 0.036 : 0.019) * (water ? 1 : 0.76);
+      const axis = (k, extent) => {
+        const path = this.groundPath.map(p => p[k]);
+        const lo = Math.min(...path) - 4, hi = Math.max(...path) + 4;
+        const count = Math.min(draft ? 192 : 520, Math.ceil((hi - lo) / fine));
+        const centre = Array.from({ length: count + 1 }, (_, i) => lo + (hi - lo) * i / count);
+        const outer = [];
+        // Keep smoothing short waves until they attenuate in waves(). Growth
+        // can be faster beyond that, where normals come from shader detail.
+        for (let x = 0, d = fine; x < extent;) {
+          outer.push(x += d);
+          d *= 1 + slope * (x < along ? 0.85 : x > (water ? 130 : 850) ? 2.5 : 1);
+        }
+        return [...outer.slice().reverse().map(v => lo - v), ...centre, ...outer.map(v => hi + v)];
+      };
+      xs = axis(0, side);
+      ys = axis(1, reach);
+    } else {
+      for (let y = from; y < along; y += fine) ys.push(y);
+      for (let y = along, d = fine; y < reach; d *= deep) ys.push((y += d));
+      const half = [];
+      for (let x = 0, d = fine * 0.9; x < side; d *= wide) { half.push(x); x += d; }
+      xs = [...half.slice(1).reverse().map((x) => -x), ...half];
+    }
     const W = xs.length;
     const H = ys.length;
     const at = new Float32Array(W * H * 3);
@@ -234,11 +283,12 @@ export class Stage {
    * highest. Ask level(x, y) how high it is somewhere and valley(y) where the valley's middle lies, and
    * fly({ above: true }) counts from the ground.
    */
-  async land({ kind = 'dunes', height, scale, seed = 1, color, turn = 0.5, snow = 0.5, lake = 0, from = -30, along = 160, fine = 0.3 } = {}) {
+  async land({ kind = 'dunes', height, scale, seed = 1, color, turn = 0.5, snow = 0.5, lake = 0, from = -30, along = 160, fine = 0.3, ripples = 0, surface } = {}) {
     const dunes = kind === 'dunes';
     if (!dunes && kind !== 'peaks') throw new Error(`Unknown land "${kind}": dunes or peaks`);
     const tall = height ?? (dunes ? 15 : 2900);
     if (this.P.draft) fine *= 2;
+    if (dunes && ripples && !this.P.draft) fine = this.P.quality === 'preview' ? 0.12 : 0.065;
     const ob = await this.ground('Land', dunes ? { from, along, fine, deep: 1.012, wide: 1.009, reach: 7000, side: 5000 } : { from: from - 40, along, fine: Math.max(fine, 1.6), deep: 1.0055, wide: 1.007, reach: 15000, side: 8800 });
     const tree = D.node_groups.new('Land', 'GeometryNodeTree');
     tree.interface.new_socket({ name: 'Geometry', in_out: 'INPUT', socket_type: 'NodeSocketGeometry' });
@@ -246,16 +296,16 @@ export class Stage {
     const g = nodes(tree);
     const flat = tree.nodes.new('NodeGroupInput').outputs[0];
     const lift = (geometry, z) => g.n('GeometryNodeSetPosition', { Geometry: geometry, Offset: g.n('CombineXYZ', { Z: z }).outputs[0] }).outputs[0];
-    const done = dunes ? lift(flat, this.dunes(g, seed, scale ?? 95, turn, tall)) : this.peaks(g, flat, lift, seed, tall, lake);
+    const done = dunes ? lift(flat, this.dunes(g, seed, scale ?? 95, turn, tall, ripples)) : this.peaks(g, flat, lift, seed, tall, lake);
     g.link(done, tree.nodes.new('NodeGroupOutput').inputs[0]);
     ob.modifiers.new('Land', 'NODES').node_group = tree;
-    ob.data.materials.append(dunes ? this.sand(color || '#c08a52', turn) : this.rocky(color || '#57524b', tall, snow));
+    ob.data.materials.append(surface ?? (dunes ? this.sand(color || '#c08a52', turn, ripples) : this.rocky(color || '#57524b', tall, snow)));
     this.land_ = ob;
     return ob;
   }
 
   /** The wind pushes sand up a long slope until it falls down a short, steep one. The line between them wanders. */
-  dunes(g, seed, far, turn, tall) {
+  dunes(g, seed, far, turn, tall, ripples) {
     const spot = g.vec('ADD', g.n('GeometryNodeInputPosition').outputs[0], [seed * 531.7, seed * 217.3, 0]);
     const noise = (size, inputs = {}) => g.n('TexNoise', { Vector: spot, Scale: 1 / size, Detail: 3, Roughness: 0.5, ...inputs }).outputs[0];
     const ridge = (length, angle, wander, other) => {
@@ -268,7 +318,14 @@ export class Stage {
     const big = g.math('MULTIPLY', ridge(far, turn, 2.6, 1), g.math('MULTIPLY', lift, tall));
     const small = g.math('MULTIPLY', ridge(far / 4.3, turn + 0.5, 2.1, 2), g.math('MULTIPLY', g.range(noise(far * 0.8, { Detail: 1 }), 0.42, 0.7, 0, 1, true), tall / 9));
     const base = g.math('MULTIPLY', g.math('SUBTRACT', noise(far * 5, { Detail: 2 }), 0.5), tall * 1.6);
-    return g.math('ADD', g.math('ADD', big, small), base);
+    const dune = g.math('ADD', g.math('ADD', big, small), base);
+    if (!ripples || this.P.draft) return dune;
+    // The last few centimetres cast their own shadows. Attenuate as the
+    // ground grid opens out. Undersampled ripples will alias on a dolly.
+    const area = g.n('GeometryNodeInputMeshFaceArea').outputs[0];
+    const amplitude = g.range(area, 0.006, 0.042, Math.min(0.033, tall / 20) * ripples, 0, true);
+    const folds = ridge(0.82, turn + 0.04, 1.1, 8);
+    return g.math('ADD', dune, g.math('MULTIPLY', folds, amplitude));
   }
 
   /** Mountains from a height map that rivers and rockslides made (scripts/build-mountains.mjs), 20.48 km wide. */
@@ -313,7 +370,7 @@ export class Stage {
   }
 
   /** Sand in the wind's own ripples. */
-  sand(color, turn = 0.5) {
+  sand(color, turn = 0.5, ripples = 0) {
     return this.material('Sand', (g) => {
       const where = g.n('NewGeometry').outputs.get('Position');
       const far = g.n('CameraData').outputs.get('View Distance');
@@ -327,11 +384,25 @@ export class Stage {
       const wide = g.n('TexWave', { Vector: across, Scale: 0.19, Distortion: 3, Detail: 2, 'Detail Scale': 0.9 }, { wave_type: 'BANDS', bands_direction: 'X' }).outputs.get('Fac');
       const near = g.range(far, 4, 42, 1, 0, true);
       const low = g.n('Bump', { Strength: g.math('MULTIPLY', g.range(far, 20, 220, 1, 0.15), 0.35), Distance: 0.12, Height: wide }).outputs[0];
-      const fine = g.n('Bump', { Strength: g.math('MULTIPLY', near, 0.75), Distance: 0.022, Height: ripple, Normal: low }).outputs[0];
+      // Exposed sand alternates between wind-combed pockets and smooth
+      // blowouts. Register colour, fine ridges and glints to the same patch.
+      const wind = ripples ? g.n('TexNoise', { Vector: across, Scale: 0.23, Detail: 5, Roughness: 0.57 }).outputs[0] : null;
+      const comb = ripples ? g.math('MULTIPLY', near, g.range(wind, 0.33, 0.63, 1 - ripples, 1, true)) : near;
+      const fine = g.n('Bump', { Strength: g.math('MULTIPLY', comb, 0.75), Distance: 0.022, Height: ripple, Normal: low }).outputs[0];
       const speck = g.n('Bump', { Strength: g.math('MULTIPLY', g.range(far, 0.5, 9, 1, 0), 0.5), Distance: 0.0016, Height: grain, Normal: fine }).outputs[0];
       let tone = g.mix(g.range(patch, 0.3, 0.7), by(0.82, 0.92), by(1.12, 1.05));
-      tone = g.mix(g.math('MULTIPLY', near, g.range(ripple, 0.2, 0.8, 0.28, 0)), tone, by(0.5, 0.9)); // dark, heavy grains lie between the ripples
+      tone = g.mix(g.math('MULTIPLY', comb, g.range(ripple, 0.2, 0.8, 0.28, 0)), tone, by(0.5, 0.9)); // dark, heavy grains lie between the ripples
       tone = g.mix(g.math('MULTIPLY', g.range(far, 0.5, 14, 0.5, 0), g.range(grain, 0.45, 0.62)), tone, by(1.7, 1.25));
+      if (ripples) {
+        const grit = g.n('TexNoise', { Vector: where, Scale: 31, Detail: 4, Roughness: 0.76 }).outputs[0];
+        const heavy = g.math('MULTIPLY', g.range(far, 0, 12, ripples, 0), g.range(grit, 0.38, 0.3));
+        const glint = g.math('MULTIPLY', g.range(far, 1, 8, ripples, 0), g.range(grit, 0.64, 0.71));
+        tone = g.mix(g.range(wind, 0.33, 0.67, 0, 0.22 * ripples), tone, by(1.6, 1.35));
+        tone = g.mix(glint, g.mix(heavy, tone, by(0.27)), by(2.4, 1.8));
+        return { 'Base Color': tone, Roughness: g.range(glint, 0, 1, 0.87, 0.17),
+          'Specular IOR Level': 0.36, 'Sheen Weight': 0.1, 'Sheen Roughness': 0.6, 'Sheen Tint': by(1.5),
+          Normal: g.n('Bump', { Strength: g.range(far, 0, 12, 0.72 * ripples, 0), Distance: 0.007, Height: grit, Normal: speck }).outputs[0] };
+      }
       return { 'Base Color': tone, Roughness: 0.92, 'Specular IOR Level': 0.22, 'Sheen Weight': 0.12, 'Sheen Roughness': 0.6, 'Sheen Tint': by(1.5), Normal: speck };
     });
   }
@@ -384,13 +455,44 @@ export class Stage {
     return Math.max(hit ? at[2] : 0, sea);
   }
 
+  // Follow the moving water rather than projecting foam onto a fixed plane.
+  // The wave mesh remembers each water parcel's rest position. Advect the
+  // broad lace with that parcel and let the thin film inside it break up.
+  surf(g, raw, where, time, far, foam) {
+    const blend = (a, b, f) => g.vec('ADD', a, g.vec('SCALE', g.vec('SUBTRACT', b, a), undefined, f));
+    const rest = g.n('Attribute', {}, { attribute_name: 'Surface rest' }).outputs.get('Vector');
+    const pos = blend(where, rest, 0.72);
+    const noise = (v, scale, detail) => g.n('TexNoise',
+      { Vector: v, W: time, Scale: scale, Detail: detail, Roughness: 0.61 },
+      { noise_dimensions: '4D' }).outputs;
+    const eddy = noise(pos, 2.8, 4);
+    const bent = g.vec('ADD', pos, g.vec('SCALE', eddy.get('Color'), undefined, 0.32));
+    const line = scale => g.n('TexVoronoi', { Vector: bent, Scale: scale },
+      { feature: 'DISTANCE_TO_EDGE' }).outputs[0];
+    const width = g.range(raw, 0.1, 0.96, 0.015, 0.17, true);
+    const threads = g.range(line(6), 0, width, 1, 0, true);
+    const bubbles = g.range(line(24), 0, width, 1, 0, true);
+    const detail = g.range(far, 4, 32, 1, 0, true);
+    const broken = g.math('MULTIPLY_ADD', eddy[0], 2.25, g.math('SUBTRACT', raw, 1.125));
+    const film = g.range(broken, 0.35, 0.99, 0, 1, true);
+    const froth = g.math('MULTIPLY_ADD', bubbles, g.math('MULTIPLY', detail, 0.54), film);
+    const pockets = g.range(noise(bent, 16, 2)[0], 0.29, 0.62, 0.08, 1, true);
+    const lace = g.math('MULTIPLY', pockets, g.math('MULTIPLY_ADD', threads, 0.94, froth));
+    const amount = g.range(raw, 0.04, 0.65, 0, Math.min(1, foam * 3.5), true);
+    return g.math('MULTIPLY', amount, g.math('MINIMUM', 1, lace));
+  }
+
   /** The sea out to the horizon. swell: metres; wind: m/s; along: how far the camera travels over it. */
-  async sea({ swell = 0.9, wind = 9, choppy = 1.1, foam = 0.12, color = '#04161c', crest = '#1d6a6a', from = -12, along = 90, seed = 1, speed = 1, rough = 0.09, fine = 0.11 } = {}) {
+  async sea({ swell = 0.9, wind = 9, turn, choppy = 1.1, foam = 0.12, foamColor, color = '#04161c', crest = '#1d6a6a', from = -12, along = 90, seed = 1, speed = 1, rough = 0.09, fine = 0.11, surface } = {}) {
     if (this.P.draft) fine *= 2.2;
     const ob = await this.ground('Sea', { from, along: along + 14, fine });
-    this.waves(ob, { swell, wind, choppy, foam, seed, speed });
+    this.waves(ob, { swell, wind, turn, choppy, foam, seed, speed });
     this.water = swell * 0.6;
     ob.cycles.use_deform_motion = false; // the camera is what blurs; a second sea for every frame costs too much
+    if (surface) {
+      ob.data.materials.append(surface);
+      return ob;
+    }
     const deep = hex(color);
     const glow = hex(crest);
     ob.data.materials.append(this.material('Water', (g) => {
@@ -398,7 +500,7 @@ export class Stage {
       const height = g.n('SeparateXYZ', { Vector: where }).outputs.get('Z');
       const far = g.n('CameraData').outputs.get('View Distance');
       const tide = g.n('Value');
-      drive(tide.outputs[0], `frame*${0.35 / this.P.fps}`);
+      this.flow(g.tree, tide.outputs[0], 0.35 * (this.elapsed === undefined ? 1 : speed));
       const ripple = (scale, detail) => g.n('TexNoise', { Vector: where, W: tide.outputs[0], Scale: scale, Detail: detail, Roughness: 0.62, Distortion: 0.4 }, { noise_dimensions: '4D' }).outputs[0];
       // Ripples finer than the waves. They fade out with distance, where they would only be noise.
       const near = g.math('MULTIPLY', g.range(far, 6, 220, 1, 0.25), Math.min(1, 0.12 + wind / 8));
@@ -417,12 +519,18 @@ export class Stage {
       };
       if (foam > 0) {
         const raw = g.n('Attribute', {}, { attribute_name: 'foam' }).outputs.get('Fac');
-        const bent = g.vec('ADD', where, g.vec('SCALE', g.n('TexNoise', { Vector: where, W: tide.outputs[0], Scale: 1.1, Detail: 5, Roughness: 0.6 }, { noise_dimensions: '4D' }).outputs.get('Color'), undefined, 0.9));
-        const web = (scale, thick) => g.range(g.n('TexVoronoi', { Vector: bent, Scale: scale }, { feature: 'DISTANCE_TO_EDGE' }).outputs[0], 0, g.math('ADD', 0.004, g.math('MULTIPLY', raw, thick)), 1, 0, true);
-        const lace = g.math('ADD', g.math('MULTIPLY', web(1.7, 0.3), 0.6), g.math('MULTIPLY', web(5.5, 0.42), 0.55));
-        const bits = g.range(ripple(9, 6), 0.34, 0.6, 0.25, 1, true);
-        const white = g.math('MINIMUM', g.math('MULTIPLY', g.math('MULTIPLY', lace, bits), g.range(raw, 0, 0.55, 0, 1, true)), 0.92);
-        inputs['Base Color'] = g.mix(white, inputs['Base Color'], [0.62, 0.67, 0.69, 1]);
+        let white;
+        if (this.breakers?.length) {
+          white = this.surf(g, raw, where, tide.outputs[0], far, foam);
+        } else {
+          const bent = g.vec('ADD', where, g.vec('SCALE', g.n('TexNoise', { Vector: where, W: tide.outputs[0], Scale: 1.1, Detail: 5, Roughness: 0.6 }, { noise_dimensions: '4D' }).outputs.get('Color'), undefined, 0.9));
+          const web = (scale, thick) => g.range(g.n('TexVoronoi', { Vector: bent, Scale: scale }, { feature: 'DISTANCE_TO_EDGE' }).outputs[0], 0, g.math('ADD', 0.004, g.math('MULTIPLY', raw, thick)), 1, 0, true);
+          const lace = g.math('ADD', g.math('MULTIPLY', web(1.7, 0.3), 0.6), g.math('MULTIPLY', web(5.5, 0.42), 0.55));
+          const bits = g.range(ripple(9, 6), 0.34, 0.6, 0.25, 1, true);
+          const curls = g.math('MULTIPLY', g.math('MULTIPLY', lace, bits), g.range(raw, 0, 0.55, 0, 1, true));
+          white = g.math('MINIMUM', curls, 0.92);
+        }
+        inputs['Base Color'] = g.mix(white, inputs['Base Color'], foamColor ? hex(foamColor) : [0.62, 0.67, 0.69, 1]);
         inputs.Roughness = g.math('ADD', inputs.Roughness, g.math('MULTIPLY', white, 0.45));
       }
       return inputs;
@@ -434,7 +542,7 @@ export class Stage {
    * Wind waves on a flat mesh: many long and short ones over each other, each as fast as its length makes it in deep
    * water. (Blender's own Ocean is a simulation, and Baku renders those without the graphics chip.)
    */
-  waves(ob, { swell = 0.9, wind = 9, choppy = 1, foam = 0.12, seed = 1, speed = 1, count = 56 } = {}) {
+  waves(ob, { swell = 0.9, wind = 9, turn: heading, choppy = 1, foam = 0.12, seed = 1, speed = 1, count = 56 } = {}) {
     const any = random(seed * 977 + 13);
     const g0 = 9.81;
     const peak = (0.855 * g0) / wind * 1.25;
@@ -450,7 +558,8 @@ export class Stage {
       const a = Math.sqrt(2 * spectrum * width);
       energy += (a * a) / 2;
       const spread = 0.35 + 0.75 * Math.min(1, w / peak / 5); // long waves follow the wind, short ones go where they like
-      const turn = -Math.PI / 2 + 0.35 + (any() + any() + any() - 1.5) * spread * 1.6;
+      const centre = heading === undefined ? -Math.PI / 2 + 0.35 : (90 - heading) * Math.PI / 180;
+      const turn = centre + (any() + any() + any() - 1.5) * spread * 1.6;
       list.push({ a, k: (w * w) / g0, w, x: Math.cos(turn), y: Math.sin(turn), p: any() * 2 * Math.PI });
     }
     const scale = swell / (4 * Math.sqrt(energy)); // swell is the height from trough to crest that a sailor would name
@@ -459,12 +568,18 @@ export class Stage {
     tree.interface.new_socket({ name: 'Geometry', in_out: 'OUTPUT', socket_type: 'NodeSocketGeometry' });
     const g = nodes(tree);
     const input = tree.nodes.new('NodeGroupInput');
-    const seconds = g.math('MULTIPLY', g.n('GeometryNodeInputSceneTime').outputs.get('Seconds'), speed);
+    // Don't dirty a still ocean on every camera frame. Moving obstacles
+    // remain live through the object inputs of the contact graph.
+    const seconds = speed === 0 ? 0 : g.math('MULTIPLY', this.clock(g), speed);
     const where = g.n('GeometryNodeInputPosition').outputs[0];
     const reach = g.vec('LENGTH', where);
     let sum = null;
     let fold = null;
-    for (const o of list) {
+    // Keep the same phase and spectrum at every quality. The smaller modes
+    // skip only the lowest-energy terms, never re-seed the wave field.
+    const terms = this.groundPath && ['draft', 'preview'].includes(this.P.quality)
+      ? list.sort((a, b) => b.a - a.a).slice(0, this.P.quality === 'draft' ? 20 : 36) : list;
+    for (const o of terms) {
       const a = o.a * scale;
       const phase = g.math('ADD', g.vec('DOT_PRODUCT', where, [o.k * o.x, o.k * o.y, 0]), g.math('MULTIPLY_ADD', seconds, -o.w, o.p));
       // Far out the points stand too wide apart for the short waves: they would only flicker.
@@ -474,21 +589,56 @@ export class Stage {
       const q = -choppy * a;
       const move = g.n('CombineXYZ', { X: g.math('MULTIPLY', along, q * o.x), Y: g.math('MULTIPLY', along, q * o.y), Z: g.math('MULTIPLY', up, a) }).outputs[0];
       sum = sum ? g.vec('ADD', sum, move) : move;
-      const steep = g.math('MULTIPLY', up, a * o.k);
-      fold = fold ? g.math('ADD', fold, steep) : steep;
+      if (foam > 0) {
+        const steep = g.math('MULTIPLY', up, a * o.k);
+        fold = fold ? g.math('ADD', fold, steep) : steep;
+      }
     }
-    let shape = g.n('GeometryNodeSetPosition', { Geometry: input.outputs[0], Offset: sum }).outputs[0];
+    const surface = foam > 0 && this.breakers?.length
+      ? g.n('GeometryNodeStoreNamedAttribute', { Geometry: input.outputs[0], Name: 'Surface rest', Value: where },
+        { data_type: 'FLOAT_VECTOR', domain: 'POINT' }).outputs[0] : input.outputs[0];
+    let shape = g.n('GeometryNodeSetPosition', { Geometry: surface, Offset: sum }).outputs[0];
     if (foam > 0) {
       let white = g.range(g.math('MULTIPLY', fold, choppy), 0.62 - foam * 1.6, 0.95 - foam * 1.2, 0, 1, true);
       // Where the sea breaks against something it is white too: more so when a wave comes in.
-      const things = this.scene.objects.filter((o) => o.name.startsWith('Rock') || o.name.startsWith('Stone'));
+      const things = this.breakers ?? this.scene.objects.filter((o) => o.name.startsWith('Rock') || o.name.startsWith('Stone'));
       if (things.length) {
         const join = tree.nodes.new('GeometryNodeJoinGeometry');
         for (const o of things) g.link(g.n('GeometryNodeObjectInfo', { Object: o }, { transform_space: 'RELATIVE' }).outputs.get('Geometry'), join.inputs[0]);
         const near = g.n('GeometryNodeProximity', {}, { target_element: 'FACES' });
         g.link(join.outputs[0], near.inputs[0]);
-        const wash = g.math('ADD', 0.75, g.math('MULTIPLY', g.n('SeparateXYZ', { Vector: sum }).outputs.get('Z'), 0.9 / swell));
-        white = g.math('MAXIMUM', white, g.range(g.math('DIVIDE', near.outputs.get('Distance'), g.math('MAXIMUM', wash, 0.15)), 0.25, 2.2, 1, 0, true));
+        const baseline = 0.75, strength = 0.9 / swell;
+        const wash = g.math('ADD', baseline, g.math('MULTIPLY', g.n('SeparateXYZ', { Vector: sum }).outputs.get('Z'), strength));
+        // A shallow swell should leave a narrow, bright fringe near contact,
+        // not wash a uniform sheet of foam over every sheltered inlet.
+        const width = this.breakers ? Math.min(2.2, Math.max(0.24, 1.8 * swell)) : 2.2;
+        const edge = g.range(g.math('DIVIDE', near.outputs.get('Distance'), g.math('MAXIMUM', wash, 0.15)),
+          this.breakers ? 0.11 * width : 0.25, width, 1, 0, true);
+        if (this.breakers) {
+          // Bound the maximum wash even if all wave crests coincide. The
+          // distance to the moving bounds is never greater than the distance
+          // to the nearest face. Beyond this limit Contact is exactly zero.
+          const crestHeight = terms.reduce((sum, o) => sum + o.a * scale, 0);
+          const limit = width * (baseline + strength * crestHeight) + 0.001;
+          const bounds = g.n('GeometryNodeBoundBox', { Geometry: join.outputs[0] });
+          const closest = g.vec('MAXIMUM', bounds.outputs.get('Min'), g.vec('MINIMUM', bounds.outputs.get('Max'), where));
+          const nearby = g.math('LESS_THAN', g.vec('DISTANCE', where, closest), limit);
+          // Resolve contact once, on the incoming surface. Let the crest
+          // climb the rock, leaving pockets where it has fallen away.
+          shape = g.n('GeometryNodeStoreNamedAttribute', { Geometry: shape, Selection: nearby, Name: 'Contact', Value: edge },
+            { data_type: 'FLOAT', domain: 'POINT' }).outputs[0];
+          const touch = g.n('GeometryNodeInputNamedAttribute', { Name: 'Contact' }, { data_type: 'FLOAT' }).outputs[0];
+          const ripple = g.n('TexNoise', { Vector: where, W: g.math('MULTIPLY', seconds, 0.84),
+            Scale: 1.65 / width, Detail: 2, Roughness: 0.61 }, { noise_dimensions: '4D' }).outputs[0];
+          const rise = Math.min(0.16, 0.31 * swell, foam * swell);
+          const crest = g.range(ripple, 0.26, 0.71, -0.21 * rise, rise, true);
+          const lift = g.math('MULTIPLY', g.math('MULTIPLY', touch, touch), crest);
+          shape = g.n('GeometryNodeSetPosition', { Geometry: shape, Selection: g.math('GREATER_THAN', touch, 0),
+            Offset: g.n('CombineXYZ', { Z: lift }).outputs[0] }).outputs[0];
+          white = g.math('MAXIMUM', white, touch);
+        } else {
+          white = g.math('MAXIMUM', white, edge);
+        }
       }
       const keep = g.n('GeometryNodeStoreNamedAttribute', {}, { data_type: 'FLOAT', domain: 'POINT' });
       g.link(shape, keep.inputs.get('Geometry'));
@@ -518,17 +668,35 @@ export class Stage {
     return ob;
   }
 
+  // A custom surface keeps all its authored colours, roughness and layers.
+  // Only a stone with explicit relief supplies the named attributes. For
+  // other users of this material the strength attribute reads as zero.
+  stoneNormal(g, normal) {
+    const strata = g.n('Attribute', {}, { attribute_name: 'Stone strata' }).outputs.get('Vector');
+    const data = g.n('Attribute', {}, { attribute_name: 'Stone relief' }).outputs.get('Vector');
+    const detail = g.n('SeparateXYZ', { Vector: data }).outputs;
+    const view = g.n('CameraData').outputs.get('View Distance');
+    const near = g.math('MULTIPLY', g.range(view, 3, 35, 1, 0, true), detail.get('X'));
+    const split = g.range(detail.get('Y'), 0.2, 0.78, 0, 1, true);
+    const fine = g.n('TexNoise', { Vector: strata, Scale: 3.5, Detail: 3, Roughness: 0.6 }).outputs[0];
+    const ridge = g.range(fine, 0.39, 0.62, -0.24, 0.28, true);
+    const chipped = g.math('MULTIPLY_ADD', split, -0.85, ridge);
+    return g.n('Bump', { Height: chipped, Distance: 0.08, Strength: near, ...(normal ? { Normal: normal } : {}) }).outputs[0];
+  }
+
   /** Weathered stone. tide: the height up to which it is wet, or null. */
-  rockOf(color = '#4b4641', tide = null) {
+  rockOf(color = '#4b4641', tide = null, relief = 0) {
     if (!this.rock) this.rock = new Map();
-    const key = `${color}|${tide}`;
+    const key = `${color}|${tide}|${relief}`;
     if (!this.rock.has(key)) this.rock.set(key, this.material('Stone', (g) => {
-      const where = g.n('NewGeometry').outputs.get('Position');
+      const location = g.n('NewGeometry').outputs.get('Position');
+      // Surface grain follows the stone, the waterline stays in the world.
+      const where = this.groundPath ? g.n('TexCoord').outputs.get('Object') : location;
       const grain = g.n('TexNoise', { Vector: where, Scale: 0.9, Detail: 12, Roughness: 0.66 }).outputs[0];
       const layers = g.n('TexNoise', { Vector: g.n('Mapping', { Vector: where, Scale: [0.16, 0.16, 1.1] }).outputs[0], Scale: 1, Detail: 9, Roughness: 0.6, Distortion: 0.6 }).outputs[0];
       const runs = g.n('TexNoise', { Vector: g.n('Mapping', { Vector: where, Scale: [1.6, 1.6, 0.05] }).outputs[0], Scale: 1, Detail: 8, Roughness: 0.6 }).outputs[0];
       const cracks = g.n('TexVoronoi', { Vector: g.n('Mapping', { Vector: where, Scale: [0.5, 0.5, 0.32] }).outputs[0], Scale: 1, Detail: 3, Roughness: 0.55 }, { feature: 'DISTANCE_TO_EDGE' }).outputs[0];
-      const z = g.n('SeparateXYZ', { Vector: where }).outputs.get('Z');
+      const z = g.n('SeparateXYZ', { Vector: location }).outputs.get('Z');
       const wet = tide === null ? 0 : g.range(g.math('ADD', z, g.math('MULTIPLY', runs, -3)), tide - 0.6, tide + 1.6, 1, 0, true);
       const base = hex(color);
       const by = (k) => [base[0] * k, base[1] * k, base[2] * k, 1];
@@ -537,10 +705,27 @@ export class Stage {
       const split = g.math('MULTIPLY', g.range(cracks, 0, 0.018, 0.65, 0, true), g.range(grain, 0.47, 0.6, 0, 1, true));
       tone = g.mix(split, tone, by(0.14));
       if (tide !== null) tone = g.mix(wet, tone, by(0.16));
-      const height = g.math('ADD', g.math('MULTIPLY', grain, 0.7), g.math('MULTIPLY', split, -0.25));
+      let height = g.math('ADD', g.math('MULTIPLY', grain, 0.7), g.math('MULTIPLY', split, -0.25));
+      let rough = tide === null ? 0.85 : g.range(wet, 0, 1, 0.82, 0.24);
+      if (relief) {
+        // Bedding bends over the scale of the whole outcrop. The exposed
+        // seam, surface colour and roughness share a map so they agree when
+        // the key rakes across it. Fine pits die off before they can shimmer.
+        const view = g.n('CameraData').outputs.get('View Distance');
+        const near = g.range(view, 6, 75, relief, 0);
+        const p = g.vec('MULTIPLY', where, [0.72, 0.95, 3.6]);
+        const seams = g.n('TexNoise', { Vector: p, Scale: 0.85, Detail: 6, Roughness: 0.62, Distortion: 0.36 }).outputs[0];
+        const fissure = g.math('MULTIPLY', g.range(seams, 0.48, 0.39, 0, relief, true), g.range(grain, 0.27, 0.65));
+        const vein = g.math('MULTIPLY', g.range(seams, 0.53, 0.66, 0, relief, true), g.range(layers, 0.3, 0.65));
+        const pit = g.n('TexNoise', { Vector: where, Scale: 12, Detail: 3, Roughness: 0.76 }).outputs[0];
+        const grit = g.math('MULTIPLY', g.math('SUBTRACT', pit, 0.5), near);
+        height = g.math('ADD', height, g.math('ADD', g.math('MULTIPLY', fissure, -0.8), g.math('MULTIPLY', grit, 0.65)));
+        tone = g.mix(vein, g.mix(fissure, tone, by(0.07)), by(2.4));
+        rough = g.math('ADD', rough, g.math('MULTIPLY', grit, 0.33));
+      }
       return {
         'Base Color': tone,
-        Roughness: tide === null ? 0.85 : g.range(wet, 0, 1, 0.82, 0.24),
+        Roughness: rough,
         'Specular IOR Level': 0.4,
         Normal: g.n('Bump', { Strength: 0.55, Distance: 0.12, Height: height }).outputs[0],
       };
@@ -549,8 +734,8 @@ export class Stage {
   }
 
   /** A hewn block of stone: worn edges, dents and layers you can see from close by. It is dark and wet at the foot. */
-  async stone(name, size, at, { color = '#4b4641', wear = 0.35, seed = 1, tide = 0, step = 0.16, turn = 0, round: worn = 0.16 } = {}) {
-    const mat = this.rockOf(color, tide);
+  async stone(name, size, at, { color = '#4b4641', wear = 0.35, seed = 1, tide = 0, step = 0.16, turn = 0, round: worn = 0.16, relief = 0, surface, strata = false } = {}) {
+    const mat = surface ?? this.rockOf(color, tide, relief);
     const [x, y, z] = size;
     const n = [x, y, z].map((v) => Math.max(2, Math.round(v / step)));
     const verts = [];
@@ -580,19 +765,65 @@ export class Stage {
     tree.interface.new_socket({ name: 'Geometry', in_out: 'INPUT', socket_type: 'NodeSocketGeometry' });
     tree.interface.new_socket({ name: 'Geometry', in_out: 'OUTPUT', socket_type: 'NodeSocketGeometry' });
     const g = nodes(tree);
-    const weld = g.n('GeometryNodeMergeByDistance', { Geometry: tree.nodes.new('NodeGroupInput').outputs[0], Distance: 0.001 }).outputs[0];
+    let weld = g.n('GeometryNodeMergeByDistance', { Geometry: tree.nodes.new('NodeGroupInput').outputs[0], Distance: Math.min(0.001, ...size.map(v => v * 0.1)) }).outputs[0];
     const where = g.n('GeometryNodeInputPosition').outputs[0];
     const from = g.vec('ADD', where, [seed * 17.3, seed * 5.1, seed * 9.7]);
     // Corners and edges are rounded off first, then dented.
     const half = size.map((v) => v / 2);
-    const round = Math.min(...half) * worn + 0.05 * (1 - worn);
+    const round = Math.min(...half) * worn + Math.min(0.05, ...half) * (1 - worn);
     const inner = g.vec('MINIMUM', g.vec('MAXIMUM', where, half.map((v) => -(v - round))), half.map((v) => v - round));
     const out = g.vec('NORMALIZE', g.vec('SUBTRACT', where, inner));
     const soft = g.vec('ADD', inner, g.vec('SCALE', out, undefined, round));
     const big = g.math('SUBTRACT', g.n('TexNoise', { Vector: from, Scale: 0.22, Detail: 3, Roughness: 0.5 }).outputs[0], 0.5);
     const mid = g.math('SUBTRACT', g.n('TexNoise', { Vector: g.vec('MULTIPLY', from, [1, 1, 2.2]), Scale: 0.8, Detail: 7, Roughness: 0.6 }).outputs[0], 0.5);
-    const dent = g.math('ADD', g.math('MULTIPLY', big, 2.2 * wear), g.math('MULTIPLY', mid, 1.1 * wear));
-    const moved = g.vec('ADD', soft, g.vec('SCALE', out, undefined, dent));
+    let dent = g.math('ADD', g.math('MULTIPLY', big, 2.2 * wear), g.math('MULTIPLY', mid, 1.1 * wear));
+    let direction = out, core = soft;
+    if (relief && surface && !strata) {
+      // Preserve the silhouette of unlit art and existing material overrides
+      // whose authors did not ask for the additional rock relief.
+      const fault = g.n('TexVoronoi', { Vector: g.vec('MULTIPLY', from, [0.65, 0.85, 1.6]), Scale: 1.1 }, { feature: 'DISTANCE_TO_EDGE' }).outputs[0];
+      dent = g.math('SUBTRACT', dent, g.range(fault, 0.16, 0, 0, Math.min(0.2, Math.min(...half) * 0.24) * relief * wear));
+    } else if (relief) {
+      // Fracture along tilted beds of varying thickness. Preserve rest
+      // coordinates before displacement so the texture stays on each chip.
+      const any = random(seed + 167);
+      const offset = [any() * 31, any() * 31, any() * 31];
+      const tilt = g.vec('DOT_PRODUCT', where, [(any() - 0.5) * 0.65, (any() - 0.5) * 0.82, 0]);
+      const layer = g.vec('ADD', where, g.n('CombineXYZ', { Z: tilt }).outputs[0]);
+      const bent = g.vec('ADD', layer, g.vec('SCALE', g.n('TexNoise', { Vector: layer, Scale: 1.1, Detail: 3, Roughness: 0.56 }).outputs.get('Color'), undefined, 0.19));
+      const beds = g.vec('ADD', g.vec('MULTIPLY', bent, [1.25, 1.45, 3.6]), offset);
+      // Evaluate both Voronoi distances once per vertex, not per path-traced
+      // sample. A small distance difference marks the joint between slabs.
+      const input = { Vector: beds, Scale: 1 };
+      const first = g.n('TexVoronoi', input);
+      const second = g.n('TexVoronoi', input, { feature: 'F2' });
+      const edge = g.math('SUBTRACT', second.outputs[0], first.outputs[0]);
+      const joint = g.range(edge, 0.016, 0.24, 1, 0, true);
+      if (strata) {
+        const store = (name, type, value) => g.n('GeometryNodeStoreNamedAttribute', {
+          Geometry: weld, Name: name, Value: value,
+        }, { data_type: type, domain: 'POINT' }).outputs[0];
+        weld = store('Stone strata', 'FLOAT_VECTOR', beds);
+        weld = store('Stone relief', 'FLOAT_VECTOR', g.n('CombineXYZ', { X: relief, Y: joint }).outputs[0]);
+      }
+      const ledge = g.n('SeparateXYZ', { Vector: first.outputs.get('Color') }).outputs.get('X');
+      const cut = g.math('SUBTRACT', g.math('SUBTRACT', ledge, 0.42), joint);
+      const radius = Math.min(...half);
+      const rock = Math.min(0.3, radius * 0.42) * relief * wear * (1 - 0.65 * worn);
+      const slope = g.vec('DOT_PRODUCT', where, [(any() - 0.5) * 1.7 / half[0], (any() - 0.5) / half[1], 0.72 / half[2]]);
+      const erosion = Math.min(1, relief * wear);
+      const shear = g.math('MULTIPLY', g.math('MAXIMUM', g.math('SUBTRACT', slope, 0.38), 0), -radius * erosion * 0.55);
+      const height = g.n('SeparateXYZ', { Vector: where }).outputs.get('Z');
+      const retreat = g.range(height, -0.1 * half[2], half[2], 0, -erosion * 0.52);
+      const shoulder = g.vec('SCALE', g.vec('MULTIPLY', soft, [1, 0.85, 0]), undefined, retreat);
+      core = g.vec('ADD', g.vec('ADD', soft, shoulder), g.n('CombineXYZ', { Z: shear }).outputs[0]);
+      const wornCut = g.n('GeometryNodeBlurAttribute', { Value: cut, Iterations: 1, Weight: 0.8 }, { data_type: 'FLOAT' }).outputs[0];
+      dent = g.math('ADD', g.math('MULTIPLY', dent, 1 - 0.7 * relief), g.math('MULTIPLY', wornCut, rock));
+      // Avoid folded faces at the edge when wear cuts deeper than the bevel.
+      dent = g.math('MAXIMUM', -radius * 0.58, g.math('MINIMUM', dent, radius * 0.62));
+      direction = g.vec('NORMALIZE', g.vec('ADD', g.vec('NORMALIZE', where), g.vec('SCALE', out, undefined, 0.34)));
+    }
+    const moved = g.vec('ADD', core, g.vec('SCALE', direction, undefined, dent));
     g.link(g.n('GeometryNodeSetPosition', { Geometry: weld, Position: moved }).outputs[0], tree.nodes.new('NodeGroupOutput').inputs[0]);
     ob.modifiers.new('Wear', 'NODES').node_group = tree;
     return ob;
@@ -724,7 +955,18 @@ export class Stage {
   letters(text, { height = 9, depth = 2, at = [0, 60, 0], turn = 0, look = 'stone', bevel = 0.05, spacing = 1 } = {}) {
     const data = D.curves.new('Letters', 'FONT');
     data.body = text;
-    if (this.P.font_path) { try { data.font = D.fonts.load(this.P.font_path); } catch (e) { /* Blender's own, then */ } }
+    const path = this.P.font_path;
+    if (path) {
+      // Keep Blender handles scoped to the current scene. Every label gets
+      // its own editable text curve but shares a single loaded typeface.
+      this.letterFonts ??= new Map();
+      if (!this.letterFonts.has(path)) {
+        try { this.letterFonts.set(path, D.fonts.load(path)); }
+        catch (e) { this.letterFonts.set(path, null); } // Use the built-in face.
+      }
+      const font = this.letterFonts.get(path);
+      if (font) data.font = font;
+    }
     data.align_x = 'CENTER';
     data.size = height / 0.7;
     data.space_character = spacing;
@@ -732,7 +974,7 @@ export class Stage {
     data.bevel_depth = bevel;
     data.bevel_resolution = 3;
     data.resolution_u = 16;
-    data.materials.append(this.finish(look));
+    data.materials.append(typeof look === 'string' ? this.finish(look) : look);
     const ob = D.objects.new('Letters', data);
     this.scene.collection.objects.link(ob);
     ob.location = at;
@@ -895,9 +1137,13 @@ export class Stage {
       e.radius = size * (i ? 0.2 + 0.16 * any() : 0.42);
       const [a, b, c] = [any() * 6.28, any() * 6.28, any() * 6.28];
       const [u, v, w] = [0.05 + any() * 0.11, 0.05 + any() * 0.11, 0.04 + any() * 0.09].map((k) => k * speed * turnOf);
-      const spot = (f) => [Math.cos(a + u * f) * far, Math.sin(b + v * f) * far, Math.sin(c + w * f) * far * 0.9];
+      const spot = (f) => {
+        const at = this.elapsed === undefined ? f : f - 1 + this.elapsed * this.P.fps;
+        return [Math.cos(a + u * at) * far, Math.sin(b + v * at) * far, Math.sin(c + w * at) * far * 0.9];
+      };
       const keys = [[], [], []];
       for (let f = 1; f <= last; f += 2) spot(f).forEach((p, k) => keys[k].push([f, p]));
+      if (this.elapsed !== undefined && last % 2 === 0) spot(last).forEach((p, k) => keys[k].push([last, p]));
       keys.forEach((k, n) => animate(data, `elements[${i}].co`, n, k));
     }
     return ob;
@@ -908,7 +1154,7 @@ export class Stage {
    * degrees. broken: 0 to 1, how wide a chasm splits it from the top; light the colour of glow stands in it and runs
    * through cracks across its face, further and further during the part of the shot that wakes gives.
    */
-  moon({ size = 16, up = 14, turn = 8, color = '#e2dccf', seed = 1, bright = 0.9, full = 0.45, broken = 0, glow = '#ffc84a', wakes = [0, 0.8] } = {}) {
+  moon({ size = 16, up = 14, turn = 8, color = '#e2dccf', seed = 1, bright = 0.9, full = 0.45, broken = 0, glow = '#ffc84a', wakes = [0, 0.8], cue } = {}) {
     const rad = Math.PI / 180;
     const dir = [Math.sin(turn * rad) * Math.cos(up * rad), Math.cos(turn * rad) * Math.cos(up * rad), Math.sin(up * rad)];
     const away = Math.max(15000, 11000 / (1 - Math.tan((size / 2) * rad))); // a huge one must not reach into the clouds
@@ -938,7 +1184,7 @@ export class Stage {
     const tone = g.mix(g.range(plains, 0.4, 0.6, 0, 1, true), base.map((v, i) => (i < 3 ? v * 0.3 : 1)), base);
     let face = g.vec('SCALE', tone, undefined, g.math('MULTIPLY', lit, bright));
     let sky = [1, 1, 1, 1];
-    if (broken) [face, sky] = this.chasm(mat, g, face, { dir, seed, broken, glow: hex(glow), wakes });
+    if (broken) [face, sky] = this.chasm(mat, g, face, { dir, seed, broken, glow: hex(glow), wakes, cue });
     const add = mat.node_tree.nodes.new('ShaderNodeAddShader'); // the sky stands in front of it, as it does by day
     g.link(g.n('Emission', { Color: face, Strength: 1 }).outputs[0], add.inputs[0]);
     g.link(g.n('BsdfTransparent', { Color: sky }).outputs[0], add.inputs[1]);
@@ -952,7 +1198,7 @@ export class Stage {
   }
 
   /** The break in a moon: a torn chasm from its top down, light deep in it, and cracks that run out of it. */
-  chasm(mat, g, face, { dir, seed, broken, glow, wakes }) {
+  chasm(mat, g, face, { dir, seed, broken, glow, wakes, cue }) {
     const right = [dir[1], -dir[0], 0].map((v) => v / Math.hypot(dir[0], dir[1]));
     const above = [right[1] * dir[2] - right[2] * dir[1], right[2] * dir[0] - right[0] * dir[2], right[0] * dir[1] - right[1] * dir[0]];
     const p = g.n('TexCoord').outputs.get('Object');
@@ -961,8 +1207,7 @@ export class Stage {
     // How far through the shot the light has come: it starts in the chasm and runs outwards.
     const wake = g.n('Value');
     wake.name = 'Wake';
-    const last = this.scene.frame_end;
-    const [a, b] = wakes.map((w) => 1 + w * (last - 1));
+    const [a, b] = this.framesFor(cue, wakes);
     if (b > a) animate(mat.node_tree, 'nodes["Wake"].outputs[0].default_value', null, [[a, 0], [b, 1]]);
     else wake.outputs[0].default_value = 1;
     const on = wake.outputs[0];
@@ -1010,7 +1255,7 @@ export class Stage {
     tree.interface.new_socket({ name: 'Geometry', in_out: 'OUTPUT', socket_type: 'NodeSocketGeometry' });
     const g = nodes(tree);
     const all = tree.nodes.new('GeometryNodeJoinGeometry');
-    const time = g.n('GeometryNodeInputSceneTime').outputs.get('Seconds');
+    const time = this.clock(g);
     for (let i = 0; i < 46; i++) {
       const v = 1.12 - any() * 1.5;
       const out = v > -0.2 && any() < 0.35; // beyond the rim, but never down among the hills
@@ -1028,6 +1273,7 @@ export class Stage {
     }
     g.link(g.n('GeometryNodeSetMaterial', { Geometry: all.outputs[0], Material: mat }).outputs[0], tree.nodes.new('NodeGroupOutput').inputs[0]);
     ob.modifiers.new('Rubble', 'NODES').node_group = tree;
+    this.generators.add(ob.name);
     ob.visible_shadow = false;
     return ob;
   }
@@ -1036,10 +1282,10 @@ export class Stage {
    * A small light that flies through points [x, y, z] during a part of the shot, slowly at first and then faster, and
    * draws a thread of light as long as its last quarter of a second.
    */
-  spark(points, { size = 0.2, during = [0, 0.6], color = '#ffc267', tail = 0.25, rush = 3 } = {}) {
+  spark(points, { size = 0.2, during = [0, 0.6], color = '#ffc267', tail = 0.25, rush = 3, cue } = {}) {
     const track = curve(points);
     const last = this.scene.frame_end;
-    const [a, b] = during.map((w) => 1 + w * (last - 1));
+    const [a, b] = this.framesFor(cue, during);
     const shine = (name, strength) => {
       const mat = D.materials.new(name);
       const g = nodes(mat.node_tree);
@@ -1089,10 +1335,13 @@ export class Stage {
   }
 
   /** Small things in the air around the way of the camera: 'snow', 'sand', 'embers' or 'seeds'. */
-  drift({ kind = 'snow', count = 9000, along = 90, from = -10, wide = 40, tall = 16, wind = [1.2, -0.6], seed = 1 } = {}) {
+  drift({ kind = 'snow', count = 9000, along = 90, from = -10, wide = 40, tall = 16, wind = [1.2, -0.6], seed = 1, color, size, fall, glow } = {}) {
     const set = { snow: ['#f4f7fb', 0.016, -1.1, 0], sand: ['#d9b27c', 0.007, -0.15, 0], embers: ['#ff7a2a', 0.012, 0.9, 14], seeds: ['#f1e6cf', 0.013, -0.12, 0] }[kind];
     if (!set) throw new Error(`Unknown drift "${kind}": snow, sand, embers or seeds`);
-    const [color, size, fall, glow] = set;
+    color ??= set[0];
+    size ??= set[1];
+    fall ??= set[2];
+    glow ??= set[3];
     const mat = this.material(`Drift ${kind}`, glow ? { 'Base Color': [0, 0, 0, 1], 'Emission Color': hex(color), 'Emission Strength': glow } : { 'Base Color': hex(color), Roughness: 0.8, 'Transmission Weight': 0 }, { air: 0 });
     const ob = this.link('Drift', D.meshes.new('Drift'));
     const tree = D.node_groups.new('Drift', 'GeometryNodeTree');
@@ -1100,7 +1349,7 @@ export class Stage {
     const g = nodes(tree);
     const id = g.n('GeometryNodeInputIndex').outputs[0];
     const pick = (lo, hi, k) => { const r = g.n('FunctionNodeRandomValue', {}, { data_type: 'FLOAT' }); r.inputs.filter((i) => i.name === 'Min' && i.type === 'VALUE')[0].default_value = lo; r.inputs.filter((i) => i.name === 'Max' && i.type === 'VALUE')[0].default_value = hi; r.inputs.get('Seed').default_value = seed * 100 + k; g.link(id, r.inputs.get('ID')); return r.outputs.filter((o) => o.type === 'VALUE')[0]; };
-    const time = g.n('GeometryNodeInputSceneTime').outputs.get('Seconds');
+    const time = this.clock(g);
     const sway = (k) => g.math('MULTIPLY', g.math('SINE', g.math('MULTIPLY_ADD', time, pick(0.5, 1.6, 10 + k), pick(0, 6.28, 20 + k))), 0.35);
     const lane = (k, lo, hi, speed) => g.math('ADD', g.math('ADD', lo, g.math('FLOORED_MODULO', g.math('MULTIPLY_ADD', time, g.math('MULTIPLY', pick(0.6, 1.3, 30 + k), speed), pick(0, hi - lo, 40 + k)), hi - lo)), sway(k));
     const points = g.n('GeometryNodePoints', { Count: count, Position: g.n('CombineXYZ', { X: lane(1, -wide / 2, wide / 2, wind[0]), Y: lane(2, from, along, wind[1]), Z: lane(3, 0, tall, fall) }).outputs[0] }).outputs[0];
@@ -1110,14 +1359,16 @@ export class Stage {
     g.link(pick(0.4, 1.7, 50), many.inputs.get('Scale'));
     g.link(many.outputs[0], tree.nodes.new('NodeGroupOutput').inputs[0]);
     ob.modifiers.new('Drift', 'NODES').node_group = tree;
+    this.generators.add(ob.name);
     return ob;
   }
 
   /** A flock on its way: birds the size of gulls, beating their wings each in its own time. */
-  birds({ count = 24, from = [-30, 90, 26], to = [40, 120, 34], spread = 16, size = 1.3, seed = 5, color = '#1a1c20' } = {}) {
+  birds({ count = 24, from = [-30, 90, 26], to = [40, 120, 34], spread = 16, size = 1.3, seed = 5, color = '#1a1c20', cue } = {}) {
     const any = random(seed);
     const mat = this.material('Feathers', { 'Base Color': hex(color), Roughness: 0.8 });
     const last = this.scene.frame_end;
+    const [start, end] = this.framesFor(cue, [0, 1]);
     const dir = [0, 1, 2].map((i) => to[i] - from[i]);
     const yaw = Math.atan2(dir[1], dir[0]) - Math.PI / 2;
     for (let i = 0; i < count; i++) {
@@ -1140,12 +1391,18 @@ export class Stage {
       down.slider_min = -1;
       const at = [0, 1, 2].map((k) => from[k] + (any() - 0.5) * spread * [1.6, 1, 0.5][k]);
       const pace = 0.9 + any() * 0.25;
-      for (let k = 0; k < 3; k++) animate(ob, 'location', k, [[1, at[k]], [last, at[k] + dir[k] * pace]], 'LINEAR');
+      for (let k = 0; k < 3; k++) {
+        const atFrame = f => at[k] + dir[k] * pace * (f - start) / (end - start || 1);
+        if (last === 1) ob.location[k] = atFrame(1);
+        else animate(ob, 'location', k, [[1, atFrame(1)], [last, atFrame(last)]], 'LINEAR');
+      }
       ob.rotation_euler = [0, 0, yaw + (any() - 0.5) * 0.25];
       const beat = 2.6 + any() * 1.2;
       const fc = down.driver_add('value');
       fc.driver.type = 'SCRIPTED';
-      fc.driver.expression = `${(0.55).toFixed(2)}*sin(frame*${((2 * Math.PI * beat) / this.P.fps).toFixed(4)}+${(any() * 6.28).toFixed(2)})-0.1`;
+      const phase = any() * 6.28 + (this.elapsed === undefined ? 0 : 2 * Math.PI * beat * (this.elapsed - 1 / this.P.fps));
+      const precision = this.elapsed === undefined ? 2 : 8;
+      fc.driver.expression = `0.55*sin(frame*${((2 * Math.PI * beat) / this.P.fps).toFixed(precision + 2)}+${phase.toFixed(precision)})-0.1`;
     }
   }
 
@@ -1268,7 +1525,7 @@ export class Stage {
   }
 
   /** What the lens does to the picture: contrast, a glow around bright things, a trace of colour at the edges. */
-  lens({ bloom = 0.35, threshold = 1.2, size = 0.6, fringe = 0.006 } = {}) {
+  lens({ bloom = 0.35, threshold = 1.2, size = 0.6, fringe = 0.006, distortion = 0, finish } = {}) {
     const tree = D.node_groups.new('Lens', 'CompositorNodeTree');
     this.scene.compositing_node_group = tree;
     this.scene.render.use_compositing = true;
@@ -1285,7 +1542,10 @@ export class Stage {
       for (const i of node.inputs) if (i.type === 'RGBA' && i.name === 'Power') i.default_value = [p, p, p, 1]; else if (i.type === 'RGBA' && i.name === 'Slope') i.default_value = [v, v, v, 1];
       image = node.outputs[0];
     }
-    if (fringe > 0) image = g.n('CompositorNodeLensdist', { Image: image, Dispersion: fringe }).outputs.get('Image');
+    if (fringe > 0 || distortion) image = g.n('CompositorNodeLensdist', {
+      Image: image, Dispersion: fringe, Distortion: distortion, Fit: !!distortion,
+    }).outputs.get('Image');
+    if (finish) image = finish(g, image);
     if (this.through) {
       const clip = tree.nodes.new('CompositorNodeImage');
       clip.image = this.through.image;
@@ -1343,7 +1603,7 @@ const VALLEY = [-76,-23,16,66,242,389,141,-172,-466,-488,-254,104,429,616,632,26
 const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 
 /** Where a camera stands and which way it looks, from its place and Euler angles. */
-function pose(at, [x, y, z]) {
+export function pose(at, [x, y, z]) {
   const [a, b, c, d, e, f] = [Math.cos(x), Math.sin(x), Math.cos(y), Math.sin(y), Math.cos(z), Math.sin(z)];
   const right = [c * e, c * f, -d];
   const up = [b * d * e - a * f, b * d * f + a * e, b * c];

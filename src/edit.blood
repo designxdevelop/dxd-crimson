@@ -25,7 +25,9 @@ priv fn shot_room(s: Shot, fps: u64) -> Option<u64> {
 pub fn set_shot_frames(mut p: Project, ix: u64, frames: u64, fps: u64) {
     let n = if frames < MIN_CLIP_FRAMES { MIN_CLIP_FRAMES } else { frames }
     if shot_room(p.shots[ix], fps) is .Some(room) && n > room { n = room }
-    p.shots[ix].duration_ms = frames_to_ms(n, fps)
+    let duration = frames_to_ms(n, fps)
+    if duration < p.shots[ix].duration_ms { remember_scene_span(mut p.shots[ix]) }
+    p.shots[ix].duration_ms = duration
 }
 
 /// Moves a clip's in point: positive cuts into the clip, negative brings back what was trimmed off.
@@ -45,10 +47,18 @@ pub fn trim_shot_start(mut p: Project, tl: TimelineSummary, ix: u64, delta: i64)
     p.shots[ix].duration_ms = frames_to_ms((have - d).to_u64(), tl.fps)
 }
 
+// A structural edit can remove the only definition of an actor in an
+// earlier shot. Preserve its pose without cloning ordinary 2D timelines.
+priv fn prior_cut(p: Project) -> Option<Project> {
+    if p.worlds.is_empty() { .None } else { .Some(p.clone()) }
+}
+
 pub fn move_shot(mut p: Project, from: u64, to: u64) {
     if from == to || from >= p.shots.len() || to >= p.shots.len() { return }
+    let previous = prior_cut(p)
     if p.shots.try_remove(from) is .Some(s) {
         let _ = try p.shots.insert(to, move s)
+        if previous is .Some(was) { preserve_cut_poses(was, mut p) }
     }
 }
 
@@ -59,9 +69,11 @@ pub fn move_shots(mut p: Project, ids: Vec<str>, to: u64) {
         let s = p.shots[i].clone()
         if ids.contains(s.id) { held.push(move s) } else if i < to { before.push(move s) } else { after.push(move s) }
     }
+    let previous = prior_cut(p)
     p.shots = before
     p.shots.append_cloned(held)
     p.shots.append_cloned(after)
+    if previous is .Some(was) { preserve_cut_poses(was, mut p) }
 }
 
 /// Shows an earlier or later part of the same footage in the same place: `by` frames later in it.
@@ -152,7 +164,9 @@ pub fn cut_time(mut p: Project, from: u64, to: u64) -> u64 {
     let now = compute_timeline(p)
     let left: Vec<Shot> = []
     for i in 0..p.shots.len() { if now.shots[i].start_frame < a || now.shots[i].end_frame > b { left.push(p.shots[i].clone()) } }
+    let previous = prior_cut(p)
     p.shots = left
+    if previous is .Some(was) { preserve_cut_poses(was, mut p) }
 
     let ids: Vec<str> = []
     for c in p.audio_clips { if c.track != "music" { ids.push(c.id.clone()) } }
@@ -195,6 +209,16 @@ pub struct Copied { pub shots: Vec<Shot> = [], pub sounds: Vec<AudioClip> = [], 
 
 pub fn Copied.is_empty(c: Copied) -> bool { c.shots.is_empty() && c.sounds.is_empty() && c.layers.is_empty() }
 
+priv fn copy_shots(p: Project, ids: Vec<str>) -> Vec<Shot> {
+    let copies: Vec<Shot> = []
+    for s in p.shots { if ids.contains(s.id) { copies.push(s.clone()) } }
+    if copies.any(|s| !s.world.is_empty()) { copy_starts(p, ids, mut copies, false) }
+    if copies.any(|s| s.standby is .Some(idea) && !idea.world.is_empty()) && (try with_standby(p)) is .Ok(local) {
+        copy_starts(local, ids, mut copies, true)
+    }
+    move copies
+}
+
 pub fn copy_clips(p: Project, tl: TimelineSummary, ids: Vec<str>) -> Copied {
     let out = Copied {}
     let first: Option<u64> = .None
@@ -203,21 +227,44 @@ pub fn copy_clips(p: Project, tl: TimelineSummary, ids: Vec<str>) -> Copied {
     }
     out.from = first ?? 0
     // In the order of the video, however they were picked.
-    for s in p.shots { if ids.contains(s.id) { out.shots.push(s.clone()) } }
+    out.shots = copy_shots(p, ids)
     for c in p.audio_clips { if ids.contains(c.id) { out.sounds.push(c.clone()) } }
     for l in p.layers { if ids.contains(json_text(l, "id")) { out.layers.push(l.clone()) } }
     out
 }
 
+/// Each paste owns a new group for each split source. Its parts still share
+/// one underlying animation, even if only a subset of the take was copied.
+priv fn paste_shots(mut p: Project, copies: Vec<Shot>, index: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let previous: Option<Project> = if copies.any(|s| !s.world.is_empty() || (s.standby is .Some(idea) && !idea.world.is_empty())) {
+        prior_cut(p)
+    } else { .None }
+    let groups = Map.new<str, str>()
+    let at = std.num.min(index, p.shots.len())
+    for i in 0..copies.len() {
+        let s = copies[i].clone()
+        let id = next_shot_id(p)
+        change_shot_id(mut s, id)
+        if !s.scene_take.is_empty() {
+            if groups.lookup(s.scene_take) is .Some(group) { s.scene_take = group.clone() }
+            else {
+                let group = direction_hash("copy|${p.id}|${p.updated_at_ms}|${s.id}|${s.scene_take}")
+                while p.shots.any(|part| part.scene_take == group) { group = direction_hash(group) }
+                groups.insert(s.scene_take.clone(), group.clone())
+                s.scene_take = move group
+            }
+        }
+        if (try p.shots.insert(at + i, move s)) is .Err(_) { break }
+        out.push(move id)
+    }
+    if previous is .Some(was) { preserve_edit_poses(was, mut p, true) }
+    move out
+}
+
 /// Puts copies in, at a cut and at a frame. Returns their ids.
 pub fn paste_clips(mut p: Project, fps: u64, c: Copied, index: u64, at: u64) -> Vec<str> {
-    let out: Vec<str> = []
-    for i in 0..c.shots.len() {
-        let s = c.shots[i].clone()
-        s.id = next_shot_id(p)
-        out.push(s.id.clone())
-        let _ = try p.shots.insert(std.num.min(index + i, p.shots.len()), move s)
-    }
+    let out = paste_shots(mut p, c.shots, index)
     for sound in c.sounds {
         let s = sound.clone()
         s.id = next_audio_id(p)
@@ -316,8 +363,14 @@ pub fn split_clip(mut p: Project, tl: TimelineSummary, id: str, at: u64) -> Opti
         let t = tl.shots[ix].clone()
         if at < t.start_frame + MIN_CLIP_FRAMES || at + MIN_CLIP_FRAMES > t.end_frame { return .None }
         let fresh = !shot_needs_render(p, p.shots[ix])
+        if timeline_scene(p.shots[ix]) {
+            remember_scene_span(mut p.shots[ix])
+            if p.shots[ix].scene_take.is_empty() {
+                p.shots[ix].scene_take = direction_hash("${p.id}|${p.updated_at_ms}|$id|${p.shots.len()}")
+            }
+        }
         let tail = p.shots[ix].clone()
-        tail.id = next_shot_id(p)
+        change_shot_id(mut tail, next_shot_id(p))
         let new_id = tail.id.clone()
         // Neither a fade nor a way through a world happens in the middle of a clip. Film that flows goes on flowing.
         if ["fade", "through"].any(|t| t == tail.transition) { tail.transition = "cut" }
@@ -333,7 +386,7 @@ pub fn split_clip(mut p: Project, tl: TimelineSummary, id: str, at: u64) -> Opti
         if fresh {
             for at in ix..ix + 2 {
                 let draft = shot_is_draft(p.shots[at])
-                if !p.shots[at].render_key.is_empty() { p.shots[at].render_key = "${shot_render_key(p, p.shots[at])}${if draft { "-draft" } else { "" }}" }
+                if !p.shots[at].render_key.is_empty() { p.shots[at].render_key = media_key(p, p.shots[at], draft) }
             }
         }
         return .Some(new_id)
@@ -365,11 +418,9 @@ priv fn trim_tail(mut trim_in_ms: u64, mut duration_ms: u64, cut: u64, frames: u
 /// original on a sound track.
 pub fn duplicate_clip(mut p: Project, tl: TimelineSummary, id: str) -> Option<str> {
     if find_shot_index(p, id) is .Some(ix) {
-        let twin = p.shots[ix].clone()
-        twin.id = next_shot_id(p)
-        let new_id = twin.id.clone()
-        let _ = try p.shots.insert(ix + 1, move twin)
-        return .Some(new_id)
+        let copies = copy_shots(p, [id.clone()])
+        let inserted = paste_shots(mut p, copies, ix + 1)
+        return inserted.try_pop()
     }
     if find_layer_index(p, id) is .Some(ix) {
         let (start, len) = layer_span(p, tl, ix)
@@ -392,7 +443,12 @@ pub fn duplicate_clip(mut p: Project, tl: TimelineSummary, id: str) -> Option<st
 }
 
 pub fn remove_clip(mut p: Project, id: str) -> bool {
-    if find_shot_index(p, id) is .Some(ix) { return p.shots.try_remove(ix).is_some() }
+    if find_shot_index(p, id) is .Some(ix) {
+        let previous = prior_cut(p)
+        if p.shots.try_remove(ix).is_none() { return false }
+        if previous is .Some(was) { preserve_cut_poses(was, mut p) }
+        return true
+    }
     if find_audio_index(p, id) is .Some(ix) { return p.audio_clips.try_remove(ix).is_some() }
     if find_layer_index(p, id) is .Some(ix) { return p.layers.try_remove(ix).is_some() }
     false
@@ -400,7 +456,7 @@ pub fn remove_clip(mut p: Project, id: str) -> bool {
 
 /// What may be set on a clip from outside. The rest is the renderer's own bookkeeping.
 pub const SHOT_FIELDS: str = "name kind duration_ms prompt headline subheadline template script_path blend_path image_path video_path transition transition_ms camera_motion motion trim_in_ms volume cast dialogue full_size bloodshot"
-pub const AUDIO_FIELDS: str = "name prompt voice style start_ms trim_in_ms duration_ms volume fade_in_ms fade_out_ms"
+pub const AUDIO_FIELDS: str = "name prompt voice style start_ms trim_in_ms duration_ms volume fade_in_ms fade_out_ms auto_duck"
 
 /// The JSON of a clip with the fields in `set` changed. A misspelt field is refused, not ignored.
 pub fn with_fields(clip: str, set: std.json.Value, allowed: str) -> str fails { CrimsonError, std.json.Bad } {
@@ -480,7 +536,9 @@ pub fn apply_shot_media(mut p: Project, done: Shot) -> bool {
     // It was turned into something else while this was being made.
     if !same_sort(s.kind, done.kind) { return false }
     let draft = shot_is_draft(done)
-    if !draft { keep_shown(mut s, shot_needs_render(p, s)) }
+    if !draft || (scene_renderer(s.kind) && !s.video_path.is_empty() && s.takes.is_empty()) {
+        keep_shown(mut s, shot_needs_render(p, s))
+    }
     s.video_path = done.video_path.clone()
     // Another take of a world brings its own scene. One that the world was given meanwhile stays.
     let given = is_world(s) && s.script_path != done.script_path && (!own_scene(s).is_empty() || scene_time(s.script_path) > scene_time(done.script_path))
@@ -492,6 +550,8 @@ pub fn apply_shot_media(mut p: Project, done: Shot) -> bool {
     s.blend_path = done.blend_path.clone()
     s.source_ms = done.source_ms
     s.render_key = done.render_key.clone()
+    s.render_notes = done.render_notes.clone()
+    s.media_direction = done.media_direction.clone()
     s.status = done.status.clone()
     s.last_error = done.last_error.clone()
     if s.kind == "gemini_veo" {
@@ -521,6 +581,7 @@ pub fn apply_stills(mut p: Project, e: JobEvent) {
         p.shots[ix].image_path = done.image_path.clone()
         p.shots[ix].script_path = done.script_path.clone()
         p.shots[ix].image_key = done.image_key.clone()
+        p.shots[ix].media_direction = done.media_direction.clone()
     }
 }
 
@@ -604,7 +665,12 @@ priv fn keep_shot_in(mut p: Project, done: Shot) {
         keep_shown(mut p.shots[ix], stale)
         keep_take(mut p.shots[ix], done)
     }
-    if shot_needs_render(p, p.shots[ix]) && shot_render_key(p, p.shots[ix]) == done.render_key.replace("-draft", "") {
+    if !shot_needs_render(p, p.shots[ix]) { return }
+    // Pending clips include the direction in their key. Compare like with
+    // like after a take arrives, even in an earlier undo or redo snapshot.
+    let candidate = p.shots[ix].clone()
+    candidate.video_path = done.video_path.clone()
+    if matches_media(p, candidate, shot_render_key(p, candidate), done) {
         let _ = apply_shot_media(mut p, done)
     }
 }

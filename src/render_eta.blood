@@ -1,0 +1,364 @@
+namespace dxd_crimson
+
+/// The editor only needs the current position and an optional estimate for
+/// the queued clips. Encoding the delivery and Resolve sync are later stages.
+@derive(std.Json)
+pub struct ClipProgress {
+    pub number: u64,
+    pub total: u64,
+    pub renderer: str = "",
+    pub remaining_ms: u64 = 0,
+    @std.Json(omit_empty: true)
+    pub shot_time: str = "",
+    @std.Json(omit_empty: true)
+    pub phase: str = "",
+}
+
+/// One pace per renderer and actual output settings. A title, web capture,
+/// provider or unrecognised method has no rate and prevents a total estimate
+/// until it is out of the queue.
+priv struct RenderPace {
+    renderer: str,
+    size: (u64, u64, u64, u64),
+    device: str = "",
+    pending: u64 = 0,
+    measured: u64 = 0,
+    spent: u64 = 0,
+}
+
+priv struct QueuedClip { group: u64, frames: u64 }
+
+priv struct FrameClock {
+    through: u64 = 0,
+    since: Option<u64> = .None,
+    measured: u64 = 0,
+    spent: u64 = 0,
+    cold_frames: u64 = 0,
+    cold_ms: u64 = 0,
+}
+
+/// All timing state belongs to this child process. A retry starts with an
+/// empty clock, even if the renderer can recover pictures from an earlier run.
+priv struct ClipQueue {
+    clips: Vec<QueuedClip> = [],
+    rates: Vec<RenderPace> = [],
+    clock: FrameClock = FrameClock {},
+}
+
+priv fn clip_queue(p: Project, todo: [str], preview: bool) -> ClipQueue {
+    let q = ClipQueue {}
+    if todo.len() < 2 { return q }
+    for id in todo {
+        let renderer = ""
+        let size = (0u64, 0u64, 0u64, 0u64)
+        let frames = 1u64
+        if find_shot_index(p, id) is .Some(i) {
+            let s = p.shots[i]
+            if scene_renderer(s.kind) && local_picture(p, s) && screen_site(s).is_none() && (preview || !new_still(p, s)) {
+                size = directed_size(p, s, preview)
+                let span = render_span(s)
+                if s.kind == "bloodshot_3d" {
+                    renderer = "Bloodshot"
+                    // A trimmed orbit still covers its original animation.
+                    if s.source_ms > span + 70 { span = std.num.min(s.source_ms, 3_600_000u64) }
+                    frames = std.num.max(ms_to_nearest_frame(span, size.2), 1u64)
+                } else {
+                    renderer = if s.kind == "baku_3d" { "Baku" } else { "Cycles" }
+                    frames = scene_frames(p.format, span, size.2)
+                }
+            }
+        }
+        let group = q.rates.find_index(|r| r.renderer == renderer && r.size == size) ?? q.rates.len()
+        if group == q.rates.len() { q.rates.push(RenderPace { renderer, size }) }
+        q.rates[group].pending += frames
+        q.clips.push(QueuedClip { group, frames })
+    }
+    if q.rates.any(|r| !r.renderer.is_empty()) { q } else { ClipQueue {} }
+}
+
+/// Frame N is about to start. On the first report, N-1 pictures may have
+/// resumed from disk. Baku repeats the first report to announce its device.
+priv fn FrameClock.advance(mut c: FrameClock, through: u64, now: u64) {
+    if c.since.is_some() && through == c.through { return }
+    if c.since is .Some(start) && through > c.through && now > start {
+        if c.measured == 0 {
+            c.cold_frames = through - c.through
+            c.cold_ms = now - start
+        }
+        c.measured += through - c.through
+        c.spent += now - start
+    }
+    c.through = through
+    c.since = .Some(now)
+}
+
+/// A single verified Bloodshot section can be between two new ones.
+priv fn resumed_section(step: str, frames: u64) -> Option<(u64, u64)> {
+    if !step.starts_with("Bloodshot · resumed frames ") { return .None }
+    let words = step.split(" ")
+    if words.len() < 7 || words[5] != "of" || words[6] != "$frames" { return .None }
+    let span = words[4].split("–")
+    if span.len() != 2 { return .None }
+    let first = std.num.parse_u64(span[0]) ?? 0
+    let last = std.num.parse_u64(span[1]) ?? 0
+    if first > 0 && first <= last && last <= frames { .Some((first - 1, last)) } else { .None }
+}
+
+priv fn remaining_clips(q: ClipQueue, active: u64) -> u64 {
+    let ms = 0.0f64
+    for i in 0..q.rates.len() {
+        let r = q.rates[i]
+        if r.pending == 0 { continue }
+        let left = r.pending
+        let (frames, spent) = (r.measured, r.spent)
+        if active == i {
+            left -= q.clock.through
+            frames += q.clock.measured
+            spent += q.clock.spent
+            // Baku starts a graphics worker on its first range. Avoid
+            // multiplying that delay across the film. Once a whole take
+            // finishes, its measured pace already amortizes the startup.
+            if r.renderer == "Baku" {
+                frames -= q.clock.cold_frames
+                spent -= q.clock.cold_ms
+            }
+        }
+        if left == 0 { continue }
+        if r.renderer.is_empty() || frames < 8 || spent < 250 { return 0 }
+        ms += left.to_f64() * spent.to_f64() / frames.to_f64()
+    }
+    std.f64.round(ms).to_u64()
+}
+
+priv fn clip_step(mut q: ClipQueue, n: u64, text: str, now: u64) -> Option<ClipProgress> {
+    if q.clips.is_empty() { return .None }
+    let item = q.clips[n]
+    let renderer = q.rates[item.group].renderer.clone()
+    let info = ClipProgress { number: n + 1, total: q.clips.len(), renderer: renderer.clone() }
+    if renderer.is_empty() { return .Some(info) }
+    if text.starts_with("Frame ") && frame_count(text) is .Some((at, frames)) {
+        let fields = text.split(" · ")
+        if frames != item.frames || fields.len() < 2 || fields[1] != renderer {
+            q.clock.since = .None
+            return .Some(info)
+        }
+        if fields.len() > 2 {
+            let device = fields[2]
+            if device == "CPU" { info.renderer.push(" CPU") }
+            let old = q.rates[item.group].device
+            if !old.is_empty() && old != device {
+                q.rates[item.group].spent = 0
+                q.rates[item.group].measured = 0
+                q.clock = FrameClock {}
+            }
+            q.rates[item.group].device = device.clone()
+        }
+        info.shot_time = frame_time_left(fields[0])
+        info.phase = "frame $at"
+        q.clock.advance(at - 1, now)
+    } else if renderer == "Bloodshot" && resumed_section(text, item.frames) is .Some((before, end)) {
+        info.phase = "resuming"
+        q.clock.advance(before, now)
+        q.clock.through = end
+        q.clock.since = .None
+    } else if text == "Putting the frames together" || text.starts_with("Blender · encoding ") {
+        info.phase = "encoding"
+        q.clock.advance(item.frames, now)
+        q.clock.since = .None
+    } else {
+        // Setup, worker retries, GPU waits and reuse are never samples.
+        q.clock.since = .None
+        if text.starts_with("Waiting for the graphics card") || text.starts_with("Metal is busy") { info.phase = "GPU busy" }
+        if text.starts_with("Reusing ") { info.phase = "reusing take" }
+        if text.starts_with("Switching to the local CPU") || text.starts_with("Blender · retrying on the CPU") { info.phase = "CPU retry" }
+        if !text.is_empty() && text != "Building the scene" { return .Some(info) }
+    }
+    info.remaining_ms = remaining_clips(q, item.group)
+    .Some(info)
+}
+
+priv fn clip_finished(mut q: ClipQueue, n: u64, ok: bool, now: u64) {
+    if q.clips.is_empty() { return }
+    let item = q.clips[n]
+    if ok {
+        // Bloodshot can return a whole take after one frame announcement.
+        q.clock.advance(item.frames, now)
+        q.rates[item.group].measured += q.clock.measured
+        q.rates[item.group].spent += q.clock.spent
+    }
+    q.rates[item.group].pending -= item.frames
+    q.clock = FrameClock {}
+}
+
+priv fn rough_time(ms: u64) -> str {
+    if ms < 1000 { return "" }
+    let seconds = ms / 1000
+    if seconds < 90 { return "~${seconds}s" }
+    let minutes = (seconds + 30) / 60
+    if minutes < 90 { return "~${minutes}m" }
+    let rounded = (minutes + 2) / 5 * 5
+    if rounded % 60 == 0 { "~${rounded / 60}h" } else { "~${rounded / 60}h${rounded % 60}m" }
+}
+
+/// Keep the Stop button reachable even at the minimum window width. For
+/// export, label the estimate as render time because assembly comes later.
+priv fn clip_caption(c: ClipProgress, step: str, w: f32, preview: bool) -> str {
+    let position = "${c.number}/${c.total}"
+    if w < 600.0 { return position }
+    if c.renderer.is_empty() {
+        return if w < 1180.0 { position } else { "$position · ${clipped(step, 18)}" }
+    }
+    let title = "$position · ${c.renderer}"
+    let estimate = rough_time(c.remaining_ms)
+    if !estimate.is_empty() {
+        if w < 1180.0 {
+            if w >= 1000.0 && title.len() + estimate.len() <= 16 { return "$title · $estimate" }
+            return "$position · $estimate"
+        }
+        let label = if preview { "$estimate left" } else { "render $estimate" }
+        if position.len() + c.renderer.len() + label.len() > 24 { return "$position · $label" }
+        return "$title · $label"
+    }
+    if w < 900.0 { return position }
+    if w < 1180.0 { return title }
+    if !c.shot_time.is_empty() { return "$title · ${c.shot_time} in shot" }
+    if !c.phase.is_empty() { return "$title · ${c.phase}" }
+    title
+}
+
+/// A proof shows a frame of one shot. Keep that shot's time distinct from
+/// the entire queue's estimate in the toolbar.
+priv fn proof_caption(label: str, time: str, w: f32) -> str {
+    if w >= 320.0 && !time.is_empty() { "$label · $time left in shot" } else { label.clone() }
+}
+
+priv fn timed_cut() -> Project {
+    Project { id: "cut", name: "The cut", prefer_local_3d: true, format: Format { fps: 24 }, shots: [
+        Shot { id: "a", name: "Wide", kind: "baku_3d", duration_ms: 1000 },
+        Shot { id: "b", name: "Glass", kind: "bloodshot_3d", duration_ms: 500, source_ms: 1000 },
+        Shot { id: "c", name: "Detail", kind: "baku_3d", duration_ms: 1500, trim_in_ms: 500 },
+        Shot { id: "d", name: "Turn", kind: "bloodshot_3d", duration_ms: 1000 },
+        Shot { id: "e", name: "Video", kind: "gemini_veo" },
+    ] }
+}
+
+test "clip timing measures mixed renderers independently and stops timing before assembly" {
+    let q = clip_queue(timed_cut(), ["a", "b", "c"], true)
+    let _ = clip_step(mut q, 0, "Frame 1 of 24 · Baku", 0)
+    let first = clip_step(mut q, 0, "Frame 9 of 24 · Baku · METAL", 800)
+    assert first is .Some(p) && p.number == 1 && p.total == 3 && p.remaining_ms == 0
+    let _ = clip_step(mut q, 0, "Putting the frames together", 2400)
+    clip_finished(mut q, 0, true, 62_400)
+    let _ = clip_step(mut q, 1, "Frame 1 of 24 · Bloodshot · Metal", 65_000)
+    let second = clip_step(mut q, 1, "Frame 9 of 24 · Bloodshot · Metal", 66_600)
+    // 16 more Bloodshot frames at 200 ms plus 48 Baku frames at 100 ms.
+    assert second is .Some(p) && p.renderer == "Bloodshot" && p.number == 2 && p.remaining_ms == 8000
+    clip_finished(mut q, 1, true, 69_800)
+    assert clip_step(mut q, 2, "Frame 1 of 48 · Baku", 73_000) is .Some(p) && p.remaining_ms == 4800
+}
+
+test "clip timing excludes recovered frames, duplicate Baku announcements and changing devices" {
+    let q = clip_queue(timed_cut(), ["a", "c"], true)
+    let _ = clip_step(mut q, 0, "Frame 9 of 24 · Baku", 100)
+    let _ = clip_step(mut q, 0, "Frame 9 of 24 · Baku · METAL · frames 9–12", 2500)
+    let _ = clip_step(mut q, 0, "Frame 13 of 24 · Baku · METAL", 2500)
+    let few = clip_step(mut q, 0, "Frame 17 of 24 · Baku · METAL", 2900)
+    assert few is .Some(p) && p.remaining_ms == 0
+    let enough = clip_step(mut q, 0, "Frame 21 of 24, 1 second left · Baku · METAL", 3300)
+    assert enough is .Some(p) && p.remaining_ms == 5200 && p.shot_time == "1s"
+    let switched = clip_step(mut q, 0, "Frame 21 of 24 · Baku · CPU", 3400)
+    assert switched is .Some(p) && p.remaining_ms == 0 && p.renderer == "Baku CPU"
+}
+
+test "clip timing never charges a verified section to the Metal frame rate" {
+    let q = clip_queue(timed_cut(), ["b", "d"], true)
+    let _ = clip_step(mut q, 0, "Frame 1 of 24 · Bloodshot · Metal", 100)
+    let saved = clip_step(mut q, 0, "Bloodshot · resumed frames 9–16 of 24 from a verified section", 900)
+    assert saved is .Some(p) && p.remaining_ms == 3200
+    let _ = clip_step(mut q, 0, "Frame 17 of 24 · Bloodshot · Metal", 1500)
+    clip_finished(mut q, 0, true, 3100)
+    assert clip_step(mut q, 1, "Frame 1 of 24 · Bloodshot · Metal", 4100) is .Some(p) && p.remaining_ms == 3600
+    assert resumed_section("Bloodshot · resumed frames 9–50 of 24 from a verified section", 24).is_none()
+}
+
+test "clip timing excludes reusable footage, failed work and unknown service times" {
+    let p = timed_cut()
+    let q = clip_queue(p, ["a", "c"], true)
+    let _ = clip_step(mut q, 0, "Reusing a verified local take of Wide", 100)
+    clip_finished(mut q, 0, true, 1800)
+    assert clip_step(mut q, 1, "Frame 1 of 48 · Baku", 2000) is .Some(x) && x.remaining_ms == 0
+    // Two seconds of cold start followed by 100 ms per frame.
+    assert clip_step(mut q, 1, "Frame 5 of 48 · Baku", 4400) is .Some(x) && x.remaining_ms == 0
+    assert clip_step(mut q, 1, "Frame 13 of 48 · Baku", 5200) is .Some(x) && x.remaining_ms == 3600
+    let q = clip_queue(p, ["a", "e", "c"], false)
+    let _ = clip_step(mut q, 0, "Frame 1 of 24 · Baku", 0)
+    let _ = clip_step(mut q, 0, "Frame 5 of 24 · Baku", 400)
+    assert clip_step(mut q, 0, "Frame 13 of 24 · Baku", 1200) is .Some(x) && x.remaining_ms == 0
+    clip_finished(mut q, 0, false, 1210)
+    assert clip_step(mut q, 1, "Filming", 1300) is .Some(x) && x.renderer.is_empty() && x.remaining_ms == 0
+    clip_finished(mut q, 1, true, 59_000)
+    assert clip_step(mut q, 2, "Frame 1 of 48 · Baku", 60_000) is .Some(x) && x.remaining_ms == 0
+}
+
+test "clip timing only predicts matching quality levels and never replaces single-shot progress" {
+    let p = timed_cut()
+    p.shots[3].bloodshot = .Some(BloodshotSettings { samples: 1 })
+    assert clip_queue(p, ["a"], true).clips.is_empty()
+    assert clip_queue(p, ["e", "unavailable"], false).clips.is_empty()
+    let q = clip_queue(p, ["b", "d"], true)
+    let _ = clip_step(mut q, 0, "Frame 1 of 24 · Bloodshot · Metal", 100)
+    clip_finished(mut q, 0, true, 2500)
+    let start = clip_step(mut q, 1, "Frame 1 of 24 · Bloodshot · Metal", 2600)
+    assert start is .Some(p) && p.remaining_ms == 0
+    let retry = clip_step(mut q, 1, "Metal is busy · retry 1 of 2 for this section", 2900)
+    assert retry is .Some(p) && p.phase == "GPU busy" && p.remaining_ms == 0
+    assert clip_step(mut q, 1, "Frame 9 of 24 · Bloodshot · Metal", 3000) is .Some(p) && p.remaining_ms == 0
+}
+
+test "clip timing leaves the toolbar stop action inside the editor at compact and wide sizes" {
+    let s = studio_fixture()
+    s.p.name = "The unusually long name of a film in production"
+    s.inset = 80.0
+    s.jobs = [Job { kind: "local-preview", project: s.p.id.clone(), target: "", label: "Local preview", now: "shot-01",
+        clips: .Some(ClipProgress { number: 23, total: 24, renderer: "Bloodshot", remaining_ms: 8_100_000 }) }]
+    let top = window_id().child("top")
+    for w in [480.0f32, 720.0f32, 1024.0f32, 1180.0f32, 1440.0f32] {
+        s.w = w
+        let scene = ui.Scene.open<StudioMsg>(2048u64, w, s.h)
+        let _ = scene.step_outline_with(s, mut ui.FakeShell {}, ui.OutlineText {}, draw_studio)
+        let .Some(label) = scene.rect_of(top.child("work").child("what")) else { assert false; return }
+        let .Some(stop) = scene.rect_of(top.child("work").child("stop")) else { assert false; return }
+        let .Some(export) = scene.rect_of(top.child("export")) else { assert false; return }
+        assert label.w > 0.0 && label.x + label.w <= stop.x && stop.w > 0.0
+        assert stop.x + stop.w <= export.x && export.x + export.w <= w
+    }
+}
+
+test "clip timing keeps the queue visible on small screens and identifies a shot estimate" {
+    let p = ClipProgress { number: 4, total: 24, renderer: "Baku", remaining_ms: 1_082_000, shot_time: "20s" }
+    let frame = "Ride · CPU: Frame 13 of 120, 20 seconds left · Baku · METAL"
+    assert clip_caption(p, frame, 1300.0, true) == "4/24 · Baku · ~18m left"
+    assert clip_caption(p, frame, 1300.0, false) == "4/24 · Baku · render ~18m"
+    assert clip_caption(p, frame, 930.0, true) == "4/24 · ~18m"
+    assert clip_caption(p, frame, 500.0, true) == "4/24"
+    p.remaining_ms = 0
+    assert clip_caption(p, frame, 1280.0, true) == "4/24 · Baku · 20s in shot"
+    assert proof_caption("Frame 12", p.shot_time, 420.0) == "Frame 12 · 20s left in shot"
+    assert proof_caption("Frame 12", p.shot_time, 200.0) == "Frame 12"
+    assert rough_time(999) == "" && rough_time(71_000) == "~71s" && rough_time(6_900_000) == "~1h55m"
+}
+
+test "clip timing survives a partial message, clears at mux and never leaks through cancellation" {
+    let j = Job { kind: "local-preview", target: "", label: "Preview" }
+    let line = "@${std.json.encode(JobEvent { target: "shot", step: "Wide: Frame 13 of 24 · Baku",
+        clips: .Some(ClipProgress { number: 2, total: 6, renderer: "Baku", remaining_ms: 3000 }) })}\n"
+    assert parse_job_lines(mut j, line[0..9].clone()).is_empty() && j.clips.is_none()
+    let _ = parse_job_lines(mut j, line[9..line.len()].clone())
+    assert j.clips is .Some(x) && x.number == 2 && x.remaining_ms == 3000 && j.now == "shot"
+    let _ = parse_job_lines(mut j, "@${std.json.encode(JobEvent { done: true, error: "Cancelled" })}\n")
+    assert j.clips.is_none()
+    j.kind = "export"
+    let _ = parse_job_lines(mut j, line.clone())
+    let _ = parse_job_lines(mut j, "@${std.json.encode(JobEvent { step: "Exporting" })}\nframe=9\n")
+    assert j.clips.is_none() && j.frame == 9 && j.now.is_empty()
+}

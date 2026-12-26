@@ -6,7 +6,7 @@ namespace dxd_crimson
 
 @derive(std.Json)
 pub struct JobSpec {
-    /// "shot", "audio", "cast", "export", "resolve", "plan", "cinemify", "direct", "key", "copy", "talk", "words", "collect", "doctor", "update" or "setup"
+    /// "shot", "audio", "cast", "local-preview", "export", "resolve", "plan", "cinemify", "direct", "key", "copy", "talk", "words", "collect", "doctor", "update" or "setup"
     pub kind: str,
     pub root: str = "",
     pub repo_root: str = "",
@@ -14,7 +14,14 @@ pub struct JobSpec {
     /// The clip to make, for "shot" and "audio". For "cast" it is CAST_JOB and the member's name, for "talk" TALK_JOB and the clip.
     pub target: str = "",
     pub preview: bool = false,
+    /// Only requested by the local editor. Never added to the project.
+    pub monitor: bool = false,
     pub outline: bool = false,
+    /// Never implicitly fall back to the selected provider.
+    pub on_device: bool = false,
+    pub include_references: bool = false,
+    pub include_frames: bool = false,
+    pub include_manual: bool = false,
     /// Another take, whatever there is already.
     pub again: bool = false,
     /// What to tell the planner, the Director or the chat about a clip, or a key sent only over the pipe.
@@ -24,7 +31,7 @@ pub struct JobSpec {
     /// Another shape to export in ("9:16"); empty for the project's own.
     pub aspect: str = "",
     pub deliveries: Vec<Delivery> = [],
-    /// The files to copy into the project, for "collect".
+    /// Local inputs for "collect", "texture" and "props".
     pub files: Vec<str> = [],
 }
 
@@ -32,6 +39,10 @@ pub struct JobSpec {
 @derive(std.Json)
 pub struct JobEvent {
     pub step: str = "",
+    @std.Json(omit_empty: true)
+    pub clips: Option<ClipProgress> = .None,
+    @std.Json(omit_empty: true)
+    pub sample: Option<RenderSample> = .None,
     /// The clip being worked on now.
     pub target: str = "",
     pub shot: Option<Shot> = .None,
@@ -41,6 +52,7 @@ pub struct JobEvent {
     pub still: Option<Shot> = .None,
     pub plan: Option<Plan> = .None,
     pub suggestion: Option<BriefPreview> = .None,
+    pub board: Option<BoardPreview> = .None,
     pub exports: Option<Exports> = .None,
     pub health: Option<HealthReport> = .None,
     pub provider: Option<ProviderStatus> = .None,
@@ -48,6 +60,12 @@ pub struct JobEvent {
     pub captions: Vec<Caption> = [],
     /// Media that was copied into the project.
     pub moved: Vec<MovedFile> = [],
+    @std.Json(omit_empty: true)
+    pub surface: Option<SurfaceAsset> = .None,
+    @std.Json(omit_empty: true)
+    pub props: Vec<PropAsset> = [],
+    @std.Json(omit_empty: true)
+    pub panoramas: Vec<PanoramaAsset> = [],
     /// A newer version of Crimson that is ready to go in.
     pub update: str = "",
     /// What the chat about a clip wants to change.
@@ -67,7 +85,7 @@ pub const TALK_JOB: str = "talk:"
 
 /// Makes the pictures a clip needs first and hands over each as soon as it is there.
 priv fn stills_first(spec: JobSpec, mut p: Project, ix: u64, say: |str| -> ()) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { CrimsonError } {
-    let again = spec.again || another_take(p, p.shots[ix], spec.preview)
+    let again = spec.again || another_take(p, p.shots[ix], false)
     while next_still(spec.root, spec.repo_root, mut p, ix, mut again, |step| say(step))? is .Some(made) { report(made) }
 }
 
@@ -95,6 +113,14 @@ pub fn run_job() -> u8 needs { Av, ui.desktop.CredentialHost, std.sys.Env, std.s
 
 priv fn do_job(spec: JobSpec) -> JobEvent needs { Av, ui.desktop.CredentialHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { CrimsonError } {
     let p = spec.project
+    if spec.kind == "texture" { return texture_job(spec)? }
+    if spec.kind == "props" {
+        let models = spec.files.filter(|f| std.text.lower(f).ends_with(".glb"))
+        let lighting = spec.files.filter(|f| std.text.lower(f).ends_with(".hdr"))
+        let props = if models.is_empty() { [] } else { import_props(spec.root, p, models, "")? }
+        let panoramas = if lighting.is_empty() { [] } else { import_panoramas(spec.root, p, lighting, "")? }
+        return JobEvent { done: true, props, panoramas }
+    }
     if spec.kind == "captions" {
         let (path, cues) = caption_export(spec.root, p, spec.target != "write", "")?
         return JobEvent { log: path, captions: if spec.target == "layers" { cues } else { [] }, done: true }
@@ -109,7 +135,7 @@ priv fn do_job(spec: JobSpec) -> JobEvent needs { Av, ui.desktop.CredentialHost,
     }
     if spec.kind == "doctor" { return JobEvent { health: .Some(run_doctor()), done: true } }
     if spec.kind == "setup" {
-        set_up(|step| report(JobEvent { step: step.clone() }))?
+        set_up(false, |step| report(JobEvent { step: step.clone() }))?
         return JobEvent { health: .Some(run_doctor()), done: true }
     }
     if spec.kind == "collect" {
@@ -126,8 +152,19 @@ priv fn do_job(spec: JobSpec) -> JobEvent needs { Av, ui.desktop.CredentialHost,
     if spec.kind == "shot" {
         let .Some(ix) = find_shot_index(p, spec.target) else { fail crimson_err("shot_not_found", "The clip is gone") }
         let cut = p.clone()
-        stills_first(spec, mut cut, ix, |step| report(JobEvent { step: step.clone(), target: spec.target.clone() }))?
-        let (shot, log) = render_shot_media(spec.root, spec.repo_root, cut, cut.shots[ix], spec.preview, |step| report(JobEvent { step: step.clone(), target: spec.target.clone() }))?
+        // The editor's Preview shot has the same no-provider boundary as
+        // Preview film, even for an older world that has a saved script.
+        if spec.preview {
+            if !local_picture(cut, cut.shots[ix]) {
+                fail scene_error("Preview needs a local setup. Build or convert this shot first. No media was ordered.")
+            }
+            preflight_scenes(spec.repo_root, cut, [spec.target.clone()], true)?
+        } else {
+            stills_first(spec, mut cut, ix, |step| report(JobEvent { step: step.clone(), target: spec.target.clone() }))?
+        }
+        let (shot, log) = render_shot_media(spec.root, spec.repo_root, cut, cut.shots[ix], ShotRequest { preview: spec.preview, monitor: spec.monitor },
+            |step| report(JobEvent { step: step.clone(), target: spec.target.clone() }),
+            |path, at, n| monitor_shot(spec.monitor, spec.target, path, at, n))?
         return JobEvent { shot: .Some(shot), log, done: true }
     }
     if spec.kind == "cast" {
@@ -140,16 +177,29 @@ priv fn do_job(spec: JobSpec) -> JobEvent needs { Av, ui.desktop.CredentialHost,
         let (audio, log) = generate_audio_media(spec.root, p, p.audio_clips[ix])?
         return JobEvent { audio: .Some(audio), log, done: true }
     }
+    if spec.kind == "board" {
+        let board = cinemify_board(spec.root, spec.repo_root, p, spec.target, spec.text, spec.include_references, spec.include_frames, spec.include_manual, |step| report(JobEvent { step: step.clone() }))?
+        return JobEvent { board: .Some(board), done: true }
+    }
     if spec.kind == "cinemify" {
         let proposal = BriefPreview { source: camera_brief(p), notes: cinemify(spec.root, p)? }
         return JobEvent { suggestion: .Some(proposal), done: true }
     }
     if spec.kind == "plan" {
+        let p = Project { story_length: suggested_length(p.story_length, spec.text), ..p.clone() }
         check_story_length(p.story_length)?
+        if spec.on_device {
+            let (plan, log) = device_plan(spec.root, spec.repo_root, p, spec.text, 0, |step| report(JobEvent { step: step.clone() }))?
+            report(JobEvent { step: "Timing the local soundtrack" })
+            device_sound(spec.root, spec.repo_root, p, mut plan)
+            return JobEvent { plan: .Some(plan), log, done: true }
+        }
         if spec.outline { return JobEvent { plan: .Some(story_outline(p, spec.text, 0)?), done: true } }
-        if site_in(spec.text) is .Some(url) {
-            tools_for(Shot { id: "", name: "", kind: "website" }, |step| report(JobEvent { step: step.clone() }))?
-            report(JobEvent { step: "Working from ${url.replace("https://", "")}" })
+        if spec.preview {
+            let (plan, log) = plan_for_preview(spec.root, spec.repo_root, p, spec.text, 0, false, |step| report(JobEvent { step: step.clone() }))?
+            report(JobEvent { step: "Checking local scenes and timing draft sound" })
+            prepare_local_plan(spec.root, spec.repo_root, p, mut plan, true)?
+            return JobEvent { plan: .Some(plan), log, done: true }
         }
         let (plan, log) = plan_sections(spec.root, spec.repo_root, p, spec.text, 0, |step| report(JobEvent { step: step.clone() }))?
         return JobEvent { plan: .Some(plan), log, done: true }
@@ -163,7 +213,8 @@ priv fn do_job(spec: JobSpec) -> JobEvent needs { Av, ui.desktop.CredentialHost,
         let reply = talk_about(spec.root, p, spec.target[TALK_JOB.len()..spec.target.len()], spec.text, spec.talk)?
         return JobEvent { edits: reply.edits, log: reply.answer, done: true }
     }
-    if spec.kind != "export" && spec.kind != "resolve" { fail crimson_err("bad_job", "unknown job '${spec.kind}'") }
+    let previewing = spec.kind == "local-preview"
+    if !previewing && spec.kind != "export" && spec.kind != "resolve" { fail crimson_err("bad_job", "unknown job '${spec.kind}'") }
 
     // Export and the Resolve handoff first bring every clip up to date.
     if spec.kind == "export" { check_export_audio(p, spec.deliveries)? }
@@ -171,18 +222,31 @@ priv fn do_job(spec: JobSpec) -> JobEvent needs { Av, ui.desktop.CredentialHost,
     let log = ""
     resolve_media_lengths(mut cut)
     let graphics = !spec.deliveries.is_empty() && !spec.deliveries.any(|d| !d.graphics_only)
+    if previewing && !spec.preview { fail scene_error("Select a preview quality for this job.") }
     let todo: Vec<str> = if graphics { [] } else { shots_to_render(cut, spec.preview) }
+    let requested = todo.len()
+    if previewing { todo = preview_ids(cut, todo) }
+    check_local_batch(cut, todo)?
+    preflight_scenes(spec.repo_root, cut, todo, spec.preview)?
+    let queue = clip_queue(cut, todo, spec.preview)
     for n in 0..todo.len() {
         let .Some(ix) = find_shot_index(cut, todo[n]) else { continue }
         let s = cut.shots[ix].clone()
-        report(JobEvent { step: "Rendering ${s.name}${if todo.len() > 1 { " (${n + 1} of ${todo.len()})" } else { "" }}", target: s.id.clone() })
+        let clips = clip_step(mut queue, n, "", 0)
+        report(JobEvent { step: "Rendering ${s.name}${if todo.len() > 1 { " (${n + 1} of ${todo.len()})" } else { "" }}", target: s.id.clone(), clips: clips.clone() })
         try {
-            stills_first(spec, mut cut, ix, |step| report(JobEvent { step: "${s.name}: $step", target: s.id.clone() }))?
-            let (done, _) = render_shot_media(spec.root, spec.repo_root, cut, cut.shots[ix], spec.preview, |step| report(JobEvent { step: "${s.name}: $step", target: s.id.clone() }))?
+            if previewing {
+                if !local_picture(cut, s) { fail scene_error("This shot needs another method.") }
+            } else { stills_first(spec, mut cut, ix, |step| report(JobEvent { step: "${s.name}: $step", target: s.id.clone(), clips: clips.clone() }))? }
+            let (done, _) = render_shot_media(spec.root, spec.repo_root, cut, cut.shots[ix], ShotRequest { preview: spec.preview, monitor: spec.monitor },
+                |step| report(JobEvent { step: "${s.name}: $step", target: s.id.clone(), clips: clip_step(mut queue, n, step, std.sys.Clock.now() / 1_000_000) }),
+                |path, at, n| monitor_shot(spec.monitor, s.id, path, at, n))?
+            clip_finished(mut queue, n, true, std.sys.Clock.now() / 1_000_000)
             let _ = apply_shot_media(mut cut, done)
             report(JobEvent { shot: .Some(done) })
         } catch {
             CrimsonError { message, .. } => {
+                clip_finished(mut queue, n, false, 0)
                 log.push("${s.name} did not render: $message\n")
                 s = cut.shots[ix].clone()
                 s.status = "error"
@@ -190,6 +254,11 @@ priv fn do_job(spec: JobSpec) -> JobEvent needs { Av, ui.desktop.CredentialHost,
                 report(JobEvent { shot: .Some(s) })
             },
         }
+    }
+    if previewing {
+        if !log.is_empty() { fail crimson_err("render_failed", log) }
+        if todo.len() != requested { log = "Previewed ${todo.len()} local clips. ${requested - todo.len()} skipped. Select a missing clip to build or convert it." }
+        return JobEvent { log, done: true }
     }
     if spec.kind == "resolve" {
         report(JobEvent { step: "Building the timeline in Resolve" })
@@ -216,11 +285,17 @@ priv fn do_job(spec: JobSpec) -> JobEvent needs { Av, ui.desktop.CredentialHost,
 /// The clips an export has to make first, in the order they are made. A final one also replaces drafts.
 pub fn shots_to_render(p: Project, preview: bool) -> Vec<str> {
     let due: Vec<u64> = []
+    // Resolve sets once when checking a rendered board. Unmade shots do not
+    // need hashing. A damaged legacy shot falls back to individual checks.
+    let index: Option<SceneIndex> = if p.shots.any(|s| is_directed(s) && !s.video_path.is_empty()) {
+        try index_scenes(p, "")
+    } else { .None }
     for ix in making_order(p) {
         let s = p.shots[ix]
         // The clip it shows a picture of gets another one. A world that is only rendered again ends as it did.
         let moved = if waits_for(p, ix) is .Some(at) { due.contains(at) && (is_world(s) || !is_world(p.shots[at]) || still_due(p, p.shots[at])) } else { false }
-        if moved || shot_needs_render(p, s) || still_due(p, s) || (!preview && shot_is_draft(s)) { due.push(ix) }
+        let view = if index is .Some(idx) && idx.views.lookup(s.id) is .Some(id) { id.clone() } else { "" }
+        if moved || due_with_view(p, s, view) || still_due(p, s) || (!rough_cut(p, preview) && shot_is_draft(s)) { due.push(ix) }
     }
     due.map(|ix| p.shots[ix].id.clone())
 }
@@ -238,12 +313,17 @@ pub struct Job {
     pub project: str = "",
     pub target: str,
     pub label: str,
+    pub plan_key: str = "",
+    pub preview_after_plan: bool = false,
     pub step: str = "",
     /// The clip a multi-clip job is on.
     pub now: str = "",
+    pub clips: Option<ClipProgress> = .None,
     pub frame: u64 = 0,
     pub frames: u64 = 0,
     pub buf: str = "",
+    pub sample: Option<RenderSample> = .None,
+    pub sample_key: str = "",
 }
 
 /// 0 to 1, or None while there is nothing to measure.
@@ -253,14 +333,59 @@ pub fn job_progress(j: Job) -> Option<f32> {
 }
 
 /// The same from what a 3D render says: "Frame 13 of 120, 20 minutes left", in an export after the name of the clip.
-pub fn frames_said(step: str) -> Option<f32> {
-    let from = std.text.find(step, ": Frame ") ?? 0
-    let said = step[from..step.len()].clone().replace(": Frame ", "Frame ").replace(",", "")
+priv fn frame_count(step: str) -> Option<(u64, u64)> {
+    let parts = step.split(": Frame ")
+    let said = (if parts.len() > 1 { "Frame ${parts[parts.len() - 1]}" } else { step.clone() }).replace(",", "")
     let words: Vec<str> = said.split(" ").map(|w| w.clone())
     if words.len() < 4 || words[0] != "Frame" || words[2] != "of" { return .None }
     let n: Option<u64> = try std.num.parse_u64(words[1])
     let all: Option<u64> = try std.num.parse_u64(words[3])
-    if n is .Some(n) && all is .Some(all) && n > 0 && n <= all { .Some((n - 1).to_f32() / all.to_f32()) } else { .None }
+    if n is .Some(n) && all is .Some(all) && n > 0 && n <= all { .Some((n, all)) } else { .None }
+}
+
+pub fn frames_said(step: str) -> Option<f32> {
+    let .Some((n, all)) = frame_count(step) else { return .None }
+    .Some((n - 1).to_f32() / all.to_f32())
+}
+
+/// A shot name may take up the entire toolbar. Keep the current renderer,
+/// source frame and time left in this take visible while the inspector is away.
+pub fn render_caption(step: str, compact: bool) -> str {
+    let .Some((n, all)) = frame_count(step) else { return "" }
+    let exports = step.split(": Frame ")
+    let markers = exports[exports.len() - 1].split(" · ")
+    if markers.len() < 2 { return "" }
+    let engine = markers[1]
+    if engine != "Bloodshot" && engine != "Baku" && engine != "Cycles" { return "" }
+    let title = "$engine $n/$all"
+    if compact { return title }
+    let duration = frame_time_left(markers[0])
+    if duration.is_empty() || duration.len() + title.len() > 22 { return title }
+    "$title · $duration left"
+}
+
+priv fn frame_time_left(header: str) -> str {
+    let words = header.split(" ")
+    if words.len() < 3 || words[words.len() - 1] != "left" { return "" }
+    let time: Option<u64> = try std.num.parse_u64(words[words.len() - 3])
+    let .Some(value) = time else { return "" }
+    let unit = match words[words.len() - 2] {
+        "seconds" | "second" => "s",
+        "minutes" | "minute" => "m",
+        _ => return ""
+    }
+    "$value$unit"
+}
+
+test "the toolbar keeps render progress visible without clipping the engine behind a long shot name" {
+    let step = "Inlet · dawn: Frame of reference: Frame 13 of 96, 20 minutes left · Baku · METAL"
+    assert render_caption(step, false) == "Baku 13/96 · 20m left"
+    assert render_caption(step, true) == "Baku 13/96"
+    assert frames_said(step) == .Some(0.125)
+    assert render_caption("Frame 7 of 12, 1 second left · Bloodshot · Metal", false) == "Bloodshot 7/12 · 1s left"
+    assert render_caption("Frame 1 of 12 · Baku", false) == "Baku 1/12"
+    assert render_caption("Frame 10 of 8 · Baku", false).is_empty()
+    assert render_caption("Baku · Retrying on CPU", false).is_empty()
 }
 
 pub fn start_child(spec: JobSpec) -> std.sys.IoChild needs { std.sys.Env, std.sys.Process } fails { CrimsonError } {
@@ -302,6 +427,7 @@ pub fn read_child(mut j: Job, mut child: std.sys.IoChild) -> Vec<JobEvent> {
     }
     let events = parse_job_lines(mut j, bytes_to_str_lossy(move bytes))
     if exited && !events.any(|e| e.done) {
+        j.clips = .None
         events.push(JobEvent { error: "It stopped before it was finished", done: true })
     }
     events
@@ -317,11 +443,24 @@ priv fn parse_job_lines(mut j: Job, text: str) -> Vec<JobEvent> {
     for line in lines {
         if line.starts_with("@{") {
             let ev = try { std.json.decode<JobEvent>(line[1..line.len()].clone())? } catch { std.json.Bad { .. } => continue }
+            if ev.sample is .Some(sample) {
+                if ev.target == j.now && usable_sample(sample) {
+                    j.sample = .Some(sample.clone())
+                    j.sample_key = direction_hash(sample.jpeg)
+                }
+                continue
+            }
+            if ev.done || ev.shot.is_some() || (!ev.step.is_empty() && j.now != ev.target) {
+                j.sample = .None
+                j.sample_key = ""
+            }
             if !ev.step.is_empty() {
                 j.step = ev.step.clone()
                 j.now = ev.target.clone()
+                j.clips = ev.clips.clone()
                 j.frame = 0
             }
+            if ev.done || ev.shot.is_some() { j.clips = .None }
             events.push(ev)
         } else if line.starts_with("frame=") {
             j.frame = try { std.num.parse_u64(line[6..line.len()].trim())? } catch { std.Malformed { .. } => j.frame, std.Overflow { .. } => j.frame }

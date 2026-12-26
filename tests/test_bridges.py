@@ -482,9 +482,12 @@ class BakuBridgeTest(TempDir):
     def setUp(self):
         super().setUp()
         self.session = f"crimson-test-{uuid.uuid4().hex[:8]}"
+        self.cpu_only = os.environ.get("CRIMSON_TEST_BAKU_CPU") == "1"
         self.addCleanup(self.close)
 
     def ba(self, *args, code=0):
+        if self.cpu_only and args[0] in {"render.frame", "render.sequence"}:
+            args = (*args, "--device", "CPU")
         for _ in range(3):  # Baku refuses about one render in thirty for no reason, and Crimson asks again too.
             run = subprocess.run([BA, "--session", self.session, *args], capture_output=True, text=True, timeout=300)
             if "render base differs" not in run.stdout + run.stderr:
@@ -501,7 +504,7 @@ class BakuBridgeTest(TempDir):
         params = {**LOOK, "image_path": "", **params}
         size, name = (params["width"], params["height"]), f"{template}-{params['width']}"
         self.ba("session.reset", "--width", str(size[0]), "--height", str(size[1]), "--fps", "30", "--samples", "4")
-        params["card"] = self.ba("session.info")["gpu"]["enabled"]
+        params["card"] = not self.cpu_only and self.ba("session.info")["gpu"]["enabled"]
         script = self.write(f"{name}.js", f"const PARAMS = {json.dumps(params)};\n"
                             + (BRIDGES / "baku" / f"{template}.js").read_text())
         png, mp4, blend = (str(self.tmp / f"{name}.{ext}") for ext in ("png", "mp4", "blend"))
@@ -531,6 +534,8 @@ class BakuBridgeTest(TempDir):
         shutil.copyfile(BRIDGES / "baku" / "stage.js", self.tmp / "stage.js")
         params = {**LOOK, "headline": "DEEP", "image_path": self.picture(), "width": 320, "height": 180, "fps": 24, "frames": 24,
                   "samples": 4, "draft": True, "clip": None, "kit": str(BRIDGES / "baku")}
+        if self.cpu_only:
+            params["card"] = False
         worlds = sorted((BRIDGES / "baku" / "worlds").glob("*.js"))
         self.assertGreaterEqual(len(worlds), 6)
         for world in worlds:
@@ -553,6 +558,8 @@ class BakuBridgeTest(TempDir):
                 with self.subTest(look.stem, size=size):
                     params = {**LOOK, "headline": words[0], "subheadline": words[1], "image_path": "", "width": size[0], "height": size[1],
                               "fps": 24, "frames": 96, "samples": 4, "draft": True, "clip": None, "kit": str(BRIDGES / "baku")}
+                    if self.cpu_only:
+                        params["card"] = False
                     name = f"{look.stem}-{size[0]}"
                     script = self.write(f"{name}.js", f"const PARAMS = {json.dumps(params)};\n" + look.read_text())
                     self.ba("session.reset", "--width", str(size[0]), "--height", str(size[1]), "--fps", "24", "--samples", "4")
@@ -582,7 +589,7 @@ class SourceTest(unittest.TestCase):
 
     def test_baku_templates_share_one_rig(self):
         rigs = {p.read_text().split("// ---- shared rig")[1].split("// ---- end shared rig")[0]
-                for p in (BRIDGES / "baku").glob("*.js") if p.name != "stage.js"}
+                for p in (BRIDGES / "baku").glob("*.js") if p.name not in {"stage.js", "scene_spec.js", "surfaces.js", "finish.js", "directed.js"}}
         self.assertEqual(len(rigs), 1)
 
 

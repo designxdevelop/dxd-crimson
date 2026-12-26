@@ -1,0 +1,119 @@
+namespace dxd_crimson
+
+/// A model reading the next section needs the last pose in every set, even
+/// when a cutaway ended the previous section. Send those poses as changes
+/// relative to the geometry already in the prompt. This is a description
+/// for the writer only. Rendering still uses the complete validated scene.
+priv fn changed_entities(base: std.json.Value, view: std.json.Value) -> std.json.Value {
+    let .List { items: old } = base else { return view.clone() }
+    let .List { items } = view else { return view.clone() }
+    let original = Map.new<str, u64>()
+    let remaining = Set.new<str>()
+    let changes: Vec<std.json.Value> = []
+    for i in 0..old.len() {
+        let id = json_text(old[i], "id")
+        original.insert(id.clone(), i)
+        let _ = remaining.insert(id)
+    }
+    for i in 0..items.len() {
+        let id = json_text(items[i], "id")
+        if original.lookup(id) is .Some(at) {
+            let _ = remaining.remove(id)
+            if old[at] == items[i] { continue }
+            let patch = changed_fields(old[at], items[i], false)
+            set_json(mut patch, "id", .Str { value: id })
+            changes.push(move patch)
+        } else { changes.push(items[i].clone()) }
+    }
+    for i in 0..old.len() {
+        let id = json_text(old[i], "id")
+        if remaining.contains(id) {
+            changes.push(std.json.Value.parse("{\"id\":${std.json.encode(id)},\"remove\":true}") ?? .Null)
+        }
+    }
+    .List { items: changes.items }
+}
+
+priv fn changed_fields(base: std.json.Value, view: std.json.Value, root: bool) -> std.json.Value {
+    let .Object { keys: prev, .. } = base else { return view.clone() }
+    let .Object { keys, values } = view else { return view.clone() }
+    let names: Vec<str> = []
+    let data: Vec<std.json.Value> = []
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if base.get_view(key) is .Some(old) {
+            if old == values[i] { continue }
+            data.push(if root && entity_list(key) { changed_entities(old, values[i]) }
+                else { changed_fields(old, values[i], false) })
+        } else { data.push(values[i].clone()) }
+        names.push(key.clone())
+    }
+    for i in 0..prev.len() {
+        if view.get_view(prev[i]).is_none() { names.push(prev[i].clone()); data.push(.Null) }
+    }
+    .Object { keys: names.items, values: data.items }
+}
+
+/// Patches from earlier visits can introduce new objects. Carry their
+/// definitions forward for the planner AND for per-section validation.
+priv fn set_handoff(p: Project) -> str fails { CrimsonError } {
+    if p.worlds.is_empty() || p.shots.is_empty() { return "" }
+    let last = Map.new<str, std.json.Value>()
+    let clocks = Map.new<str, u64>()
+    for s in p.shots {
+        if !is_directed(s) || s.world.is_empty() || continues_take(p, s) { continue }
+        let view = next_view(p, s, last)?
+        last.insert(s.world.clone(), cut_pose(p, s, move view)?)
+        let ms = if s.reset_world { 0u64 } else if s.world_pose is .Some(pose) { pose.elapsed_ms } else { clocks.lookup(s.world) ?? 0u64 }
+        clocks.insert(s.world.clone(), ms + set_time_at_cut(p, s))
+    }
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for set in p.worlds {
+        let .Some(view) = last.get_view(set.id) else { continue }
+        w.begin_object()
+        w.field_str("world", set.id)
+        w.field("elapsed_ms", clocks.lookup(set.id) ?? 0u64)
+        w.field("changes", changed_fields(set.scene, view, true))
+        w.end_object()
+    }
+    w.end_array()
+    let info = w.finish()
+    if info == "[]" { "" } else { "\nContinuity at this cut, per world. Apply changes to the original set to read its current state. The renderer inherits this automatically. Do not replay these changes or restart its clock.\n$info\n" }
+}
+
+/// Follow approved alternatives through the previous section, counting
+/// protected cutaways too. Do not turn them on in the actual edit.
+priv fn preview_handoff(p: Project, out: BoardPreview, next: str) -> str fails { CrimsonError } {
+    let .Some(stop) = find_shot_index(p, next) else { return "" }
+    let edit = p.clone()
+    edit.shots = p.shots.slice(0, stop)
+    edit.worlds.append_cloned(out.worlds)
+    for idea in out.shots {
+        if idea.renderer.is_empty() { continue }
+        let .Some(at) = find_shot_index(edit, idea.id) else { continue }
+        let source = edit.shots[at].clone()
+        source.world_pose = .None
+        let revised = local_setup(source, idea)?
+        replace_shot_at(mut edit.shots, at, move revised)
+    }
+    set_handoff(edit)?
+}
+
+priv fn check_proposed_edit(repo: str, p: Project, out: BoardPreview)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let reviewed = apply_board(p, out, [])?
+    preflight_setup_change(repo, p, reviewed)?
+}
+
+/// A request to remove a prop may be valid for this camera while another
+/// shot still needs the prop. Offer a visibly isolated edit if that is the
+/// only valid interpretation. Never send a second model request.
+priv fn review_continuity(repo: str, p: Project, mut out: BoardPreview)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let .Err(error) = (try check_proposed_edit(repo, p, out)) else { return }
+    if out.target.is_empty() || out.only_here { fail error }
+    out.only_here = true
+    if (try check_proposed_edit(repo, p, out)).is_err() { fail error }
+    out.log.push(" Keep later shots unchanged is on because another shot still needs the original setup.")
+}

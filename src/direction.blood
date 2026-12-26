@@ -1,0 +1,375 @@
+namespace dxd_crimson
+
+/// A proposal is intentionally separate from a Project. A delayed answer never
+/// commits a plan, creates media or replaces a cut the editor has since changed.
+@derive(std.Json, std.Eq)
+pub struct BoardPreview {
+    pub source: str,
+    pub bible: str,
+    pub shots: Vec<ShotTreatment> = [],
+    pub worlds: Vec<SceneWorld> = [],
+    pub log: str = "",
+    pub target: str = "",
+    /// A review decision, never supplied by the writing model.
+    pub only_here: bool = false,
+    /// One review only. Independent shots and custom files remain protected.
+    pub include_manual: bool = false,
+}
+
+@derive(std.Json)
+pub struct DirectionReq {
+    pub updated_at_ms: u64 = 0,
+    pub creative_direction: Option<str> = .None,
+    pub creative_bible: Option<str> = .None,
+    pub prefer_local_3d: Option<bool> = .None,
+    pub render_3d: Option<RenderProfile> = .None,
+    pub worlds: Option<Vec<SceneWorld>> = .None,
+    pub include_references: bool = false,
+    pub include_frames: bool = false,
+    pub include_manual: bool = false,
+    pub shot_id: str = "",
+    pub instruction: str = "",
+    pub proposal: Option<BoardPreview> = .None,
+    pub skip: Vec<str> = [],
+}
+
+pub fn production_notes(p: Project) -> str {
+    let out = ""
+    if !p.creative_direction.trim().is_empty() { out.push("\nOriginal creative direction (authoritative):\n${p.creative_direction}\n") }
+    if !p.creative_bible.trim().is_empty() { out.push("\nProduction bible (preserve continuity unless the shot says otherwise):\n${p.creative_bible}\n") }
+    out
+}
+
+/// Editorial notes are never written back into the original prompt. A blank
+/// direction leaves old projects' exact prompts and media fingerprints alone.
+pub fn shot_notes(p: Project, s: Shot) -> str {
+    let out = if s.independent { "" } else { production_notes(p) }
+    if !s.treatment.trim().is_empty() { out.push("\nShot direction:\n${s.treatment}\n") }
+    if !s.direction.trim().is_empty() { out.push("\nExplicit shot exception (takes precedence):\n${s.direction}\n") }
+    out
+}
+
+pub fn direction_hash(text: str) -> str { "${std.hash.xxh64(std.bytes.of_str(text), 0u64)}" }
+
+/// A fresh treatment describes the next generation. It must not cause a
+/// second purchase of an accepted image, film or world on the next export.
+pub fn notes_stamp(p: Project, s: Shot) -> str {
+    let text = shot_notes(p, s)
+    if text.is_empty() { "" } else { direction_hash(text) }
+}
+
+pub fn waiting_notes(p: Project, s: Shot) -> bool {
+    if s.video_path.is_empty() || (s.kind != "gemini_image" && s.kind != "gemini_veo" && !(is_world(s) && has_still(p, s))) { return false }
+    s.media_direction != notes_stamp(p, s)
+}
+
+/// Project documents store paths relative to their own media directories.
+pub fn output_blend(path: str) -> bool {
+    let file = slashes(path)
+    file.starts_with("renders/") || file.contains("/renders/")
+}
+
+priv fn chosen_art(s: Shot) -> str {
+    if s.kind == "gemini_image" && !s.image_key.is_empty() { return "" }
+    if s.kind == "gemini_veo" { return picked_frame(s) }
+    s.image_path.clone()
+}
+
+priv fn chosen_cast(p: Project) -> str {
+    let roster = p.cast.clone()
+    for i in 0..roster.len() {
+        if !own_picture(roster[i]) { roster[i].picture = "" }
+        roster[i].key = ""
+    }
+    std.json.encode(roster)
+}
+
+/// Save timestamps alone are not edit identifiers. Include the paper edit,
+/// actual input choices and current scenes, but ignore background job status.
+pub fn board_source(p: Project) -> str {
+    let notes: Vec<str> = [p.id.clone(), p.brief.clone(), p.style.clone(), p.creative_direction.clone(), p.creative_bible.clone(),
+        p.story_direction.clone(), p.site_use.clone(), p.story_source.clone(),
+        std.json.encode(p.format), std.json.encode(p.brand), std.json.encode(p.provider), chosen_cast(p), std.json.encode(p.worlds)]
+    if !p.surfaces.is_empty() { notes.push(std.json.encode(p.surfaces)) }
+    if !p.props.is_empty() { notes.push(std.json.encode(p.props)) }
+    if !p.panoramas.is_empty() { notes.push(std.json.encode(p.panoramas)) }
+    for s in p.shots {
+        let clip: Vec<str> = [s.id.clone(), s.name.clone(), s.prompt.clone(), s.direction.clone(), s.dialogue.clone(),
+            s.headline.clone(), s.subheadline.clone(), s.transition.clone(), s.camera_motion.clone(), std.json.encode(s.cast),
+            chosen_art(s), s.after.clone(), own_scene(s), if output_blend(s.blend_path) { "" } else { s.blend_path.clone() }, s.render_override.clone(), s.setup_key.clone(), s.standby_key.clone(),
+            "${s.duration_ms}|${s.trim_in_ms}|${s.independent}|${s.transition_ms}|${s.scene_take}|${s.scene_span_ms}", direction_hash(std.json.encode(s.world_pose)), setup_fingerprint(s)]
+        // A retime or a custom source rate changes the pose at a cut.
+        if retimed(s.motion) {
+            clip.push(std.json.encode(s.motion))
+            clip.push("${s.motion_offset_ms}|${s.motion_span_ms}")
+        }
+        if timeline_scene(s) && (s.scene_span_ms > 0 || retimed(s.motion) || pose_rate(p) != p.format.fps) { clip.push("${pose_rate(p)}") }
+        notes.push(std.json.encode(clip))
+    }
+    direction_hash(std.json.encode(notes))
+}
+
+/// Compare editable output fields only. Changing a prompt or exception is a
+/// reason to ask for a new treatment, never a reason to erase the new words.
+pub fn setup_fingerprint(s: Shot) -> str {
+    let parts: Vec<str> = [s.kind.clone(), s.template.clone(), s.treatment.clone(), s.world.clone(),
+        "${s.reset_world}", scene_text(s.scene), std.json.encode(s.bloodshot)]
+    direction_hash(std.json.encode(parts))
+}
+
+pub fn custom_source(s: Shot) -> bool {
+    (!s.blend_path.is_empty() && !output_blend(s.blend_path)) ||
+        (!s.script_path.is_empty() && (!is_world(s) || !own_scene(s).is_empty()))
+}
+
+pub fn protected_setup(s: Shot) -> bool {
+    if s.independent || custom_source(s) { return true }
+    if !s.setup_key.is_empty() { return s.setup_key != setup_fingerprint(s) }
+    is_directed(s) || !s.treatment.trim().is_empty() || (s.kind == "bloodshot_3d" && s.bloodshot.is_some())
+}
+
+pub fn direction_input(p: Project, req: DirectionReq) -> Project fails { CrimsonError } {
+    if req.updated_at_ms != 0 && req.updated_at_ms != p.updated_at_ms {
+        fail crimson_err("stale_direction", "The project changed. Reopen the storyboard to review the latest edit.")
+    }
+    let result = p.clone()
+    result.creative_direction = req.creative_direction.clone() ?? p.creative_direction.clone()
+    result.creative_bible = req.creative_bible.clone() ?? p.creative_bible.clone()
+    result.prefer_local_3d = req.prefer_local_3d ?? p.prefer_local_3d
+    result.render_3d = req.render_3d.clone() ?? p.render_3d.clone()
+    if req.worlds is .Some(sets) { result.worlds = sets.clone() }
+    check_direction_data(result)?
+    result
+}
+
+/// Keep authored material, captions, cast, timing, takes and transitions. A
+/// model can suggest only a typed local setup, never a path, program or provider.
+priv fn local_setup(s: Shot, idea: ShotTreatment) -> Shot fails { CrimsonError } {
+    let next = s.clone()
+    if !scene_renderer(idea.renderer) { fail scene_error("‘${s.name}’ needs a local renderer.") }
+    if custom_source(s) || s.kind == "media" || s.kind == "website" || s.kind == "title_card" {
+        fail scene_error("Keep the original media, title, website or custom file on ‘${s.name}’.")
+    }
+    if s.render_override == "keep" && s.kind != idea.renderer {
+        fail scene_error("‘${s.name}’ is set to keep its current method.")
+    }
+    if !s.dialogue.trim().is_empty() || s.transition == "flow" {
+        fail scene_error("‘${s.name}’ needs synced dialogue or a Flow join. Keep that method or edit the shot first.")
+    }
+    next.kind = idea.renderer.clone()
+    next.template = idea.template.clone()
+    if next.kind != s.kind || s.world != idea.world { next.scene_take = ""; next.scene_span_ms = 0 }
+    if s.world != idea.world || idea.reset_world { next.world_pose = .None }
+    next.world = idea.world.clone()
+    next.reset_world = idea.reset_world
+    next.scene = idea.scene.clone()
+    next.standby = .None
+    next.bloodshot = .None
+    next.script_path = ""
+    next.local_issue = ""
+    if next.kind == "bloodshot_3d" {
+        if !next.scene.is_null() || !next.world.is_empty() || next.reset_world { fail scene_error("Give Bloodshot a studio design instead of a shared set.") }
+        next.bloodshot = .Some(studio_settings(idea.bloodshot)?)
+        check_bloodshot(next)?
+    } else {
+        if !idea.bloodshot.is_null() || !is_directed(next) || next.template != "directed" {
+            fail scene_error("‘${s.name}’ needs a directed scene or a shared set for ${next.kind}.")
+        }
+        if !next.scene.is_null() { check_scene_data(next.scene)? }
+    }
+    next.setup_key = setup_fingerprint(next)
+    next
+}
+
+priv fn set_treatment(mut p: Project, ix: u64, idea: ShotTreatment, targeted: bool, manual: bool) fails { CrimsonError } {
+    let s = p.shots[ix].clone()
+    let was_manual = protected_setup(s)
+    if custom_source(s) || (!targeted && (s.independent || (was_manual && !manual))) { return }
+    if idea.treatment.trim().is_empty() || idea.treatment.len() > 12_000 || idea.limitation.len() > 4_000 {
+        fail crimson_err("bad_direction", "‘${s.name}’ needs a concise, nonempty shot direction.")
+    }
+    keep_shown(mut s, false)
+    if !targeted && !idea.preserve_pose && !idea.renderer.is_empty() { s.world_pose = .None }
+    s.treatment = idea.treatment.trim()
+    s.local_issue = idea.limitation.trim()
+    s.standby = .None
+    s.standby_key = ""
+    if !idea.renderer.is_empty() {
+        if !idea.limitation.trim().is_empty() { fail scene_error("Choose a working local scene or explain its limitation for ‘${s.name}’.") }
+        let next = local_setup(s, idea)?
+        if wants_local(p, s) || scene_renderer(s.kind) {
+            if next.kind != s.kind && !s.video_path.is_empty() { next.status = "draft" }
+            s = move next
+        } else {
+            s.standby = .Some(ShotTreatment { manual: targeted || was_manual || idea.manual, ..idea.clone() })
+            s.standby_key = standby_source(p, s)
+        }
+    } else {
+        if !idea.world.is_empty() || !idea.scene.is_null() || !idea.bloodshot.is_null() || !idea.template.is_empty() || idea.reset_world {
+            fail scene_error("‘${s.name}’ has renderer instructions without a renderer.")
+        }
+        if (s.kind == "gemini_image" || s.kind == "gemini_veo" || (is_world(s) && still_due(p, s))) && s.local_issue.is_empty() && s.render_override != "keep" {
+            s.local_issue = "No compatible local setup was supplied for this shot."
+        }
+    }
+    // A reviewer’s own words and adjustments have the same protection as
+    // hand edits in the inspector. A targeted lens fix retains that choice.
+    s.setup_key = if targeted || idea.manual || was_manual { "" } else { setup_fingerprint(s) }
+    replace_shot_at(mut p.shots, ix, move s)
+}
+
+priv fn standby_source(p: Project, s: Shot) -> str {
+    let input: Vec<str> = [setup_fingerprint(s), shot_notes(p, s), s.prompt.clone(), s.headline.clone(), s.subheadline.clone(), s.dialogue.clone(),
+        chosen_art(s), s.after.clone(), std.json.encode(s.cast), chosen_cast(p), std.json.encode(p.brand), p.style.clone()]
+    direction_hash(std.json.encode(input))
+}
+
+/// The option can be turned on after a director pass. An old suggestion must
+/// never displace a hand-edited setup or an independently directed shot.
+pub fn activate_local(mut p: Project) fails { CrimsonError } {
+    activate_setups(mut p, "")?
+}
+
+/// A one-shot conversion must leave unrelated pending proposals alone.
+priv fn activate_setups(mut p: Project, only: str) fails { CrimsonError } {
+    if !p.shots.any(|item| item.standby.is_some() && wants_local(p, item) && (only.is_empty() || only == item.id)) { return }
+    let before = p.clone()
+    for i in 0..p.shots.len() {
+        if !only.is_empty() && p.shots[i].id != only { continue }
+        let s = p.shots[i].clone()
+        if !wants_local(p, s) || custom_source(s) { continue }
+        let .Some(idea) = s.standby.clone() else { continue }
+        if (s.independent || protected_setup(s)) && !idea.manual {
+            p.shots[i].local_issue = "The local setup predates a protected change. Use Cinemify this shot to approve a new setup."
+            continue
+        }
+        if idea.id != s.id { fail scene_error("The local setup belongs to a different shot.") }
+        if s.standby_key != standby_source(p, s) {
+            p.shots[i].local_issue = "The saved local scene predates the latest shot or direction edits. Review this shot again."
+            continue
+        }
+        let next = local_setup(s, idea)?
+        if idea.world_pose.is_some() { next.world_pose = idea.world_pose.clone() }
+        next.standby_key = ""
+        if idea.manual { next.setup_key = "" }
+        keep_shown(mut s, false)
+        next.takes = s.takes.clone()
+        next.status = "draft"
+        replace_shot_at(mut p.shots, i, move next)
+    }
+    preserve_untouched_poses(before, mut p, [], "", false)
+    preserve_joins(before, p)?
+}
+
+priv fn validate_board_setup(p: Project) fails { CrimsonError } {
+    check_direction_data(p)?
+    let last = Map.new<str, std.json.Value>()
+    for i in 0..p.shots.len() {
+        let s = p.shots[i]
+        if is_directed(s) {
+            let scene = next_view(p, s, last)?
+            check_view(scene, s)?
+            let state = if s.world.is_empty() || continues_take(p, s) { end_scene(move scene)? } else { cut_pose(p, s, move scene)? }
+            if !s.world.is_empty() && !continues_take(p, s) { last.insert(s.world.clone(), state) }
+        }
+
+    }
+}
+
+// A dormant join may already be hidden after a reorder or deletion.
+// A direction pass must never make a working join inoperable.
+priv fn preserve_joins(before: Project, after: Project) fails { CrimsonError } {
+    for s in after.shots {
+        if s.transition != "through" && s.transition != "flow" { continue }
+        if can_enter(clip_before(after, s), s, s.transition) { continue }
+        if find_shot_index(before, s.id) is .Some(ix) {
+            let old = before.shots[ix]
+            if old.transition == s.transition && !can_enter(clip_before(before, old), old, old.transition) { continue }
+        }
+        fail scene_error("The proposed setup would break the ${s.transition} join on ‘${s.name}’. Keep this shot's method.")
+    }
+}
+
+/// All validation happens on a copy. A failure, stale preview or cancellation
+/// cannot leave half a board applied or update a shared set under a locked shot.
+pub fn apply_board(p: Project, preview: BoardPreview, skip: Vec<str>) -> Project fails { CrimsonError } {
+    if preview.source != proposal_source(p, preview.include_manual) { fail crimson_err("stale_direction", "The storyboard changed. Run Cinemify Storyboard again to include those edits.") }
+    let target = preview.target
+    let single = !target.is_empty()
+    if single && preview.include_manual { fail scene_error("Hand edits can only be included on a board-wide proposal.") }
+    if preview.only_here && !single { fail scene_error("Choose a single shot to keep later angles unchanged.") }
+    if preview.bible.trim().is_empty() && !single { fail crimson_err("bad_direction", "The creative bible is empty. Add your direction before applying it.") }
+    let excluded = Set.new<str>()
+    for id in skip {
+        if !preview.shots.any(|idea| idea.id == id) || !excluded.insert(id.clone()) {
+            fail crimson_err("bad_shot", "Choose each skipped shot once from this proposal. Check ‘$id’.")
+        }
+    }
+    let out = p.clone()
+    if !single { out.creative_bible = preview.bible.trim() }
+    let names = Set.new<str>()
+    for w in preview.worlds {
+        if !names.insert(w.id.clone()) { fail scene_error("A proposed set repeats ‘${w.id}’.") }
+        if out.worlds.find_index(|old| old.id == w.id) is .Some(at) {
+            if w != out.worlds[at] { fail scene_error("‘${w.id}’ is already in use. Give the revised set a new ID to preserve existing shots.") }
+            continue
+        }
+        if preview.shots.any(|item| item.world == w.id && !skip.contains(item.id)) { out.worlds.push(w.clone()) }
+    }
+    let seen = Set.new<str>()
+    for idea in preview.shots {
+        let .Some(ix) = find_shot_index(p, idea.id) else { fail crimson_err("bad_shot", "That proposal names an unknown shot ‘${idea.id}’.") }
+        if idea.world_pose.is_some() { fail scene_error("Only an edit can snapshot a shared set.") }
+        if !seen.insert(idea.id.clone()) || (single && idea.id != target) { fail crimson_err("bad_shot", "The proposal repeats a shot or changes another clip.") }
+        if !skip.contains(idea.id) { set_treatment(mut out, ix, idea, single, preview.include_manual)? }
+    }
+    for s in p.shots {
+        if (if single { s.id == target } else { board_editable(s, preview.include_manual) }) && !seen.contains(s.id) {
+            fail crimson_err("bad_direction", "The model left out ‘${s.name}’. Nothing was changed.")
+        }
+    }
+    if single && !seen.contains(target) { fail crimson_err("bad_shot", "No direction for the selected shot was returned.") }
+    // The reviewer may enable local rendering in the same action as
+    // applying the proposal. Skipped shots can still have approved setups.
+    for id in skip {
+        if find_shot_index(p, id) is .Some(ix) {
+            let prior = p.shots[ix]
+            if prior.standby.is_some() && prior.standby_key == standby_source(p, prior) {
+                out.shots[ix].standby_key = standby_source(out, prior)
+            }
+        }
+    }
+    if preview.only_here && find_shot_index(p, target) is .Some(ix) { isolate_visit(p, mut out, ix) }
+    activate_local(mut out)?
+    preserve_untouched_poses(p, mut out, skip, target, preview.include_manual)
+    validate_setup_change(p, out)?
+    // Standby scenes must also be usable when the board is switched to local.
+    if out.shots.any(|s| s.standby.is_some()) {
+        let local = out.clone()
+        local.prefer_local_3d = true
+        activate_local(mut local)?
+        validate_setup_change(with_standby(p)?, local)?
+    }
+    out
+}
+
+pub fn save_direction(root: str, p: Project, req: DirectionReq) -> Project needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let next = direction_input(p, req)?
+    if req.proposal is .Some(preview) { next = apply_board(next, preview, req.skip)? }
+    else if !req.skip.is_empty() { fail crimson_err("bad_shot", "Choose shots to skip when applying a proposal.") }
+    else { activate_local(mut next)? }
+    if req.proposal.is_some() || req.worlds.is_some() || (!p.prefer_local_3d && next.prefer_local_3d) {
+        preflight_setup_change(resolve_repo_root(), p, next)?
+    } else { validate_setup_change(p, next)? }
+    save_project(root, move next)?
+}
+
+/// A duplicate owns its deferred local setup. The world ID is intentionally
+/// unchanged so it can still refer to the same architecture and actors.
+pub fn change_shot_id(mut shot: Shot, id: str) {
+    shot.id = id.clone()
+    if std.mem.take(mut shot.standby) is .Some(setup) {
+        setup.id = id.clone()
+        shot.standby = .Some(move setup)
+    }
+}

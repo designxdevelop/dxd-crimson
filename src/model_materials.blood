@@ -1,0 +1,110 @@
+namespace dxd_crimson
+
+// Finish names on an imported model are display labels, never keys. Two
+// panels called "Paint" may still use different material indices in a GLB.
+// Keep the candidate's scene ID distinct even if other materials exist.
+priv fn new_finish_id(mut used: Set<str>, model: str, index: u64, part: u64) -> str {
+    let base = if model.len() <= 40 { "$model-finish-$part" } else { "prop-$index-finish-$part" }
+    let result = base.clone()
+    let n = 1u64
+    while !used.insert(result.clone()) {
+        n += 1
+        result = "$base-$n"
+    }
+    result
+}
+
+priv fn imported_entries(p: Project, scene: std.json.Value, mut entries: Vec<MaterialControls>) {
+    if p.props.is_empty() { return }
+    let .Some(group) = scene.get_view("objects") else { return }
+    let .List { items } = group else { return }
+    let used = Set.new<str>()
+    let authored = Map.new<str, u64>()
+    for i in 0..entries.len() { authored.insert(entries[i].id.clone(), i) }
+    if scene.get_view("materials") is .Some(ms) && ms is .List { items: mats } {
+        for i in 0..mats.len() { let _ = used.insert(json_text(mats[i], "id")) }
+    }
+    for i in 0..items.len() {
+        let obj = items[i]
+        if json_text(obj, "type") != "model" { continue }
+        let asset = json_text(obj, "asset")
+        let .Some(ix) = p.props.find_index(|a| a.id == asset) else { continue }
+        let model = json_text(obj, "id")
+        if obj.get_view("material").is_some() {
+            if authored.lookup(json_text(obj, "material")) is .Some(at) && entries[at].usage == model {
+                entries[at].part_name = asset.clone()
+            }
+            continue
+        }
+        let assigned = Map.new<u64, str>()
+        if obj.get_view("finishes") is .Some(rows) && rows is .List { items: list } {
+            for j in 0..list.len() {
+                if scene_field(list[j], "slot").as_u64() is .Some(n) { assigned.insert(n, json_text(list[j], "material")) }
+            }
+        }
+        if p.props[ix].slots.is_empty() && assigned.len() == 0 {
+            entries.push(MaterialControls { id: new_finish_id(mut used, model, i, 0), model: model.clone(),
+                imported: "Entire model", usage: model.clone(), roughness: "0.5" })
+        }
+        for part in p.props[ix].slots {
+            let name = if part.name == "Material ${part.slot + 1}" { asset.clone() } else { part.name.clone() }
+            let usage = "$model · slot ${part.slot}"
+            if assigned.lookup(part.slot) is .Some(id) {
+                // Keep the imported part recognisable after a change. A
+                // material shared by multiple parts keeps its authored ID.
+                if authored.lookup(id) is .Some(at) && entries[at].usage == usage { entries[at].part_name = name.clone() }
+                continue
+            }
+            entries.push(MaterialControls { id: new_finish_id(mut used, model, i, part.slot), model: model.clone(),
+                imported: name, usage, slot: .Some(part.slot), roughness: "0.5" })
+        }
+    }
+}
+
+// Derive every target from the current local document. Visiting a part, or
+// merely opening and saving the inspector, must preserve the original maps.
+// Each edited model gets one patch with both previous and new bindings.
+priv fn assign_imported_finishes(p: Project, shot: Shot, scene: std.json.Value, before: MaterialEdit, edit: MaterialEdit,
+    first: u64, mut materials: Vec<std.json.Value>) -> Vec<std.json.Value> fails { CrimsonError } {
+    if first >= before.entries.len() { return [] }
+    let .List { items } = scene_field(scene, "objects") else { fail scene_error("No imported objects in this shot.") }
+    let result: Vec<std.json.Value> = []
+    let index = first
+    for i in 0..items.len() {
+        if index >= before.entries.len() { break }
+        let owner = json_text(items[i], "id")
+        if before.entries[index].model != owner { continue }
+        let finishes: Vec<std.json.Value> = []
+        if items[i].get_view("finishes") is .Some(f) && f is .List { items: rows } {
+            for j in 0..rows.len() { finishes.push(rows[j].clone()) }
+        }
+        let initial = finishes.len()
+        let all = ""
+        while index < before.entries.len() && before.entries[index].model == owner {
+            let original = before.entries[index]
+            let item = edit.entries[index]
+            index += 1
+            if item.id != original.id || item.model != original.model || item.slot != original.slot {
+                fail scene_error("Reopen Materials to choose a part of this model.")
+            }
+            if item == original { continue }
+            let patch = material_change(p, shot, .Null, original, item)?
+            if patch.len() <= 1 { continue }
+            materials.push(move patch)
+            if original.slot is .Some(n) {
+                let binding = std.json.Value.Null
+                set_json(mut binding, "slot", std.json.Value.from_u64(n))
+                set_json(mut binding, "material", .Str { value: original.id.clone() })
+                finishes.push(move binding)
+            } else { all = original.id.clone() }
+        }
+        if initial == finishes.len() && all.is_empty() { continue }
+        let delta = std.json.Value.Null
+        set_json(mut delta, "id", .Str { value: owner })
+        if all.is_empty() { set_json(mut delta, "finishes", json_list(finishes)) }
+        else { set_json(mut delta, "material", .Str { value: all }) }
+        result.push(move delta)
+    }
+    if index != before.entries.len() { fail scene_error("Reopen Materials to refresh the imported parts.") }
+    result
+}

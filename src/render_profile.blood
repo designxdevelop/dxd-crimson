@@ -1,0 +1,308 @@
+namespace dxd_crimson
+
+/// Zero means automatic for each numeric override. "auto" preserves the render
+/// sizes, samples and frame rates of projects created before scene direction.
+@derive(std.Json, std.Eq)
+pub struct RenderProfile {
+    pub quality: str = "auto",
+    pub samples: u64 = 0,
+    pub long_edge: u64 = 0,
+    pub fps: u64 = 0,
+    pub review: u64 = 0,
+}
+
+pub fn check_render_profile(r: RenderProfile) fails { CrimsonError } {
+    if !["auto", "draft", "preview", "final", "custom"].any(|q| q == r.quality) {
+        fail crimson_err("bad_quality", "Choose Auto, Draft, Preview, Final or Custom for local 3D.")
+    }
+    if r.samples > 1024 || r.fps > 120 || r.long_edge > 8192 || (r.long_edge > 0 && r.long_edge < 64) {
+        fail crimson_err("bad_quality", "Use up to 1024 samples, 64–8192 pixels on the long edge and 1–120 fps. Zero uses the automatic value.")
+    }
+    if r.review > 2 { fail crimson_err("bad_review", "Choose Off, Inspect or Refine for local checks.") }
+}
+
+pub fn directed_quality(p: Project, preview: bool) -> str {
+    let mode = p.render_3d.quality
+    if preview && mode != "draft" && mode != "preview" { return "draft" }
+    if mode == "auto" { "final" } else { mode.clone() }
+}
+
+/// Keep the user's own studio sample count. A writer can request a high
+/// finish budget without making every first export pay for that whole pass.
+pub fn auto_studio_limit(s: Shot) -> bool {
+    if s.kind != "bloodshot_3d" || s.setup_key.is_empty() { return false }
+    let .Some(cfg) = s.bloodshot else { return false }
+    cfg.samples > 24 && cfg.design.is_some() && s.setup_key == setup_fingerprint(s)
+}
+
+pub fn shot_quality(p: Project, s: Shot, preview: bool) -> str {
+    if !preview && p.render_3d.quality == "auto" &&
+        ((s.kind == "baku_3d" && is_directed(s)) || auto_studio_limit(s)) { return "auto" }
+    directed_quality(p, preview)
+}
+
+pub fn rough_cut(p: Project, preview: bool) -> bool {
+    preview || p.render_3d.quality == "draft" || p.render_3d.quality == "preview"
+}
+
+/// Never change the aspect ratio to hit a fixed preview rectangle. Round down
+/// to whole pairs of pixels for encoders that use 4:2:0 chroma.
+priv fn scaled_frame(w: u64, h: u64, edge: u64) -> (u64, u64) {
+    let longest = std.num.max(w, h)
+    let at = if edge == 0 { longest } else { std.num.min(longest, edge) }
+    (std.num.max(2u64, w * at / longest / 2 * 2), std.num.max(2u64, h * at / longest / 2 * 2))
+}
+
+priv fn motion_preview(p: Project, s: Shot) -> bool {
+    let mode = p.render_3d.quality
+    (mode == "auto" || mode == "final" || mode == "custom") && wants_local(p, s)
+}
+
+pub fn directed_size(p: Project, s: Shot, preview: bool) -> (u64, u64, u64, u64) {
+    let profile = p.render_3d
+    let metal = s.kind == "bloodshot_3d"
+    let studio = (s.bloodshot ?? BloodshotSettings {}).samples
+    let (w, h, fps) = (if p.format.width == 0 { 1920u64 } else { p.format.width },
+        if p.format.height == 0 { 1080u64 } else { p.format.height }, if p.format.fps == 0 { 30u64 } else { p.format.fps })
+    // Changing export quality must not turn a moving local preview into a
+    // low-cadence draft. Explicit Draft and Preview still set their own rate.
+    if preview && motion_preview(p, s) {
+        let (x, y) = scaled_frame(w, h, 640)
+        return (x, y, std.num.min(fps, 24u64), if metal { std.num.min(studio, 6u64) } else { 5u64 })
+    }
+    if profile.quality == "auto" && !is_directed(s) {
+        let (a, b, rate, n) = render_size(p.format, s, preview)
+        if metal {
+            let n = if preview { std.num.min(studio, 2u64) } else if auto_studio_limit(s) { 24 } else { studio }
+            return (a, b, rate, n)
+        }
+        if s.kind == "blender_3d" { return (a, b, rate, if preview { 8 } else { 24 }) }
+        return (a, b, rate, n)
+    }
+    let mode = shot_quality(p, s, preview)
+    let (edge, rate, n): (u64, u64, u64) = if mode == "draft" {
+        (640, std.num.min(fps, 8u64), if metal { std.num.min(studio, 2u64) } else { 4 })
+    } else if mode == "preview" {
+        (1280, std.num.min(fps, 24u64), if metal { std.num.min(studio, 8u64) } else { 16 })
+    } else if mode == "auto" {
+        // Keep every frame and the full-resolution mesh. Adaptive sampling
+        // can stop earlier on the parts of the picture that have converged.
+        (0, fps, 48)
+    } else if mode == "custom" {
+        (profile.long_edge, if profile.fps == 0 { fps } else { profile.fps },
+            if profile.samples == 0 { if metal { studio } else { 64 } } else { profile.samples })
+    } else {
+        (0, fps, if metal { studio } else { 96 })
+    }
+    let (a, b) = scaled_frame(w, h, edge)
+    (a, b, rate, if metal { std.num.min(n, 64u64) } else { n })
+}
+
+/// Local rendering is an explicit boundary, including the older world script
+/// authoring call. A reusable scene or a supplied file costs no model request.
+pub fn wants_local(p: Project, s: Shot) -> bool {
+    s.render_override == "local" || (p.prefer_local_3d && s.render_override != "keep")
+}
+
+pub fn check_local_route(p: Project, s: Shot) fails { CrimsonError } {
+    check_route(p, s, false)?
+}
+
+priv fn check_route(p: Project, s: Shot, verified_scene: bool) fails { CrimsonError } {
+    check_render_profile(p.render_3d)?
+    if s.template == "directed" && !is_directed(s) {
+        fail crimson_err("bad_scene", "“${s.name}” needs an editable scene. Use Cinemify Storyboard or attach scene data.")
+    }
+    if is_directed(s) && !verified_scene { let _ = resolve_scene(p, s)? }
+    if flows_from(p, s) is .Some(previous) && is_directed(previous) && rough_cut(p, false) {
+        fail crimson_err("draft_frame", "‘${s.name}’ needs the final frame of ‘${previous.name}’. Choose Final quality before making this Flow shot.")
+    }
+    if !wants_local(p, s) { return }
+    let cloud = s.kind == "gemini_veo" || s.kind == "gemini_image"
+    if cloud || (is_world(s) && has_still(p, s) && still_due(p, s)) {
+        let why = if !s.local_issue.is_empty() { s.local_issue.clone() } else if cloud {
+            "This shot uses a generated picture or film."
+        } else { "This world needs a scene before it can render locally." }
+        fail crimson_err("local_3d_required", "“${s.name}” · $why Run Cinemify Storyboard for a local setup or explicitly choose Keep current method for this shot. No provider was called.")
+    }
+}
+
+// Render order can differ from edit order (e.g. a Through join). Both
+// routing and preflight walk a set only up to its last requested visit.
+priv struct SetupScope { wanted: Set<str>, through: Map<str, u64> }
+
+priv fn setup_scope(p: Project, ids: [str]) -> SetupScope {
+    let wanted = Set.new<str>()
+    let through = Map.new<str, u64>()
+    for id in ids { let _ = wanted.insert(id.clone()) }
+    if !ids.is_empty() {
+        for i in 0..p.shots.len() {
+            let s = p.shots[i]
+            if !s.world.is_empty() && is_directed(s) && wanted.contains(s.id) { through.insert(s.world.clone(), i) }
+        }
+    }
+    SetupScope { wanted, through }
+}
+
+priv fn affects_setup(scope: SetupScope, s: Shot, i: u64) -> bool {
+    scope.through.lookup(s.world) is .Some(last) && i <= last
+}
+
+pub fn check_local_batch(p: Project, ids: [str]) fails { CrimsonError } {
+    if ids.is_empty() { return }
+    if ids.len() == 1 {
+        if find_shot_index(p, ids[0]) is .Some(ix) { check_local_route(p, p.shots[ix])? }
+        return
+    }
+    let scope = setup_scope(p, ids)
+    let walk = set_walk()
+    for i in 0..p.shots.len() {
+        let s = p.shots[i]
+        let checked = if is_directed(s) && affects_setup(scope, s, i) {
+            (try visit_setup(mut walk, p, s)).is_ok()
+        } else { false }
+        // A broken prior view need not invalidate a later one. Fall back to
+        // the single-shot resolver for its exact diagnostic on this path.
+        if scope.wanted.contains(s.id) { check_route(p, s, checked)? }
+    }
+}
+
+test "draft, preview and custom fit the canvas, and final uses the full frame clock" {
+    let p = Project { id: "p", name: "P", format: Format { width: 2160, height: 3840, fps: 60 } }
+    let s = Shot { id: "a", name: "A", kind: "baku_3d", template: "world" }
+    assert directed_size(p, s, false) == render_size(p.format, s, false)
+    p.render_3d.quality = "draft"
+    assert directed_size(p, s, false) == (360u64, 640u64, 8u64, 4u64)
+    p.render_3d.quality = "preview"
+    assert directed_size(p, s, false) == (720u64, 1280u64, 24u64, 16u64)
+    p.render_3d.quality = "final"
+    assert directed_size(p, s, false) == (2160u64, 3840u64, 60u64, 96u64)
+    assert directed_size(p, s, true) == (360u64, 640u64, 8u64, 4u64)
+    p.prefer_local_3d = true
+    assert directed_size(p, s, true) == (360u64, 640u64, 24u64, 5u64)
+    assert directed_size(p, Shot { render_override: "keep", ..s.clone() }, true).2 == 8
+    p.render_3d = RenderProfile { quality: "custom", samples: 256, long_edge: 1440, fps: 30, review: 2 }
+    assert directed_size(p, s, false) == (810u64, 1440u64, 30u64, 256u64)
+    assert directed_size(p, Shot { kind: "bloodshot_3d", ..s.clone() }, false).3 == 64
+    for bad in [RenderProfile { fps: 121 }, RenderProfile { review: 3 }, RenderProfile { long_edge: 12 }, RenderProfile { samples: 1025 }, RenderProfile { quality: "wat" }] {
+        assert (try check_render_profile(bad)).is_err()
+    }
+}
+
+test "Auto holds the camera clock and only caps generated studio designs" {
+    let p = Project { id: "p", name: "P", format: Format { width: 1920, height: 1080, fps: 24 } }
+    let scene = Shot { id: "c", name: "Coast", kind: "baku_3d", template: "directed", world: "bay" }
+    assert shot_quality(p, scene, false) == "auto"
+    assert directed_size(p, scene, false) == (1920u64, 1080u64, 24u64, 48u64)
+    let cfg = BloodshotSettings { samples: 48, design: .Some(std.json.Value.parse(r#"{"lens":45}"#)?) }
+    let s = Shot { id: "g", name: "Glass", kind: "bloodshot_3d", template: "product", bloodshot: .Some(cfg.clone()) }
+    let user = shot_render_key(p, s)
+    assert directed_size(p, s, false).3 == 48
+    s.setup_key = setup_fingerprint(s)
+    assert directed_size(p, s, false) == (1920u64, 1080u64, 24u64, 24u64)
+    assert user != shot_render_key(p, s)
+    p.render_3d.quality = "final"
+    assert directed_size(p, scene, false).3 == 96
+    assert directed_size(p, s, false).3 == 48
+    p.render_3d.quality = "auto"
+    s.bloodshot = .Some(BloodshotSettings { samples: 32, ..cfg.clone() })
+    assert directed_size(p, s, false).3 == 32
+    s.bloodshot = .Some(BloodshotSettings { samples: 8, ..cfg.clone() })
+    s.setup_key = setup_fingerprint(s)
+    assert directed_size(p, s, false).3 == 8
+}
+
+pub const LOCAL_SOUND: str = "Prefer Local 3D leaves provider audio alone. Make each sound separately, or remove it before export."
+
+pub fn batch_audio(p: Project, c: AudioClip) -> bool { !p.prefer_local_3d && !is_draft_sound(c) }
+
+pub fn pending_sound(p: Project) -> bool {
+    p.prefer_local_3d && p.audio_clips.any(|c| !batch_audio(p, c) && audio_needs_render(c))
+}
+
+/// Preserve feedback with the media. The CLI keeps the complete structured
+/// record. Editors need the device, actions taken and outstanding concerns,
+/// without console output, temporary paths or a page of pixel statistics.
+pub fn local_readout(kind: str, log: str) -> str {
+    if !scene_renderer(kind) { return "" }
+    let note = ""
+    if kind == "blender_3d" {
+        for line in log.lines() {
+            if !line.starts_with("{") { continue }
+            let .Ok(v) = (try std.json.Value.parse(line)) else { continue }
+            if !mcp_arg_bool(v, "ok", false) { continue }
+            note = "Blender · ${json_text(v, "engine")} · ${json_text(v, "device")}"
+            let reused = mcp_arg_u64(v, "resumed_frames", 0)
+            if reused > 0 { note.push(" · reused $reused frames") }
+            let .List { items } = scene_field(v, "review") else { continue }
+            if items.len() == 0 { continue }
+            let checked = 0u64
+            for i in 0..items.len() {
+                let change = scene_field(items[i], "changes")
+                if change.len() > 0 { note.push(" · refined ${change.encode()}") }
+                let .List { items: samples } = scene_field(items[i], "frames") else { continue }
+                checked += samples.len()
+                if i + 1 != items.len() { continue }
+                note.push(" · checked $checked frames")
+                for j in 0..samples.len() {
+                    let .List { items: findings } = scene_field(samples[j], "notes") else { continue }
+                    for k in 0..findings.len() {
+                        if findings[k] is .Str { value } { note.push(" · Frame ${mcp_arg_u64(samples[j], "frame", 0)} · $value") }
+                    }
+                }
+            }
+        }
+    } else {
+        note = log.trim().replace("\n", " · ")
+    }
+    if note.len() > 1200 { return "${note[0..note.floor_char_boundary(1196)]}…" }
+    note
+}
+
+test "local notes keep refinements and remaining frame warnings without local paths" {
+    let note = local_readout("blender_3d", r#"Blender rendered /a/file.mp4
+{"engine":"CYCLES","device":"Metal","ok":true,"out":"/a/file.mp4","review":[{"frames":[{"frame":1,"notes":["Too tight"]}],"changes":{"lens":36}},{"frames":[{"frame":1,"notes":[]},{"frame":7,"notes":["Intentional silhouette?"]}],"changes":{}}],"resumed_frames":12}"#)
+    assert note.contains("Metal") && note.contains("reused 12 frames") && note.contains("lens")
+    assert note.contains("Frame 7") && note.contains("checked 3 frames") && !note.contains("Too tight") && !note.contains("/a/")
+    assert local_readout("gemini_image", "anything") == ""
+}
+
+/// Inspect the same queue and estimates used for rendering. An explicit
+/// --shot is a remake. The board form lists only missing or changed media.
+pub fn render_report(p: Project, ids: Vec<str>, preview: bool) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field("estimated_cents", cents_for(p, ids))
+    w.field("prefer_local_3d", p.prefer_local_3d)
+    w.field("render_3d", p.render_3d)
+    w.field_bool("pending_sound", pending_sound(p))
+    w.key("queue")
+    w.begin_array()
+    for id in ids {
+        w.begin_object()
+        w.field_str("id", id)
+        if find_shot_index(p, id) is .Some(ix) {
+            let shot = p.shots[ix]
+            w.field_str("name", shot.name)
+            w.field_str("kind", shot.kind)
+            w.field_bool("requires_local", wants_local(p, shot))
+            w.field("takes", takes_due(p, shot))
+            if scene_renderer(shot.kind) {
+                let (width, height, fps, samples) = directed_size(p, shot, preview)
+                w.field("width", width)
+                w.field("height", height)
+                w.field("fps", fps)
+                w.field("samples", samples)
+                w.field("frames", scene_frames(p.format, render_span(shot), fps))
+                if !shot.world.is_empty() {
+                    w.field_str("world", shot.world)
+                    w.field("elapsed_ms", elapsed_in_set(p, shot))
+                }
+            }
+        } else { w.field_str("kind", "audio") }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}

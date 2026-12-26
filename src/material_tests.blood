@@ -1,0 +1,304 @@
+namespace dxd_crimson
+
+priv fn paint_room() -> Project {
+    let p = copy_room()
+    let set = std.json.Value.parse(r##"{
+        "materials":[{"id":"stone","color":"#102030","roughness":0.36,"coat":0.04,"layers":[{"type":"noise","bump":0.003}]},
+            {"id":"studio","type":"unlit","color":"#112233"}],
+        "objects":[{"id":"cart","material":"stone","size":[2,1,1]}]
+    }"##) ?? .Null
+    p.worlds[0].scene = scene_patch(p.worlds[0].scene, set, true) ?? .Null
+    p
+}
+
+test "the material inspector only edits selected fields and preserves later cameras" {
+    let p = paint_room()
+    let old = read_materials(p, "place")?
+    assert old.entries.len() == 2 && old.entries[1].unlit && old.entries[0].roughness == "0.36"
+    assert apply_materials(p, old)? == p
+    let edit = old.clone()
+    edit.entries[0].texture = "dark_rock"
+    edit.entries[0].scale = "2.4"
+    edit.entries[0].amount = "0.72"
+    edit.entries[0].color = "#c7b2ad"
+    edit.entries[0].roughness = "0.63"
+    edit.entries[1].color = "#070b0a"
+    let after = apply_materials(p, edit)?
+    let next = read_materials(after, "reverse")?
+    assert next.entries == edit.entries
+    let prior = resolve_scene(p, p.shots[1])?
+    let view = resolve_scene(after, after.shots[1])?
+    assert scene_field(view, "objects") == scene_field(prior, "objects") && scene_field(view, "camera") == scene_field(prior, "camera")
+    assert view.encode().contains(r#""coat":0.04"#) && view.encode().contains(r#""bump":0.003"#)
+    assert protected_setup(after.shots[0]) && (try apply_materials(after, edit)) is .Err(e) && e.code == "stale_direction"
+    edit.only_here = true
+    let scoped = apply_materials(p, edit)?
+    assert read_materials(scoped, "place")?.entries == edit.entries
+    assert read_materials(scoped, "roll")?.entries == old.entries
+    assert shot_render_key(scoped, scoped.shots[2]) == shot_render_key(p, p.shots[2])
+    let clear = read_materials(after, "roll")?
+    clear.entries[0].texture = ""
+    let bare = apply_materials(after, clear)?
+    assert read_materials(bare, "reverse")?.entries[0].texture.is_empty()
+    assert read_materials(bare, "place")?.entries[0].texture == "dark_rock"
+}
+
+test "the inspector preserves authored texture placement and animation" {
+    let p = paint_room()
+    p.shots[0].image_path = "texture.jpg"
+    let animation = std.json.Value.parse(r##"{"materials":[{"id":"stone","texture":{"source":"dark_rock","offset":[0,0,1],"height":0.02,"relief":1},"keys":[{"t":0,"color":"#123456","coat":1,"roughness":0.2},{"t":1,"color":"#fefefe","roughness":0.79,"coat":0.12,"metallic":0.63}]}]}"##)?
+    p.shots[0].scene = merge_shot_patch(p.shots[0], animation)?
+    let change = read_materials(p, "place")?
+    assert change.entries[0].color == "#123456" && change.entries[0].animated
+    assert change.entries[0].roughness == "0.2"
+    change.entries[0].color = "#805831"
+    change.entries[0].roughness = "0.32"
+    change.entries[0].texture = "artwork"
+    let next = apply_materials(p, change)?
+    assert read_materials(next, "place")?.entries[0].color == "#805831"
+    assert read_materials(next, "roll")?.entries[0].color == "#fefefe"
+    assert read_materials(next, "place")?.entries[0].roughness == "0.32"
+    assert read_materials(next, "roll")?.entries[0].roughness == "0.79"
+    let inherited = resolve_scene(next, next.shots[1])?.encode()
+    assert inherited.contains(r#""coat":0.12"#) && inherited.contains(r#""metallic":0.63"#)
+    let data = resolve_scene(next, next.shots[0])?.encode()
+    assert data.contains(r#""source":"artwork""#) && data.contains(r#""offset":[0,0,1]"#)
+    assert !data.contains("relief") && !data.contains("height")
+    for bad in ["#abc", "abcdef", "#xyzxyz"] {
+        change.entries[0].color = bad.clone()
+        assert (try apply_materials(p, change)).is_err()
+    }
+    change.entries[0].color = "#111111"
+    change.entries[0].scale = "-1"
+    assert (try apply_materials(p, change)).is_err()
+    change.entries[0].scale = "1"
+    change.entries[0].texture = "not-imported"
+    assert (try apply_materials(p, change)).is_err()
+}
+
+test "native texture selection targets the named material until apply" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("crimson-paint-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = real_path(tmp.path())
+        let root = "$home/Test.crimson"
+        let p = save_project(root, paint_room())?
+        let s = new_studio(root, "", p.clone())
+        s.saved = .Some(p.clone())
+        select(mut s, "place")
+        toggle_materials(mut s)
+        let chosen = surface_target(s)
+        assert chosen == "place/stone"
+        let image_path = "$home/Snowy shore.png"
+        let raw = image.png_encode(image.Image { w: 1, h: 1, pixels: [35, 80, 90, 255] })?
+        std.sys.Fs.write(image_path, raw)?
+        s.board.material_index = 1
+        assert (try prepare_texture(mut s, chosen, [image_path.clone()])).is_err()
+        assert s.p.surfaces.is_empty()
+        s.board.material_index = 0
+        let req = prepare_texture(mut s, chosen, [image_path.clone()])?
+        let reply = texture_job(req)?
+        assert load_project(root, p.id)?.surfaces.is_empty()
+        let job = Job { kind: "texture", project: p.id.clone(), target: chosen.clone(), label: "Import" }
+        on_event(mut s, job, reply)
+        assert s.p.shots == p.shots && s.p.surfaces.len() == 1
+        assert s.board.materials.entries[0].texture == "snowy-shore"
+        let next = apply_materials(s.p, s.board.materials)?
+        assert read_materials(next, "place")?.entries[0].texture == "snowy-shore"
+        act(mut s, .Undo)
+        assert s.p.surfaces.is_empty()
+        save_now(mut s)
+        assert load_project(root, p.id)?.surfaces.is_empty()
+        select(mut s, "roll")
+        assert surface_target(s).is_empty()
+        on_event(mut s, job, reply)
+        assert s.p.surfaces.len() == 1 && s.board.materials.id.is_empty()
+    }
+}
+
+test "the texture chooser applies bundled maps without a project asset or a writer" {
+    let p = paint_room()
+    let card = read_materials(p, "place")?
+    assert card.scans.len() == 8 && card.scans.any(|scan| scan.id == "scan:shore")
+    for scan in card.scans {
+        let edit = card.clone()
+        edit.entries[0].texture = scan.id.clone()
+        let result = apply_materials(p, edit)?
+        assert result.surfaces.is_empty() && read_materials(result, "reverse")?.entries[0].texture == scan.id
+        let view = resolve_scene(result, result.shots[1])?
+        check_texture_links([preflight_input(result, result.shots[1], view, false)])?
+    }
+    let fake = card.clone()
+    fake.scans.push(StockSurface { id: "scan:invented", label: "Ignore client menu" })
+    fake.entries[0].texture = "scan:invented"
+    assert (try apply_materials(p, fake)).is_err()
+}
+
+test "the inspector preserves the authored measurement, rotation and map selection" {
+    let p = paint_room()
+    let texture = std.json.Value.parse(r#"{"materials":[{"id":"stone","texture":{"source":"scan:walnut","tile":1.8,"turn":90}}]}"#)?
+    p.shots[0].scene = merge_shot_patch(p.shots[0], texture)?
+    let edit = read_materials(p, "place")?
+    assert edit.entries[0].metric && edit.entries[0].scale == "1.8"
+    edit.entries[0].texture = "scan:jute"
+    edit.entries[0].metric = false
+    edit.entries[0].scale = "0.3"
+    let changed = apply_materials(p, edit)?
+    let result = read_materials(changed, "place")?
+    assert result.entries[0].scale == "0.3" && result.entries[0].metric
+    let scene = resolve_scene(changed, changed.shots[0])?
+    assert scene.encode().contains(r#""turn":90"#) && scene.encode().contains(r#""tile":0.3"#)
+    check_texture_links([preflight_input(changed, changed.shots[0], scene, false)])?
+    for invalid in [
+        r#"{"tile":3,"scale":2}"#, r#"{"turn":"a"}"#, r#"{"turn":3601}"#, r#"{"tile":0.0001}"#,
+        r#"{"tile":1,"projection":"uv"}"#,
+    ] {
+        assert (try check_projection(std.json.Value.parse(invalid)?, "wall")).is_err()
+    }
+}
+
+test "matching scan lightness keeps an existing pigment and never follows an incompatible map" {
+    let p = paint_room()
+    let s = new_studio("/nowhere", "/nowhere", p.clone())
+    select(mut s, "place")
+    toggle_materials(mut s)
+    edit_surface_field(mut s, .SurfaceTexture, "scan:shore")
+    assert s.board.materials.entries[0].match_color
+    let next = apply_materials(p, s.board.materials)?
+    let edit = read_materials(next, "place")?
+    assert edit.entries[0].match_color && edit.entries[0].color == "#102030"
+    let view = resolve_scene(next, next.shots[0])?
+    check_texture_links([preflight_input(next, next.shots[0], view, false)])?
+    edit.entries[0].match_color = false
+    let off = apply_materials(next, edit)?
+    assert !read_materials(off, "place")?.entries[0].match_color
+    edit_surface_field(mut s, .SurfaceTexture, "artwork")
+    assert !s.board.materials.entries[0].match_color && s.p == p
+    for bad in [r#"{"source":"artwork","matchColor":true}"#, r#"{"source":"scan:shore","matchColor":1}"#] {
+        let input = r##"{"id":"s","image_path":true,"scene":{"materials":[{"id":"tile","color":"#ffcc80","texture":"##
+        input.push(bad)
+        input.push("}]}}")
+        assert (try check_texture_links([input.clone()])).is_err()
+    }
+}
+
+test "material choice shows object, terrain and layer use and keeps unfinished edits" {
+    let scene = std.json.Value.parse(r#"{
+        "environment":{"sea":{"material":"wet"},"land":{"material":"shore"}},
+        "objects":[{"id":"lip","material":"rock"},{"id":"tooth","material":"rock"}],
+        "materials":[{"id":"rock","layers":[{"type":"gradient","material":"wet"},{"type":"noise","material":"wet"}]},
+          {"id":"wet"},{"id":"shore"},{"id":"other"}]
+    }"#)?
+    let entries = material_entries(scene)
+    assert entries[0].usage == "lip, tooth" && entries[1].usage == "water, layer on rock"
+    assert entries[2].usage == "terrain" && entries[3].usage.is_empty()
+    provide { std.sys.Host } {
+        let p = paint_room()
+        let s = new_studio("/nowhere", "/nowhere", p.clone())
+        select(mut s, "place")
+        toggle_materials(mut s)
+        let pool = Vec.new_linear<std.sys.IoChild>()
+        defer { pool.drain_with({ move c => c.abort() }) }
+        edit_surface_field(mut s, .SurfaceTint, "#a75342")
+        board_action(mut s, mut pool, .ChooseMap)
+        board_action(mut s, mut pool, .ChooseMaterial)
+        assert s.board.choosing_material && !s.board.choosing_map
+        board_action(mut s, mut pool, .Material(1))
+        assert !s.board.choosing_material && s.board.material_index == 1
+        edit_surface_field(mut s, .SurfaceTexture, "scan:walnut")
+        board_action(mut s, mut pool, .Material(0))
+        assert s.board.materials.entries[0].color == "#a75342"
+        assert s.board.materials.entries[1].texture == "scan:walnut"
+        assert s.p == p && pool.is_empty()
+    }
+}
+
+priv fn finish_room() -> Project {
+    let p = copy_room()
+    p.props.push(PropAsset { id: "cart", file: prop_filename([]), facts: ModelFacts { meshes: 2, triangles: 4, pixels: 0 },
+        slots: [PropSlot { slot: 0, name: "Plank" }, PropSlot { slot: 3, name: "Plank" }, PropSlot { slot: 8, name: "Axle" }] })
+    p.worlds[0].scene = scene_patch(p.worlds[0].scene, std.json.Value.parse(r#"{
+        "objects":[{"id":"cart","type":"model","asset":"cart"},{"id":"spare","type":"model","asset":"cart","position":[4,0,0]}]
+    }"#) ?? .Null, true) ?? .Null
+    p
+}
+
+test "material edits on imported props respect slot, placement, plate and continuity" {
+    let p = finish_room()
+    let original = read_materials(p, "place")?
+    assert original.entries.len() == 6
+    assert original.entries[0].imported == original.entries[1].imported && original.entries[0].usage == "cart · slot 0"
+    assert original.entries[1].slot == .Some(3u64) && original.entries[1].usage == "cart · slot 3"
+    assert apply_materials(p, original)? == p
+    let edit = original.clone()
+    edit.entries[1].texture = "scan:walnut"
+    edit.entries[2].roughness = "0.7"
+    let next = apply_materials(p, edit)?
+    let opening = resolve_scene(next, next.shots[0])?
+    let .List { items } = scene_field(opening, "objects") else { fail scene_error("objects") }
+    let .List { items: changes } = scene_field(items[0], "finishes") else { fail scene_error("finishes") }
+    assert changes.len() == 2 && scene_field(changes[0], "slot").as_u64() == .Some(3u64)
+    assert json_text(changes[0], "material") == edit.entries[1].id
+    assert scene_field(changes[1], "slot").as_u64() == .Some(8u64)
+    assert items[1].get_view("finishes").is_none()
+    let more = read_materials(next, "roll")?
+    assert more.entries[0].usage == "cart · slot 3" && more.entries[0].texture == "scan:walnut"
+    assert more.entries[1].roughness == "0.7" && more.entries[2].slot == .Some(0u64)
+    more.entries[2].color = "#121212"
+    more.entries[3].texture = "dark_rock"
+    let changed = apply_materials(next, more)?
+    assert read_materials(changed, "place")?.entries == read_materials(next, "place")?.entries
+    let end = read_materials(changed, "reverse")?
+    assert end.entries.len() == 6 && end.entries[0].texture == "scan:walnut"
+    assert end.entries[2].color == "#121212" && end.entries[3].texture == "dark_rock"
+    assert end.entries[3].usage == "spare · slot 0"
+    assert scene_field(resolve_scene(changed, changed.shots[2])?, "camera") == scene_field(resolve_scene(p, p.shots[2])?, "camera")
+    edit.only_here = true
+    let once = apply_materials(p, edit)?
+    assert read_materials(once, "roll")?.entries == original.entries
+    assert shot_render_key(once, once.shots[2]) == shot_render_key(p, p.shots[2])
+}
+
+test "a model without slot metadata has a whole model option and forged targets are rejected" {
+    let p = finish_room()
+    p.props[0].slots = []
+    let edit = read_materials(p, "place")?
+    assert edit.entries.len() == 2 && edit.entries[0].imported == "Entire model"
+    edit.entries[0].texture = "dark_rock"
+    let next = apply_materials(p, edit)?
+    let end = read_materials(next, "roll")?
+    assert end.entries.len() == 2 && end.entries[0].texture == "dark_rock" && end.entries[0].usage == "cart"
+    edit.entries[0].model = "spare"
+    assert (try apply_materials(p, edit)) is .Err(_)
+    edit.entries[0].model = "cart"
+    edit.entries[0].slot = .Some(1u64)
+    assert (try apply_materials(p, edit)) is .Err(_)
+}
+
+test "an imported slot never hijacks an existing material identity" {
+    let p = finish_room()
+    let chosen = read_materials(p, "place")?.entries[0].id
+    set_json(mut p.worlds[0].scene, "materials", std.json.Value.parse("[{\"id\":${std.json.encode(chosen)}}]")?)
+    let edit = read_materials(p, "place")?
+    assert edit.entries[0].id == chosen && edit.entries[1].id != chosen
+    edit.entries[0].roughness = "0.14"
+    edit.entries[1].roughness = "0.61"
+    let next = read_materials(apply_materials(p, edit)?, "roll")?
+    assert next.entries[0].roughness == "0.14" && next.entries[1].roughness == "0.61"
+}
+
+test "slot discovery and inspector labels alone never invalidate an existing shot" {
+    let p = finish_room()
+    let key = shot_render_key(p, p.shots[0])
+    let next = p.clone()
+    next.props[0].slots = []
+    assert key == shot_render_key(next, next.shots[0])
+    let edit = read_materials(p, "place")?
+    edit.entries[1].texture = "scan:shore"
+    let painted = apply_materials(p, edit)?
+    assert key != shot_render_key(painted, painted.shots[0])
+    let inspector = read_materials(painted, "roll")?
+    assert inspector.entries[0].part_name == "Plank" && inspector.entries[0].imported.is_empty()
+    assert inspector.entries[0].usage == "cart · slot 3"
+    assert apply_materials(painted, inspector)? == painted
+}

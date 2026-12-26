@@ -1,0 +1,677 @@
+namespace dxd_crimson
+
+priv fn paper_edit() -> Project {
+    Project { id: "study", name: "Signals", brief: "Two shots.", creative_direction: "Wax on a blue wall. Still air.",
+        shots: [Shot { id: "held", name: "Match", kind: "gemini_image", prompt: "The match catches.", direction: "A red flame." },
+                Shot { id: "answer", name: "Bell", kind: "gemini_veo", prompt: "The flame goes out." }] }
+}
+
+priv fn two_angles(p: Project) -> BoardPreview {
+    let scene = std.json.Value.parse(r#"{"version":1,"camera":{"position":[0,-5,1],"target":[0,0,1],"lens":40},"objects":[{"id":"lamp","type":"sphere","position":[0,0,1]}],"materials":[],"lights":[]}"#) ?? .Null
+    let opening = std.json.Value.parse(r#"{"objects":[{"id":"lamp","keys":[{"t":1,"position":[2,0,1]}]}]}"#) ?? .Null
+    let reverse = std.json.Value.parse(r#"{"camera":{"position":[5,-1,1],"lens":80}}"#) ?? .Null
+    BoardPreview { source: board_source(p), bible: "Carry the movement from west to east.",
+        worlds: [SceneWorld { id: "hall", renderer: "blender_3d", scene }],
+        shots: [ShotTreatment { id: "held", treatment: "Let the flame light the wall.", renderer: "blender_3d", template: "directed", world: "hall", scene: opening },
+                ShotTreatment { id: "answer", treatment: "Focus on the dark wick.", renderer: "blender_3d", template: "directed", world: "hall", scene: reverse }] }
+}
+
+test "the storyboard proposal is reviewable, stale-safe and all or nothing" {
+    let p = paper_edit()
+    let idea = two_angles(p)
+    let untouched = p.clone()
+    let out = apply_board(p, idea, ["answer"])?
+    assert out.shots[1] == p.shots[1] && out.shots[0].prompt == p.shots[0].prompt
+    assert out.creative_direction == p.creative_direction && out.creative_bible == idea.bible
+    assert out.shots[0].direction == "A red flame." && out.shots[0].standby.is_some()
+    assert p == untouched && out.worlds.len() == 1
+    assert (try apply_board(p, idea, ["unknown"])).is_err()
+    let saved = apply_board(p, idea, ["held", "answer"])?
+    assert saved.worlds.is_empty() && saved.shots == p.shots
+    let input = DirectionReq { updated_at_ms: 83 }
+    assert (try direction_input(p, input)).is_err()
+    p.shots[1].prompt = "Stay in darkness."
+    assert (try apply_board(p, idea, [])).is_err()
+    p = untouched.clone()
+    idea.shots[1].id = "held"
+    assert (try apply_board(p, idea, [])).is_err()
+    idea = two_angles(p)
+    let _ = idea.shots.try_pop()
+    assert (try apply_board(p, idea, [])).is_err()
+    idea = two_angles(p)
+    idea.shots[1].world = "somewhere"
+    assert (try apply_board(p, idea, [])).is_err() && p == untouched
+}
+
+test "deferred local choices survive a round trip and duplicates, and manual decisions keep precedence" {
+    let p = paper_edit()
+    let idea = two_angles(p)
+    idea.shots[0].manual = true
+    let waiting = apply_board(p, idea, [])?
+    assert waiting.shots[0].kind == "gemini_image" && waiting.shots[1].standby.is_some()
+    assert board_targets(waiting, "") == ["answer"]
+    let next = std.json.decode<Project>(std.json.encode(waiting))?
+    let twin = duplicate_clip(mut next, compute_timeline(next), "held") ?? ""
+    assert !twin.is_empty()
+    next.prefer_local_3d = true
+    activate_local(mut next)?
+    assert next.shots.len() == 3 && next.shots.all(|s| is_directed(s) && s.standby.is_none())
+    assert protected_setup(next.shots[0]) && protected_setup(next.shots[1]) && !protected_setup(next.shots[2])
+    let reverse = resolve_scene(next, next.shots[2])?.encode()
+    assert reverse.contains("[2,0,1]") && !reverse.contains("keys")
+    next.shots[2].treatment = "Hold this exactly."
+    assert board_targets(next, "").is_empty() && board_targets(next, "answer") == ["answer"]
+    let stale = waiting.clone()
+    stale.prefer_local_3d = true
+    stale.shots[1].direction = "No lamp."
+    activate_local(mut stale)?
+    assert stale.shots[1].kind == "gemini_veo" && !stale.shots[1].local_issue.is_empty()
+    assert (try check_local_route(stale, stale.shots[1])).is_err()
+    stale.shots[1].render_override = "keep"
+    check_local_route(stale, stale.shots[1])?
+}
+
+test "new and independent shots inherit only the intended text and media dependencies" {
+    let p = paper_edit()
+    p.creative_bible = "Cold at the edges."
+    let s = Shot { id: "added", name: "Cutaway", kind: "gemini_image", prompt: "Hands.", direction: "Make them warm." }
+    let key = shot_render_key(p, s)
+    assert shot_notes(p, s).contains(p.creative_direction) && shot_notes(p, s).contains(p.creative_bible)
+    p.creative_bible = "Hot all over."
+    assert shot_render_key(p, s) != key && s.prompt == "Hands."
+    s.independent = true
+    let own = shot_render_key(p, s)
+    p.creative_direction = "Vermilion!"
+    assert shot_render_key(p, s) == own && !shot_notes(p, s).contains("Vermilion") && shot_notes(p, s).contains("Make them warm.")
+    p.shots.push(s.clone())
+    assert !board_targets(p, "").contains(s.id)
+    p.shots[1].render_override = "local"
+    assert (try check_local_batch(p, ["held", "answer"])).is_err()
+    check_local_batch(p, ["held"])?
+    p.prefer_local_3d = true
+    assert (try check_local_batch(p, ["held"])).is_err()
+    p.shots[0].render_override = "keep"
+    check_local_batch(p, ["held"])?
+}
+
+test "the direction pass shares no local paths, verifies IDs and changes just the lens" {
+    let p = paper_edit()
+    p.prefer_local_3d = true
+    p.shots[0].image_path = "/Users/editor/private/hero.png"
+    let project = apply_board(p, two_angles(p), [])?
+    let preview = BoardPreview { source: board_source(project), target: "answer", bible: project.creative_bible.clone() }
+    let prompt = board_prompt(project, preview, "Only Baku", ["answer"], "Change just the lens", 0)?
+    assert !prompt.contains("private/") && prompt.contains("has_artwork") && prompt.contains("current_view")
+    let raw = r#"{"bible":"","worlds":[],"shots":[{"id":"answer","treatment":"Use an 85.","renderer":"blender_3d","template":"directed","world":"hall","reset_world":false,"scene_json":"{\"camera\":{\"lens\":85}}","bloodshot_json":"","limitation":""}]}"#
+    assert (try read_board_reply(mut preview, project, raw, ["held"], true)).is_err()
+    read_board_reply(mut preview, project, raw, ["answer"], true)?
+    let out = apply_board(project, preview, [])?
+    assert out.creative_bible == project.creative_bible && out.shots[0] == project.shots[0]
+    let updated = resolve_scene(out, out.shots[1])?.encode()
+    assert updated.contains("\"lens\":85") && updated.contains("[5,-1,1]") && updated.contains("[2,0,1]")
+    assert out.worlds == project.worlds && shot_render_key(out, out.shots[1]) != shot_render_key(project, project.shots[1])
+}
+
+test "desktop storyboard review can be edited, skipped and undone in one operation" {
+    provide { std.sys.Host } {
+        let s = new_studio("/nowhere", "/nowhere", paper_edit())
+        s.panel = .Ideas
+        let original = s.p.clone()
+        let e = JobEvent { board: .Some(two_angles(s.p)), done: true }
+        let job = Job { kind: "board", label: "Direct", target: "", project: s.p.id.clone() }
+        on_event(mut s, job, e)
+        assert s.board.preview.is_some() && s.p == original
+        assert on_screen(s, [prompt_id(.ProposedBible), prompt_id(.ProposedShot)])
+        set_field(mut s, .ProposedBible, "Follow the red leaf.")
+        set_field(mut s, .ProposedShot, "Careful.")
+        s.board.skip = ["answer"]
+        accept_board(mut s)
+        assert s.p.creative_bible == "Follow the red leaf." && s.p.shots[0].treatment == "Careful."
+        assert s.p.shots[1] == original.shots[1] && s.hist.undo.len() == 1 && s.board.preview.is_none()
+        act(mut s, .Undo)
+        assert s.p == original
+        set_field(mut s, .Vision, "No leaf.")
+        on_event(mut s, job, e)
+        assert s.board.preview.is_none() && s.p.creative_direction == "No leaf."
+    }
+}
+
+test "cached editor views agree with rendering through edits, prior visits, cutaways and resets" {
+    let paper = paper_edit()
+    paper.prefer_local_3d = true
+    let p = apply_board(paper, two_angles(paper), [])?
+    p.shots.push(Shot { id: "away", name: "Cutaway" })
+    p.shots.push(Shot { id: "back", name: "Return", reset_world: true, ..p.shots[1].clone() })
+    for i in 0..p.shots.len() {
+        p.shots[i].video_path = "old.mp4"
+        p.shots[i].render_key = shot_render_key(p, p.shots[i])
+    }
+    let s = new_studio("/nowhere", "/nowhere", p)
+    for sh in s.p.shots { assert !s.due(sh) }
+    assert elapsed_in_set(s.p, s.p.shots[1]) == 3000 && elapsed_in_set(s.p, s.p.shots[3]) == 0
+    s.p.shots[0].scene = std.json.Value.parse(r#"{"objects":[{"id":"lamp","position":[-3,2,1]}]}"#)?
+    touched(mut s)
+    assert s.due(s.p.shots[0]) && s.due(s.p.shots[1]) && !s.due(s.p.shots[3])
+    for sh in s.p.shots { assert s.due(sh) == shot_needs_render(s.p, sh) }
+}
+
+test "a split 3D take retains its original motion, time and starting pose through repeated splits and quality changes" {
+    let paper = paper_edit()
+    paper.prefer_local_3d = true
+    let p = apply_board(paper, two_angles(paper), [])?
+    let first = resolve_scene(p, p.shots[0])?
+    let final = resolve_scene(p, p.shots[1])?
+    let fps = p.format.fps
+    let second = split_clip(mut p, compute_timeline(p), "held", fps) ?? ""
+    assert !second.is_empty()
+    assert split_clip(mut p, compute_timeline(p), second, fps * 2).is_some()
+    p.render_3d.quality = "final"
+    for i in 0..3 {
+        assert resolve_scene(p, p.shots[i])? == first
+        assert render_span(p.shots[i]) == 3000 && elapsed_in_set(p, p.shots[i]) == 0
+        assert shot_render_key(p, p.shots[i]) == shot_render_key(p, p.shots[0])
+    }
+    assert resolve_scene(p, p.shots[3])? == final
+    assert elapsed_in_set(p, p.shots[3]) == 3000
+    let index = index_scenes(p, scene_source(p))?
+    for s in p.shots { assert index.views.lookup(s.id) is .Some(hash) && hash == scene_identity(p, s) }
+    let data = std.json.Value.parse(r#"{"camera":{"lens":70}}"#)?
+    update_scene_data(mut p, 1, data, true, .None, .None)?
+    assert shot_render_key(p, p.shots[1]) != shot_render_key(p, p.shots[0])
+    assert resolve_scene(p, p.shots[2])? == first
+}
+
+test "the last view gets the same animation, parent, material and director checks as earlier visits" {
+    let p = paper_edit()
+    p.prefer_local_3d = true
+    for invalid in [r#"{"camera":{"target":[1,2]}}"#, r#"{"camera":{"keys":[{"t":0.7,"lens":24},{"t":0.1,"lens":60}]}}"#,
+        r#"{"objects":[{"id":"lamp","material":"unset"}]}"#, r#"{"objects":[{"id":"lamp","parent":"lamp"}]}"#,
+        r#"{"objects":[{"id":"missing","position":[0,1,2]}]}"#, r#"{"review":{"subject":"missing"}}"#] {
+        let request = two_angles(p)
+        request.shots[1].scene = std.json.Value.parse(invalid)?
+        assert (try apply_board(p, request, [])).is_err()
+    }
+}
+
+test "protected and skipped angles keep their incoming pose, remain editable and can rejoin the new set" {
+    let p = paper_edit()
+    p.prefer_local_3d = true
+    for choice in ["manual", "skipped", "independent"] {
+        let board = apply_board(p, two_angles(p), [])?
+        if choice == "manual" { board.shots[1].treatment = "Photograph the lamp at its exact mark." }
+        if choice == "independent" { board.shots[1].independent = true }
+        let previous = resolve_scene(board, board.shots[1])?
+        let key = shot_render_key(board, board.shots[1])
+        let pass = two_angles(board)
+        pass.shots[0].scene = std.json.Value.parse(r#"{"objects":[{"id":"lamp","position":[-9,0,1]}]}"#)?
+        let revised = apply_board(board, pass, if choice == "skipped" { ["answer"] } else { [] })?
+        assert revised.shots[1].world_pose.is_some()
+        assert resolve_scene(revised, revised.shots[1])? == previous
+        assert shot_render_key(revised, revised.shots[1]) == key
+        let index = index_scenes(revised, scene_source(revised))?
+        assert index.views.lookup("answer") is .Some(hash) && hash == scene_identity(revised, revised.shots[1])
+        let delta = std.json.Value.parse(r#"{"camera":{"lens":75}}"#)?
+        update_scene_data(mut revised, 1, delta, true, .None, .None)?
+        let view = resolve_scene(revised, revised.shots[1])?.encode()
+        assert view.contains("[2,0,1]") && view.contains("\"lens\":75")
+        update_scene_data(mut revised, 1, .Null, false, .None, .Some(false))?
+        assert resolve_scene(revised, revised.shots[1])?.encode().contains("[-9,0,1]")
+    }
+}
+
+test "single-shot text-only reviews preserve the actual setup, reset and future protection" {
+    let p = paper_edit()
+    p.prefer_local_3d = true
+    let board = apply_board(p, two_angles(p), [])?
+    board.shots[1].reset_world = true
+    let view = resolve_scene(board, board.shots[1])?
+    let preview = BoardPreview { source: board_source(board), target: "answer", bible: board.creative_bible.clone() }
+    let reply = r#"{"bible":"","worlds":[],"shots":[{"id":"answer","treatment":"The focus already lands cleanly.","renderer":"blender_3d","template":"","world":"hall","reset_world":false,"scene_json":"","bloodshot_json":"","limitation":""}]}"#
+    read_board_reply(mut preview, board, reply, ["answer"], true)?
+    let change = apply_board(board, preview, [])?
+    assert change.shots[1].reset_world && protected_setup(change.shots[1])
+    assert resolve_scene(change, change.shots[1])? == view
+    let metal = Shot { id: "answer", name: "Prop", kind: "bloodshot_3d", template: "product_turntable",
+        bloodshot: .Some(BloodshotSettings { light: 92 }) }
+    let raw = WireShot { id: "answer", treatment: "Keep the light.", renderer: metal.kind.clone(), template: "", world: "", reset_world: false, scene_json: "", bloodshot_json: "", limitation: "" }
+    let idea = typed_treatment(metal, raw, true)?
+    assert studio_settings(idea.bloodshot)?.light == 92
+}
+
+test "explicit single-shot approval activates local even for a protected independent shot" {
+    let p = paper_edit()
+    p.shots[0].treatment = "Manual cyan ink."
+    p.shots[0].independent = true
+    let pass = two_angles(p)
+    pass.target = "held"
+    pass.shots = [pass.shots[0].clone()]
+    let saved = apply_board(p, pass, [])?
+    assert saved.shots[0].standby is .Some(idea) && idea.manual
+    saved.shots[0].render_override = "local"
+    activate_local(mut saved)?
+    assert is_directed(saved.shots[0]) && saved.shots[0].independent && protected_setup(saved.shots[0])
+}
+
+test "equivalent numeric scene spellings in Web Studio do not invalidate a take or protect an automatic shot" {
+    let p = paper_edit()
+    p.prefer_local_3d = true
+    let board = apply_board(p, two_angles(p), [])?
+    let key = shot_render_key(board, board.shots[1])
+    board.shots[1].scene = std.json.Value.parse(r#"{"camera":{"position":[5.0,-1.00,1.0],"lens":80.0}}"#)?
+    assert !protected_setup(board.shots[1])
+    assert shot_render_key(board, board.shots[1]) == key
+}
+
+test "a dormant join and a note for a local capture do not block the storyboard" {
+    let p = paper_edit()
+    p.prefer_local_3d = true
+    p.shots[0].transition = "flow"
+    validate_board_setup(p)?
+    let kept = Shot { id: "site", name: "Home", kind: "website", local_issue: "Keep real footage." }
+    check_local_route(p, kept)?
+    let forced = Shot { render_override: "keep", ..p.shots[0].clone() }
+    let raw = WireShot { id: forced.id.clone(), treatment: "Keep the light.", renderer: "blender_3d", template: "directed", world: "", reset_world: false, scene_json: "{}", bloodshot_json: "", limitation: "" }
+    let idea = typed_treatment(forced, raw, false)?
+    assert idea.renderer.is_empty() && idea.scene.is_null()
+}
+
+test "old takes do not restore provider consent and a Flow film cannot be bought from a draft directed world" {
+    let p = paper_edit()
+    p.prefer_local_3d = true
+    let old = Shot { render_override: "keep", video_path: "old.mp4", ..p.shots[1].clone() }
+    p.shots[1].independent = true
+    p.shots[1].render_override = "local"
+    p.shots[1].takes = [old]
+    assert choose_take(mut p, "answer", 0)
+    assert p.shots[1].independent && p.shots[1].render_override == "local"
+    assert (try check_local_route(p, p.shots[1])).is_err()
+    let board = apply_board(p, two_angles(p), ["answer"])?
+    board.shots[0].kind = "baku_3d"
+    board.worlds[0].renderer = "baku_3d"
+    board.shots[1].transition = "flow"
+    board.shots[1].render_override = "keep"
+    board.render_3d.quality = "draft"
+    assert (try check_local_route(board, board.shots[1])) is .Err(e) && e.code == "draft_frame"
+    board.render_3d.quality = "final"
+    check_local_route(board, board.shots[1])?
+}
+
+test "a local lens edit respects a shared set and the rest of a focus pull" {
+    let p = paper_edit()
+    p.prefer_local_3d = true
+    let film = apply_board(p, two_angles(p), [])?
+    let move_in = std.json.Value.parse(r#"{"camera":{"aperture":2.8,"keys":[{"t":0,"lens":52,"focus":4},{"t":1,"position":[2,-3,1],"lens":65,"focus":3}]}}"#)?
+    film.shots[0].scene = merge_shot_patch(film.shots[0], move_in)?
+    let edit = read_optics(film, "held")?
+    assert edit.animated && edit.lens == "52" && edit.focus == "4" && !edit.orthographic
+    assert apply_optics(film, edit)? == film
+    edit.lens = "58.5"
+    edit.focus = "4.2"
+    edit.exposure = "-0.75"
+    let out = apply_optics(film, edit)?
+    let next = read_optics(out, "held")?
+    assert next.lens == "58.5" && next.focus == "4.2" && next.exposure == "-0.75"
+    let camera = scene_field(out.shots[0].scene, "camera")
+    assert scene_field(camera, "keys") is .List { items } && items.len() == 2 && scene_field(items[1], "lens").as_f64() == .Some(65.0)
+    assert out.worlds == film.worlds && out.shots[1] == film.shots[1]
+    assert scene_field(out.shots[0].scene, "objects") == scene_field(film.shots[0].scene, "objects")
+    assert protected_setup(out.shots[0]) && (try apply_optics(out, edit)) is .Err(e) && e.code == "stale_direction"
+    edit.aperture = ""
+    edit.focus = ""
+    assert (try apply_optics(film, edit)).is_err()
+}
+
+test "lens controls respect projection, engine limits and an inherited f-stop" {
+    let p = paper_edit()
+    p.prefer_local_3d = true
+    let film = apply_board(p, two_angles(p), [])?
+    film.worlds[0].scene = scene_patch(film.worlds[0].scene, std.json.Value.parse(r#"{"camera":{"aperture":4}}"#)?, true)?
+    let edit = read_optics(film, "held")?
+    assert edit.aperture == "4"
+    edit.aperture = ""
+    let out = apply_optics(film, edit)?
+    assert read_optics(out, "held")?.aperture.is_empty()
+    edit.lens = "0"
+    assert (try apply_optics(film, edit)).is_err()
+    film.shots[0].scene = std.json.Value.parse(r#"{"camera":{"lens":null,"ortho":8}}"#)?
+    let flat = read_optics(film, "held")?
+    assert flat.orthographic && flat.lens.is_empty()
+    flat.exposure = "1.25"
+    assert read_optics(apply_optics(film, flat)?, "held")?.exposure == "1.25"
+    flat.lens = "24"
+    assert (try apply_optics(film, flat)).is_err()
+}
+
+test "a new bible never buys a finished picture or film again, even when skipped or restored" {
+    let p = paper_edit()
+    p.creative_direction = ""
+    for i in 0..2 {
+        let id = p.shots[i].id
+        if i == 0 {
+            p.shots[i].image_path = "/x/still.png"
+            p.shots[i].image_key = shot_image_key(p, p.shots[i])
+        }
+        p.shots[i].video_path = "/x/$id.mp4"
+        p.shots[i].status = "rendered"
+        p.shots[i].media_direction = notes_stamp(p, p.shots[i])
+        p.shots[i].render_key = shot_render_key(p, p.shots[i])
+    }
+    assert to_make(p, false).is_empty()
+    let old = p.shots[1].clone()
+    let next = apply_board(p, two_angles(p), ["answer"])?
+    assert to_make(next, false).is_empty()
+    assert waiting_notes(next, next.shots[0]) && waiting_notes(next, next.shots[1])
+    assert image_prompt(next, next.shots[0]).contains(next.creative_bible)
+    assert new_still(next, next.shots[0]) && !still_due(next, next.shots[0])
+    next.shots[1].video_path = "/x/later.mp4"
+    next.shots[1].takes = [old]
+    assert choose_take(mut next, "answer", 0)
+    next.prefer_local_3d = true
+    assert to_make(next, false).is_empty()
+    next.shots[0].prompt = "A different picture."
+    assert still_due(next, next.shots[0]) && shot_needs_render(next, next.shots[0])
+}
+
+test "generated portraits and render paths leave a review or saved setup usable" {
+    let p = paper_edit()
+    p.cast = [CastMember { name: "Match", kind: "thing", look: "Waxed." }]
+    let proposal = two_angles(p)
+    p.cast[0].key = look_key(p.cast[0])
+    p.cast[0].picture = "/x/assets/cast-match-239.png"
+    p.shots[0].image_path = "/x/assets/held-987.png"
+    p.shots[0].image_key = shot_image_key(p, p.shots[0])
+    p.shots[1].image_path = "/x/assets/first-frame-answer-90.png"
+    p.shots[1].image_key = shot_image_key(p, p.shots[1])
+    let next = apply_board(p, proposal, [])?
+    next.shots[0].image_path = "/x/assets/held-989.png"
+    next.prefer_local_3d = true
+    activate_local(mut next)?
+    assert is_directed(next.shots[0]) && is_directed(next.shots[1])
+    let source = board_source(next)
+    let key = shot_render_key(next, next.shots[0])
+    next.shots[0].blend_path = "renders/held.blend"
+    assert source == board_source(next) && shot_render_key(next, next.shots[0]) == key
+    next.shots[0].blend_path = "/x/renders/held.blend"
+    assert source == board_source(next) && shot_render_key(next, next.shots[0]) == key
+    next.shots[1].image_path = "/x/assets/chosen-art.jpg"
+    assert source != board_source(next)
+    p.cast[0].picture = "/x/assets/reference.png"
+    assert board_source(p) != proposal.source
+}
+
+test "a dialogue or Flow shot keeps its treatment and reports an unsuitable model setup on that row alone" {
+    let item = WireShot { id: "talk", treatment: "Watch the door.", renderer: "blender_3d", template: "directed", world: "room", reset_world: false, scene_json: "{}", bloodshot_json: "", limitation: "" }
+    let s = Shot { id: "talk", name: "Spoken words", kind: "gemini_veo", dialogue: "Go on." }
+    let proposal = typed_treatment(s, item, false)?
+    assert proposal.renderer.is_empty() && proposal.world.is_empty() && proposal.treatment == item.treatment
+    assert proposal.limitation.contains("dialogue")
+    s.dialogue = ""
+    s.transition = "flow"
+    assert typed_treatment(s, item, false)?.limitation.contains("Flow")
+}
+
+test "turning on local during a selective review activates the earlier setup of a skipped shot" {
+    let p = paper_edit()
+    let waiting = apply_board(p, two_angles(p), [])?
+    let old = waiting.shots[1].treatment
+    waiting.prefer_local_3d = true
+    let pass = two_angles(waiting)
+    pass.bible = "Brass suspended in charcoal."
+    pass.shots[1].treatment = "A revision to skip."
+    let now = apply_board(waiting, pass, ["answer"])?
+    assert now.shots[1].treatment == old && is_directed(now.shots[1]) && now.shots[1].standby.is_none()
+}
+
+test "undoing an unrelated edit keeps directed footage made in the meantime" {
+    let p = paper_edit()
+    let done = p.shots[1].clone()
+    done.video_path = "/x/wick.mp4"
+    done.status = "rendered"
+    done.media_direction = notes_stamp(p, done)
+    done.render_key = shot_render_key(p, done)
+    let changed = p.clone()
+    changed.shots[1].prompt = "A different action."
+    keep_shot_in(mut changed, done)
+    assert changed.shots[1].video_path.is_empty()
+    assert changed.shots[1].takes.len() == 1
+    keep_shot_in(mut p, done)
+    assert p.shots[1].video_path == done.video_path
+    assert !shot_needs_render(p, p.shots[1])
+    assert p.shots[1].takes.len() == 1
+}
+
+test "the writing context sends a greenhouse once and keeps the selected camera's actual pose" {
+    let p = paper_edit()
+    p.prefer_local_3d = true
+    let film = apply_board(p, two_angles(p), [])?
+    let serial = board_context(film, ["held", "answer"], "", "")
+    assert serial.contains("\"type\":\"sphere\"")
+    assert !serial.contains("current_view")
+    assert serial.contains("\"elapsed_ms\":")
+    let single = board_context(film, ["answer"], "answer", "Keep our window")
+    assert single.contains("\"current_view\":") && single.contains("\"position\":[2,0,1]")
+    assert !single.contains("\"scene\":")
+    let carry = preview_handoff(p, two_angles(p), "answer")?
+    assert carry.contains("\"position\":[2,0,1]") && !carry.contains("sphere")
+}
+
+test "compact held states keep added and removed entities, missing fields and sparse camera changes" {
+    let base = std.json.Value.parse(r#"{"objects":[{"id":"a","type":"sphere","position":[0,1,0]},{"id":"b","type":"box"}],"camera":{"focus":1.2,"lens":40},"lights":[{"id":"key","power":80}]}"#)?
+    let next = std.json.Value.parse(r#"{"objects":[{"id":"a","type":"sphere","position":[2,0,0]},{"id":"c","type":"cone"}],"camera":{"lens":32},"lights":[{"id":"key","power":80}]}"#)?
+    let delta = changed_fields(base, next, true)
+    assert !delta.encode().contains("sphere") && !delta.encode().contains("power")
+    assert scene_patch(base, delta, true)? == next
+}
+
+test "a later planning section can animate a prop introduced before a cutaway" {
+    let host = paper_edit()
+    host.prefer_local_3d = true
+    host.worlds = two_angles(host).worlds.clone()
+    host.worlds[0].renderer = "baku_3d"
+    let added = std.json.Value.parse(r#"{"objects":[{"id":"postcard","type":"box","keys":[{"t":1,"position":[1,0,1]}]}]}"#)?
+    let before = Plan { shots: [
+        Shot { id: "shot-01", name: "Delivery", kind: "baku_3d", template: "directed", world: "hall", scene: added, duration_ms: 3100 },
+        Shot { id: "shot-02", name: "A cutaway", kind: "title_card", duration_ms: 1800 },
+    ] }
+    let prompt = production_contract(host, "", before)?
+    assert prompt.contains("postcard") && prompt.contains("\"elapsed_ms\":3100")
+    let after = Plan { shots: [Shot { id: "shot-01", name: "Pick it up", kind: "gemini_image" }] }
+    let wire = std.json.Value.parse(r#"{"bible":"Let it travel.","worlds":[],"shots":[{"id":"shot-01","treatment":"Tilt the postcard toward the key.","renderer":"baku_3d","template":"directed","world":"hall","reset_world":false,"scene_json":"{\"objects\":[{\"id\":\"postcard\",\"rotation\":[15,0,0]}]}","bloodshot_json":"","limitation":""}]}"#)?
+    direct_section(mut after, host, before, wire)?
+    assert after.shots.len() == 1 && after.shots[0].id == "shot-01"
+    assert after.shots[0].scene.encode().contains("rotation")
+    let edit = before.clone()
+    append_section(mut edit, after, 1, 4900)
+    host.shots = edit.shots.clone()
+    let result = resolve_scene(host, host.shots[2])?.encode()
+    assert result.contains("\"rotation\":[15,0,0]") && result.contains("\"position\":[1,0,1]")
+}
+
+test "one camera edit can deliberately leave later angles on the original light and clock" {
+    let p = paper_edit()
+    p.prefer_local_3d = true
+    let film = apply_board(p, two_angles(p), [])?
+    let original = shot_render_key(film, film.shots[1])
+    let edit = read_optics(film, "held")?
+    edit.exposure = "1.5"
+    let throughout = apply_optics(film, edit)?
+    assert read_optics(throughout, "answer")?.exposure == "1.5"
+    assert shot_render_key(throughout, throughout.shots[1]) != original
+    edit.only_here = true
+    let separate = apply_optics(film, edit)?
+    assert read_optics(separate, "held")?.exposure == "1.5"
+    assert read_optics(separate, "answer")?.exposure == "0"
+    assert separate.shots[1].world_pose.is_some() && shot_render_key(separate, separate.shots[1]) == original
+    assert elapsed_in_set(separate, separate.shots[1]) == elapsed_in_set(film, film.shots[1])
+    update_scene_data(mut separate, 1, .Null, false, .None, .Some(false))?
+    assert read_optics(separate, "answer")?.exposure == "1.5"
+}
+
+test "an isolated revision leaves the next set visit intact across cutaways and can be undone" {
+    let p = paper_edit()
+    p.prefer_local_3d = true
+    let film = apply_board(p, two_angles(p), [])?
+    let next = film.shots[1].clone()
+    let _ = film.shots.try_remove(1)
+    film.shots.push(Shot { id: "outside", name: "Window", kind: "title_card" })
+    film.shots.push(move next)
+    let preview = BoardPreview { source: board_source(film), bible: "", target: "held", only_here: true,
+        shots: [ShotTreatment { id: "held", renderer: "blender_3d", template: "directed", world: "hall",
+            scene: std.json.Value.parse(r#"{"objects":[{"id":"lamp","position":[1,0,1]}]}"#)?, treatment: "Hold the lamp closer." }] }
+    let out = apply_board(film, preview, [])?
+    assert out.shots[1] == film.shots[1]
+    assert resolve_scene(out, out.shots[2])? == resolve_scene(film, film.shots[2])?
+    assert out.shots[2].world_pose.is_some()
+    assert next_visit(out, 0, "hall").is_none()
+    assert film.shots[2].world_pose.is_none()
+    preview.only_here = false
+    let live = apply_board(film, preview, [])?
+    assert live.shots[2].world_pose.is_none() && resolve_scene(live, live.shots[2])? != resolve_scene(out, out.shots[2])?
+}
+
+test "the reviewer can keep a necessary prop in a later view without rewriting a failed request" {
+    provide { std.sys.Host } {
+        let p = paper_edit()
+        p.prefer_local_3d = true
+        let film = apply_board(p, two_angles(p), [])?
+        film.shots[1].scene = std.json.Value.parse(r#"{"objects":[{"id":"lamp","position":[1,2,1]}]}"#)?
+        film.shots[1].setup_key = setup_fingerprint(film.shots[1])
+        let hide = std.json.Value.parse(r#"{"objects":[{"id":"lamp","remove":true},{"id":"empty_plinth","type":"box","size":[1,1,1]}]}"#)?
+        let receipt = BoardPreview { source: board_source(film), bible: "", target: "held",
+            shots: [ShotTreatment { id: "held", renderer: "blender_3d", template: "directed", world: "hall",
+                scene: hide, treatment: "Leave the plinth vacant in this view." }] }
+        assert (try apply_board(film, receipt, [])).is_err()
+        review_continuity(resolve_repo_root(), film, mut receipt)?
+        assert receipt.only_here && receipt.log.contains("later shots")
+        let cut = apply_board(film, receipt, [])?
+        assert !resolve_scene(cut, cut.shots[0])?.encode().contains("lamp")
+        assert resolve_scene(cut, cut.shots[1])? == resolve_scene(film, film.shots[1])?
+        receipt.shots[0].scene = std.json.Value.parse(r#"{"camera":{"position":[1,2]}}"#)?
+        receipt.only_here = false
+        assert (try review_continuity(resolve_repo_root(), film, mut receipt)).is_err()
+    }
+}
+
+test "manual setups may be invited for one review without unlocking independent shots and files" {
+    let p = paper_edit()
+    p.prefer_local_3d = true
+    p.shots[0].treatment = "Keep my pool of amber."
+    p.shots[1].independent = true
+    p.shots.push(Shot { id: "custom", name: "Custom", kind: "blender_3d", blend_path: "/tmp/edit.blend" })
+    let scope = board_scope(p)
+    assert scope.automatic == 0 && scope.manual == 1 && scope.requests == 1
+    assert selected_targets(p, "", true) == ["held"] && board_targets(p, "").is_empty()
+    let plan = two_angles(p)
+    plan.include_manual = true
+    plan.shots = plan.shots.slice(0, 1)
+    assert (try apply_board(p, plan, [])).is_err()
+    plan.source = proposal_source(p, true)
+    let changed = apply_board(p, plan, [])?
+    assert changed.shots[0].kind == "blender_3d" && protected_setup(changed.shots[0])
+    assert changed.shots[1] == p.shots[1] && changed.shots[2] == p.shots[2]
+    assert board_targets(changed, "").is_empty()
+    let kept = apply_board(p, plan, ["held"])?
+    assert kept.shots == p.shots && kept.worlds.is_empty()
+    plan.target = "held"
+    assert (try apply_board(p, plan, [])).is_err()
+}
+
+test "planner estimates use the actual eight shot pass size and exclude custom and independent shots" {
+    let p = paper_edit()
+    for i in 0..6u64 { p.shots.push(Shot { id: "t-$i", name: "Angle", kind: "gemini_image" }) }
+    assert board_scope(p).requests == 1
+    p.shots.push(Shot { id: "extra", name: "Ninth", kind: "gemini_image", treatment: "Manual" })
+    let scope = board_scope(p)
+    assert scope.automatic == 8 && scope.manual == 1 && scope.requests == 1 && scope.with_manual == 2
+    p.shots[8].independent = true
+    assert board_scope(p).with_manual == 1
+}
+
+test "converting one clip takes only its own staged setup, including after reopening" {
+    let initial = paper_edit()
+    let p = apply_board(initial, two_angles(initial), [])?
+    p.prefer_local_3d = true
+    let changed = convert_shot(p, "held", "local")?
+    assert is_directed(changed.shots[0]) && changed.shots[1] == p.shots[1]
+    let reopened = std.json.decode<Project>(std.json.encode(changed))?
+    let restored = convert_shot(reopened, "held", "image")?
+    assert restored.shots[0].prompt == p.shots[0].prompt && restored.shots[0].standby.is_some()
+    assert restored.shots[1] == p.shots[1]
+    let local = convert_shot(restored, "held", "local")?
+    assert local.shots[0].scene == changed.shots[0].scene && local.shots[0].world == changed.shots[0].world
+}
+
+test "a new board can patch one property without replacing a previous camera, object or product" {
+    let p = paper_edit()
+    p.prefer_local_3d = true
+    let local = apply_board(p, two_angles(p), [])?
+    let angle = local.shots[1]
+    let wire = WireShot { id: angle.id.clone(), treatment: "Bring it closer.", renderer: angle.kind.clone(), template: "", world: "", reset_world: false,
+        scene_json: r#"{"patch":{"camera":{"lens":101},"objects":[{"id":"lamp","rotation":[12,0,0]}]}}"#, bloodshot_json: "", limitation: "" }
+    let change = typed_treatment(angle, wire, false)?
+    assert change.preserve_pose && change.world == angle.world && change.template == angle.template
+    let board = BoardPreview { source: board_source(local), bible: "Hold the lamp.", shots: [two_angles(p).shots[0].clone(), change.clone()] }
+    let edited = apply_board(local, board, [])?
+    let view = resolve_scene(edited, edited.shots[1])?.encode()
+    assert view.contains("\"lens\":101") && view.contains("[5,-1,1]") && view.contains("[2,0,1]") && view.contains("[12,0,0]")
+    assert typed_treatment(edited.shots[1], wire, false)?.scene == change.scene
+    assert (try typed_treatment(p.shots[1], wire, false)).is_err()
+    wire.world = "another-set"
+    assert (try typed_treatment(angle, wire, false)).is_err()
+    wire.world = ""
+    wire.scene_json = r#"{"patch":{},"camera":{}}"#
+    assert (try typed_treatment(angle, wire, false)).is_err()
+    wire.scene_json = ""
+    wire.renderer = "bloodshot_3d"
+    wire.bloodshot_json = r#"{"patch":{"light":132}}"#
+    let product = Shot { id: "answer", name: "Glass", kind: "bloodshot_3d", template: "product_turntable",
+        bloodshot: .Some(BloodshotSettings { shape: "perfume", orbit: 6, light: 98, roughness: 9 }) }
+    let effect = typed_treatment(product, wire, false)?
+    assert studio_settings(effect.bloodshot)? == BloodshotSettings { shape: "perfume", orbit: 6, light: 132, roughness: 9 }
+}
+
+test "new 3D clips start with an action and wait for a local build, and AI tiles are explicit" {
+    provide { std.sys.Host } {
+        let s = new_studio("/nowhere", "", Project { id: "film", name: "Local", prefer_local_3d: true })
+        add_clip(mut s, "local")
+        set_field(mut s, .Prompt, "A spoon settles into a fallen nest.")
+        assert s.p.shots.len() == 1 && scene_needed(s.p, s.p.shots[0])
+        assert !local_picture(s.p, s.p.shots[0]) && !s.p.shots[0].prompt.is_empty()
+        assert board_targets(s.p, s.p.shots[0].id) == [s.p.shots[0].id.clone()]
+        add_clip(mut s, "gemini_veo")
+        assert s.p.prefer_local_3d && s.p.shots[1].render_override == "keep" && !local_picture(s.p, s.p.shots[1])
+    }
+}
+
+test "studio lens edits keep the light sweep, label and focus pull intact" {
+    let p = paper_edit()
+    let cfg = studio_settings(std.json.Value.parse(r#"{"shape":"perfume","samples":32,"orbit":9,
+        "design":{"lens":65,"label":"INK","focus":0.25,"rack":0.2,"sweep":-21,"transmission":1,"level":0.7}}"#)?)?
+    p.shots[1] = Shot { id: "answer", name: "Glass", kind: "bloodshot_3d", template: "product_turntable",
+        headline: "Ink", bloodshot: .Some(cfg.clone()) }
+    let edit = read_optics(p, "answer")?
+    assert edit.lens == "65" && edit.animated && edit.aperture == "8"
+    assert std.num.parse_f64(edit.focus)? == 2.5 && apply_optics(p, edit)? == p
+    edit.lens = "82"
+    edit.exposure = "-0.75"
+    edit.focus = "-3.5"
+    let out = apply_optics(p, edit)?
+    let actual = out.shots[1].bloodshot ?? BloodshotSettings {}
+    let d = actual.design ?? .Null
+    assert out.shots[0] == p.shots[0] && protected_setup(out.shots[1])
+    assert actual.shape == cfg.shape && actual.orbit == cfg.orbit && actual.samples == cfg.samples
+    assert studio_number(d, "lens", 0.0) == 82.0 && studio_number(d, "exposure", 0.0) == -0.75
+    assert studio_number(d, "focus", 0.0) == -0.35 && studio_number(d, "rack", 0.0) == 0.2
+    assert studio_number(d, "sweep", 0.0) == -21.0 && json_text(d, "label") == "INK"
+    assert (try apply_optics(out, edit)) is .Err(e) && e.code == "stale_direction"
+    edit.aperture = ""
+    assert (try apply_optics(p, edit)).is_err()
+    edit.aperture = "1.2"
+    edit.focus = "16"
+    assert (try apply_optics(p, edit)).is_err()
+    edit.focus = "0"
+    edit.lens = "14"
+    assert (try apply_optics(p, edit)).is_err()
+    p.shots[1].bloodshot = .Some(BloodshotSettings {})
+    assert (try read_optics(p, "answer")).is_err()
+}

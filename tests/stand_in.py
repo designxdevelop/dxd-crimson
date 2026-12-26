@@ -3,10 +3,24 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
 
 EXE = ".exe" if os.name == "nt" else ""
+
+
+def copy_package(root, work):
+    """Build isolated doubles from the same locked dependencies as the editor.
+
+    Project-local packages can still be present after the global cache is
+    pruned. Copy only the source trees, never a compiler store or build output.
+    """
+    for part in ("package.blood", "package.lock"):
+        shutil.copyfile(root / part, work / part)
+    deps = Path(".blood") / "pkgs"
+    if (root / deps).is_dir():
+        shutil.copytree(root / deps, work / deps, symlinks=True)
 
 
 def stand_in(work, name, script, *args):

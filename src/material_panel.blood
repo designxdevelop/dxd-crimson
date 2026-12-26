@@ -1,0 +1,238 @@
+namespace dxd_crimson
+
+priv const MATERIAL_PAGE: u64 = 12
+
+priv fn toggle_materials(mut s: Studio) {
+    s.writing = .None
+    if s.board.materials.id == s.sel { s.board.materials = MaterialEdit {}; return }
+    match (try read_materials(s.p, s.sel)) {
+        .Err(e) => say(mut s, e.message, true),
+        .Ok(edit) => {
+            s.board.optics = LensEdit {}
+            s.board.materials = edit.clone()
+            s.board.material_index = edit.entries.find_index(|m| !m.part_name.is_empty() || !m.imported.is_empty()) ?? 0
+            s.board.material_start = (s.board.material_index / MATERIAL_PAGE) * MATERIAL_PAGE
+            s.board.choosing_material = false
+            s.board.choosing_map = false
+        },
+    }
+}
+
+priv fn edit_surface_field(mut s: Studio, field: Field, text: str) {
+    let at = s.board.material_index
+    if s.board.materials.id != s.sel || at >= s.board.materials.entries.len() { return }
+    match field {
+        .SurfaceTint => { s.board.materials.entries[at].color = text.clone() },
+        .SurfaceRoughness => { s.board.materials.entries[at].roughness = text.clone() },
+        .SurfaceScale => { s.board.materials.entries[at].scale = text.clone() },
+        .SurfaceAmount => { s.board.materials.entries[at].amount = text.clone() },
+        .SurfaceMatch => { s.board.materials.entries[at].match_color = text == "yes" },
+        .SurfaceTexture => {
+            let previous = s.board.materials.entries[at].texture.clone()
+            let tint = std.text.lower(s.board.materials.entries[at].color.trim())
+            if !bundled_surface(text) { s.board.materials.entries[at].match_color = false }
+            else if previous.is_empty() && !tint.is_empty() && tint != "#ffffff" {
+                s.board.materials.entries[at].match_color = true
+            }
+            s.board.materials.entries[at].texture = text.clone()
+            s.board.choosing_map = false
+            s.writing = .None
+        },
+        _ => {},
+    }
+}
+
+priv fn save_materials(mut s: Studio) needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if s.locked() || s.sel != s.board.materials.id { return }
+    let result: Result<Project, CrimsonError> = try {
+        let next = apply_materials(s.p, s.board.materials)?
+        if next != s.p { preflight_setup_change(s.repo_root, s.p, next)? }
+        move next
+    }
+    match move result {
+        .Err(e) => say(mut s, e.message, true),
+        .Ok(p) => {
+            s.board.materials = MaterialEdit {}
+            if p != s.p {
+                take_board(mut s, move p)
+                say(mut s, "Materials saved. Preview to see the change.", false)
+            }
+        },
+    }
+}
+
+priv fn surface_target(s: Studio) -> str {
+    let at = s.board.material_index
+    if s.board.materials.id != s.sel || at >= s.board.materials.entries.len() { return "" }
+    "${s.sel}/${s.board.materials.entries[at].id}"
+}
+
+/// The picker might return after a change of selection or a concurrent edit.
+/// Import into the project library; only Apply changes the shot.
+priv fn prepare_texture(mut s: Studio, target: str, paths: [str]) -> JobSpec needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    let stale = scene_error("The selection changed. Choose the material again.")
+    if target.is_empty() || target != surface_target(s) || s.home { fail stale }
+    if s.busy() { fail scene_error("Wait for the current job to finish before adding maps.") }
+    save_now(mut s)
+    if s.save_at != 0 { fail scene_error("Save this project before importing textures.") }
+    if board_source(s.p) != s.board.materials.source { fail stale }
+    let files: Vec<str> = []
+    for path in paths { files.push(path.clone()) }
+    JobSpec { kind: "texture", target: target.clone(), project: s.p.clone(), root: s.root.clone(), files }
+}
+
+priv fn attach_texture(mut s: Studio, mut pool: Vec<std.sys.IoChild>, target: str, paths: [str])
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { CrimsonError } {
+    if paths.is_empty() { return }
+    let spec = prepare_texture(mut s, target, paths)?
+    start(mut s, mut pool, move spec, "Importing texture maps", 0)
+}
+
+priv fn texture_job(spec: JobSpec) -> JobEvent needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    let (proposed, id) = add_texture_set(spec.root, spec.project, spec.files)?
+    let .Some(at) = proposed.surfaces.find_index(|a| a.id == id) else { fail scene_error("The texture could not be imported.") }
+    JobEvent { done: true, surface: .Some(proposed.surfaces[at].clone()) }
+}
+
+priv fn receive_texture(mut s: Studio, j: Job, e: JobEvent) needs { std.sys.Fs, std.sys.Clock } {
+    if !e.done || s.home || j.project != s.p.id { return }
+    if !e.error.is_empty() { return say(mut s, first_line(e.error), true) }
+    let .Some(asset) = e.surface.clone() else { return say(mut s, "The texture import did not finish.", true) }
+    check_disk(mut s)
+    let selected = j.target == surface_target(s) && s.board.materials.source == board_source(s.p)
+    asset.id = available_surface_id(s.p, asset)
+    let name = asset.id.clone()
+    if !s.p.surfaces.any(|a| a.id == name) {
+        let next = s.p.clone()
+        next.surfaces.push(move asset)
+        if (try check_surfaces(next)) is .Err(error) { return say(mut s, error.message, true) }
+        take_board(mut s, move next)
+        save_now(mut s)
+        if s.save_at != 0 { return }
+    }
+    if !selected {
+        return say(mut s, "Imported ‘$name’. Select it in Materials to use it.", false)
+    }
+    s.board.materials.source = board_source(s.p)
+    edit_surface_field(mut s, .SurfaceTexture, name)
+    say(mut s, "Imported ‘$name’. Apply to use it on this material.", false)
+}
+
+/// Load the small Baku proofs once, only after opening Texture. A missing
+/// sample keeps its text button and can still be picked.
+priv fn show_swatches(mut s: Studio, mut sh: ui.Window) needs { ui.WindowHost, std.sys.Fs } {
+    if !s.board.choosing_map || !s.swatches.is_empty() { return }
+    for scan in surface_scans() {
+        let id = ui.ImageId { raw: 0u32 }
+        let file = std.path.join(s.repo_root, "web/surfaces/${swatch_file(scan)}")
+        if (try std.sys.Fs.read(file)) is .Ok(raw) && (try image.decode(raw, image.Caps { max_pixels: 256 * 96 })) is .Ok(img) {
+            id = sh.upload_image(img.pixels, img.w.to_u64(), img.h.to_u64())
+        }
+        s.swatches.push(id)
+    }
+}
+
+priv fn swatch_grid(s: Studio, mut v: ui.View<StudioMsg>, current: str) {
+    v.grid("swatches", ui.Box { gap: 6.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+        for i in 0..s.board.materials.scans.len() {
+            let item = s.board.materials.scans[i]
+            let on = item.id == current
+            let st = v.style(ui.Style { bg: .Some(rgb(WELL)), radius: 5.0, clip_children: true, border_w: 2.0,
+                border: .Some(rgb(if on { TEXT } else { WELL })), hover_border: .Some(rgb(if on { TEXT } else { HOVER })) })
+            v.col_ix(i, ui.Box { gap: 4.0, align: .Center, style: st, pad: ui.Insets { left: 2.0, right: 2.0, top: 2.0, bottom: 5.0, specified: true } }) { mut v =>
+                v.on_click(StudioMsg.Set { field: .SurfaceTexture, text: item.id.clone() })
+                if i < s.swatches.len() && s.swatches[i].raw != 0u32 {
+                    v.stack("frame", ui.Box { w: pt(132.0), h: pt(32.0), align: .Center, justify: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                        v.image("scan", ui.Size { w: 132.0, h: 49.5 }, s.swatches[i])
+                    }
+                }
+                txt(mut v, "label", item.label, 11.5, ui.FACE_MEDIUM, if on { TEXT } else { MUTED })
+            }
+        }
+    }
+}
+
+priv fn material_choice(mut v: ui.View<StudioMsg>, key: str, m: MaterialControls, icon: str, action: BoardAction) {
+    let st = v.style(ui.Style { bg: .Some(rgb(if key == "surface" { RAISED } else { WELL })),
+        hover_bg: .Some(rgb(HOVER)), radius: 5.0, pad: ui.Insets.xy(10.0, 5.0) })
+    v.row(key, ui.Box { gap: 9.0, align: .Center, style: st }) { mut v =>
+        if !icon.is_empty() { v.on_click(StudioMsg.Board(action)) }
+        let hex = parse_hex(m.color) ?? (if m.texture.is_empty() { 0xbbbbbbu32 } else { 0xffffffu32 })
+        v.stack("tint", ui.Box { w: pt(16.0), h: pt(16.0), style: v.style(ui.Style { bg: .Some(rgb(hex)), radius: 4.0 }) }) { mut v => v.space() }
+        v.col("title", ui.Box { w: .Fill }) { mut v =>
+            let name = if !m.imported.is_empty() { m.imported } else if !m.part_name.is_empty() { m.part_name } else { m.id }
+            one_line(mut v, "name", name, 13.0, ui.FACE_SEMIBOLD, TEXT)
+            if !m.usage.is_empty() { one_line(mut v, "objects", m.usage, 11.5, ui.FACE_REGULAR, MUTED) }
+        }
+        if !icon.is_empty() { symbol(mut v, "indicator", icon, 11.0, MUTED) }
+    }
+}
+
+priv fn material_picker(s: Studio, mut v: ui.View<StudioMsg>, sh: Shot) {
+    let edit = s.board.materials
+    let at = s.board.material_index
+    let n = edit.entries.len()
+    if sh.id != edit.id || at >= n { return }
+    let m = edit.entries[at]
+    let picking = n > 1 && s.board.choosing_material
+    let icon = if n == 1 { "" } else if picking { "chevron.up" } else { "chevron.down" }
+    material_choice(mut v, "surface", m, icon, .ChooseMaterial)
+    if picking {
+        let start = s.board.material_start
+        let end = std.num.min(n, start + MATERIAL_PAGE)
+        if n > MATERIAL_PAGE {
+            v.row("pages", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                let back = if start >= MATERIAL_PAGE { start - MATERIAL_PAGE } else { 0u64 }
+                btn(mut v, "back", "", "Previous", Face { off: start == 0 }, StudioMsg.Board(.MaterialPage(back)))
+                v.space()
+                label(mut v, "count", "${start + 1}–$end of $n")
+                v.space()
+                btn(mut v, "next", "", "Next", Face { off: end == n }, StudioMsg.Board(.MaterialPage(end)))
+            }
+        }
+        for i in start..end {
+            if i != at {
+                material_choice(mut v, "other-$i", edit.entries[i], "chevron.right", .Material(i))
+            }
+        }
+        return
+    }
+    if !m.imported.is_empty() {
+        board_info(mut v, "replace", "Changing a setting replaces this finish. The original model stays intact.", false)
+    }
+    let source = if m.texture.is_empty() { "From scene" } else if m.texture == "artwork" { "Clip image" }
+        else if edit.scans.find_index(|a| a.id == m.texture) is .Some(ix) { edit.scans[ix].label.clone() }
+        else { m.texture.clone() }
+    btn(mut v, "map", if s.board.choosing_map { "chevron.up" } else { "chevron.down" }, "Texture · $source", Face { wide: true }, StudioMsg.Board(.ChooseMap))
+    if s.board.choosing_map {
+        btn(mut v, "import", "folder", "Import texture maps…", Face { wide: true, off: s.busy() }, StudioMsg.PickTexture)
+        let choices: Vec<(str, str)> = [("", "From scene")]
+        if !sh.image_path.is_empty() { choices.push(("artwork", "Clip image")) }
+        for a in s.p.surfaces {
+            if !m.unlit || !a.color.is_empty() { choices.push((a.id.clone(), a.id.clone())) }
+        }
+        for (id, label) in choices {
+            btn(mut v, "source-$id", if id == m.texture { "checkmark" } else { "" }, label,
+                Face { wide: true, tone: .Quiet, h: 27.0 }, StudioMsg.Set { field: .SurfaceTexture, text: id.clone() })
+        }
+        swatch_grid(s, mut v, m.texture)
+        board_info(mut v, "help", "Samples show each texture under a side light. Preview the shot to see your lighting and tint.", false)
+        return
+    }
+    optical_control(s, mut v, "Tint", if m.texture.is_empty() { "#bbbbbb" } else { "#ffffff" }, .SurfaceTint, m.color)
+    if !m.unlit { optical_control(s, mut v, "Roughness (0–1)", "0.5", .SurfaceRoughness, m.roughness) }
+    if !m.texture.is_empty() {
+        optical_control(s, mut v, if m.metric { "Tile width (m)" } else { "Repeats" }, "1", .SurfaceScale, m.scale)
+        optical_control(s, mut v, "Strength (0–1)", "1", .SurfaceAmount, m.amount)
+        if bundled_surface(m.texture) && (!m.color.trim().is_empty() || m.match_color) {
+            board_toggle(mut v, "match_color", "Match material tint", m.match_color,
+                StudioMsg.Set { field: .SurfaceMatch, text: if m.match_color { "no" } else { "yes" } })
+        }
+        if !m.match_color { board_info(mut v, "paint", "White (#ffffff) keeps the image colors.", false) }
+    }
+    if m.animated { board_info(mut v, "animated", "Later material keys stay in place.", false) }
+    if find_shot_index(s.p, sh.id) is .Some(ix) && next_visit(s.p, ix, sh.world).is_some() {
+        board_toggle(mut v, "limit_surface", "Keep later shots unchanged", edit.only_here, StudioMsg.Board(.LimitMaterials))
+    }
+    btn(mut v, "save_materials", "", "Apply materials", Face { tone: .Main, wide: true, off: s.locked() }, StudioMsg.Board(.ApplyMaterials))
+}

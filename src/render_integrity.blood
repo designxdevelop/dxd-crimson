@@ -1,0 +1,61 @@
+namespace dxd_crimson
+
+/// Shared checks for completed Cycles takes and recoverable Metal sections.
+@derive(std.Json)
+priv struct LocalVideoTrack { codec_name: str, width: u64, height: u64, time_base: str, duration_ts: u64 }
+@derive(Copy, std.Json)
+priv struct LocalVideoFrame { pts: u64 }
+@derive(std.Json)
+priv struct LocalMovie { streams: Vec<LocalVideoTrack>, frames: Vec<LocalVideoFrame> }
+
+/// Decode every frame. Container metadata alone can survive a truncated file.
+/// AVFoundation uses a 600 Hz clock, so some frame rates need rounded ticks.
+priv fn movie_timing(data: LocalMovie, size: str, count: u64, fps: u64) -> bool {
+    if data.streams.len() != 1 || data.frames.len() != count || count == 0 { return false }
+    let s = data.streams[0]
+    if s.codec_name != "h264" || "${s.width}x${s.height}" != size || !s.time_base.starts_with("1/") { return false }
+    let hz = std.num.parse_u64(s.time_base[2..s.time_base.len()]) ?? 0
+    if hz < fps || fps == 0 || data.frames[0].pts != 0 { return false }
+    for i in 0..=count {
+        let pts = if i == count { s.duration_ts } else { data.frames[i].pts }
+        if i > 0 && pts <= data.frames[i - 1].pts { return false }
+        if (pts.to_f64() - i.to_f64() * hz.to_f64() / fps.to_f64()).abs() > 0.5 { return false }
+    }
+    true
+}
+
+priv fn valid_section(probe: str, path: str, size: str, count: u64, fps: u64) -> bool needs { std.sys.Process } {
+    verify_movie(probe, path, size, count, fps, false)
+}
+
+/// Baku adds a silent audio track when encoding a complete take. Metal's
+/// recoverable sections still have to contain exactly one stream.
+priv fn verify_movie(probe: str, path: str, size: str, count: u64, fps: u64, with_audio: bool) -> bool needs { std.sys.Process } {
+    let args: Vec<str> = ["-v", "error", "-protocol_whitelist", "file", "-f", "mov", "-of", "json"]
+    if with_audio { args.push("-select_streams"); args.push("v") }
+    args.push("-show_entries")
+    args.push("stream=codec_name,width,height,time_base,duration_ts:frame=pts")
+    args.push(path.clone())
+    let .Ok(result) = try run_cmd(probe, args, "", 120) else { return false }
+    if exit_code_of(result.status) != 0 || !result.stderr.trim().is_empty() { return false }
+    let .Ok(data) = try std.json.decode<LocalMovie>(result.stdout) else { return false }
+    movie_timing(data, size, count, fps)
+}
+
+test "Recovered clip timing requires the right silent movie and every frame in order" {
+    let data = LocalMovie {
+        streams: [LocalVideoTrack { codec_name: "h264", width: 640, height: 360, time_base: "1/600", duration_ts: 75 }],
+        frames: [LocalVideoFrame { pts: 0 }, LocalVideoFrame { pts: 25 }, LocalVideoFrame { pts: 50 }],
+    }
+    assert movie_timing(data, "640x360", 3, 24)
+    assert !movie_timing(data, "640x360", 3, 30) && !movie_timing(data, "640x360", 2, 24)
+    assert !movie_timing(data, "800x450", 3, 24)
+    data.frames[1].pts = 26
+    assert !movie_timing(data, "640x360", 3, 24)
+    data.frames[1].pts = 25
+    data.streams[0].duration_ts = 74
+    assert !movie_timing(data, "640x360", 3, 24)
+    data.streams[0].duration_ts = 75
+    data.streams[0].codec_name = "hevc"
+    assert !movie_timing(data, "640x360", 3, 24)
+}

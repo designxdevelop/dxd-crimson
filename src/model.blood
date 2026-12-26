@@ -93,6 +93,34 @@ pub struct Shot {
     pub kind: str = "title_card",
     pub duration_ms: u64 = 3000,
     pub prompt: str = "",
+    /// The original action stays in prompt. These notes never replace it.
+    pub direction: str = "",
+    pub treatment: str = "",
+    pub independent: bool = false,
+    /// Empty follows the board, "local" requires local, "keep" retains this method.
+    pub render_override: str = "",
+    pub local_issue: str = "",
+    /// Readout for the attached media, retained when switching between takes.
+    @std.Json(omit_empty: true)
+    pub render_notes: str = "",
+    /// Notes used on the last model generation, for the next-take indicator.
+    @std.Json(omit_empty: true)
+    pub media_direction: str = "",
+    /// A take can change the lens or an object's pose without copying the set.
+    pub world: str = "",
+    pub reset_world: bool = false,
+    /// Saved only if a board pass would change an excluded shot's incoming state.
+    @std.Json(omit_empty: true)
+    pub world_pose: Option<WorldPose> = .None,
+    /// Pieces of one take keep their original animation clock through a split.
+    pub scene_take: str = "",
+    pub scene_span_ms: u64 = 0,
+    pub scene: std.json.Value = .Null,
+    /// A local alternative accepted before the user turns on Prefer Local 3D.
+    pub standby: Option<ShotTreatment> = .None,
+    pub standby_key: str = "",
+    /// Detect manual changes to a prior setup independently of the written action.
+    pub setup_key: str = "",
     pub headline: str = "",
     pub subheadline: str = "",
     pub template: str = "product_turntable",
@@ -132,6 +160,10 @@ pub struct Shot {
     pub after: str = "",
     /// Every version that was made of it, oldest first, the one that plays now among them. See takes.blood.
     pub takes: Vec<Shot> = [],
+    /// One last setup per other medium, including designs that have no media yet.
+    /// Like takes, these are flat snapshots. Switching is reversible across saves.
+    @std.Json(omit_empty: true)
+    pub alternatives: Vec<Shot> = [],
 }
 
 /// Somebody or something that comes back in a film and has to look the same every time.
@@ -171,6 +203,8 @@ pub struct AudioClip {
     /// How long an effect should be made, 0 for the usual length.
     pub ask_ms: u64 = 0,
     pub volume: u64 = 100,
+    /// Lower music during speech. Already mixed stems can keep their authored levels.
+    pub auto_duck: bool = true,
     /// How long it takes to come up and to go away. None is the usual: a moment, and 1.2 seconds at the end of music.
     pub fade_in_ms: Option<u64> = .None,
     pub fade_out_ms: Option<u64> = .None,
@@ -178,6 +212,9 @@ pub struct AudioClip {
     pub last_error: str = "",
     /// Fingerprint of the words, voice and style it was generated from.
     pub render_key: str = "",
+    /// A bundled local sound take follows the current plan. Imported files leave this blank.
+    @std.Json(omit_empty: true)
+    pub local_draft: str = "",
 }
 
 @derive(std.Json, std.Eq)
@@ -212,8 +249,25 @@ pub struct Project {
     pub story_length: StoryLength = StoryLength {},
     /// How the video feels: one of STYLES, or the user's own words. Empty leaves the direction to the brief.
     pub style: str = "",
-    /// A planning preference. It never changes the renderer of an existing clip.
+    /// Applies to planning and production. A clip can explicitly keep its method.
     pub prefer_local_3d: bool = false,
+    /// Empty infers a walkthrough only from the filmmaker’s own brief.
+    @std.Json(omit_empty: true)
+    pub site_use: str = "",
+    /// A short factual reference for later changes. Never page HTML or scripts.
+    @std.Json(omit_empty: true)
+    pub story_source: str = "",
+    /// The editor's words, kept separate from the model's editable expansion.
+    pub creative_direction: str = "",
+    pub creative_bible: str = "",
+    pub render_3d: RenderProfile = RenderProfile {},
+    pub worlds: Vec<SceneWorld> = [],
+    pub surfaces: Vec<SurfaceAsset> = [],
+    /// The content belongs to this project. A scene refers to a prop by ID.
+    @std.Json(omit_empty: true)
+    pub props: Vec<PropAsset> = [],
+    @std.Json(omit_empty: true)
+    pub panoramas: Vec<PanoramaAsset> = [],
     /// For review in Ideas. Never used to seed the next storyboard.
     pub story_direction: str = "",
     pub brand: Brand = Brand {},
@@ -352,12 +406,16 @@ pub fn summarize_project(p: Project) -> ProjectSummary {
     }
 }
 
-pub fn image_prompt(p: Project, s: Shot) -> str {
+priv fn image_action(p: Project, s: Shot) -> str {
     if s.prompt.is_empty() { "${p.brand.name} marketing hero frame: ${s.headline}" } else { s.prompt.clone() }
 }
 
+pub fn image_prompt(p: Project, s: Shot) -> str {
+    "${image_action(p, s)}${shot_notes(p, s)}"
+}
+
 pub fn shot_image_key(p: Project, s: Shot) -> str {
-    "${std.hash.xxh64(std.bytes.of_str("${unnamed(s, image_prompt(p, s))}|${p.format.aspect}${cast_key(p, s)}"), 0u64)}"
+    "${std.hash.xxh64(std.bytes.of_str("${unnamed(s, image_action(p, s))}|${p.format.aspect}${cast_key(p, s)}"), 0u64)}"
 }
 
 /// The words on a clip are the words that were typed. Only where the lettering is the whole picture
@@ -382,6 +440,17 @@ pub fn is_film_title(s: Shot) -> bool { s.kind == "baku_3d" && FILM_TITLES.any(|
 
 /// Gives a clip another look. A film title is made in 3D and a flat one is drawn, so the kind goes with it.
 pub fn set_look(mut s: Shot, template: str) {
+    if s.template != template {
+        s.scene = .Null
+        s.world = ""
+        s.reset_world = false
+        s.world_pose = .None
+        s.scene_take = ""
+        s.scene_span_ms = 0
+        s.local_issue = ""
+        s.standby = .None
+        s.standby_key = ""
+    }
     if FILM_TITLES.any(|t| t.0 == template) || template == "world" { s.kind = "baku_3d" }
     else if title_look(template) != "still" || (is_film_title(s) && (template == "title_card" || template == "title_accent")) { s.kind = "title_card" }
     s.template = template.clone()
@@ -421,7 +490,7 @@ pub fn fade_ms(s: Shot) -> u64 {
 }
 
 /// A place to move through: a scene of its own, built on bridges/baku/stage.js and rendered like a photograph.
-pub fn is_world(s: Shot) -> bool { s.kind == "baku_3d" && s.template == "world" }
+pub fn is_world(s: Shot) -> bool { s.kind == "baku_3d" && (s.template == "world" || is_directed(s)) }
 
 /// The clip a world opens into at its end: the next one, when that comes in "through" it.
 pub fn opens_into(p: Project, s: Shot) -> Option<Shot> {
@@ -477,7 +546,11 @@ pub fn has_droplet(s: Shot) -> bool {
 }
 
 /// Everything that changes the picture. Length is left out: a trimmed clip still matches its media.
-pub fn shot_render_key(p: Project, s: Shot) -> str {
+pub fn shot_render_key(p: Project, s: Shot) -> str { key_with_view(p, s, "") }
+
+/// A view fingerprint can be reused while drawing an unchanged editor frame.
+/// Render jobs and persisted keys always derive their own from the document.
+priv fn key_with_view(p: Project, s: Shot, view: str) -> str {
     let b = p.brand
     let f = p.format
     let title = shown_headline(p, s)
@@ -494,7 +567,7 @@ pub fn shot_render_key(p: Project, s: Shot) -> str {
         "studio-2|${s.template}|${std.json.encode(s.bloodshot ?? BloodshotSettings {})}|$title|${s.subheadline}|${s.image_path}|${screen_site(s) ?? ""}$full"
     } else if s.kind == "baku_3d" || s.kind == "blender_3d" {
         // Rendering saves its scene in renders/; any other .blend is the user's own and decides the picture.
-        let own = if s.blend_path.contains("/renders/") { "" } else { s.blend_path.clone() }
+        let own = if output_blend(s.blend_path) { "" } else { s.blend_path.clone() }
         // The end of a world shows the beginning of the next clip, to the frame.
         let film = if opens_into(p, s) is .Some(n) { "|${std.path.file_name(n.video_path) ?? ""}+${n.trim_in_ms}-${s.trim_in_ms + s.duration_ms}" } else { "" }
         // The words count where the scene was written from them.
@@ -508,6 +581,18 @@ pub fn shot_render_key(p: Project, s: Shot) -> str {
         let stops = web_motion(s)
         if !stops.is_empty() { picture.push("|$stops") }
     }
+    // Pending requests track the brief. A finished take will use the
+    // latest notes only on an explicit remake, including after a restore.
+    if s.video_path.is_empty() && (s.kind == "gemini_image" || s.kind == "gemini_veo" || (is_world(s) && has_still(p, s))) { picture.push(shot_notes(p, s)) }
+    if scene_renderer(s.kind) {
+        if !s.scene_take.is_empty() { picture.push("|take ${render_span(s)}") }
+        if p.render_3d.quality == "auto" && auto_studio_limit(s) { picture.push("|studio-auto-24") }
+        if p.render_3d != (RenderProfile {}) { picture.push("|profile ${std.json.encode(p.render_3d)}") }
+        if is_directed(s) {
+            let key = if view.is_empty() { scene_identity(p, s) } else { view.clone() }
+            picture.push("|scene-v1 $key|clock ${elapsed_in_set(p, s)}")
+        }
+    }
     let enters = entrance(s)
     if !enters.is_empty() { picture.push("|$enters") }
     // Footage from the AI does not depend on the brand, and it is the one thing that costs real money.
@@ -520,13 +605,49 @@ pub fn shot_is_draft(s: Shot) -> bool {
     s.render_key.ends_with("-draft")
 }
 
+/// A local preference can change the preview's cadence without changing a
+/// single pixel of the final take. Record the actual draft settings so a
+/// preference change that yields the same settings still reuses the movie.
+priv fn draft_key(p: Project, s: Shot, picture: str) -> str {
+    let (w, h, fps, samples) = directed_size(p, s, true)
+    "$picture-${w}x${h}@${fps}-$samples-draft"
+}
+
+priv fn media_key(p: Project, s: Shot, draft: bool) -> str {
+    let picture = shot_render_key(p, s)
+    if draft { draft_key(p, s, picture) } else { picture }
+}
+
+/// Early drafts had only the "-draft" marker. Keep their original handling
+/// at standard settings. Before accepting one for a full-motion preview,
+/// require evidence from that release's renderer report. Never probe a
+/// movie or replay a scene during an editor redraw.
+priv fn matches_media(p: Project, s: Shot, picture: str, take: Shot) -> bool {
+    if take.render_key == picture { return true }
+    if !shot_is_draft(take) { return false }
+    if take.render_key != "$picture-draft" { return take.render_key == draft_key(p, s, picture) }
+    if !scene_renderer(s.kind) || !motion_preview(p, s) { return true }
+    let (w, h, fps, samples) = directed_size(p, s, true)
+    let n = ms_to_nearest_frame(take.source_ms, fps)
+    if n == 0 { return false }
+    let note = take.render_notes
+    if s.kind == "baku_3d" {
+        return note.starts_with("Baku · ") && (note.contains(" $n frames in ${w}x$h with $samples samples,") ||
+            note.contains(" $n verified frames in ${w}x$h with $samples samples,"))
+    }
+    s.kind == "bloodshot_3d" && note.starts_with("Bloodshot · ${w}×$h · $samples samples · ") &&
+        (samples > 2 || note.contains("/$n frames inside the gate"))
+}
+
 /// The clip's media no longer matches what the clip asks for: never rendered, changed since, or
 /// stretched past the end of what was rendered.
-pub fn shot_needs_render(p: Project, s: Shot) -> bool {
+pub fn shot_needs_render(p: Project, s: Shot) -> bool { due_with_view(p, s, "") }
+
+priv fn due_with_view(p: Project, s: Shot, view: str) -> bool {
     // Imported footage is what it is.
     if s.kind == "media" && s.image_path.is_empty() { return false }
     if s.video_path.is_empty() { return true }
-    if !s.render_key.is_empty() && s.render_key.replace("-draft", "") != shot_render_key(p, s) { return true }
+    if !s.render_key.is_empty() && !matches_media(p, s, key_with_view(p, s, view), s) { return true }
     // AI footage has the length it has; its last frame holds. Two frames of slack for the rest:
     // containers round their duration.
     s.kind != "gemini_veo" && s.source_ms > 0 && s.trim_in_ms + s.duration_ms > s.source_ms + 70
@@ -552,7 +673,7 @@ pub fn default_starter_shots(p: Project, brief: str) -> Vec<Shot> {
         headline: brand.name.clone(),
         template: if push == 2 { "slam" } else { "soft" },
     }
-    let middle = if site_in(brief) is .Some(url) {
+    let middle = if show_site(p.site_use, brief) && site_in(brief) is .Some(url) {
         Shot { id: "shot-02", name: "Website", kind: "website", duration_ms: 4000, prompt: url, camera_motion: "scroll" }
     } else {
         Shot { id: "shot-02", name: "Message", kind: "title_card", duration_ms: 3000, headline: "Say one thing.\nSay it well.", template: if push == 0 { "soft" } else { "stack_accent" } }

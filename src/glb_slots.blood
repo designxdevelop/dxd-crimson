@@ -1,0 +1,212 @@
+namespace dxd_crimson
+
+/// A short label for the local inspector. Permit numbered Blender suffixes
+/// such as Paint.001, but never paths, URLs, control characters or filenames.
+priv fn glb_slot_label(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 || name != name.trim() { return false }
+    let alphanumeric = false
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+            alphanumeric = true
+            continue
+        }
+        if c == ' ' || c == '-' || c == '_' || c == '(' || c == ')' { continue }
+        if c == '.' && alphanumeric && i + 1 < name.len() {
+            for j in i + 1..name.len() {
+                if name.byte(j) < '0' || name.byte(j) > '9' { return false }
+            }
+            return true
+        }
+        return false
+    }
+    alphanumeric
+}
+
+priv fn valid_prop_slots(slots: [PropSlot]) -> bool {
+    if slots.len() > GLB_MAX_MATERIALS { return false }
+    for i in 0..slots.len() {
+        if slots[i].slot >= GLB_MAX_MATERIALS || (i > 0 && slots[i - 1].slot >= slots[i].slot) || !glb_slot_label(slots[i].name) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn glb_details(raw: [u8]) -> (ModelFacts, Vec<PropSlot>) fails { CrimsonError } {
+    let (facts, doc) = checked_glb(raw)?
+    (facts, glb_slots(doc)?)
+}
+
+/// glb_nodes already established that every node belongs to the one scene.
+/// Unused mesh definitions and primitives with no material have no target.
+priv fn glb_slots(doc: std.json.Value) -> Vec<PropSlot> fails { CrimsonError } {
+    let materials = glb_list(doc, "materials", GLB_MAX_MATERIALS)?
+    if materials.is_empty() { return [] }
+    let nodes = glb_list(doc, "nodes", 256)?
+    let meshes = glb_list(doc, "meshes", 256)?
+    let visited = Set.new<u64>()
+    let used = Set.new<u64>()
+    for node in nodes {
+        if node.get_view("mesh").is_none() { continue }
+        let mesh = glb_ref(node, "mesh", meshes.len())?
+        if !visited.insert(mesh) { continue }
+        for part in glb_list(meshes[mesh], "primitives", 256)? {
+            if part.get_view("material").is_some() {
+                let _ = used.insert(glb_ref(part, "material", materials.len())?)
+            }
+        }
+    }
+    let result: Vec<PropSlot> = []
+    for slot in 0..materials.len() {
+        if !used.contains(slot) { continue }
+        let name = json_text(materials[slot], "name").trim()
+        result.push(PropSlot { slot, name: if glb_slot_label(name) { name } else { "Material ${slot + 1}" } })
+    }
+    result
+}
+
+/// Mirror the catalog checks on machines without the offline JS validator.
+/// The scene and texture checks already cover IDs, object types and UVs.
+priv fn check_model_finishes(scene: std.json.Value, catalog: std.json.Value, prefix: str) fails { CrimsonError } {
+    let .Some(list) = scene.get_view("objects") else { return }
+    let .List { items } = list else { return }
+    let volumes = Set.new<str>()
+    if scene.get_view("materials") is .Some(mats) && mats is .List { items: materials } {
+        for i in 0..materials.len() {
+            if json_text(materials[i], "type") == "volume" { let _ = volumes.insert(json_text(materials[i], "id")) }
+        }
+    }
+    for i in 0..items.len() {
+        let obj = items[i]
+        if json_text(obj, "type") != "model" { continue }
+        let label = "$prefix${json_text(obj, "id")}"
+        if volumes.contains(json_text(obj, "material")) { fail scene_error("$label cannot use a volume material.") }
+        let .Some(value) = obj.get_view("finishes") else { continue }
+        let .List { items: edits } = value else { fail scene_error("$label.finishes must be a list.") }
+        if edits.len() == 0 { continue }
+        if edits.len() > GLB_MAX_MATERIALS || obj.get_view("material").is_some() {
+            fail scene_error("$label needs one material or up to 256 slot finishes. Choose one approach.")
+        }
+        let id = json_text(obj, "asset")
+        let info = scene_field(catalog, id)
+        let .List { items: slots } = scene_field(info, "slots") else {
+            fail scene_error("$label has no known material slots. Reimport the original ‘$id’ GLB to discover them.")
+        }
+        let seen = Set.new<u64>()
+        for j in 0..edits.len() {
+            let edit = edits[j]
+            let slot = scene_field(edit, "slot").as_u64() ?? GLB_MAX_MATERIALS
+            let material = json_text(edit, "material")
+            if edit.len() != 2 || !mix_material_id(material) || !slots.view_of().any(|n| n.as_u64() == .Some(slot)) || !seen.insert(slot) {
+                fail scene_error("$label.finishes[$j] needs a distinct imported slot and a named material.")
+            }
+            if volumes.contains(material) { fail scene_error("$label.finishes[$j] cannot use a volume material.") }
+        }
+    }
+}
+
+/// Only rewrite direct materials[i].name values. Preserve number spellings,
+/// nested names, escaped keys and the rest of the source JSON byte for byte.
+priv fn glb_marked_json(src: [u8], prefix: str) -> std.bytes.Bytes fails { std.json.Bad } {
+    let parser = std.json.Pull.new(src)
+    let out = std.bytes.Bytes.with_capacity(src.len() + 1024)
+    let start = 0u64
+    parser.enter_object()?
+    while parser.next_field_key()? is .Some(key) {
+        if !std.json.key_eq(key, "materials") { parser.skip_value()?; continue }
+        parser.enter_array()?
+        let index = 0u64
+        while parser.next_elem_kind()?.is_some() {
+            parser.enter_object()?
+            let empty = true
+            let named = false
+            let label = std.json.encode("$prefix$index")
+            while parser.next_field_key()? is .Some(field) {
+                empty = false
+                let name = std.json.key_eq(field, "name")
+                let at = parser.offset()
+                parser.skip_value()?
+                if name {
+                    out.push_bytes(src[start..at])
+                    out.push_str(label)
+                    start = parser.offset()
+                    named = true
+                }
+            }
+            if !named {
+                let close = parser.offset() - 1
+                out.push_bytes(src[start..close])
+                if !empty { out.push_byte(',') }
+                out.push_str("\"name\":$label")
+                start = close
+            }
+            index += 1
+        }
+    }
+    out.push_bytes(src[start..])
+    while out.len() % 4 != 0 { out.push_byte(' ') }
+    out
+}
+
+/// The original GLB was validated by prop_files. Verify the bytes again at
+/// point of use, then copy the entire BIN chunk, including its original pad.
+priv fn stage_glb(source: str, dir: str, id: str) -> (str, str) needs { std.sys.Fs } fails { CrimsonError } {
+    let file = std.path.file_name(source) ?? ""
+    if !prop_basename(file) { fail glb_error("Reimport the model ‘$id’ before changing its materials.") }
+    let raw = verified_prop_bytes(source, id)?
+    let bytes = raw.view_of()
+    let offset = glb_binary_offset(bytes)?
+    let prefix = "cr-slot-${file[5..21]}-"
+    let .Ok(json) = try glb_marked_json(bytes[20..offset], prefix) else {
+        fail glb_error("Could not prepare the material slots for ‘$id’. Reimport the original GLB.")
+    }
+    let size = 20 + json.len() + (bytes.len() - offset)
+    let staged = std.bytes.Bytes.with_capacity(size)
+    staged.push_bytes(bytes[..8])
+    staged.push_u32_le(size.to_u32())
+    staged.push_u32_le(json.len().to_u32())
+    staged.push_bytes(bytes[16..20])
+    staged.push_bytes(json.view_of())
+    staged.push_bytes(bytes[offset..])
+    let path = std.path.join(dir, "slots-$file")
+    try { std.sys.Fs.write_atomic(path, staged.view_of())? } catch {
+        e => fail crimson_err("fs_error", "Cannot prepare the model ‘$id’ for this render. $e")
+    }
+    (path, prefix)
+}
+
+/// Use one marked copy across every alias, including placements that keep
+/// the original finish. Ordinary imports and whole-model overrides skip I/O.
+priv fn stage_model_finishes(scene: std.json.Value, models: std.json.Value, dir: str) -> std.json.Value
+    needs { std.sys.Fs } fails { CrimsonError } {
+    let .Object { keys, values } = models else { return models.clone() }
+    let staged = Map.new<str, (str, str)>()
+    if scene.get_view("objects") is .Some(list) && list is .List { items } {
+        for i in 0..items.len() {
+            let obj = items[i]
+            if json_text(obj, "type") != "model" { continue }
+            let .Some(edits) = obj.get_view("finishes") else { continue }
+            if edits.len() == 0 { continue }
+            let id = json_text(obj, "asset")
+            let info = scene_field(models, id)
+            let source = json_text(info, "path")
+            if staged.contains(source) { continue }
+            let .Ok(folder) = try std.sys.Fs.lstat(dir) else { fail glb_error("Cannot find the model's render folder.") }
+            let base = real_path(dir)
+            if folder.kind != .Dir || !is_full_path(base) { fail glb_error("Use a local render folder for model finishes.") }
+            let marked = stage_glb(source, base, id)?
+            staged.insert(source.clone(), move marked)
+        }
+    }
+    let result = models.clone()
+    if staged.len() == 0 { return result }
+    for i in 0..keys.len() {
+        let .Some((path, prefix)) = staged.lookup(json_text(values[i], "path")) else { continue }
+        let info = values[i].clone()
+        set_json(mut info, "path", .Str { value: path.clone() })
+        set_json(mut info, "slotPrefix", .Str { value: prefix.clone() })
+        set_json(mut result, keys[i], move info)
+    }
+    result
+}

@@ -1,0 +1,167 @@
+namespace dxd_crimson
+
+/// The *incoming* state of a protected shot, before its own editable delta.
+/// A preserved cut can still animate and feed its final pose to later shots.
+/// Selecting "Continue" discards this snapshot and rejoins the current set.
+@derive(std.Json, std.Eq)
+pub struct WorldPose {
+    pub scene: std.json.Value,
+    pub elapsed_ms: u64,
+}
+
+/// Preserve only a known working incoming state. An already damaged visit
+/// must be free to inherit a fix from an earlier shot, never frozen in place.
+priv fn capture_start(before: Project, old: Shot) -> Option<(WorldPose, std.json.Value)> {
+    if !is_directed(old) || old.world.is_empty() || old.reset_world || old.world_pose.is_some() { return .None }
+    let elapsed_ms = elapsed_in_set(before, old)
+    if elapsed_ms > 604_800_000 { return .None }
+    let .Ok(scene) = (try incoming_pose(before, old)) else { return .None }
+    let .Ok(view) = (try in_view(scene.clone(), old)) else { return .None }
+    if (try check_scene_data(scene)).is_err() || (try check_view(view, old)).is_err() || (try end_scene(view.clone())).is_err() { return .None }
+    .Some((WorldPose { scene, elapsed_ms }, move view))
+}
+
+/// Split segments share a source even when a different set appears in the
+/// middle. Keep its start on each part so a later split can move on its own.
+priv fn follows_held_segment(p: Project, i: u64) -> bool {
+    let s = p.shots[i]
+    if s.scene_take.is_empty() { return false }
+    let ix = i
+    while ix > 0 {
+        ix -= 1
+        let prev = p.shots[ix]
+        if prev.world == s.world && is_directed(prev) { return prev.world_pose.is_some() && continues_take(p, prev) }
+    }
+    false
+}
+
+priv fn retained_pose(before: Project, old: Shot, after: Project, i: u64) -> Option<WorldPose> {
+    let s = after.shots[i]
+    if !same_delta(old, s) { return .None }
+    let .Some((pose, view)) = capture_start(before, old) else { return .None }
+    if !follows_held_segment(after, i) && pose.elapsed_ms == elapsed_in_set(after, s) && (try resolve_scene(after, s)) is .Ok(current) &&
+        scene_text(view) == scene_text(current) { return .None }
+    .Some(move pose)
+}
+
+/// Only the first remaining visit after a removed or moved predecessor needs
+/// a snapshot. Its own delta and every subsequent ordinary visit stay live.
+/// A cutaway never changes another set's predecessor. Split takes advance
+/// once, at the last surviving segment.
+priv fn set_predecessors(p: Project) -> Map<str, str> {
+    let previous = Map.new<str, str>()
+    let links = Map.new<str, str>()
+    for s in p.shots {
+        if !is_directed(s) || s.world.is_empty() { continue }
+        if !s.reset_world && s.world_pose.is_none() {
+            let from = if previous.lookup(s.world) is .Some(id) { id.clone() } else { "" }
+            links.insert(s.id.clone(), move from)
+        }
+        if !continues_take(p, s) || s.reset_world || s.world_pose.is_some() {
+            previous.insert(s.world.clone(), s.id.clone())
+        }
+    }
+    links
+}
+
+/// Capture each selected run where it leaves the source timeline. Interior
+/// edits still propagate between copied cameras. A clipboard can outlive its
+/// source clips, so capture before the cut, including deferred local setups.
+priv fn copy_starts(p: Project, ids: Vec<str>, mut copies: Vec<Shot>, deferred: bool) {
+    let previous = set_predecessors(p)
+    for copy in mut copies {
+        if deferred && copy.standby.is_none() { continue }
+        let .Some(prev) = previous.lookup(copy.id) else { continue }
+        if !prev.is_empty() && ids.contains(prev) { continue }
+        let .Some(ix) = find_shot_index(p, copy.id) else { continue }
+        let .Some((pose, _)) = capture_start(p, p.shots[ix]) else { continue }
+        if deferred {
+            let .Some(idea) = copy.standby.clone() else { continue }
+            if p.shots[ix].standby.is_some() || idea.reset_world || idea.world_pose.is_some() { continue }
+            idea.world_pose = .Some(move pose)
+            copy.standby = .Some(move idea)
+        } else { copy.world_pose = .Some(move pose) }
+    }
+}
+
+priv fn retain_visits(before: Project, mut after: Project, pasted: bool) {
+    if !before.shots.any(|s| is_directed(s) && !s.world.is_empty()) { return }
+    let was = set_predecessors(before)
+    let now = set_predecessors(after)
+    for i in 0..after.shots.len() {
+        let s = after.shots[i]
+        let .Some(prev) = was.lookup(s.id) else { continue }
+        let .Some(next) = now.lookup(s.id) else { continue }
+        if prev == next { continue }
+        // A newly authored action propagates. An inserted copy should leave
+        // the original edit on its own time and trajectory.
+        if !pasted && !next.is_empty() && find_shot_index(before, next).is_none() { continue }
+        let .Some(ix) = find_shot_index(before, s.id) else { continue }
+        after.shots[i].world_pose = retained_pose(before, before.shots[ix], after, i)
+    }
+}
+
+/// Call at delete/reorder boundaries only. Changes to a camera, actor or
+/// shared set intentionally propagate and must never invoke this helper.
+/// A deferred local setup has its own projected edit while the current
+/// method, media, billing choice and shot delta stay untouched.
+pub fn preserve_cut_poses(before: Project, mut after: Project) {
+    preserve_edit_poses(before, mut after, false)
+}
+
+priv fn preserve_edit_poses(before: Project, mut after: Project, pasted: bool) {
+    retain_visits(before, mut after, pasted)
+    if !after.shots.any(|s| s.standby is .Some(idea) && !idea.world.is_empty()) { return }
+    let .Ok(prior) = (try with_standby(before)) else { return }
+    let .Ok(local) = (try with_standby(after)) else { return }
+    retain_visits(prior, mut local, pasted)
+    for i in 0..after.shots.len() {
+        let s = after.shots[i]
+        let .Some(pose) = local.shots[i].world_pose else { continue }
+        let .Some(idea) = s.standby.clone() else { continue }
+        if local.shots[i].standby.is_some() || idea.reset_world || idea.world_pose.is_some() { continue }
+        let .Some(ix) = find_shot_index(before, s.id) else { continue }
+        if before.shots[ix].standby != s.standby { continue }
+        idea.world_pose = .Some(pose.clone())
+        after.shots[i].standby = .Some(move idea)
+    }
+}
+
+/// Freeze a start only when this proposal would change an excluded, manually
+/// adjusted or independent view. Walk the resulting order so that one held
+/// visit can protect later ones without extra snapshots.
+priv fn preserve_untouched_poses(before: Project, mut after: Project, skipped: Vec<str>, target: str, manual: bool) {
+    for i in 0..after.shots.len() {
+        let s = after.shots[i]
+        if !is_directed(s) || s.world.is_empty() || s.reset_world || s.world_pose.is_some() { continue }
+        let .Some(ix) = find_shot_index(before, s.id) else { continue }
+        let old = before.shots[ix]
+        if !skipped.contains(old.id) && (board_editable(old, manual) || old.id == target) { continue }
+        after.shots[i].world_pose = retained_pose(before, old, after, i)
+    }
+}
+
+/// The first following visit can keep the exact state it used before a
+/// one-shot adjustment. Later shots continue from that visit as usual.
+priv fn next_visit(p: Project, ix: u64, world: str) -> Option<u64> {
+    if world.is_empty() || ix >= p.shots.len() { return .None }
+    for i in ix + 1..p.shots.len() {
+        let s = p.shots[i]
+        if s.world != world || !is_directed(s) { continue }
+        if s.reset_world || s.world_pose.is_some() { return .None }
+        return .Some(i)
+    }
+    .None
+}
+
+priv fn isolate_visit(before: Project, mut after: Project, ix: u64) {
+    let old = before.shots[ix].world
+    let now = after.shots[ix].world
+    if next_visit(after, ix, old) is .Some(at) {
+        after.shots[at].world_pose = retained_pose(before, before.shots[at], after, at)
+    }
+    // Moving between two existing sets can change the clock in both.
+    if now != old && next_visit(after, ix, now) is .Some(at) {
+        after.shots[at].world_pose = retained_pose(before, before.shots[at], after, at)
+    }
+}

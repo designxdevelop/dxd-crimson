@@ -20,6 +20,13 @@ pub struct FullRenderResult {
     pub log: str,
 }
 
+/// A draft changes the media. Monitoring only affects delivery of work in
+/// progress. Keep both out of each other's cache and recovery decisions.
+pub struct ShotRequest {
+    pub preview: bool = false,
+    pub monitor: bool = false,
+}
+
 /// Makes one shot's media and returns the shot pointing at it. Files only: saving the project is the
 /// caller's, so the editor can render in the background while the project keeps changing. The stills that
 /// cost money come from `next_still` first.
@@ -28,9 +35,12 @@ pub fn render_shot_media(
     repo_root: str,
     p: Project,
     shot: Shot,
-    preview: bool,
+    request: ShotRequest,
     say: |str| -> (),
+    picture: |str, u64, u64| -> (),
 ) -> (Shot, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let preview = request.preview
+    check_local_route(p, shot)?
     ensure_project_dirs(root, p.id)?
     // Several takes of a clip may start in the same millisecond.
     let stamp = "${now_ms()}-${std.sys.Process.pid()}"
@@ -43,7 +53,26 @@ pub fn render_shot_media(
 
     // Long enough to cover the part that is trimmed off the front, so the cut stays where it is.
     let want = shot.clone()
-    want.duration_ms = shot.trim_in_ms + shot.duration_ms
+    want.duration_ms = render_span(shot)
+    let segment = reusable_segment(p, shot, preview)
+    let source = if segment.is_some() { segment.clone() } else { prior_local_take(root, p, shot) }
+    if source is .Some(other) {
+        let reused = shot.clone()
+        reused.video_path = other.video_path.clone()
+        reused.blend_path = other.blend_path.clone()
+        reused.source_ms = other.source_ms
+        reused.render_notes = other.render_notes.clone()
+        reused.render_key = other.render_key.clone()
+        reused.status = "rendered"
+        reused.last_error = ""
+        if segment.is_none() {
+            let note = "Reusing a verified local take of ${shot.name}"
+            say(note)
+            return (move reused, note)
+        }
+        say("Reusing the same animated take from ${other.name}")
+        return (move reused, "Shared animation source with ${other.name}")
+    }
     let done = shot.clone()
     done.video_path = out.clone()
 
@@ -84,21 +113,24 @@ pub fn render_shot_media(
             }
             want.image_path = done.image_path.clone()
         }
+        let mode = shot_quality(p, shot, preview)
+        let (width, height, rate, samples) = directed_size(p, shot, preview)
+        say("${if shot.kind == "bloodshot_3d" { "Bloodshot" } else if shot.kind == "baku_3d" { "Baku" } else { "Blender" }} · $mode · ${width}×$height · $rate fps · $samples samples")
         let (vid, blend, r_log) = if shot.kind == "bloodshot_3d" {
             check_bloodshot(shot)?
             say(if preview { "Previewing in Bloodshot" } else { "Rendering in Bloodshot" })
             // Preserve the orbit speed when a trimmed shot needs a different size or a new light.
             if shot.source_ms > want.duration_ms + 70 { want.duration_ms = std.num.min(shot.source_ms, 3_600_000u64) }
-            (out.clone(), "", bloodshot_render_shot(repo_root, p, want, preview, base)?)
+            (out.clone(), "", bloodshot_render_shot(repo_root, p, want, preview, base, |s| say(s), |path, at, n| picture(path, at, n))?)
         } else if shot.kind == "baku_3d" {
-            baku_render_shot(root, repo_root, p, want, preview, base, |s| say(s))?
+            baku_render_shot(root, repo_root, p, want, request, base, |s| say(s), |path, at, n| picture(path, at, n))?
         } else {
-            blender_render_shot(root, repo_root, p, want, preview, base)?
+            blender_render_shot(root, repo_root, p, want, preview, base, |s| say(s))?
         }
         done.video_path = vid
         done.blend_path = blend
         log = r_log
-        draft = preview
+        draft = rough_cut(p, preview)
     } else if shot.kind == "media" && !shot.image_path.is_empty() {
         log = ffmpeg_animate_image(repo_root, p, want, shot.image_path, out)?
     } else if shot.kind == "media" {
@@ -120,7 +152,9 @@ pub fn render_shot_media(
         fail crimson_err("missing_media", "'${shot.name}' has no readable video or image file")
     }
     done.source_ms = info.ms
-    done.render_key = "${shot_render_key(p, done)}${if draft { "-draft" } else { "" }}"
+    done.render_notes = local_readout(shot.kind, log)
+    if done.kind == "gemini_veo" { done.media_direction = notes_stamp(p, done) }
+    done.render_key = media_key(p, done, draft)
     done.status = "rendered"
     done.last_error = ""
     (move done, log)
@@ -129,9 +163,12 @@ pub fn render_shot_media(
 /// The picture a clip ends on, for the film that carries on from it.
 priv fn last_picture(root: str, repo_root: str, p: Project, s: Shot, path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
     // A world ends the same way however it was rendered: film is not bought from a draft.
-    if is_world(s) && (shot_needs_render(p, s) || shot_is_draft(s)) { return world_end(root, repo_root, p, s, path)? }
+    if is_directed(s) && (shot_needs_render(p, s) || shot_is_draft(s)) {
+        fail crimson_err("draft_frame", "Make ‘${s.name}’ at final quality before using its last frame for a Flow shot. No film was requested.")
+    }
+    if is_world(s) && !is_directed(s) && (shot_needs_render(p, s) || shot_is_draft(s)) { return world_end(root, repo_root, p, s, path)? }
     if s.video_path.is_empty() { fail crimson_err("not_made_yet", "This film carries on from “${s.name}”, which is not made yet. Make that clip first.") }
-    ffmpeg_last_picture(s, p.format.fps, path)?
+    ffmpeg_last_picture(p, s, path)?
 }
 
 /// Renders one shot and saves the project with the result, or with the error on the shot. That takes a while, and
@@ -146,17 +183,20 @@ pub fn render_single_shot(
     let .Some(idx) = find_shot_index(p, shot_id) else {
         fail crimson_err("shot_not_found", "shot '$shot_id' not found in project '${p.id}'")
     }
+    check_local_route(p, p.shots[idx])?
+    let _ = read_revision(root, p.id, .Some("${p.updated_at_ms}"))?
     let p = save_project(root, move p)?
-    let again = another_take(p, p.shots[idx], preview)
+    // Previewing a draft reuses its paid inputs, just as the estimate says.
+    let again = another_take(p, p.shots[idx], false)
     let notes = ""
     let (next, ok, log): (Shot, bool, str) = try {
         while next_still(root, repo_root, mut p, idx, mut again, |_| {})? is .Some(made) {
             notes.push("${made.log}\n")
-            let now = load_project(root, p.id)?
+            let now = read_revision(root, p.id, .Some("${p.updated_at_ms}"))?
             apply_stills(mut now, made)
-            let _ = save_project(root, move now)?
+            p.updated_at_ms = save_project(root, move now)?.updated_at_ms
         }
-        let (done, log) = render_shot_media(root, repo_root, p, p.shots[idx], preview, |_| {})?
+        let (done, log) = render_shot_media(root, repo_root, p, p.shots[idx], ShotRequest { preview }, |_| {}, |_, _, _| {})?
         (move done, true, "$notes$log")
     } catch {
         CrimsonError { code, message } => {
@@ -167,7 +207,7 @@ pub fn render_single_shot(
         },
     }
     let output_path = if ok { next.video_path.clone() } else { "" }
-    let now = load_project(root, p.id)?
+    let now = read_revision(root, p.id, .Some("${p.updated_at_ms}"))?
     if !apply_shot_media(mut now, next) { fail crimson_err("shot_not_found", "“${next.name}” was deleted while it was being made.") }
     let saved = save_project(root, move now)?
     let tl = compute_timeline(saved)
@@ -201,6 +241,7 @@ pub fn render_all_and_assemble(
     move p: Project,
     preview: bool,
 ) -> FullRenderResult needs { Av, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    if pending_sound(p) && needs_linked_audio(p.delivery) { fail crimson_err("missing_audio", LOCAL_SOUND) }
     // A rewrite may be the fix for an overlong read. Check its timing against
     // the new takes at assembly, but still catch missing files before rendering.
     if needs_linked_audio(p.delivery) && p.audio_clips.any(|c| planned_voice(c) && audio_needs_render(c)) {
@@ -209,11 +250,14 @@ pub fn render_all_and_assemble(
     let log_buf = std.bytes.Bytes.new()
     resolve_media_lengths(mut p)
     let shot_ids = shots_to_render(p, preview)
+    check_local_batch(p, shot_ids)?
+    preflight_scenes(repo_root, p, shot_ids, preview)?
     for s in p.shots { if !shot_ids.contains(s.id) { log_buf.push_str("=== ${s.id} (up to date) ===\n") } }
-    let cur = p
+    let cur = p.clone()
     let all_ok = true
 
     for sid in shot_ids {
+        check_order(p, cur, sid)?
         let r = render_takes(root, repo_root, move cur, sid, preview)?
         log_buf.push_str("=== ${sid} (ok=${r.ok}) ===\n${r.log}\n")
         if !r.ok { all_ok = false }
@@ -221,10 +265,13 @@ pub fn render_all_and_assemble(
     }
     // Voices and music a storyboard asked for. A sound that was imported has nothing to be made from.
     for c in cur.audio_clips.clone() {
-        if !audio_needs_render(c) { continue }
+        if !batch_audio(cur, c) || !audio_needs_render(c) { continue }
+        if !batch_audio(p, c) { fail crimson_err("stale_direction", CHANGED_ORDER) }
+        check_order(p, cur, c.id)?
+        let _ = read_revision(root, cur.id, .Some("${cur.updated_at_ms}"))?
         try {
             let (done, log) = generate_audio_media(root, cur, c)?
-            cur = load_project(root, cur.id)?
+            cur = read_revision(root, cur.id, .Some("${cur.updated_at_ms}"))?
             let _ = apply_audio_media(mut cur, done)
             cur = save_project(root, cur.clone())?
             log_buf.push_str("=== ${c.id} (ok=true) ===\n$log\n")
@@ -233,6 +280,7 @@ pub fn render_all_and_assemble(
         }
     }
 
+    let _ = read_revision(root, cur.id, .Some("${cur.updated_at_ms}"))?
     let (assembled, asm_log) = ffmpeg_assemble_project(root, repo_root, move cur, "")?
     log_buf.push_str("=== assemble ===\n${asm_log}\n")
     let (final_p, fcpxml_path, edl_path) = export_resolve_files(root, move assembled)?

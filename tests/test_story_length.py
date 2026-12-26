@@ -89,6 +89,53 @@ def web(env):
     path = manifest(env)
     with studio(env) as request:
         project = request("GET", BASE)["project"]
+        before = path.read_bytes()
+        # Estimating a dictated brief never reads the website, edits the film
+        # or starts a planner. Durations and shot counts can each drive cost.
+        brief = "A two minute brand film for a.example"
+        local = {"brief": brief, "prefer_local_3d": True}
+        for options, length, calls in [
+            ({}, limits(target=120000), 4),
+            ({"shot_count": 33}, limits(target=120000), 5),
+            ({"story_length": limits(high=300000)}, limits(high=300000), 1),
+            ({"story_length": limits(target=45000)}, limits(target=45000), 2),
+            ({"prefer_local_3d": False}, limits(target=120000), 1),
+            ({"via": "device"}, limits(target=120000), 0),
+            ({"via": "template"}, limits(target=120000), 0),
+        ]:
+            info = request("POST", "/api/plan-info", dict(local, **options))
+            assert info == {"story_length": length, "writer_parts": calls}, info
+        # Wrong endpoint, stale quote or stale version all stop before a
+        # writer could run, on machines with or without an on-device model.
+        request("POST", BASE + "/plan", local, headers={"X-Crimson-Writing-Requests": "1"}, status=409)
+        request("POST", BASE + "/plan", dict(local, via="device"), status=400)
+        request("POST", BASE + "/cinemify", dict(local, via="device"), status=400)
+        preview = BASE + "/provider-preview"
+        for via in ("", "device", "template"):
+            request("POST", preview, dict(local, via=via), status=400)
+        request("POST", preview, dict(local, via="provider", prefer_local_3d=False), status=400)
+        paid = dict(local, via="provider")
+        quote = request("POST", preview, paid)
+        assert quote["provider"] == "gemini" and quote["requests"] == 4
+        assert quote["updated_at_ms"] == project["updated_at_ms"]
+        request("POST", preview, dict(paid, approval=dict(quote, requests=3)), status=409)
+        request("POST", preview, dict(paid, approval=quote, style="Different treatment"), status=409)
+        request("POST", preview, dict(paid, approval=quote, site_use="show"), status=409)
+        request("POST", BASE + "/plan", dict(paid, approval=quote), status=400)
+        request("POST", BASE + "/cinemify", dict(paid, approval=quote), status=400)
+        routed = request("POST", preview, dict(local, via="opencode", shot_count=33))
+        assert routed["provider"] == "opencode" and routed["requests"] == 5
+        make = BASE + "/make-local-preview"
+        request("POST", make, dict(local, via="device", approval=quote), status=400)
+        request("POST", make, local, headers={"X-Crimson-Revision": "1"}, status=409)
+        for bad in ({"brief": "   "}, {"via": "provider"}, {"prefer_local_3d": False},
+                    {"shot_count": 2}, {"site_use": "promo"}, {"silent": "true"},
+                    {"shot_count": 25}, {"story_length": limits(target=125000)}, {"site_use": "show"}):
+            request("POST", make, dict(local, **bad), status=400)
+        assert path.read_bytes() == before
+        result = request("POST", BASE + "/plan", {"via": "template", "brief": "A two minute film about rain"})
+        schedule(result, limits(target=120000), 2880)
+        project = result["project"]
         project["story_length"] = limits(90000, 180000, 300000)
         # Web Studio's Save duration action updates the project without replacing the edit.
         saved = request("PUT", BASE, project)["project"]
@@ -114,6 +161,84 @@ def web(env):
             assert path.read_bytes() == before, bad
     schedule(json.loads(cli(env, "show", "reel", "--json")), target, 7200, 75)
     print("Web Studio passed. Saved timing, offline planning, invalid requests and reopening in the CLI.")
+
+
+def local_sections(home, env, binary):
+    """Only the isolated transport may answer these provider requests."""
+    from test_direction import response, scene, shot
+    from test_films import ANSWER, noted
+
+    def invoke(*args, success=True):
+        return cli(env, *args, binary=binary, success=success)
+
+    pid = "press-run"
+    invoke("init", "Press", "--empty", "--id", pid, "--fps", "24")
+    path = Path(env["CRIMSON_HOME"]) / "projects" / pid / "project.json"
+    # The writer reuses a set in the project, with one moving letter per visit.
+    original = json.loads(path.read_bytes())
+    original["worlds"] = [{"id": "press", "renderer": "baku_3d", "scene": scene()}]
+    path.write_text(json.dumps(original))
+    before = path.read_bytes()
+
+    def supply(n):
+        paper = [dict(name=f"Pass {i}", prompt="Hold the letter.", kind="baku_3d",
+                      look="world", beats=10) for i in range(1, n + 1)]
+        angles = [shot(f"shot-{i:02d}", {"camera": {"lens": 40 + i}}) for i in range(1, n + 1)]
+        angles[-1] = shot(f"shot-{n:02d}", {"objects": [{"id": "letter", "keys": [{"t": 1, "position": [1, 2, 3]}]}]})
+        take = dict(ANSWER, cast=[], bpm=120, shots=paper, seconds=n * 5, music="",
+                    brand=dict(name="Platen", color="#345678", tagline="In print."),
+                    production=dict(response(), shots=angles, worlds=[]))
+        (home / "answer.json").write_text(json.dumps(take))
+
+    log = home / "calls"
+    request = ("plan", pid, "--local", "--brief", "Track the letter through the press.", "--target", "2:00")
+    explicit = (*request, "--shots", "24")
+    # A full locally authored answer remains one source-bound exchange.
+    supply(24)
+    packet = json.loads(invoke(*explicit, "--request"))
+    assert "SECTION 1 OF" not in packet["prompt"] and "Use exactly 24 shots" in packet["prompt"]
+    validate = (*explicit, "--dry-run", "--response", home / "answer.json", "--source")
+    invoke(*validate, "stale", success=False)
+    assert len(json.loads(invoke(*validate, packet["source"]))["shots"]) == 24
+    assert not noted(log) and path.read_bytes() == before
+
+    # A stopped section never commits the preceding sections or their poses.
+    supply(6)
+    refuse = home / "refuse"
+    refuse.write_text("SECTION 2 OF 4")
+    invoke(*explicit, success=False)
+    failed = noted(log)
+    assert len(failed) == 2 and failed[-1]["refused"] and path.read_bytes() == before
+    refuse.unlink()
+
+    for plan in [explicit, request]:
+        invoke(*plan)
+        calls = noted(log)
+        assert len(calls) == 4 and all(c["kind"] == "text" for c in calls)
+        for i, call in enumerate(calls):
+            prompt = call["prompt"]
+            assert f"SECTION {i + 1} OF 4" in prompt and "Return 30 in seconds" in prompt
+            assert ("Use exactly 6 shots" if plan == explicit else "Use at most 8 shots") in prompt
+            assert "production" in call["schema"]["required"]
+            if i:
+                assert response()["bible"] in prompt and "Continue from this final shot" in prompt
+                assert "Pass 3 → Pass 4" in prompt and "Platen" in prompt and "#345678" in prompt
+                assert f'"elapsed_ms":{i * 30000}' in prompt and '"position":[1,2,3]' in prompt
+            else:
+                assert "Continuity at this cut" not in prompt and "Previous sections, in order" not in prompt
+        result = json.loads(invoke("show", pid, "--json"))
+        film = schedule(result, limits(target=120000), 2880, 24)
+        assert len(film["worlds"]) == 1 and all(s["world"] == "press" for s in film["shots"])
+        assert json.loads(invoke("scene", pid, "shot-19"))["objects"][0]["position"] == [1, 2, 3]
+
+    # A shot count alone splits the response without creating a phantom 0:00
+    # target or losing the previous cut's clock.
+    supply(6)
+    invoke("plan", pid, "--local", "--auto-length", "--shots", "18")
+    calls = noted(log)
+    assert len(calls) == 3 and all("Return the seconds for this part alone" in c["prompt"] for c in calls)
+    schedule(json.loads(invoke("show", pid, "--json")), limits(), 2160, 18)
+    print("Local writer passed. Four bounded 3D sections, camera continuity, rollback and offline exchange.")
 
 
 def mock_sections(home):
@@ -196,6 +321,15 @@ def mock_sections(home):
     assert len({layer["id"] for layer in saved["layers"]}) == 3
     assert [layer["start_ms"] // 100000 for layer in saved["layers"]] == [0, 1, 2]
     print("Mock planner passed. Offline fallback, section continuity, joined timeline, credits and failed section rollback.")
+    local_sections(home, env, binary)
+    from test_direction import mock_direction
+    mock_direction(home, env, binary)
+    from test_local_story import verify_preview, verify_writer
+    verify_preview(home, env, binary)
+    verify_writer(home, env, binary)
+    from test_web_provider_preview import verify_provider_cli, verify_provider_preview
+    verify_provider_cli(home / "provider-cli", program)
+    verify_provider_preview(home / "provider-preview", program)
 
 
 if __name__ == "__main__":
@@ -207,5 +341,12 @@ if __name__ == "__main__":
         packaged(env)
         web(env)
     if args.with_mock:
+        # Also exercise the actual CLI and MCP with no keys. The provider
+        # transport used by the remaining tests lives in a separate build.
+        import unittest
+        import test_film_permissions
+        suite = unittest.defaultTestLoader.loadTestsFromModule(test_film_permissions)
+        if not unittest.TextTestRunner().run(suite).wasSuccessful():
+            raise SystemExit(1)
         with tempfile.TemporaryDirectory(prefix="crimson-story-mock-") as tmp:
             mock_sections(Path(tmp).resolve())

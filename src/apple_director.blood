@@ -1,0 +1,178 @@
+namespace dxd_crimson
+
+// Separate from a text provider. Input travels over stdin to the signed
+// helper in the app bundle. The only optional network operation on this
+// path is reading the source URL explicitly named in the brief.
+@derive(std.Json)
+priv struct DeviceStatus {
+    pub available: bool = false,
+    pub context: u64 = 0,
+    pub message: str = "",
+}
+
+@derive(std.Json)
+priv struct DevicePalette {
+    pub name: str = "",
+    pub color: str = "",
+    pub background: str = "",
+    pub ink: str = "",
+    pub font: str = "",
+}
+
+@derive(std.Json)
+priv struct DeviceBrief {
+    pub brief: str,
+    pub direction: str,
+    pub style: str,
+    pub site: str,
+    pub brand: DevicePalette,
+    pub shots: u64,
+    pub seconds: f64,
+    pub aspect: str,
+    pub allow_studio: bool,
+}
+
+priv fn device_program(repo: str) -> str { std.path.join(repo, "bridges/director/director") }
+
+priv fn device_status(repo: str) -> DeviceStatus needs { std.sys.Fs, std.sys.Process } {
+    let missing = DeviceStatus { message: "Writing on this Mac needs Apple Intelligence and a compatible Crimson build. You can still import a storyboard." }
+    let program = device_program(repo)
+    if !(std.os.target() is .MacOs) || !(std.sys.Fs.exists(program) ?? false) { return missing }
+    let .Ok(status) = (try run_cmd(program, ["--status"], "", 12)) else { return missing }
+    if exit_code_of(status.status) != 0 { return missing }
+    std.json.decode<DeviceStatus>(status.stdout.trim()) ?? missing
+}
+
+pub fn device_ready(repo: str) -> bool needs { std.sys.Fs, std.sys.Process } { device_status(repo).available }
+
+priv fn device_length(length: StoryLength, count: u64) -> (u64, u64) fails { CrimsonError } {
+    check_story_request(length, count)?
+    let ms = story_goal(length, if count == 0 { 30_000u64 } else { count * 5_000 })
+    let shots = if count == 0 { std.num.min(24u64, (ms + 4999) / 5000) } else { count }
+    if ms > 120_000 || shots > 24 {
+        fail crimson_err("device_length", "Write up to 24 shots and two minutes at a time on this Mac. Choose a shorter section or use the full storyboard writer.")
+    }
+    if shots == 0 || ms < shots * 2000 || ms > shots * 8000 {
+        fail crimson_err("device_length", "Allow two to eight seconds per shot. Use Auto for the shot count or change the duration.")
+    }
+    (shots, ms)
+}
+
+priv fn device_palette(b: Brand, web: Site, vision: str) -> DevicePalette {
+    let house = Brand {}
+    let note = std.text.lower(vision)
+    let dark = ["dark mode", "dark-mode", "dark theme", "dark palette", "dark background", "night mode"].any(|s| note.contains(s))
+    let theme = if dark { scene_field(web.identity, "dark") } else { std.json.Value.Null }
+    let primary = if !web.colors.is_empty() { web.colors[0].clone() } else { json_text(web.identity, "accent") }
+    DevicePalette {
+        name: if !nameless(b) { b.name.clone() } else { short_text(web.name, 256) },
+        color: if b.primary_color != house.primary_color { b.primary_color.clone() } else { said_color(json_text(theme, "accent"), primary) },
+        background: if b.bg_color != house.bg_color { b.bg_color.clone() } else { said_color(json_text(theme, "canvas"), web.background) },
+        ink: if b.accent_color != house.accent_color { b.accent_color.clone() } else { said_color(json_text(theme, "ink"), web.ink) },
+        font: if b.font.trim().is_empty() { web.font.clone() } else { b.font.clone() },
+    }
+}
+
+// The device has no control over a program path, a URL to open or a paid
+// renderer. Fail a malformed local plan before it can replace the edit.
+priv fn check_device_plan(p: Project, plan: Plan, shots: u64) fails { CrimsonError } {
+    if plan.shots.len() != shots || !plan.audio.is_empty() || !plan.cast.is_empty() {
+        fail crimson_err("device_plan", "The local writer did not return a complete 3D storyboard. Your edit is unchanged.")
+    }
+    for s in plan.shots {
+        let local = (s.kind == "baku_3d" && is_directed(s)) || (s.kind == "bloodshot_3d" && s.bloodshot.is_some())
+        if !local || !wants_local(p, s) || !s.local_issue.trim().is_empty() || custom_source(s) || !s.dialogue.trim().is_empty() ||
+            !s.video_path.is_empty() || !s.image_path.is_empty() || !s.cast.is_empty() {
+            let why = if s.local_issue.is_empty() { "This setup cannot run entirely on this Mac." } else { s.local_issue.clone() }
+            fail crimson_err("device_plan", "“${s.name}” · $why Your edit is unchanged.")
+        }
+    }
+}
+
+pub fn device_plan(root: str, repo_root: str, p: Project, brief: str, shot_count: u64, say: |str| -> ()) -> (Plan, str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    if brief.trim().is_empty() { fail crimson_err("empty_brief", "Describe the film first.") }
+    if !p.prefer_local_3d { fail crimson_err("device_mode", "Choose Local 3D to write on this Mac.") }
+    let project = p.clone()
+    project.story_length = suggested_length(p.story_length, brief)
+    let (count, ms) = device_length(project.story_length, shot_count)?
+    check_site_use(project.site_use)?
+    let source = site_in(brief)
+    if source.is_some() && show_site(project.site_use, brief) {
+        fail crimson_err("device_tour", "Choose Tell the story for a local 3D film. For a walkthrough, use Show the website with Create storyboard.")
+    }
+    let status = device_status(repo_root)
+    if !status.available { fail crimson_err("device_unavailable", status.message) }
+    ensure_project_dirs(root, p.id)?
+    let site: Option<Site> = if source is .Some(url) {
+        say("Reading the site for story and brand details")
+        .Some(read_story_source(repo_root, url, |t| say(t))?)
+    } else { .None }
+    let vision = std.text.join([p.creative_direction.clone(), p.creative_bible.clone()], "\n").trim()
+    let payload = std.json.encode(DeviceBrief {
+        brief: brief.trim(), style: p.style.clone(), direction: vision.clone(),
+        site: source_facts(site), brand: device_palette(p.brand, site ?? Site {}, "$brief\n$vision\n${p.style}"),
+        shots: count, seconds: ms.to_f64() / 1000.0, aspect: p.format.aspect.clone(), allow_studio: bloodshot_bin().is_some(),
+    })
+    if payload.len() > 524288 { fail crimson_err("device_brief", "Use a shorter brief and direction for on-device writing.") }
+    let shots = if count == 1 { "1 shot" } else { "$count shots" }
+    say("Writing $shots on this Mac · ${story_clock(ms)}")
+    let cmd = command_of(device_program(repo_root), ["--plan"], "", 1800)
+    let answer = try { provider_pipe(cmd, payload)? } catch {
+        CrimsonError { .. } => fail crimson_err("device_failed", "The on-device writer stopped. Try a shorter section. Your edit is unchanged."),
+    }
+    if exit_code_of(answer.status) != 0 {
+        let why = "The on-device writer could not plan this film."
+        for line in answer.stderr.lines() { if !line.trim().is_empty() { why = short_text(line.trim(), 420) } }
+        fail crimson_err("device_failed", "$why Your edit is unchanged.")
+    }
+    say(if count == 1 { "Checking the local scene and camera" } else { "Checking all $count local scenes and camera moves" })
+    // Use the same validation, timing, shared worlds and continuity checks
+    // as a reviewed offline response. File has no network/provider branch.
+    let (plan, label) = develop_story(root, repo_root, project, brief, count, site, .File(answer.stdout), "This Mac", |t| say(t))?
+    check_device_plan(project, plan, count)?
+    (move plan, move label)
+}
+
+/// Make the optional local soundtrack only after the cut is validated. A
+/// failure here leaves the pictures usable and never switches to a provider.
+pub fn device_sound(root: str, repo: str, p: Project, mut plan: Plan)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let draft = p.clone()
+    apply_plan(mut draft, plan)
+    attach_draft_sound(root, repo, draft, mut plan)
+}
+
+priv fn attach_draft_sound(root: str, repo: str, draft: Project, mut plan: Plan)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    match (try draft_sound(root, repo, draft)) {
+        .Ok(clips) => plan.audio.append_cloned(clips),
+        .Err(e) => plan.note.push(" No draft sound. ${e.message}"),
+    }
+}
+
+test "only executable local shots can enter the device preview" {
+    let p = Project { id: "p", name: "Test", prefer_local_3d: true }
+    let s = Shot { id: "a", name: "A", kind: "bloodshot_3d", template: "product_turntable", bloodshot: .Some(BloodshotSettings {}) }
+    assert (try check_device_plan(p, Plan { shots: [s.clone()] }, 1)).is_ok()
+    for kind in ["title_card", "gemini_image", "gemini_veo", "website", "baku_3d"] {
+        assert (try check_device_plan(p, Plan { shots: [Shot { kind: kind.clone(), ..s.clone() }] }, 1)).is_err()
+    }
+    assert (try check_device_plan(p, Plan { shots: [Shot { render_override: "keep", ..s.clone() }] }, 1)).is_err()
+    assert (try check_device_plan(p, Plan { shots: [Shot { dialogue: "Hello.", ..s.clone() }] }, 1)).is_err()
+}
+
+test "device writing respects duration and custom colors ahead of the website" {
+    assert device_length(StoryLength { target_ms: 120000 }, 0)? == (24u64,120000u64)
+    assert device_length(StoryLength { max_ms: 15000 }, 0)? == (3u64,15000u64)
+    assert device_length(StoryLength {}, 3)? == (3u64,15000u64)
+    assert (try device_length(StoryLength { target_ms: 120001 }, 0)).is_err()
+    assert (try device_length(StoryLength { target_ms: 2000 }, 2)).is_err()
+    assert (try device_length(StoryLength { target_ms: 10000 }, 1)).is_err()
+    let page = Site { name: "Press", colors: ["#fa5025"], background: "#fffafa", ink: "#181818",
+        identity: std.json.Value.parse(r##"{"dark":{"canvas":"#0a0909","ink":"#e8e7e6"}}"##)? }
+    let night = device_palette(Brand { primary_color: "#108f3d" }, page, "Dark mode")
+    assert night.background == "#0a0909" && night.ink == "#e8e7e6" && night.color == "#108f3d"
+    assert device_palette(Brand {}, page, "").color == "#fa5025"
+    assert device_palette(Brand {}, Site {}, "").color.is_empty()
+}

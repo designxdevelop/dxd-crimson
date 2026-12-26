@@ -1,0 +1,223 @@
+namespace dxd_crimson
+
+/// The inspector edits a named material, never the meshes referring to it.
+/// Keep unfinished text and map choices out of the project until Apply.
+@derive(std.Json, std.Eq)
+pub struct MaterialControls {
+    pub id: str = "",
+    pub usage: str = "",
+    /// Empty on existing scene materials. Read locally from the project,
+    /// never from the writer or from a form submitted by a client.
+    @std.Json(omit_empty: true)
+    pub imported: str = "",
+    @std.Json(omit_empty: true)
+    pub part_name: str = "",
+    @std.Json(omit_empty: true)
+    pub model: str = "",
+    @std.Json(omit_empty: true)
+    pub slot: Option<u64> = .None,
+    pub color: str = "",
+    pub roughness: str = "",
+    pub texture: str = "",
+    pub scale: str = "1",
+    pub metric: bool = false,
+    pub match_color: bool = false,
+    pub amount: str = "1",
+    pub unlit: bool = false,
+    pub animated: bool = false,
+}
+
+@derive(std.Json, std.Eq)
+pub struct MaterialEdit {
+    pub id: str = "",
+    pub source: str = "",
+    pub entries: Vec<MaterialControls> = [],
+    pub scans: Vec<StockSurface> = [],
+    pub only_here: bool = false,
+}
+
+priv fn keyed_material(m: std.json.Value, channel: str) -> bool {
+    if m.get_view("keys") is .Some(keys) && keys is .List { items } {
+        for i in 0..items.len() {
+            if items[i].get_view(channel).is_some() { return true }
+        }
+    }
+    false
+}
+
+priv fn first_material_key(m: std.json.Value) -> std.json.Value {
+    if m.get_view("keys") is .Some(keys) && keys is .List { items } && items.len() > 0 &&
+        scene_field(items[0], "t").as_f64() == .Some(0.0) { return items[0].clone() }
+    .Null
+}
+
+// Refer to stable authoring names. Hidden objects and linked instances
+// can be off camera, so these are bindings rather than a visibility claim.
+priv fn material_usage(scene: std.json.Value, id: str) -> str {
+    let uses: Vec<str> = []
+    if scene.get_view("objects") is .Some(group) && group is .List { items } {
+        for i in 0..items.len() {
+            if json_text(items[i], "material") == id { uses.push(json_text(items[i], "id")) }
+            if items[i].get_view("finishes") is .Some(f) && f is .List { items: coatings } {
+                for j in 0..coatings.len() {
+                    if json_text(coatings[j], "material") == id && scene_field(coatings[j], "slot").as_u64() is .Some(n) {
+                        uses.push("${json_text(items[i], "id")} · slot $n")
+                    }
+                }
+            }
+        }
+    }
+    if scene.get_view("environment") is .Some(env) {
+        if json_text(scene_field(env, "land"), "material") == id { uses.push("terrain") }
+        if json_text(scene_field(env, "sea"), "material") == id { uses.push("water") }
+    }
+    if scene.get_view("materials") is .Some(group) && group is .List { items } {
+        for i in 0..items.len() {
+            if items[i].get_view("layers") is .Some(list) && list is .List { items: layers } {
+                for j in 0..layers.len() {
+                    if json_text(layers[j], "material") == id {
+                        uses.push("layer on ${json_text(items[i], "id")}")
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if uses.len() > 3 { "${uses[0]}, ${uses[1]} +${uses.len() - 2}" } else { std.text.join(uses, ", ") }
+}
+
+priv fn material_entries(scene: std.json.Value) -> Vec<MaterialControls> {
+    let entries: Vec<MaterialControls> = []
+    if scene.get_view("materials") is .Some(group) && group is .List { items } {
+        for i in 0..items.len() {
+            let m = items[i]
+            if json_text(m, "type") == "volume" { continue }
+            let t = scene_field(m, "texture")
+            let unlit = json_text(m, "type") == "unlit"
+            let initial = first_material_key(m)
+            let color = if initial.get_view("color").is_some() { json_text(initial, "color") } else { json_text(m, "color") }
+            let roughness = if unlit { "" } else { optical_value(initial, "roughness", optical_value(m, "roughness", "0.5")) }
+            let id = json_text(m, "id")
+            entries.push(MaterialControls { id: id.clone(), usage: material_usage(scene, id), color, unlit, roughness,
+                texture: json_text(t, "source"), match_color: mcp_arg_bool(t, "matchColor", false), metric: t.get_view("tile").is_some(),
+                scale: optical_value(t, "tile", optical_value(t, "scale", "1")),
+                amount: optical_value(t, "amount", "1"), animated: m.get_view("keys").is_some() })
+        }
+    }
+    entries
+}
+
+pub fn read_materials(p: Project, id: str) -> MaterialEdit fails { CrimsonError } {
+    let .Some(ix) = find_shot_index(p, id) else { fail scene_error("Select a shot.") }
+    let shot = p.shots[ix]
+    if !is_directed(shot) || shot.kind != "baku_3d" { fail scene_error("Choose an editable Baku scene.") }
+    let scene = resolve_scene(p, shot)?
+    let entries = material_entries(scene)
+    imported_entries(p, scene, mut entries)
+    if entries.is_empty() { fail scene_error("This shot has no named surfaces. Describe the object and finish in Request a change.") }
+    MaterialEdit { id: id.clone(), source: board_source(p), entries, scans: surface_scans() }
+}
+
+/// A new source keeps the mapping, including authored placement. Omit
+/// channel-specific parameters only when that channel is no longer present.
+priv fn texture_change(p: Project, shot: Shot, before: MaterialControls, edit: MaterialControls) -> std.json.Value fails { CrimsonError } {
+    let id = edit.texture
+    if id.is_empty() { return .Null }
+    let built_in = bundled_surface(id)
+    let normal = built_in
+    let height = built_in
+    if id == "artwork" {
+        if shot.image_path.is_empty() { fail scene_error("Attach a clip image first.") }
+    } else if !built_in {
+        let .Some(at) = p.surfaces.find_index(|a| a.id == id) else { fail scene_error("Choose an imported surface.") }
+        let asset = p.surfaces[at]
+        if before.unlit && asset.color.is_empty() { fail scene_error("An unlit material needs a color image.") }
+        normal = !asset.normal.is_empty()
+        height = !asset.height.is_empty()
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if id != before.texture {
+        w.field_str("source", id)
+        if !before.texture.is_empty() {
+            if !normal { w.field("relief", std.json.Value.Null) }
+            if !height { w.field("height", std.json.Value.Null); w.field("displace", std.json.Value.Null) }
+        }
+    }
+    let match_color = edit.match_color && built_in
+    if match_color != before.match_color {
+        if match_color { w.field_bool("matchColor", true) } else { w.field("matchColor", std.json.Value.Null) }
+    }
+    if edit.scale.trim() != before.scale {
+        if before.metric { w.field("tile", optical_number("tile width in metres", edit.scale, 0.001, 10000.0, false)?) }
+        else { w.field("scale", optical_number("texture repeats", edit.scale, 0.001, 1000.0, false)?) }
+    }
+    if edit.amount.trim() != before.amount { w.field("amount", optical_number("texture strength", edit.amount, 0.0, 1.0, false)?) }
+    w.end_object()
+    std.json.Value.parse(w.finish()) ?? .Null
+}
+
+priv fn material_change(p: Project, shot: Shot, original: std.json.Value, before: MaterialControls, edit: MaterialControls) -> std.json.Value fails { CrimsonError } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", before.id)
+    let initial = first_material_key(original)
+    let updates = Map.new<str, std.json.Value>()
+    if edit.color.trim() != before.color {
+        let color = edit.color.trim()
+        if color.len() != 7 || !color.starts_with("#") || parse_hex(color).is_none() { fail scene_error("Enter a tint like #ffedda.") }
+        w.field_str("color", color)
+        if initial.get_view("color").is_some() { updates.insert("color", std.json.Value.parse(std.json.encode(color)) ?? .Null) }
+    }
+    if edit.roughness.trim() != before.roughness {
+        if before.unlit { fail scene_error("Unlit surfaces do not use roughness.") }
+        let value = optical_number("roughness", edit.roughness, 0.0, 1.0, false)?
+        w.field("roughness", value)
+        if initial.get_view("roughness").is_some() { updates.insert("roughness", move value) }
+    }
+    // Change only the authored channels at the cut. Leave every other key
+    // intact, including a first key on another channel at the same instant.
+    if !updates.is_empty() && scene_field(original, "keys") is .List { items } {
+        let keys: Vec<std.json.Value> = []
+        let change = std.json.Value.parse(std.json.encode(updates)) ?? .Null
+        keys.push(scene_patch(initial, change, false)?)
+        for i in 1..items.len() { keys.push(items[i].clone()) }
+        w.field("keys", keys)
+    }
+    if edit.texture != before.texture || (!edit.texture.is_empty() && (edit.match_color != before.match_color || edit.amount.trim() != before.amount || edit.scale.trim() != before.scale)) {
+        w.field("texture", texture_change(p, shot, before, edit)?)
+    }
+    w.end_object()
+    std.json.Value.parse(w.finish()) ?? .Null
+}
+
+pub fn apply_materials(p: Project, edit: MaterialEdit) -> Project fails { CrimsonError } {
+    let before = read_materials(p, edit.id)?
+    let stale = crimson_err("stale_direction", "The scene changed. Reopen Materials to edit this take.")
+    if before.source != edit.source || edit.entries.len() != before.entries.len() { fail stale }
+    let .Some(ix) = find_shot_index(p, edit.id) else { fail scene_error("Select a shot.") }
+    let shot = p.shots[ix]
+    let scene = resolve_scene(p, shot)?
+    let mats = if scene.get_view("materials").is_some() { scene_field(scene, "materials") } else { json_list([]) }
+    let .List { items } = mats else { fail stale }
+    let changes: Vec<std.json.Value> = []
+    let index = 0u64
+    for i in 0..items.len() {
+        if json_text(items[i], "type") == "volume" { continue }
+        let old = before.entries[index]
+        let item = edit.entries[index]
+        if old.id != item.id { fail stale }
+        index += 1
+        if old == item { continue }
+        let patch = material_change(p, shot, items[i], old, item)?
+        if patch.len() > 1 { changes.push(move patch) }
+    }
+    let objects = assign_imported_finishes(p, shot, scene, before, edit, index, mut changes)?
+    if changes.is_empty() { return p.clone() }
+    let delta = std.json.Value.Null
+    set_json(mut delta, "materials", json_list(changes))
+    if !objects.is_empty() { set_json(mut delta, "objects", json_list(objects)) }
+    let next = p.clone()
+    update_scoped_scene(mut next, ix, delta, true, .None, .None, edit.only_here)?
+    next
+}

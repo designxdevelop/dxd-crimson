@@ -2,7 +2,7 @@
 
     creative.py CRIMSON OUT [--3d]
 
---3d also renders with Baku and Blender. That takes long without a graphics card, so do it by hand and not in CI."""
+--3d also renders with Baku and, when available, the legacy Blender bridge. That takes long without a graphics card, so do it by hand and not in CI."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -62,7 +62,8 @@ with tempfile.TemporaryDirectory(prefix="crimson-test-") as home:
             log.seek(0)
             raise SystemExit(log.read()[-1500:].decode("utf-8", "replace"))
     tools = json.loads(run(binary, "doctor", "--json"))["tools"]
-    for tool in ("ffmpeg", "words", "chrome", "baku", "blender"):
+    legacy = tools.get("blender", {}).get("available", False)
+    for tool in ("ffmpeg", "words", "chrome", "baku"):
         if not tools[tool]["available"]:
             raise SystemExit(f"{tool} still unavailable after setup: {tools[tool]['detail']}")
 
@@ -94,11 +95,17 @@ with tempfile.TemporaryDirectory(prefix="crimson-test-") as home:
         if not (out / "title.png").is_file():
             raise SystemExit("The 3D title has no frame at a quarter second")
         # These also check tall titles, every world, playback and reopening saved .blend files.
-        suites += ["test_bridges.BakuBridgeTest", "test_bridges.BlenderBridgeTest"]
+        suites += ["test_bridges.BakuBridgeTest", "test_baku_optics.LocalOptics",
+                   "test_directed_baku.DirectedBaku", "test_baku_models.ModelFrames", "test_model_finishes.ModelFinishes",
+                   "test_baku_panorama.PanoramaFrames", "test_baku_water.WaterContact",
+                   "test_baku_finish.FinishFrames", "test_baku_projection.ProjectionFrames"]
+        if legacy:
+            suites += ["test_bridges.BlenderBridgeTest", "test_directed_blender.CyclesBridge"]
 
-    folders = [str(Path(tools[t]["path"]).parent) for t in ("ffmpeg", "blender", "baku")]
+    extras = ["blender"] if legacy else []
+    folders = [str(Path(tools[t]["path"]).parent) for t in ["ffmpeg", "baku", *extras]]
     os.environ["PATH"] = os.pathsep.join([*folders, os.environ["PATH"]])
-    for tool in ("ffmpeg", "ffprobe", "ba", "blender"):
+    for tool in ("ffmpeg", "ffprobe", "ba", *extras):
         if not shutil.which(tool):
             raise SystemExit(f"Missing {tool} for bridge tests")
     subprocess.run([sys.executable, "-X", "utf8", "-m", "unittest", "-v", *suites], cwd=tests, check=True, timeout=900)

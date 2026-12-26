@@ -1,0 +1,188 @@
+namespace dxd_crimson
+
+priv const STUDIO_VESSEL: str = r##"{"shape":"vessel","orbit":27,"roughness":29,"light":155,"samples":24,"design":{"body":"#39685f","texture":"agate","texture_scale":4.6,"profile":[[0,0],[0.3,0],[0.58,1],[0.18,1.9],[0,1.9]],"yaw":8,"lens":42,"key_angle":-24,"sweep":18,"softness":2.2}}"##
+
+priv fn studio_row(id: str, settings: str) -> WireShot {
+    WireShot { id: id.clone(), treatment: "Frame the flared shoulder.", renderer: "bloodshot_3d",
+        template: "product_turntable", world: "", reset_world: false, scene_json: "", bloodshot_json: settings.clone(), limitation: "" }
+}
+
+priv fn studio_answer(rows: Vec<WireShot>) -> str {
+    std.json.encode(WireBoard { bible: "Keep the carved stone recognisable.", worlds: [], shots: rows.clone() })
+}
+
+priv fn studio_board() -> Project {
+    Project { id: "film", name: "Stone", prefer_local_3d: true, shots: [
+        Shot { id: "wide", name: "Parting light", kind: "gemini_image", cast: ["Ari"], prompt: "Light across the stone." },
+        Shot { id: "close", name: "Incision", kind: "gemini_veo", cast: ["Mei"], prompt: "Cut to its rim.", duration_ms: 1800 },
+    ] }
+}
+
+test "studio snapshot changes only the requested controls and survives review skips" {
+    let p = studio_board()
+    let proposal = BoardPreview { source: board_source(p), bible: "" }
+    let rows: Vec<WireShot> = [studio_row("wide", STUDIO_VESSEL), studio_row("close", r#"{"from":"wide","patch":{"design":{"lens":80}}}"#)]
+    read_board_reply(mut proposal, p, studio_answer(rows), ["wide", "close"], true)?
+    let base = proposal.shots[0].bloodshot
+    let close = proposal.shots[1].bloodshot
+    assert changed_fields(base, close, false) == std.json.Value.parse(r#"{"design":{"lens":80}}"#)?
+    assert close.get_view("from").is_none() && close.get_view("patch").is_none()
+    let source = studio_settings(base)?
+    let expected = studio_settings(close)?
+    let approved = apply_board(p, proposal, [])?
+    assert approved.shots[0].bloodshot == .Some(source) && approved.shots[1].bloodshot == .Some(expected.clone())
+    assert approved.shots[1].prompt == p.shots[1].prompt && approved.shots[1].duration_ms == 1800
+    assert approved.shots[1].cast == p.shots[1].cast && approved.shots[0].cast == p.shots[0].cast
+    // Compare what Metal will receive with time and output path held fixed.
+    let comparison = approved.shots[1].clone()
+    comparison.bloodshot = approved.shots[0].bloodshot.clone()
+    let reference = bloodshot_args(approved, comparison, false, "Product.mp4")
+    let angle = bloodshot_args(approved, approved.shots[1], false, "Product.mp4")
+    assert angle.contains("texture=agate") && angle.contains("lens=80") && angle.any(|s| s.starts_with("profile="))
+    assert angle.map(|s| if s == "lens=80" { "lens=42" } else { s.clone() }) == reference
+    let kept = apply_board(p, proposal, ["close"])?
+    assert kept.shots[1] == p.shots[1]
+    // A reviewed angle has its own immutable settings. Skipping or revising
+    // the source cannot change what was reviewed on the other shot.
+    proposal.shots[0].bloodshot = std.json.Value.parse(r#"{"shape":"monolith"}"#)?
+    let skipped = apply_board(p, proposal, ["wide"])?
+    assert skipped.shots[0] == p.shots[0] && skipped.shots[1].bloodshot == .Some(expected)
+}
+
+test "studio snapshot copies an earlier compiled product without leaking either shot's media or the old design" {
+    let p = studio_board()
+    p.shots[0].kind = "bloodshot_3d"
+    p.shots[0].bloodshot = .Some(studio_settings(std.json.Value.parse(STUDIO_VESSEL)?)?)
+    p.shots[0].video_path = "/film/takes/old.mov"
+    p.shots[0].independent = true
+    p.shots[1].kind = "bloodshot_3d"
+    p.shots[1].bloodshot = .Some(studio_settings(std.json.Value.parse(r#"{"shape":"perfume","design":{"lift":0.8,"label":"OLD"}}"#)?)?)
+    let proposal = BoardPreview { source: board_source(p), bible: "", target: "close" }
+    let prompt = board_prompt(p, proposal, "Bloodshot", ["close"], "Use the same stone.", 0)?
+    assert prompt.contains("\"from\":\"wide\"") && !prompt.contains("old.mov")
+    let rows: Vec<WireShot> = [studio_row("close", r#"{"from":"wide"}"#)]
+    read_board_reply(mut proposal, p, studio_answer(rows), ["close"], true)?
+    let film = apply_board(p, proposal, [])?
+    assert film.shots[0] == p.shots[0] && film.shots[1].bloodshot == p.shots[0].bloodshot
+    assert film.shots[1].video_path.is_empty() && film.shots[1].cast == p.shots[1].cast
+    assert protected_setup(film.shots[1])
+}
+
+test "studio snapshot uses the latest proposal across requests, chains copies and preserves existing patch semantics" {
+    let p = studio_board()
+    p.shots[0].kind = "bloodshot_3d"
+    p.shots[0].bloodshot = .Some(studio_settings(std.json.Value.parse(STUDIO_VESSEL)?)?)
+    p.shots[0].setup_key = setup_fingerprint(p.shots[0])
+    p.shots.push(Shot { id: "again", name: "Resolve", kind: "gemini_image" })
+    let draft = BoardPreview { source: board_source(p), bible: "" }
+    let first = studio_answer([studio_row("wide", r#"{"patch":{"design":{"lens":68}}}"#)])
+    read_board_reply(mut draft, p, first, ["wide"], true)?
+    let context = board_prompt(p, draft, "Bloodshot", ["close", "again"], "", 1)?
+    assert context.contains("\"from\":\"wide\"") && context.contains("\"lens\":68")
+    let next = studio_answer([
+        studio_row("close", r#"{"from":"wide","patch":{"orbit":0,"design":{"yaw":35,"sweep":null}}}"#),
+        studio_row("again", r#"{"from":"close","patch":{"light":96}}"#),
+    ])
+    read_board_reply(mut draft, p, next, ["close", "again"], false)?
+    let film = apply_board(p, draft, [])?
+    let .Some(cfg) = film.shots[2].bloodshot else { assert false; return }
+    assert cfg.light == 96 && cfg.orbit == 0 && cfg.shape == "vessel"
+    let .Some(d) = cfg.design else { assert false; return }
+    assert studio_number(d, "lens", 0.0) == 68.0 && studio_number(d, "yaw", 0.0) == 35.0
+    assert d.get_view("sweep").is_none() && d.get_view("profile").is_some()
+}
+
+test "studio snapshot survives a cutaway and disambiguates prior and current section IDs" {
+    let p = studio_board()
+    let cfg = studio_settings(std.json.Value.parse(STUDIO_VESSEL)?)?
+    let previous = Plan { shots: [
+        Shot { id: "shot-01", name: "Stone", kind: "bloodshot_3d", bloodshot: .Some(cfg.clone()) },
+        Shot { id: "shot-02", name: "Title", kind: "title_card" },
+    ] }
+    let contract = production_contract(p, "Bloodshot", previous)?
+    assert contract.contains("\"from\":\"prior-0\"") && !contract.contains("\"from\":\"prior-1\"")
+    let section = Plan { shots: [
+        Shot { id: "shot-01", name: "Insert", kind: "baku_3d", template: "world" },
+        Shot { id: "shot-02", name: "End", kind: "baku_3d", template: "world" },
+    ] }
+    let wire = studio_answer([
+        studio_row("shot-01", r#"{"from":"prior-0","patch":{"roughness":37}}"#),
+        studio_row("shot-02", r#"{"from":"shot-01","patch":{"orbit":-3}}"#),
+    ])
+    direct_section(mut section, p, previous, std.json.Value.parse(wire)?)?
+    let film = previous.clone()
+    append_section(mut film, section, 1, 6000)
+    assert film.shots[2].id == "shot-03" && film.shots[3].id == "shot-04"
+    let expected = cfg.clone()
+    expected.roughness = 37
+    assert film.shots[2].bloodshot == .Some(expected.clone())
+    expected.orbit = -3
+    assert film.shots[3].bloodshot == .Some(expected)
+    assert film.shots[0].bloodshot == .Some(cfg)
+}
+
+test "studio snapshot rejects invalid copies and never falls back to an older product" {
+    let p = studio_board()
+    p.shots[0].kind = "bloodshot_3d"
+    p.shots[0].bloodshot = .Some(BloodshotSettings { shape: "perfume" })
+    let from = studio_row("close", r#"{"from":"wide"}"#)
+    let source = studio_row("wide", STUDIO_VESSEL)
+    for bad in [
+        r#"{"from":"missing"}"#, r#"{"from":"close"}"#, r#"{"from":1}"#, r#"{"from":""}"#,
+        r#"{"from":"wide","patch":[]}"#, r#"{"from":"wide","patch":null}"#,
+        r#"{"from":"wide","shape":"monolith"}"#, r#"{"from":"wide","patch":{},"extra":3}"#,
+        r#"{"from":"wide","patch":{"design":{"lens":999}}}"#,
+        r#"{"from":"wide","patch":{"design":{"lenns":null}}}"#,
+        r#"{"from":"wide","patch":{"design":{"lift":0.4}}}"#,
+        r#"{"from":"wide","patch":{"from":"close"}}"#,
+        r#"{"from":"wide","patch":{"shape":"monolith"}}"#,
+        r#"{"from":"wide","from":"wide"}"#,
+    ] {
+        let proposal = BoardPreview { source: board_source(p), bible: "" }
+        let raw = studio_answer([source.clone(), studio_row("close", bad)])
+        assert (try read_board_reply(mut proposal, p, raw, ["wide", "close"], true)).is_err()
+    }
+    let invalid = BoardPreview { source: board_source(p), bible: "" }
+    let cycle = studio_answer([studio_row("wide", r#"{"from":"close"}"#), from.clone()])
+    assert (try read_board_reply(mut invalid, p, cycle, ["wide", "close"], true)).is_err()
+    for key in ["wrong source", "wrong target", "world", "limitation", "active method", "duplicate ID"] {
+        let board = p.clone()
+        let origin = source.clone()
+        let target = from.clone()
+        if key == "wrong source" { origin.template = "title_monolith"; origin.bloodshot_json = "{}" }
+        if key == "wrong target" { target.template = "device_showcase" }
+        if key == "world" { target.world = "space" }
+        if key == "limitation" { origin.renderer = ""; origin.template = ""; origin.bloodshot_json = ""; origin.limitation = "Needs actors." }
+        if key == "active method" { origin.renderer = "baku_3d"; origin.template = "directed"; origin.bloodshot_json = ""; origin.world = "room" }
+        if key == "duplicate ID" { board.shots.push(Shot { id: "wide", name: "Different shot", kind: "gemini_image" }) }
+        let proposal = BoardPreview { source: board_source(board), bible: "" }
+        let raw = studio_answer([origin, target])
+        assert (try read_board_reply(mut proposal, board, raw, ["wide", "close"], true)).is_err()
+    }
+}
+
+test "studio snapshot respects local preference, dialogue, and protected media" {
+    let p = studio_board()
+    p.prefer_local_3d = false
+    let proposal = BoardPreview { source: board_source(p), bible: "" }
+    let rows = studio_answer([studio_row("wide", STUDIO_VESSEL), studio_row("close", r#"{"from":"wide"}"#)])
+    read_board_reply(mut proposal, p, rows, ["wide", "close"], true)?
+    let staged = apply_board(p, proposal, [])?
+    assert staged.shots[1].kind == "gemini_veo" && staged.shots[1].standby.is_some()
+    staged.prefer_local_3d = true
+    activate_local(mut staged)?
+    assert staged.shots[1].kind == "bloodshot_3d" && staged.shots[1].bloodshot == staged.shots[0].bloodshot
+    for method in ["media", "website", "title_card", "gemini_veo"] {
+        let board = p.clone()
+        board.shots[1].kind = method.clone()
+        if method == "gemini_veo" { board.shots[1].dialogue = "Ari: Stop." }
+        let draft = BoardPreview { source: board_source(board), bible: "" }
+        let blocked = studio_row("close", r#"{"from":"missing"}"#)
+        blocked.limitation = "Keep the original."
+        read_board_reply(mut draft, board, studio_answer([studio_row("wide", STUDIO_VESSEL), blocked]), ["wide", "close"], true)?
+        assert draft.shots[1].renderer.is_empty() && draft.shots[1].bloodshot.is_null()
+        assert draft.shots[1].limitation.contains("Keep the original.")
+        let kept = apply_board(board, draft, [])?
+        assert kept.shots[1].kind == method && kept.shots[1].standby.is_none()
+    }
+}

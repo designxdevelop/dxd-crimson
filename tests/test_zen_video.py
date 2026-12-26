@@ -8,7 +8,7 @@ import base64
 import json
 import os
 from pathlib import Path
-from stand_in import clean_env, stand_in
+from stand_in import clean_env, copy_package, stand_in
 import shutil
 import subprocess
 import sys
@@ -158,8 +158,7 @@ def main():
         work = Path(name).resolve()
         for part in ("src", "native", "fonts"):
             shutil.copytree(ROOT / part, work / part)
-        for part in ("package.blood", "package.lock"):
-            shutil.copyfile(ROOT / part, work / part)
+        copy_package(ROOT, work)
         path = stand_in(work, "curl", __file__, "--mock", work)
         providers = work / "src/providers.blood"
         src = providers.read_text()

@@ -1,0 +1,211 @@
+namespace dxd_crimson
+
+priv const PANO_HEADER: str = "#?RADIANCE\n# Window light\nGAMMA=1\nFORMAT=32-bit_rle_rgbe\n\n-Y 4 +X 8\n"
+
+// An eight-pixel row. RGB channels use both repeated and literal values.
+priv fn test_panorama_data(header: str, red: u8) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(header)
+    for _ in 0..4u64 {
+        bytes.push_bytes([2u8,2,0,8, 136,red, 8,10,20,30,40,50,60,70,80, 129,44,135,70, 136,128])
+    }
+    bytes.into_vec()
+}
+
+test "panorama verifies all four RGBE channels, exact width and total input" {
+    let raw = test_panorama_data(PANO_HEADER, 120)
+    verify_hdr(raw)?
+    for i in 0..raw.len() { assert (try verify_hdr(raw[..i])).is_err() }
+    let excess = raw.clone()
+    excess.push(32)
+    assert (try verify_hdr(excess)).is_err()
+    for (i, value) in [(3u64,9u8), (4,137), (4,0), (6,9), (15,130), (19,137)] {
+        let altered = raw.clone()
+        altered[PANO_HEADER.len() + i] = value
+        assert (try verify_hdr(altered)).is_err()
+    }
+    verify_hdr(test_panorama_data(PANO_HEADER.replace("\n", "\r\n"), 119))?
+}
+
+test "panorama accepts old literal and run length pixels but rejects malformed repetitions" {
+    let head = "#?RGBE\nFORMAT=32-bit_rle_rgbe\n\n"
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("$head-Y 1 +X 2\n")
+    raw.push_bytes([128u8,32,45,129, 88,129,145,127])
+    verify_hdr(raw.view_of())?
+    let rle = std.bytes.Bytes.new()
+    rle.push_str("$head-Y 2 +X 4\n")
+    for _ in 0..2u64 { rle.push_bytes([128u8,110,35,129, 1,1,1,3]) }
+    verify_hdr(rle.view_of())?
+    let invalid = rle.into_vec()
+    invalid[invalid.len() - 1] = 4
+    assert (try verify_hdr(invalid)).is_err()
+    let broken = std.bytes.Bytes.new()
+    broken.push_str("$head-Y 1 +X 2\n")
+    broken.push_bytes([1u8,1,1,1, 88,129,145,127])
+    assert (try verify_hdr(broken.view_of())).is_err()
+    // A zero low byte requires a high byte. Reject a literal that would
+    // otherwise make the remainder of the scanline look valid.
+    let at = 0u64
+    assert hdr_pixels([128u8,110,35,129, 1,1,1,0, 1,1,1,1], mut at, 257)
+    assert at == 12
+    at = 0
+    assert !hdr_pixels([128u8,110,35,129, 1,1,1,0, 128,110,35,129, 1,1,1,255], mut at, 257)
+}
+
+test "panorama accepts only self-contained 2 to 1 RGBE skies up to 8192 by 4096" {
+    let size = "-Y 4 +X 8"
+    for (field, value) in [
+        ("RADIANCE", "EXR"), ("rle_rgbe", "rle_xyze"), ("GAMMA=1", "FORMAT=32-bit_rle_rgbe"),
+        ("GAMMA=1", "EXPOSURE=NaN"), ("GAMMA=1", "COLORCORR=1 0"), ("GAMMA=1", "GAMMA=-1"),
+        ("GAMMA=1", "!command"), ("GAMMA=1", "FILE=other.hdr"), ("GAMMA=1", "SOFTWARE=https://example.invalid"),
+        (size.clone(), "+Y 4 +X 8"), (size.clone(), "-Y 4 +X 9"), (size.clone(), "-Y 4097 +X 8194"), (size.clone(), "-Y 0 +X 0"),
+        (size.clone(), "-Y 4 +X 8 +8"), (size.clone(), "-Y 18446744073709551615 +X 8"),
+    ] {
+        let invalid = test_panorama_data(PANO_HEADER.replace(field, value), 123)
+        let at = 0u64
+        assert (try hdr_size(invalid, mut at)).is_err()
+    }
+    // Exercise the full upper bound using a 2 MiB compressed map. Each
+    // channel has 64 runs of 127 samples followed by a final 64 samples.
+    let row = std.bytes.Bytes.new()
+    row.push_bytes([2u8, 2, 32, 0])
+    for c in [88u8, 142, 165, 127] {
+        for _ in 0..64u64 { row.push_bytes([255u8, c]) }
+        row.push_bytes([192u8, c])
+    }
+    let large = std.bytes.Bytes.new()
+    large.push_str(PANO_HEADER.replace(size, "-Y 4096 +X 8192"))
+    for _ in 0..4096u64 { large.push_bytes(row.view_of()) }
+    verify_hdr(large.view_of())?
+    assert (try verify_hdr(large.view_of()[..large.len() - 1])).is_err()
+}
+
+test "panorama catalog exposes IDs alone and invalidates only the bound environment" {
+    let p = Project { id: "space", name: "Studio" }
+    let scene = std.json.Value.parse(r#"{"environment":{"panorama":{"source":"atrium"}}}"#)?
+    let window = std.json.Value.parse(r#"{"environment":{"panorama":{"source":"studio_window"}}}"#)?
+    let sky = std.json.Value.parse(r#"{"environment":{"panorama":{"source":"coastal_dusk"}}}"#)?
+    assert (try check_panorama_scene(p, scene)).is_err()
+    check_panorama_scene(p, window)?
+    check_panorama_scene(p, sky)?
+    let prev = panorama_scene_hash(p, sky)
+    assert !prev.is_empty() && panorama_scene_hash(p, .Null).is_empty()
+    let file = panorama_filename(test_panorama_data(PANO_HEADER, 30))
+    for invalid in ["dark_rock", "artwork", "studio_window", "coastal_dusk", "constructor", "..", "/home", ""] {
+        p.panoramas = [PanoramaAsset { id: invalid.clone(), file: file.clone() }]
+        assert (try check_panoramas(p)).is_err()
+    }
+    p.panoramas = [PanoramaAsset { id: "atrium", file: "../map.hdr" }]
+    assert (try check_panoramas(p)).is_err()
+    p.panoramas[0].file = file.clone()
+    check_panoramas(p)?
+    check_panorama_scene(p, scene)?
+    assert panorama_catalog(p) == ["atrium"]
+    let key = panorama_scene_hash(p, scene)
+    p.panoramas.push(PanoramaAsset { id: "wall", file: file.clone() })
+    assert panorama_scene_hash(p, scene) == key && panorama_scene_hash(p, sky) == prev
+    p.panoramas[0].file = panorama_filename(test_panorama_data(PANO_HEADER, 120))
+    assert panorama_scene_hash(p, scene) != key
+    p.panoramas[1].id = "atrium"
+    assert (try check_panoramas(p)).is_err()
+}
+
+test "panorama moves with the movie and detects tampering without requesting unused files" {
+    provide { std.sys.Host } {
+        let scratch = std.r#test.TempDir.with_prefix("crimson-light-")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let home = real_path(scratch.path())
+        let source = "$home/Room Light.hdr"
+        let root = "$home/Original.crimson"
+        let p = save_project(root, Project { id: "film", name: "Museum" })?
+        std.sys.Fs.write(source, test_panorama_data(PANO_HEADER, 111))?
+        let changed = import_panorama(root, p.clone(), "hall", source)?
+        assert changed.panoramas.len() == 1 && load_project(root, "film")?.panoramas.is_empty()
+        let again = import_panorama(root, changed.clone(), "hall", source)?
+        assert again.panoramas == changed.panoramas
+        let _ = save_project(root, changed.clone())?
+        let scene = std.json.Value.parse(r#"{"environment":{"panorama":{"source":"hall"}}}"#)?
+        let sky = std.json.Value.parse(r#"{"environment":{"panorama":{"source":"coastal_dusk"}}}"#)?
+        let original = panorama_file(root, changed, scene)?
+        assert original.starts_with(root) && original.ends_with(".hdr")
+        std.sys.Fs.write(source, test_panorama_data(PANO_HEADER, 112))?
+        assert (try import_panorama(root, changed.clone(), "hall", source)).is_err()
+        let copied = "$home/Copy.crimson"
+        let q = copy_project(root, "film", copied, "")?
+        let moved = "$home/Moved.crimson"
+        std.sys.Fs.rename(copied, moved)?
+        let saved = load_project(moved, q.id)?
+        let dest = panorama_file(moved, saved, scene)?
+        assert dest.starts_with(moved) && saved.panoramas == changed.panoramas
+        std.sys.Fs.write(dest, test_panorama_data(PANO_HEADER, 112))?
+        assert (try panorama_file(moved, saved, scene)).is_err()
+        assert (try copy_project(moved, q.id, "$home/Bad.crimson", "")).is_err()
+        assert panorama_file(moved, saved, sky)?.is_empty() && panorama_file(moved, saved, .Null)?.is_empty()
+        std.sys.Fs.remove(dest)?
+        if !(std.os.target() is .Windows) {
+            std.sys.Fs.symlink(original, dest)?
+            assert (try panorama_file(moved, saved, scene)).is_err()
+            assert (try import_panorama(root, p.clone(), "link", dest)).is_err()
+            let folder = std.path.parent(original)?
+            std.sys.Fs.symlink(folder, "$home/alias")?
+            let linked = "$home/alias/${changed.panoramas[0].file}"
+            assert (try import_panorama(root, p.clone(), "link", linked)).is_err()
+        }
+    }
+}
+
+test "panorama batch imports reuse content, disambiguate duplicate names and roll back on error" {
+    provide { std.sys.Host } {
+        let scratch = std.r#test.TempDir.with_prefix("crimson-panorama-")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let home = real_path(scratch.path())
+        let root = "$home/Model.crimson"
+        let p = save_project(root, Project { id: "film", name: "Hall" })?
+        let first = test_panorama_data(PANO_HEADER, 70)
+        let second = test_panorama_data(PANO_HEADER, 90)
+        let a = "$home/At dawn.HDR"
+        let b = "$home/At-dawn.hdr"
+        std.sys.Fs.write(a, first)?
+        std.sys.Fs.write(b, second)?
+        let dir = local_asset_dir(root, p, false)?
+        let conflict = "$dir/${panorama_filename(second)}"
+        std.sys.Fs.write(conflict, first)?
+        let paths = [a.clone(), a.clone(), b.clone()]
+        assert (try import_panoramas(root, p, paths, "")).is_err()
+        assert !(std.sys.Fs.exists("$dir/${panorama_filename(first)}")?) && std.sys.Fs.exists(conflict)?
+        std.sys.Fs.remove(conflict)?
+        let entries = import_panoramas(root, p, paths, "")?
+        assert entries.len() == 2 && entries[0].id == "at-dawn" && entries[1].id == "at-dawn-2"
+        p.panoramas = entries.clone()
+        assert import_panoramas(root, p, [b], "")?[0] == entries[1]
+    }
+}
+
+
+test "panorama offline preflight matches Baku lighting and backdrop constraints" {
+    let p = Project { id: "space", name: "Studio" }
+    for valid in [
+        r#"{"panorama":{"source":"studio_window","turn":-3600,"strength":0,"visible":true}}"#,
+        r##"{"panorama":{"source":"coastal_dusk","turn":3600,"strength":100,"visible":false},"strength":1,"color":"#bbaa99"}"##,
+    ] {
+        check_panorama_scene(p, std.json.Value.parse("{\"environment\":$valid}"))?
+    }
+    for invalid in [
+        r#"{"panorama":[]}"#, r#"{"panorama":{}}"#, r#"{"panorama":{"source":33}}"#,
+        r#"{"panorama":{"source":"studio_window","bogus":0}}"#,
+        r#"{"panorama":{"source":"studio_window","strength":"1"}}"#,
+        r#"{"panorama":{"source":"studio_window","strength":-0.1}}"#,
+        r#"{"panorama":{"source":"studio_window","strength":100.1}}"#,
+        r#"{"panorama":{"source":"studio_window","turn":-3601}}"#,
+        r#"{"panorama":{"source":"studio_window","turn":3600.5}}"#,
+        r#"{"panorama":{"source":"studio_window","visible":1}}"#,
+        r#"{"panorama":{"source":"studio_window"},"sky":{}}"#,
+        r##"{"panorama":{"source":"studio_window","visible":true},"color":"#ffffcc"}"##,
+        r##"{"panorama":{"source":"studio_window","visible":true},"zenith":"#ccddff"}"##,
+        r#"{"panorama":{"source":"studio_window","visible":true},"strength":0}"#,
+    ] {
+        let scene = std.json.Value.parse("{\"environment\":$invalid}")?
+        assert (try check_panorama_scene(p, scene)).is_err()
+    }
+}

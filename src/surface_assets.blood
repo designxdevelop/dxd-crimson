@@ -1,0 +1,903 @@
+namespace dxd_crimson
+
+/// Bundled images live in the app, never in a project's editable file list.
+/// The scan: prefix cannot collide with a previously imported surface ID.
+@derive(std.Json, std.Eq)
+pub struct StockSurface { pub id: str, pub label: str }
+
+pub fn surface_scans() -> Vec<StockSurface> {
+    [
+        StockSurface { id: "dark_rock", label: "Scanned rock" },
+        StockSurface { id: "scan:walnut", label: "Walnut veneer" },
+        StockSurface { id: "scan:jute", label: "Woven jute" },
+        StockSurface { id: "scan:plaster", label: "Worn plaster" },
+        StockSurface { id: "scan:steel", label: "Weathered steel" },
+        StockSurface { id: "scan:soil", label: "Forest soil" },
+        StockSurface { id: "scan:shore", label: "Pitted coast rock" },
+        StockSurface { id: "scan:ochre", label: "Ochre cliff" },
+    ]
+}
+
+/// Only the bundled catalog names preview files. Never map a project
+/// asset or a request parameter directly to an application resource.
+priv fn swatch_file(scan: StockSurface) -> str { "${scan.id.replace(":", "-")}.png" }
+
+priv fn bundled_surface(id: str) -> bool {
+    (id == "dark_rock" || id.starts_with("scan:")) && surface_scans().any(|s| s.id == id)
+}
+
+/// A material names the set. Only the project records the content-addressed
+/// basenames. Files are local to assets/ even after a copy or a package move.
+@derive(std.Json, std.Eq)
+pub struct SurfaceAsset {
+    pub id: str,
+    @std.Json(omit_empty: true)
+    pub color: str = "",
+    @std.Json(omit_empty: true)
+    pub normal: str = "",
+    @std.Json(omit_empty: true)
+    pub roughness: str = "",
+    @std.Json(omit_empty: true)
+    pub height: str = "",
+    @std.Json(omit_empty: true)
+    pub metallic: str = "",
+    @std.Json(omit_empty: true)
+    pub ao: str = "",
+}
+
+priv const SURFACE_MAPS: [str; 6] = ["color", "normal", "roughness", "height", "metallic", "ao"]
+priv const ASSET_BYTES: u64 = 64 * 1024 * 1024
+priv const SET_BYTES: u64 = 256 * 1024 * 1024
+priv const SURFACE_PIXELS: u64 = 128 * 1024 * 1024
+priv const SURFACE_CAPS: image.Caps = image.Caps { max_pixels: 8192 * 8192 }
+
+priv fn surface_maps(a: SurfaceAsset) -> Vec<(str, str)> {
+    let pairs: Vec<(str, str)> = []
+    for (key, value) in [("color", a.color.clone()), ("normal", a.normal.clone()), ("roughness", a.roughness.clone()),
+        ("height", a.height.clone()), ("metallic", a.metallic.clone()), ("ao", a.ao.clone())] {
+        if !value.is_empty() { pairs.push((key.clone(), value.clone())) }
+    }
+    pairs
+}
+
+priv fn surface_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') { continue }
+        if i == 0 || (b != '-' && b != '_') { return false }
+    }
+    !["artwork", "dark_rock", "prototype", "constructor", "toString", "valueOf", "toLocaleString",
+        "isPrototypeOf", "hasOwnProperty", "propertyIsEnumerable"].any(|key| key == id)
+}
+
+priv fn surface_basename(name: str) -> bool {
+    if name.len() != 76 || !name.starts_with("surface-") || !(name.ends_with(".png") || name.ends_with(".jpg")) { return false }
+    for i in 8..72 {
+        let b = name.byte(i)
+        if !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'f') { return false }
+    }
+    true
+}
+
+/// Checking a project never opens files. Missing media only blocks the shots
+/// that need it, so other scenes remain editable and renderable offline.
+pub fn check_surfaces(p: Project) fails { CrimsonError } {
+    let seen = Set.new<str>()
+    for a in p.surfaces {
+        if !surface_id(a.id) || !seen.insert(a.id.clone()) {
+            fail crimson_err("bad_surface", "Each surface needs a distinct, unreserved ID of 1 to 64 letters, digits, hyphens or underscores. Start with a letter or digit.")
+        }
+        let maps = surface_maps(a)
+        if maps.is_empty() || maps.any(|pair| !surface_basename(pair.1)) {
+            fail crimson_err("bad_surface", "Surface '${a.id}' needs imported maps in this project's assets folder.")
+        }
+    }
+}
+
+/// The only version shared with the writer and the scene validator.
+pub fn surface_catalog(p: Project) -> std.json.Value {
+    surface_channels(p.surfaces)
+}
+
+priv fn surface_channels(assets: [SurfaceAsset]) -> std.json.Value {
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    for a in assets {
+        let channels: Vec<str> = []
+        let present: Vec<std.json.Value> = []
+        for (key, _) in surface_maps(a) {
+            channels.push(key.clone())
+            present.push(.Bool { value: true })
+        }
+        keys.push(a.id.clone())
+        values.push(.Object { keys: channels.items, values: present.items })
+    }
+    .Object { keys: keys.items, values: values.items }
+}
+
+priv fn material_sources(scene: std.json.Value) -> Set<str> {
+    let ids = Set.new<str>()
+    if scene.get_view("materials") is .Some(data) && data is .List { items } {
+        for i in 0..items.len() {
+            if items[i].get_view("texture") is .Some(tex) && !tex.is_null() {
+                let _ = ids.insert(json_text(tex, "source"))
+            }
+        }
+    }
+    ids
+}
+
+/// The scene owns the order of its materials. The import order in the
+/// library, including after merging edits, has no effect on the picture.
+priv fn bound_surfaces(p: Project, names: Set<str>) -> Vec<SurfaceAsset> {
+    if names.len() == 0 { return [] }
+    let used = p.surfaces.filter(|a| names.contains(a.id))
+    used.sort_by(|a, b| a.id.cmp(b.id))
+    used
+}
+
+/// Revalidate exactly those views whose maps changed, even if the replacement
+/// has the same channels. No paths, source names or image bytes are sent.
+priv fn surface_preflight(mut w: std.json.Writer, p: Project, scene: std.json.Value) {
+    if p.surfaces.is_empty() { return }
+    let used = bound_surfaces(p, material_sources(scene))
+    if used.is_empty() { return }
+    w.field("surfaces", surface_channels(used))
+    w.field_str("surface_key", direction_hash(std.json.encode(used)))
+}
+
+/// Keep the UV contract available without Node. The renderer stores UVs as
+/// floats, so a seam that collapses after conversion cannot supply tangents.
+priv fn check_mesh_uv(o: std.json.Value, label: str, mapped: bool) fails { CrimsonError } {
+    let missing = scene_error("$label needs mesh.uv with one [u,v] pair per vertex. Import with --uv or use triplanar projection.")
+    if json_text(o, "type") != "mesh" { fail missing }
+    let .Some(uv) = o.get_view("uv") else { fail missing }
+    let .List { items: pairs } = uv else { fail missing }
+    let .Some(vertices) = o.get_view("vertices") else { fail missing }
+    let .List { items: points } = vertices else { fail missing }
+    if pairs.len() < 3 || pairs.len() > 4096 || pairs.len() != points.len() { fail missing }
+    let coords: Vec<(f64, f64)> = []
+    for i in 0..pairs.len() {
+        let .List { items } = pairs[i] else { fail missing }
+        if items.len() != 2 { fail missing }
+        let .Some(u) = items[0].as_f64() else { fail missing }
+        let .Some(v) = items[1].as_f64() else { fail missing }
+        if u < -10000.0 || u > 10000.0 || v < -10000.0 || v > 10000.0 { fail scene_error("$label.uv[$i] must be within ±10,000.") }
+        if mapped { coords.push((u.to_f32().to_f64(), v.to_f32().to_f64())) }
+    }
+    if !mapped { return }
+    let invalid = scene_error("$label needs valid mesh faces with 3–32 distinct vertex indices.")
+    let .Some(data) = o.get_view("faces") else { fail invalid }
+    let .List { items: faces } = data else { fail invalid }
+    if faces.len() < 1 || faces.len() > 4096 { fail invalid }
+    for i in 0..faces.len() {
+        let .List { items } = faces[i] else { fail invalid }
+        if items.len() < 3 || items.len() > 32 { fail invalid }
+        let (origin, prev) = ((0.0f64, 0.0f64), (0.0f64, 0.0f64))
+        let used = Set.new<u64>()
+        let area = 0.0f64
+        for j in 0..items.len() {
+            let .Some(n) = items[j].as_f64() else { fail invalid }
+            if n < 0.0 || n >= coords.len().to_f64() || n != std.f64.floor(n) || !used.insert(n.to_u64()) { fail invalid }
+            let point = coords[n.to_u64()]
+            if j == 0 { origin = point }
+            if j > 1 {
+                area += (prev.0 - origin.0) * (point.1 - origin.1) - (prev.1 - origin.1) * (point.0 - origin.0)
+            }
+            prev = point
+        }
+        if area == 0.0 { fail scene_error("$label.faces[$i] has zero UV area. Unwrap this face or use triplanar projection.") }
+    }
+}
+
+priv fn check_projection(tex: std.json.Value, label: str) -> bool fails { CrimsonError } {
+    let .Object { keys, values } = tex else { fail scene_error("$label needs an object with a texture source.") }
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let (lo, hi) = match key {
+            "source" | "projection" | "stretch" | "offset" => continue,
+            "matchColor" => {
+                if values[i].as_bool().is_none() { fail scene_error("$label.matchColor needs true or false.") }
+                continue
+            },
+            "scale" => (0.001f64, 1000.0f64),
+            "tile" => (0.001f64, 10000.0f64),
+            "turn" => (-3600.0f64, 3600.0f64),
+            "amount" => (0.0f64, 1.0f64),
+            "relief" => (0.0f64, 3.0f64),
+            "height" | "displace" => (-0.25f64, 0.25f64),
+            _ => fail scene_error("$label.$key is not a supported texture field.")
+        }
+        let n = values[i].as_f64() ?? (lo - 1.0)
+        if n < lo || n > hi { fail scene_error("$label.$key must be a number between $lo and $hi.") }
+    }
+    let mode = json_text(tex, "projection")
+    let uv = mode == "uv"
+    if tex.get_view("tile").is_some() && (uv || tex.get_view("scale").is_some()) {
+        fail scene_error("$label.tile sets a repeat distance in metres. Use triplanar projection and omit scale.")
+    }
+    if tex.get_view("projection").is_some() && !uv && mode != "triplanar" {
+        fail scene_error("$label.projection must be triplanar or uv.")
+    }
+    for key in ["stretch", "offset"] {
+        let .Some(value) = tex.get_view(key) else { continue }
+        let dims = if uv { "[u,v]" } else { "[x,y,z]" }
+        let range = if key == "stretch" { "0.0001 to 100" } else { "-30000 to 30000" }
+        let bad = scene_error("$label.$key needs $dims with values from $range.")
+        let .List { items } = value else { fail bad }
+        if items.len() != 3 && (!uv || items.len() != 2) { fail bad }
+        for i in 0..items.len() {
+            let .Some(n) = items[i].as_f64() else { fail bad }
+            if key == "stretch" {
+                if n < 0.0001 || n > 100.0 || (uv && i == 2 && n != 1.0) { fail bad }
+            } else if n < -30000.0 || n > 30000.0 || (uv && i == 2 && n != 0.0) { fail bad }
+        }
+    }
+    uv
+}
+
+priv fn check_uv_links(scene: std.json.Value, label: str, mapped: Set<str>) fails { CrimsonError } {
+    if scene.get_view("objects") is .Some(data) && data is .List { items } {
+        for i in 0..items.len() {
+            let used = mapped.contains(json_text(items[i], "material"))
+            if mapped.len() > 0 && items[i].get_view("finishes") is .Some(v) && v is .List { items: finishes } {
+                for j in 0..finishes.len() {
+                    if mapped.contains(json_text(finishes[j], "material")) {
+                        fail scene_error("${label}${json_text(items[i], "id")} needs triplanar projection for a new model finish.")
+                    }
+                }
+            }
+            if used || items[i].get_view("uv").is_some() {
+                check_mesh_uv(items[i], "$label${json_text(items[i], "id")}", used)?
+            }
+        }
+    }
+    if mapped.len() > 0 && scene.get_view("environment") is .Some(env) {
+        for key in ["land", "sea"] {
+            if env.get_view(key) is .Some(surface) && mapped.contains(json_text(surface, "material")) {
+                fail scene_error("${label}environment.$key cannot use UV projection. Use triplanar projection.")
+            }
+        }
+    }
+}
+
+priv fn mix_number(value: std.json.Value, lo: f64, hi: f64) -> bool {
+    value.as_f64() is .Some(n) && n >= lo && n <= hi
+}
+
+priv fn mix_material_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 60 || id == "." || id.contains("..") { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') { continue }
+        if b != '.' && b != '_' && b != '-' { return false }
+    }
+    true
+}
+
+priv fn mix_vector(value: std.json.Value, direction: bool) -> bool {
+    let .List { items } = value else { return false }
+    if items.len() != 3 { return false }
+    let squared = 0.0f64
+    for i in 0..3 {
+        let .Some(n) = items[i].as_f64() else { return false }
+        if n < -30000.0 || n > 30000.0 { return false }
+        squared += n * n
+    }
+    !direction || squared > 1.0e-8
+}
+
+/// A complete shader replaces the channel controls on this layer. Only
+/// controls that actually contribute to the chosen mask are meaningful.
+priv fn check_mix_mask(layer: std.json.Value, label: str) fails { CrimsonError } {
+    let .Object { keys, values } = layer else { fail scene_error("$label needs a mask and material ID.") }
+    let kind = json_text(layer, "type")
+    let spatial = ["noise", "wave", "cell", "edge", "gradient"].any(|k| k == kind)
+    if !spatial && !["facing", "light", "cavity", "random"].any(|k| k == kind) {
+        fail scene_error("$label.type needs a supported material mask.")
+    }
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let ok = match key {
+            "type" | "material" => continue,
+            "opacity" => mix_number(values[i], 0.0, 1.0),
+            "bands" => values[i].as_f64() is .Some(n) && n >= 2.0 && n <= 256.0 && std.f64.floor(n) == n,
+            "range" => values[i] is .List { items } && items.len() == 2 &&
+                mix_number(items[0], -10000.0, 10000.0) && mix_number(items[1], -10000.0, 10000.0) &&
+                items[0].as_f64() != items[1].as_f64(),
+            "space" => spatial && ["generated", "object", "world"].any(|s| s == json_text(layer, key)),
+            "scale" => spatial && mix_number(values[i], 0.0001, 10000.0),
+            "stretch" | "offset" | "flow" => spatial && mix_vector(values[i], false),
+            "detail" => (kind == "noise" || kind == "wave") && mix_number(values[i], 0.0, 15.0),
+            "distortion" => (kind == "noise" || kind == "wave") && mix_number(values[i], -100.0, 100.0),
+            "axis" => (kind == "gradient" || kind == "wave") && ["X", "Y", "Z"].any(|s| s == json_text(layer, key)),
+            "direction" => kind == "light" && mix_vector(values[i], true),
+            "distance" => kind == "cavity" && mix_number(values[i], 0.0001, 100.0),
+            "local" => kind == "cavity" && values[i].as_bool().is_some(),
+            _ => fail scene_error("$label.$key cannot be mixed with a material ID. Put channel adjustments on a separate earlier layer."),
+        }
+        if !ok { fail scene_error("$label.$key is invalid for a $kind mask.") }
+    }
+}
+
+/// Resolve only after collecting every base. A forward reference must
+/// inherit UV requirements and reject nested mixes just like a backward one.
+priv fn check_material_mixes(materials: [std.json.Value], prefix: str, mut mapped: Set<str>) fails { CrimsonError } {
+    let surfaces = Set.new<str>()
+    let bases = Set.new<str>()
+    let displaced = Set.new<str>()
+    let links: Vec<(str, str, str)> = []
+    for i in 0..materials.len() {
+        let id = json_text(materials[i], "id")
+        let kind = json_text(materials[i], "type")
+        if materials[i].get_view("type").is_none() || kind == "surface" || kind == "unlit" {
+            let _ = surfaces.insert(id.clone())
+        }
+        if materials[i].get_view("texture") is .Some(tex) && tex.get_view("displace").is_some() {
+            let _ = displaced.insert(id.clone())
+        }
+        let .Some(layers) = materials[i].get_view("layers") else { continue }
+        let .List { items } = layers else { fail scene_error("$prefix$id.layers needs a list.") }
+        let count = 0u64
+        for j in 0..items.len() {
+            if items[j].get_view("displace").is_some() { let _ = displaced.insert(id.clone()) }
+            if items[j].get_view("material").is_none() {
+                if count > 0 { fail scene_error("$prefix$id.layers[$j] must come before the material mixes.") }
+                continue
+            }
+            let label = "$prefix$id.layers[$j]"
+            if items.len() > 6 { fail scene_error("$prefix$id.layers allows six layers including mixes.") }
+            count += 1
+            if count > 2 { fail scene_error("$label exceeds two material mixes per surface.") }
+            if links.len() >= 24 { fail scene_error("$label exceeds 24 material mixes in one scene.") }
+            let target = json_text(items[j], "material")
+            if !mix_material_id(target) || !mix_material_id(id) { fail scene_error("$label.material needs a declared material ID.") }
+            if target == id { fail scene_error("$label cannot mix a material with itself.") }
+            check_mix_mask(items[j], label)?
+            links.push((id.clone(), target, label))
+        }
+        if count > 0 { let _ = bases.insert(id) }
+    }
+    for (base, overlay, label) in links {
+        if !surfaces.contains(base) || !surfaces.contains(overlay) {
+            fail scene_error("$label needs a declared surface or unlit material for both '$base' and '$overlay'.")
+        }
+        if bases.contains(overlay) { fail scene_error("$label cannot nest material mixes. Choose a material without mixes.") }
+        if displaced.contains(overlay) { fail scene_error("$label cannot mix '$overlay' with displacement. Keep displacement on the base material.") }
+        if mapped.contains(overlay) { let _ = mapped.insert(base.clone()) }
+    }
+}
+
+/// The desktop app can run Baku on a machine without Node. Check the same
+/// texture dependencies as scene_spec.js there, before accepting a scene or
+/// starting an earlier clip. This path only sees serialized preflight rows.
+priv fn check_texture_links(batch: [str]) fails { CrimsonError } {
+    for row in batch {
+        let masks = row.contains("\"layers\"") && row.contains("\"material\"")
+        if !masks && !row.contains("\"texture\"") && !row.contains("\"uv\"") { continue }
+        let .Ok(input) = try std.json.Value.parse(row) else { fail scene_error("Cannot read the texture requirements for this scene.") }
+        let .Some(scene) = input.get_view("scene") else { continue }
+        let prefix = "Baku shot ${std.json.encode(json_text(input, "id"))} · "
+        let mapped = Set.new<str>()
+        let .Some(data) = scene.get_view("materials") else { check_uv_links(scene, prefix, mapped)?; continue }
+        let .List { items } = data else { continue }
+        let surfaces = scene_field(input, "surfaces")
+        for i in 0..items.len() {
+            let .Some(tex) = items[i].get_view("texture") else { continue }
+            let name = json_text(tex, "source")
+            let id = json_text(items[i], "id")
+            let label = "$prefix$id.texture"
+            if check_projection(tex, label)? { let _ = mapped.insert(id.clone()) }
+            let scan = bundled_surface(name)
+            let artwork = name == "artwork"
+            if mcp_arg_bool(tex, "matchColor", false) {
+                if !scan { fail scene_error("$label.matchColor needs a calibrated surface scan.") }
+                if items[i].get_view("color").is_none() && !keyed_material(items[i], "color") {
+                    fail scene_error("$label.matchColor needs a material tint to match.")
+                }
+            }
+            if artwork && !mcp_arg_bool(input, "image_path", false) { fail scene_error("$label needs artwork on this shot.") }
+            if !scan && !artwork {
+                if !surface_id(name) { fail scene_error("$label needs a surface ID, artwork or a bundled scan.") }
+                if surfaces.get_view(name).is_none() { fail scene_error("$label needs an imported surface named $name.") }
+            }
+            let maps = scene_field(surfaces, name)
+            let kind = json_text(items[i], "type")
+            if kind == "volume" { fail scene_error("$label cannot be used on a volume.") }
+            if kind == "unlit" && !scan && !artwork && !mcp_arg_bool(maps, "color", false) {
+                fail scene_error("$label needs a color map for an unlit material.")
+            }
+            for key in ["relief", "height", "displace"] {
+                if tex.get_view(key).is_none() { continue }
+                if kind == "unlit" { fail scene_error("$label.$key needs a lit surface.") }
+                let map = if key == "relief" { "normal" } else { "height" }
+                if !scan && !mcp_arg_bool(maps, map, false) { fail scene_error("$label.$key needs a $map map.") }
+            }
+        }
+        if masks { check_material_mixes(items.view_of(), prefix, mut mapped)? }
+        check_uv_links(scene, prefix, mapped)?
+    }
+}
+
+/// Preserve the exact prior key for unaffected shots. Updating a set changes
+/// only shots that name it, including through an inherited material.
+pub fn surface_scene_hash(p: Project, scene: std.json.Value) -> str {
+    let names = material_sources(scene)
+    let scanned = names.contains("dark_rock")
+    if !scanned && scene.get_view("objects") is .Some(objects) && objects is .List { items } {
+        for i in 0..items.len() {
+            if json_text(items[i], "type") == "stone" { scanned = true; break }
+        }
+    }
+    let data = scene_text(scene)
+    if scanned { data.push("|dark-rock-scan-v1") }
+    if names.items_view().any(|id| id.starts_with("scan:")) { data.push("|surface-scans-v1") }
+    for a in bound_surfaces(p, names) { data.push("|surface-v1 ${std.json.encode(a)}") }
+    // Slot labels are local inspector metadata. The immutable file name
+    // already covers its bytes, and bindings are part of the scene itself.
+    for a in bound_props(p, scene) {
+        data.push("|prop-v1 ${std.json.encode(PropAsset { slots: [], ..a.clone() })}")
+    }
+    data.push(panorama_scene_hash(p, scene))
+    direction_hash(data)
+}
+
+/// The project, its parent and its assets folder must all be real directories.
+/// Resolve the chosen workspace first to support relative --workspace paths.
+priv fn local_asset_dir(root: str, p: Project, importing: bool) -> str needs { std.sys.Fs } fails { CrimsonError } {
+    let bad = crimson_err("bad_surface", "Use a local project with a real assets directory. Project assets and folders cannot be links.")
+    for path in [root.clone(), projects_dir(root), project_dir(root, p.id)?] {
+        let .Ok(info) = try std.sys.Fs.lstat(path) else { fail bad }
+        if info.kind != .Dir { fail bad }
+    }
+    let home = real_path(root)
+    let dir = project_subdir(home, p.id, "assets")?
+    if !is_full_path(home) { fail bad }
+    // Older projects can omit an unused bucket. Create only the final
+    // component, after checking the project directory itself.
+    if importing && (try std.sys.Fs.lstat(dir)).is_err() && (try std.sys.Fs.create_dir(dir)).is_err() {
+        fail crimson_err("bad_surface", "Could not create the project's assets folder. Check its write permissions.")
+    }
+    let .Ok(info) = try std.sys.Fs.lstat(dir) else { fail bad }
+    if info.kind != .Dir || real_path(dir) != dir { fail bad }
+    dir
+}
+
+priv fn read_surface(path: str, label: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { CrimsonError } {
+    let .Ok(raw) = try std.sys.Fs.read_regular_bounded_nofollow(path, ASSET_BYTES) else {
+        fail crimson_err("bad_surface", "Cannot read $label. Choose a regular PNG or JPEG up to 64 MiB with no file link.")
+    }
+    raw
+}
+
+/// Inspect the actual container, never a supplied extension. Keep the
+/// original bytes and bit depth, including 16-bit height maps.
+priv fn surface_info(raw: [u8], label: str) -> (str, u64) fails { CrimsonError } {
+    let bad = crimson_err("bad_surface", "Invalid $label. Use a complete PNG or JPEG up to 8192 pixels per side.")
+    let .Some(info) = image.probe(raw, SURFACE_CAPS) else { fail bad }
+    if info.w > 8192 || info.h > 8192 { fail bad }
+    let ext = match info.format { .Png => "png", .Jpeg => "jpg", _ => fail bad }
+    let hash = std.enc.hex_32(std.crypto.sha256(raw))
+    ("surface-$hash.$ext", info.w.to_u64() * info.h.to_u64())
+}
+
+priv fn verify_surface_map(path: str, file: str, id: str, key: str) -> u64 needs { std.sys.Fs } fails { CrimsonError } {
+    let raw = read_surface(path, "$id $key map")?
+    let (expected, pixels) = surface_info(raw, "$id $key map")?
+    if file != expected || real_path(path) != path {
+        fail crimson_err("bad_surface", "The $key map for '$id' changed. Restore its original file or import a new surface ID.")
+    }
+    pixels
+}
+
+/// A portable copy needs every registered surface, including ones currently
+/// off camera. Timelines share the same folder, so check each file only once.
+priv fn check_surface_copy(root: str, p: Project, mut verified: Set<str>) needs { std.sys.Fs } fails { CrimsonError } {
+    if p.surfaces.is_empty() { return }
+    let dir = local_asset_dir(root, p, false)?
+    for a in p.surfaces {
+        for (key, file) in surface_maps(a) {
+            if !verified.insert(file.clone()) { continue }
+            if (try verify_surface_map(std.path.join(dir, file), file, a.id, key)).is_err() {
+                fail crimson_err("bad_surface", "Cannot copy the $key map for '${a.id}'. Restore its original file in the project's assets folder, then copy again.")
+            }
+        }
+    }
+}
+
+/// The renderer gets paths only for explicitly referenced, verified maps.
+/// Recheck the digest at use so a replaced file cannot impersonate a take.
+pub fn surface_files(root: str, p: Project, scene: std.json.Value) -> std.json.Value needs { std.sys.Fs } fails { CrimsonError } {
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    let checked = Set.new<str>()
+    let pixels = 0u64
+    let dir = ""
+    let ids = material_sources(scene)
+    for id in ids.items_view() {
+        if id == "artwork" || bundled_surface(id) { continue }
+        if dir.is_empty() { check_surfaces(p)?; dir = local_asset_dir(root, p, false)? }
+        let .Some(ix) = p.surfaces.find_index(|a| a.id == id) else {
+            fail scene_error("No imported surface named '$id'. Choose a set from this project or import one with crimson surface.")
+        }
+        let channels: Vec<str> = []
+        let paths: Vec<std.json.Value> = []
+        for (key, file) in surface_maps(p.surfaces[ix]) {
+            let path = std.path.join(dir, file)
+            if checked.insert(file.clone()) {
+                pixels += verify_surface_map(path, file, id, key)?
+                if pixels > SURFACE_PIXELS { fail crimson_err("bad_surface", "This shot exceeds 134 million texture pixels. Reduce map sizes or use fewer sets.") }
+            }
+            channels.push(key.clone())
+            paths.push(.Str { value: path })
+        }
+        keys.push(id.clone())
+        values.push(.Object { keys: channels.items, values: paths.items })
+    }
+    .Object { keys: keys.items, values: values.items }
+}
+
+priv struct AssetCopy {
+    file: str,
+    raw: std.bytes.Bytes,
+}
+
+/// CreateNew cannot replace a file, including a dangling symlink. A matching
+/// copy can be reused by another material or timeline in this project.
+priv fn copy_asset_bytes(dir: str, item: AssetCopy) -> bool needs { std.sys.Fs } fails { CrimsonError } {
+    let path = std.path.join(dir, item.file)
+    let kind = if item.file.ends_with(".glb") { "bad_model" } else { "bad_surface" }
+    let bad = crimson_err(kind, "Cannot save '${item.file}'. Check its contents and the project's write permissions.")
+    let .Ok(fd) = try std.sys.Fs.open(path, .CreateNew) else {
+        let .Ok(previous) = try std.sys.Fs.read_regular_bounded_nofollow(path, ASSET_BYTES) else { fail bad }
+        if !std.bytes.eq(previous.view_of(), item.raw.view_of()) || real_path(path) != path { fail bad }
+        return false
+    }
+    let write = try std.sys.Fs.write_all(fd, item.raw.view_of())
+    let close = try std.sys.Fs.close(move fd)
+    if write.is_err() || close.is_err() { remove_if_exists(path); fail bad }
+    true
+}
+
+priv fn rollback_assets(created: [str]) needs { std.sys.Fs } {
+    for path in created { remove_if_exists(path) }
+}
+
+priv fn import_surface(root: str, p: Project, id: str, inputs: Map<str, str>, auto_id: bool) -> (Project, str)
+    needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    if !surface_id(id) {
+        fail crimson_err("bad_surface", "Choose an unreserved surface ID with 1 to 64 letters, digits, hyphens or underscores. Start with a letter or digit.")
+    }
+    if inputs.is_empty() { fail crimson_err("usage", "Give '$id' at least one map, for example --color FILE or --normal FILE.") }
+    let dir = local_asset_dir(root, p, true)?
+    let copies: Vec<AssetCopy> = []
+    let maps = Map.new<str, str>()
+    let loaded = Map.new<str, str>()
+    let bytes = 0u64
+    let pixels = 0u64
+    // Check the complete set before writing any asset. Keep these same
+    // bytes for the copy so the source cannot change between check and use.
+    for key in SURFACE_MAPS {
+        let .Some(path) = inputs.lookup(key) else { continue }
+        if loaded.lookup(path) is .Some(file) { maps.insert(key.clone(), file.clone()); continue }
+        let raw = read_surface(path, "the $key map")?
+        let (file, count) = surface_info(raw, "the $key map")?
+        loaded.insert(path.clone(), file.clone())
+        maps.insert(key.clone(), file.clone())
+        if copies.any(|c| c.file == file) { continue }
+        bytes += raw.len()
+        pixels += count
+        if bytes > SET_BYTES || pixels > SURFACE_PIXELS {
+            fail crimson_err("bad_surface", "Choose maps totaling up to 256 MiB and 134 million pixels per set.")
+        }
+        if (try image.decode(raw, SURFACE_CAPS)).is_err() {
+            fail crimson_err("bad_surface", "The $key map could not be decoded. Choose a complete PNG or JPEG.")
+        }
+        copies.push(AssetCopy { file, raw })
+    }
+    let asset = SurfaceAsset { id: id.clone(), color: maps.lookup("color") ?? "", normal: maps.lookup("normal") ?? "",
+        roughness: maps.lookup("roughness") ?? "", height: maps.lookup("height") ?? "",
+        metallic: maps.lookup("metallic") ?? "", ao: maps.lookup("ao") ?? "" }
+    let busy = crimson_err("bad_surface", "The project is busy. Retry importing '$id' after the other edit finishes.")
+    let lock = std.path.join(project_dir(root, p.id)?, ".surface-import.lock")
+    let .Ok(fd) = try std.sys.Fs.open(lock, .ReadWriteCreateNoFollow) else { fail busy }
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Ok(info) = try std.sys.Fs.stat_fd(fd) else { fail busy }
+    if info.kind != .File || (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)).is_err() { fail busy }
+    let next = load_project(root, p.id)?
+    if local_asset_dir(root, next, false)? != dir { fail busy }
+    // Resolve the suggested name only while holding the import lock, after
+    // the file digests are known and any other import has finished.
+    if auto_id { asset.id = available_surface_id(next, asset) }
+    let saved_id = asset.id.clone()
+    let old = next.surfaces.find_index(|a| a.id == saved_id)
+    if old is .Some(ix) && next.surfaces[ix] != asset {
+        fail crimson_err("bad_surface", "Surface '$id' already has different maps. Use a new ID to keep existing shots intact.")
+    }
+    let created: Vec<str> = []
+    errdefer rollback_assets(created)
+    for item in copies {
+        if copy_asset_bytes(dir, item)? { created.push(std.path.join(dir, item.file)) }
+    }
+    if old.is_some() { return (move next, saved_id) }
+    if next != load_project(root, p.id)? { fail busy }
+    next.surfaces.push(move asset)
+    // The picker runs in a child. Only the editor that started it may save
+    // the new catalog, after reconciling edits made while the images decoded.
+    if auto_id { return (move next, saved_id) }
+    (save_project(root, move next)?, saved_id)
+}
+
+priv fn surface_list(p: Project) -> str {
+    if p.surfaces.is_empty() { return "No surface maps yet. Import a set with crimson surface ${p.id} ID --color FILE." }
+    let lines: Vec<str> = []
+    for a in p.surfaces {
+        let maps = surface_maps(a).map(|pair| pair.0.clone())
+        lines.push("${a.id}  ${std.text.join(maps, ", ")}")
+    }
+    std.text.join(lines, "\n")
+}
+
+pub fn surface_command(root: str, p: Project, args: [str]) -> str needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    let inputs = Map.new<str, str>()
+    let id = ""
+    let index = 2u64
+    let usage = crimson_err("usage", "Use crimson surface PROJECT [ID --color FILE --normal FILE --roughness FILE --height FILE --metallic FILE --ao FILE] [--json]. Supply each map at most once.")
+    while index < args.len() {
+        let arg = args[index]
+        index += 1
+        if arg == "--json" { continue }
+        if arg == "--workspace" {
+            if index >= args.len() { fail usage }
+            index += 1
+            continue
+        }
+        if !arg.starts_with("--") {
+            if !id.is_empty() || arg.is_empty() { fail usage }
+            id = arg.clone()
+            continue
+        }
+        let key = arg[2..arg.len()].clone()
+        if !SURFACE_MAPS.any(|k| k == key) || inputs.contains(key) || index >= args.len() || args[index].starts_with("--") {
+            fail usage
+        }
+        inputs.insert(key, args[index].clone())
+        index += 1
+    }
+    if id.is_empty() {
+        if !inputs.is_empty() { fail usage }
+        return if has_flag(args, "--json") { surface_catalog(p).encode() } else { surface_list(p) }
+    }
+    let (saved, _) = import_surface(root, p, id, inputs, false)?
+    if has_flag(args, "--json") { surface_catalog(saved).encode() } else { "Surface '$id' is ready in ${saved.name}." }
+}
+
+test "surface UV preflight without Node protects geometry and named maps through edits" {
+    let p = Project { id: "package", name: "Packaging", surfaces: [SurfaceAsset { id: "print", color: "surface-${"a".repeat(64)}.png" }] }
+    let s = Shot { id: "close", name: "Close", kind: "baku_3d", template: "directed" }
+    let base = std.json.Value.parse(r#"{
+        "version":1,"camera":{"position":[0,-4,2],"target":[0,0,1]},
+        "objects":[{"id":"card","type":"mesh","material":"ink","vertices":[[0,0,0],[0,0,1],[1,0,1]],
+                    "faces":[[0,1,2]],"uv":[[0,0],[0,1],[1,0]]},{"id":"other","type":"instance","source":"card"}],
+        "materials":[{"id":"ink","texture":{"source":"print","projection":"uv","stretch":[1,1],"offset":[0,0]}}]
+    }"#)?
+    check_texture_links([preflight_input(p, s, base, false)])?
+    s.scene = base.clone()
+    p.shots.push(s.clone())
+    let inspector = read_materials(p, s.id)?
+    inspector.entries[0].texture = "dark_rock"
+    let next = apply_materials(p, inspector)?
+    let swap = resolve_scene(next, next.shots[0])?
+    let remove = read_materials(next, s.id)?
+    assert remove.entries[0].texture == "dark_rock"
+    remove.entries[0].texture = ""
+    let edited = apply_materials(next, remove)?
+    let clear = resolve_scene(edited, edited.shots[0])?
+    assert swap.encode().contains("\"projection\":\"uv\"") && !clear.encode().contains("\"texture\"")
+    assert scene_field(base, "objects").encode() == scene_field(clear, "objects").encode()
+    check_texture_links([preflight_input(p, s, swap, false), preflight_input(p, s, clear, false)])?
+    for delta in [
+        r#"{"objects":[{"id":"card","uv":null}]}"#,
+        r#"{"objects":[{"id":"card","uv":[[0,0],[1,0]]}]}"#,
+        r#"{"objects":[{"id":"card","uv":[[1,0],[1.00000001,0],[1,1]]}]}"#,
+        r#"{"objects":[{"id":"card","uv":[[0,0],[1,0],[0,10001]]}]}"#,
+        r#"{"objects":[{"id":"card","faces":[[0,1,3]]}]}"#,
+        r#"{"objects":[{"id":"card","faces":[[0,1,2,1]]}]}"#,
+        r#"{"objects":[{"id":"card","faces":[[0,1.5,2]]}]}"#,
+        r#"{"objects":[{"id":"other","type":"box","material":"ink"}]}"#,
+        r#"{"environment":{"land":{"material":"ink"}}}"#,
+        r#"{"materials":[{"id":"ink","texture":{"offset":[0,0,1]}}]}"#,
+        r#"{"materials":[{"id":"ink","texture":{"stretch":[1,0]}}]}"#,
+        r#"{"materials":[{"id":"ink","texture":{"scale":0}}]}"#,
+        r#"{"materials":[{"id":"ink","texture":{"projection":"external"}}]}"#,
+        r#"{"materials":[{"id":"ink","texture":{"mapping":"uv"}}]}"#
+    ] {
+        let view = scene_patch(base, std.json.Value.parse(delta)?, true)?
+        let .Err(err) = try check_texture_links([preflight_input(p, s, view, false)]) else { assert false; return }
+        assert err.message.starts_with("Baku shot \"close\" · ")
+    }
+}
+
+test "surface cache keys keep unrelated scenes and change with a referenced scan" {
+    let plain = std.json.Value.parse(r#"{"objects":[{"type":"box"}],"materials":[{"texture":{"source":"artwork"}}]}"#)?
+    let rock = std.json.Value.parse(r#"{"objects":[{"type":"stone"}]}"#)?
+    let builtin = std.json.Value.parse(r#"{"materials":[{"texture":{"source":"dark_rock"}}]}"#)?
+    let mapped = std.json.Value.parse(r#"{"materials":[{"texture":{"source":"basalt"}}]}"#)?
+    let p = Project { id: "coast", name: "Coast" }
+    assert surface_scene_hash(p, plain) == direction_hash(scene_text(plain))
+    assert surface_scene_hash(p, rock) != direction_hash(scene_text(rock))
+    assert surface_scene_hash(p, builtin) != direction_hash(scene_text(builtin))
+    let name = "surface-${"a".repeat(64)}.png"
+    p.surfaces.push(SurfaceAsset { id: "basalt", normal: name.clone() })
+    let bound = surface_scene_hash(p, mapped)
+    p.surfaces.push(SurfaceAsset { id: "sand", color: name })
+    assert surface_scene_hash(p, mapped) == bound
+    p.surfaces[0].normal = "surface-${"b".repeat(64)}.jpg"
+    assert surface_scene_hash(p, mapped) != bound
+    assert surface_scene_hash(p, plain) == direction_hash(scene_text(plain))
+    assert surface_catalog(p).encode() == r#"{"basalt":{"normal":true},"sand":{"color":true}}"#
+}
+
+test "surface revisions follow the resolved set through cuts and stop at a reset" {
+    let room = std.json.Value.parse(r#"{"version":1,"camera":{"position":[0,-4,2],"target":[0,0,1]},"objects":[{"id":"slab","type":"box","size":[1,1,1],"material":"stone"}],"materials":[{"id":"stone","texture":{"source":"dry"}}]}"#)?
+    let wet = std.json.Value.parse(r#"{"materials":[{"id":"stone","texture":{"source":"wet"}}]}"#)?
+    let close = std.json.Value.parse(r#"{"camera":{"lens":70}}"#)?
+    let p = Project { id: "set", name: "Set", worlds: [SceneWorld { id: "room", renderer: "baku_3d", scene: room }],
+        surfaces: [SurfaceAsset { id: "dry", color: "surface-${"a".repeat(64)}.jpg" },
+                   SurfaceAsset { id: "wet", color: "surface-${"b".repeat(64)}.jpg" }],
+        shots: [
+            Shot { id: "wide", name: "Wide", kind: "baku_3d", world: "room" },
+            Shot { id: "rain", name: "Rain", kind: "baku_3d", world: "room", scene: wet },
+            Shot { id: "close", name: "Close", kind: "baku_3d", world: "room", scene: close },
+            Shot { id: "return", name: "Return", kind: "baku_3d", world: "room", reset_world: true },
+        ] }
+    for i in 0..p.shots.len() {
+        p.shots[i].video_path = "renders/$i.mp4"
+        p.shots[i].render_key = shot_render_key(p, p.shots[i])
+    }
+    let before = prior_checks(p)
+    p.surfaces.push(SurfaceAsset { id: "unused", normal: "surface-${"c".repeat(64)}.png" })
+    let expanded = prior_checks(p)
+    assert shots_to_render(p, false).is_empty()
+    p.surfaces[1].color = "surface-${"d".repeat(64)}.jpg"
+    let after = prior_checks(p)
+    let due: Vec<str> = ["rain", "close"]
+    assert shots_to_render(p, false) == due && shots_to_render(p, true) == due
+    let desk = new_studio("", "", p.clone())
+    for s in p.shots {
+        let .Some(old) = before.lookup(s.id) else { assert false; return }
+        let .Some(same) = expanded.lookup(s.id) else { assert false; return }
+        let .Some(now) = after.lookup(s.id) else { assert false; return }
+        assert old.fingerprint == same.fingerprint
+        assert (now.fingerprint != old.fingerprint) == due.contains(s.id)
+        assert desk.due(s) == due.contains(s.id) && shot_needs_render(p, s) == due.contains(s.id)
+        let input = preflight_input(p, s, resolve_scene(p, s)?, false)
+        assert !input.contains("unused") && !input.contains("surface-")
+    }
+}
+
+test "surface paths resolve on demand in a moved project and reject replaced maps" {
+    provide { std.sys.Host } {
+        let scratch = std.r#test.TempDir.with_prefix("crimson-surface-")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let home = real_path(scratch.path())
+        let root = "$home/Original.crimson"
+        let p = save_project(root, Project { id: "coast", name: "Coast" })?
+        let raw = image.png_encode(image.Image { w: 1, h: 1, pixels: [100, 80, 90, 255] })?
+        std.sys.Fs.write("$home/a.png", raw)?
+        let _ = surface_command(root, p, ["surface", "coast", "basalt", "--color", "$home/a.png"])?
+        let moved = "$home/Copy.crimson"
+        std.sys.Fs.rename(root, moved)?
+        let copy = load_project(moved, "coast")?
+        copy.surfaces.push(SurfaceAsset { id: "unused", normal: "surface-${"a".repeat(64)}.jpg" })
+        let scene = std.json.Value.parse(r#"{"materials":[{"texture":{"source":"basalt"}},{"texture":{"source":"artwork"}},{"texture":{"source":"dark_rock"}},{"texture":{"source":"basalt"}}]}"#)?
+        let files = surface_files(moved, copy, scene)?
+        let saved = json_text(scene_field(files, "basalt"), "color")
+        assert files.len() == 1 && saved == "$moved/projects/coast/assets/${copy.surfaces[0].color}"
+        let missing = std.json.Value.parse(r#"{"materials":[{"texture":{"source":"missing"}}]}"#)?
+        assert (try surface_files(moved, copy, missing)).is_err()
+        let changed = image.png_encode(image.Image { w: 1, h: 1, pixels: [120, 90, 60, 255] })?
+        std.sys.Fs.write(saved, changed)?
+        assert (try surface_files(moved, copy, scene)).is_err()
+        std.sys.Fs.remove(saved)?
+        assert (try surface_files(moved, copy, scene)).is_err()
+        if !(std.os.target() is .Windows) {
+            std.sys.Fs.symlink("$home/a.png", saved)?
+            assert (try surface_files(moved, copy, scene)).is_err()
+        }
+    }
+}
+
+test "surface maps used only by an older take survive a portable copy" {
+    provide { std.sys.Host } {
+        let scratch = std.r#test.TempDir.with_prefix("crimson-surface-takes-")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let home = real_path(scratch.path())
+        let root = "$home/First.crimson"
+        let dest = "$home/Second.crimson"
+        let original = "$home/source.png"
+        let raw = image.png_encode(image.Image { w: 1, h: 1, pixels: [70, 60, 80, 255] })?
+        std.sys.Fs.write(original, raw)?
+        let p = save_project(root, Project { id: "hall", name: "Hall" })?
+        let _ = surface_command(root, p, ["surface", "hall", "slate", "--color", original.clone()])?
+        let board = load_project(root, "hall")?
+        let scene = std.json.Value.parse(r#"{"version":1,"camera":{"position":[0,-4,1],"target":[0,0,0]},"objects":[{"id":"wall","type":"box","size":[2,1,1],"material":"paint"}],"materials":[{"id":"paint","texture":{"source":"slate"}}]}"#)?
+        let first = Shot { id: "room", name: "Room", kind: "baku_3d", template: "directed", scene,
+            video_path: "$root/projects/hall/renders/first.mp4" }
+        first.render_key = shot_render_key(board, first)
+        let next = first.clone()
+        next.scene = scene_patch(first.scene, std.json.Value.parse(r#"{"materials":[{"id":"paint","texture":null}]}"#)?, true)?
+        next.video_path = "$root/projects/hall/renders/next.mp4"
+        next.render_key = shot_render_key(board, next)
+        keep_take(mut next, first)
+        keep_take(mut next, next.clone())
+        board.shots.push(move next)
+        let _ = save_project(root, move board)?
+        std.sys.Fs.create_dir(dest)?
+        let _ = duplicate_document(root, "hall", dest, "Second")?
+        std.sys.Fs.remove(original)?
+        std.sys.Fs.remove_tree(root)?
+        let copy = load_project(dest, "hall")?
+        assert surface_files(dest, copy, resolve_scene(copy, copy.shots[0])?)?.len() == 0
+        assert choose_take(mut copy, "room", 0) && shots_to_render(copy, false).is_empty()
+        let maps = surface_files(dest, copy, resolve_scene(copy, copy.shots[0])?)?
+        assert json_text(scene_field(maps, "slate"), "color") == "$dest/projects/hall/assets/${copy.surfaces[0].color}"
+    }
+}
+
+test "surface undo and a concurrent import retain distinct catalogue changes" {
+    let a = SurfaceAsset { id: "first", color: "surface-${"a".repeat(64)}.jpg" }
+    let b = SurfaceAsset { id: "second", color: "surface-${"b".repeat(64)}.jpg" }
+    let base = Project { id: "coast", name: "Coast", surfaces: [a.clone()] }
+    let desk = base.clone()
+    desk.surfaces = []
+    let other = base.clone()
+    other.surfaces.push(b.clone())
+    let result = merged(base, desk, move other)?
+    assert result.surfaces == [b.clone()]
+    // A set is immutable. Concurrent versions of one ID must not invent
+    // a hybrid with maps taken from two separately registered sets.
+    let local = desk.clone()
+    local.surfaces = [a]
+    let remote = desk.clone()
+    remote.surfaces = [SurfaceAsset { id: "first", normal: b.color.clone() }, b]
+    let joined = merged(desk, local, move remote)?
+    assert joined.surfaces.len() == 2 && joined.surfaces[0] == local.surfaces[0]
+}
+
+test "surface imports survive redo, media relinking and a package reload" {
+    provide { std.sys.Host } {
+        let scratch = std.r#test.TempDir.with_prefix("crimson-surface-history-")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let home = real_path(scratch.path())
+        let root = "$home/Coast.crimson"
+        let source = "$home/original.png"
+        let moved = "$home/renamed.png"
+        let raw = image.png_encode(image.Image { w: 1, h: 1, pixels: [100, 80, 90, 255] })?
+        std.sys.Fs.write(source, raw)?
+        let p = save_project(root, Project { id: "coast", name: "Coast",
+            shots: [Shot { id: "plate", name: "Plate", kind: "media", image_path: source.clone() }] })?
+        let s = new_studio(root, "", p.clone())
+        let _ = surface_command(root, p, ["surface", "coast", "granite", "--color", source.clone()])?
+        check_disk(mut s)
+        let scene = std.json.Value.parse(r#"{"materials":[{"texture":{"source":"granite"}}]}"#)?
+        let files = surface_files(root, s.p, scene)?
+        let path = json_text(scene_field(files, "granite"), "color")
+        assert !path.is_empty() && path != source
+        let key = surface_scene_hash(s.p, scene)
+        act(mut s, .Undo)
+        assert s.p.surfaces.is_empty() && std.sys.Fs.exists(path)?
+        // The same original is also a linked picture on the timeline. Its
+        // new location must reach history without redirecting a texture.
+        std.sys.Fs.rename(source, moved)?
+        media_moved(mut s, [MovedFile { from: source, to: moved.clone() }])
+        assert load_project(root, "coast")?.surfaces.is_empty()
+        act(mut s, .Redo)
+        assert s.p.shots[0].image_path == moved
+        save_now(mut s)
+        let restored = load_project(root, "coast")?
+        assert restored.shots[0].image_path == moved && surface_files(root, restored, scene)? == files
+        assert surface_scene_hash(restored, scene) == key
+    }
+}

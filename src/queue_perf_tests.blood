@@ -1,0 +1,189 @@
+namespace dxd_crimson
+
+// A sparse setup, a movement and two more visits to the same space.
+priv fn queue_room() -> Project {
+    let room = std.json.Value.parse(r#"{"version":1,"camera":{"position":[0,-5,2],"target":[0,0,1],"lens":40},"objects":[{"id":"ball","type":"sphere","position":[0,0,0]}]}"#) ?? .Null
+    let motion = std.json.Value.parse(r#"{"objects":[{"id":"ball","ease":"linear","keys":[{"t":1,"position":[4,0,0]}]}]}"#) ?? .Null
+    Project { id: "room", name: "Room", format: Format { width: 1920, height: 1080, fps: 25 },
+        worlds: [SceneWorld { id: "hall", renderer: "baku_3d", scene: room }],
+        shots: [
+            Shot { id: "move", name: "Roll", kind: "baku_3d", world: "hall", scene: motion, duration_ms: 520, scene_span_ms: 1000 },
+            Shot { id: "turn", name: "Turn", kind: "baku_3d", world: "hall", duration_ms: 480 },
+            Shot { id: "last", name: "Rest", kind: "baku_3d", world: "hall", duration_ms: 520 },
+        ] }
+}
+
+test "queue validates only requested routes, in timeline order, without bypassing paid or broken shots" {
+    let p = queue_room()
+    p.prefer_local_3d = true
+    p.shots.push(Shot { id: "paid", name: "Paid", kind: "gemini_veo" })
+    p.shots[1].scene = std.json.Value.parse(r#"{"objects":[{"id":"ball","material":"missing"}]}"#)?
+    p.shots[2].reset_world = true
+    check_local_batch(p, ["last","move"])?
+    let .Err(issue) = (try check_local_batch(p, ["paid","last","turn","move"])) else { assert false; return }
+    assert issue.code == "bad_scene" && issue.message.contains("Turn")
+    let .Err(cost) = (try check_local_batch(p, ["last","move","paid"])) else { assert false; return }
+    assert cost.code == "local_3d_required"
+    p.shots[3].render_override = "keep"
+    check_local_batch(p, ["paid","move"])?
+}
+
+test "queue, preflight and individual shots agree at a trimmed cut and after a render rate change" {
+    let p = queue_room()
+    let original = index_scenes(p, scene_source(p))?
+    for rate in [25u64, 12u64] {
+        p.render_3d = RenderProfile { quality: "custom", fps: rate }
+        let idx = index_scenes(p, scene_source(p))?
+        let walk = set_walk()
+        for s in p.shots {
+            assert visit_setup(mut walk, p, s)? == resolve_scene(p, s)?
+            assert idx.views.lookup(s.id) == .Some(scene_identity(p, s))
+        }
+        check_local_batch(p, ["last","move"])?
+        if rate == 12 {
+            assert original.source != idx.source
+            assert original.views.lookup("move") == idx.views.lookup("move")
+            assert original.views.lookup("turn") != idx.views.lookup("turn")
+        }
+    }
+}
+
+test "queue carries a held start across a split even when only the first piece has a pin" {
+    let p = queue_room()
+    let pin = p.worlds[0].scene.clone()
+    p.shots[1].world_pose = .Some(WorldPose { scene: pin, elapsed_ms: 1000 })
+    p.shots[1].scene_take = "one"
+    p.shots[2].scene_take = "one"
+    p.shots[2].trim_in_ms = 480
+    assert continues_take(p, p.shots[1])
+    let idx = index_scenes(p, scene_source(p))?
+    let walk = set_walk()
+    for s in p.shots {
+        assert visit_setup(mut walk, p, s)? == resolve_scene(p, s)?
+        assert idx.views.lookup(s.id) == .Some(scene_identity(p, s))
+    }
+}
+
+test "queue retains draft and stale take keys when rebasing outputs but rekeys relocated artwork" {
+    let p = queue_room()
+    let s = p.shots[1].clone()
+    s.video_path = "renders/take.mp4"
+    s.blend_path = "renders/set.blend"
+    let dirs = MediaRoots { target: "/relocated" }
+    s.render_key = "${shot_render_key(p, s)}-draft"
+    let output = relocate_shot(p, s, dirs)?
+    assert output.video_path != s.video_path && output.blend_path != s.blend_path
+    assert output.render_key == s.render_key && output.render_key == "${shot_render_key(p, output)}-draft"
+    s.image_path = "assets/art.png"
+    s.render_key = "${shot_render_key(p, s)}-draft"
+    let art = relocate_shot(p, s, dirs)?
+    assert art.render_key != s.render_key && art.render_key == "${shot_render_key(p, art)}-draft"
+    p.prefer_local_3d = true
+    s.render_key = media_key(p, s, true)
+    let moving = relocate_shot(p, s, dirs)?
+    assert moving.render_key != s.render_key && moving.render_key == media_key(p, moving, true)
+    s.render_key = "old-draft"
+    assert relocate_shot(p, s, dirs)?.render_key == "old-draft"
+    s.video_path = "renders/../take.mp4"
+    assert (try relocate_shot(p, s, dirs)).is_err()
+}
+
+test "motion preview reuses only matching draft settings and leaves final takes alone" {
+    for kind in ["baku_3d", "bloodshot_3d", "blender_3d"] {
+        let p = Project { id: "m", name: "Motion", format: Format { width: 1920, height: 1080, fps: 24 },
+            shots: [Shot { id: "a", name: "A", kind: kind.clone(), video_path: "renders/test.mp4", source_ms: 3000 }] }
+        let final_key = shot_render_key(p, p.shots[0])
+        let slow = media_key(p, p.shots[0], true)
+        p.shots[0].render_key = slow.clone()
+        assert shots_to_render(p, true).is_empty()
+        p.prefer_local_3d = true
+        assert shots_to_render(p, true) == ["a"]
+        assert shot_needs_render(p, p.shots[0])
+        let full = media_key(p, p.shots[0], true)
+        assert full != slow && full.contains("640x360@24-")
+        p.shots[0].render_key = full.clone()
+        assert shots_to_render(p, true).is_empty() && shots_to_render(p, false) == ["a"]
+        p.shots[0].render_override = "keep"
+        assert shots_to_render(p, true) == ["a"]
+        p.shots[0].render_override = "local"
+        p.prefer_local_3d = false
+        assert shots_to_render(p, true).is_empty()
+        p.shots[0].render_key = final_key.clone()
+        assert media_key(p, p.shots[0], false) == final_key && shots_to_render(p, false).is_empty()
+        assert shots_to_render(p, true).is_empty()
+    }
+}
+
+test "motion preview keeps verifiable earlier drafts and checks cadence across edits" {
+    let p = queue_room()
+    p.prefer_local_3d = true
+    p.shots[0].source_ms = 1000
+    p.shots[0].video_path = "renders/room.mp4"
+    p.shots[0].render_key = "${shot_render_key(p, p.shots[0])}-draft"
+    p.shots[0].render_notes = "Baku · Rendered 8 frames in 640x360 with 4 samples, in 2 seconds."
+    assert shots_to_render(p, true).contains("move")
+    p.shots[0].render_notes = "Baku · Rendered 24 frames in 640x360 with 5 samples, in 5 seconds."
+    assert !shots_to_render(p, true).contains("move")
+    let draft = p.shots[0].clone()
+    draft.render_key = media_key(p, draft, true)
+    p.shots[0].video_path = ""
+    p.prefer_local_3d = false
+    keep_shot_in(mut p, draft)
+    assert p.shots[0].video_path.is_empty()
+    p.prefer_local_3d = true
+    keep_shot_in(mut p, draft)
+    assert p.shots[0].render_key == draft.render_key && !shot_needs_render(p, p.shots[0])
+    for mode in ["draft", "preview"] {
+        p.render_3d.quality = mode.clone()
+        p.shots[0].render_key = media_key(p, p.shots[0], true)
+        p.prefer_local_3d = !p.prefer_local_3d
+        assert !shot_needs_render(p, p.shots[0])
+    }
+}
+
+test "queue reports the first bad setup across mixed offline validators in edit order" {
+    provide { std.sys.Host } {
+        let repo = resolve_repo_root()
+        if resolve_python3().is_none() || (try baku_checker(repo)).is_err() { return }
+        if !(std.sys.Fs.exists(std.path.join(repo, "bridges/blender/scene_spec.py")) ?? false) { return }
+        let p = queue_room()
+        let first = p.worlds[0].scene.clone()
+        let bad = std.json.Value.parse(r#"{"camera":{"lens":9001}}"#)?
+        let wrong = scene_patch(first, bad, false)?
+        p.shots[0].world = ""
+        p.shots[0].scene = wrong.clone()
+        p.shots[1].world = ""
+        p.shots[1].scene = wrong.clone()
+        for engine in ["baku_3d","blender_3d"] {
+            p.shots[0].kind = engine.clone()
+            p.shots[1].kind = if engine == "baku_3d" { "blender_3d" } else { "baku_3d" }
+            let .Err(issue) = (try preflight_scenes(repo, p, ["turn","move"], false)) else { assert false; return }
+            assert issue.message.contains("move") && issue.message.contains("lens")
+        }
+        // Python may choose double quotes for this id. The uncommon label
+        // must still select the earlier failed shot, even across engines.
+        p.shots[0].id = "out'bound"
+        let .Err(quoted) = (try preflight_scenes(repo, p, ["turn","out'bound"], false)) else { assert false; return }
+        assert quoted.message.contains("out'bound") && quoted.message.contains("lens")
+    }
+}
+
+test "a finished take must match the live cut clock, geometry, finish, duration and local method" {
+    let p = queue_room()
+    let shot = p.shots[1].clone()
+    let saved = Shot { render_key: shot_render_key(p, shot), source_ms: shot.duration_ms,
+        status: "rendered", video_path: "renders/turn.mp4", ..shot.clone() }
+    let take = as_take(saved)
+    let key = shot_render_key(p, shot)
+    assert matches_finished_take(shot, take, key)
+    p.render_3d.quality = "final"
+    assert !matches_finished_take(shot, take, shot_render_key(p, shot))
+    p.render_3d.quality = "auto"
+    p.shots[0].duration_ms += 160
+    assert !matches_finished_take(shot, take, shot_render_key(p, shot))
+    assert !matches_finished_take(Shot { duration_ms: 80, ..shot.clone() }, take, key)
+    assert !matches_finished_take(Shot { kind: "gemini_veo", ..shot.clone() }, take, key)
+    assert !matches_finished_take(shot, Shot { render_key: "$key-draft", ..take.clone() }, key)
+    assert !matches_finished_take(shot, Shot { status: "error", ..take.clone() }, key)
+    assert !matches_finished_take(shot, Shot { source_ms: 1, ..take.clone() }, key)
+}

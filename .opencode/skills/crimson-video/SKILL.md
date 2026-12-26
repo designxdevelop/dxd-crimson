@@ -11,18 +11,14 @@ Crimson keeps each video as a project: a `project.json` plus `assets/`, `renders
 
 1. `crimson_doctor`: check engines and key availability for the selected providers.
 2. `crimson_create_project`, or `crimson_list_projects` then `crimson_get_project`.
-3. `crimson_generate_storyboard`: one sentence with a web address in it is enough for a whole plan with shots, voice and music, in the `style` you name. A [short film](#short-films) needs no address. Or `crimson_add_shot` once per shot.
-4. `crimson_world` for each [world](#worlds-and-film), until it is as good as a film still. Then `crimson_make_clip` for each clip, and `crimson_look` to see what became of it. `crimson render <project_id>` makes everything that is missing or out of date, sound included, and exports. It says the price first and stops above $2 without `--budget`.
+3. For a new video, check `crimson_direction`. Use `crimson_generate_storyboard` with the requested `prefer_local_3d` and `site_use`. Use site content to tell a story by default, even for a website ad. Only `show` permits a requested page tour. Keep the original brief and explicit exclusions.
+4. For an existing edit, [direct the shots together](#worlds-and-film). Preview the moving cut with `crimson_preview_film`. Inspect the action and cuts with `crimson_look`. Make only requested clips within the agreed budget.
 5. Use `crimson_canvas` and `crimson_motion` for sizing, framing, animation and graphics. For delivery, call `crimson_assemble_video` with the requested formats.
 6. `crimson_resolve_export`: FCPXML and EDL, with an optional live sync.
 
 ## Decide, don't ask
 
-Everything Crimson makes is built in and set up in the app. That includes voice and music: they need no plugin, no other service and no choice of a model. So never ask the person for the name of a model, a provider or a voice, and leave `model` out of your calls. Pick the voice, its delivery, the music and the style that suit the video, say in a sentence what you picked, and change it when they do not like it. `crimson_provider` and `crimson_models` are for the day they ask for another model by name.
-
-- **Voice and music** belong to a video. A line costs about a cent and a track 10 cents: make them without asking.
-- **Pictures and film** cost more. Say once what the whole video comes to, and ask once, not again for every clip.
-- **Sound effects** cost nothing extra: `crimson_add_sound` with a `prompt` makes one in about ten seconds, with the ChatGPT plan of the person and through Codex. When it says that Codex is missing, leave them out, go on, and mention it at the end.
+Use the editor's current provider and media choices. Distinguish writing requests, locally rendered pictures, paid image or video generation and audio. Explain the estimate before a charge. Never assume that asking for a local preview authorizes a paid request. If a shot exceeds local capabilities, explain the limitation and keep the existing clip until the user chooses a different method.
 
 ## MCP tools
 
@@ -40,24 +36,29 @@ OpenCode adds the server name in front of each tool, so `crimson_doctor` is list
 | `crimson_cast` | **project_id**, name, kind, look, voice, picture, rename, make, remove | The cast of a film read, or one member added, changed, pictured or removed |
 | `crimson_edit_clip` | **project_id**, **clip_id**, set, keep, position, delete | One shot or sound changed, moved or deleted |
 | `crimson_words` | **project_id**, cut, remove_ums, shorten_pauses, captions, language | What is said in the video, with times. `cut` takes quotes and cuts the video there. Free, on this Mac |
-| `crimson_world` | **project_id**, **clip_id**, scene, frames | A world built, kept on its clip and shown in pictures. Without `scene` and `frames`: how to write one |
+| `crimson_direction` | **project_id**, creative_direction, creative_bible, prefer_local_3d, render_3d, proposal, skip | Read or update direction, quality and local blockers |
+| `crimson_cinemify_storyboard` | **project_id**, clip_id, instruction, source, response, include_manual | Read the edit and renderer guides or validate a proposed revision without a second provider |
+| `crimson_convert_shot` | **project_id**, **clip_id**, **to**, updated_at_ms | Reversible change to local, video, image, website or title. Use media to restore an existing import |
+| `crimson_scene` | **project_id**, **clip_id**, source, patch, scene, world, reset_world, only_here | Resolve a set, change specific fields, or keep a change on one shot |
+| `crimson_preview_film` | **project_id** | Make a local review MP4 or list missing shots without purchasing footage or replacing a master |
+| `crimson_world` | **project_id**, **clip_id**, frames | Legacy script API. Use the data tools above for new scenes |
 | `crimson_make_clip` | **project_id**, **clip_id**, preview, budget_usd | That clip filmed, rendered or generated |
 | `crimson_look` | **project_id**, clip_id, at_ms | Pictures of a finished clip, or one of every clip |
-| `crimson_generate_storyboard` | **project_id**, brief, style, story_length, shot_count | Shots, voice lines and a music brief. They replace the current ones |
+| `crimson_generate_storyboard` | **project_id**, brief, style, story_length, shot_count, site_use, prefer_local_3d | Replaces the paper edit. With local preference, asks for executable scene data in the writing request |
 | `crimson_generate_image` | **project_id**, **prompt**, filename, model, aspect | A generated still in `assets/` |
 | `crimson_generate_video` | **project_id**, **prompt**, filename, image_path, model, aspect, duration_ms | 3 to 15 seconds of AI video. `image_path` becomes its first frame |
 | `crimson_add_voiceover` | **project_id**, **text**, voice, style, start_ms, volume | A spoken line on the voice track |
 | `crimson_add_music` | **project_id**, **prompt**, start_ms, volume | An instrumental on the music track |
 | `crimson_add_sound` | **project_id**, prompt, seconds or path, track (`effect`, `music`, `voice`), name, start_ms, volume | A sound effect made from words, or a sound file copied into the project, on the timeline. One that is much too quiet is made louder |
 | `crimson_render_baku` | **project_id**, **shot_id**, preview | A Baku render and a reusable `.blend` |
-| `crimson_render_blender` | **project_id**, **shot_id**, preview | A render from stock Blender |
+| `crimson_render_blender` | **project_id**, **shot_id**, preview | Compatibility for an existing custom .blend only |
 | `crimson_canvas` | **project_id**, **size**, fps | Project canvas in even pixels or a preset such as `4k` |
 | `crimson_motion` | **project_id**, motions, layers | Shot framing, keyframes and optional replacement of all timed layers |
 | `crimson_assemble_video` | **project_id**, aspect, deliveries | Up to 12 requested outputs using existing media |
 | `crimson_resolve_export` | **project_id**, mode (`fcpxml`, `sync`, `render`), lut | FCPXML 1.11, EDL, and the Resolve result |
 | `crimson_update` | none | The newest version of the app, the command and this server together. Ask the user first |
 
-`crimson_render_baku` and `crimson_render_blender` set the shot's `kind` to their own engine first.
+For new clips choose Bloodshot for supported studio imagery and Baku for complete sets. Keep an existing imported scene on its original engine.
 
 ## Style
 
@@ -65,15 +66,11 @@ The project saves `style` as `calm`, `upbeat`, `cinematic`, `hype` or the user's
 
 ## Worlds and film
 
-Use `kind` `baku_3d` with `template` `world` for a custom 3D environment. Describe the scene and camera in `prompt`. For subjects outside the scene API, use `gemini_veo` for generated footage.
-
-1. `crimson_add_shot` with the kind, the template and the prompt.
-2. `crimson_world` with only `project_id` and `clip_id`. It returns the scene API and the shot requirements.
-3. Write the program and send it as `scene`. It is built in a few seconds, kept on the clip, and shown in four pictures. `frames` picks others. When it does not work the answer says why.
-4. Check the frames for composition, camera collisions and exposure. Fix any issues and send the revised scene.
-5. `crimson_make_clip` with `preview` for a quick draft. In full a world takes about ten seconds a frame at 1920 × 1080, four minutes for every second of it, so leave that to `crimson render` or the Export button at the end.
-
-When nobody writes a scene, `crimson_make_clip` and `crimson render` have the storyboard model write it, look at it and correct it, for about 20 cents.
+1. Read `crimson_direction`. Keep explicit shot exceptions. Save natural language in `creative_direction` and keep a separate `creative_bible` with scale, visual identity, movement and change across cuts.
+2. Call `crimson_cinemify_storyboard` for an edit or a single `clip_id`. Follow its installed renderer guides. A repeated room needs one set, stable IDs and separate cameras. Use only named project assets and validated JSON. Use the same source, targeting and options when sending the response for review. Leave manual shots out unless requested.
+3. Apply the reviewed proposal through `crimson_direction`. For a camera or material tweak read the current `crimson_scene` first. Send its `source` and a small `patch` using the existing IDs. Set `only_here` for an exception. Use `crimson_convert_shot` if the user wants a different medium.
+4. Run `crimson_preview_film` when a review cut is requested. Watch for composition, edges of frame, continuity of shadows and contacts, and visible change during motion. Revisit only the affected parts. Keep intentional abstraction or stillness. Resolve missing local setups without ordering a paid model.
+5. Use `crimson_make_clip` with `budget_usd` of zero for local shots. Assemble the requested final output when the clips are ready.
 
 Use a continuous join when requested. Set the `transition` on the second shot.
 
@@ -84,7 +81,7 @@ Use a continuous join when requested. Set the `transition` on the second shot.
 
 `crimson_generate_storyboard` can plan a film up to one hour long with a script, cast and dialogue. Pass a requested duration in `story_length`, for example `{"target_ms":1800000}` for 30 minutes. Include `min_ms` or `max_ms` for bounds. Omit the object to keep saved settings or pass `{}` to clear them. Long targets use multiple planning requests, one per two minutes or fraction thereof.
 
-**Ask first.** A film costs about 7 cents a second with Google, so three minutes come to about $13. The answer of `crimson_generate_storyboard` ends with the price of this one. Tell the person, and pass what they agree to as `budget_usd`. Without it nothing is made when the video still needs more than $2. `crimson render` has `--budget` for the same. Never choose the amount yourself.
+For explicitly requested AI footage, use the actual quote in the project. Confirm the total before purchase. Keep local scenes and user media in place.
 
 **The cast** is everybody and everything that comes back: a person, a place or a thing with a `name`, a `look` in 25 to 50 words and, for whoever speaks, a `voice`. An animal that acts is a person. Crimson makes one picture of each when a shot first needs it, and makes every shot they are in with those pictures. `crimson_cast` changes them:
 
@@ -94,7 +91,7 @@ Use a continuous join when requested. Set the `transition` on the second shot.
 
 **Every shot is one camera setup.** The `prompt` says how near we are, who does what, the light, and what is heard. Name the cast in it and in `cast`, but do not describe them again.
 
-- `gemini_veo`, 3 to 10 seconds, wherever somebody acts or speaks. `dialogue` has one line for each speaker, like `Tom: I thought nobody would ever write.` Allow 0.4 seconds a word and one second more. Its first frame is made with the cast, unless `image_path` has one
+- For explicit AI video, `gemini_veo` runs 3 to 10 seconds. `dialogue` has one line for each speaker, like `Tom: I thought nobody would ever write.` Allow 0.4 seconds a word and one second more. Its first frame is made with the cast, unless `image_path` has one
 - Other options include [worlds](#worlds-and-film), `gemini_image` for stills and `title_card` for [cinematic titles](#cinematic-titles).
 
 Music goes on the music track and gets quieter by itself when somebody speaks. Ask for none in a prompt. Only Gemini's picture models, directly or through Zen, are shown the cast's pictures. The others read the looks as words, and faces drift.
@@ -126,13 +123,12 @@ Use Crimson tools to update projects. Do not write `project.json` directly while
 ### Values
 
 - `kind`: `website`, `title_card`, `bloodshot_3d`, `baku_3d`, `blender_3d`, `gemini_image`, `gemini_veo`, `media`
-- When `crimson_doctor` reports Bloodshot available, prefer `bloodshot_3d` for `product_turntable`, `title_monolith` and `device_showcase`. The optional `bloodshot` object sets `shape`, `orbit`, `light`, `roughness` and `samples`. Use `crimson_make_clip` with `preview` for a draft. Keep the renderer on existing shots unless asked to switch.
+- Choose `bloodshot_3d` for suitable turntables, lettering or device scenes. Use `baku_3d` with `directed` scenes for connected sets and other local geometry. Verify availability with `crimson_doctor`.
 - `prompt` of a `website`: the address. Several addresses with spaces between them make a wall. With one address a wall shows that site's own pages
 - `camera_motion` of a `website`: `static` holds the top of the page, `fly` swings it in, `wall` is a tilted wall of pages, anything else scrolls
 - `camera_motion` of an AI picture: `zoom_in`, `zoom_out`, `pan_left`, `pan_right`, `static`
 - `template` of a `title_card`: `title_card` stands still, `soft` brings up one line after the other and lets them rest, `slam` throws one word after the other, `stack` builds a sentence line by line, `rows` runs words past each other, `quote` lights up word by word. `title_accent`, `slam_accent` and so on put the brand color behind them. `gold`, `molten` and `fog` are [cinematic titles](#cinematic-titles). Crimson saves those as `baku_3d`
-- `template` of a `baku_3d`: `world` (see [worlds and film](#worlds-and-film)), `product_turntable`, `title_monolith`, `device_showcase`. The screen of `device_showcase` shows the picture in `image_path`, or the page whose address is in `prompt`
-- `template` of a `blender_3d`: `product_hero`, `title_card`, `image_card_3d`
+- Use `crimson_scene` for directed scenes. Legacy stock templates and saved .blend scenes stay usable on their original clips.
 - `transition`, how a shot comes in: `cut`, `fade` (over the shot before it, footage too, in `transition_ms` or half a second), `punch` (lands too large and snaps to size), `flash`, `through` (out of an opening in the world before it) and `flow` (film that goes on from the last picture before it)
 
 ### Voice, music and effects
@@ -191,6 +187,10 @@ crimson cast <project_id> [--json]
 crimson cast <project_id> NAME [--kind person|place|thing] [--look TEXT] [--voice TEXT] [--picture FILE|none] [--rename NAME] [--make] [--remove]
 
 crimson world <project_id> <shot_id> [--scene FILE.js] [--frames 1,48,96]
+crimson direction <project_id> [--local|--no-local] [--vision TEXT] [--quality draft|preview|final|custom] [--review 0|1|2]
+crimson convert <project_id> <shot_id> local|video|image|website|title|media
+crimson cinemify <project_id> [--request] [--shot ID --change TEXT]
+crimson preview-film <project_id>
 crimson render <project_id> [--shot ID] [--preview] [--budget DOLLARS]
 crimson gemini image --prompt TEXT --out FILE [--model MODEL] [--aspect 16:9]
 crimson gemini video --prompt TEXT --out FILE [--image FILE] [--seconds 5] [--model MODEL] [--aspect 16:9]
@@ -215,33 +215,9 @@ crimson opencode direct <project_id> --prompt TEXT [--model MODEL]
 
 `crimson plan <project_id> --template` writes the starter storyboard offline without a key.
 
-## Baku and Psychoscript
+## Local renders
 
-Baku (`ba`) runs a warm, headless Blender 5.3 that you drive with JavaScript. For places, landscapes and large things write a [world](#worlds-and-film) with `crimson_world`: its film set has the light, the ground and the camera ready. For a product or a device try a built-in template first, and write a script from nothing only when neither gives the shot you want.
-
-1. Prototype with the `baku` MCP server. OpenCode groups its tools under Code Mode as `tools.baku.<tool>`, with dots in Baku names written as underscores: `session_reset`, `script_run`, `render_frame`, `render_sequence`, `session_save`.
-2. Start with `session_reset` at the project's width, height and fps. Use a session name of your own, such as `launch-reel-shot-02`.
-3. Build the scene with `script_run`, then look at a `render_frame` still from the start, middle and end.
-4. Save the script as `.crimson/projects/<project_id>/assets/<shot_id>.js`, set the shot's `script_path` to its absolute path, and render with `crimson_render_baku`.
-5. Close only your own session, with `session_shutdown`.
-
-Crimson puts `const PARAMS = {...};` in front of the script, so the saved file must not declare `PARAMS`. It holds `headline`, `subheadline`, `primary_color`, `accent_color`, `bg_color`, `image_path`, `width`, `height`, `fps`, `frames` and `samples`.
-
-The script must:
-
-- use the globals `D`, `C`, `bpy`, `Vector`, `Euler` and `Matrix`. It is JavaScript, not Python;
-- set the resolution, fps, `frame_start = 1` and `frame_end = PARAMS.frames`;
-- have a camera, lights, and at least one animated property;
-- return `{ template, objects, frames, camera }`.
-
-Blender 5 details that break older snippets:
-
-- Find sockets by name: `inputs.get('Emission Color')`, `'Emission Strength'`, `'Specular IOR Level'`, `'Subsurface Weight'`.
-- Make keys with `action.fcurve_ensure_for_datablock(ob, 'location', { index: 2 })`. Actions no longer have `.fcurves`.
-- Vectors have no operators: use `v.add(u)` and `v.mul(2)`, not `v + u` or `v * 2`.
-- `matrix_world` is stale after a transform until `C.view_layer.update()`.
-
-Run `ba --help` for the full reference, and `ba describe <command>` for one command.
+Baku manages a headless Blender runtime. Use the scene tools above. Crimson builds geometry and shaders, checks the scene and saves an editable take. For a missing setup, preserve the project's current media, explain the blocker and offer a suitable local alternative. Legacy script tools exist for projects already using them.
 
 ## Resolve handoff
 
@@ -263,7 +239,7 @@ Render the shots before you export. A shot with no render has no clip to link, s
 - Respect each task's selected provider and model. OpenAI, Anthropic, Gemini and Zen support built-in Director edits and storyboards. The automatic Director follows the planner except on Gemini projects, which keep the external CLI where it is installed unless Gemini is explicitly chosen for Director. A qualified command-line model override uses OpenCode and its existing authentication. See `docs/providers.md`.
 - A Zen key covers its own text, image, video, speech and timed transcription routes, including Gemini and Nano Banana models. Inspect accessible IDs using `crimson models --provider zen`. The project kind names `gemini_image` and `gemini_veo` also apply when another provider generates the media.
 - Import a local SRT with `crimson captions ID --import FILE.srt`. Only use `crimson captions ID --transcribe` when the user authorizes paid transcription of the exported audio through Zen.
-- **Something is missing**: `crimson setup` gets Python, Chrome, Baku and Blender. The installed app does it by itself. Without a connection moving titles become still cards.
+- **Something is missing**. Read the device report and follow the setup instructions for the affected tool. Respect offline and spending constraints.
 - **A shot has `status: "error"`**: read its `last_error`, fix the cause, and render that shot again.
 - **Titles**: still ones are set with macOS CoreText (`bridges/title_card/render_card.js`) or by Crimson on Windows and Linux (`native/port/card.c`), moving ones are filmed in Chrome (`bridges/web/scene.html`). For the name of a film, use a [cinematic title](#cinematic-titles). For a brand in 3D, use `baku_3d` (`title_monolith`) or `blender_3d` (`title_card`).
 - **A Baku error**: it returns `code`, `message` and `fix_hint`. Apply the hint before you change anything else.

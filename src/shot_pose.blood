@@ -1,0 +1,239 @@
+namespace dxd_crimson
+
+/// Set continuity lives on the production clock. Switching to a cheaper
+/// preview must not change what a later shot inherits.
+pub fn pose_rate(p: Project) -> u64 {
+    if p.render_3d.quality == "custom" && p.render_3d.fps > 0 { return p.render_3d.fps }
+    if p.format.fps == 0 || p.format.fps > 240 { 30 } else { p.format.fps }
+}
+
+/// Match compute_timeline, including its partial last frame.
+priv fn edit_frame_count(s: Shot, fps: u64) -> u64 {
+    if s.duration_ms == 0 { fps } else { (s.duration_ms * fps + 999) / 1000 }
+}
+
+/// Zero-based local edit frame to source time. This mirrors sourceTime in
+/// native/crimson_render.m. The reader clamps to the actual media length.
+pub fn presented_source_ms(p: Project, s: Shot, frame: u64) -> f64 {
+    let fps = if p.format.fps == 0 || p.format.fps > 240 { 30u64 } else { p.format.fps }
+    let period = 1000.0 / fps.to_f64()
+    let ms = frame.to_f64() * period
+    if !retimed(s.motion) { return s.trim_in_ms.to_f64() + ms }
+    let speed = std.num.clamp((scene_field(s.motion, "speed").as_f64() ?? 100.0) / 100.0, 0.0, 16.0)
+    let last = std.num.clamp((scene_field(s.motion, "endSpeed").as_f64() ?? (speed * 100.0)) / 100.0, 0.0, 16.0)
+    let offset = s.motion_offset_ms.to_f64()
+    let frames = edit_frame_count(s, fps)
+    let len = if s.motion_span_ms == 0 { frames.to_f64() * period }
+        else { std.num.max(1.0, std.f64.ceil(s.motion_span_ms.to_f64() / period - 1.0e-8)) * period }
+    let t = std.num.min(len, ms + std.f64.round(offset / period) * period)
+    if mcp_arg_bool(s.motion, "reverse", false) { t = std.num.max(0.0, len - t - period) }
+    std.num.max(0.0, s.trim_in_ms.to_f64() - offset) + t * (speed + (last - speed) * t / (2.0 * len))
+}
+
+priv fn pose_time(p: Project, s: Shot) -> f64 {
+    let fps = if p.format.fps == 0 || p.format.fps > 240 { 30u64 } else { p.format.fps }
+    let rate = pose_rate(p)
+    let frames = edit_frame_count(s, fps)
+    let span = render_span(s)
+    let source = if s.kind == "baku_3d" { scene_frames(p.format, span, rate) }
+        else { std.num.max(2u64, ms_to_nearest_frame(span, rate)) }
+    let ms = presented_source_ms(p, s, frames - 1)
+    // The native reader accepts a presentation timestamp up to 1 ms early.
+    let index = std.f64.floor((ms + 1.0) * rate.to_f64() / 1000.0)
+    std.num.min(1.0, index / (source - 1).to_f64())
+}
+
+@derive(Copy)
+priv struct PoseKey { t: f64, value: [f64; 3] }
+
+priv fn pose_rgb(hex: str) -> [f64; 3] fails { CrimsonError } {
+    let .Some(n) = parse_hex(hex) else { fail scene_error("Use #RRGGBB for animated colors.") }
+    let rgb = [0.0f64, 0.0, 0.0]
+    for i in 0..3u64 {
+        let v = ((n.to_u64() / [65536u64, 256, 1][i]) % 256).to_f64() / 255.0
+        rgb[i] = if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) }
+    }
+    rgb
+}
+
+priv fn pose_hex(rgb: [f64; 3]) -> str {
+    let text = "#"
+    let digits = "0123456789abcdef"
+    for c in rgb {
+        let v = if c <= 0.0031308 { 12.92 * c } else { 1.055 * std.f64.pow(c, 1.0 / 2.4) - 0.055 }
+        let n = std.f64.round(255.0 * std.num.clamp(v, 0.0, 1.0)).to_u64()
+        for d in [n / 16, n % 16] { text.push(digits[d..d + 1]) }
+    }
+    text
+}
+
+priv fn pose_vector(k: str) -> bool { k == "position" || k == "target" || k == "rotation" || k == "scale" }
+
+priv fn pose_value(v: std.json.Value, k: str) -> [f64; 3] fails { CrimsonError } {
+    if k == "color" { return pose_rgb(v.as_str() ?? "")? }
+    if pose_vector(k) {
+        let bad = scene_error("Give '$k' three numeric coordinates.")
+        let .List { items } = v else { fail bad }
+        if items.len() != 3 { fail bad }
+        let xyz = [0.0f64, 0.0, 0.0]
+        for i in 0..3u64 {
+            let .Some(x) = items[i].as_f64() else { fail bad }
+            xyz[i] = x
+        }
+        return xyz
+    }
+    let .Some(n) = v.as_f64() else { fail scene_error("Give '$k' a numeric value.") }
+    [n, 0.0, 0.0]
+}
+
+priv fn pose_focus(item: std.json.Value, first: std.json.Value, baku: bool) -> f64 fails { CrimsonError } {
+    // Cycles uses the specified mount and aim. Baku samples any t=0 override.
+    let use_key = baku && scene_field(first, "t").as_f64() == .Some(0.0)
+    let a = pose_value(scene_field(if use_key && first.get_view("position").is_some() { first } else { item }, "position"), "position")?
+    let b = pose_value(scene_field(if use_key && first.get_view("target").is_some() { first } else { item }, "target"), "target")?
+    let d = 0.0f64
+    for i in 0..3u64 { d += (a[i] - b[i]) * (a[i] - b[i]) }
+    std.f64.sqrt(d)
+}
+
+/// Initial values in the two renderer bridges, in the local authored space.
+/// Parent transforms and text orientation offsets are applied again on build.
+priv fn pose_initial(item: std.json.Value, first: std.json.Value, group: str, k: str, baku: bool) -> [f64; 3] fails { CrimsonError } {
+    if item.get_view(k) is .Some(v) { return pose_value(v.to_owned(), k)? }
+    if k == "scale" { return [1.0, 1.0, 1.0] }
+    if k == "color" {
+        return pose_rgb(if group == "lights" { "#ffffff" } else if baku { "#bbbbbb" } else { "#808080" })?
+    }
+    let initial: f64 = match k {
+        "lens" => if baku { 36.0 } else { 50.0 },
+        "aperture" => 2.8,
+        "focus" => pose_focus(item, first, baku)?,
+        "power" => if json_text(item, "type") == "sun" { 3.0 } else { 100.0 },
+        "strength" => if json_text(item, if baku { "type" } else { "shader" }) == "unlit" || (baku && item.get_view("emission").is_some()) { 1.0 } else { 0.0 },
+        _ => 0.0,
+    }
+    [initial, 0.0, 0.0]
+}
+
+priv fn pose_slope(points: Vec<PoseKey>, i: u64, axis: u64) -> f64 {
+    (points[i + 1].value[axis] - points[i].value[axis]) / (points[i + 1].t - points[i].t)
+}
+
+priv fn pose_harmonic(points: Vec<PoseKey>, i: u64, axis: u64) -> f64 {
+    if i == 0 || i + 1 == points.len() { return 0.0 }
+    let a = pose_slope(points, i - 1, axis)
+    let b = pose_slope(points, i, axis)
+    if a * b <= 0.0 { 0.0 } else { 2.0 * a * b / (a + b) }
+}
+
+// Blender's AUTO_CLAMPED handles with CONT_ACCEL smoothing. The two handle
+// lengths are one third of the adjacent intervals. Match curvature on each
+// side, clamping each tangent to keep the handles inside their value ranges.
+// The off-diagonal weights sum to 1/2, so 32 sweeps beat float32 precision.
+priv fn pose_tangents(points: Vec<PoseKey>, at: u64, axis: u64) -> (f64, f64) {
+    if points.len() == 2 { return (0.0, 0.0) }
+    let d: Vec<f64> = []
+    for _ in 0..points.len() { d.push(0.0) }
+    for _ in 0..32u64 {
+        let changed = false
+        for i in 1..points.len() - 1 {
+            let a = pose_slope(points, i - 1, axis)
+            let b = pose_slope(points, i, axis)
+            if a * b <= 0.0 { continue }
+            let left = points[i].t - points[i - 1].t
+            let right = points[i + 1].t - points[i].t
+            let slope = ((3.0 * a - d[i - 1]) * right + (3.0 * b - d[i + 1]) * left) / (2.0 * (left + right))
+            let bound = 3.0 * std.num.min(a.abs(), b.abs())
+            let next = if a > 0.0 { std.num.clamp(slope, 0.0, bound) } else { std.num.clamp(slope, -bound, 0.0) }
+            if d[i] != next { d[i] = next; changed = true }
+        }
+        if !changed { break }
+    }
+    (d[at], d[at + 1])
+}
+
+priv fn pose_sample(points: Vec<PoseKey>, t: f64, ease: str, harmonic: bool, axes: u64) -> [f64; 3] {
+    let i = 0u64
+    while i + 1 < points.len() && points[i + 1].t <= t { i += 1 }
+    let value = points[i].value
+    if i + 1 == points.len() || ease == "hold" || ease == "step" || t <= points[i].t { return value }
+    let h = points[i + 1].t - points[i].t
+    let u = (t - points[i].t) / h
+    for k in 0..axes {
+        let delta = points[i + 1].value[k] - value[k]
+        if ease == "linear" { value[k] += u * delta; continue }
+        let (left, right) = if harmonic { (pose_harmonic(points, i, k), pose_harmonic(points, i + 1, k)) }
+            else { pose_tangents(points, i, k) }
+        value[k] += u * u * (3.0 - 2.0 * u) * delta + h * u * (1.0 - u) * ((1.0 - u) * left - u * right)
+    }
+    value
+}
+
+// A sparse key only influences channels it explicitly names. The target and
+// optics can therefore be mid-move even when the last position key has passed.
+priv fn cut_entity(move item: std.json.Value, group: str, baku: bool, t: f64) -> std.json.Value fails { CrimsonError } {
+    let .Some(track) = item.get_view("keys") else { return move item }
+    // Reuse the full-take validation and keep the exact authored values of
+    // channels that have already finished. Only interpolate unfinished ones.
+    let pose = end_pose(item.clone())?
+    let .List { items } = track.to_owned() else { fail scene_error("Animation keys must be a list.") }
+    if items.len() > 128 { fail scene_error("Use at most 128 animation keys on one scene element.") }
+    let channels = Set.new<str>()
+    for i in 0..items.len() {
+        if (scene_field(items[i], "t").as_f64() ?? 0.0) <= t { continue }
+        if items[i] is .Object { keys, .. } {
+            for j in 0..keys.len() {
+                if keys[j] != "t" { let _ = channels.insert(keys[j].clone()) }
+            }
+        }
+    }
+    let ease = json_text(item, "ease")
+    for k in channels.items_view() {
+        let points: Vec<PoseKey> = []
+        for i in 0..items.len() {
+            let .Some(value) = items[i].get_view(k) else { continue }
+            let at = scene_field(items[i], "t").as_f64() ?? 0.0
+            if points.is_empty() && at > 0.0 {
+                points.push(PoseKey { t: 0.0, value: pose_initial(item, items[0], group, k, baku)? })
+            }
+            points.push(PoseKey { t: at, value: pose_value(value.to_owned(), k)? })
+        }
+        let harmonic = baku && group == "camera" && (k == "position" || k == "target" || k == "roll")
+        let axes = if pose_vector(k) || k == "color" { 3u64 } else { 1u64 }
+        let xyz = pose_sample(points, t, ease, harmonic, axes)
+        let value = if k == "color" { std.json.Value.Str { value: pose_hex(xyz) } }
+            else if axes == 3 { let v: Vec<f64> = [xyz[0], xyz[1], xyz[2]]; std.json.Value.parse(std.json.encode(v)) ?? .Null }
+            else { std.json.Value.parse(std.json.encode(xyz[0])) ?? .Null }
+        if value.is_null() { fail scene_error("Could not sample '$k' at this cut. Check the animation key spacing.") }
+        set_json(mut pose, k, move value)
+    }
+    pose
+}
+
+/// Freeze only the authored channels visible at the cut. Procedural dynamics,
+/// terrain offsets and camera shake continue from the set's own elapsed time.
+/// A full, unretimed take retains the exact final key and its JSON spelling.
+pub fn cut_pose(p: Project, s: Shot, move view: std.json.Value) -> std.json.Value fails { CrimsonError } {
+    if !directed_engine(s.kind) || (s.scene_span_ms <= s.trim_in_ms + s.duration_ms && !retimed(s.motion) && pose_rate(p) == p.format.fps) {
+        return end_scene(move view)?
+    }
+    let t = pose_time(p, s)
+    if t >= 1.0 { return end_scene(move view)? }
+    let baku = s.kind == "baku_3d"
+    let .Object { keys, values } = move view else { fail scene_error("A shared set must be a scene object.") }
+    for i in 0..keys.len() {
+        if entity_list(keys[i]) {
+            let list = std.mem.replace(mut values[i], .Null)
+            let .List { items } = move list else { fail scene_error("Expected a list of named elements.") }
+            for j in 0..items.len() {
+                let entity = std.mem.replace(mut items[j], .Null)
+                items[j] = cut_entity(move entity, keys[i], baku, t)?
+            }
+            values[i] = .List { items }
+        } else if keys[i] == "camera" {
+            let camera = std.mem.replace(mut values[i], .Null)
+            values[i] = cut_entity(move camera, "camera", baku, t)?
+        }
+    }
+    .Object { keys, values }
+}

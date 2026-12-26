@@ -1,0 +1,107 @@
+namespace dxd_crimson
+
+priv fn mix_test_row(palette: str) -> str {
+    "{\"id\":\"shore\",\"scene\":{\"materials\":[$palette]}}"
+}
+
+test "Baku material mixes validate forward and backward links without textures or Node" {
+    let crust = r#"{"id":"crust","layers":[{"type":"noise","scale":3,"bump":0.002}]}"#
+    let salt = r##"{"id":"salt","type":"unlit","color":"#ffeaac"}"##
+    let cliff = r#"{"id":"cliff","layers":[
+        {"type":"wave","displace":0.012},
+        {"type":"light","direction":[0,0,1],"range":[0.7,1],"material":"crust"},
+        {"type":"noise","space":"world","offset":[1,0,1],"scale":3,"detail":4,"distortion":2,"opacity":0.25,"material":"salt"}
+    ]}"#
+    check_texture_links([mix_test_row("$crust,$cliff,$salt"), mix_test_row("$salt,$cliff,$crust")])?
+    let mask = r#"{"type":"cavity","distance":0.05,"local":true,"material":"crust"}"#
+    let base = "{\"id\":\"base\",\"layers\":[$mask]}"
+    for invalid in [
+        base.clone(),
+        "$base,{\"id\":\"crust\",\"type\":\"volume\",\"density\":1}",
+        "{\"id\":\"base\",\"type\":\"volume\",\"layers\":[$mask]},$crust",
+        r#"{"id":"crust","layers":[{"type":"random","material":"crust"}]}"#,
+        "$base,$salt,{\"id\":\"crust\",\"layers\":[{\"type\":\"random\",\"material\":\"salt\"}]}",
+        "$base,{\"id\":\"crust\",\"layers\":[{\"type\":\"noise\",\"displace\":0.005}]}",
+        "$base,{\"id\":\"crust\",\"texture\":{\"source\":\"scan:shore\",\"displace\":0}}",
+        "{\"id\":\"base\",\"layers\":[$mask,$mask,$mask]},$crust",
+        "{\"id\":\"base\",\"layers\":[$mask,{\"type\":\"random\",\"coat\":0.2}]},$crust"
+    ] {
+        let .Err(err) = try check_texture_links([mix_test_row(invalid)]) else { assert false; return }
+        assert err.code == "bad_scene" && err.message.starts_with("Baku shot \"shore\" · ")
+    }
+}
+
+test "Baku material mixes allow only controls of the chosen mask" {
+    for mask in [
+        r#"{"type":"light","direction":[0,0,0],"material":"ink"}"#,
+        r#"{"type":"noise","material":"ink","roughness":0.2}"#,
+        r#"{"type":"noise","material":"ink","blend":"add"}"#,
+        r#"{"type":"gradient","material":"ink","color":"red"}"#,
+        r#"{"type":"random","material":"ink","flow":[1,0,1]}"#,
+        r#"{"type":"wave","material":"ink","axis":"Q"}"#,
+        r#"{"type":"cell","material":"ink","bands":2.5}"#,
+        r#"{"type":"cavity","material":"ink","opacity":2}"#,
+        r#"{"type":"noise","material":"ink","range":[0.1,0.1]}"#,
+        r#"{"type":"other","material":"ink"}"#,
+        r#"{"type":"light","material":"../ink"}"#,
+        r#"{"type":"light","material":false}"#
+    ] {
+        let row = mix_test_row("{\"id\":\"ink\"},{\"id\":\"label\",\"layers\":[$mask]}")
+        let .Err(err) = try check_texture_links([row]) else { assert false; return }
+        assert err.message.contains("label.layers[0]")
+    }
+}
+
+test "Baku material mixes stay on the Baku path when the optional validators are absent" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("crimson-masks-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let row = mix_test_row(r#"{"id":"cliff","layers":[{"type":"light","material":"missing"}]}"#)
+        preflight_chunk(tmp.path(), "blender_3d", [row.clone()])?
+        let .Err(err) = try preflight_chunk(tmp.path(), "baku_3d", [row]) else { assert false; return }
+        assert err.code == "bad_scene" && err.message.contains("missing")
+    }
+}
+
+test "Baku material mixes budget is per resolved scene" {
+    let palette: Vec<str> = [r#"{"id":"sand"}"#, r#"{"id":"chalk"}"#]
+    let masks = r#"{"type":"gradient","axis":"Z","material":"sand"},{"type":"edge","bands":3,"range":[1,0],"material":"chalk"}"#
+    for i in 0..12u64 { palette.push("{\"id\":\"stone$i\",\"layers\":[$masks]}") }
+    let full = mix_test_row(std.text.join(palette, ","))
+    check_texture_links([full.clone(), full.clone()])?
+    palette.push(r#"{"id":"dune","layers":[{"type":"random","material":"sand"}]}"#)
+    let .Err(err) = try check_texture_links([full, mix_test_row(std.text.join(palette, ","))]) else { assert false; return }
+    assert err.message.contains("24 material mixes")
+}
+
+test "Baku material mixes carry UV and imported map dependencies through a shared set" {
+    let view = std.json.Value.parse(r#"{
+        "version":1,"camera":{"position":[0,-4,2],"target":[0,0,1]},
+        "objects":[{"id":"card","type":"mesh","material":"paper","vertices":[[0,0,0],[0,0,1],[1,0,1]],
+                    "faces":[[0,1,2]],"uv":[[0,0],[0,1],[1,0]]}],
+        "materials":[{"id":"paper","texture":{"source":"scan:plaster","displace":0.001},
+                      "layers":[{"type":"wave","axis":"Z","material":"ink"}]},
+                     {"id":"ink","type":"unlit","texture":{"source":"print","projection":"uv"}}]
+    }"#)?
+    let p = Project { id: "card", name: "Card", surfaces: [SurfaceAsset { id: "print", color: "surface-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png" }],
+        worlds: [SceneWorld { id: "desk", renderer: "baku_3d", scene: view.clone() }],
+        shots: [Shot { id: "title", name: "Title", kind: "baku_3d", world: "desk" },
+                Shot { id: "close", name: "Close", kind: "baku_3d", world: "desk" }] }
+    let start = preflight_input(p, p.shots[0], resolve_scene(p, p.shots[0])?, false)
+    check_texture_links([start.clone()])?
+    for delta in [
+        r#"{"objects":[{"id":"card","uv":null}]}"#,
+        r#"{"objects":[{"id":"card","uv":[[0,0],[1,1],[2,2]]}]}"#,
+        r#"{"objects":[{"id":"sign","type":"box","material":"paper","size":[1,1,1]}]}"#,
+        r#"{"environment":{"land":{"material":"paper"}}}"#,
+        r#"{"environment":{"sea":{"material":"paper"}}}"#,
+        r#"{"materials":[{"id":"ink","texture":{"source":"unavailable"}}]}"#,
+        r#"{"materials":[{"id":"ink","texture":{"source":"artwork"}}]}"#,
+        r#"{"materials":[{"id":"ink","remove":true}]}"#
+    ] {
+        p.shots[1].scene = std.json.Value.parse(delta)?
+        let next = preflight_input(p, p.shots[1], resolve_scene(p, p.shots[1])?, false)
+        let .Err(err) = try check_texture_links([start.clone(), next]) else { assert false; return }
+        assert err.message.starts_with("Baku shot \"close\" · ")
+    }
+}

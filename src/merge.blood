@@ -10,7 +10,8 @@ pub fn merged(base: Project, mine: Project, move theirs: Project) -> Project fai
         let id = theirs.shots[i].id.clone()
         if find_shot_index(base, id).is_some() { continue }
         if find_shot_index(mine, id) is .Some(at) && mine.shots[at] != theirs.shots[i] {
-            theirs.shots[i].id = spare_id("shot", |n| find_shot_index(mine, n).is_some() || find_shot_index(theirs, n).is_some())
+            let fresh = spare_id("shot", |n| find_shot_index(mine, n).is_some() || find_shot_index(theirs, n).is_some())
+            change_shot_id(mut theirs.shots[i], fresh)
         }
     }
     for i in 0..theirs.audio_clips.len() {
@@ -21,7 +22,7 @@ pub fn merged(base: Project, mine: Project, move theirs: Project) -> Project fai
         }
     }
     try {
-        std.json.decode<Project>(one_of(std.json.Value.parse(std.json.encode(base))?, std.json.Value.parse(std.json.encode(mine))?, std.json.Value.parse(std.json.encode(theirs))?))?
+        std.json.decode<Project>(one_of("", std.json.Value.parse(std.json.encode(base))?, std.json.Value.parse(std.json.encode(mine))?, std.json.Value.parse(std.json.encode(theirs))?))?
     } catch { std.json.Bad { .. } => fail crimson_err("merge_failed", "The two versions of this video could not be put together.") }
 }
 
@@ -33,43 +34,97 @@ priv fn spare_id(what: str, taken: |str| -> bool) -> str {
     "$what-new"
 }
 
-/// Answers in JSON, as values cannot be put together by hand.
-priv fn one_of(base: std.json.Value, mine: std.json.Value, theirs: std.json.Value) -> str {
-    if mine == base { return std.json.encode(theirs) }
-    if theirs == base { return std.json.encode(mine) }
-    if mine is .Object { keys, values } && theirs is .Object { .. } {
+/// Compare against a field that existed in the common edit. Missing fields
+/// take a separate path below: an authored null can clear an inherited value.
+priv fn one_of(field: str, base: std.json.Value, mine: std.json.Value, theirs: std.json.Value) -> str {
+    if mine == base { return theirs.encode() }
+    if theirs == base || mine == theirs { return mine.encode() }
+    both_changed(field, base, mine, theirs)
+}
+
+/// A pose freezes a complete incoming scene and its clock. Combining two
+/// snapshots could invent a pose that neither camera ever saw.
+priv fn pinned_scene(shot: std.json.Value) -> str {
+    if shot.get_view("world_pose") is .Some(pose) { pose.encode() } else { "" }
+}
+
+priv fn merged_pin(base: std.json.Value, mine: std.json.Value, theirs: std.json.Value) -> str {
+    let reset = mcp_arg_bool(mine, "reset_world", false)
+    let restarting = if reset == mcp_arg_bool(base, "reset_world", false) { mcp_arg_bool(theirs, "reset_world", false) } else { reset }
+    if restarting { return "" }
+    let world = json_text(mine, "world")
+    if world != json_text(theirs, "world") {
+        // A changed set can only use a pin belonging to that set.
+        return if world == json_text(base, "world") { pinned_scene(theirs) } else { pinned_scene(mine) }
+    }
+    let here = pinned_scene(mine)
+    if here == pinned_scene(base) { pinned_scene(theirs) } else { here }
+}
+
+priv fn both_changed(field: str, base: std.json.Value, mine: std.json.Value, theirs: std.json.Value) -> str {
+    // Only named collections have stable identities. Keep coordinate vectors,
+    // keyframes and stacks of material layers as single authored values.
+    if (entity_list(field) || ["shots", "worlds", "surfaces", "props", "panoramas", "takes", "audio_clips", "cast"].any(|name| name == field))
+        && mine is .List { items: here } && theirs is .List { items: there } {
+        if base is .List { items: old } { return lists(old, here, there, field == "surfaces" || field == "props" || field == "panoramas") }
+        return lists(std.buf.new<std.json.Value>(), here, there, field == "surfaces" || field == "props" || field == "panoramas")
+    }
+    if mine is .Object { keys, values } && theirs is .Object { keys: added, values: incoming } {
         // Another kind of clip is another clip. Its fields only make sense together.
         if !json_text(mine, "id").is_empty() {
-            if json_text(mine, "kind") != json_text(base, "kind") { return std.json.encode(mine) }
-            if json_text(theirs, "kind") != json_text(base, "kind") { return std.json.encode(theirs) }
+            if json_text(mine, "kind") != json_text(base, "kind") { return mine.encode() }
+            if json_text(theirs, "kind") != json_text(base, "kind") { return theirs.encode() }
+            // A scene tombstone must contain only the id and remove flag.
+            if mcp_arg_bool(mine, "remove", false) || mcp_arg_bool(theirs, "remove", false) { return mine.encode() }
         }
         let out: Vec<str> = []
+        let pinned = mine.get_view("reset_world").is_some() && (mine.get_view("world_pose").is_some() || theirs.get_view("world_pose").is_some())
+        if pinned {
+            let pose = merged_pin(base, mine, theirs)
+            if !pose.is_empty() { out.push("\"world_pose\":$pose") }
+        }
         for i in 0..keys.len() {
-            let key = keys.get(i)
-            let (was, now) = (member(base, key), member(theirs, key))
-            out.push("${std.json.encode(key)}:${if key == "shots" || key == "takes" || key == "audio_clips" || key == "cast" { lists(items_of(was), items_of(values.get(i)), items_of(now)) } else { one_of(was, values.get(i), now) }}")
+            let key = keys[i]
+            if pinned && key == "world_pose" { continue }
+            let value = if theirs.get_view(key) is .Some(now) {
+                if base.get_view(key) is .Some(was) { one_of(key, was, values[i], now) }
+                else { both_changed(key, .Null, values[i], now) }
+            } else {
+                // Deleted on disk. Retain only a local addition or edit.
+                if base.get_view(key) is .Some(was) && was == values[i] { continue }
+                values[i].encode()
+            }
+            out.push("${std.json.encode(key)}:$value")
+        }
+        // Append new disk fields in order. A field previously present but now
+        // missing from the window was removed intentionally, even on conflict.
+        for i in 0..added.len() {
+            let key = added[i]
+            if pinned && key == "world_pose" { continue }
+            if mine.get_view(key).is_none() && base.get_view(key).is_none() {
+                out.push("${std.json.encode(key)}:${incoming[i].encode()}")
+            }
         }
         return "{${std.text.join(out, ",")}}"
     }
-    std.json.encode(mine)
+    mine.encode()
 }
 
-priv fn member(v: std.json.Value, key: str) -> std.json.Value {
-    if v.get_view(key) is .Some(x) { return x.to_owned() }
-    .Null
+/// Project cast members have a name. Shot cast entries are those names.
+priv fn known_as(v: std.json.Value) -> str {
+    if v is .Str { value } { return value.clone() }
+    let id = json_text(v, "id")
+    if id.is_empty() { json_text(v, "name") } else { id }
 }
 
-priv fn items_of(v: std.json.Value) -> Vec<std.json.Value> {
-    let out: Vec<std.json.Value> = []
-    if v is .List { items } { for i in 0..items.len() { out.push(items.get(i).clone()) } }
-    out
+priv fn list_names(items: buf<std.json.Value>) -> Vec<str> {
+    let names: Vec<str> = []
+    for i in 0..items.len() { names.push(known_as(items[i])) }
+    names
 }
 
-/// What a clip, or somebody in the cast, is known by.
-priv fn known_as(v: std.json.Value) -> str { if json_text(v, "id").is_empty() { json_text(v, "name") } else { json_text(v, "id") } }
-
-priv fn lists(base: Vec<std.json.Value>, mine: Vec<std.json.Value>, theirs: Vec<std.json.Value>) -> str {
-    let (was, here, there) = (base.map(|v| known_as(v)), mine.map(|v| known_as(v)), theirs.map(|v| known_as(v)))
+priv fn lists(base: buf<std.json.Value>, mine: buf<std.json.Value>, theirs: buf<std.json.Value>, whole: bool) -> str {
+    let (was, here, there) = (list_names(base), list_names(mine), list_names(theirs))
     // The order of the side that moved something, and of this one when both did.
     let moved = here.filter(|id| was.contains(id)) != was.filter(|id| here.contains(id))
     let order: Vec<str> = []
@@ -77,32 +132,36 @@ priv fn lists(base: Vec<std.json.Value>, mine: Vec<std.json.Value>, theirs: Vec<
     let first = if moved { here.clone() } else { there.clone() }
     // What only the other side has stands behind the one it stood behind.
     for id in first { order.push(id.clone()) }
-    let grown = true
-    while grown {
-        grown = false
-        for i in 0..other.len() {
-            if order.contains(other[i]) { continue }
-            let next: Vec<str> = []
-            if i == 0 { next.push(other[0].clone()) }
-            for id in order { next.push(id.clone()); if i > 0 && id == other[i - 1] { next.push(other[i].clone()) } }
-            order = next
-            grown = true
-            break
-        }
+    for i in 0..other.len() {
+        if order.contains(other[i]) { continue }
+        let next: Vec<str> = []
+        if i == 0 { next.push(other[0].clone()) }
+        for id in order { next.push(id.clone()); if i > 0 && id == other[i - 1] { next.push(other[i].clone()) } }
+        order = next
     }
     let out: Vec<str> = []
     for id in order {
-        let b = base.find(|v| known_as(v) == id)
-        let m = mine.find(|v| known_as(v) == id)
-        let t = theirs.find(|v| known_as(v) == id)
-        if m is .Some(m) && t is .Some(t) {
-            out.push(one_of(b ?? .Null, m, t))
+        let b = was.find_index(|name| name == id)
+        let m = here.find_index(|name| name == id)
+        let t = there.find_index(|name| name == id)
+        if m is .Some(mi) && t is .Some(ti) {
+            // An imported model or surface is indivisible. Never merge
+            // filenames and metadata from two independent imports.
+            if whole {
+                if b is .Some(bi) && base[bi] == mine[mi] { out.push(theirs[ti].encode()) }
+                else { out.push(mine[mi].encode()) }
+            } else if b is .Some(bi) { out.push(one_of("", base[bi], mine[mi], theirs[ti])) }
+            else { out.push(both_changed("", .Null, mine[mi], theirs[ti])) }
             continue
         }
         // Deleted on one side: gone, unless the other side has worked on it since.
-        let .Some(left) = if m.is_some() { m } else { t } else { continue }
-        if b is .Some(b) && b == left { continue }
-        out.push(std.json.encode(left))
+        if m is .Some(mi) {
+            if b is .Some(bi) && base[bi] == mine[mi] { continue }
+            out.push(mine[mi].encode())
+        } else if t is .Some(ti) {
+            if b is .Some(bi) && base[bi] == theirs[ti] { continue }
+            out.push(theirs[ti].encode())
+        }
     }
     "[${std.text.join(out, ",")}]"
 }

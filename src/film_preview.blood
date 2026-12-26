@@ -1,0 +1,116 @@
+namespace dxd_crimson
+
+/// Choosing a writer permits text only. Check every requested setup, including
+/// the explicitly selected renderer and the set inherited from earlier shots,
+/// before starting any work or replacing the user's edit.
+priv fn local_story_check(p: Project) fails { CrimsonError } {
+    if !p.prefer_local_3d || p.shots.is_empty() {
+        fail crimson_err("needs_local", "Choose Local 3D and describe the scenes you want to make.")
+    }
+    let pages = site_in(p.brief).is_some() && show_site(p.site_use, p.brief)
+    for sh in p.shots {
+        let issue = if !sh.local_issue.trim().is_empty() { sh.local_issue.clone() }
+            else if sh.kind == "website" && !pages { "The website is for research only." }
+            else if !wants_local(p, sh) || !local_picture(p, sh) || custom_source(sh) || !sh.video_path.is_empty() || !sh.image_path.is_empty() {
+                "This shot needs a local scene or a different clip type."
+            } else if !sh.dialogue.trim().is_empty() { "Move the dialogue to a voice track for a local render." }
+            else { "" }
+        if !issue.is_empty() {
+            fail crimson_err("needs_setup", "“${sh.name}” · $issue Your edit is unchanged. Choose Storyboard only to review the setups. No media was ordered.")
+        }
+    }
+    check_local_batch(p, p.shots.map(|shot| shot.id.clone()))?
+}
+
+/// The suggested voice and score stay editable. They aren't audio files yet,
+/// and must never trigger synthesis through a paid service during a preview.
+pub fn prepare_local_plan(root: str, repo: str, p: Project, mut plan: Plan, with_sound: bool)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { CrimsonError } {
+    let draft = p.clone()
+    apply_plan(mut draft, plan)
+    local_story_check(draft)?
+    if pending_sound(draft) {
+        plan.note.push(" Voice and sound prompts stay in the edit until you choose to make them.")
+    }
+    if !with_sound { return }
+    // Respect existing recordings and mute choices. Pending suggestions
+    // inform timing and tone while the low-cost local soundtrack is made.
+    draft.audio_clips = draft.audio_clips.filter(|clip| !clip.path.is_empty())
+    if plan.audio.find_index(|c| c.track == "music") is .Some(i) {
+        draft.style.push("\n${plan.audio[i].prompt}")
+    }
+    attach_draft_sound(root, repo, draft, mut plan)
+}
+
+test "a writer cannot add paid video, generated stills or pages to a local story" {
+    let p = Project { id: "p", name: "Test", prefer_local_3d: true, brief: "An ad for example.com",
+        shots: [Shot { id: "one", name: "One", kind: "bloodshot_3d", template: "product_turntable", bloodshot: .Some(BloodshotSettings {}) }] }
+    assert (try local_story_check(p)).is_ok()
+    let next = Shot { id: "two", name: "Two", kind: "title_card", headline: "End" }
+    for kind in ["gemini_image", "gemini_veo", "website", "baku_3d"] {
+        let trial = p.clone()
+        trial.shots.push(Shot { kind: kind.clone(), prompt: "https://example.com", template: "world", ..next.clone() })
+        assert (try local_story_check(trial)).is_err()
+    }
+    p.shots.push(Shot { kind: "website", prompt: "https://example.com", ..next.clone() })
+    p.site_use = "show"
+    assert (try local_story_check(p)).is_ok()
+    p.shots[0].render_override = "keep"
+    assert (try local_story_check(p)).is_err()
+    p.shots[0].render_override = ""
+    p.shots[0].local_issue = "This needs character animation."
+    assert (try local_story_check(p)).is_err()
+}
+
+test "a text writer can plan voice without purchasing a voice" {
+    let p = Project { id: "p", name: "Brand", prefer_local_3d: true, brief: "Product ad" }
+    let plan = Plan { shots: [Shot { id: "a", name: "Show the product", kind: "bloodshot_3d", template: "product_turntable", bloodshot: .Some(BloodshotSettings {}) }],
+        audio: [AudioClip { id: "vo", name: "Voice", track: "voice", prompt: "Take a look." }] }
+    provide { std.sys.Host } { prepare_local_plan("/unused", "/unused", p, mut plan, false)? }
+    assert plan.audio.len() == 1 && plan.audio[0].prompt == "Take a look." && plan.note.contains("prompts")
+    apply_plan(mut p, plan)
+    assert pending_sound(p) && !batch_audio(p, p.audio_clips[0])
+}
+
+test "the writer action binds the price to the medium and the inferred length" {
+    let s = new_studio("/cut", "/repo", Project { id: "ad", name: "Ad", prefer_local_3d: true })
+    s.device_writer = true
+    set_field(mut s, .Pitch, "Do a two minute designxdevelop.com video pick your own cinematic direction.")
+    assert brief_requests(s.p) == 4 && device_block(s).is_empty()
+    assert s.p.story_length == (StoryLength {})
+    assert local_plan_action(s, true) is .LocalPlan { preview: true, writer: "device", requests: 0 }
+    assert matches_writer(s, "device", 0) && !matches_writer(s, "gemini", 4)
+    s.external_writer = true
+    assert !matches_writer(s, "device", 0) && matches_writer(s, s.p.provider.active, 4)
+    assert !matches_writer(s, s.p.provider.active, 1)
+    s.p.story_length = StoryLength { target_ms: 10000 }
+    assert !matches_writer(s, s.p.provider.active, 4) && matches_writer(s, s.p.provider.active, 1)
+    s.p.prefer_local_3d = false
+    assert !matches_writer(s, s.p.provider.active, 1) && !matches_writer(s, "device", 0)
+}
+
+test "do not replace a new edit or preview a different document when a plan arrives" {
+    provide { std.sys.Host } {
+        let s = new_studio("/first", "/repo", Project { id: "ad", name: "Ad", prefer_local_3d: true, brief: "Portrait" })
+        s.device_writer = true
+        let job = Job { kind: "plan", project: "ad", target: "", label: "Storyboard", plan_key: studio_plan_key(s), preview_after_plan: true }
+        assert accept_plan(s, job)
+        s.root = "/another"
+        assert !accept_plan(s, job)
+        s.root = "/first"
+        s.external_writer = true
+        assert !accept_plan(s, job)
+        s.external_writer = false
+        s.p.muted.push("music")
+        assert !accept_plan(s, job)
+        s.p.muted = []
+        assert accept_plan(s, job)
+        set_field(mut s, .Pitch, "A different portrait")
+        let proposal = JobEvent { plan: .Some(Plan { shots: [Shot { id: "shot-01", name: "Old" }] }), done: true }
+        on_event(mut s, job, proposal)
+        assert s.p.brief == "A different portrait" && s.p.shots.is_empty() && !s.busy()
+        let fresh = Job { plan_key: studio_plan_key(s), ..job.clone() }
+        on_event(mut s, fresh, proposal)
+        assert s.p.shots.len() == 1 && s.p.shots[0].name == "Old" && !accept_plan(s, fresh)
+    }
+}

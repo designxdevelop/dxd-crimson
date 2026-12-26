@@ -1,0 +1,96 @@
+namespace dxd_crimson
+
+/// Section shot IDs restart at shot-01. Earlier sections get a separate
+/// address space for this planning pass, never saved in the project.
+priv fn studio_prior_id(at: u64) -> str { "prior-$at" }
+
+/// A proposed replacement wins over the old edit. A held method may keep
+/// an active product, but a limitation or a different method hides it.
+/// Never activate a standby shot or copy its media to obtain a recipe.
+priv fn studio_origin(s: Shot, ideas: [ShotTreatment]) -> Option<BloodshotSettings> fails { CrimsonError } {
+    if ideas.find_index(|row| row.id == s.id) is .Some(at) {
+        let row = ideas[at]
+        if !row.limitation.is_empty() { return .None }
+        if !row.renderer.is_empty() {
+            if row.renderer != "bloodshot_3d" { return .None }
+            let product = local_setup(s, row)?
+            return if product_scene(product) { product.bloodshot.clone() } else { .None }
+        }
+    }
+    if s.kind != "bloodshot_3d" || !product_scene(s) || !can_use_bloodshot(s) || !s.local_issue.is_empty() { return .None }
+    check_bloodshot(s)?
+    .Some(s.bloodshot.clone() ?? BloodshotSettings {})
+}
+
+/// Merge-patch drops null members, so a typo such as "lenns":null
+/// would otherwise escape the ordinary studio vocabulary check.
+priv fn check_studio_removals(base: std.json.Value, patch: std.json.Value) fails { CrimsonError } {
+    let .Object { keys, values } = patch else { return }
+    for i in 0..keys.len() {
+        if values[i].is_null() && base.get_view(keys[i]).is_none() {
+            fail scene_error("The source product has no ‘${keys[i]}’ setting to clear.")
+        }
+        if values[i].is_object() { check_studio_removals(scene_field(base, keys[i]), values[i])? }
+    }
+}
+
+/// Resolve strictly left-to-right while reading the proposal. Only the
+/// finished settings survive review, skips, section renumbering or export.
+priv fn snapshot_product(p: Project, ideas: [ShotTreatment], at: u64, mut idea: ShotTreatment) fails { CrimsonError } {
+    let data = idea.bloodshot
+    if data.get_view("from").is_none() { return }
+    let label = "Bloodshot product on ‘${idea.id}’"
+    if idea.renderer != "bloodshot_3d" || (idea.template != "product_turntable" && idea.template != "product_hero") ||
+        !idea.scene.is_null() || !idea.world.is_empty() || idea.reset_world || !idea.limitation.is_empty() {
+        fail scene_error("$label needs a Product template, no shared set and no limitation.")
+    }
+    let count = 0u64
+    scene_tree(data, 0, mut count)?
+    let source = json_text(data, "from")
+    let patch = data.get_view("patch")
+    if source.is_empty() || data.len() != (if patch.is_some() { 2u64 } else { 1u64 }) ||
+        (patch is .Some(delta) && !delta.is_object()) {
+        fail scene_error("$label needs a source shot ID in from and optionally one patch object.")
+    }
+    let .Some(index) = find_shot_index(p, source) else { fail scene_error("$label names an unknown source shot ‘$source’.") }
+    if p.shots[index + 1..].any(|s| s.id == source) { fail scene_error("$label needs a unique source ID. Two shots use ‘$source’.") }
+    if index >= at { fail scene_error("$label must copy an earlier shot. ‘$source’ does not precede this angle.") }
+    let .Some(cfg) = studio_origin(p.shots[index], ideas)? else {
+        fail scene_error("$label needs an earlier Bloodshot Product. Check the method and limitation on ‘$source’.")
+    }
+    let recipe = std.json.Value.parse(std.json.encode(cfg)) ?? .Null
+    if patch is .Some(changes) {
+        check_studio_removals(recipe, changes)?
+        recipe = scene_patch(recipe, changes, false)?
+    }
+    let checked = studio_settings(recipe)?
+    idea.bloodshot = std.json.Value.parse(std.json.encode(checked)) ?? .Null
+}
+
+/// Names plus compact motion cues let the writer identify a previous
+/// product even after a cutaway. The actual profile stays in the edit.
+priv fn studio_handoff(shots: [Shot], ideas: [ShotTreatment], prior: bool) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for i in 0..shots.len() {
+        let s = shots[i]
+        let .Ok(.Some(cfg)) = try studio_origin(s, ideas) else { continue }
+        w.begin_object()
+        w.field_str("from", if prior { studio_prior_id(i) } else { s.id.clone() })
+        w.field_str("name", s.name)
+        w.field_str("shape", cfg.shape)
+        w.field("orbit", cfg.orbit)
+        if cfg.design is .Some(d) {
+            for key in ["texture", "lens", "yaw", "elevation", "crane", "key_angle", "sweep"] {
+                if d.get_view(key) is .Some(v) { w.field(key, v) }
+            }
+        }
+        w.end_object()
+    }
+    w.end_array()
+    let rows = w.finish()
+    if rows == "[]" { return "" }
+    let scope = if prior { "Previous sections. Use the listed prior- IDs. shot-01 and following IDs refer only to this section." }
+        else { "Use only an earlier shot in edit order. An earlier replacement in your response takes precedence." }
+    "\nBloodshot product sources. $scope These are selected controls only. Use from to copy the complete recipe.\n$rows\n"
+}

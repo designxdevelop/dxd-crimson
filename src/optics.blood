@@ -1,0 +1,146 @@
+namespace dxd_crimson
+
+/// A local, non-generative edit. Blank aperture disables depth of field and
+/// blank focus returns to the camera's target. Unchanged fields stay inherited.
+/// Strings let an editor distinguish an unfinished number from a deliberate 0.
+@derive(std.Json, std.Eq)
+pub struct LensEdit {
+    pub id: str = "",
+    pub source: str = "",
+    pub orthographic: bool = false,
+    pub animated: bool = false,
+    pub fitted: bool = false,
+    pub only_here: bool = false,
+    pub lens: str = "",
+    pub aperture: str = "",
+    pub focus: str = "",
+    pub exposure: str = "",
+}
+
+priv fn optical_value(item: std.json.Value, key: str, fallback: str) -> str {
+    if item.get_view(key) is .Some(n) && n.as_f64().is_some() { return n.encode() }
+    fallback.clone()
+}
+
+pub fn read_optics(p: Project, id: str) -> LensEdit fails { CrimsonError } {
+    let .Some(ix) = find_shot_index(p, id) else { fail scene_error("Select a shot.") }
+    let s = p.shots[ix]
+    if s.kind == "bloodshot_3d" && !custom_source(s) && s.bloodshot is .Some(studio) && studio.design is .Some(d) {
+        // The studio follows the moving product. Its focus mark measures
+        // from the front face, in units of 10 cm, not from the film plane.
+        let offset = studio_number(d, "focus", 0.0) * 10.0
+        return LensEdit { id: id.clone(), source: board_source(p),
+            lens: optical_value(d, "lens", "50"), exposure: optical_value(d, "exposure", "0"),
+            aperture: if studio_number(d, "aperture", 8.0) == 0.0 { "" } else { optical_value(d, "aperture", "8") },
+            focus: std.json.encode(offset), animated: studio_number(d, "rack", 0.0) != 0.0 }
+    }
+    if !is_directed(s) { fail scene_error("Choose an editable 3D scene.") }
+    let scene = resolve_scene(p, s)?
+    let camera = scene_field(scene, "camera")
+    let animated = camera.get_view("keys").is_some()
+    if scene_field(camera, "keys") is .List { items } {
+        if items.len() > 0 && scene_field(items[0], "t").as_f64() == .Some(0.0) {
+            camera = scene_patch(camera, items[0], false)?
+        }
+    }
+    let ortho = camera.get_view("ortho").is_some()
+    let fallback = if ortho { "" } else if s.kind == "baku_3d" { "36" } else { "50" }
+    let fitted = s.kind == "baku_3d" && camera.get_view("fit").is_some()
+    LensEdit { id: id.clone(), source: board_source(p), orthographic: ortho, animated, fitted,
+        lens: if fitted { "" } else { optical_value(camera, "lens", fallback) }, aperture: optical_value(camera, "aperture", ""),
+        focus: optical_value(camera, "focus", ""), exposure: optical_value(scene_field(scene, "finish"), "exposure", "0") }
+}
+
+/// Apply the few changed marks to the existing design. Never silently turn
+/// an old stock setup into a physically different camera and lighting rig.
+priv fn studio_optics(p: Project, ix: u64, before: LensEdit, edit: LensEdit) -> Project fails { CrimsonError } {
+    let fields = Map.new<str, std.json.Value>()
+    if edit.lens.trim() != before.lens { fields.insert("lens", optical_number("focal length", edit.lens, 20.0, 180.0, false)?) }
+    if edit.aperture.trim() != before.aperture {
+        let f = if edit.aperture.trim().is_empty() { "0" } else { edit.aperture.trim() }
+        fields.insert("aperture", optical_number("f-stop", f, 0.0, 32.0, false)?)
+    }
+    if edit.focus.trim() != before.focus {
+        let cm = optical_number("focus offset in cm", edit.focus, -15.0, 15.0, true)?.as_f64() ?? 0.0
+        let aperture: Option<f64> = try std.num.parse_f64(edit.aperture.trim())
+        if cm != 0.0 && (aperture ?? 0.0) == 0.0 {
+            fail scene_error("Set an f-stop before adjusting the focus offset.")
+        }
+        fields.insert("focus", std.json.Value.parse(std.json.encode(cm / 10.0)) ?? .Null)
+    }
+    if edit.exposure.trim() != before.exposure {
+        fields.insert("exposure", optical_number("exposure", edit.exposure, -4.0, 4.0, false)?)
+    }
+    if fields.is_empty() { return p.clone() }
+    let out = p.clone()
+    let delta = std.json.Value.parse("{\"design\":${std.json.encode(fields)}}") ?? .Null
+    update_scene_data(mut out, ix, delta, true, .None, .None)?
+    out
+}
+
+priv fn optical_number(name: str, text: str, low: f64, high: f64, optional: bool) -> std.json.Value fails { CrimsonError } {
+    if optional && text.trim().is_empty() { return .Null }
+    let value: Option<f64> = try std.num.parse_f64(text.trim())
+    if value is .Some(n) && n >= low && n <= high { return std.json.Value.parse(std.json.encode(n)) ?? .Null }
+    fail scene_error("Use a number from $low to $high for $name.")
+}
+
+pub fn apply_optics(p: Project, edit: LensEdit) -> Project fails { CrimsonError } {
+    let before = read_optics(p, edit.id)?
+    if before.source != edit.source { fail crimson_err("stale_direction", "The shot changed. Reopen the lens controls before applying this edit.") }
+    let .Some(ix) = find_shot_index(p, edit.id) else { fail scene_error("Select a shot.") }
+    let s = p.shots[ix]
+    if s.kind == "bloodshot_3d" { return studio_optics(p, ix, before, edit)? }
+    let baku = s.kind == "baku_3d"
+    let cam = Map.new<str, std.json.Value>()
+    if edit.lens.trim() != before.lens {
+        cam.insert("lens", optical_number("focal length", edit.lens, if baku { 4.0 } else { 1.0 }, if baku { 400.0 } else { 5000.0 }, false)?)
+        if before.fitted { cam.insert("fit", .Null) }
+    }
+    if edit.aperture.trim() != before.aperture { cam.insert("aperture", optical_number("f-stop", edit.aperture, 0.1, if baku { 128.0 } else { 1024.0 }, true)?) }
+    if edit.focus.trim() != before.focus { cam.insert("focus", optical_number("focus distance", edit.focus, if baku { 0.0001 } else { 0.001 }, if baku { 10000.0 } else { 100000.0 }, true)?) }
+    if !cam.is_empty() && before.orthographic { fail scene_error("This camera is orthographic. Edit its width in Scene data.") }
+    let delta = Map.new<str, std.json.Value>()
+    if !cam.is_empty() {
+        if edit.aperture.trim().is_empty() && !edit.focus.trim().is_empty() { fail scene_error("Set an f-stop before adjusting focus distance.") }
+        let camera = scene_field(resolve_scene(p, s)?, "camera")
+        // A keyed value at zero wins over the base value on both bridges.
+        // Edit that key as well. Leave the rest of the move byte-for-byte.
+        if scene_field(camera, "keys") is .List { items } {
+            let track: Vec<std.json.Value> = []
+            let changed = false
+            for i in 0..items.len() {
+                let frame = items[i]
+                let patch = Map.new<str, std.json.Value>()
+                for name in ["lens", "focus", "aperture"] {
+                    if frame.get_view(name).is_none() { continue }
+                    if edit.aperture.trim().is_empty() && (name == "aperture" || name == "focus") {
+                        fail scene_error("Keep an f-stop for this focus pull or remove the focus animation in Scene data.")
+                    }
+                    if scene_field(frame, "t").as_f64() == .Some(0.0) && cam.lookup(name) is .Some(new_value) {
+                        if new_value.is_null() { fail scene_error("Edit the first focus key in Scene data or supply a focus distance.") }
+                        patch.insert(name.clone(), new_value.clone())
+                    }
+                }
+                if patch.is_empty() { track.push(frame.clone()) }
+                else {
+                    let change = std.json.Value.parse(std.json.encode(patch)) ?? .Null
+                    track.push(scene_patch(frame, change, false)?)
+                    changed = true
+                }
+            }
+            if changed { cam.insert("keys", std.json.Value.parse(std.json.encode(track)) ?? .Null) }
+        }
+        delta.insert("camera", std.json.Value.parse(std.json.encode(cam)) ?? .Null)
+    }
+    if edit.exposure.trim() != before.exposure {
+        let n = optical_number("exposure", edit.exposure, -20.0, 20.0, false)?
+        let finish = Map.new<str, std.json.Value>()
+        finish.insert("exposure", n)
+        delta.insert("finish", std.json.Value.parse(std.json.encode(finish)) ?? .Null)
+    }
+    if delta.is_empty() { return p.clone() }
+    let out = p.clone()
+    update_scoped_scene(mut out, ix, std.json.Value.parse(std.json.encode(delta)) ?? .Null, true, .None, .None, edit.only_here)?
+    out
+}

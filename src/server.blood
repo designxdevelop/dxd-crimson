@@ -8,6 +8,7 @@ priv const R_OUTPUT: u32 = 5
 priv const R_PREVIEW: u32 = 6
 priv const R_IMAGE: u32 = 7
 priv const R_MODELS: u32 = 8
+priv const R_SWATCH: u32 = 9
 priv const R_HEALTH: u32 = 10
 priv const R_PROJECTS_LIST: u32 = 11
 priv const R_PROJECTS_CREATE: u32 = 12
@@ -24,9 +25,27 @@ priv const R_ASSEMBLE: u32 = 32
 priv const R_RESOLVE_SYNC: u32 = 33
 priv const R_OPENCODE: u32 = 34
 priv const R_CINEMIFY: u32 = 35
+priv const R_CINEMIFY_BOARD: u32 = 36
+priv const R_DIRECTION: u32 = 37
+priv const R_LENS_GET: u32 = 38
+priv const R_LENS_APPLY: u32 = 39
+priv const R_CONVERT: u32 = 43
+priv const R_LOCAL_PREVIEW: u32 = 44
+priv const R_MATERIALS_GET: u32 = 45
+priv const R_MATERIALS_APPLY: u32 = 46
+priv const R_MAKE_LOCAL_PREVIEW: u32 = 47
+priv const R_PLAN_INFO: u32 = 48
+priv const R_PROVIDER_PREVIEW: u32 = 49
 priv const R_SEQUENCE: u32 = 41
 priv const R_ESTIMATE: u32 = 42
 priv const R_MEDIA: u32 = 40
+
+@derive(std.Json)
+priv struct ProjectSnapshot {
+    pub project: Project,
+    pub timeline: TimelineSummary,
+    pub direction_scope: BoardScope,
+}
 
 @derive(std.Json)
 priv struct ProjectsListBody {
@@ -41,6 +60,7 @@ priv struct DeleteBody {
 
 @derive(std.Json)
 priv struct CreateProjectReq {
+    pub device_defaults: bool = false,
     pub id: str = "",
     pub name: str = "Untitled Reel",
     pub brief: str = "",
@@ -73,6 +93,25 @@ priv struct ShotInputReq {
     /// Left out, both stay as they are.
     pub cast: Option<Vec<str>> = .None,
     pub dialogue: Option<str> = .None,
+    pub direction: Option<str> = .None,
+    pub treatment: Option<str> = .None,
+    pub independent: Option<bool> = .None,
+    pub render_override: Option<str> = .None,
+    pub world: Option<str> = .None,
+    pub reset_world: Option<bool> = .None,
+    pub rejoin_world: bool = false,
+    pub scene: std.json.Value = .Null,
+}
+
+/// A read-only estimate can be approved only for these inputs and this
+/// revision. The count is recomputed on the server before contacting a writer.
+@derive(std.Json, std.Eq)
+priv struct WritingQuote {
+    pub provider: str,
+    pub model: str,
+    pub requests: u64,
+    pub updated_at_ms: u64,
+    pub source: str,
 }
 
 @derive(std.Json)
@@ -81,12 +120,23 @@ priv struct PlanReq {
     /// The unsaved canvas in the web editor, used only for a writing preview.
     pub aspect: str = "",
     pub prefer_local_3d: Option<bool> = .None,
+    pub site_use: Option<str> = .None,
+    pub creative_direction: Option<str> = .None,
     /// Omit to keep the project's style. Empty follows the brief.
     pub style: Option<str> = .None,
-    pub via: str = "gemini",
+    pub via: str = "",
+    /// Only applies to a new local preview. Imported audio stays.
+    pub silent: bool = false,
+    pub approval: Option<WritingQuote> = .None,
     /// 0 lets the planner decide.
     pub shot_count: u64 = 0,
     pub story_length: Option<StoryLength> = .None,
+}
+
+@derive(std.Json)
+priv struct PlanInfo {
+    pub story_length: StoryLength,
+    pub writer_parts: u64,
 }
 
 @derive(std.Json)
@@ -117,6 +167,18 @@ priv struct AssembleResp {
     pub master_mp4: str,
     pub contact_sheet: str,
     pub log: str,
+}
+
+@derive(std.Json)
+priv struct LocalPreviewResp {
+    pub ok: bool,
+    pub project: Project,
+    pub timeline: TimelineSummary,
+    pub direction_scope: BoardScope,
+    pub master_mp4: str,
+    pub contact_sheet: str,
+    pub log: str,
+    pub note: str,
 }
 
 @derive(std.Json)
@@ -215,6 +277,119 @@ priv fn serve_file_response(path: str, ct: str) -> http.Response needs { std.sys
     serve_media_response(path, ct, .None, false)
 }
 
+/// Studio sends this version on full form writes and generation. Reject a
+/// stale tab before its cached method or provider can overwrite a newer one.
+/// Older clients without the header keep the documented API behavior.
+priv fn read_revision(root: str, id: str, revision: Option<str>) -> Project needs { std.sys.Fs } fails { CrimsonError } {
+    let p = load_project(root, id)?
+    if revision is .Some(tag) && tag != "${p.updated_at_ms}" {
+        fail crimson_err("stale_direction", "This film changed in another window. Review the latest shots and your unsaved edits before trying again.")
+    }
+    p
+}
+
+priv fn studio_health(repo: str) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let health = std.json.Value.parse(std.json.encode(run_doctor())) ?? .Null
+    set_json(mut health, "on_device_writer", .Bool { value: device_ready(repo) })
+    health
+}
+
+priv fn plan_settings(mut p: Project, pr: PlanReq, brief: str) fails { CrimsonError } {
+    p.story_length = suggested_length(pr.story_length ?? p.story_length, brief)
+    check_story_request(p.story_length, pr.shot_count)?
+    p.style = style_named(pr.style ?? p.style)
+    p.prefer_local_3d = pr.prefer_local_3d ?? p.prefer_local_3d
+    if pr.site_use is .Some(mode) { p.site_use = mode.clone() }
+    check_site_use(p.site_use)?
+    if pr.creative_direction is .Some(vision) { p.creative_direction = vision.clone() }
+}
+
+priv fn preview_source(p: Project, pr: PlanReq) -> str {
+    let inputs = PlanReq { approval: .None, ..pr.clone() }
+    direction_hash("${std.json.encode(p)}\n${std.json.encode(inputs)}")
+}
+
+priv fn check_preview_current(root: str, p: Project, pr: PlanReq, source: str)
+    needs { std.sys.Fs } fails { CrimsonError } {
+    let disk = read_revision(root, p.id, .Some("${p.updated_at_ms}"))?
+    if preview_source(disk, pr) != source {
+        fail crimson_err("stale_direction", "The film changed while the storyboard was being written. Your newer edit is unchanged.")
+    }
+}
+
+/// Device writing has its own route. A failed local write must never turn
+/// into an external request.
+priv fn make_local_preview(root: str, repo: str, move p: Project, pr: PlanReq) -> LocalPreviewResp
+    needs { Av, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    if pr.approval.is_some() || (!pr.via.is_empty() && pr.via != "device") || pr.prefer_local_3d == .Some(false) {
+        fail crimson_err("invalid_planner", "Use the on-device writer and Prefer Local 3D for a local preview.")
+    }
+    if pr.brief.trim().is_empty() { fail crimson_err("empty_brief", "Describe the film to make a local preview.") }
+    let source = preview_source(p, pr)
+    plan_settings(mut p, pr, pr.brief)?
+    p.prefer_local_3d = true
+    let (plan, msg) = device_plan(root, repo, p, pr.brief, pr.shot_count, |_| {})?
+    finish_local_preview(root, repo, move p, pr, move plan, msg, source)?
+}
+
+/// Does not read a link, look up credentials, write the project or run a model.
+priv fn preview_quote(mut p: Project, pr: PlanReq) -> WritingQuote fails { CrimsonError } {
+    if (pr.via != "provider" && pr.via != "opencode") || pr.prefer_local_3d != .Some(true) {
+        fail crimson_err("invalid_planner", "Choose a text writer and Prefer Local 3D to preview a new storyboard.")
+    }
+    if pr.brief.trim().is_empty() { fail crimson_err("empty_brief", "Describe the film to make a local preview.") }
+    let source = preview_source(p, pr)
+    plan_settings(mut p, pr, pr.brief)?
+    let (provider, model) = if pr.via == "opencode" {
+        let name = if p.provider.opencode_model.is_empty() { ProviderConfig {}.opencode_model } else { p.provider.opencode_model.clone() }
+        if !external_model_allowed(name) { fail crimson_err("invalid_model", "Use a valid OpenCode model name.") }
+        ("opencode", name)
+    } else {
+        (p.provider.active.clone(), text_provider_model(p.provider)?)
+    }
+    WritingQuote { provider, model, requests: writer_parts(p, pr.shot_count), updated_at_ms: p.updated_at_ms, source }
+}
+
+priv fn make_provider_preview(root: str, repo: str, move p: Project, pr: PlanReq) -> LocalPreviewResp
+    needs { Av, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let quote = preview_quote(mut p, pr)?
+    if pr.approval != .Some(quote.clone()) {
+        fail crimson_err("stale_direction", "The film, writing model or request count changed. Review the new estimate before writing.")
+    }
+    let (plan, msg) = plan_for_preview(root, repo, p, pr.brief, pr.shot_count, pr.via == "opencode", |_| {})?
+    finish_local_preview(root, repo, move p, pr, move plan, msg, quote.source)?
+}
+
+/// Device and provider writers share a single local-only execution path.
+/// Keep any pending media directions unmade. Only local_cut renders pictures.
+priv fn finish_local_preview(root: str, repo: str, move p: Project, pr: PlanReq, move plan: Plan, msg: str, source: str) -> LocalPreviewResp
+    needs { Av, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    p.brief = pr.brief.clone()
+    check_preview_current(root, p, pr, source)?
+    prepare_local_plan(root, repo, p, mut plan, !pr.silent)?
+    apply_plan(mut p, plan)
+    // Re-read after writing and scoring. Keep the editable plan if rendering
+    // subsequently fails, so Preview film can retry without starting over.
+    check_preview_current(root, p, pr, source)?
+    let saved = save_project(root, move p)?
+    let cut = local_cut(root, repo, move saved)?
+    let timeline = compute_timeline(cut.project)
+    let direction_scope = board_scope(cut.project)
+    let note = plan.note.trim()
+    let log = "$msg\n$note\n${cut.log}".trim()
+    LocalPreviewResp { ok: cut.ok, timeline, direction_scope, log, note, master_mp4: cut.master_mp4.clone(),
+        contact_sheet: cut.contact_sheet.clone(), project: cut.project.clone() }
+}
+
+priv fn save_inspector_edit(root: str, repo: str, before: Project, move next: Project) -> ProjectEnvelope
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { CrimsonError } {
+    preflight_setup_change(repo, before, next)?
+    let _ = read_revision(root, before.id, .Some("${before.updated_at_ms}"))?
+    let saved = if next == before { move next } else { save_project(root, move next)? }
+    let tl = compute_timeline(saved)
+    ProjectEnvelope { project: move saved, timeline: move tl }
+}
+
 priv fn is_allowed_host(host_opt: Option<str>, port: u16) -> bool {
     let .Some(h_raw) = host_opt else { return false }
     let h = h_raw.trim()
@@ -266,8 +441,11 @@ priv fn body_str_of(req: http.Request) -> str {
 priv fn err_resp(err: CrimsonError) -> http.Response {
     let status: u16 = if err.code == "not_found" || err.code == "shot_not_found" {
         404u16
-    } else if "already_exists duplicate_shot_id one_video missing_audio voice_timing".split(" ").contains(err.code) {
+    } else if "already_exists duplicate_shot_id one_video missing_audio voice_timing stale_direction local_3d_required needs_setup needs_local site_in_story device_unavailable".split(" ").contains(err.code) ||
+        (err.code.starts_with("missing_") && err.code.ends_with("_key")) {
         409u16
+    } else if "device_length device_brief device_mode device_tour".split(" ").contains(err.code) {
+        400u16
     } else if err.code == "forbidden_script_path" || err.code == "forbidden_image_path" || err.code == "forbidden_bucket" {
         403u16
     } else if err.code == "story_length" || err.code == "shot_count" || err.code.starts_with("invalid_") || err.code.starts_with("bad_") || err.code.starts_with("empty_") || err.code.starts_with("unsupported_") {
@@ -297,11 +475,13 @@ priv layer StudioExchange(work_root: str, repo_root: str, port: u16): http.Excha
         b.add(http.Method.Get, "/app.js", R_APP_JS)?
         b.add(http.Method.Get, "/motion/{file}", R_MOTION)?
         b.add(http.Method.Get, "/output/{file}", R_OUTPUT)?
+        b.add(http.Method.Get, "/surfaces/{file}", R_SWATCH)?
         b.add(http.Method.Post, "/api/projects/{id}/preview", R_PREVIEW)?
         b.add(http.Method.Post, "/api/projects/{id}/motion-image", R_IMAGE)?
 
         b.add(http.Method.Post, "/api/models", R_MODELS)?
         b.add(http.Method.Get, "/api/health", R_HEALTH)?
+        b.add(http.Method.Post, "/api/plan-info", R_PLAN_INFO)?
         b.add(http.Method.Get, "/api/projects", R_PROJECTS_LIST)?
         b.add(http.Method.Post, "/api/projects", R_PROJECTS_CREATE)?
         b.add(http.Method.Get, "/api/projects/{id}", R_PROJECT_GET)?
@@ -312,10 +492,20 @@ priv layer StudioExchange(work_root: str, repo_root: str, port: u16): http.Excha
         b.add(http.Method.Put, "/api/projects/{id}/shots/{shot_id}", R_SHOT_PUT)?
         b.add(http.Method.Delete, "/api/projects/{id}/shots/{shot_id}", R_SHOT_DELETE)?
         b.add(http.Method.Post, "/api/projects/{id}/shots/{shot_id}/render", R_SHOT_RENDER)?
+        b.add(http.Method.Get, "/api/projects/{id}/shots/{shot_id}/optics", R_LENS_GET)?
+        b.add(http.Method.Get, "/api/projects/{id}/shots/{shot_id}/materials", R_MATERIALS_GET)?
+        b.add(http.Method.Post, "/api/projects/{id}/shots/{shot_id}/materials", R_MATERIALS_APPLY)?
+        b.add(http.Method.Post, "/api/projects/{id}/shots/{shot_id}/convert", R_CONVERT)?
+        b.add(http.Method.Post, "/api/projects/{id}/shots/{shot_id}/optics", R_LENS_APPLY)?
 
         b.add(http.Method.Post, "/api/projects/{id}/plan", R_PLAN)?
         b.add(http.Method.Post, "/api/projects/{id}/cinemify", R_CINEMIFY)?
+        b.add(http.Method.Post, "/api/projects/{id}/cinemify-storyboard", R_CINEMIFY_BOARD)?
+        b.add(http.Method.Post, "/api/projects/{id}/direction", R_DIRECTION)?
         b.add(http.Method.Post, "/api/projects/{id}/render-all", R_RENDER_ALL)?
+        b.add(http.Method.Post, "/api/projects/{id}/preview-film", R_LOCAL_PREVIEW)?
+        b.add(http.Method.Post, "/api/projects/{id}/make-local-preview", R_MAKE_LOCAL_PREVIEW)?
+        b.add(http.Method.Post, "/api/projects/{id}/provider-preview", R_PROVIDER_PREVIEW)?
         b.add(http.Method.Post, "/api/projects/{id}/assemble", R_ASSEMBLE)?
         b.add(http.Method.Post, "/api/projects/{id}/resolve/sync", R_RESOLVE_SYNC)?
         b.add(http.Method.Post, "/api/projects/{id}/opencode", R_OPENCODE)?
@@ -343,6 +533,7 @@ priv layer StudioExchange(work_root: str, repo_root: str, port: u16): http.Excha
             }
         }
 
+        let revision = req.header("X-Crimson-Revision")
         let rid = meta.route_id
         let resp: http.Response = if rid == R_INDEX {
             serve_file_response(std.path.join(repo_root, "web/index.html"), "text/html; charset=utf-8")
@@ -350,6 +541,11 @@ priv layer StudioExchange(work_root: str, repo_root: str, port: u16): http.Excha
             serve_file_response(std.path.join(repo_root, "web/styles.css"), "text/css; charset=utf-8")
         } else if rid == R_APP_JS {
             serve_file_response(std.path.join(repo_root, "web/app.js"), "application/javascript; charset=utf-8")
+        } else if rid == R_SWATCH {
+            let file = req.param(0) ?? ""
+            if surface_scans().any(|scan| swatch_file(scan) == file) {
+                serve_file_response(std.path.join(repo_root, "web/surfaces/$file"), "image/png")
+            } else { http.Response.error_json(404u16, "not_found", "Unknown material sample") }
         } else if rid == R_MOTION || rid == R_OUTPUT {
             let file = req.param(0) ?? ""
             let area = if rid == R_MOTION { "motion" } else { "output" }
@@ -377,7 +573,20 @@ priv layer StudioExchange(work_root: str, repo_root: str, port: u16): http.Excha
         } else if rid == R_MODELS {
             http.Response.json(200u16, model_catalog())
         } else if rid == R_HEALTH {
-            http.Response.json(200u16, run_doctor())
+            http.Response.json(200u16, studio_health(repo_root))
+        } else if rid == R_PLAN_INFO {
+            // Purely local estimate. No keys, provider, website or project access.
+            let action: Result<PlanInfo, CrimsonError> = try {
+                let pr = parse_json_or_default<PlanReq>(body_str_of(req), PlanReq {})?
+                let p = Project { id: "", name: "" }
+                plan_settings(mut p, pr, pr.brief)?
+                let free = pr.via == "device" || pr.via == "template"
+                PlanInfo { story_length: p.story_length, writer_parts: if free { 0 } else { writer_parts(p, pr.shot_count) } }
+            }
+            match action {
+                .Ok(info) => http.Response.json(200u16, info),
+                .Err(e) => err_resp(e),
+            }
         } else if rid == R_PROJECTS_LIST {
             match (try list_projects(work_root)) {
                 .Ok(list) => http.Response.json(200u16, ProjectsListBody { projects: move list }),
@@ -387,7 +596,9 @@ priv layer StudioExchange(work_root: str, repo_root: str, port: u16): http.Excha
             let txt = body_str_of(req)
             let action: Result<ProjectEnvelope, CrimsonError> = try {
                 let parsed = parse_json_or_default<CreateProjectReq>(txt, CreateProjectReq {})?
-                let p = create_project(work_root, parsed.id, parsed.name, parsed.brief, parsed.aspect, parsed.fps, parsed.brand_name, parsed.primary_color, true)?
+                let draft = project_draft(work_root, parsed.id, parsed.name, parsed.brief, parsed.aspect, parsed.fps, parsed.brand_name, parsed.primary_color, true)?
+                if parsed.device_defaults { editor_defaults(mut draft) }
+                let p = save_project(work_root, move draft)?
                 let tl = compute_timeline(p)
                 ProjectEnvelope { project: move p, timeline: move tl }
             }
@@ -400,7 +611,8 @@ priv layer StudioExchange(work_root: str, repo_root: str, port: u16): http.Excha
             match (try load_project(work_root, pid)) {
                 .Ok(p) => {
                     let tl = compute_timeline(p)
-                    http.Response.json(200u16, ProjectEnvelope { project: move p, timeline: move tl })
+                    let direction_scope = board_scope(p)
+                    http.Response.json(200u16, ProjectSnapshot { project: move p, timeline: move tl, direction_scope })
                 },
                 .Err(e) => err_resp(e),
             }
@@ -413,6 +625,19 @@ priv layer StudioExchange(work_root: str, repo_root: str, port: u16): http.Excha
                     proj.id = pid
                     let checked: Result<Project, CrimsonError> = try {
                         validate_providers(proj.provider)?
+                        if revision.is_some() {
+                            let before = read_revision(work_root, proj.id, revision)?
+                            for edited in mut proj.shots {
+                                if timeline_scene(edited) && find_shot_index(before, edited.id) is .Some(i) {
+                                    keep_source_span(before.shots[i], mut edited)
+                                }
+                            }
+                            if before.shots.map(|s| s.id.clone()) != proj.shots.map(|s| s.id.clone()) {
+                                preserve_cut_poses(before, mut proj)
+                            }
+                            activate_local(mut proj)?
+                            preflight_setup_change(repo_root, before, proj)?
+                        } else { activate_local(mut proj)? }
                         save_project(work_root, move proj)?
                     }
                     match move checked {
@@ -436,7 +661,7 @@ priv layer StudioExchange(work_root: str, repo_root: str, port: u16): http.Excha
             let txt = body_str_of(req)
             let action: Result<ProjectEnvelope, CrimsonError> = try {
                 let inp = parse_json_or_default<ShotInputReq>(txt, ShotInputReq {})?
-                let p = load_project(work_root, pid)?
+                let p = read_revision(work_root, pid, revision)?
                 let sid = if !inp.id.is_empty() {
                     if !is_safe_segment(inp.id) {
                         fail crimson_err("invalid_shot_id", "shot id contains invalid path characters: ${inp.id}")
@@ -469,8 +694,12 @@ priv layer StudioExchange(work_root: str, repo_root: str, port: u16): http.Excha
                     status: "draft",
                     cast: cast_from(p, inp.cast ?? [])?,
                     dialogue: inp.dialogue ?? "",
+                    direction: inp.direction ?? "", treatment: inp.treatment ?? "", independent: inp.independent ?? false,
+                    render_override: inp.render_override ?? "", world: inp.world ?? "", reset_world: inp.reset_world ?? false, scene: inp.scene,
                 }
+                let before = p.clone()
                 p.shots.push(move sh)
+                preflight_setup_change(repo_root, before, p)?
                 let saved = save_project(work_root, move p)?
                 let tl = compute_timeline(saved)
                 ProjectEnvelope { project: move saved, timeline: move tl }
@@ -486,11 +715,13 @@ priv layer StudioExchange(work_root: str, repo_root: str, port: u16): http.Excha
             let decoded: Result<ShotInputReq, std.json.Bad> = try { std.json.decode<ShotInputReq>(txt)? }
             match decoded {
                 .Ok(inp) => {
-                    match (try load_project(work_root, pid)) {
+                    match (try read_revision(work_root, pid, revision)) {
                         .Ok(p) => {
                             if find_shot_index(p, sid) is .Some(idx) {
                                 // Edits the stored shot, so what this form does not know about (trims, volume) survives.
                                 let updated = p.shots[idx].clone()
+                                let inputs = std.json.Value.parse(txt) ?? .Null
+                                edit_scene_inputs(mut updated, inp, inputs)
                                 if inp.dialogue is .Some(lines) { updated.dialogue = lines.clone() }
                                 // A frame that is picked by hand is not the one Crimson made.
                                 if inp.kind == "gemini_veo" && inp.image_path != updated.image_path { updated.image_key = "" }
@@ -517,7 +748,11 @@ priv layer StudioExchange(work_root: str, repo_root: str, port: u16): http.Excha
                                 if !inp.status.is_empty() { updated.status = inp.status }
                                 let put: Result<Project, CrimsonError> = try {
                                     if inp.cast is .Some(names) && names != updated.cast { updated.cast = cast_from(p, names)? }
+                                    let before = p.clone()
+                                    keep_source_span(before.shots[idx], mut updated)
                                     replace_shot_at(mut p.shots, idx, move updated)
+                                    activate_setups(mut p, sid)?
+                                    preflight_setup_change(repo_root, before, p)?
                                     save_project(work_root, move p)?
                                 }
                                 match move put {
@@ -539,15 +774,9 @@ priv layer StudioExchange(work_root: str, repo_root: str, port: u16): http.Excha
         } else if rid == R_SHOT_DELETE {
             let pid = req.param(0) ?? ""
             let sid = req.param(1) ?? ""
-            match (try load_project(work_root, pid)) {
+            match (try read_revision(work_root, pid, revision)) {
                 .Ok(p) => {
-                    let kept: Vec<Shot> = []
-                    for s in move p.shots {
-                        if s.id != sid {
-                            kept.push(move s)
-                        }
-                    }
-                    p.shots = kept
+                    if find_shot_index(p, sid).is_some() { let _ = remove_clip(mut p, sid) }
                     match (try save_project(work_root, move p)) {
                         .Ok(saved) => {
                             let tl = compute_timeline(saved)
@@ -558,17 +787,94 @@ priv layer StudioExchange(work_root: str, repo_root: str, port: u16): http.Excha
                 },
                 .Err(e) => err_resp(e),
             }
+        } else if rid == R_CONVERT {
+            let action: Result<ProjectEnvelope, CrimsonError> = try {
+                let form = parse_json_or_default<ConvertChoice>(body_str_of(req), ConvertChoice { to: "" })?
+                let before = read_revision(work_root, req.param(0) ?? "", revision)?
+                let p = save_conversion(work_root, repo_root, before, req.param(1) ?? "", form)?
+                let tl = compute_timeline(p)
+                ProjectEnvelope { project: move p, timeline: move tl }
+            }
+            match action {
+                .Ok(env) => http.Response.json(200u16, env),
+                .Err(e) => err_resp(e),
+            }
+        } else if rid == R_MATERIALS_GET {
+            let action: Result<MaterialEdit, CrimsonError> = try {
+                read_materials(read_revision(work_root, req.param(0) ?? "", revision)?, req.param(1) ?? "")?
+            }
+            match action {
+                .Ok(edit) => http.Response.json(200u16, edit),
+                .Err(e) => err_resp(e),
+            }
+        } else if rid == R_MATERIALS_APPLY {
+            let action: Result<ProjectEnvelope, CrimsonError> = try {
+                let edit = parse_json_or_default<MaterialEdit>(body_str_of(req), MaterialEdit {})?
+                if edit.id != (req.param(1) ?? "") { fail scene_error("The material edit belongs to another shot.") }
+                let before = read_revision(work_root, req.param(0) ?? "", revision)?
+                save_inspector_edit(work_root, repo_root, before, apply_materials(before, edit)?)?
+            }
+            match action {
+                .Ok(env) => http.Response.json(200u16, env),
+                .Err(e) => err_resp(e),
+            }
+        } else if rid == R_LENS_GET {
+            let action: Result<LensEdit, CrimsonError> = try {
+                read_optics(load_project(work_root, req.param(0) ?? "")?, req.param(1) ?? "")?
+            }
+            match action {
+                .Ok(edit) => http.Response.json(200u16, edit),
+                .Err(e) => err_resp(e),
+            }
+        } else if rid == R_LENS_APPLY {
+            let action: Result<ProjectEnvelope, CrimsonError> = try {
+                let edit = parse_json_or_default<LensEdit>(body_str_of(req), LensEdit {})?
+                if edit.id != (req.param(1) ?? "") { fail scene_error("The lens edit belongs to another shot.") }
+                let before = read_revision(work_root, req.param(0) ?? "", revision)?
+                save_inspector_edit(work_root, repo_root, before, apply_optics(before, edit)?)?
+            }
+            match action {
+                .Ok(env) => http.Response.json(200u16, env),
+                .Err(e) => err_resp(e),
+            }
+        } else if rid == R_CINEMIFY_BOARD {
+            let action: Result<BoardPreview, CrimsonError> = try {
+                let plan = parse_json_or_default<DirectionReq>(body_str_of(req), DirectionReq {})?
+                let p = direction_input(load_project(work_root, req.param(0) ?? "")?, plan)?
+                cinemify_board(work_root, repo_root, p, plan.shot_id, plan.instruction, plan.include_references, plan.include_frames, plan.include_manual, |_| {})?
+            }
+            match action {
+                .Ok(preview) => http.Response.json(200u16, preview),
+                .Err(e) => err_resp(e),
+            }
+        } else if rid == R_DIRECTION {
+            let action: Result<ProjectEnvelope, CrimsonError> = try {
+                let form = parse_json_or_default<DirectionReq>(body_str_of(req), DirectionReq {})?
+                let saved = save_direction(work_root, load_project(work_root, req.param(0) ?? "")?, form)?
+                let tl = compute_timeline(saved)
+                ProjectEnvelope { project: move saved, timeline: move tl }
+            }
+            match action {
+                .Ok(env) => http.Response.json(200u16, env),
+                .Err(e) => err_resp(e),
+            }
         } else if rid == R_CINEMIFY {
             let action: Result<CameraNotes, CrimsonError> = try {
                 let pr = parse_json_or_default<PlanReq>(body_str_of(req), PlanReq {})?
+                if pr.approval.is_some() || pr.via == "device" || pr.via == "template" {
+                    fail crimson_err("invalid_planner", "Cinemify my prompt requires an explicit text provider.")
+                }
                 let p = load_project(work_root, req.param(0) ?? "")?
                 // This is the draft in the dialog. Never fall back to sending
                 // the saved brief when the user has emptied the field.
                 p.brief = pr.brief
                 if !pr.aspect.is_empty() { p.format = reshape(p.format, pr.aspect) }
                 p.style = style_named(pr.style ?? p.style)
-                p.story_length = pr.story_length ?? p.story_length
+                p.story_length = suggested_length(pr.story_length ?? p.story_length, p.brief)
                 p.prefer_local_3d = pr.prefer_local_3d ?? p.prefer_local_3d
+                p.site_use = pr.site_use ?? p.site_use
+                check_site_use(p.site_use)?
+                p.creative_direction = pr.creative_direction ?? p.creative_direction
                 cinemify(work_root, p)?
             }
             match action {
@@ -580,48 +886,31 @@ priv layer StudioExchange(work_root: str, repo_root: str, port: u16): http.Excha
             let txt = body_str_of(req)
             let action: Result<PlanResp, CrimsonError> = try {
                 let pr = parse_json_or_default<PlanReq>(txt, PlanReq {})?
-                let p = load_project(work_root, pid)?
+                if pr.approval.is_some() { fail crimson_err("invalid_planner", "Writing approvals apply only to provider previews.") }
+                let p = read_revision(work_root, pid, revision)?
+                let original = direction_hash(std.json.encode(p))
                 let brief = if pr.brief.is_empty() { p.brief.clone() } else { pr.brief.clone() }
-                if pr.story_length is .Some(length) { p.story_length = length }
-                check_story_request(p.story_length, pr.shot_count)?
-                p.style = style_named(pr.style ?? p.style)
-                p.prefer_local_3d = pr.prefer_local_3d ?? p.prefer_local_3d
-                if pr.via == "opencode" {
-                    p = save_project(work_root, move p)?
-                    let size = if pr.shot_count == 0 { "" } else { "${pr.shot_count}-shot " }
-                    let dir_prompt = "Plan a ${size}storyboard for this project based on the brief: ${brief}. ${if p.style.is_empty() { "Develop a creative direction specific to this brief and carry it across the shots" } else { "Its style: ${p.style}" }}. ${story_guidance(p.story_length)}${local_direction(p)}Update project.json shots directly using crimson MCP tools or editing the project file."
-                    let oc = opencode_direct_project(work_root, repo_root, p, dir_prompt, p.provider.opencode_model)?
-                    let reloaded = load_project(work_root, pid)?
-                    if oc.ok && p.style == "calm" && reloaded.shots != p.shots {
-                        reloaded.shots = calm_shots(reloaded.shots, reloaded.format.fps)
-                        reloaded = save_project(work_root, move reloaded)?
-                    }
-                    if oc.ok && p.story_length != (StoryLength {}) && reloaded.shots != p.shots {
-                        let timed = Plan { shots: reloaded.shots.clone(), audio: reloaded.audio_clips.clone(), credits: reloaded.layers.clone() }
-                        fit_story_length(mut timed, p.story_length, reloaded.format.fps)?
-                        reloaded.story_length = p.story_length
-                        reloaded.shots = timed.shots
-                        reloaded.audio_clips = timed.audio
-                        reloaded.layers = timed.credits
-                        reloaded = save_project(work_root, move reloaded)?
-                    }
-                    let tl = compute_timeline(reloaded)
-                    PlanResp { ok: oc.ok, project: move reloaded, timeline: move tl, log: "${oc.log}\n${oc.output}" }
+                plan_settings(mut p, pr, brief)?
+                let (plan, msg) = if pr.via == "template" {
+                    let outline = story_outline(p, brief, pr.shot_count)?
+                    let message = if outline.note.is_empty() { "This is the starter storyboard." } else { outline.note.clone() }
+                    (move outline, message)
                 } else {
-                    let (plan, msg) = if pr.via == "template" {
-                        let outline = story_outline(p, brief, pr.shot_count)?
-                        let message = if outline.note.is_empty() { "This is the starter storyboard." } else { outline.note.clone() }
-                        (move outline, message)
-                    } else {
-                        plan_storyboard(work_root, repo_root, p, brief, pr.shot_count)?
+                    if !["provider", "gemini", "opencode", ""].any(|v| v == pr.via) { fail crimson_err("invalid_planner", "Choose a storyboard planner.") }
+                    if req.header("X-Crimson-Writing-Requests") is .Some(expected) && expected != "${writer_parts(p, pr.shot_count)}" {
+                        fail crimson_err("stale_direction", "The number of writing requests changed. Review the duration and shot count before planning.")
                     }
-                    p.brief = brief
-                    apply_plan(mut p, plan)
-                    let saved = save_project(work_root, move p)?
-                    let tl = compute_timeline(saved)
-                    let log = "$msg ${making_costs(saved)}".trim()
-                    PlanResp { ok: true, project: move saved, timeline: move tl, log }
+                    plan_using(work_root, repo_root, p, brief, pr.shot_count, pr.via == "opencode", |_| {})?
                 }
+                p.brief = brief
+                apply_plan(mut p, plan)
+                // A slow writer must not overwrite an edit made after this
+                // request began, including for clients without a revision tag.
+                check_plan_snapshot(work_root, p, original)?
+                let saved = save_project(work_root, move p)?
+                let tl = compute_timeline(saved)
+                let log = "$msg ${making_costs(saved)}".trim()
+                PlanResp { ok: true, project: move saved, timeline: move tl, log }
             }
             match action {
                 .Ok(body) => http.Response.json(200u16, body),
@@ -633,8 +922,41 @@ priv layer StudioExchange(work_root: str, repo_root: str, port: u16): http.Excha
             let txt = body_str_of(req)
             let action: Result<ShotRenderResult, CrimsonError> = try {
                 let opts = parse_json_or_default<RenderOptsReq>(txt, RenderOptsReq {})?
-                let p = load_project(work_root, pid)?
+                let p = read_revision(work_root, pid, revision)?
                 render_takes(work_root, repo_root, move p, sid, opts.preview)?
+            }
+            match action {
+                .Ok(r) => http.Response.json(200u16, r),
+                .Err(e) => err_resp(e),
+            }
+        } else if rid == R_PROVIDER_PREVIEW {
+            let action: Result<http.Response, CrimsonError> = try {
+                let pr = parse_json_or_default<PlanReq>(body_str_of(req), PlanReq {})?
+                let p = read_revision(work_root, req.param(0) ?? "", revision)?
+                if pr.approval.is_none() {
+                    http.Response.json(200u16, preview_quote(mut p, pr)?)
+                } else {
+                    http.Response.json(200u16, make_provider_preview(work_root, repo_root, move p, pr)?)
+                }
+            }
+            match action {
+                .Ok(reply) => move reply,
+                .Err(e) => err_resp(e),
+            }
+        } else if rid == R_MAKE_LOCAL_PREVIEW {
+            let action: Result<LocalPreviewResp, CrimsonError> = try {
+                let pr = parse_json_or_default<PlanReq>(body_str_of(req), PlanReq {})?
+                let p = read_revision(work_root, req.param(0) ?? "", revision)?
+                make_local_preview(work_root, repo_root, move p, pr)?
+            }
+            match action {
+                .Ok(r) => http.Response.json(200u16, r),
+                .Err(e) => err_resp(e),
+            }
+        } else if rid == R_LOCAL_PREVIEW {
+            let action: Result<AssembleResp, CrimsonError> = try {
+                let p = read_revision(work_root, req.param(0) ?? "", revision)?
+                local_cut(work_root, repo_root, move p)?
             }
             match action {
                 .Ok(r) => http.Response.json(200u16, r),
@@ -645,7 +967,7 @@ priv layer StudioExchange(work_root: str, repo_root: str, port: u16): http.Excha
             let txt = body_str_of(req)
             let action: Result<FullRenderResult, CrimsonError> = try {
                 let opts = parse_json_or_default<RenderOptsReq>(txt, RenderOptsReq {})?
-                let p = load_project(work_root, pid)?
+                let p = read_revision(work_root, pid, revision)?
                 render_all_and_assemble(work_root, repo_root, move p, opts.preview)?
             }
             match action {
@@ -657,14 +979,18 @@ priv layer StudioExchange(work_root: str, repo_root: str, port: u16): http.Excha
             let txt = body_str_of(req)
             let action: Result<AssembleResp, CrimsonError> = try {
                 let opts = parse_json_or_default<AssembleReq>(txt, AssembleReq {})?
-                let p = load_project(work_root, pid)?
+                let p = read_revision(work_root, pid, revision)?
                 if !opts.deliveries.is_empty() { validate_batch(opts.deliveries, p.format)? }
                 if opts.make && opts.deliveries.any(|d| !d.graphics_only) {
                     check_export_audio(p, opts.deliveries)?
                     resolve_media_lengths(mut p)
                     p = save_project(work_root, move p)?
                     let clips = shots_to_render(p, opts.preview)
+                    check_local_batch(p, clips)?
+                    preflight_scenes(repo_root, p, clips, opts.preview)?
+                    let reviewed = p.clone()
                     for sid in clips {
+                        check_order(reviewed, p, sid)?
                         let result = render_single_shot(work_root, repo_root, move p, sid, opts.preview)?
                         if !result.ok { fail crimson_err("render_failed", result.log) }
                         p = result.project
@@ -813,4 +1139,36 @@ priv fn browser_image(data: std.json.Value, assets: str) -> std.json.Value needs
     let path = std.path.join(assets, "graphic-${now_ms()}-${std.hash.xxh64(std.bytes.of_str(png), 0u64)}.png")
     if !(std.sys.Fs.exists(path) ?? false) { write_base64(png, path)? }
     try { std.json.Value.parse("{\"path\":${std.json.encode(path)}}")? } catch { std.json.Bad { .. } => fail crimson_err("bad_image", "Could not add the image.") }
+}
+
+/// Preserve settings that older editors do not know. Explicitly changing a
+/// scene or its method retires any previous fallback and diagnostic.
+priv fn edit_scene_inputs(mut shot: Shot, input: ShotInputReq, fields: std.json.Value) {
+    let changed = shot.kind != input.kind || shot.template != input.template
+    if changed {
+        shot.scene = .Null
+        shot.world = ""
+        shot.reset_world = false
+        shot.world_pose = .None
+        shot.scene_take = ""
+        shot.scene_span_ms = 0
+        shot.bloodshot = .None
+    }
+    if input.direction is .Some(v) { shot.direction = v.clone() }
+    if input.treatment is .Some(v) { shot.treatment = v.clone() }
+    if input.independent is .Some(v) { shot.independent = v }
+    if input.render_override is .Some(v) { shot.render_override = v.clone() }
+    if input.world is .Some(v) {
+        if shot.world != v { shot.world_pose = .None }
+        shot.world = v.clone()
+    }
+    if input.reset_world is .Some(v) { shot.reset_world = v }
+    if shot.reset_world || input.rejoin_world { shot.world_pose = .None }
+    if changed || (fields.get_view("scene").is_some() && input.scene != shot.scene) || (fields.get_view("bloodshot").is_some() && input.bloodshot != shot.bloodshot) {
+        shot.local_issue = ""
+        shot.standby = .None
+        shot.standby_key = ""
+    }
+    if fields.get_view("scene").is_some() { shot.scene = input.scene.clone() }
+    if fields.get_view("bloodshot").is_some() { shot.bloodshot = input.bloodshot.clone() }
 }

@@ -1,5 +1,14 @@
 # Crimson roadmap
 
+## 1.2.0 · Cinemify Storyboard and local films
+
+- **Direction.** Describe the whole film once. Review the creative bible and each proposed change before applying it. Exclude an individual shot or keep its original method.
+- **Local 3D.** Choose a local plan, review motion with a draft soundtrack, and refine the shots you want to change. A shot that needs a paid generator waits for your decision. You can still choose AI video.
+- **Continuity.** Reuse one set, imported models, surface maps and light across camera angles. Keep earlier takes when trying another treatment.
+- **On this Mac.** Compatible Apple silicon Macs with Apple Intelligence ready can also plan a local film on the device. Other writing options use the selected provider.
+
+See [how to direct a whole film](storyboard-direction.md), [Mac requirements](mac-director.md) and [render tests and limitations](local-render-validation.md).
+
 ## 1.1.2 · Storyboard controls
 
 - **Cinemify my prompt** suggests a way to photograph your idea and explains one choice. Edit, accept or discard the suggestion before planning. Your original words stay in the brief.
@@ -17,7 +26,7 @@ See [how to write a shot](cinematography.md) for examples.
 
 See [editing](editing.md), [worlds](worlds.md) and [export](exports.md) for the controls.
 
-## 1.2.0 · Proposed features
+## Further proposals
 
 The goal is to turn a long recording into several editable shorts, keep the original cut intact and give each edit its own look.
 

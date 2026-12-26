@@ -264,12 +264,12 @@ pub fn ffmpeg_animate_image(
 }
 
 /// The picture a clip ends on.
-pub fn ffmpeg_last_picture(s: Shot, fps: u64, out_png: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
-    // Half a frame before the cut, so that rounding never takes the picture after it.
-    let end = (ms_to_nearest_frame(s.trim_in_ms + s.duration_ms, fps) * 2 - 1) * 500 / fps
-    if s.source_ms > 0 { end = std.num.min(end, s.source_ms) }
-    // Every picture goes over the one before. The last one stays.
-    run_ffmpeg(["-ss", secs(end - std.num.min(end, 500)), "-to", secs(end), "-i", s.video_path.clone(), "-an", "-pix_fmt", "rgb24", "-update", "1"], out_png, 60, true)?
+pub fn ffmpeg_last_picture(p: Project, s: Shot, out_png: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    let fps = if p.format.fps == 0 || p.format.fps > 240 { 30u64 } else { p.format.fps }
+    let .Some(media) = probe_media(s.video_path) else { fail crimson_err("missing_frame", "Restore the previous clip before using Flow.") }
+    let cut = presented_source_ms(p, s, edit_frame_count(s, fps) - 1)
+    let seek = review_seek(media, cut)
+    run_ffmpeg(["-ss", secs(seek), "-i", s.video_path.clone(), "-an", "-frames:v", "1", "-pix_fmt", "rgb24"], out_png, 60, true)?
 }
 
 /// One picture of a clip as it is, to make another clip from.
@@ -334,6 +334,7 @@ priv struct ProbeDisposition { pub attached_pic: u64 = 0 }
 
 @derive(std.Json)
 priv struct ProbeStream {
+    pub avg_frame_rate: str = "",
     pub codec_type: str = "",
     pub codec_name: str = "",
     pub duration: str = "",
@@ -354,6 +355,8 @@ priv struct ProbeReport {
 
 @derive(std.Eq, std.Show)
 pub struct MediaInfo {
+    /// FFprobe's rational frame rate, used for frame-accurate take review.
+    pub avg_frame_rate: str = "",
     /// 0 for a still image.
     pub ms: u64 = 0,
     pub video: bool = false,
@@ -377,6 +380,7 @@ priv fn read_probe(json: str) -> Option<MediaInfo> {
         if s.codec_type == "video" && s.disposition.attached_pic == 0 && !info.video {
             info.video = true
             info.codec = s.codec_name.clone()
+            info.avg_frame_rate = s.avg_frame_rate.clone()
             info.tagged = !s.color_space.is_empty() && s.color_space != "unknown"
             info.hev1 = s.codec_tag_string == "hev1"
             info.srgb = s.color_transfer == "iec61966-2-1" && s.codec_name == "h264"
@@ -397,7 +401,7 @@ pub fn probe_media(path: str) -> Option<MediaInfo> needs { std.sys.Env, std.sys.
     let out = try {
         run_cmd(ffprobe, [
             "-v", "error", "-of", "json",
-            "-show_entries", "stream=codec_type,codec_name,codec_tag_string,duration,color_space,color_transfer:stream_disposition=attached_pic:format=duration",
+            "-show_entries", "stream=codec_type,codec_name,codec_tag_string,duration,color_space,color_transfer,avg_frame_rate:stream_disposition=attached_pic:format=duration",
             path.clone(),
         ], "", 20)?
     } catch {
@@ -487,7 +491,7 @@ pub fn audio_envelope(p: Project, ix: u64, total_ms: u64) -> Vec<GainPoint> {
 
     let at: Vec<u64> = [start, start + fade_in, end - fade_out, end]
     let voices: Vec<(u64, u64)> = []
-    if music {
+    if music && c.auto_duck {
         for v in p.audio_clips {
             if v.track == "voice" && !p.muted.contains("voice") && !v.path.is_empty() && v.volume > 0 && v.duration_ms > 0 {
                 voices.push((v.start_ms, v.start_ms + v.duration_ms))
@@ -624,6 +628,13 @@ pub fn export_media(
     aspect_override: str,
     live: bool,
 ) -> (Exports, str) needs { Av, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    write_delivery(root, repo_root, p, aspect_override, live, false)?
+}
+
+// A draft played in the editor must never replace any file from Export, even
+// an intentionally delivered low-resolution cut with matching quality settings.
+priv fn write_delivery(root: str, repo_root: str, p: Project, aspect_override: str, live: bool, preview: bool)
+    -> (Exports, str) needs { Av, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
     if p.shots.is_empty() { fail crimson_err("no_shots", "Add at least one clip before exporting.") }
     if !aspect_override.is_empty() && !"4K 4k 16:9 9:16 1:1 4:5 3:2 21:9".split(" ").contains(aspect_override) {
         fail crimson_err("bad_aspect", "Choose a supported shape, or specify a width and height.")
@@ -649,7 +660,7 @@ pub fn export_media(
     let renders = project_subdir(root, p.id, "renders")?
     let dir = project_subdir(root, p.id, "exports")?
     let stamp = "${std.sys.Process.pid()}-${now_ms()}"
-    let suffix = output_name(d, cut.format)?
+    let suffix = if preview { "local-preview" } else { output_name(d, cut.format)? }
     let file = "${p.id}-$suffix"
     let png = d.codec == "png"
     let ext = if d.codec.starts_with("prores") { "mov" } else { "mp4" }
@@ -690,7 +701,7 @@ pub fn export_media(
         } else if use_original {
             path = s.image_path.clone()
         } else if redraw && generated && !path.is_empty() && d.quality != "draft" {
-            let (rendered, _) = render_shot_media(root, repo_root, target, s, false, |_| {})?
+            let (rendered, _) = render_shot_media(root, repo_root, target, s, ShotRequest {}, |_| {}, |_, _, _| {})?
             path = rendered.video_path.clone()
             if path != s.video_path && path.starts_with("$renders/") { made.push(path.clone()) }
         } else if (photo && redraw) || path.is_empty() || !(std.sys.Fs.exists(path) ?? false) {
@@ -700,6 +711,8 @@ pub fn export_media(
                 let _ = ffmpeg_animate_image(repo_root, target, s, s.image_path, path)?
             } else if s.kind == "media" {
                 fail crimson_err("missing_media", "The original footage for ${s.name} is missing.")
+            } else if preview {
+                fail crimson_err("missing_media", "‘${s.name}’ has no playable clip. Build or convert it before previewing the film.")
             } else {
                 let _ = ffmpeg_render_title_card(repo_root, target, s, path)?
                 log.push_str("${s.name}: used a title card because the clip was not made.\n")
@@ -833,6 +846,20 @@ test "muted, trimmed out, unmade and off-timeline sounds do not block export" {
         p.audio_clips[4].start_ms = 999
         assert (try check_export_audio(p, [])) is .Err(e) && e.message.contains("late.wav")
     }
+}
+
+test "an imported mix keeps its levels through narration and still follows fades" {
+    let old = std.json.decode<AudioClip>(r#"{"id":"music","path":"/stem.wav","duration_ms":30000,"volume":75}"#)?
+    assert old.auto_duck
+    let p = Project { id: "p", name: "Sound", audio_clips: [
+        AudioClip { auto_duck: false, ..old.clone() },
+        AudioClip { id: "v", track: "voice", path: "/speak.wav", duration_ms: 30000 },
+    ] }
+    let saved = std.json.decode<Project>(std.json.encode(p))?
+    let mix = audio_envelope(saved, 0, 30000)
+    assert !saved.audio_clips[0].auto_duck && mix.len() == 4
+    assert mix[0].gain == 0.0 && mix[1].gain == 0.75 && mix[2].gain == 0.75 && mix[3].gain == 0.0
+    assert audio_render_key(old) == audio_render_key(saved.audio_clips[0])
 }
 
 test "music fades out with the video and ducks under a voice" {

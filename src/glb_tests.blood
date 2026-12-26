@@ -1,0 +1,233 @@
+namespace dxd_crimson
+
+// One textured triangle, two linked mesh nodes under one transform.
+// Positions and UVs are interleaved. The final binary byte pads the PNG.
+priv const GLB_TEST_DOC: str = r#"{
+    "asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],
+    "nodes":[{"children":[1,2]},{"mesh":0},{"mesh":0,"translation":[4,1,-3]}],
+    "buffers":[{"byteLength":143}],
+    "bufferViews":[
+        {"buffer":0,"byteLength":60,"byteStride":20,"target":34962},
+        {"buffer":0,"byteLength":6,"byteOffset":60,"target":34963},
+        {"buffer":0,"byteLength":75,"byteOffset":68}
+    ],
+    "accessors":[
+        {"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},
+        {"bufferView":0,"byteOffset":12,"componentType":5126,"count":3,"type":"VEC2"},
+        {"bufferView":1,"componentType":5123,"count":3,"type":"SCALAR"}
+    ],
+    "images":[{"bufferView":2,"mimeType":"image/png"}],
+    "textures":[{"source":0,"sampler":0}],"samplers":[{"wrapS":10497}],
+    "materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0},"roughnessFactor":0.75},
+        "extensions":{"KHR_materials_clearcoat":{"clearcoatFactor":0.6}}}],
+    "extensionsUsed":["KHR_materials_clearcoat"],
+    "meshes":[{"primitives":[{"attributes":{"POSITION":0,"TEXCOORD_0":1},"indices":2,"material":0}]}]
+}"#
+
+priv fn glb_test_file(json: str) -> Vec<u8> {
+    let file = std.bytes.Bytes.new()
+    let padding = (4 - json.len() % 4) % 4
+    let n = (json.len() + padding).to_u32()
+    for word in [0x46546c67u32, 2, 28 + n + 144, n, 0x4e4f534a] { file.push_u32_le(word) }
+    file.push_str(json)
+    for _ in 0..padding { file.push_byte(32) }
+    file.push_u32_le(144)
+    file.push_u32_le(0x004e4942)
+    let one = 0x3f800000u32
+    for word in [0u32,0,0,0,0, one,0,0,one,0, 0,one,0,0,one] { file.push_u32_le(word) }
+    for index in [0u16,1,2,0] { file.push_u16_le(index) }
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAADCAIAAAA2iEnWAAAAEklEQVR4nGPQClnx//9/BhQKAHiiDGotZKyJAAAAAElFTkSuQmCC"
+    file.push_bytes(std.enc.base64_decode_vec(std.bytes.of_str(png), std.enc.Base64.Standard) ?? [])
+    file.push_byte(0)
+    file.into_vec()
+}
+
+priv fn glb_reject(old: str, new: str) -> bool {
+    let doc = GLB_TEST_DOC.replace(old, new)
+    if doc == GLB_TEST_DOC { return false }
+    if (try model_facts(glb_test_file(doc))) is .Err(e) { return e.code == "bad_model" && !e.message.is_empty() }
+    false
+}
+
+test "GLB counts linked instances and packs each map once" {
+    let facts = ModelFacts { meshes: 2, triangles: 2, pixels: 6 }
+    assert model_facts(glb_test_file(GLB_TEST_DOC))? == facts
+    let plain = GLB_TEST_DOC.replace(r#""indices":2,"#, "")
+    assert model_facts(glb_test_file(plain))? == facts
+    let asset = plain.replace(r#""version":"2.0""#, r#""version":"2.0","extras":{"calibration":[0.9,0.6]}"#)
+    assert model_facts(glb_test_file(asset))? == facts
+}
+
+test "GLB rejects incomplete binary chunks and checks actual vertex and index data" {
+    let bytes = glb_test_file(GLB_TEST_DOC)
+    let binary = bytes.len() - 144
+    for length in 0..bytes.len() { assert (try model_facts(bytes[..length])).is_err() }
+    for offset in [0u64, 4, 8, 12, 16, binary - 8, binary - 4, binary + 68, bytes.len() - 1] {
+        let changed = bytes.clone()
+        changed[offset] = 255
+        assert (try model_facts(changed)).is_err()
+    }
+    let changed = bytes.clone()
+    changed[binary + 64] = 3
+    assert (try model_facts(changed)).is_err()
+    for offset in [8u64, 16, 36] {
+        let altered = bytes.clone()
+        altered[binary + offset + 3] = 127
+        altered[binary + offset + 2] = 192
+        assert (try model_facts(altered)).is_err()
+    }
+    for (old, new) in [
+        (r#""byteLength":143"#, r#""byteLength":141"#), (r#""byteOffset":60"#, r#""byteOffset":61"#),
+        (r#""byteLength":60"#, r#""byteLength":58"#), (r#""byteStride":20"#, r#""byteStride":8"#),
+        (r#""count":3"#, r#""count":0"#), (r#""count":3"#, r#""count":18446744073709551615"#),
+        (r#""POSITION":0"#, r#""POSITION":1"#), (r#""indices":2"#, r#""indices":3"#),
+        (r#""buffer":0"#, r#""buffer":1"#), (r#""bufferView":1"#, r#""bufferView":9"#),
+        (r#""byteOffset":12"#, r#""byteOffset":12,"count":123"#),
+    ] { assert glb_reject(old, new) }
+}
+
+test "GLB accepts only static self-contained models, including unreferenced metadata" {
+    for insert in [
+        r#""uri":"file.png""#, r#""extras":{"uri":"missing.jpg"}"#, r#""extras":{"path":"external.bin"}"#,
+        r#""extras":{"u\u0072i":"missing.jpg"}"#, r#""extras":{"model":"data:application/octet-stream,index"}"#,
+        r#""extensions":{"KHR_lights_punctual":{}}"#, r#""animations":[{}]"#, r#""cameras":[{}]"#,
+        r#""extras":{"reference":"../other.glb"}"#, r#""extras":{"links":["https://example.invalid/model"]}"#,
+        r#""skins":[{}]"#, r#""scene":0"#, r#""extensionsRequired":["KHR_draco_mesh_compression"]"#,
+    ] { assert glb_reject(r#""scene":0"#, "$insert,\"scene\":0") }
+    for (old, new) in [
+        (r#""byteLength":143"#, r#""byteLength":143,"uri":"external.bin""#),
+        (r#""mesh":0"#, r#""mesh":9"#), (r#""indices":2"#, r#""indices":2,"mode":1"#),
+        (r#""nodes":[0]"#, r#""nodes":[1]"#), ("[1,2]", "[1,1]"), ("[1,2]", "[0,1]"),
+        (r#""translation":[4,1,-3]"#, r#""rotation":[0,0,0,0]"#),
+        ("[4,1,-3]", "[1e99,0,0]"), ("[4,1,-3]", "[4,1]"),
+        (r#""indices":2"#, r#""indices":2,"targets":[{}]"#),
+    ] { assert glb_reject(old, new) }
+}
+
+test "GLB validates texture bindings and material extensions" {
+    for (old, new) in [
+        ("image/png", "image/jpeg"), (r#""sampler":0"#, r#""sampler":1"#), (r#""source":0"#, r#""source":1"#),
+        (r#""index":0"#, r#""index":2"#), (r#""index":0"#, r#""index":0,"texCoord":1"#), ("TEXCOORD_0", "TEXCOORD_1"),
+        ("clearcoatFactor", "otherFactor"), ("KHR_materials_clearcoat", "KHR_unknown"), ("0.75", "1.50"),
+        (r#""material":0"#, r#""material":1"#), ("10497", "999"),
+    ] { assert glb_reject(old, new) }
+}
+
+test "GLB accepts untextured models and checks optional transformed UV sets" {
+    let solid = GLB_TEST_DOC.replace(r#","TEXCOORD_0":1"#, "").replace(r#","material":0"#, "")
+    assert model_facts(glb_test_file(solid))?.triangles == 2
+    let transformed = GLB_TEST_DOC.replace(r#""index":0"#,
+        r#""index":0,"extensions":{"KHR_texture_transform":{"rotation":0.5,"offset":[0.25,0.4],"texCoord":0}}"#)
+        .replace(r#""extensionsUsed":["#, r#""extensionsUsed":["KHR_texture_transform","#)
+    assert model_facts(glb_test_file(transformed))?.pixels == 6
+    let wrong = transformed.replace(r#""texCoord":0"#, r#""texCoord":2"#)
+    assert (try model_facts(glb_test_file(wrong))).is_err()
+}
+
+test "GLB instance and triangle budgets apply to the expanded scene" {
+    let draw = r#"{"attributes":{"POSITION":0,"TEXCOORD_0":1},"indices":2,"material":0}"#
+    let parts = std.bytes.Bytes.new()
+    for i in 0..128u64 {
+        if i > 0 { parts.push_byte(',') }
+        parts.push_str(draw)
+    }
+    // Sharing one stream across several draws is legal. The same mesh
+    // placed repeatedly must still count all of its triangles.
+    let doc = GLB_TEST_DOC.replace(draw, parts.to_str()?)
+    assert model_facts(glb_test_file(doc))?.triangles == 256
+    let small = r#"{"scenes":[{"nodes":[0,1]}],"nodes":[{"mesh":0},{"mesh":0}]}"#
+    let once = std.json.Value.parse(small)?
+    assert glb_nodes(once, [150_000u64], 0)?.triangles == 300_000
+    assert (try glb_nodes(once, [150_001u64], 0)).is_err()
+}
+
+test "GLB slots use source indices of placed primitives, independent of draw order and repeated names" {
+    let draw = r#"{"attributes":{"POSITION":0,"TEXCOORD_0":1},"indices":2,"material":0}"#
+    let parts: Vec<str> = []
+    for slot in [5u64, 3, 1, 4, 2, 5] { parts.push(draw.replace(r#""material":0"#, "\"material\":$slot")) }
+    let doc = GLB_TEST_DOC.replace(draw, std.text.join(parts, ","))
+        .replace(r#""mesh":0"#, r#""mesh":1"#)
+        .replace(r#""meshes":["#, "\"meshes\":[{\"primitives\":[$draw]},")
+        .replace(r#""materials":[{"#, r#""materials":[{"name":"Unused"},{"name":"Chrome"},{"name":"Chrome"},
+            {"name":"../Private/glass.png"},{},{"name":" Tile.001 ","#)
+    let (facts, slots) = glb_details(glb_test_file(doc))?
+    assert facts.meshes == 2 && facts.triangles == 12 && facts.pixels == 6
+    let wanted: Vec<PropSlot> = [
+        PropSlot { slot: 1, name: "Chrome" }, PropSlot { slot: 2, name: "Chrome" },
+        PropSlot { slot: 3, name: "Material 4" }, PropSlot { slot: 4, name: "Material 5" },
+        PropSlot { slot: 5, name: "Tile.001" },
+    ]
+    assert slots == wanted && valid_prop_slots(slots)
+    let plain = GLB_TEST_DOC.replace(r#","material":0"#, "")
+    let (_, none) = glb_details(glb_test_file(plain))?
+    assert none.is_empty()
+}
+
+test "GLB manifest slots must be bounded, ordered and safe for local display" {
+    let prop = test_prop("board", "a")
+    assert !std.json.encode(prop).contains("slots")
+    let first = PropSlot { slot: 0, name: "Glass" }
+    let last = PropSlot { slot: 255, name: "Chrome" }
+    assert valid_prop_slots([first.clone(), last.clone()])
+    assert !valid_prop_slots([first.clone(), first.clone()])
+    assert !valid_prop_slots([last.clone(), first.clone()])
+    assert !valid_prop_slots([PropSlot { slot: 256, name: "Chrome" }])
+    for name in ["", "  ", "../file", "C:\\secret", "file:name", "https://invalid", "secret.glb", "my.3ds", "x\ny", "!", "a".repeat(65)] {
+        assert !glb_slot_label(name)
+    }
+    prop.slots = [PropSlot { slot: 1, name: "/secret" }]
+    assert (try check_props(Project { id: "p", name: "Ad", props: [prop] })).is_err()
+}
+
+test "GLB marker changes only top-level material names, including escaped keys and unnamed entries" {
+    let doc = r#" {"name":"Scene","mat\u0065rials":[{"na\u006de" : "First", "extras":{"name":"Keep"}},{ },{"extras":{"n":1.000e-8}}],"extras":{"materials":[{}]}}"#
+    let expected = r#"{"name":"Scene","mat\u0065rials":[{"na\u006de" : "slot-0", "extras":{"name":"Keep"}},{ "name":"slot-1"},{"extras":{"n":1.000e-8},"name":"slot-2"}],"extras":{"materials":[{}]}}"#
+    let json = glb_marked_json(std.bytes.of_str(doc), "slot-")?
+    assert json.len() % 4 == 0 && json.to_str()?.trim() == expected
+}
+
+test "GLB targeted edits stage one temporary file for all aliases without touching source bytes" {
+    provide { std.sys.Host } {
+        let scratch = std.r#test.TempDir.with_prefix("crimson-slots-")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let home = real_path(scratch.path())
+        let p = save_project(home, Project { id: "ad", name: "Ad" })?
+        let doc = GLB_TEST_DOC.replace(r#""materials":[{"#, r#""materials":[{"name":"Paint","#)
+            .replace(r#""clearcoatFactor":0.6}}}]"#, r#""clearcoatFactor":0.6}}},{"name":"Paint"},{}]"#)
+        let raw = glb_test_file(doc)
+        std.sys.Fs.write("$home/source.glb", raw)?
+        std.sys.Fs.write("$home/other.glb", glb_test_file(GLB_TEST_DOC))?
+        let assets = import_props(home, p, ["$home/source.glb", "$home/other.glb"], "")?
+        p.props = [assets[0].clone(), PropAsset { id: "alias", ..assets[0].clone() }, assets[1].clone()]
+        let scene = std.json.Value.parse(r#"{"materials":[{"id":"steel"}],"objects":[
+            {"type":"model","asset":"alias"},{"type":"model","asset":"other","material":"steel"},
+            {"type":"model","asset":"source","finishes":[{"slot":0,"material":"steel"}]}]}"#)?
+        let files = prop_files(home, p, scene)?
+        let plain = std.json.Value.parse(r#"{"objects":[{"type":"model","asset":"alias","material":"steel"},{"type":"model","asset":"source","finishes":[]}]}"#)?
+        assert stage_model_finishes(plain, files, "$home/not-created")? == files
+        let dir = "$home/stage"
+        std.sys.Fs.make_dir_all(dir)?
+        let result = stage_model_finishes(scene, files, dir)?
+        assert std.sys.Fs.list(dir)?.len() == 1
+        assert scene_field(result, "other") == scene_field(files, "other")
+        let source = json_text(scene_field(files, "source"), "path")
+        let info = scene_field(result, "source")
+        let path = json_text(info, "path")
+        let prefix = json_text(info, "slotPrefix")
+        assert info == scene_field(result, "alias") && prefix.starts_with("cr-slot-") && prefix.ends_with("-")
+        assert path.starts_with("$dir/") && source != path && std.sys.Fs.read(source)? == raw
+        let staged = std.sys.Fs.read(path)?
+        let offset = glb_binary_offset(staged)?
+        assert std.bytes.eq(raw[glb_binary_offset(raw)?..], staged[offset..])
+        assert model_facts(staged)? == model_facts(raw)?
+        let json = std.text.from_utf8_slice(staged[20..offset])?
+        let marked = std.json.Value.parse(json)?
+        let materials = glb_list(marked, "materials", 256)?
+        assert materials.len() == 3
+        for i in 0..materials.len() { assert json_text(materials[i], "name") == "$prefix$i" }
+        assert stage_model_finishes(scene, files, dir)? == result
+        std.sys.Fs.write(source, glb_test_file(doc.replace("Paint", "Grain")))?
+        assert (try stage_model_finishes(scene, files, dir)).is_err()
+        assert std.sys.Fs.read(path)? == staged
+    }
+}

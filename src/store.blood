@@ -184,6 +184,11 @@ pub fn validate_project(p: Project, expected_id: str) fails { CrimsonError } {
     if p.format.width > 0 && p.format.height > 0 {
         let _ = canvas_format(p.format.width, p.format.height, p.format.fps)?
     }
+    check_direction_data(p)?
+    check_surfaces(p)?
+    check_props(p)?
+    check_panoramas(p)?
+    check_site_use(p.site_use)?
     for layer in p.layers {
         if !(layer is .Object { .. }) { fail crimson_err("bad_layer", "Each layer must be an object.") }
     }
@@ -371,9 +376,20 @@ priv fn relocate_shot(p: Project, was: Shot, dirs: MediaRoots) -> Shot fails { C
     s.script_path = relocate_file(was.script_path, dirs)?
     s.after = relocate_file(was.after, dirs)?
     s.motion = relocate_layer(was.motion.clone(), dirs, 0)?
-    if !was.render_key.is_empty() && was.render_key.replace("-draft", "") == shot_render_key(p, was) {
-        let key = shot_render_key(p, s)
-        s.render_key = if shot_is_draft(was) { "$key-draft" } else { key }
+    // A directed take's own movie and a generated .blend are outputs. Opening
+    // a package expands those paths on every take. Replaying the set twice
+    // per take would be quadratic, even when every input stayed the same.
+    // All paths above still pass through the normal relocation checks.
+    if is_directed(was) && was.image_path == s.image_path && was.script_path == s.script_path &&
+        was.after == s.after && was.motion == s.motion && was.video_path.is_empty() == s.video_path.is_empty() &&
+        (was.blend_path == s.blend_path || (output_blend(was.blend_path) && output_blend(s.blend_path))) {
+        return move s
+    }
+    if !was.render_key.is_empty() {
+        let picture = shot_render_key(p, was)
+        if matches_media(p, was, picture, was) {
+            s.render_key = "${shot_render_key(p, s)}${was.render_key[picture.len()..was.render_key.len()]}"
+        }
     }
     s
 }
@@ -399,7 +415,14 @@ priv fn relocate_files(mut p: Project, dirs: MediaRoots) fails { CrimsonError } 
             moved.id = t.id.clone()
             takes.push(move moved)
         }
+        let options: Vec<Shot> = []
+        for saved in p.shots[i].alternatives {
+            let own = saved.clone()
+            change_shot_id(mut own, p.shots[i].id)
+            options.push(relocate_shot(p, own, dirs)?)
+        }
         let shot = relocate_shot(p, p.shots[i], dirs)?
+        shot.alternatives = options
         shot.takes = takes
         replace_shot_at(mut p.shots, i, move shot)
     }
@@ -440,11 +463,18 @@ pub fn duplicate_document(root: str, id: str, dest: str, name: str) -> Project n
     // The first timeline first: the file is not a project without it.
     let rest = timelines(root, id).map(|t| t.id.clone())
     let copied = copy_media(move original, source, dest, id, name, "")?
+    let verified = Set.new<str>()
+    check_surface_copy(dest, copied, mut verified)?
+    check_prop_copy(dest, copied, mut verified)?
+    check_panorama_copy(dest, copied, mut verified)?
     let there = project_dir(dest, id)?
     let media = load_media(root, id).map(|m| MediaItem { path: if m.path.starts_with("$source/") && !m.path.starts_with("$source/exports/") { "$there${m.path[source.len()..m.path.len()]}" } else { m.path.clone() }, ..m.clone() })
     for other in rest {
         if other == id { continue }
         let t = load_project(root, other)?
+        check_surface_copy(dest, t, mut verified)?
+        check_prop_copy(dest, t, mut verified)?
+        check_panorama_copy(dest, t, mut verified)?
         t.exports = Exports {}
         relocate_project(mut t, source, there)?
         t.name = name.clone()
@@ -470,6 +500,10 @@ pub fn free_id(root: str, name: str) -> str needs { std.sys.Fs } {
 pub fn copy_project(root: str, id: str, to: str, aspect: str) -> Project needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
     let from = load_project(root, id)?
     one_video(to)?
+    let verified = Set.new<str>()
+    check_surface_copy(root, from, mut verified)?
+    check_prop_copy(root, from, mut verified)?
+    check_panorama_copy(root, from, mut verified)?
     let name = "${from.name} copy"
     let new_id = free_id(to, name)
     copy_media(move from, project_dir(root, id)?, to, new_id, name, aspect)?
@@ -555,7 +589,22 @@ pub fn list_projects(root: str) -> Vec<ProjectSummary> needs { std.sys.Fs } fail
     out
 }
 
+// Keep existing API and CLI creation defaults for scripts and imports.
 pub fn create_project(
+    root: str, requested_id: str, name: str, brief: str, aspect: str,
+    fps: u64, brand_name: str, primary_color: str, with_starter_shots: bool,
+) -> Project needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    let p = project_draft(root, requested_id, name, brief, aspect, fps, brand_name, primary_color, with_starter_shots)?
+    save_project(root, move p)?
+}
+
+/// Only the two interactive editors opt into this on a brand-new document.
+priv fn editor_defaults(mut p: Project) needs { std.sys.Process } {
+    p.render_3d.review = 2
+    p.prefer_local_3d = std.os.target() is .MacOs && std.os.host_arch_raw() is .Some(.Aarch64)
+}
+
+priv fn project_draft(
     root: str,
     requested_id: str,
     name: str,
@@ -585,7 +634,7 @@ pub fn create_project(
         format: format_for_aspect(aspect, fps),
     }
     if with_starter_shots { p.shots = default_starter_shots(p, brief) }
-    save_project(root, move p)?
+    move p
 }
 
 pub fn next_shot_id(p: Project) -> str {
@@ -646,7 +695,8 @@ test "store crud and safety" {
         let p = create_project(root, "", "Launch Reel", "Fast DXD promo", "16:9", 30, "DXD", "#ff2e4c", true)?
         assert p.id == "launch-reel"
         assert p.shots.len() == 3 && p.shots[1].kind == "title_card"
-        assert default_starter_shots(p, "A launch video for example.com, please.")[1].prompt == "https://example.com"
+        assert default_starter_shots(p, "A launch video for example.com, please.")[1].kind == "title_card"
+        assert default_starter_shots(p, "Show my portfolio at example.com, please.")[1].prompt == "https://example.com"
 
         let loaded = load_project(root, "launch-reel")?
         assert loaded.name == "Launch Reel"

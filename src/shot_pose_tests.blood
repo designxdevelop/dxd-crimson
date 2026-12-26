@@ -1,0 +1,267 @@
+namespace dxd_crimson
+
+priv fn pose_take() -> Shot {
+    Shot { id: "a", name: "Lift", kind: "baku_3d", world: "set", duration_ms: 520, scene_span_ms: 1000 }
+}
+
+priv fn pose_board() -> Project { Project { id: "film", name: "Film", format: Format { fps: 25 } } }
+
+priv fn pose_member(v: std.json.Value, group: str) -> std.json.Value {
+    if scene_field(v, group) is .List { items } && items.len() > 0 { return items[0].clone() }
+    .Null
+}
+
+test "cut pose samples the last included picture of a tail trim on the original clock" {
+    let p = pose_board()
+    let s = pose_take()
+    let scene = std.json.Value.parse(r#"{"version":1,"camera":{"lens":50,"ease":"linear","keys":[{"t":1,"lens":74}]}}"#)?
+    // Frame 13 of 25 is halfway through the keyed move.
+    assert pose_time(p, s) == 0.5
+    s.trim_in_ms = 240
+    s.duration_ms = 280
+    let pose = cut_pose(p, s, scene.clone())?
+    assert scene_field(scene_field(pose, "camera"), "lens").as_f64() == .Some(62.0)
+    assert !pose.encode().contains("keys")
+    for quality in ["draft", "preview", "final", "auto"] {
+        p.render_3d.quality = quality.clone()
+        assert cut_pose(p, s, scene.clone())? == pose
+    }
+    s.duration_ms = 760
+    assert cut_pose(p, s, scene.clone())? == end_scene(scene.clone())?
+    s.scene_span_ms = 0
+    assert cut_pose(p, s, scene.clone())? == end_scene(scene.clone())?
+    s.trim_in_ms = 0
+    s.scene_span_ms = 1000
+    s.duration_ms = 40
+    assert pose_time(p, s) == 0.0
+}
+
+test "cut pose handles sparse local transforms, implicit starts, named materials and linear light" {
+    let p = pose_board()
+    let s = pose_take()
+    let view = std.json.Value.parse(r##"{
+        "objects":[{"id":"cup","type":"cylinder","parent":"cart","ease":"linear","keys":[
+            {"t":0.25,"rotation":[20,30,40]},{"t":0.75,"position":[3,6,9]},{"t":1,"scale":[3,5,7],"bend":60}
+        ]},{"id":"cart","type":"group","position":[4,0,0]}],
+        "materials":[{"id":"lacquer","type":"unlit","keys":[{"t":1,"color":"#ffffff","strength":5}]}],
+        "lights":[{"id":"sun","color":"#000000","power":4,"keys":[{"t":1,"color":"#ffffff","power":10}]}],
+        "camera":{"position":[0,-3,4],"target":[0,0,0],"aperture":4,"keys":[
+            {"t":0,"position":[0,-6,8],"roll":12},{"t":1,"focus":20,"lens":100,"aperture":8,"roll":90}
+        ]},"environment":{"time":7}
+    }"##)?
+    let sampled = cut_pose(p, s, view.clone())?
+    let item = pose_member(sampled, "objects")
+    assert json_text(item, "parent") == "cart"
+    assert scene_text(scene_field(item, "position")) == "[2,4,6]"
+    assert scene_text(scene_field(item, "scale")) == "[2,3,4]"
+    assert scene_text(scene_field(item, "rotation")) == "[20,30,40]"
+    assert scene_field(item, "bend").as_f64() == .Some(30.0)
+    let material = pose_member(sampled, "materials")
+    assert json_text(material, "color") == "#e0e0e0" && scene_field(material, "strength").as_f64() == .Some(3.0)
+    let sun = pose_member(sampled, "lights")
+    assert json_text(sun, "color") == "#bcbcbc" && scene_field(sun, "power").as_f64() == .Some(7.0)
+    let camera = scene_field(sampled, "camera")
+    assert scene_field(camera, "focus").as_f64() == .Some(15.0) && scene_field(camera, "lens").as_f64() == .Some(68.0)
+    assert scene_field(camera, "roll").as_f64() == .Some(51.0) && scene_field(camera, "aperture").as_f64() == .Some(6.0)
+    assert !sampled.encode().contains("keys") && scene_field(sampled, "environment") == scene_field(view, "environment")
+}
+
+test "cut pose uses Cycles defaults and both renderers' stepped keys" {
+    let p = pose_board()
+    let s = pose_take()
+    s.kind = "blender_3d"
+    let scene = std.json.Value.parse(r##"{
+        "materials":[{"id":"paint","shader":"principled","keys":[{"t":1,"color":"#ffffff","strength":8}]}],
+        "lights":[{"id":"sun","type":"sun","keys":[{"t":1,"power":9}]}],
+        "camera":{"position":[0,-3,4],"target":[0,0,0],"keys":[
+            {"t":0,"position":[0,-6,8]},{"t":1,"focus":20,"lens":100,"aperture":8}
+        ]}
+    }"##)?
+    let sampled = cut_pose(p, s, scene.clone())?
+    let camera = scene_field(sampled, "camera")
+    assert scene_field(camera, "focus").as_f64() == .Some(12.5) && scene_field(camera, "lens").as_f64() == .Some(75.0)
+    assert scene_field(camera, "aperture").as_f64() == .Some(5.4)
+    let paint = pose_member(sampled, "materials")
+    assert json_text(paint, "color") == "#cdcdcd" && scene_field(paint, "strength").as_f64() == .Some(4.0)
+    assert scene_field(pose_member(sampled, "lights"), "power").as_f64() == .Some(6.0)
+    for pair in [("blender_3d", "step"), ("baku_3d", "hold")] {
+        s.kind = pair.0.clone()
+        let c = std.json.Value.parse(r#"{"lens":35,"keys":[{"t":0.5,"lens":85},{"t":1,"lens":120}]}"#)?
+        set_json(mut c, "ease", .Str { value: pair.1.clone() })
+        let before = cut_entity(c.clone(), "camera", s.kind == "baku_3d", 0.49)?
+        let at = cut_entity(c.clone(), "camera", s.kind == "baku_3d", 0.5)?
+        assert scene_field(before, "lens").as_f64() == .Some(35.0) && scene_field(at, "lens").as_f64() == .Some(85.0)
+    }
+}
+
+test "cut pose matches measured Blender auto-clamped curves and the Baku camera path" {
+    // Blender 5.1.2, frame 13, keys on frames 1, 6, 18, 25. The Baku
+    // camera rig has its own interpolation for pose, but not for the lens.
+    let c = std.json.Value.parse(r#"{"position":[0,0,0],"lens":50,"keys":[
+        {"t":0.20833333333333334,"position":[5,0,0],"lens":55},
+        {"t":0.7083333333333334,"position":[8,0,0],"lens":58},
+        {"t":1,"position":[12,0,0],"lens":62}
+    ]}"#)?
+    for baku in [false, true] {
+        let camera = cut_entity(c.clone(), "camera", baku, 0.5)?
+        let x = pose_value(scene_field(camera, "position"), "position")?[0]
+        assert (x - (if baku { 6.765851449275361 } else { 6.8619332 })).abs() < 0.00001
+        assert ((scene_field(camera, "lens").as_f64() ?? 0.0) - 56.8619332).abs() < 0.00001
+        let object = cut_entity(c.clone(), "objects", baku, 0.5)?
+        assert (pose_value(scene_field(object, "position"), "position")?[0] - 6.8619332).abs() < 0.00001
+    }
+}
+
+test "cut pose preserves the source frame under custom rates, speed ramps and reverse" {
+    let p = pose_board()
+    let s = pose_take()
+    s.motion = std.json.Value.parse(r#"{"speed":50,"endSpeed":150}"#)?
+    assert pose_time(p, s) == 11.0 / 24.0
+    s.motion = std.json.Value.parse(r#"{"reverse":true}"#)?
+    assert pose_time(p, s) == 0.0
+    s.motion_offset_ms = 160
+    s.motion_span_ms = 1000
+    s.trim_in_ms = 160
+    assert pose_time(p, s) == 8.0 / 24.0
+    s = pose_take()
+    s.scene_span_ms = 1040
+    p.render_3d = RenderProfile { quality: "custom", fps: 10 }
+    // Baku covers the final fractional interval. Cycles rounds to nearest.
+    assert pose_time(p, s) == 4.0 / 10.0
+    s.kind = "blender_3d"
+    assert pose_time(p, s) == 4.0 / 9.0
+}
+
+test "cut pose rejects malformed keys past the trim instead of hiding a broken action" {
+    for bad in [
+        r#"{"camera":{"keys":[{"t":0.8,"lens":55},{"t":0.7,"lens":60}]}}"#,
+        r#"{"camera":{"keys":[{"t":1,"other":1}]}}"#,
+        r#"{"camera":{"keys":[{"t":1,"position":[1,2]}]}}"#,
+        r#"{"camera":{"keys":[{"t":1,"roll":"fast"}]}}"#,
+    ] {
+        assert (try cut_pose(pose_board(), pose_take(), std.json.Value.parse(bad)?)).is_err()
+    }
+}
+
+test "cut pose reaches the next set visit, planner, recovery walk and editor index exactly once" {
+    let p = pose_board()
+    let set = std.json.Value.parse(r#"{"version":1,"camera":{"position":[0,-6,2],"target":[0,0,1]},"objects":[{"id":"box","type":"box","size":[1,1,1],"position":[2,0,0]}]}"#)?
+    p.worlds = [SceneWorld { id: "set", renderer: "baku_3d", scene: set }]
+    let lift = pose_take()
+    lift.scene = std.json.Value.parse(r#"{"objects":[{"id":"box","ease":"linear","keys":[{"t":1,"position":[26,0,0]}]}]}"#)?
+    let follow = Shot { id: "b", name: "Reverse angle", kind: "baku_3d", world: "set" }
+    p.shots = [lift.clone(), follow.clone()]
+    validate_board_setup(p)?
+    let after = resolve_scene(p, follow)?
+    assert scene_text(scene_field(pose_member(after, "objects"), "position")) == "[14,0,0]"
+    assert !after.encode().contains("keys") && set_handoff(p)?.contains("\"position\":[14")
+    let walk = set_walk()
+    let _ = visit_setup(mut walk, p, lift)?
+    assert visit_setup(mut walk, p, follow)? == after
+    let key = scene_source(p)
+    let index = index_scenes(p, key)?
+    assert index.views.lookup(follow.id) == .Some(scene_identity(p, follow))
+    p.shots[0].duration_ms = 600
+    assert scene_source(p) != key && resolve_scene(p, follow)? != after
+    // The second segment samples the same original action after its in point.
+    lift.scene_take = "one"
+    lift.duration_ms = 200
+    let tail = Shot { id: "tail", duration_ms: 320, trim_in_ms: 200, ..lift.clone() }
+    p.shots = [lift.clone(), tail.clone(), follow.clone()]
+    assert continues_take(p, lift) && !continues_take(p, tail)
+    assert resolve_scene(p, tail)? == resolve_scene(p, lift)?
+    assert resolve_scene(p, follow)? == after && elapsed_in_set(p, follow) == 520
+}
+
+test "cut pose samples reverse, slowdown and ramps even without a tail trim" {
+    let p = pose_board()
+    let s = pose_take()
+    s.duration_ms = 1000
+    s.scene_span_ms = 0
+    let view = std.json.Value.parse(r#"{"camera":{"lens":50,"ease":"linear","keys":[{"t":1,"lens":74}]}}"#)?
+    for kind in ["blender_3d", "baku_3d"] {
+        s.kind = kind.clone()
+        for trial in [(r#"{"reverse":true}"#, 960.0f64, 0.0f64, 50.0f64),
+            (r#"{"speed":50}"#, 0.0, 480.0, 62.0),
+            (r#"{"speed":50,"endSpeed":100}"#, 0.0, 710.4, 67.0),
+            (r#"{"speed":200}"#, 0.0, 1920.0, 74.0)] {
+            s.motion = std.json.Value.parse(trial.0)?
+            assert presented_source_ms(p, s, 0) == trial.1
+            assert (presented_source_ms(p, s, 24) - trial.2).abs() < 0.000001
+            let pose = cut_pose(p, s, view.clone())?
+            assert scene_field(scene_field(pose, "camera"), "lens").as_f64() == .Some(trial.3)
+        }
+    }
+    s.motion = .Null
+    s.trim_in_ms = 200
+    assert presented_source_ms(p, s, 0) == 200.0 && presented_source_ms(p, s, 10) == 600.0
+}
+
+test "procedural set time follows the bounded cut after reverse, slowdown, ramps and splits" {
+    let p = pose_board()
+    let set = std.json.Value.parse(r#"{"version":1,"objects":[{"id":"post","type":"box"}]}"#)?
+    p.worlds = [SceneWorld { id: "set", renderer: "baku_3d", scene: set }]
+    let lead = pose_take()
+    lead.duration_ms = 1000
+    let follow = Shot { id: "next", name: "After", kind: "baku_3d", world: "set", duration_ms: 1000 }
+    p.shots = [lead.clone(), follow.clone()]
+    let key = shot_render_key(p, follow)
+    for (raw, ms) in [(r#"{"reverse":true}"#, 0u64), (r#"{"speed":50}"#, 500), (r#"{"speed":50,"endSpeed":100}"#, 750), (r#"{"speed":200}"#, 1000)] {
+        p.shots[0].motion = std.json.Value.parse(raw)?
+        assert elapsed_in_set(p, follow) == ms
+        assert set_handoff(p)?.contains("\"elapsed_ms\":${ms + 1000}")
+        assert (shot_render_key(p, follow) != key) == (ms != 1000)
+    }
+    lead.motion = std.json.Value.parse(r#"{"speed":50}"#)?
+    lead.scene_take = "same"
+    lead.motion_span_ms = 1000
+    lead.duration_ms = 400
+    let tail = lead.clone()
+    tail.id = "tail"
+    tail.trim_in_ms = 400
+    tail.motion_offset_ms = 400
+    tail.duration_ms = 600
+    p.shots = [lead, tail.clone(), follow.clone()]
+    assert elapsed_in_set(p, tail) == 0 && elapsed_in_set(p, follow) == 500
+    p.shots[2].reset_world = true
+    assert elapsed_in_set(p, p.shots[2]) == 0
+}
+
+test "a form trim or recalled setup never compresses a stored camera move" {
+    let p = pose_board()
+    let s = pose_take()
+    s.scene_span_ms = 0
+    s.duration_ms = 2000
+    s.world = ""
+    s.template = "directed"
+    s.scene = std.json.Value.parse(r#"{"version":1,"objects":[{"id":"post","type":"box","size":[1,1,1]}],"camera":{"position":[0,-7,2],"target":[0,0,0],"lens":40,"ease":"linear","keys":[{"t":1,"lens":89}]}}"#)?
+    let edit = s.clone()
+    edit.duration_ms = 1000
+    keep_source_span(s, mut edit)
+    assert render_span(edit) == 2000
+    let pose = cut_pose(p, edit, s.scene.clone())?
+    assert scene_field(scene_field(pose, "camera"), "lens").as_f64() == .Some(64.0)
+    p.shots = [s]
+    let as_title = convert_shot(p, "a", "title")?
+    as_title.shots[0].duration_ms = 1000
+    let back = convert_shot(as_title, "a", "local")?
+    assert render_span(back.shots[0]) == 2000 && back.shots[0].duration_ms == 1000
+}
+
+test "the partial last frame is visible and an unseen source key never jumps across a cut" {
+    let p = pose_board()
+    let s = pose_take()
+    s.duration_ms = 1010
+    s.scene_span_ms = 2000
+    p.shots = [s.clone()]
+    assert edit_frame_count(s, 25) == compute_timeline(p).total_frames
+    assert pose_time(p, s) == 25.0 / 49.0
+    s.duration_ms = 1000
+    s.scene_span_ms = 0
+    p.render_3d = RenderProfile { quality: "custom", fps: 50 }
+    let view = std.json.Value.parse(r#"{"camera":{"ease":"hold","lens":30,"keys":[{"t":1,"lens":95}]}}"#)?
+    assert pose_time(p, s) == 48.0 / 49.0
+    assert scene_field(scene_field(cut_pose(p, s, view.clone())?, "camera"), "lens").as_f64() == .Some(30.0)
+    p.render_3d.fps = 25
+    assert scene_field(scene_field(cut_pose(p, s, view.clone())?, "camera"), "lens").as_f64() == .Some(95.0)
+}

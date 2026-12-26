@@ -20,9 +20,21 @@ pub struct BakuParams {
     pub kit: str,
     /// Small, choppy and quick: a scene may leave out what nobody will see.
     pub draft: bool,
-    /// There is a graphics card that Blender can use.
+    /// There is a graphics card that Baku can use.
     pub card: bool,
     pub clip: Option<BakuClip>,
+    pub scene: std.json.Value = .Null,
+    /// Only resolved project maps used by this shot. Paths stay on the device.
+    pub surfaces: std.json.Value = .Null,
+    @std.Json(omit_empty: true)
+    pub models: Option<std.json.Value> = .None,
+    @std.Json(omit_empty: true)
+    pub panoramas: Vec<str> = [],
+    @std.Json(omit_empty: true)
+    pub panorama_path: str = "",
+    pub quality: str = "final",
+    pub review: u64 = 0,
+    pub elapsed_ms: u64 = 0,
 }
 
 /// What a world opens into at its end: the next clip as one lossless file, in the size and the speed of the render. Its
@@ -41,6 +53,7 @@ pub fn is_within_dir(path: str, allowed_dir: str) -> bool needs { std.sys.Fs } {
 }
 
 pub fn select_baku_template_file(root: str, repo_root: str, p: Project, shot: Shot) -> str needs { std.sys.Fs } fails { CrimsonError } {
+    if is_directed(shot) { return std.path.join(repo_root, "bridges/baku/directed.js") }
     if !shot.script_path.is_empty() {
         let assets_dir = project_subdir(root, p.id, "assets")?
         let baku_dir = std.path.join(repo_root, "bridges/baku")
@@ -67,7 +80,7 @@ pub fn select_baku_template_file(root: str, repo_root: str, p: Project, shot: Sh
     std.path.join(repo_root, "bridges/baku/$fname")
 }
 
-/// The file a typeface is kept in, for Blender, which knows fonts only by file. The templates look for their own
+/// Baku loads a typeface by file. The templates look for their own
 /// when it is empty, on a Mac: the others get the typeface that comes with Crimson.
 pub fn font_file(repo_root: str, family: str) -> str needs { std.sys.Process } {
     if !(std.os.target() is .MacOs) {
@@ -80,39 +93,100 @@ pub fn font_file(repo_root: str, family: str) -> str needs { std.sys.Process } {
     first_line(out.stdout)
 }
 
-/// A Blender that stays warm between calls. Baku knows it by its name and ends it when nobody asks for ten minutes.
+/// A Baku session stays warm between calls. Baku knows it by its name and ends it when nobody asks for ten minutes.
 pub struct Bench { pub ba: str, pub session: str, pub dir: str }
 
-/// The name of the Blender that works on a clip. Copies of a video in two folders have two, or they would clear
-/// each other's scene away.
-pub fn bench_name(root: str, project: str, job: str) -> str { "crimson-$job-${std.hash.xxh64(std.bytes.of_str("$root|$project"), 0u64)}" }
+/// A late, detached desktop cancellation may only reach that child process's
+/// Baku worker. Keep command-line sessions stable for existing scripts.
+pub fn bench_for_pid(root: str, project: str, job: str, pid: u64) -> str {
+    let owner = if pid == 0 { "$root|$project" } else { "$root|$project|$pid" }
+    "crimson-$job-${std.hash.xxh64(std.bytes.of_str(owner), 0u64)}"
+}
+
+priv fn baku_job_pid() -> u64 needs { std.sys.Env, std.sys.Process } {
+    let args = std.os.args()
+    if !args.is_empty() && args[0] == "job" { std.sys.Process.pid().to_u64() } else { 0 }
+}
+
+pub fn bench_name(root: str, project: str, job: str) -> str needs { std.sys.Env, std.sys.Process } {
+    bench_for_pid(root, project, job, baku_job_pid())
+}
 
 pub fn open_bench(session: str, dir: str) -> Bench needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
     Bench { ba: need_baku(|_| {})?, session: session.clone(), dir: dir.clone() }
 }
 
-/// One command to Baku, and what it answers. Only a reset may start a Blender: in the place of one that died, Baku would
+/// One command to Baku, and what it answers. Only a reset may start a worker: in the place of one that died, Baku would
 /// start another without a word, and render its emptiness.
 pub fn Bench.ask(b: Bench, timeout_s: u64, args: [str]) -> std.json.Value needs { std.sys.Process } fails { CrimsonError } {
     let all: Vec<str> = ["--session", b.session.clone()]
     if args[0] != "session.reset" { all.push("--no-start") }
     for a in args { all.push(a.clone()) }
     let out = try { run_client(b.ba, all, b.dir, timeout_s)? } catch {
-        CrimsonError { message, .. } => fail crimson_err("baku_failed", if message.contains("timed out") { "Blender did not finish in time (${args[0]})." } else { message }),
+        CrimsonError { message, .. } => fail crimson_err("baku_failed", if message.contains("timed out") { "Baku did not finish in time (${args[0]})." } else { message }),
     }
     if exit_code_of(out.status) != 0 { fail baku_error(args[0], out) }
-    try { std.json.Value.parse(out.stdout.trim())? } catch { std.json.Bad { .. } => .Null }
+    try { std.json.Value.parse(out.stdout.trim())? } catch {
+        std.json.Bad { .. } => fail crimson_err("baku_incomplete", "Baku returned an incomplete response to ${args[0]}."),
+    }
 }
 
-/// Has pictures rendered. When every place on the graphics card is taken, it waits for one as long as that takes. And one
-/// render in ten fails for no reason ("render base differs after load") or because its renderer died: asked again, it works.
-pub fn Bench.render(b: Bench, args: [str], say: |str| -> ()) -> std.json.Value needs { std.sys.Process } fails { CrimsonError } {
-    let left = 2u64
+/// Timelines share the renders directory and can use the same clip ID.
+priv fn baku_workspace(project: str, clip: str) -> str {
+    let main = main_id(project)
+    if main == project { clip.clone() } else { "$clip${project[main.len()..project.len()]}" }
+}
+
+priv fn baku_lock(dir: str, who: str) -> str {
+    std.path.join(dir, ".baku-${std.hash.xxh64(std.bytes.of_str(who), 0u64)}.lock")
+}
+
+priv fn busy_baku() -> CrimsonError { crimson_err("busy", "Baku is already rendering this clip. Wait for that render to finish.") }
+
+/// A control-plane ping never starts Baku or waits behind a render.
+priv fn Bench.check_idle(b: Bench) needs { std.sys.Process } fails { CrimsonError } {
+    match try b.ask(10, ["session.ping"]) {
+        .Err(e) => { if e.code != "absent" { fail e.clone() } },
+        .Ok(status) => {
+            if !mcp_arg_bool(status, "pong", false) || mcp_arg_bool(status, "stopping", false)
+                || (status.get_view("running") is .Some(job) && !job.is_null()) { fail busy_baku() }
+        },
+    }
+}
+
+/// The OS releases a crashed client's lock, but its daemon might still be
+/// writing the same frames. Remember its process ID until a graceful exit.
+/// Never use a session name or command supplied by the document.
+priv fn Bench.claim(b: Bench, root: str, project: Project, clip: Shot, marker: str, pid: u64)
+    needs { std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    if size_of(marker) > 20 { fail crimson_err("fs_error", "Unexpected Baku owner file in ${b.dir}.") }
+    let previous = std.num.parse_u64(std.sys.Fs.read_text(marker) ?? "") ?? 0
+    if previous != pid {
+        let prior = Bench { session: bench_for_pid(root, project.id, clip.id, previous), ..b.clone() }
+        prior.check_idle()?
+    }
+    b.check_idle()?
+    if pid == 0 { remove_if_exists(marker); return }
+    try { std.sys.Fs.write_atomic(marker, std.bytes.of_str("$pid"))? } catch {
+        e => fail crimson_err("fs_error", "Could not record this Baku job: $e"),
+    }
+}
+
+/// Capacity errors happen before any frames. A sequence failure after work
+/// has started gets one rebuild at its checkpoint, never three blind repeats.
+pub fn Bench.render(b: Bench, args: [str], say: |str| -> ()) -> std.json.Value needs { std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let left = if args[0] == "render.sequence" { 0u64 } else { 2u64 }
+    let waits = 0u64
     loop {
         match (try b.ask(14_400, args)) {
             .Ok(v) => return v
             .Err(e) => {
-                if e.code == "busy" { say("Waiting for the graphics card") }
+                if e.code == "busy" && waits < 60 {
+                    waits += 1
+                    say("Waiting for the graphics card · $waits of 60")
+                    std.sys.Clock.sleep(std.time.millis(if waits <= 2 { 250 } else { 1500 }))
+                }
+                else if gpu_worker_failure(e) { fail e }
                 else if e.code == "baku_failed" && left > 0 { left -= 1 }
                 else { fail e }
             }
@@ -120,25 +194,43 @@ pub fn Bench.render(b: Bench, args: [str], say: |str| -> ()) -> std.json.Value n
     }
 }
 
-pub fn Bench.close(b: Bench) needs { std.sys.Process } { let _ = try b.ask(15, ["session.shutdown"]) }
+priv fn Bench.shutdown(b: Bench) -> bool needs { std.sys.Process } { (try b.ask(15, ["session.shutdown"])).is_ok() }
 
-/// After a failure another Blender takes over. Where only the graphics card is what fails, the same one goes on without it, as
+pub fn Bench.close(b: Bench) needs { std.sys.Process } { let _ = b.shutdown() }
+
+/// After a failure another Baku worker takes over. Where only the graphics card is what fails, the same one goes on without it, as
 /// soon as its scene is set up again. A new one would try the card again.
 pub fn Bench.start_over(b: Bench, e: CrimsonError) needs { std.sys.Process } {
     if !e.message.contains("available on CPU") { b.close() }
 }
 
 /// Baku says in JSON what went wrong, and often what helps. "bad_scene" is the scene's own fault: another scene may work.
-/// "busy" passes, "stopped" was somebody's wish, and after "baku_failed" a new Blender may do better.
+/// "busy" passes, "stopped" was somebody's wish, and after "baku_failed" a new Baku worker may do better.
 priv fn baku_error(what: str, out: std.sys.Output) -> CrimsonError {
-    let said = if out.stderr.trim().starts_with("{") { out.stderr.trim() } else { out.stdout.trim() }
+    // GPU slot warnings can precede the actual JSON error on stderr.
+    // Only skip Baku's warning lines, keeping other diagnostics intact.
+    let err = out.stderr.trim()
+    let start = 0u64
+    while err[start..err.len()].starts_with("[baku] warning:") {
+        let .Ok(end) = try err.find_from("\n", start) else { break }
+        start = end + 1
+    }
+    let body = err[start..err.len()].trim()
+    let said = if body.starts_with("{") { body } else { out.stdout.trim() }
     let v = try { std.json.Value.parse(said)? } catch { std.json.Bad { .. } => .Null }
     let .Some(e) = v.get_view("error") else {
         let line = first_line(out.stderr).trim()
-        return crimson_err("baku_failed", if line.is_empty() { "Blender did not finish in time ($what)." } else { "Blender: $line" })
+        return crimson_err("baku_failed", if line.is_empty() { "Baku did not finish in time ($what)." } else { "Baku: $line" })
     }
     let code = json_text(e, "code")
     if code == "JOB_CANCELLED" || code == "SESSION_STOPPING" { return crimson_err("stopped", "This was stopped from somewhere else.") }
+    if what == "session.ping" && (code == "NOT_FOUND" || (code == "CONNECTION_ERROR" && json_text(e, "message").contains("is not running"))) {
+        return crimson_err("absent", "No existing Baku session.")
+    }
+    if code == "SESSION_BUSY" { return crimson_err("busy", "Baku is still working on this session.") }
+    if code == "BLENDER_ERROR" && e.get_view("details") is .Some(info) && mcp_arg_bool(info, "gpu_out_of_memory", false) {
+        return crimson_err("baku_failed", "GPU out of memory. ${json_text(e, "message")}")
+    }
     crimson_err(
         if what == "script.run" && (code == "SCRIPT_ERROR" || code == "TIMEOUT") { "bad_scene" } else if code == "SESSION_CAPACITY" { "busy" } else { "baku_failed" },
         "${json_text(e, "message")} ${json_text(e, "fix_hint")}".trim(),
@@ -188,12 +280,28 @@ pub fn scene_params(repo_root: str, p: Project, shot: Shot, size: (u64, u64, u64
         font_path: font_file(repo_root, p.brand.font),
         width, height, fps, frames, samples, draft, card: true,
         kit: std.path.join(repo_root, "bridges/baku"),
-        clip: clip.clone(),
+        clip: clip.clone(), quality: shot_quality(p, shot, draft), review: p.render_3d.review,
+        elapsed_ms: elapsed_in_set(p, shot),
     }
 }
 
-/// Sets a scene up in Blender. `source` finds the film set, bridges/baku/stage.js, beside itself.
+/// Sets a scene up in Baku. `source` finds the film set, bridges/baku/stage.js, beside itself.
 pub fn set_scene(b: Bench, repo_root: str, params: BakuParams, source: str, base: str) -> std.json.Value needs { std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    let (result, _) = build_baku_scene(b, repo_root, params, source, base)?
+    result
+}
+
+// A cold external GPU worker loads a serialized copy, unlike the authoring
+// session. Normalize the authoring scene once before that comparison. Unknown
+// and in-process backends keep their existing path.
+priv fn cold_baku_gpu(info: std.json.Value) -> bool {
+    let .Some(gpu) = info.get_view("gpu") else { return false }
+    mcp_arg_bool(gpu, "enabled", false) && !mcp_arg_bool(gpu, "authoring_enabled", true) &&
+        json_text(gpu, "backend") == "lazy" && gpu.get_view("worker_pid") is .Some(pid) && pid.is_null()
+}
+
+priv fn build_baku_scene(b: Bench, repo_root: str, params: BakuParams, source: str, base: str) -> (std.json.Value, bool)
+    needs { std.sys.Fs, std.sys.Process } fails { CrimsonError } {
     let file = "${base}.js"
     let stage = std.path.join(std.path.parent(base) ?? "", "stage.js")
     let _ = b.ask(90, ["session.reset", "--width", "${params.width}", "--height", "${params.height}", "--fps", "${params.fps}", "--samples", "${params.samples}"])?
@@ -201,12 +309,20 @@ pub fn set_scene(b: Bench, repo_root: str, params: BakuParams, source: str, base
     let card = if info.get_view("gpu") is .Some(gpu) && gpu.get_view("enabled") is .Some(on) { on.as_bool() ?? true } else { true }
     try {
         std.sys.Fs.copy_file(std.path.join(repo_root, "bridges/baku/stage.js"), stage)?
+        if !params.scene.is_null() {
+            for module in ["scene_spec.js", "surfaces.js", "finish.js"] {
+                std.sys.Fs.copy_file(std.path.join(repo_root, "bridges/baku/$module"), std.path.join(std.path.parent(base) ?? "", module))?
+            }
+        }
         // On the first line of the scene, so that the lines Baku counts are the scene's own.
-        std.sys.write_text(file, "const PARAMS = ${std.json.encode(BakuParams { card, ..params.clone() })}; $source")?
+        let settings = std.json.encode(BakuParams { card, ..params.clone() })
+        let data = if params.scene.is_null() { settings.clone() } else { "JSON.parse(${std.json.encode(settings)})" }
+        std.sys.write_text(file, "const PARAMS = $data; $source")?
     } catch { e => fail crimson_err("fs_error", "Could not write the scene $file: $e") }
-    try { b.ask(300, ["script.run", "--path", file.clone(), "--timeout_ms", "240000"])? } catch {
+    let built = try { b.ask(300, ["script.run", "--path", file.clone(), "--timeout_ms", "240000"])? } catch {
         CrimsonError { code, message } => fail crimson_err(code, message.replace(file, "the scene")),
     }
+    (move built, std.os.target() is .MacOs && !params.scene.is_null() && cold_baku_gpu(info))
 }
 
 /// The film behind the opening of a world, once it is made.
@@ -244,90 +360,192 @@ priv fn forget_frames(renders: str, shot: str, keep: str) needs { std.sys.Fs } {
     }
 }
 
-/// The first picture that is still to be made. The last one that is there may have been cut off, so it is made again.
+priv fn frame_path(dir: str, n: u64) -> str {
+    let digits = "$n"
+    std.path.join(dir, "frame_${"0000"[0..4 - std.num.min(digits.len(), 4)]}$digits.png")
+}
+
+/// A checkpoint commits only the contiguous prefix checked by the renderer.
+/// Older folders without the marker may end in a truncated PNG.
 priv fn first_missing(dir: str, frames: u64) -> u64 needs { std.sys.Fs } {
     let n = 0u64
     while n < frames {
-        let next = "${n + 1}"
-        if !(std.sys.Fs.exists(std.path.join(dir, "frame_${"0000"[0..4 - std.num.min(next.len(), 4)]}$next.png")) ?? false) { break }
+        let png = frame_path(dir, n + 1)
+        if size_of(png) == 0 { break }
         n += 1
+    }
+    // A worker may have written a full group of black frames and died
+    // during its CPU retry. A file name alone never commits that range.
+    let marker: Option<str> = try std.sys.Fs.read_text(std.path.join(dir, "in-flight"))
+    if marker is .Some(value) {
+        let started: Option<u64> = try std.num.parse_u64(first_line(value))
+        return std.num.clamp(started ?? 1, 1u64, n + 1)
     }
     std.num.max(n, 1u64)
 }
 
-/// Renders a 3D clip with Baku (`ba`), a headless Blender. Returns the video, the .blend and a log.
+priv fn checkpoint(dir: str, next: u64, uniform: bool) needs { std.sys.Fs } fails { CrimsonError } {
+    let value = if uniform && next > 1 { "$next\nuniform" } else { "$next" }
+    try { std.sys.Fs.write_atomic(std.path.join(dir, "in-flight"), std.bytes.of_str(value))? } catch {
+        e => fail crimson_err("fs_error", "Could not checkpoint the Baku render: $e"),
+    }
+}
+
+/// Renders a 3D clip with Baku (`ba`), the bundled headless runtime. Returns the video, the .blend and a log.
 pub fn baku_render_shot(
     root: str,
     repo_root: str,
     p: Project,
     shot: Shot,
-    preview: bool,
+    request: ShotRequest,
     base: str,
     say: |str| -> (),
+    picture: |str, u64, u64| -> (),
 ) -> (str, str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let preview = request.preview
+    let from = now_ms()
     let source = read_scene(select_baku_template_file(root, repo_root, p, shot)?)?
     let renders = project_subdir(root, p.id, "renders")?
-    let bench = open_bench(bench_name(root, p.id, shot.id), renders)?
-    // One that is still there belongs to a render nobody waits for any more.
-    bench.close()
-    defer bench.close()
+    let pid = baku_job_pid()
+    let bench = open_bench(bench_for_pid(root, p.id, shot.id, pid), renders)?
     let world = is_world(shot)
-    let size = render_size(p.format, shot, preview)
+    let size = directed_size(p, shot, preview)
     let (w, h, fps, samples) = size
     let frames = scene_frames(p.format, shot.duration_ms, fps)
     let next = opens_into(p, shot)
     if next is .Some(n) && n.video_path.is_empty() { fail crimson_err("not_made_yet", "This world opens into “${n.name}”, which is not made yet. Make that clip first.") }
 
-    let params = scene_params(repo_root, p, shot, size, frames, preview, .None)
+    let params = scene_params(repo_root, p, shot, size, frames, rough_cut(p, preview), .None)
+    if is_directed(shot) {
+        params.scene = resolve_scene(p, shot)?
+        params.surfaces = surface_files(root, p, params.scene)?
+        params.panorama_path = panorama_file(root, p, params.scene)?
+        if !params.panorama_path.is_empty() { params.panoramas = panorama_catalog(p) }
+        let models = prop_files(root, p, params.scene)?
+        if !models.is_null() { params.models = .Some(models) }
+    }
     let behind = if next is .Some(n) { "${n.video_path}+${n.trim_in_ms}" } else { "" }
-    // Another timeline of the video may have a clip with the same id.
-    let who = if main_id(p.id) == p.id { shot.id.clone() } else { "${shot.id}${p.id[main_id(p.id).len()..p.id.len()]}" }
-    let name = frames_dir(who, "${std.json.encode(params)}|$behind|$source|${read_scene(std.path.join(repo_root, "bridges/baku/stage.js"))?}")
+    let who = baku_workspace(p.id, shot.id)
+    let lock = baku_lock(renders, who)
+    let ownership = try { take_turn(lock)? } catch {
+        std.sys.IoError { .. } => fail crimson_err("fs_error", "Could not lock this clip in $renders."),
+    }
+    let .Some(owner) = move ownership else { fail busy_baku() }
+    defer std.sys.Fs.close_quiet(move owner)
+    let marker = "$lock.pid"
+    bench.claim(root, p, shot, marker, pid)?
+    // On a transport failure leave the marker for the next owner's ping.
+    defer { if bench.shutdown() { remove_if_exists(marker) } }
+    let library = if is_directed(shot) {
+        let version = read_scene(std.path.join(repo_root, "bridges/baku/scene_spec.js"))?
+        version.push(read_scene(std.path.join(repo_root, "bridges/baku/surfaces.js"))?)
+        version.push(read_scene(std.path.join(repo_root, "bridges/baku/finish.js"))?)
+        version
+    } else { "" }
+    let name = frames_dir(who, "${std.json.encode(params)}|$behind|$source|$library|${read_scene(std.path.join(repo_root, "bridges/baku/stage.js"))?}")
     let dir = std.path.join(renders, name)
     if !preview { forget_frames(renders, who, name) }
     try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail crimson_err("fs_error", "Could not create $dir: $e") }
+    // Use stable asset paths in the resume key. Only this job's private
+    // staging area may hold a copy tagged by original GLB material index.
+    if params.models is .Some(catalog) {
+        params.models = .Some(stage_model_finishes(params.scene, catalog, dir)?)
+    }
     params.clip = film_behind(p, shot, size, frames, std.path.join(dir, "behind.mkv"))?
-    // Blender stores fonts and pictures relative to its file. Keep the same directory when the render finishes.
+    // Baku stores fonts and pictures relative to its file. Keep the same directory when the render finishes.
     let blend = "${base}.partial.blend"
     defer remove_if_exists(blend)
-    let (from, first) = (now_ms(), first_missing(dir, frames))
+    let first = first_missing(dir, frames)
     let (at, stuck) = (first, 0u64)
-    while at <= frames {
+    // Scripted worlds still reject an entirely blank scene. A flat opening
+    // or fade is allowed, including across a cancellation and resume.
+    let empty_world = world && !is_directed(shot) && (first == 1 || (std.sys.Fs.read_text(std.path.join(dir, "in-flight")) ?? "").ends_with("\nuniform"))
+    checkpoint(dir, first, empty_world)?
+    let device = BakuDevice {}
+    let diagnostics = ""
+    // If encoding failed last time all frames may be present, but a fresh
+    // editable .blend still has to be saved before delivery.
+    loop {
         let over: Result<(), CrimsonError> = try {
-            say(if stuck == 0 { "Building the scene" } else { "Starting Blender again" })
-            let _ = set_scene(bench, repo_root, params, source, std.path.join(dir, "scene"))?
+            say(if stuck == 0 { "Building the scene" } else { "Restarting Baku" })
+            let (built, cold) = build_baku_scene(bench, repo_root, params, source, std.path.join(dir, "scene"))?
+            if built.get_view("result") is .Some(result) {
+                let review = json_text(result, "review")
+                if !review.is_empty() { say(review); diagnostics.push("\n$review") }
+                if next.is_some() && mcp_arg_u64(result, "arrival", 0) == 0 {
+                    fail scene_error("The camera must reach and fill the opening for this Through transition.")
+                }
+            }
+            if is_directed(shot) {
+                let measured = expose_take(bench, dir, params, |t| say(t))?
+                if !measured.is_empty() { say(measured); diagnostics.push("\n$measured") }
+            }
             remove_if_exists(blend)
-            let _ = bench.ask(120, ["session.save", "--path", blend.clone()])?
+            let saved = bench.ask(120, ["session.save", "--path", blend.clone()])?
+            device.portable = portable_baku_save(saved, blend)
+            if cold && !device.cpu && !device.prepared && at <= frames && device.portable {
+                // Use only the file just written by this job. A transport
+                // failure rebuilds once at the same frame, without priming
+                // again. Cancellation and capacity errors still surface.
+                device.prepared = true
+                say("Preparing the saved scene for Baku’s graphics worker")
+                let _ = bench.ask(120, ["session.open", "--path", blend.clone()])?
+            }
+            let start = now_ms()
+            let begin = at
+            let shown = 0u64
             while at <= frames {
-                let left = if at == first { "" } else { ", ${about((now_ms() - from) * (frames + 1 - at) / (at - first))} left" }
-                say("Frame $at of $frames$left")
-                let to = std.num.min(frames, at + CHUNK - 1)
-                let done = bench.render(["render.sequence", "--out_dir", dir.clone(), "--frame_start", "$at", "--frame_end", "$to"], |t| say(t))?
-                if world && done.get_view("blank_frames") is .Some(_) { fail crimson_err("bad_scene", "Nothing can be seen between frames $at and $to of this world. The camera is probably inside of something.") }
+                let left = if at == begin { "" } else {
+                    let ms = if device.frame_ms > 0 { device.frame_ms } else { (now_ms() - start) / (at - begin) }
+                    let wait = ms * (frames + 1 - at)
+                    if wait >= 1000 { ", ${about(wait)} left" } else { "" }
+                }
+                let backend = if device.cpu { " · CPU" } else if device.backends.is_empty() { "" }
+                    else { " · ${device.backends[device.backends.len() - 1]}" }
+                say("Frame $at of $frames$left · Baku$backend")
+                // Show a long finish early in a live viewer. Don't split
+                // a restarted range or create extra work on headless jobs.
+                let to = if request.monitor && at == 1 && !params.draft && samples >= 32 { at }
+                    else { std.num.min(frames, at + CHUNK - 1) }
+                let flat = render_chunk(bench, dir, at, to, world, blend, mut device, "Frame $at of $frames$left", |t| say(t))?
+                if flat < to - at + 1 { empty_world = false }
+                if empty_world && to == frames { fail scene_error("Nothing can be seen in this world. Check the camera and lighting.") }
+                if world && flat > 0 {
+                    let note = "Frames $at–$to include a uniform picture. Check the scene if this was unintended."
+                    say(note)
+                    diagnostics.push("\n$note")
+                }
                 at = to + 1
+                checkpoint(dir, at, empty_world)?
+                if request.monitor && to < frames && now_ms() >= shown + 1000 {
+                    picture(frame_path(dir, to), to, frames)
+                    shown = now_ms()
+                }
             }
         }
         if over is .Err(e) {
-            // Another Blender takes over, unless the last one stopped at the same picture.
+            // Another Baku worker takes over, unless the last one stopped at the same picture.
             if e.code != "baku_failed" || stuck == at { fail e.clone() }
             stuck = at
             bench.start_over(e)
-        }
+        } else { break }
     }
     say("Putting the frames together")
-    let words = if world && !source.contains("headline") { std.path.join(dir, "words.png") } else { "" }
+    let in_scene = if is_directed(shot) { uses_scene_headline(params.scene) } else { source.contains("headline") }
+    let words = if world && !in_scene { std.path.join(dir, "words.png") } else { "" }
     if !words.is_empty() && !words_layer(repo_root, p, shot, "lower_third", words)? { words = "" }
     ffmpeg_from_frames(dir, fps, frames, words, w, h, next, "${base}.mp4")?
-    let _ = try std.sys.Fs.rename(blend, "${base}.blend")
+    try { std.sys.Fs.rename(blend, "${base}.blend")? } catch { e => fail crimson_err("fs_error", "Could not keep the editable Baku scene: $e") }
+    diagnostics.push(device.summary())
     let _ = try std.sys.Fs.remove_tree(dir)
-    let made = if first == 1 { "$frames frames" } else { "the last ${frames + 1 - first} of $frames frames" }
-    ("${base}.mp4", "${base}.blend", "Rendered $made in ${w}x$h with $samples samples, in ${about(now_ms() - from)}.")
+    let made = if first > frames { "Reused all $frames verified frames" } else if first == 1 { "Rendered $frames frames" } else { "Rendered the last ${frames + 1 - first} of $frames frames" }
+    ("${base}.mp4", "${base}.blend", "Baku · $made in ${w}x$h with $samples samples, in ${about(now_ms() - from)}.$diagnostics")
 }
 
 /// "40 seconds", "7 minutes"
 priv fn about(ms: u64) -> str {
     let s = (ms + 500) / 1000
-    if s < 90 { "$s seconds" } else { "${(s + 30) / 60} minutes" }
+    if s == 1 { "1 second" } else if s < 90 { "$s seconds" } else { "${(s + 30) / 60} minutes" }
 }
 
 priv fn said(code: str) -> std.sys.Output {
@@ -341,6 +559,19 @@ test "Baku's own words come through" {
     assert baku_error("render.frame", said("SESSION_CAPACITY")).code == "busy" && baku_error("render.frame", said("JOB_CANCELLED")).code == "stopped"
     assert baku_error("render.frame", std.sys.Output { status: std.sys.Exit.Code { code: 1u8 }, stdout: "", stderr: "" }).message.contains("in time")
     assert about(40_200) == "40 seconds" && about(400_000) == "7 minutes"
+}
+
+test "Baku warnings preserve checkpoint recovery and cancellation" {
+    let warning = "[baku] warning: retire residency waiter 42: SESSION_CAPACITY: GPU slot unavailable\n"
+    let mismatch = r#"{"error":{"code":"INVALID_STATE","message":"render base differs after load: expected aaa, got bbb","fix_hint":"Check scene.validate.","retryable":false},"ok":false}"#
+    let out = std.sys.Output { status: std.sys.Exit.Code { code: 5u8 }, stdout: "", stderr: "$warning$mismatch" }
+    let e = baku_error("render.sequence", out)
+    assert gpu_worker_failure(e) && e.message.ends_with("Check scene.validate.")
+    out.stderr = "$warning$warning${said("JOB_CANCELLED").stderr}"
+    assert baku_error("session.open", out).code == "stopped"
+    out.stderr = warning.clone()
+    out.stdout = said("SESSION_BUSY").stderr
+    assert baku_error("render.sequence", out).code == "busy"
 }
 
 test "a world is Full HD in a video of any size, unless its clip asks for all of it" {
@@ -382,6 +613,16 @@ test "an interrupted render goes on where it stopped" {
         assert first_missing("$dir/shot-01-12-frames", 5) == 1
         for n in [1u64, 2, 3, 5] { std.sys.write_text("$dir/shot-01-12-frames/frame_000$n.png", "x")? }
         assert first_missing("$dir/shot-01-12-frames", 5) == 3 && first_missing("$dir/shot-01-12-frames", 2) == 2
+        std.sys.write_text("$dir/shot-01-12-frames/in-flight", "1")?
+        assert first_missing("$dir/shot-01-12-frames", 5) == 1
+        checkpoint("$dir/shot-01-12-frames", 4, true)?
+        assert first_missing("$dir/shot-01-12-frames", 5) == 4
+        checkpoint("$dir/shot-01-12-frames", 6, false)?
+        assert first_missing("$dir/shot-01-12-frames", 5) == 4
+        std.sys.write_text("$dir/shot-01-12-frames/frame_0004.png", "x")?
+        assert first_missing("$dir/shot-01-12-frames", 5) == 6
+        std.sys.write_text("$dir/shot-01-12-frames/frame_0004.png", "")?
+        assert first_missing("$dir/shot-01-12-frames", 5) == 4
         assert frames_dir("shot-01", "a") != frames_dir("shot-01", "b")
         // What this clip left behind goes. What belongs to others stays, and so does what is needed.
         for name in ["shot-01-r1798059613957-frames", "shot-01-77-frames", "shot-01-end-77-frames", "shot-011-77-frames", "shot-01-frames"] { std.sys.Fs.make_dir_all("$dir/$name")? }
@@ -390,4 +631,255 @@ test "an interrupted render goes on where it stopped" {
         for name in ["shot-01-12-frames", "shot-01-end-77-frames", "shot-011-77-frames", "shot-01-frames"] { assert left.contains(name) }
         assert left.len() == 4
     }
+}
+
+test "Baku ownership protects only this timeline and ends with the job" {
+    provide { std.sys.Host } {
+        let root = "${temp_dir()}/crimson-owner-test-${std.sys.Process.pid()}"
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let dir = project_subdir(root, "test", "renders")?
+        std.sys.Fs.make_dir_all(dir)?
+        let lock = baku_lock(dir, baku_workspace("test", "gate"))
+        let .Some(owner) = take_turn(lock)? else { assert false; return }
+        assert is_taken(lock)
+        assert !is_taken(baku_lock(dir, baku_workspace("test", "other")))
+        assert !is_taken(baku_lock(dir, baku_workspace("test~2", "gate")))
+        std.sys.Fs.close_quiet(move owner)
+        assert !is_taken(lock)
+        assert bench_for_pid(root, "test", "gate", 123) != bench_for_pid(root, "test", "gate", 124)
+    }
+}
+
+test "Baku only commits confirmed, bounded sequences on the requested processor" {
+    let sparse = std.json.Value.parse(r#"{"device":"METAL","frames_rendered":4,"blank_frames":[8,5,6]}"#)?
+    let missing = sequence_blanks(sparse, 5, 8, false)?
+    assert missing.len() == 3 && missing[0] == 5 && missing[1] == 6 && missing[2] == 8
+    assert (try sequence_blanks(sparse, 5, 8, true)) is .Err(_)
+    let ok = std.json.Value.parse(r#"{"device":"CPU","frames_rendered":4}"#)?
+    assert sequence_blanks(ok, 5, 8, true)?.is_empty()
+    let still = std.json.Value.parse(r#"{"device":"CPU","frames_rendered":1,"stats":{"is_blank":true}}"#)?
+    assert sequence_blanks(still, 8, 8, true)?.contains(8u64)
+    for body in ["{}", r#"{"device":"CPU","frames_rendered":2}"#, r#"{"device":"CPU","frames_rendered":4,"blank_frames":[4]}"#,
+        r#"{"device":"METAL","frames_rendered":4,"blank_frames":[6,6]}"#, r#"{"device":"METAL","frames_rendered":4,"blank_frames":false}"#] {
+        let data = std.json.Value.parse(body)?
+        assert (try sequence_blanks(data, 5, 8, false)) is .Err(_)
+    }
+}
+
+pub fn blank_render(result: std.json.Value) -> bool {
+    if result.get_view("blank_frames") is .Some(frames) && frames.len() > 0 { return true }
+    result.get_view("stats") is .Some(stats) && mcp_arg_bool(stats, "is_blank", false)
+}
+
+priv fn gpu_worker_failure(e: CrimsonError) -> bool {
+    e.code == "baku_failed" && ["render base differs", "GPU render worker: process exited before replying",
+        "GPU out of memory", "Command buffer not completed"].any(|message| e.message.contains(message))
+}
+
+/// The first cold worker may need more than one checkpoint load to agree
+/// with the editor. A mismatch happens before rendering a single pixel.
+priv const BAKU_REOPENS: u64 = 3
+
+priv fn portable_baku_save(saved: std.json.Value, path: str) -> bool {
+    if json_text(saved, "path") != path || mcp_arg_u64(saved, "bytes", 0) == 0 { return false }
+    if saved.get_view("problems") is .Some(issues) { return issues.is_array() && issues.len() == 0 }
+    true
+}
+
+priv struct BakuDevice {
+    cpu: bool = false,
+    prepared: bool = false,
+    portable: bool = false,
+    retried_metal: bool = false,
+    frame_ms: u64 = 0,
+    backends: Vec<str> = [],
+    reopened: u64 = 0,
+    checked: u64 = 0,
+    reason: str = "",
+}
+
+priv fn BakuDevice.summary(d: BakuDevice) -> str {
+    let out = ""
+    if !d.backends.is_empty() { out.push("\nBaku devices · ${std.text.join(d.backends, " / ")}.") }
+    if d.reopened > 0 { out.push(" Checkpoint reloads · ${d.reopened}.") }
+    if d.retried_metal { out.push(" Retried an interrupted Metal render.") }
+    if d.checked > 0 { out.push(" Uniform frames checked on CPU · ${d.checked}.") }
+    if d.cpu { out.push("\nBaku switched to the local CPU. ${d.reason}") }
+    out
+}
+
+/// macOS can interrupt a command buffer to keep the desktop responsive.
+/// One retry per shot, only with this job's verified scene and no memory fault.
+priv fn BakuDevice.can_retry_metal(d: BakuDevice, e: CrimsonError) -> bool {
+    if d.cpu || d.retried_metal || !d.portable || e.code != "baku_failed" { return false }
+    if !e.message.contains("Command buffer not completed") { return false }
+    let message = std.text.lower(e.message)
+    !message.contains("out of memory") && !message.contains("outofmemory")
+}
+
+priv fn BakuDevice.fallback(mut d: BakuDevice, why: str, say: |str| -> ()) {
+    d.cpu = true
+    d.frame_ms = 0
+    d.reason = why.clone()
+    say("Switching to the local CPU · $why")
+}
+
+/// Only accept acknowledgments for a complete range. A worker that vanishes,
+/// a truncated reply or an invalid frame number must not advance the marker.
+priv fn sequence_blanks(reply: std.json.Value, at: u64, to: u64, cpu: bool) -> Vec<u64> fails { CrimsonError } {
+    let invalid = crimson_err("baku_incomplete", "Baku did not confirm frames $at–$to. Retry this render to resume at frame $at.")
+    let backend = json_text(reply, "device")
+    if backend.is_empty() || (cpu && backend != "CPU") || mcp_arg_u64(reply, "frames_rendered", 0) != to - at + 1 { fail invalid }
+    let uniform: Vec<u64> = []
+    if reply.get_view("blank_frames") is .Some(frames) {
+        if !frames.is_array() || frames.len() > to - at + 1 { fail invalid }
+        for i in 0..frames.len() {
+            let .Some(v) = frames.at_view(i) else { fail invalid }
+            let n = v.as_u64() ?? 0
+            if n < at || n > to || uniform.contains(n) { fail invalid }
+            uniform.push(n)
+        }
+        uniform.sort()
+    }
+    // A single-frame result may expose the still's statistics directly.
+    if uniform.is_empty() && blank_render(reply) {
+        if at != to { fail invalid }
+        uniform.push(at)
+    }
+    uniform
+}
+
+priv fn frame_batch(b: Bench, dir: str, at: u64, to: u64, cpu: bool, say: |str| -> ()) -> (str, Vec<u64>, u64)
+    needs { std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let args: Vec<str> = ["render.sequence", "--out_dir", dir.clone(), "--frame_start", "$at", "--frame_end", "$to"]
+    if cpu { args.append_cloned(["--device", "CPU"]) }
+    let result = b.render(args, |t| say(t))?
+    // Baku reports warm-frame latency separately from worker startup.
+    let elapsed = scene_field(result, "steady_frame_ms").as_f64() ?? 0.0
+    let ms = if elapsed >= 1.0 && elapsed <= 14_400_000.0 { std.f64.round(elapsed).to_u64() } else { 0u64 }
+    (json_text(result, "device"), sequence_blanks(result, at, to, cpu)?, ms)
+}
+
+/// Keep healthy frames and check just the contiguous runs the worker marked
+/// blank. A matching CPU blank can be intentional and does not retire the GPU.
+/// A failed graphics worker or an actual dropout switches this shot to CPU.
+priv fn render_chunk(b: Bench, dir: str, at: u64, to: u64, world: bool, blend: str, mut d: BakuDevice, progress: str, say: |str| -> ()) -> u64
+    needs { std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let (backend, blank, ms) = loop {
+        match try frame_batch(b, dir, at, to, d.cpu, |t| say(t)) {
+            .Ok(done) => break done.clone(),
+            .Err(e) => {
+                if d.cpu || !gpu_worker_failure(e) { fail e.clone() }
+                let interrupted = world && d.can_retry_metal(e)
+                if interrupted || (e.message.contains("render base differs") && d.reopened < BAKU_REOPENS) {
+                    if interrupted {
+                        // A partial range is unconfirmed. Leave the marker at
+                        // its first frame and overwrite only this same range.
+                        d.retried_metal = true
+                        say("Metal was interrupted · retrying frames $at–$to from the saved scene")
+                    } else {
+                        d.reopened += 1
+                        say("Reopening the saved scene for the graphics card · ${d.reopened} of $BAKU_REOPENS")
+                    }
+                    if (try b.ask(120, ["session.open", "--path", blend.clone()])) is .Err(err) {
+                        // A failed open may leave no scene. Rebuild before
+                        // asking the CPU, preserving cancellation and busy errors.
+                        if world && err.code == "baku_failed" { d.fallback("Baku could not reopen its checkpoint.", |t| say(t)) }
+                        fail err.clone()
+                    }
+                } else if world {
+                    d.fallback(first_line(e.message), |t| say(t))
+                } else { fail e.clone() }
+            },
+        }
+    }
+    d.frame_ms = ms
+    if !d.backends.contains(backend) {
+        d.backends.push(backend.clone())
+        say("$progress · Baku · $backend · frames $at–$to")
+    }
+    // EEVEE and Workbench report "GPU" and do not support --device CPU.
+    if !world || blank.is_empty() || backend == "CPU" || backend == "GPU" { return blank.len() }
+    let (i, confirmed) = (0u64, 0u64)
+    while i < blank.len() {
+        let start = blank[i]
+        i += 1
+        while i < blank.len() && blank[i] == blank[i - 1] + 1 { i += 1 }
+        let end = blank[i - 1]
+        say("Checking uniform frames $start–$end on the local CPU")
+        let (_, flat, _) = frame_batch(b, dir, start, end, true, |t| say(t))?
+        if !d.backends.contains("CPU") { d.backends.push("CPU") }
+        confirmed += flat.len()
+        d.checked += end - start + 1
+    }
+    if confirmed < blank.len() { d.fallback("The graphics card produced a blank frame that rendered correctly on CPU.", |t| say(t)) }
+    confirmed
+}
+
+test "Metal can retry one interrupted range from a portable checkpoint" {
+    let interrupted = "Command buffer not completed. status = 5. Impacting Interactivity"
+    let error = crimson_err("baku_failed", interrupted)
+    let device = BakuDevice { portable: true }
+    assert device.can_retry_metal(error)
+    for code in ["busy", "stopped", "bad_scene", "baku_incomplete"] {
+        assert !device.can_retry_metal(crimson_err(code, interrupted))
+    }
+    for message in ["GPU out of memory. $interrupted", "$interrupted MTLCommandBufferErrorOutOfMemory",
+        "GPU render worker: process exited before replying", "render base differs"] {
+        assert !device.can_retry_metal(crimson_err("baku_failed", message))
+    }
+    device.portable = false
+    assert !device.can_retry_metal(error)
+    device.portable = true
+    device.cpu = true
+    assert !device.can_retry_metal(error)
+    device.cpu = false
+    device.retried_metal = true
+    assert !device.can_retry_metal(error)
+}
+
+test "an empty blank list does not trigger a CPU retry" {
+    assert gpu_worker_failure(crimson_err("baku_failed", "GPU render worker: process exited before replying"))
+    assert gpu_worker_failure(crimson_err("baku_failed", "Command buffer not completed"))
+    assert !gpu_worker_failure(crimson_err("stopped", "Command buffer not completed"))
+    assert !gpu_worker_failure(crimson_err("bad_scene", "render base differs"))
+    assert !blank_render(std.json.Value.parse(r#"{"blank_frames":[]}"#)?)
+    assert blank_render(std.json.Value.parse(r#"{"blank_frames":[2]}"#)?)
+    assert blank_render(std.json.Value.parse(r#"{"stats":{"is_blank":true}}"#)?)
+}
+
+/// Literal inscriptions belong to the set. Suppress a separate overlay only
+/// when a text object actually consumes the shot's headline.
+priv fn uses_scene_headline(scene: std.json.Value) -> bool {
+    if scene.get_view("objects") is .Some(objects) {
+        for i in 0..objects.len() {
+            if objects.at_view(i) is .Some(o) && json_text(o, "type") == "letters" && o.get_view("text").is_none() { return true }
+        }
+    }
+    false
+}
+
+test "Baku inscriptions leave the headline available for a separate overlay" {
+    let labels = std.json.Value.parse(r#"{"objects":[{"type":"letters","text":"01"},{"type":"letters","text":"02"}]}"#)?
+    let mixed = std.json.Value.parse(r#"{"objects":[{"type":"letters","text":"01"},{"type":"letters"}]}"#)?
+    assert !uses_scene_headline(labels) && uses_scene_headline(mixed)
+    assert uses_scene_headline(std.json.Value.parse(r#"{"objects":[{"type":"letters"}]}"#)?)
+}
+
+test "Baku prepares only a portable checkpoint on a cold external GPU worker" {
+    let cold = std.json.Value.parse(r#"{"gpu":{"enabled":true,"authoring_enabled":false,"backend":"lazy","worker_pid":null}}"#)?
+    assert cold_baku_gpu(cold)
+    for input in [r#"{}"#, r#"{"gpu":{"enabled":true}}"#,
+        r#"{"gpu":{"enabled":false,"authoring_enabled":false,"backend":"lazy","worker_pid":null}}"#,
+        r#"{"gpu":{"enabled":true,"authoring_enabled":true,"backend":"lazy","worker_pid":null}}"#,
+        r#"{"gpu":{"enabled":true,"authoring_enabled":false,"backend":"lazy","worker_pid":42}}"#,
+        r#"{"gpu":{"enabled":true,"authoring_enabled":false,"backend":"METAL","worker_pid":null}}"#] {
+        assert !cold_baku_gpu(std.json.Value.parse(input)?)
+    }
+    let mine = "shot.partial.blend"
+    let saved = std.json.Value.parse(r#"{"path":"shot.partial.blend","bytes":42}"#)?
+    assert portable_baku_save(saved, mine)
+    assert !portable_baku_save(saved, "other.partial.blend")
+    assert !portable_baku_save(std.json.Value.parse(r#"{"path":"shot.partial.blend","bytes":0}"#)?, mine)
+    assert !portable_baku_save(std.json.Value.parse(r#"{"path":"shot.partial.blend","bytes":42,"problems":["asset"]}"#)?, mine)
 }
