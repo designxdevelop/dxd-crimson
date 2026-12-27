@@ -24,9 +24,11 @@ with tempfile.TemporaryDirectory(prefix="crimson-editor-") as workspace:
     browser = stand_in(Path(workspace), "browser", __file__, "--unexpected-browser", opened)
     env = dict(os.environ, CRIMSON_HOME=workspace, CRIMSON_CHROME=str(browser), CRIMSON_NO_UPDATE_CHECK="1")
     subprocess.run([sys.executable, "examples/motion-study/create.py", workspace], env=env, check=True)
-    panels = ("editor", "timelines", "motion", "export", "canvas", "providers", "compare", "workshop")
+    panels = ("editor", "timelines", "motion", "export", "canvas", "providers", "models", "compare", "workshop")
     rendered = {}
-    for panel, size in [(name, "1440x900") for name in panels] + [("editor", "720x760"), ("editor", "480x520")]:
+    for panel, size in [(name, "1440x900") for name in panels] + [
+        ("editor", "720x760"), ("editor", "480x520"), ("providers", "480x520"), ("models", "480x520")
+    ]:
         frame = out / f"{panel}-{size}.png"
         subprocess.run([binary, "app", "--headless-render", frame, "--panel", panel, "--size", size],
                        env=env, check=True, timeout=60)

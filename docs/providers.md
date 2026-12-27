@@ -1,6 +1,8 @@
 # Models, providers and Director
 
-Add keys in **Settings**, then open **Models** to pick a provider and model for each task. Choose **Save** to keep the choices in this project. In the desktop app, **Default models** on the home screen sets the starting choices for new projects. You can also check **Also use these models for new projects** while saving an existing project’s choices. New projects start with direct Gemini for writing, direction, images, video, voice and music. Adding another key leaves these choices in place until you select a different provider.
+Add keys in **Settings**, then open **Choose providers & models**. Select a provider for a task and click the model name. The current choice appears first with a checkmark. Type part of a name, such as `GPT mini`, then click a result or use **↑**, **↓** and **Enter**. **Esc** dismisses the search. To use an unlisted model, paste its full ID and click **Use custom ID**. For Director and image-to-video, choose a specific provider to override **Automatic**.
+
+Choose **Save** to keep the choices in this project. **Default models** on the home screen sets the starting choices for new projects. You can also check **Also use these models for new projects** while saving an existing project’s choices. New projects start with direct Gemini for writing, direction, images, video, voice and music. Adding another key leaves these choices in place until you select a different provider.
 
 The desktop app stores credentials in the macOS Keychain, Windows Credential Manager or the Linux desktop keyring. If the Linux keyring is unavailable, Crimson uses an owner-only file. An environment variable for that provider takes precedence over a saved key. **Forget saved key** removes the local copy. If **Environment** still appears, unset the provider’s environment variable and restart Crimson to disconnect it.
 
@@ -15,7 +17,7 @@ Gemini also accepts `GOOGLE_API_KEY`. Zen checks `OPENCODE_API_KEY`, `OPENCODE_Z
 
 ## Check model access
 
-Opening the desktop model picker refreshes linked model lists on demand with **Refresh models**. A catalog request sends the provider its credential and requests available model IDs. It sends no project data and starts no generation. Built-in choices and manual IDs remain available if a refresh fails.
+Searching the list works offline. Choose **Refresh models** to request available model IDs from linked providers. A catalog request sends the provider its credential. It sends no project data and starts no generation. If a refresh fails, you can still use the last available list or enter a custom ID.
 
 Use `crimson providers --json` to check for local credentials, `crimson models --provider zen` to test one account’s catalog access, or `crimson models` for every linked provider. Zen returns [models available to the key’s workspace](https://opencode.ai/docs/console/api/models/). The `models` array contains all compatible IDs. The `images`, `videos`, `voices` and `captions` arrays identify media choices.
 

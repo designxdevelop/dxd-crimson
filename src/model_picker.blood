@@ -1,0 +1,220 @@
+namespace dxd_crimson
+
+// Search is transient. Only an explicit choice changes the providers sheet's draft.
+pub struct ModelPicker {
+    pub task: Option<u64> = .None,
+    pub query: str = "",
+    pub choices: Vec<str> = [],
+    pub matches: Vec<str> = [],
+    pub cursor: u64 = 0,
+    pub scroll: f32 = 0.0,
+}
+
+@derive(Eq)
+pub enum ModelPick {
+    Open(u64), Dismiss, Up, Down, Roll(f32), Accept, Choose(str), Custom, Default,
+}
+
+priv const MODEL_ROW_H: f32 = 36.0
+
+priv fn model_button_id(task: u64) -> ui.Id {
+    card_id().child("providers_sheet").child("providers_scroll").child("task_$task").child("task_${task}_model_row").child("model")
+}
+
+priv fn model_card_id() -> ui.Id {
+    ui.Id.root().child("frame").child("model_picker").child("center").child("middle").child("card")
+}
+
+priv fn model_button(mut v: ui.View<StudioMsg>, task: u64, selected: str) {
+    let name = if selected.is_empty() { "Provider default" } else { selected.clone() }
+    let st = v.style(ui.Style {
+        bg: .Some(rgb(WELL)), hover_bg: .Some(rgb(RAISED)), border_w: 1.0,
+        border: .Some(rgb(LINE)), hover_border: .Some(rgb(FAINT)), radius: 5.0, pad: ui.Insets.xy(10.0, 0.0),
+    })
+    v.row("model", ui.Box { h: pt(34.0), style: st, align: .Center, gap: 8.0 }) { mut v =>
+        v.on_click(StudioMsg.Model(.Open(task)))
+        v.on_key(.Down, ui.Mods {}, StudioMsg.Model(.Open(task)))
+        v.describe(0u8, "${task_title(task)} model: $name")
+        let ink = v.style(ui.Style { color: .Some(rgb(TEXT)), font: ui.Font.sized(13.0, own_face(ui.FACE_MEDIUM)) })
+        v.text_box("name", name, .Fill, pt(20.0), ink)
+        symbol(mut v, "more", "chevron.down", 10.0, MUTED)
+    }
+}
+
+// Match names like “GPT 5.4 mini” as well as the exact ID. Keep the original
+// spelling for display and selection, even for case-sensitive custom IDs.
+priv fn model_search_key(text: str) -> str {
+    std.text.lower(text).replace("-", "").replace("_", "").replace(".", "").replace("/", "").replace(" ", "")
+}
+
+priv fn filter_models(mut picker: ModelPicker) {
+    let query = picker.query.trim()
+    let words = query.split_whitespace().map(|word| model_search_key(word))
+    let matches: Vec<str> = []
+    if picker.choices.contains(query) { matches.push(query.clone()) }
+    for id in picker.choices {
+        if id == query { continue }
+        let name = model_search_key(id)
+        if !words.any(|word| word.is_empty() || !name.contains(word)) { matches.push(id.clone()) }
+    }
+    picker.matches = matches
+    picker.cursor = 0
+    picker.scroll = 0.0
+}
+
+priv fn load_model_choices(mut state: ProvidersUi, task: u64) {
+    if task >= 8 { return }
+    let route = get_route(state.draft, task)
+    if route == "auto" { return }
+    let query = if state.picker.task == .Some(task) { state.picker.query.clone() } else { "" }
+    let picker = ModelPicker { task: .Some(task), query }
+    let current = raw_model(state, task).trim().clone()
+    let seen = Set.new<str>()
+    if providers_model_valid(route, current) {
+        let _ = seen.insert(current.clone())
+        picker.choices.push(current)
+    }
+    for id in options_for(task, route, state.draft, state.catalog) {
+        if providers_model_valid(route, id) && seen.insert(id.clone()) { picker.choices.push(id.clone()) }
+    }
+    filter_models(mut picker)
+    state.picker = picker
+}
+
+priv fn model_list_h(s: Studio) -> f32 {
+    let rows = std.f32.clamp(s.providers_ui.picker.choices.len().to_f32(), 3.0, 8.0)
+    std.f32.min(rows * MODEL_ROW_H, std.f32.max(MODEL_ROW_H, s.h - 230.0))
+}
+
+priv fn can_use_custom(picker: ModelPicker, route: str) -> bool {
+    let id = picker.query.trim()
+    providers_model_valid(route, id) && !picker.choices.contains(id)
+}
+
+priv fn model_pick(mut s: Studio, action: ModelPick, mut cmds: ui.Cmds<StudioMsg>) {
+    if !(s.sheet is .Tool) || s.tool != "providers" { return }
+    if action is .Open(task) {
+        if s.providers_ui.picker.task.is_some() { return }
+        load_model_choices(mut s.providers_ui, task)
+        if s.providers_ui.picker.task.is_some() { cmds.focus(model_card_id().child("search")) }
+        return
+    }
+    let picker = s.providers_ui.picker
+    let .Some(task) = picker.task else { return }
+    let route = get_route(s.providers_ui.draft, task)
+    let count = picker.matches.len()
+    let height = model_list_h(s)
+    let most = std.f32.max(0.0, count.to_f32() * MODEL_ROW_H - height)
+    match action {
+        .Open(_) => return,
+        .Dismiss => {},
+        .Roll(dy) => {
+            if count == 0 { return }
+            let offset = std.f32.clamp(picker.scroll + dy, 0.0, most)
+            // Return should always pick a visible result, including after a trackpad scroll.
+            let first = std.f32.ceil(offset / MODEL_ROW_H).to_u64()
+            let last = std.f32.floor((offset + height) / MODEL_ROW_H).to_u64() - 1
+            s.providers_ui.picker.cursor = std.num.clamp(picker.cursor, first, std.num.min(last, count - 1))
+            s.providers_ui.picker.scroll = offset
+            return
+        },
+        .Up | .Down => {
+            if count == 0 { return }
+            let index = if action is .Up { std.num.max(1u64, picker.cursor) - 1 } else { std.num.min(count - 1, picker.cursor + 1) }
+            let top = index.to_f32() * MODEL_ROW_H
+            let scroll = std.f32.clamp(picker.scroll, top + MODEL_ROW_H - height, top)
+            s.providers_ui.picker.cursor = index
+            s.providers_ui.picker.scroll = std.f32.clamp(scroll, 0.0, most)
+            return
+        },
+        .Choose(id) => {
+            if !picker.matches.contains(id) { return }
+            providers_set_field(mut s, PROVIDERS_FIELD_BASE + task, id)
+        },
+        .Accept => {
+            if picker.cursor >= count { return }
+            let id = picker.matches[picker.cursor].clone()
+            providers_set_field(mut s, PROVIDERS_FIELD_BASE + task, id)
+        },
+        .Custom => {
+            if !can_use_custom(picker, route) { return }
+            let id = picker.query.trim().clone()
+            providers_set_field(mut s, PROVIDERS_FIELD_BASE + task, id)
+        },
+        .Default => providers_set_field(mut s, PROVIDERS_FIELD_BASE + task, ""),
+    }
+    s.providers_ui.picker = ModelPicker {}
+    cmds.focus(model_button_id(task))
+}
+
+/// Only lay out visible rows, even for a refreshed catalog of 2,000 IDs.
+priv fn model_results(s: Studio, mut v: ui.View<StudioMsg>, task: u64) {
+    let picker = s.providers_ui.picker
+    let count = picker.matches.len()
+    let current = raw_model(s.providers_ui, task)
+    let height = model_list_h(s)
+    if count == 0 {
+        v.col("empty", ui.Box { h: pt(height), gap: 6.0, justify: .Center }) { mut v =>
+            para(mut v, "none", "No matching models", 14.0, ui.FACE_MEDIUM, TEXT, true)
+            let hint = if get_route(s.providers_ui.draft, task) == "opencode" { "Try another name or enter provider/model." }
+                else { "Try another name or paste a full model ID." }
+            para(mut v, "hint", hint, 12.5, ui.FACE_REGULAR, MUTED, true)
+        }
+        return
+    }
+    let offset = std.f32.min(picker.scroll, std.f32.max(0.0, count.to_f32() * MODEL_ROW_H - height))
+    let first = std.f32.floor(offset / MODEL_ROW_H).to_u64()
+    let end = std.num.min(count, std.f32.ceil((offset + height) / MODEL_ROW_H).to_u64())
+    let at = ui.ListAt { first, end, count, anchor: first, top: first.to_f32() * MODEL_ROW_H - offset, sticky: .None }
+    v.list("results", ui.Box { h: pt(height) }, at) { mut v =>
+        for i in first..end {
+            let id = picker.matches[i]
+            let selected = id == current
+            let st = v.style(ui.Style {
+                pad: ui.Insets.xy(10.0, 0.0), radius: 5.0,
+                bg: .Some(rgb(if i == picker.cursor { HOVER } else { PANEL })), hover_bg: .Some(rgb(HOVER)),
+            })
+            v.row_ix(i, ui.Box { h: pt(MODEL_ROW_H), style: st, gap: 8.0, align: .Center }) { mut v =>
+                v.on_click(StudioMsg.Model(.Choose(id.clone())))
+                v.describe(if selected { ui.SELECTED } else { 0u8 }, id)
+                let ink = v.style(ui.Style { color: .Some(rgb(TEXT)), font: ui.Font.sized(13.5, own_face(ui.FACE_MEDIUM)) })
+                v.text_box("id", id, .Fill, pt(22.0), ink)
+                if selected { symbol(mut v, "current", "checkmark", 12.0, TEXT) }
+            }
+        }
+    }
+    v.on_input(|move event: ui.InputEvent| -> ui.Reply<StudioMsg> {
+        match event.kind { .Wheel { dy, .. } => .Send(StudioMsg.Model(.Roll(dy))), _ => .Pass }
+    })
+}
+
+priv fn model_picker_sheet(s: Studio, mut v: ui.View<StudioMsg>) {
+    let picker = s.providers_ui.picker
+    let .Some(task) = picker.task else { return }
+    let route = get_route(s.providers_ui.draft, task)
+    v.row("heading", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        txt(mut v, "task", "${task_title(task)} model", 18.0, ui.FACE_SEMIBOLD, TEXT)
+        label(mut v, "provider", vendor_label(route))
+        v.space()
+        icon_btn(mut v, "close", "Cancel model selection", "xmark", 28.0, 12.0, false, StudioMsg.Model(.Dismiss))
+    }
+    let hint = if route == "opencode" { "Search models or enter provider/model" } else { "Search models or paste a model ID" }
+    line_field(s, mut v, "search", hint, .Tool(MODEL_SEARCH_FIELD), picker.query, .Fill)
+    v.on_key(.Up, ui.Mods {}, StudioMsg.Model(.Up))
+    v.on_key(.Down, ui.Mods {}, StudioMsg.Model(.Down))
+    v.on_key(.Enter, ui.Mods {}, StudioMsg.Model(.Accept))
+    v.on_key(.Escape, ui.Mods {}, StudioMsg.Model(.Dismiss))
+    model_results(s, mut v, task)
+    v.row("footer", ui.Box { h: pt(30.0), gap: 8.0, align: .Center }) { mut v =>
+        let count = picker.matches.len()
+        let first = std.f32.floor(picker.scroll / MODEL_ROW_H).to_u64()
+        let end = std.num.min(count, first + 8)
+        label(mut v, "count", if count > 8 { "${first + 1}–$end of $count" } else if count == 1 { "1 model" } else { "$count models" })
+        v.space()
+        if picker.query.trim().is_empty() {
+            btn(mut v, "default", "", "Use provider default", Face { tone: .Quiet, h: 30.0 }, StudioMsg.Model(.Default))
+        } else if can_use_custom(picker, route) {
+            btn(mut v, "custom", "", "Use custom ID", Face { h: 30.0 }, StudioMsg.Model(.Custom))
+        }
+    }
+}

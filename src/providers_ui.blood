@@ -5,6 +5,7 @@ namespace dxd_crimson
 
 pub const PROVIDERS_FIELD_BASE: u64 = 4000u64
 pub const PROVIDERS_KIT_NAME_FIELD: u64 = 4008u64
+priv const MODEL_SEARCH_FIELD: u64 = 4009u64
 
 pub struct ProvidersUi {
     pub open: bool = false,
@@ -24,6 +25,7 @@ pub struct ProvidersUi {
     pub selected_kit: str = "",
     /// What each task row's model field shows, indexed like the old tasks array.
     pub raw_models: Vec<str> = [],
+    pub picker: ModelPicker = ModelPicker {},
 }
 
 // ---- Offline tables from the old output panel ----------------------------------------------
@@ -238,12 +240,10 @@ priv fn key_status_word(s: Studio, id: str) -> (str, bool) {
     ("Key needed", false)
 }
 
-priv fn route_label(s: Studio, id: str) -> str {
-    let base = vendor_label(id)
-    if id != "auto" && !provider_linked(s, id) && s.credential(id).is_some() {
-        return "$base · key needed"
-    }
-    base
+priv fn route_label(id: str) -> str {
+    if id == "zen" { "Zen" }
+    else if id == "gemini" { "Gemini" }
+    else { vendor_label(id) }
 }
 
 priv fn sorted_routes(s: Studio, task: u64) -> Vec<str> {
@@ -383,13 +383,13 @@ priv fn options_for(task: u64, route: str, c: ProviderConfig, catalog: Vec<Model
         else if kind == "captions" { for id in live.captions { out.push(id.clone()) } }
         return out
     }
-    let non: Vec<str> = []
-    for id in live.images { non.push(id.clone()) }
-    for id in live.videos { non.push(id.clone()) }
-    for id in live.voices { non.push(id.clone()) }
-    for id in live.captions { non.push(id.clone()) }
+    let non = Set.new<str>()
+    for id in live.images { let _ = non.insert(id.clone()) }
+    for id in live.videos { let _ = non.insert(id.clone()) }
+    for id in live.voices { let _ = non.insert(id.clone()) }
+    for id in live.captions { let _ = non.insert(id.clone()) }
     for id in live.models {
-        if !has(non, id) && !id.starts_with("lyria-") { out.push(id.clone()) }
+        if !non.contains(id) && !id.starts_with("lyria-") { out.push(id.clone()) }
     }
     out
 }
@@ -409,6 +409,12 @@ priv fn apply_route_choice(mut c: ProviderConfig, task: u64, route_in: str, expl
         if task == 1 { c.director = ""; c.director_model = "" }
         else if task == 4 { c.image_video = ""; c.image_video_model = "" }
         return
+    }
+    // These two overrides share a field across providers. Never carry a
+    // different provider's ID over just because its spelling is valid.
+    if get_route(c, task) != route {
+        if task == 1 { c.director_model = "" }
+        if task == 4 { c.image_video_model = "" }
     }
     if key != "music" && key != "captions" {
         if key == "active" { c.active = route.clone() }
@@ -572,6 +578,7 @@ priv fn all_zen(mut s: Studio) {
 // ---- State and validation ------------------------------------------------------------------
 
 priv fn sync_raw(mut ui: ProvidersUi) {
+    ui.picker = ModelPicker {}
     let out: Vec<str> = []
     for task in 0..8u64 {
         let route = get_route(ui.draft, task)
@@ -729,6 +736,7 @@ pub fn providers_open(mut s: Studio) needs { std.sys.Fs } {
 
 pub fn providers_action(mut s: Studio, code: str, mut pool: Vec<std.sys.IoChild>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     if code == "cancel" {
+        s.providers_ui.picker = ModelPicker {}
         s.sheet = .None
         s.providers_ui.open = false
         return
@@ -789,6 +797,13 @@ pub fn providers_action(mut s: Studio, code: str, mut pool: Vec<std.sys.IoChild>
 }
 
 pub fn providers_set_field(mut s: Studio, id: u64, text: str) {
+    if id == MODEL_SEARCH_FIELD {
+        if s.providers_ui.picker.task.is_some() {
+            s.providers_ui.picker.query = text.clone()
+            filter_models(mut s.providers_ui.picker)
+        }
+        return
+    }
     if id >= PROVIDERS_FIELD_BASE && id < PROVIDERS_FIELD_BASE + 8u64 {
         let task = id - PROVIDERS_FIELD_BASE
         while s.providers_ui.raw_models.len() <= task { s.providers_ui.raw_models.push("") }
@@ -817,6 +832,7 @@ pub fn providers_set_field(mut s: Studio, id: u64, text: str) {
 }
 
 pub fn providers_field_text(s: Studio, id: u64) -> str {
+    if id == MODEL_SEARCH_FIELD { return s.providers_ui.picker.query.clone() }
     if id >= PROVIDERS_FIELD_BASE && id < PROVIDERS_FIELD_BASE + 8u64 {
         let task = id - PROVIDERS_FIELD_BASE
         return raw_model(s.providers_ui, task)
@@ -841,6 +857,9 @@ pub fn providers_catalog_ready(mut s: Studio, catalog: Vec<ModelList>, error: st
         if catalog.find_index(|row| row.id == old.id) is .None { next.push(old.clone()) }
     }
     s.providers_ui.catalog = next
+    if s.providers_ui.picker.task is .Some(task) {
+        load_model_choices(mut s.providers_ui, task)
+    }
     s.providers_ui.catalog_error = error.clone()
     s.providers_ui.checking = false
     s.providers_ui.catalog_refreshed = true
@@ -861,18 +880,28 @@ pub fn providers_catalog_ready(mut s: Studio, catalog: Vec<ModelList>, error: st
 // ---- Drawing -------------------------------------------------------------------------------
 
 priv fn scroll_height(s: Studio) -> f32 {
-    std.f32.min(680.0, std.f32.max(200.0, s.h - 220.0))
+    let reserve = if s.providers_ui.error.is_empty() { 188.0 } else { 250.0 }
+    std.f32.min(700.0, std.f32.max(180.0, s.h - reserve))
 }
 
-priv fn help_for(c: ProviderConfig, catalog: Vec<ModelList>, task: u64, route: str, selected: str) -> str {
+priv fn listed_for_task(list: ModelList, task: u64, id: str) -> bool {
+    if task == 2 { return list.images.contains(id) }
+    if task == 3 || task == 4 { return list.videos.contains(id) }
+    if task == 5 { return list.voices.contains(id) }
+    if task == 6 { return list.captions.contains(id) }
+    if task == 7 { return id.starts_with("lyria-") && list.models.contains(id) }
+    list.models.contains(id) && !id.starts_with("lyria-") && !list.images.contains(id)
+        && !list.videos.contains(id) && !list.voices.contains(id) && !list.captions.contains(id)
+}
+
+priv fn help_for(catalog: Vec<ModelList>, task: u64, route: str, selected: str) -> str {
     if route == "auto" {
         if task == 1 { return "Uses the storyboard provider and model." }
         return "Uses the text-to-video model."
     }
     if route == "opencode" { return "Uses your local OpenCode login and a provider/model ID." }
-    let options = options_for(task, route, c, catalog.clone())
     let at = catalog.find_index(|row| row.id == route)
-    if at is .Some(ix) && catalog[ix].error.is_empty() && !has(options, selected.trim()) {
+    if at is .Some(ix) && catalog[ix].error.is_empty() && !selected.is_empty() && !listed_for_task(catalog[ix], task, selected.trim()) {
         return "Your saved choice was missing from the last refresh. Check access."
     }
     if task == 2 { return "Generate a still for a scene or the first frame of a video." }
@@ -890,75 +919,89 @@ priv fn help_for(c: ProviderConfig, catalog: Vec<ModelList>, task: u64, route: s
 
 priv fn provider_row(s: Studio, mut v: ui.View<StudioMsg>, task: u64) {
     let route = get_route(s.providers_ui.draft, task)
+    let compact = s.w < 740.0
+    let routes = sorted_routes(s, task)
+    let columns = if routes.len() == 6 && s.w < 820.0 { 3u64 }
+        else if routes.len() == 4 && s.w < 520.0 { 2u64 } else { routes.len() }
     v.col("task_$task", ui.Box { gap: 5.0 }) { mut v =>
-        v.row("task_${task}_top", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-            v.col("task_${task}_label_box", ui.Box { w: pt(110.0) }) { mut v =>
-                label(mut v, "task_${task}_name", task_title(task))
+        if compact { txt(mut v, "name", task_title(task), 13.0, ui.FACE_SEMIBOLD, TEXT) }
+        for row in 0..(routes.len() / columns) {
+            v.row("routes_$row", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                if !compact {
+                    v.col("name", ui.Box { w: pt(110.0) }) { mut v =>
+                        if row == 0 { label(mut v, "title", task_title(task)) }
+                    }
+                }
+                for col in 0..columns {
+                    let rid = routes[row * columns + col]
+                    chip(mut v, "route_${task}_$rid", route_label(rid), rid == route, StudioMsg.ToolAct("providers:route:${task_key(task)}:$rid"))
+                }
             }
-            for rid in sorted_routes(s, task) {
-                let on = if rid == "auto" { route == "auto" } else { rid == route }
-                chip(mut v, "route_${task}_$rid", route_label(s, rid), on, StudioMsg.ToolAct("providers:route:${task_key(task)}:$rid"))
-            }
-        }
-        v.row("task_${task}_model_row", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-            v.col("task_${task}_model_label_box", ui.Box { w: pt(110.0) }) { mut v =>
-                label(mut v, "task_${task}_model_label", if route == "auto" { "Automatic" } else { "Model ID" })
-            }
-            let raw = providers_field_text(s, PROVIDERS_FIELD_BASE + task)
-            let hint = if route == "auto" { "Automatic" }
-                else if route == "opencode" { "provider/model" }
-                else { "Model ID" }
-            line_field(s, mut v, "task_${task}_field", hint, .Tool(PROVIDERS_FIELD_BASE + task), raw, .Fill)
         }
         let selected = providers_field_text(s, PROVIDERS_FIELD_BASE + task)
+        if route != "auto" {
+            v.row("task_${task}_model_row", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                if !compact {
+                    v.col("task_${task}_model_label_box", ui.Box { w: pt(110.0) }) { mut v =>
+                        label(mut v, "task_${task}_model_label", "Model")
+                    }
+                }
+                model_button(mut v, task, selected)
+            }
+        }
         let trimmed = selected.trim().clone()
         if route != "auto" && !trimmed.is_empty() && !providers_model_valid(route, trimmed) {
             para(mut v, "task_${task}_advice", "Use a valid model ID for this task. Store keys only in Settings.", 11.5, ui.FACE_REGULAR, WARN, false)
         } else {
-            para(mut v, "task_${task}_advice", help_for(s.providers_ui.draft, s.providers_ui.catalog, task, route, selected), 11.5, ui.FACE_REGULAR, MUTED, false)
+            para(mut v, "task_${task}_advice", help_for(s.providers_ui.catalog, task, route, selected), 11.5, ui.FACE_REGULAR, MUTED, false)
         }
+    }
+}
+
+priv fn provider_status(s: Studio, mut v: ui.View<StudioMsg>) {
+    let state = s.providers_ui
+    let columns: Vec<ui.GridTrack> = Vec.filled(if s.w < 790.0 { 2u64 } else { 4u64 }, .Fr { n: 1.0 })
+    v.grid("provider_keys", ui.Box { gap: 6.0 }, columns) { mut v =>
+        for id in ["gemini", "openai", "anthropic", "zen"] {
+            let (words, ok) = key_status_word(s, id)
+            let at = state.catalog.find_index(|row| row.id == id)
+            let summary = if at is .Some(ix) && state.catalog[ix].error.is_empty() && ok {
+                "${state.catalog[ix].models.len()} models"
+            } else { words }
+            v.row("key_$id", ui.Box { gap: 5.0, align: .Center }) { mut v =>
+                txt(mut v, "name", route_label(id), 12.0, ui.FACE_MEDIUM, TEXT)
+                txt(mut v, "state", summary, 12.0, ui.FACE_REGULAR, if ok { MUTED } else { FAINT })
+            }
+        }
+    }
+    if !state.catalog_error.is_empty() {
+        para(mut v, "catalog_error", state.catalog_error, 12.0, ui.FACE_REGULAR, WARN, false)
+    }
+    for row in state.catalog {
+        if !row.error.is_empty() {
+            para(mut v, "catalog_${row.id}", "${provider_label(row.id)} · ${row.error}", 12.0, ui.FACE_REGULAR, WARN, false)
+        }
+    }
+    if state.catalog.is_empty() && state.catalog_refreshed && !state.checking && state.catalog_error.is_empty() {
+        para(mut v, "catalog_empty", "No linked keys found. Add a key in Settings.", 12.0, ui.FACE_REGULAR, FAINT, false)
     }
 }
 
 pub fn providers_sheet(s: Studio, mut v: ui.View<StudioMsg>) {
     let state = s.providers_ui
+    let compact = s.w < 740.0
     v.col("providers_sheet", ui.Box { gap: 8.0 }) { mut v =>
         v.row("providers_top", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            let sub = if s.home { "For new projects" }
-                else if s.p.name.is_empty() { "Choose a model for each task." }
-                else { "${s.p.name} · Choose a model for each task.".clone() }
+            let sub = if s.home { "For new projects" } else if compact { "For this project" }
+                else { "Click a model to search by name or enter a custom ID." }
             para(mut v, "providers_sub", sub, 12.5, ui.FACE_REGULAR, MUTED, false)
-            v.space()
             btn(mut v, "refresh_models", "arrow.clockwise", if state.checking { "Checking models…" } else { "Refresh models" }, Face { h: 30.0, off: state.checking }, StudioMsg.ToolAct("providers:refresh"))
         }
-        if !state.catalog_error.is_empty() {
-            para(mut v, "catalog_error", state.catalog_error, 12.0, ui.FACE_REGULAR, WARN, false)
-        }
-        v.row("provider_keys", ui.Box { gap: 12.0, align: .Center }) { mut v =>
-            for id in ["gemini", "openai", "anthropic", "zen"] {
-                let (key_words, ok) = key_status_word(s, id)
-                v.row("key_$id", ui.Box { gap: 4.0, align: .Center }) { mut v =>
-                    txt(mut v, "name", provider_label(id), 12.0, ui.FACE_MEDIUM, TEXT)
-                    txt(mut v, "state", key_words, 12.0, ui.FACE_REGULAR, if ok { MUTED } else { FAINT })
-                }
-            }
-        }
-        if !state.catalog.is_empty() {
-            for i in 0..state.catalog.len() {
-                let row = state.catalog[i]
-                let name = if provider_label(row.id).is_empty() { row.id.clone() } else { provider_label(row.id) }
-                let words = if !row.error.is_empty() { "$name · ${row.error}" }
-                    else { "$name · ${row.models.len()} models" }
-                para(mut v, "catalog_row_$i", words, 12.0, ui.FACE_REGULAR, if !row.error.is_empty() { WARN } else { MUTED }, false)
-            }
-        } else if state.checking {
-            para(mut v, "catalog_wait", "Checking linked provider model lists…", 12.0, ui.FACE_REGULAR, FAINT, false)
-        } else if state.catalog_refreshed {
-            para(mut v, "catalog_empty", "No linked keys found. Add a key in Settings.", 12.0, ui.FACE_REGULAR, FAINT, false)
-        }
         v.scroll("providers_scroll", ui.Box { h: pt(scroll_height(s)), gap: 10.0 }) { mut v =>
+            provider_status(s, mut v)
             label(mut v, "kits_label", "Starter kits")
-            v.row("kit_choices", ui.Box { gap: 5.0, align: .Center }) { mut v =>
+            let kit_columns: Vec<ui.GridTrack> = Vec.filled(if compact { 3u64 } else { 5u64 }, .Fr { n: 1.0 })
+            v.grid("kit_choices", ui.Box { gap: 5.0 }, kit_columns) { mut v =>
                 chip(mut v, "kit_custom", "Custom mix", state.selected_kit.is_empty(), StudioMsg.ToolAct("providers:kit:custom"))
                 for i in 0..builtin_count() {
                     let id = "builtin:$i"
@@ -966,19 +1009,20 @@ pub fn providers_sheet(s: Studio, mut v: ui.View<StudioMsg>) {
                 }
             }
             if !state.kits.is_empty() {
-                v.row("saved_kits", ui.Box { gap: 5.0, align: .Center }) { mut v =>
+                let saved_columns: Vec<ui.GridTrack> = Vec.filled(if compact { 2u64 } else { 3u64 }, .Fr { n: 1.0 })
+                v.grid("saved_kits", ui.Box { gap: 5.0 }, saved_columns) { mut v =>
                     for i in 0..state.kits.len() {
                         let id = "saved:$i"
-                        chip(mut v, "kit_saved_$i", "My kit · ${state.kits[i].name}", state.selected_kit == id, StudioMsg.ToolAct("providers:kit:$id"))
+                        chip(mut v, "kit_saved_$i", clipped_name(state.kits[i].name, 22), state.selected_kit == id, StudioMsg.ToolAct("providers:kit:$id"))
                     }
                 }
             }
-            let reason = if !state.note.is_empty() { state.note.clone() }
-                else { "Choose a kit as a starting point, then change any model." }
-            para(mut v, "kit_reason", reason, 12.0, ui.FACE_REGULAR, MUTED, false)
+            if !state.note.is_empty() {
+                para(mut v, "kit_reason", state.note, 12.0, ui.FACE_REGULAR, MUTED, false)
+            }
             v.row("kit_actions", ui.Box { gap: 6.0, align: .Center }) { mut v =>
                 btn(mut v, "save_kit", "plus", "Save kit…", Face { h: 30.0 }, StudioMsg.ToolAct("providers:save_kit"))
-                btn(mut v, "zen_all", "sparkles", "Use Zen for all supported tasks", Face { h: 30.0 }, StudioMsg.ToolAct("providers:all_zen"))
+                btn(mut v, "zen_all", "sparkles", if compact { "Use Zen" } else { "Use Zen for all supported tasks" }, Face { h: 30.0 }, StudioMsg.ToolAct("providers:all_zen"))
                 v.space()
                 if state.selected_kit.starts_with("saved:") {
                     btn(mut v, "delete_kit", "trash", "Delete kit", Face { tone: .Quiet, h: 30.0 }, StudioMsg.ToolAct("providers:delete_kit"))
@@ -991,8 +1035,10 @@ pub fn providers_sheet(s: Studio, mut v: ui.View<StudioMsg>) {
                     btn(mut v, "cancel_kit", "", "Cancel", Face { tone: .Quiet, h: 34.0 }, StudioMsg.ToolAct("providers:cancel_kit"))
                 }
             }
-            air(mut v, "kit_air")
-            label(mut v, "tasks_label", "Models by task")
+            if !compact {
+                air(mut v, "kit_air")
+                label(mut v, "tasks_label", "Models by task")
+            }
             for task in 0..8u64 { provider_row(s, mut v, task) }
             if !s.home {
                 v.row("defaults_box", ui.Box { h: pt(30.0), align: .Center }) { mut v =>

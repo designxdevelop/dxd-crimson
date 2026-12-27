@@ -21,6 +21,10 @@ Crimson is now a fully native Blood desktop app with a **Workshop** for 1.5: a s
 
 The old Web Studio and WebKit views are gone. The Windows, Mac and Linux desktop UI is native Blood only. Older project folders migrate automatically to `.crimson` packages when Home opens; `crimson migrate` does the same from the terminal.
 
+## New in 1.5.3
+
+In **Settings → Choose providers & models**, click a model to browse the list or search by name. Use **↑** and **↓** to move through matches, **Enter** to choose, and **Esc** to go back. Search works offline. **Refresh models** checks your linked providers. Choose **Save** to apply your changes.
+
 ## New in 1.5.2
 
 Crimson uses Baku 0.7.5 for local sets and ships Bloodshot 0.1.1 on Apple silicon. Small 3D previews keep their original size and frame rate when below the preview limits. Interrupted Baku renders start fresh after a renderer upgrade. Finished takes stay available. The native editor now uses Blood 0.0.24, including its mouse handling on Windows, X11 and Wayland.

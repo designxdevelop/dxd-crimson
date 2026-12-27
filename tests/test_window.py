@@ -186,7 +186,9 @@ def check_media(win, home):
         return {shot["video_path"] for shot in json.loads(win.file.read_text())["shots"]}
 
     folder, before = win.file.parent, win.cuts()
-    click(42, 747)
+    # Media is the fourth tile from the bottom, above Words, Style and Workshop.
+    tile_height = min(58, max(27, (win.h - 8 - 31) / 16))
+    click(42, round(8 + 22 + 12.5 * tile_height))
     win.look("media")
     click(1278, 239)
     wait(lambda: paths() != {str(home / "film.mp4")}, "the film was not copied into the project")

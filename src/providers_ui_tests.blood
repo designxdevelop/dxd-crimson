@@ -283,3 +283,129 @@ test "the providers sheet draws its controls" {
         assert on_screen(s, [sheet.child("providers_top").child("refresh_models"), sheet.child("providers_scroll").child("kit_actions").child("save_kit"), sheet.child("providers_scroll").child("kit_actions").child("zen_all"), sheet.child("providers_scroll").child("task_0"), sheet.child("providers_actions").child("providers_save"), sheet.child("providers_actions").child("providers_cancel")])
     }
 }
+
+priv fn picker_input(mut s: Studio, move msg: StudioMsg, move cmds: ui.Cmds<StudioMsg>) -> ui.Cmds<StudioMsg> {
+    if msg is .Model(action) { model_pick(mut s, action, mut cmds) }
+    if msg is .Set { field: .Tool(id), text } { set_tool_field(mut s, id, text) }
+    if msg is .Tool("close") { s.sheet = .None }
+    cmds
+}
+
+priv fn picker_click(mut scene: ui.Scene<StudioMsg>, mut s: Studio, id: ui.Id) {
+    let .Some(r) = scene.rect_of(id) else { assert false; return }
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    scene.input_with(mut s, ui.Input.Down { x, y }, draw_studio, picker_input)
+    scene.input_with(mut s, ui.Input.Up { x, y }, draw_studio, picker_input)
+    let _ = scene.step_outline_with(s, mut ui.FakeShell {}, ui.OutlineText {}, draw_studio)
+}
+
+test "model picker opens with keyboard focus, searches, accepts and dismisses in the native sheet" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let s = new_studio("/work", "/nowhere", providers_test_project())
+        providers_open(mut s)
+        s.sheet = .Tool
+        s.tool = "providers"
+        let scene = ui.Scene.open<StudioMsg>(2048u64, s.w, s.h)
+        let _ = scene.step_outline_with(s, mut ui.FakeShell {}, ui.OutlineText {}, draw_studio)
+        picker_click(mut scene, mut s, model_button_id(0))
+        assert s.providers_ui.picker.task == .Some(0) && scene.focused() == model_card_id().child("search")
+        scene.input_with(mut s, ui.Input.Commit { text: "GeMINi 4" }, draw_studio, picker_input)
+        assert s.providers_ui.picker.matches == ["gemini-4-neon", "gemini-4-carbon"]
+        scene.input_with(mut s, ui.Input.Key { key: .Down }, draw_studio, picker_input)
+        assert s.providers_ui.picker.cursor == 1 && s.providers_ui.draft == s.p.provider
+        scene.input_with(mut s, ui.Input.Key { key: .Enter }, draw_studio, picker_input)
+        let _ = scene.step_outline_with(s, mut ui.FakeShell {}, ui.OutlineText {}, draw_studio)
+        assert s.providers_ui.picker.task.is_none() && scene.focused() == model_button_id(0)
+        assert s.providers_ui.draft.gemini_text_model == "gemini-4-carbon" && s.p.provider.gemini_text_model == "gemini-4-neon"
+        picker_click(mut scene, mut s, model_button_id(0))
+        assert s.providers_ui.picker.query.is_empty() && s.providers_ui.picker.matches[0] == "gemini-4-carbon"
+        scene.input_with(mut s, ui.Input.Key { key: .Escape }, draw_studio, picker_input)
+        assert s.sheet is .Tool && s.providers_ui.picker.task.is_none() && s.providers_ui.draft.gemini_text_model == "gemini-4-carbon"
+        let _ = scene.step_outline_with(s, mut ui.FakeShell {}, ui.OutlineText {}, draw_studio)
+        picker_click(mut scene, mut s, model_button_id(0))
+        picker_click(mut scene, mut s, model_card_id().child("results").index(1))
+        assert s.providers_ui.picker.task.is_none() && s.providers_ui.draft.gemini_text_model == "gemini-4-neon"
+    }
+}
+
+test "model picker handles live catalogs, scrolling, custom IDs and stale selections without writing the project" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let s = new_studio("/work", "/nowhere", providers_test_project())
+        let cmds = ui.Cmds.new<StudioMsg>()
+        providers_open(mut s)
+        s.sheet = .Tool
+        s.tool = "providers"
+        s.home = true
+        let before = s.p.provider.clone()
+        model_pick(mut s, .Open(1), mut cmds)
+        assert s.providers_ui.picker.task.is_none()
+        model_pick(mut s, .Open(0), mut cmds)
+        providers_set_field(mut s, MODEL_SEARCH_FIELD, "new")
+        assert s.providers_ui.picker.matches.is_empty()
+        let list = ModelList { id: "gemini", models: ["gemini-new-image", "gemini-new-tts", "lyria-new"],
+            images: ["gemini-new-image"], voices: ["gemini-new-tts"] }
+        for i in 0..1997u64 { list.models.push("gemini-new-$i") }
+        providers_catalog_ready(mut s, [list], "")
+        assert s.providers_ui.picker.matches.len() == 1997
+        assert s.providers_ui.picker.matches[0] == "gemini-new-0"
+        model_pick(mut s, .Choose("gemini-4-carbon"), mut cmds)
+        assert s.providers_ui.draft == before && s.providers_ui.picker.task == .Some(0)
+        let scene = ui.Scene.open<StudioMsg>(2048u64, s.w, s.h)
+        let _ = scene.step_outline_with(s, mut ui.FakeShell {}, ui.OutlineText {}, draw_studio)
+        let .Some(r) = scene.rect_of(model_card_id().child("results")) else { assert false; return }
+        scene.input_with(mut s, ui.Input.Wheel { x: r.x + 30.0, y: r.y + 12.0, dy: 108.0 }, draw_studio, picker_input)
+        assert s.providers_ui.picker.scroll == 108.0 && s.providers_ui.picker.cursor == 3
+        model_pick(mut s, .Up, mut cmds)
+        assert s.providers_ui.picker.cursor == 2 && s.providers_ui.picker.scroll == 72.0
+        providers_set_field(mut s, MODEL_SEARCH_FIELD, "gemini new")
+        for _ in 0..12u64 { model_pick(mut s, .Down, mut cmds) }
+        assert s.providers_ui.picker.cursor == 12 && s.providers_ui.picker.scroll >= 5.0 * MODEL_ROW_H
+        providers_set_field(mut s, MODEL_SEARCH_FIELD, "sk-invalid")
+        model_pick(mut s, .Custom, mut cmds)
+        model_pick(mut s, .Accept, mut cmds)
+        assert s.providers_ui.picker.task.is_some() && s.providers_ui.picker.cursor == 0 && s.providers_ui.picker.scroll == 0.0
+        providers_set_field(mut s, MODEL_SEARCH_FIELD, " custom-name ")
+        model_pick(mut s, .Custom, mut cmds)
+        assert s.providers_ui.draft.gemini_text_model == "custom-name" && s.p.provider == before
+        model_pick(mut s, .Open(0), mut cmds)
+        assert s.providers_ui.picker.matches[0] == "custom-name"
+        providers_set_field(mut s, MODEL_SEARCH_FIELD, "new 1996")
+        assert s.providers_ui.picker.matches == ["gemini-new-1996"]
+        model_pick(mut s, .Accept, mut cmds)
+        assert s.providers_ui.draft.gemini_text_model == "gemini-new-1996" && model_defaults("/work") == before
+        save_providers(mut s)
+        assert model_defaults("/work").gemini_text_model == "gemini-new-1996"
+    }
+}
+
+test "model picker offers distinct offline options for every route and resets shared overrides on provider changes" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let s = new_studio("/work", "/nowhere", providers_test_project())
+        let cmds = ui.Cmds.new<StudioMsg>()
+        providers_open(mut s)
+        s.sheet = .Tool
+        s.tool = "providers"
+        for task in 0..8u64 {
+            for route in routes_for(task) {
+                choose_route(mut s, task, route)
+                model_pick(mut s, .Open(task), mut cmds)
+                if route == "auto" { assert s.providers_ui.picker.task.is_none(); continue }
+                let options = s.providers_ui.picker.matches.clone()
+                assert !options.is_empty() && options[0] == raw_model(s.providers_ui, task)
+                let seen = Set.new<str>()
+                for id in options { assert providers_model_valid(route, id) && seen.insert(id.clone()) }
+                model_pick(mut s, .Choose(options[options.len() - 1].clone()), mut cmds)
+                assert get_model_for_task(s.providers_ui.draft, task) == options[options.len() - 1]
+            }
+        }
+        choose_route(mut s, 1, "anthropic")
+        choose_route(mut s, 1, "openai")
+        assert s.providers_ui.draft.director_model == "gpt-6.3-astra"
+        choose_route(mut s, 4, "zen")
+        providers_set_field(mut s, PROVIDERS_FIELD_BASE + 4, "seedance-2.5")
+        choose_route(mut s, 4, "gemini")
+        assert s.providers_ui.draft.image_video_model == "gemini-omni-1.2-flash"
+        assert s.p.provider == ProviderConfig {} && s.jobs.is_empty()
+    }
+}
