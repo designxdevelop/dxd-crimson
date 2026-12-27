@@ -76,6 +76,7 @@ cp "${ROOT}/opencode.json" "${APP}/Contents/Resources/opencode.json"
 cp -R "${ROOT}/bridges" "${APP}/Contents/Resources/bridges"
 cp -R "${ROOT}/assets" "${APP}/Contents/Resources/assets"
 cp -R "${ROOT}/.opencode" "${APP}/Contents/Resources/.opencode"
+cp -R "${ROOT}/skills" "${APP}/Contents/Resources/skills"
 find "${APP}/Contents/Resources" -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null || true
 
 echo "==> 3. Generating AppIcon.icns..."

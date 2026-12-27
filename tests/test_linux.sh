@@ -28,6 +28,7 @@ export HOME="${HOME:-/root}" PATH="$HOME/.local/bin:$PATH"
 CRIMSON_ARCHIVE="$ARCHIVE" sh "$HERE/scripts/install.sh"
 cd /
 crimson --version
+test -s "$HOME/.agents/skills/crimson/SKILL.md" || { echo "The installed skill is missing"; exit 1; }
 export PATH="$HOME/.local/share/Crimson/share/bridges/ffmpeg:$PATH"
 ffmpeg -version
 crimson doctor

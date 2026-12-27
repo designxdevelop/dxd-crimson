@@ -45,6 +45,7 @@ $env:CRIMSON_ARCHIVE = $archivePath
 Start-Install
 Assert 'it installs' ($code -eq 0 -and $said -match 'Installed crimson \d')
 Assert 'the PATH has its folder, and the rest as it was' ((Get-UserPath) -eq "%USERPROFILE%\own;C:\other\;$app\bin")
+Assert 'the portable skill is installed' (Test-Path "$env:USERPROFILE\.agents\skills\crimson\SKILL.md")
 Start-Install
 Assert 'a second time brings it up to date' ($code -eq 0 -and (Get-UserPath) -eq "%USERPROFILE%\own;C:\other\;$app\bin")
 Assert 'nothing is left over' (!(Get-ChildItem "$env:LOCALAPPDATA\Programs" -Force | Where-Object Name -ne Crimson))

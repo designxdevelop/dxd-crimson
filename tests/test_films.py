@@ -230,7 +230,7 @@ def mock_codex(work, args):
 def build(work):
     """A copy of the program that talks to the double. Which test is calling shows in the folder it runs in."""
     blood = shutil.which("blood") or str(Path.home() / ".blood" / "bin" / "blood")
-    for part in ("src", "native", "bridges", "web", "fonts"):
+    for part in ("src", "native", "bridges", "fonts", "skills"):
         shutil.copytree(ROOT / part, work / part)
     copy_package(ROOT, work)
     double = stand_in(work, "curl", __file__, "--mock")

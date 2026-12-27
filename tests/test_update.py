@@ -82,7 +82,7 @@ def lay_out(at, program, version):
                 os.chmod(error.filename, 0o600)
             time.sleep(.1)
     (at / "bin").mkdir(parents=True)
-    for part in "bridges", "web", "fonts", ".opencode": shutil.copytree(ROOT / part, at / "share" / part)
+    for part in "bridges", "fonts", ".opencode", "skills": shutil.copytree(ROOT / part, at / "share" / part)
     shutil.copy(ROOT / "opencode.json", at / "share")
     (at / "share/VERSION").write_text(version + "\n")
     if (ROOT / "bin").exists():

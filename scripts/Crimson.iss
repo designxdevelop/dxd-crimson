@@ -27,6 +27,7 @@ Source: "{#Stage}\Crimson\*"; DestDir: "{app}"; Flags: ignoreversion recursesubd
 Name: "{userprograms}\Crimson"; Filename: "{app}\Crimson.exe"; WorkingDir: "{%USERPROFILE}"
 
 [Run]
+Filename: "{app}\bin\crimson.exe"; Parameters: "setup --skills-only"; StatusMsg: "Linking the Crimson agent skill..."; Flags: runhidden waituntilterminated
 Filename: "{app}\Crimson.exe"; WorkingDir: "{%USERPROFILE}"; Description: "Open Crimson"; Flags: nowait postinstall skipifsilent
 
 [Code]

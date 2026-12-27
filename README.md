@@ -21,6 +21,10 @@ Crimson is now a fully native Blood desktop app with a **Workshop** for 1.5: a s
 
 The old Web Studio and WebKit views are gone. The Windows, Mac and Linux desktop UI is native Blood only. Older project folders migrate automatically to `.crimson` packages when Home opens; `crimson migrate` does the same from the terminal.
 
+## New in 1.5.1
+
+The guided `/crimson` flow is now a portable skill, [skills/crimson/SKILL.md](skills/crimson/SKILL.md). `crimson setup` writes it to `~/.agents/skills/crimson/SKILL.md`, links it into every detected OpenCode, Claude Code, Codex, Cursor and other local harness, refreshes the OpenCode `/crimson` command, and prints every link. T3 Code already scans `~/.agents/skills`; use `--skill-dir PATH` for another location. MCP setup stays separate: register Crimson's server or keep the `crimson` CLI available.
+
 ## New in 1.1
 
 The Apple silicon app includes [Bloodshot](bridges/bloodshot/README.md) for local 3D shots. Set a running time before planning, compare two takes side by side, and jump to moments flagged during export. See [storyboard and rendering controls](#storyboard-and-rendering-controls).
@@ -109,7 +113,7 @@ claude mcp add crimson -- /Applications/Crimson.app/Contents/MacOS/Crimson mcp
 codex mcp add crimson -- /Applications/Crimson.app/Contents/MacOS/Crimson mcp
 ```
 
-Any other MCP client can start the same command. Then say what you want, and give notes in the same chat:
+Any other MCP client can start the same command. In OpenCode, type `/crimson` to riff on any kind of video: it asks what you want to make, suggests directions, then builds a storyboard with whatever Crimson tools fit. You can also start with an idea, such as `/crimson a 20-second film about a lighthouse in a storm`. Or just say what you want, and give notes in the same chat:
 
 > A 30-second trailer for my podcast. Cinematic, deep voice, big ending.
 
@@ -119,7 +123,7 @@ Any other MCP client can start the same command. Then say what you want, and giv
 
 The agent plans the shots, makes them, picks the voice and the music and exports an MP4. What you get is a normal project. If it is open in the app, you watch the changes arrive.
 
-Your agent asks before a video costs more than $2. The [Crimson skill](.opencode/skills/crimson-video/SKILL.md) teaches it every tool. No agent? The [command line](docs/command-line.md) turns a brief into an MP4 with three commands.
+Your agent asks before a video costs more than $2. The [Crimson skill](skills/crimson/SKILL.md) teaches it the guided `/crimson` flow and every tool. `crimson setup` writes it to `~/.agents/skills/crimson/SKILL.md`, links it into detected OpenCode, Claude Code, Codex, Cursor and other local harness skill folders, and updates the OpenCode `/crimson` command; T3 Code reads `~/.agents/skills` directly. Use `crimson setup --skill-dir PATH` for another harness. Keep the [MCP server](#ask-your-agent-for-a-video) or the `crimson` CLI available beside the skill so it can make the video. No agent? The [command line](docs/command-line.md) turns a brief into an MP4 with three commands.
 
 ## What it costs
 

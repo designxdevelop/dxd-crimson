@@ -156,7 +156,7 @@ For an agent with MCP tools, install and authenticate OpenCode separately. Speci
 crimson opencode direct launch --model openai/gpt-6.3-astra --prompt "Review the timing and suggest cuts. Leave the project unchanged."
 ```
 
-The external Director uses OpenCode’s own model access and permission settings. It can use the `crimson_*` tools in the active workspace, including canvas, motion and delivery. See [.opencode/skills/crimson-video/SKILL.md](../.opencode/skills/crimson-video/SKILL.md) for examples. A Zen API key works directly without installing the OpenCode CLI.
+The external Director uses OpenCode’s own model access and permission settings. It can use the `crimson_*` tools in the active workspace, including canvas, motion and delivery. See [skills/crimson/SKILL.md](../skills/crimson/SKILL.md) for the portable skill, examples and tool reference. A Zen API key works directly without installing the OpenCode CLI.
 
 ## Data handling
 

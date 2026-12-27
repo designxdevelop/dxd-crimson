@@ -2,6 +2,24 @@
 
 Start `crimson mcp` over stdio. The direction, Cinemify and scene tools work with JSON. They never start a render, invoke a writing provider or read an attachment into the conversation. The MCP client still receives the creative text and requested scene data. Check how that client handles project material before sharing it.
 
+## Start with a conversation
+
+Crimson exposes one MCP prompt, `create_video`, for any kind of video: a film, explainer, documentary, social clip, music piece, ad or experiment. Its optional `idea` argument is the user's opening spark and may be empty. Fetching the prompt only returns instructions; it runs no tools and spends nothing.
+
+The prompt turns the agent into a creative collaborator. It explores what the user wants to make, asks one to three useful questions at a time, and reads whatever links, images or files they supply. Before planning, it pitches two to four distinct creative directions and lets the user choose, mix or keep riffing. It can lean on any Crimson capability the idea calls for, including local 3D worlds, shaders, motion graphics, generated images or film, captured pages, voice, music and sound. Once the user is happy with the direction, it creates the project, writes the storyboard, presents the shot list and helps with the next step.
+
+In OpenCode, the top-level `/crimson` command runs the same flow, for example `/crimson a 20-second film about a lighthouse in a storm`. The same flow is the portable [Crimson skill](../skills/crimson/SKILL.md): `crimson setup` writes it to `~/.agents/skills/crimson/SKILL.md` and links it into detected harnesses, including `~/.config/opencode/skills/crimson`, `~/.claude/skills/crimson` and `~/.codex/skills/crimson`; T3 Code reads `~/.agents/skills` directly. The skill is instructions only, so register Crimson's MCP server or keep the `crimson` CLI on `PATH` for whichever harness loads it. OpenCode also lists the MCP prompt as `/crimson:create_video` with an optional idea. Other MCP clients can list and fetch it directly:
+
+```json
+{"method":"prompts/list"}
+```
+
+```json
+{"method":"prompts/get","params":{"name":"create_video","arguments":{"idea":"a quiet film about a lighthouse keeper"}}}
+```
+
+A blank or omitted idea starts with a question. An unknown prompt name returns a JSON-RPC invalid-params error.
+
 ## Write with a text provider and render locally
 
 Use `crimson_provider_preview` to write a new storyboard and render it here. First send the brief without `approval`. The estimate is free and never visits linked sites.

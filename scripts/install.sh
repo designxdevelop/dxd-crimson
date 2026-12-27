@@ -85,6 +85,9 @@ install() {
   cp "$APP/share/crimson.svg" "$ICON"
   if has update-desktop-database; then update-desktop-database -q "$DATA/applications" || true; fi
 
+  if ! "$APP/bin/crimson" setup --skills-only; then
+    echo "Crimson is installed. Run 'crimson setup --skills-only' later to link its agent skill."
+  fi
   echo "Installed $version"
   echo "Open Crimson from your apps, or with: crimson"
   case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) echo "For the crimson command, add ~/.local/bin to your PATH." ;; esac

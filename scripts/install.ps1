@@ -77,6 +77,9 @@ function Install-Crimson([bool]$remove) {
     $entry.Description = 'Make videos from words, footage, voice and music'
     $entry.Save()
 
+    & "$app\bin\crimson.exe" setup --skills-only
+    if ($LASTEXITCODE) { 'Run "crimson setup --skills-only" later to link its agent skill.' }
+
     "Installed $version"
     'Open Crimson from the Start menu, or with: crimson'
   } finally { Remove-Item -Recurse -Force $new -ErrorAction SilentlyContinue }

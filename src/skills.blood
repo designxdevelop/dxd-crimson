@@ -1,0 +1,250 @@
+namespace dxd_crimson
+
+/// One harness link or compatibility copy of the canonical Crimson skill.
+pub struct SkillLink {
+    pub name: str,
+    pub root: str,
+    pub path: str,
+    pub target: str,
+    pub state: str,
+}
+
+/// What `crimson setup` did to make the skill portable.
+pub struct SkillSetup {
+    pub canonical: str,
+    pub source: str,
+    pub links: Vec<SkillLink>,
+    pub direct: Vec<str>,
+    pub command_path: str,
+    pub command_state: str,
+}
+
+priv fn sk_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+priv fn sk_make_dir(dir: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.make_dir_all(dir)).is_ok()
+}
+
+priv fn sk_read(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    .Some(text)
+}
+
+/// Canonical skill directory. Every other harness points here.
+pub fn skill_canonical_dir(home: str) -> str {
+    slashes(std.path.join(home, ".agents/skills/crimson"))
+}
+
+/// Write the canonical skill and link it into every detected harness. Extra
+/// directories come from `--skill-dir`, for harnesses Crimson does not know.
+pub fn install_crimson_skills(repo_root: str, extra_dirs: Vec<str>) -> SkillSetup needs { std.sys.Env, std.sys.Fs } fails { CrimsonError } {
+    install_crimson_skills_in(repo_root, home_dir(), extra_dirs)?
+}
+
+pub fn install_crimson_skills_in(repo_root: str, home: str, extra_dirs: Vec<str>) -> SkillSetup needs { std.sys.Fs } fails { CrimsonError } {
+    let source = slashes(std.path.join(repo_root, "skills/crimson/SKILL.md"))
+    let text = try {
+        std.sys.Fs.read_text(source)?
+    } catch {
+        std.sys.IoError { .. } => fail crimson_err("missing_skill", "The Crimson skill was not found at $source."),
+        std.Malformed { .. } => fail crimson_err("bad_skill", "The Crimson skill at $source is not UTF-8 text."),
+    }
+    if !text.starts_with("---") || !text.contains("name: crimson") {
+        fail crimson_err("bad_skill", "The Crimson skill at $source has no crimson frontmatter.")
+    }
+    let canonical = skill_canonical_dir(home)
+    if !sk_make_dir(canonical) {
+        fail crimson_err("skill_setup", "Could not create the skill folder $canonical.")
+    }
+    let skill_file = std.path.join(canonical, "SKILL.md")
+    try {
+        std.sys.Fs.write_atomic(skill_file, std.bytes.of_str(text))?
+    } catch {
+        e => fail crimson_err("skill_setup", "Could not write $canonical/SKILL.md: $e"),
+    }
+
+    let links: Vec<SkillLink> = []
+    let candidates: Vec<(str, str, str)> = [
+        ("OpenCode", "$home/.config/opencode", "$home/.config/opencode/skills"),
+        ("Claude Code", "$home/.claude", "$home/.claude/skills"),
+        ("Claude", "$home/.config/Claude", "$home/.config/Claude/skills"),
+        ("Codex", "$home/.codex", "$home/.codex/skills"),
+        ("Cursor", "$home/.cursor", "$home/.cursor/skills"),
+        ("Gemini CLI", "$home/.gemini", "$home/.gemini/skills"),
+        ("Gemini Antigravity", "$home/.gemini/antigravity", "$home/.gemini/antigravity/skills"),
+        ("Devin", "$home/.config/devin", "$home/.config/devin/skills"),
+        ("Crush", "$home/.config/crush", "$home/.config/crush/skills"),
+        ("Goose", "$home/.config/goose", "$home/.config/goose/skills"),
+        ("Claw", "$home/.claw", "$home/.claw/skills"),
+        ("Cortex", "$home/.snowflake/cortex", "$home/.snowflake/cortex/skills"),
+    ]
+    for (name, marker, root) in candidates {
+        if sk_exists(marker) {
+            links.push(link_harness(name, root, canonical, text))
+        }
+    }
+    for raw in extra_dirs {
+        let given = raw.trim().clone()
+        if given.is_empty() { continue }
+        let full = if given == "~" { slashes(home) }
+            else if given.starts_with("~/") { slashes(std.path.join(home, given[2..given.len()].clone())) }
+            else { slashes(given.clone()) }
+        let root = real_path(full)
+        if root.is_empty() { continue }
+        links.push(link_harness("Custom skill dir", root, canonical, text))
+    }
+
+    let direct: Vec<str> = []
+    if sk_exists("$home/.t3") || sk_exists("/Applications/T3 Code.app") || sk_exists("/Applications/T3 Code (Nightly).app") {
+        direct.push("T3 Code reads ~/.agents/skills/crimson directly; no separate link is needed.")
+    }
+
+    let command_path = ""
+    let command_state = ""
+    let opencode = "$home/.config/opencode"
+    let command_src = slashes(std.path.join(repo_root, ".opencode/commands/crimson.md"))
+    if sk_exists(opencode) && sk_exists(command_src) {
+        let dest_dir = "$opencode/commands"
+        let dest = "$dest_dir/crimson.md"
+        if sk_make_dir(dest_dir) {
+            if sk_read(command_src.clone()) is .Some(command_text) {
+                let before = sk_read(dest.clone()) ?? ""
+                if before == command_text {
+                    command_path = dest
+                    command_state = "current"
+                } else if (try std.sys.Fs.write_atomic(dest.clone(), std.bytes.of_str(command_text))).is_ok() {
+                    command_path = dest
+                    command_state = if before.is_empty() { "installed" } else { "updated" }
+                } else {
+                    command_path = dest
+                    command_state = "could not write"
+                }
+            }
+        }
+    }
+
+    SkillSetup { canonical, source, links, direct, command_path, command_state }
+}
+
+priv fn link_harness(name: str, root: str, canonical: str, text: str) -> SkillLink needs { std.sys.Fs } {
+    let link = std.path.join(root, "crimson")
+    let inside = std.path.join(link, "SKILL.md")
+    let base = SkillLink { name: name.clone(), root: root.clone(), path: link.clone(), target: canonical.clone(), state: "" }
+    if !sk_make_dir(root) {
+        base.state = "failed: could not create $root"
+        return base
+    }
+    let has = match (try std.sys.Fs.lstat(link.clone())) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    if has {
+        let is_link = match (try std.sys.Fs.lstat(link.clone())) {
+            .Ok(info) => info.kind == .Symlink,
+            .Err(_) => false,
+        }
+        if is_link {
+            let points = match (try std.sys.Fs.read_link(link.clone())) {
+                .Ok(to) => slashes(to),
+                .Err(_) => "",
+            }
+            if points == canonical {
+                base.state = "linked (current)"
+                return base
+            }
+            let _ = try { std.sys.Fs.remove(link.clone())?; true } catch { std.sys.IoError { .. } => false }
+            match (try std.sys.Fs.symlink(canonical.clone(), link.clone())) {
+                .Ok(_) => base.state = "linked (updated)",
+                .Err(_) => base.state = "failed: could not replace link",
+            }
+            return base
+        }
+        let same = match sk_read(inside.clone()) {
+            .Some(old) => old == text,
+            .None => false,
+        }
+        base.state = if same { "copied (current)" } else { "kept existing" }
+        return base
+    }
+    match (try std.sys.Fs.symlink(canonical, link.clone())) {
+        .Ok(_) => {
+            base.state = "linked"
+            return base
+        },
+        .Err(_) => {}
+    }
+    // Windows without symlink permission gets a copy; the canonical skill is still linked by path where possible.
+    if sk_make_dir(link) && (try std.sys.Fs.write_atomic(inside, std.bytes.of_str(text))).is_ok() {
+        base.state = "copied"
+    } else {
+        base.state = "failed: could not link or copy"
+    }
+    base
+}
+
+pub fn skill_setup_text(r: SkillSetup) -> str {
+    let out = "Crimson skill: ${r.canonical}\n  source: ${r.source}\n"
+    for l in r.links {
+        if l.state == "linked" || l.state == "linked (updated)" {
+            out.push("  ${l.name}: ${l.path} -> ${l.target} (${l.state})\n")
+        } else if l.state == "linked (current)" {
+            out.push("  ${l.name}: ${l.path} -> ${l.target} (current)\n")
+        } else if l.state == "copied" || l.state == "copied (current)" {
+            out.push("  ${l.name}: ${l.path} (${l.state})\n")
+        } else {
+            out.push("  ${l.name}: ${l.path} (${l.state})\n")
+        }
+    }
+    for d in r.direct { out.push("  $d\n") }
+    if !r.command_path.is_empty() {
+        out.push("  OpenCode command: ${r.command_path} (${r.command_state})\n")
+    }
+    out
+}
+
+test "skill setup copies the canonical skill and links detected harnesses idempotently" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("crimson-skill-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let work = real_path(tmp.path())
+        let repo = "$work/repo"
+        let home = "$work/home"
+        std.sys.Fs.make_dir_all("$repo/skills/crimson")?
+        std.sys.Fs.make_dir_all("$repo/.opencode/commands")?
+        std.sys.write_text("$repo/skills/crimson/SKILL.md", "---\nname: crimson\ndescription: test\n---\n\n# Crimson\n")?
+        std.sys.write_text("$repo/.opencode/commands/crimson.md", "---\ndescription: test\n---\n\nFlow\n")?
+        std.sys.Fs.make_dir_all("$home/.claude")?
+        std.sys.Fs.make_dir_all("$home/.config/opencode")?
+        std.sys.Fs.make_dir_all("$home/.codex")?
+        std.sys.Fs.make_dir_all("$home/.t3")?
+        let extra = "$work/extra-skills"
+        let first = install_crimson_skills_in(repo.clone(), home.clone(), [extra.clone()])?
+        assert first.canonical == "$home/.agents/skills/crimson"
+        assert std.sys.Fs.read_text("${first.canonical}/SKILL.md")?.contains("name: crimson")
+        assert first.links.len() == 4
+        assert first.links.any(|l| l.name == "Claude Code" && l.path == "$home/.claude/skills/crimson")
+        assert first.links.any(|l| l.name == "OpenCode")
+        assert first.links.any(|l| l.name == "Codex")
+        assert first.links.any(|l| l.name == "Custom skill dir" && l.path == "$extra/crimson")
+        for l in first.links {
+            assert l.state == "linked" || l.state == "copied"
+            assert std.sys.Fs.read_text("${l.path}/SKILL.md")?.contains("name: crimson")
+        }
+        assert first.command_path == "$home/.config/opencode/commands/crimson.md"
+        assert first.command_state == "installed" && std.sys.Fs.read_text(first.command_path)?.contains("Flow")
+        assert first.direct.len() == 1 && first.direct[0].contains("T3 Code")
+        let second = install_crimson_skills_in(repo.clone(), home.clone(), [extra])?
+        for l in second.links {
+            assert l.state == "linked (current)" || l.state == "copied (current)"
+        }
+        assert second.command_state == "current"
+        std.sys.write_text("$repo/.opencode/commands/crimson.md", "---\ndescription: test\n---\n\nFlow two\n")?
+        let third = install_crimson_skills_in(repo, home, [])?
+        assert third.command_state == "updated" && std.sys.Fs.read_text(third.command_path)?.contains("Flow two")
+    }
+}

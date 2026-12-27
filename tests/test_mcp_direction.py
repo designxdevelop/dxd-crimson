@@ -17,11 +17,16 @@ def exercise(home):
     env = dict(environment(home), BAKU_BIN=str(BINARY), BLENDER_BIN=str(BINARY), CRIMSON_BLOODSHOT_BIN=str(BINARY))
     file = manifest(env)
 
-    def rpc(method, **params):
+    def rpc_raw(method, **params):
         request = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
         data = run(env, BINARY, "mcp", data=json.dumps(request).encode() + b"\n")
         assert data.count(b"\n") == 1, "MCP stdio responses must stay on one line"
-        return json.loads(data)["result"]
+        return json.loads(data)
+
+    def rpc(method, **params):
+        payload = rpc_raw(method, **params)
+        assert "result" in payload, payload
+        return payload["result"]
 
     def call(name, /, *, error="", **args):
         before = file.read_bytes() if error else None
@@ -35,13 +40,35 @@ def exercise(home):
         return json.loads(text)
 
     tools = {tool["name"]: tool["inputSchema"] for tool in rpc("tools/list")["tools"]}
-    starter = rpc("prompts/get", name="launch_reel", arguments={"product": "a.example"})
+    prompts = rpc("prompts/list")["prompts"]
+    assert [prompt["name"] for prompt in prompts] == ["create_video"], prompts
+    assert prompts[0]["arguments"][0]["name"] == "idea" and not prompts[0]["arguments"][0]["required"]
+    starter = rpc("prompts/get", name="create_video", arguments={"idea": "a quiet film about a lighthouse keeper"})
     words = starter["messages"][0]["content"]["text"]
-    assert "site_use story" in words and "crimson_preview_film" in words
+    assert "a quiet film about a lighthouse keeper" in words
+    assert "not a launch-reel or ad template" in words and "shaders and materials" in words.lower()
+    for concept in ("creative direction", "crimson_create_project", "crimson_generate_storyboard",
+                    "crimson_preview_film", "prefer_local_3d", "site_use", "question tool"):
+        assert concept in words, concept
     assert "crimson_generate_image" not in words
     for word in words.split():
         if word.startswith("crimson_"):
-            assert word.rstrip(".,") in tools, word
+            assert word.rstrip(".,;:)") in tools, word
+    blank = rpc("prompts/get", name="create_video", arguments={"idea": "   "})["messages"][0]["content"]["text"]
+    assert "nothing yet" in blank and "{{IDEA}}" not in blank
+    unknown = rpc_raw("prompts/get", name="launch_reel", arguments={"product": "a.example"})
+    assert "Prompt not found" in unknown["error"]["message"], unknown
+    command = (ROOT / ".opencode/commands/crimson.md").read_text()
+    assert "$ARGUMENTS" in command and "description:" in command and "not a launch-reel or ad template" in command
+    assert "agent:" not in command.split("---", 2)[1]
+    for concept in ("`question` tool", "crimson_create_project", "crimson_generate_storyboard", "crimson_preview_film"):
+        assert concept in command, concept
+    skill = (ROOT / "skills/crimson/SKILL.md").read_text()
+    head = skill.split("---", 2)[1]
+    assert "name: crimson" in head and "/crimson" in head and "make a video with Crimson" in head
+    for concept in ("## Guided start with `/crimson`", "## Keep going", "crimson_generate_storyboard", "crimson_assemble_video"):
+        assert concept in skill, concept
+    assert "crimson-video" in (ROOT / ".opencode/skills/crimson-video/SKILL.md").read_text()
     for name in ("direction", "cinemify_storyboard", "scene", "convert_shot", "preview_film", "make_local_preview", "provider_preview"):
         assert tools["crimson_" + name]["additionalProperties"] is False
     add = tools["crimson_add_shot"]["properties"]
