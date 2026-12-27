@@ -79,7 +79,7 @@ OpenCode adds the server name in front of each tool, so `crimson_doctor` is list
 | `crimson_add_shot` | **project_id**, **name**, **kind**, duration_ms, prompt, headline, subheadline, template, bloodshot, camera_motion, transition, image_path, video_path, blend_path, cast, dialogue | One shot added at the end |
 | `crimson_cast` | **project_id**, name, kind, look, voice, picture, rename, make, remove | The cast of a film read, or one member added, changed, pictured or removed |
 | `crimson_edit_clip` | **project_id**, **clip_id**, set, keep, position, delete | One shot or sound changed, moved or deleted |
-| `crimson_words` | **project_id**, cut, remove_ums, shorten_pauses, captions, language | What is said in the video, with times. `cut` takes quotes and cuts the video there. Free, on this Mac |
+| `crimson_words` | **project_id**, cut, edit, relisten, remove_ums, shorten_pauses, captions, language | What is said in the video, with times. `cut` takes quotes and cuts the video there. `edit` rewords word passages and updates Word captions and a voiceover prompt; `relisten` redoes voice-to-text. Free, on this Mac |
 | `crimson_direction` | **project_id**, creative_direction, creative_bible, prefer_local_3d, mixed_3d, render_3d, proposal, skip | Read or update direction, quality and local blockers |
 | `crimson_cinemify_storyboard` | **project_id**, clip_id, instruction, source, response, include_manual | Read the edit and renderer guides or validate a proposed revision without a second provider |
 | `crimson_convert_shot` | **project_id**, **clip_id**, **to**, updated_at_ms | Reversible change to local, video, image, website or title. Use media to restore an existing import |
@@ -92,8 +92,8 @@ OpenCode adds the server name in front of each tool, so `crimson_doctor` is list
 | `crimson_generate_image` | **project_id**, **prompt**, filename, model, aspect | A generated still in `assets/` |
 | `crimson_generate_video` | **project_id**, **prompt**, filename, image_path, model, aspect, duration_ms | 3 to 15 seconds of AI video. `image_path` becomes its first frame |
 | `crimson_add_voiceover` | **project_id**, **text**, voice, style, start_ms, volume | A spoken line on the voice track |
-| `crimson_add_music` | **project_id**, **prompt**, start_ms, volume | An instrumental on the music track |
-| `crimson_add_sound` | **project_id**, prompt, seconds or path, track (`effect`, `music`, `voice`), name, start_ms, volume | A sound effect made from words, or a sound file copied into the project, on the timeline. One that is much too quiet is made louder |
+| `crimson_add_music` | **project_id**, **prompt**, genre, start_ms, volume | An instrumental on the music track |
+| `crimson_add_sound` | **project_id**, prompt, feedback, seconds or path, track (`effect`, `music`, `voice`), name, start_ms, volume | A sound effect made from words, or a sound file copied into the project, on the timeline. One that is much too quiet is made louder |
 | `crimson_render_baku` | **project_id**, **shot_id**, preview | A Baku render and a reusable `.blend` |
 | `crimson_render_blender` | **project_id**, **shot_id**, preview | Compatibility for an existing custom .blend only |
 | `crimson_canvas` | **project_id**, **size**, fps | Project canvas in even pixels or a preset such as `4k` |
@@ -150,7 +150,7 @@ For credits, use text layers in `crimson_motion` and only the names provided. Fo
 
 People name videos and clips the way they think of them. `project_id` takes the id, the name, the path of a `.crimson` file or `open` for the video that is open in the app. `clip_id` takes the id, the name or `selected`.
 
-`crimson_edit_clip` changes one shot (`shot-03`) or sound (`audio-02`). `set` holds only the fields that change, under the names `crimson_get_project` shows. A clip whose words, prompt or voice changed has to be made again: `crimson_make_clip`. A new length, place or volume needs nothing.
+`crimson_edit_clip` changes one shot (`shot-03`) or sound (`audio-02`). `set` holds only the fields that change, under the names `crimson_get_project` shows. A clip whose words, prompt or voice changed has to be made again: `crimson_make_clip`. For music and sound effects, set `feedback` (what should be different) or music `genre`, then `crimson_make_clip` reruns the clip from its prompt, genre and feedback. A new length, place or volume needs nothing.
 
 - A `prompt` always describes the whole clip, never only the change.
 - Another `kind` in `set` turns the clip into that, in the same place and with the same length: a photo into film, a title into a world. Its media goes, so send the new `prompt` or `headline` along.
@@ -158,7 +158,7 @@ People name videos and clips the way they think of them. `project_id` takes the 
 
 Every film, picture and world that was made stays on its clip as a take. The person switches between them in the app, for free, so making another one loses nothing.
 
-For footage of people talking, read `crimson_words` first and cut by quotes: false starts, repetitions, whatever the short version does not need. Then `remove_ums` and `shorten_pauses`, and `captions` last.
+For footage of people talking, read `crimson_words` first and cut by quotes: false starts, repetitions, whatever the short version does not need. To fix wording, pass `edit` word passages; a voiceover's prompt follows the edit, so make its clip again to hear the new take. Use `relisten` to forget edits and transcribe the audio again. Then `remove_ums` and `shorten_pauses`, and `captions` last.
 
 Look at the clip first with `crimson_look`, say what making it again costs, make it, look again, and go on until they like it.
 
@@ -180,6 +180,7 @@ Use Crimson tools to update projects. Do not write `project.json` directly while
 - Use only spoken words in the voice clip's `prompt` or the `text` argument of `crimson_add_voiceover`. Put delivery notes in `style`. Gemini through Zen skips delivery notes.
 - Give music tempo in BPM. For timed changes, start each cue on a new line with its time in the video in `m:ss.sss` format. Pictures pulse on the beat in a hype video, and from 120 BPM when no preset is picked.
 - Describe one effect per call. Use `start_ms` for its position and `seconds` for its length, from 1 to 30.
+- Music can take a `genre` (suggestions include Cinematic, Lo-fi, Synthwave, Jazz and Rock). For music or an effect, write `feedback` for the next take and rerun it with `crimson_make_clip` or `crimson audio rerun`.
 
 ## Framing and delivery
 
@@ -238,8 +239,9 @@ crimson render <project_id> [--shot ID] [--preview] [--budget DOLLARS]
 crimson gemini image --prompt TEXT --out FILE [--model MODEL] [--aspect 16:9]
 crimson gemini video --prompt TEXT --out FILE [--image FILE] [--seconds 5] [--model MODEL] [--aspect 16:9]
 crimson audio voice <project_id> --text TEXT [--voice Kore] [--style "warm, unhurried"] [--at MS] [--volume 100]
-crimson audio music <project_id> --prompt TEXT [--at MS] [--volume 70]
+crimson audio music <project_id> --prompt TEXT [--genre NAME] [--at MS] [--volume 70]
 crimson audio effect <project_id> --prompt TEXT [--seconds 2] [--at MS] [--volume 100]
+crimson audio rerun <project_id> <audio_id> [--feedback TEXT] [--genre NAME]
 crimson audio import <project_id> --file FILE [--track effect|music|voice] [--at MS] [--name NAME] [--volume 100]
 crimson audio remove <project_id> <audio_id>
 crimson audio voices

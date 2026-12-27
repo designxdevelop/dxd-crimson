@@ -37,6 +37,8 @@ Open **Media** to import footage, photos and sound without adding them to the ti
 
 Import audio files together or add them one by one from **Media** to place them in sequence. Moving the playhead or changing the selection starts a new sequence. A new voice looks for space between other voice lines and on-camera dialogue. As recordings finish, Crimson adjusts the lines it placed to fit their actual lengths. Drag or nudge a line to choose its position yourself. Music and effects can still play under speech.
 
+To change a generated music clip or sound effect, select it and edit its prompt, pick a **Genre** (typing narrows the genre suggestions), or write **Feedback for the next take**. **Rerun music** or **Rerun effect** makes a new take from the prompt, genre and feedback; the feedback stays with the clip, so you can keep adjusting it. Imported sounds have no prompt and are left as they are.
+
 Crimson copies what you import into the project, in the background. You can use a clip right away: until its copy is complete, Crimson uses the original. The originals are never moved or deleted. Footage in a project from an earlier version stays where it is until you choose **Copy into project**.
 
 If a file has gone somewhere else, **Find** shows Crimson where. It then looks for other missing files in the same folder.
@@ -51,9 +53,9 @@ About every ten minutes Crimson keeps an older save, up to 20 for each timeline.
 
 Open **Words** and Crimson writes down what is said in your footage and voiceovers. Transcription runs on your computer for free. On macOS 26 or later, Crimson asks Apple Speech first. Windows, Linux and Macs without an available Apple language model use local Whisper. It downloads the speech model once. Your footage stays on your computer.
 
-Select words as in any text and press Delete: they are gone from the video. **Remove ums** and **Shorten pauses** clean up a whole interview. **Add captions** puts the words on the picture, each one lit as it is said. The music goes on under your cuts.
+Select words as in any text and press Delete: they are gone from the video. Select words and choose **Edit words** to type corrected or new wording; the text, quotes and captions made by Words change while the video stays the same length. For a voiceover, the edited line becomes its new script, and **Rerun audio** makes a fresh voice take from it. **Listen again** forgets hand-edited wording and the saved transcription, then listens to the audio again. **Remove ums** and **Shorten pauses** clean up a whole interview. **Add captions** puts the words on the picture, each one lit as it is said. The music goes on under your cuts.
 
-Cuts update captions made in Words and the times of the highlights. If you rewrote a cue with a different word count in Motion, Crimson keeps your text and prompts you to review it. **Make the captions again** replaces the Words captions and keeps separately imported subtitles. Export a fresh SRT after a cut. The previous file stays on disk.
+Cuts and wording edits update captions made in Words and the times of the highlights. If you rewrote a cue with a different word count in Motion, Crimson keeps your text and prompts you to review it. **Make the captions again** replaces the Words captions and keeps separately imported subtitles. Export a fresh SRT after a cut. The previous file stays on disk.
 
 An agent can do the same: "Cut this interview down to the part about the lighthouse."
 

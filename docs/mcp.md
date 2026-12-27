@@ -142,7 +142,7 @@ Use `crimson_make_clip` with `preview: true` for a quick check, then `crimson_lo
 
 `crimson_rule` lists or edits the project's pinned creative rules and preserved source evidence. `add`, `edit`, `pin`, `unpin` and `remove` change rules; `evidence` stores a brand color, font or website claim with source and quote. `propose` previews a full `proposal` rules list and returns every changed rule with its affected shots and exceptions. `apply` saves it. A pinned rule change or removal requires its ID in `approved` and a nonempty `reason`; otherwise the proposal is refused and the project stays unchanged.
 
-Sound clips can carry a structured `anchor` (`shot_start`, `shot_end`, `cut`, or `contact` with `at_ms`) and `pronunciation` rules through `crimson_edit_clip`. The local automation API exposes the same ledger at `GET/POST /api/projects/{id}/budget` and rules at `GET/POST /api/projects/{id}/rules`.
+Sound clips can carry a structured `anchor` (`shot_start`, `shot_end`, `cut`, or `contact` with `at_ms`) and `pronunciation` rules through `crimson_edit_clip`. Generated music and sound effects also keep `genre` and `feedback` for the next take: set them with `crimson_edit_clip`, then `crimson_make_clip` reruns the clip from its prompt, genre and feedback. The local automation API exposes the same ledger at `GET/POST /api/projects/{id}/budget` and rules at `GET/POST /api/projects/{id}/rules`.
 
 
 ## Surface rules

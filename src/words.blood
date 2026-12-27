@@ -4,10 +4,14 @@ namespace dxd_crimson
 // file. The words belong to the file: a clip that is cut, moved or copied keeps them. Cutting the text cuts the video.
 
 /// A word of a file and when it is said in it, in milliseconds.
-@derive(Eq)
+@derive(std.Json, Eq)
 pub struct Spoken { pub from: u64, pub to: u64, pub text: str }
 
 pub struct Heard { pub path: str, pub words: Vec<Spoken> }
+
+/// Wording somebody typed over what the listener heard in one file.
+@derive(std.Json, Eq)
+pub struct WordEdit { pub path: str = "", pub words: Vec<Spoken> = [] }
 
 @derive(Eq, Copy)
 pub enum SaidKind { Word, Filler, Pause }
@@ -85,16 +89,64 @@ priv fn read_words(raw: str) -> Option<Vec<Spoken>> {
     .Some(out)
 }
 
+/// Puts the wording changed by hand over what the listener heard. Every view of the text uses this:
+/// the Words panel, captions, quotes and agents.
+pub fn apply_word_edits(p: Project, heard: Vec<Heard>) -> Vec<Heard> {
+    let out: Vec<Heard> = []
+    for h in heard {
+        let words = h.words.clone()
+        for e in p.word_edits { if e.path == h.path { words = e.words.clone() } }
+        out.push(Heard { path: h.path.clone(), words })
+    }
+    out
+}
+
 /// What has been written down already, and whether that is everything.
 pub fn read_heard(root: str, p: Project, language: str) -> (Vec<Heard>, bool) needs { std.sys.Fs } {
-    let out: Vec<Heard> = []
+    let heard: Vec<Heard> = []
     let all = true
     for path in talking_files(p) {
         let .Some(kept) = words_path(root, p, path, language) else { continue }
         let raw: Option<str> = try std.sys.Fs.read_text(kept)
-        if raw is .Some(text) && read_words(text) is .Some(words) { out.push(Heard { path: path.clone(), words }) } else { all = false }
+        if raw is .Some(text) && read_words(text) is .Some(words) { heard.push(Heard { path: path.clone(), words }) } else { all = false }
     }
-    (out, all)
+    (apply_word_edits(p, heard), all)
+}
+
+/// Forgets what was written down for every file that is talking now, so the next listen does it again.
+pub fn forget_heard(root: str, p: Project, language: str) -> u64 needs { std.sys.Fs } {
+    let gone: u64 = 0
+    for path in talking_files(p) {
+        let .Some(kept) = words_path(root, p, path, language) else { continue }
+        if std.sys.Fs.exists(kept.clone()) ?? false {
+            let _ = try std.sys.Fs.remove(kept)
+            gone += 1
+        }
+    }
+    gone
+}
+
+/// Drops the wording typed by hand, for one file or for all. Returns how many were removed.
+pub fn clear_word_edits(mut p: Project, path: str) -> u64 {
+    let kept: Vec<WordEdit> = []
+    let gone: u64 = 0
+    for e in p.word_edits {
+        if path.is_empty() || e.path == path { gone += 1 } else { kept.push(e.clone()) }
+    }
+    p.word_edits = kept
+    gone
+}
+
+priv fn set_word_edit(mut p: Project, path: str, words: Vec<Spoken>) {
+    let found = false
+    for i in 0..p.word_edits.len() {
+        if p.word_edits[i].path == path {
+            p.word_edits[i].words = words.clone()
+            found = true
+            break
+        }
+    }
+    if !found { p.word_edits.push(WordEdit { path: path.clone(), words: words.clone() }) }
 }
 
 /// Shares a stretch of time among some words.
@@ -286,35 +338,60 @@ priv fn spell(words: Vec<Spoken>, script: str) -> Vec<Spoken> {
     out
 }
 
-/// The words of the video in the order they are heard, with the pauses between them.
-pub fn transcript(p: Project, heard: Vec<Heard>) -> Vec<Said> {
+/// One heard word after it was placed on a clip, and where it lives in the listener's list.
+priv struct Unit { said: Said, path: str, heard: u64, word: u64 }
+priv struct Spot { path: str, heard: u64, word: u64, clip: str }
+
+priv fn transcript_units(p: Project, heard: Vec<Heard>) -> Vec<Unit> {
     let fps = p.format.fps
-    let words: Vec<(Said, str)> = []
+    let units: Vec<Unit> = []
     for t in talkers(p) {
         let .Some(at) = heard.find_index(|h| h.path == t.path) else { continue }
-        for w in if t.script.is_empty() { heard[at].words.clone() } else { spell(heard[at].words, t.script) } {
+        // Wording changed by hand is already written as it should be; the old script must not spell it back.
+        let edited = p.word_edits.any(|e| e.path == t.path)
+        let words = if edited || t.script.is_empty() { heard[at].words.clone() } else { spell(heard[at].words, t.script) }
+        for wi in 0..words.len() {
+            let w = words[wi].clone()
             // A word is in the clip when most of it is.
             let middle = (w.from + w.to) / 2
             if middle < t.trim || middle >= t.trim + t.ms { continue }
             let from = ms_to_nearest_frame(t.start + std.num.max(w.from, t.trim) - t.trim, fps)
             let to = ms_to_nearest_frame(t.start + std.num.min(w.to, t.trim + t.ms) - t.trim, fps)
             let filler = FILLERS.split(" ").contains(plain_word(w.text))
-            words.push((Said { text: w.text.clone(), from, to: std.num.max(to, from + 1), clip: t.clip.clone(), kind: if filler { .Filler } else { .Word } }, t.path.clone()))
+            units.push(Unit {
+                said: Said { text: w.text.clone(), from, to: std.num.max(to, from + 1), clip: t.clip.clone(), kind: if filler { .Filler } else { .Word } },
+                path: t.path.clone(), heard: at, word: wi,
+            })
         }
     }
-    words.sort_by(|a, b| a.0.from.cmp(b.0.from))
+    units.sort_by(|a, b| a.said.from.cmp(b.said.from))
+    units
+}
+
+/// The words of the video in the order they are heard, with the pauses between them, and where each came from.
+priv fn transcript_detailed(p: Project, heard: Vec<Heard>) -> (Vec<Said>, Vec<Option<Spot>>) {
+    let fps = p.format.fps
+    let units = transcript_units(p, heard)
     let out: Vec<Said> = []
+    let spots: Vec<Option<Spot>> = []
     let breath = std.num.max(MIN_CLIP_FRAMES, ms_to_nearest_frame(BREATH_MS, fps))
-    for i in 0..words.len() {
-        if i > 0 && words[i].1 == words[i - 1].1 {
-            let (a, b) = (words[i - 1].0.to, words[i].0.from)
+    for i in 0..units.len() {
+        if i > 0 && units[i].path == units[i - 1].path {
+            let (a, b) = (units[i - 1].said.to, units[i].said.from)
             if b > a && frames_to_ms(b - a, fps) >= PAUSE_MS {
-                out.push(Said { text: seconds_text(frames_to_ms(b - a, fps)), from: a + breath, to: b - breath, clip: words[i].0.clip.clone(), kind: .Pause })
+                out.push(Said { text: seconds_text(frames_to_ms(b - a, fps)), from: a + breath, to: b - breath, clip: units[i].said.clip.clone(), kind: .Pause })
+                spots.push(.None)
             }
         }
-        out.push(words[i].0.clone())
+        out.push(units[i].said.clone())
+        spots.push(.Some(Spot { path: units[i].path.clone(), heard: units[i].heard, word: units[i].word, clip: units[i].said.clip.clone() }))
     }
-    out
+    (out, spots)
+}
+
+/// The words of the video in the order they are heard, with the pauses between them.
+pub fn transcript(p: Project, heard: Vec<Heard>) -> Vec<Said> {
+    transcript_detailed(p, heard).0
 }
 
 /// Cuts words `a` to `b` out of the video. Returns how many frames went.
@@ -370,30 +447,163 @@ priv fn find_said(said: Vec<Said>, quote: str) -> (u64, u64) fails { CrimsonErro
     found[0]
 }
 
+/// A wording change in Words, by word number in the text. `to` is inclusive.
+@derive(std.Json)
+pub struct WordEditAsk { pub from: u64 = 0, pub to: u64 = 0, pub text: str = "" }
+
+@derive(std.Json)
+pub struct WordEditResult {
+    pub changed: bool = false,
+    pub path: str = "",
+    pub clip: str = "",
+    pub old_text: str = "",
+    pub new_text: str = "",
+    pub has_words: bool = false,
+    pub from_word: u64 = 0,
+    pub to_word: u64 = 0,
+    pub voice_clip: str = "",
+    pub captions_updated: bool = false,
+    pub note: str = "",
+}
+
+/// The voice clip that says these words, when they all belong to one.
+pub fn said_voice_clip(p: Project, said: Vec<Said>, a: u64, b: u64) -> Option<str> {
+    if a > b || b >= said.len() { return .None }
+    let clip = said[a].clip.clone()
+    if clip.is_empty() { return .None }
+    for i in a..b + 1 { if said[i].clip != clip { return .None } }
+    let .Some(ix) = find_audio_index(p, clip.clone()) else { return .None }
+    if p.audio_clips[ix].track != "voice" { return .None }
+    .Some(clip)
+}
+
+priv fn edit_said_words_inner(mut p: Project, heard: Vec<Heard>, a: u64, b: u64, text: str) -> WordEditResult needs { std.sys.Clock } fails { CrimsonError } {
+    let (said, spots) = transcript_detailed(p, heard.clone())
+    if a > b || b >= said.len() { fail crimson_err("bad_words", "Pick words that are in the text.") }
+    let picked: Vec<Spot> = []
+    let first_ix = 0u64
+    let any = false
+    for i in a..b + 1 {
+        if spots[i] is .Some(s) {
+            if !any { first_ix = i; any = true }
+            picked.push(s.clone())
+        }
+    }
+    if picked.is_empty() { fail crimson_err("bad_words", "Pick at least one word to change.") }
+    let first = picked[0].clone()
+    for s in picked.clone() {
+        if s.path != first.path { fail crimson_err("bad_words", "Pick words from one clip at a time.") }
+        if s.clip != first.clip { fail crimson_err("bad_words", "Pick words from one clip at a time.") }
+    }
+    let lo = picked[0].word
+    let hi = picked[0].word
+    for s in picked.clone() {
+        lo = std.num.min(lo, s.word)
+        hi = std.num.max(hi, s.word)
+    }
+    let old_words = heard[first.heard].words.clone()
+    if lo >= old_words.len() || hi >= old_words.len() { fail crimson_err("bad_words", "Those words are no longer in the text.") }
+    let span_from = old_words[lo].from
+    let span_to = old_words[hi].to
+    let tokens: Vec<str> = text.split_whitespace().map(|w| w.clone())
+    let next: Vec<Spoken> = []
+    for i in 0..lo { next.push(old_words[i].clone()) }
+    let n = tokens.len()
+    for i in 0..n {
+        let from = if span_to > span_from + n { span_from + (span_to - span_from) * i / n } else { span_from + i }
+        let to = if span_to > span_from + n { span_from + (span_to - span_from) * (i + 1) / n } else { from + 1 }
+        next.push(Spoken { from, to: std.num.max(to, from + 1), text: tokens[i].clone() })
+    }
+    for i in hi + 1..old_words.len() { next.push(old_words[i].clone()) }
+    let changed = next != old_words
+    let old_text = std.text.join(said.slice(a, b + 1).filter(|w| !(w.kind is .Pause)).map(|w| w.text.clone()), " ")
+    let new_text = std.text.join(tokens.clone(), " ")
+    if changed { set_word_edit(mut p, first.path.clone(), next.clone()) }
+    let heard_after = heard.clone()
+    heard_after[first.heard].words = next.clone()
+    let clip = first.clip.clone()
+    let before = transcript(p, heard_after.clone())
+    let captions_updated = changed && p.layers.any(|l| has_captions(l))
+    if captions_updated { add_word_captions(mut p, before.clone())? }
+    let voice_clip = said_voice_clip(p, before, a, b) ?? ""
+    if !voice_clip.is_empty() && changed {
+        let .Some(ix) = find_audio_index(p, voice_clip.clone()) else { fail crimson_err("not_found", "The voice clip is gone.") }
+        let words: Vec<str> = []
+        for w in transcript(p, heard_after).filter(|w| w.clip == voice_clip && !(w.kind is .Pause)) { words.push(w.text.clone()) }
+        let full = std.text.join(words, " ")
+        if !full.is_empty() && p.audio_clips[ix].prompt != full {
+            let old_prompt = p.audio_clips[ix].prompt.clone()
+            let plain = plain_name(p.audio_clips[ix].track)
+            if p.audio_clips[ix].name == short_title(old_prompt, plain) { p.audio_clips[ix].name = short_title(full.clone(), plain) }
+            p.audio_clips[ix].prompt = full.clone()
+            if p.audio_clips[ix].planned_ms.is_some() { fit_narration(mut p) }
+        }
+    }
+    let new_count = tokens.len()
+    let has_words = new_count > 0
+    let to_word = if has_words { first_ix + new_count - 1 } else { 0 }
+    let note = if !changed {
+        "The wording is unchanged."
+    } else if !voice_clip.is_empty() {
+        "Wording updated. Rerun the voiceover to hear the new words."
+    } else {
+        "Wording updated."
+    }
+    WordEditResult {
+        changed, path: first.path.clone(), clip, old_text, new_text, has_words,
+        from_word: if has_words { first_ix } else { 0 }, to_word, voice_clip, captions_updated, note: note.clone(),
+    }
+}
+
+/// Replaces words `a` to `b` in the text with new wording. Timing stays inside the old span, captions made
+/// by Words follow, and a voiceover's script becomes the new line so it can be made again.
+pub fn edit_said_words(mut p: Project, heard: Vec<Heard>, a: u64, b: u64, text: str) -> Result<WordEditResult, CrimsonError> needs { std.sys.Clock } {
+    try { .Ok(edit_said_words_inner(mut p, heard, a, b, text)?) } catch { e => .Err(e) }
+}
+
 /// What to do with the text, for commands and agents.
-pub struct WordsAsk { pub cut: Vec<str> = [], pub ums: bool = false, pub pauses: bool = false, pub captions: bool = false, pub language: str = "" }
+pub struct WordsAsk {
+    pub cut: Vec<str> = [], pub ums: bool = false, pub pauses: bool = false, pub captions: bool = false, pub language: str = "",
+    pub edits: Vec<WordEditAsk> = [], pub relisten: bool = false,
+}
 
 /// Listens if nobody has yet, does what is asked, and returns what it did with the text as it is then.
 pub fn edit_words(root: str, repo_root: str, mut p: Project, ask: WordsAsk) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    if ask.relisten {
+        let _ = forget_heard(root, p, ask.language)
+        let _ = clear_word_edits(mut p, "")
+    }
     let heard = write_down(root, repo_root, p, ask.language, |_| {})?
-    let said = transcript(p, heard)
+    let said = transcript(p, heard.clone())
     let did: Vec<str> = []
     let before = compute_timeline(p).total_ms
+    let edits = ask.edits.clone()
+    for e in edits {
+        if e.from > e.to || e.to >= said.len() { fail crimson_err("bad_words", "That wording change is outside the transcript.") }
+    }
+    // From the end, so word numbers of earlier changes stay true.
+    edits.sort_by(|a, b| b.from.cmp(a.from))
+    for e in edits {
+        let res = edit_said_words(mut p, heard.clone(), e.from, e.to, e.text.clone())?
+        if res.changed { did.push("Changed \"${res.old_text}\" to \"${res.new_text}\"") }
+        heard = apply_word_edits(p, heard)
+    }
+    said = transcript(p, heard.clone())
     let spans: Vec<(u64, u64)> = []
-    for quote in ask.cut { spans.push(find_said(said, quote)?) }
+    for quote in ask.cut { spans.push(find_said(said.clone(), quote)?) }
     // From the end, so that what comes earlier keeps its time.
     spans.sort_by(|a, b| b.0.cmp(a.0))
     for (a, b) in spans {
-        if cut_said(mut p, said, a, b) == 0 { continue }
+        if cut_said(mut p, said.clone(), a, b) == 0 { continue }
         let gone: Vec<str> = []
         for i in a..b + 1 { if !(said[i].kind is .Pause) { gone.push(said[i].text.clone()) } }
         did.push("Cut \"${std.text.join(gone, " ")}\"")
     }
-    if ask.ums { did.push("Ums taken out: ${cut_all_said(mut p, transcript(p, heard), .Filler)}") }
-    if ask.pauses { did.push("Long pauses shortened: ${cut_all_said(mut p, transcript(p, heard), .Pause)}") }
+    if ask.ums { did.push("Ums taken out: ${cut_all_said(mut p, transcript(p, heard.clone()), .Filler)}") }
+    if ask.pauses { did.push("Long pauses shortened: ${cut_all_said(mut p, transcript(p, heard.clone()), .Pause)}") }
     let now = transcript(p, heard)
     if ask.captions {
-        add_word_captions(mut p, now)?
+        add_word_captions(mut p, now.clone())?
         did.push("Put captions on top of the video")
     }
     let after = compute_timeline(p).total_ms

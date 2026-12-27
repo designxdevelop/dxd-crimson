@@ -73,6 +73,17 @@ For `audio voice` and `audio import --track voice`, an omitted `--at` finds the 
 ```sh
 crimson words interview
 crimson words interview --cut "sorry, let me start again" --no-ums --no-pauses --captions
+crimson words interview --edit 4-6="the new wording" --relisten
+```
+
+`--edit FROM-TO="new wording"` replaces a word passage, counted from zero as in the printed text, without cutting picture or sound. Captions made by Words update; a voiceover's prompt takes the new line so `crimson make` can speak it again. Repeat `--edit` for more passages. `--relisten` forgets hand-edited wording and cached transcription before listening again.
+
+Music and sound effects keep a genre and feedback for the next take. `crimson audio rerun` makes a new take from the prompt and any new feedback or genre; the same fields are available in `crimson audio music --genre` and through MCP `crimson_edit_clip` followed by `crimson_make_clip`:
+
+```sh
+crimson audio music film --prompt "Warm strings and soft drums" --genre Cinematic
+crimson audio rerun film audio-01 --feedback "More low strings and a slower ending"
+crimson audio rerun film audio-02 --feedback "Closer and a longer tail"
 ```
 
 On macOS, the command links to the app. The link goes into the first of `/opt/homebrew/bin`, `/usr/local/bin` and `~/.local/bin` that the app can write to. A `crimson` of your own, such as a source build, stays as it is and does not follow the app. If Terminal cannot find the command, make the link yourself:

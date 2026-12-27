@@ -81,7 +81,7 @@ Crimson checks submitted video jobs for up to 30 minutes and accepts an MP4 up t
 Sound effects come from Sound, the sound maker in ChatGPT. OpenAI offers it to people with a ChatGPT plan and not through an API key, so Crimson reaches it through Codex:
 
 1. Install [Codex](https://github.com/openai/codex) and sign in with ChatGPT once.
-2. Add an **Effect** in Crimson, describe the sound, say how long it is and press **Make effect**. Or let your agent do it, or run `crimson audio effect PROJECT --prompt "A heavy door slams in a stone hall"`.
+2. Add an **Effect** in Crimson, describe the sound, say how long it is and press **Make effect**. Or let your agent do it, or run `crimson audio effect PROJECT --prompt "A heavy door slams in a stone hall"`. Write **Feedback for the next take** and press **Rerun effect** to make a new take from it.
 
 An effect takes about ten seconds and lasts up to thirty. It counts toward the limits of your plan and costs nothing extra. OpenAI gets the description and nothing else of your project. Without Codex you can still import sound files of your own.
 

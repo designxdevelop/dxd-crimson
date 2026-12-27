@@ -21,6 +21,12 @@ Crimson is now a fully native Blood desktop app with a **Workshop** for 1.5: a s
 
 The old Web Studio and WebKit views are gone. The Windows, Mac and Linux desktop UI is native Blood only. Older project folders migrate automatically to `.crimson` packages when Home opens; `crimson migrate` does the same from the terminal.
 
+## New in 1.5.5
+
+**Words edits wording, not just cuts.** Select words, choose **Edit words**, and type new wording. The transcript and captions update while the video stays the same length. For a voiceover, the new line becomes its prompt, and **Rerun audio** makes a fresh take. **Listen again** forgets hand edits and transcribes the audio again. The command line and MCP share `--edit` and `--relisten`.
+
+**Music and sound effects rerun with feedback.** Generated clips keep **Feedback for the next take** and a music **Genre** chosen from suggestions as you type. **Rerun music** or **Rerun effect** makes a new take from the prompt, genre and feedback. The CLI adds `crimson audio rerun` and `--genre`; MCP exposes `genre` and `feedback` through `crimson_edit_clip` and `crimson_make_clip`.
+
 ## New in 1.5.4
 
 Choose **Mixed** below the brief to put local 3D and AI video on the same storyboard. For example, open on a 3D vase, cut to the potter speaking, then return to the same 3D set. **Preview film** renders the local shots and skips unmade AI clips. Review the price before using **Make all**.

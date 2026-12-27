@@ -23,6 +23,9 @@ pub struct WordsPane {
     /// The revision of the project it belongs to, and the word that is being said.
     pub rev: u64 = 0,
     pub now: Option<u64> = .None,
+    /// The words whose wording is being typed, and what has been typed so far.
+    pub editing: Option<(u64, u64)> = .None,
+    pub edit_text: str = "",
 }
 
 @derive(Eq, Copy)
@@ -30,6 +33,10 @@ pub enum WordAct {
     Down { x: f32, y: f32, shift: bool }, Over { x: f32, y: f32 }, Up, Roll(f32),
     /// Every "um", or every long pause.
     Clean(SaidKind), Captions, Listen,
+    /// Change the wording of the selected words, apply it, or leave it.
+    Edit, ApplyEdit, CancelEdit,
+    /// Speak the changed voiceover line again.
+    Voice,
 }
 
 pub const WORDS_FONT: f32 = 14.5
@@ -44,8 +51,11 @@ pub fn new_words() -> WordsPane { WordsPane { widths: Map.new<str, f32>() } }
 
 pub fn Studio.listening(s: Studio) -> bool { s.jobs.any(|j| j.kind == "words" && j.project == s.p.id) }
 
+/// Room for the wording box while words are being typed.
+pub fn Studio.words_foot(s: Studio) -> f32 { if s.words.editing is .Some(_) { 146.0 } else { WORDS_FOOT } }
+
 /// How much of the text shows.
-pub fn Studio.words_room(s: Studio) -> f32 { std.f32.max(WORDS_LINE, s.h - TOP_H - timeline_h(s) - 2.0 - WORDS_HEAD - WORDS_FOOT) }
+pub fn Studio.words_room(s: Studio) -> f32 { std.f32.max(WORDS_LINE, s.h - TOP_H - timeline_h(s) - 2.0 - WORDS_HEAD - s.words_foot()) }
 
 pub fn Studio.words_tall(s: Studio) -> f32 { if s.words.spots.is_empty() { 0.0 } else { s.words.spots[s.words.spots.len() - 1].y + WORDS_LINE + 14.0 } }
 
@@ -84,9 +94,14 @@ pub fn keep_words(mut s: Studio) -> bool needs { std.sys.Fs } {
             s.words.heard = heard
             listen = !all
         }
-        let said = transcript(s.p, s.words.heard)
+        let said = transcript(s.p, apply_word_edits(s.p, s.words.heard.clone()))
         if said != s.words.said {
             if said.len() != s.words.said.len() { s.words.picked = .None }
+            if s.words.editing is .Some((_, b)) && b >= said.len() {
+                s.words.editing = .None
+                s.words.edit_text = ""
+                if s.writing is .Some(.WordEdit) { s.writing = .None }
+            }
             s.words.said = said
             s.words.laid = false
         }
@@ -144,9 +159,10 @@ pub fn measure_words(mut s: Studio, mut sh: ui.Window) needs { ui.WindowHost } {
     lay_words(mut s)
 }
 
-pub fn word_act(mut s: Studio, a: WordAct) needs { std.sys.Clock } {
+pub fn word_act(mut s: Studio, a: WordAct) needs { std.sys.Clock, std.sys.Fs } {
     match a {
         .Down { x, y, shift } => {
+            if s.words.editing is .Some(_) { return }
             let at = s.word_at(x, y)
             let first = if shift && s.words.picked is .Some((a, _)) { Option<u64>.Some(a) } else { at }
             select(mut s, "")
@@ -159,7 +175,19 @@ pub fn word_act(mut s: Studio, a: WordAct) needs { std.sys.Clock } {
         .Over { x, y } => if s.words.holding && s.words.picked is .Some((a, _)) && s.word_at(x, y) is .Some(at) { s.words.picked = .Some((a, at)) },
         .Up => { s.words.holding = false },
         .Roll(by) => roll_words(mut s, by),
-        .Listen => { s.words.files = []; s.words.rev = 0 },
+        .Listen => {
+            if s.listening() { return say(mut s, "Still listening to the last take", false) }
+            let was = s.p.clone()
+            let _ = clear_word_edits(mut s.p, "")
+            if s.p != was { s.hist.mark(was, s.sel, ""); touched(mut s) }
+            let _ = forget_heard(s.root, s.p, "")
+            s.words.files = []
+            s.words.rev = 0
+            s.words.picked = .None
+            s.words.editing = .None
+            s.words.edit_text = ""
+            if s.writing is .Some(.WordEdit) { s.writing = .None }
+        },
         .Clean(kind) => {
             if s.locked() { return }
             let was = s.p.clone()
@@ -185,6 +213,47 @@ pub fn word_act(mut s: Studio, a: WordAct) needs { std.sys.Clock } {
                 },
                 .Err(e) => say(mut s, e.message, true),
             }
+        },
+        .Edit => {
+            if s.locked() { return }
+            let .Some((a, b)) = s.words_picked() else { return }
+            let words: Vec<str> = []
+            for i in a..b + 1 { if !(s.words.said[i].kind is .Pause) { words.push(s.words.said[i].text.clone()) } }
+            if words.is_empty() { return }
+            s.words.editing = .Some((a, b))
+            s.words.edit_text = std.text.join(words, " ")
+            s.writing = .Some(.WordEdit)
+        },
+        .ApplyEdit => {
+            if s.locked() { return }
+            let .Some((a, b)) = s.words.editing else { return }
+            let was = s.p.clone()
+            let heard = apply_word_edits(s.p, s.words.heard.clone())
+            match edit_said_words(mut s.p, heard, a, b, s.words.edit_text.clone()) {
+                .Ok(res) => {
+                    if res.changed { s.hist.mark(was, s.sel, ""); touched(mut s) }
+                    s.words.editing = .None
+                    s.words.edit_text = ""
+                    if s.writing is .Some(.WordEdit) { s.writing = .None }
+                    s.words.said = transcript(s.p, apply_word_edits(s.p, s.words.heard.clone()))
+                    s.words.laid = false
+                    s.words.picked = if res.has_words { .Some((res.from_word, res.to_word)) } else { .None }
+                    say(mut s, res.note, false)
+                },
+                .Err(e) => say(mut s, e.message, true),
+            }
+        },
+        .CancelEdit => {
+            s.words.editing = .None
+            s.words.edit_text = ""
+            if s.writing is .Some(.WordEdit) { s.writing = .None }
+        },
+        .Voice => {
+            if s.locked() { return }
+            let .Some((a, b)) = s.words_picked() else { return }
+            let .Some(clip) = said_voice_clip(s.p, s.words.said.clone(), a, b) else { return say(mut s, "Pick words from one voiceover to make it again.", false) }
+            want(mut s, clip.clone())
+            say(mut s, "Making a new voice take from the current wording", false)
         },
     }
 }
@@ -244,8 +313,58 @@ test "clicking words selects them, and Delete cuts them out of the video" {
         act(mut s, .Undo)
         let _ = keep_words(mut s)
         assert s.words.said.len() == 30 && s.p.layers.is_empty() && s.panel is .Words
+        // Wording can be typed over selected words. It changes the text and captions, not the video's length.
+        word_act(mut s, .Captions)
+        let before = s.tl.total_frames
+        s.words.picked = .Some((1, 2))
+        word_act(mut s, .Edit)
+        assert s.words.editing == .Some((1, 2)) && s.words.edit_text == "word1 word2" && s.writing == .Some(.WordEdit)
+        assert on_screen(s, [prompt_id(.WordEdit), window_id().child("body").child("side").child("foot").child("edit_actions").child("apply_words")])
+        set_field(mut s, .WordEdit, "bright new words")
+        word_act(mut s, .ApplyEdit)
+        assert s.words.editing.is_none() && s.words.edit_text.is_empty() && s.words.picked == .Some((1, 3))
+        assert s.words.said[0].text == "word0"
+        assert s.words.said[1].text == "bright"
+        assert s.words.said[2].text == "new"
+        assert s.words.said[3].text == "words"
+        assert s.words.said[4].text == "um"
+        assert s.p.word_edits.len() == 1 && s.p.word_edits[0].words.len() == 31 && s.tl.total_frames == before
+        assert visible_captions(s.p)[0].text.starts_with("word0 bright new words word4")
+        act(mut s, .Undo)
+        let _ = keep_words(mut s)
+        assert s.p.word_edits.is_empty() && s.words.said[1].text == "word1" && visible_captions(s.p)[0].text.starts_with("word0 word1 word2 word4")
         // Below the text there is no word.
         word_act(mut s, .Down { x: 100.0, y: 700.0, shift: false })
         assert s.words_picked().is_none()
+    }
+}
+
+test "a voiceover takes the changed wording as its prompt and can be rerun or listened to again" {
+    let p = Project {
+        id: "v", name: "V", format: Format { fps: 30 },
+        audio_clips: [AudioClip { id: "audio-01", track: "voice", path: "/v.wav", prompt: "Hello old line", start_ms: 0, duration_ms: 2000, source_ms: 2000, status: "ready" }],
+    }
+    let s = new_studio("/nowhere", "/nowhere", p)
+    let words: Vec<Spoken> = [Spoken { from: 0, to: 400, text: "Hello" }, Spoken { from: 400, to: 900, text: "old" }, Spoken { from: 900, to: 1400, text: "line" }]
+    s.words.files = ["/v.wav"]
+    s.words.heard = [Heard { path: "/v.wav", words }]
+    s.panel = .Words
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = keep_words(mut s)
+        assert s.words.said.map(|w| w.text.clone()) == ["Hello", "old", "line"]
+        s.p.audio_clips[0].render_key = audio_render_key(s.p.audio_clips[0].clone())
+        s.words.picked = .Some((1, 1))
+        assert said_voice_clip(s.p, s.words.said.clone(), 1, 1) == .Some("audio-01")
+        assert on_screen(s, [window_id().child("body").child("side").child("foot").child("voice")])
+        word_act(mut s, .Edit)
+        assert s.words.edit_text == "old"
+        set_field(mut s, .WordEdit, "fresh")
+        word_act(mut s, .ApplyEdit)
+        assert s.words.said.map(|w| w.text.clone()) == ["Hello", "fresh", "line"] && s.words.picked == .Some((1, 1))
+        assert s.p.audio_clips[0].prompt == "Hello fresh line" && audio_needs_render(s.p.audio_clips[0])
+        // Listening again forgets the wording and the cached words.
+        let _ = keep_words(mut s)
+        word_act(mut s, .Listen)
+        assert s.p.word_edits.is_empty() && s.words.files.is_empty() && s.words.rev == 0 && s.words.editing.is_none()
     }
 }
