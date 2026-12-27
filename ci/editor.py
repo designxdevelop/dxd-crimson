@@ -26,9 +26,8 @@ with tempfile.TemporaryDirectory(prefix="crimson-editor-") as workspace:
     subprocess.run([sys.executable, "examples/motion-study/create.py", workspace], env=env, check=True)
     panels = ("editor", "timelines", "motion", "export", "canvas", "providers", "models", "compare", "workshop")
     rendered = {}
-    for panel, size in [(name, "1440x900") for name in panels] + [
-        ("editor", "720x760"), ("editor", "480x520"), ("providers", "480x520"), ("models", "480x520")
-    ]:
+
+    def render(panel, size):
         frame = out / f"{panel}-{size}.png"
         subprocess.run([binary, "app", "--headless-render", frame, "--panel", panel, "--size", size],
                        env=env, check=True, timeout=60)
@@ -40,3 +39,16 @@ with tempfile.TemporaryDirectory(prefix="crimson-editor-") as workspace:
         if png in rendered:
             raise SystemExit(f"{panel} rendered the same view as {rendered[png]}")
         rendered[png] = panel
+
+    for panel, size in [(name, "1440x900") for name in panels] + [
+        ("editor", "720x760"), ("editor", "480x520"), ("providers", "480x520"), ("models", "480x520")
+    ]:
+        render(panel, size)
+
+    for args in (("direction", "motion-study", "--mixed"),
+                 ("shot", "add", "motion-study", "--kind", "baku_3d", "--template", "product_turntable", "--name", "Vase"),
+                 ("shot", "add", "motion-study", "--kind", "gemini_veo", "--name", "Potter", "--prompt", "The potter waves.")):
+        subprocess.run([binary, *args], env=env, check=True, stdout=subprocess.DEVNULL)
+    for size in ("1440x900", "480x520"):
+        render("ideas", size)
+        render("plan", size)

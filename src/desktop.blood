@@ -167,15 +167,13 @@ pub enum StudioMsg {
     Document { action: str, path: str },
     Timeline(TimelineAct),
     Media(MediaAct),
-    Plan,
-    LocalPlan { preview: bool, writer: str, requests: u64 },
-    ExternalWriter(bool),
+    Plan { mode: StoryMode, preview: bool, writer: str, requests: u64 },
+    DeviceWriter(bool),
     Outline,
     Cinemify,
     ReviewDirection { accept: bool },
     Board(BoardAction),
-    PreferLocal,
-    RenderMode(bool),
+    RenderMode(StoryMode),
     Direct,
     /// Sends what is written about the selected clip.
     Talk,
@@ -335,7 +333,8 @@ pub struct Studio {
     pub monitor: RenderMonitor = RenderMonitor {},
     pub bloodshot_ready: bool = false,
     pub device_writer: bool = false,
-    pub external_writer: bool = false,
+    /// The device writer is a per-document opt-in, separate from its availability.
+    pub use_device: bool = false,
     pub pending_length: Option<StoryFields> = .None,
     pub length_error: str = "",
     /// Pictures of the cast, in its order.
@@ -1490,7 +1489,7 @@ priv fn on_event(mut s: Studio, j: Job, e: JobEvent) needs { std.sys.Fs, std.sys
         go(mut s, 0)
         if s.p.shots.len() > 0 { select(mut s, s.p.shots[0].id.clone()) }
         s.board = BoardPanel {}
-        if s.p.prefer_local_3d { s.panel = .Ideas }
+        if plans_3d(s.p) { s.panel = .Ideas }
         s.aside = false
         s.zoom = 0.0
     }
@@ -1577,6 +1576,7 @@ priv fn on_event(mut s: Studio, j: Job, e: JobEvent) needs { std.sys.Fs, std.sys
     } else if j.kind == "plan" {
         let note = if e.plan is .Some(plan) { plan.note.clone() } else { "" }
         let review = if j.preview_after_plan { "Storyboard ready. Rendering the preview locally." }
+            else if s.p.mixed_3d { "Preview local shots or review AI clips before Make all." }
             else if s.p.prefer_local_3d { "Review the shots or preview the film locally." } else { "Review the shots before Make all." }
         let price = if j.preview_after_plan { "" } else { making_costs(s.p) }
         say(mut s, "$review $price $note".trim(), false)
@@ -1716,7 +1716,7 @@ priv fn check_disk(mut s: Studio) needs { std.sys.Fs } {
 
 priv fn enter(mut s: Studio, move p: Project) needs { std.sys.Fs } {
     s.p = p
-    s.external_writer = false
+    s.use_device = false
     name_layers(mut s.p)
     s.tl = compute_timeline(s.p)
     refresh_views(mut s)
@@ -2071,22 +2071,20 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
         },
         .Timeline(a) => if (try timeline_act(mut s, a)) is .Err(e) { say(mut s, e.message, true) },
         .Media(a) => media_act(mut s, mut pool, a),
-        .Plan => plan(mut s, mut pool, false, false, false),
-        .LocalPlan { preview, writer, requests } => {
-            if !matches_writer(s, writer, requests) {
-                say(mut s, "Your film length or writer changed. Check the new writing estimate first.", false)
+        .Plan { mode, preview, writer, requests } => {
+            if mode != story_mode(s.p) || !matches_writer(s, writer, requests) {
+                say(mut s, "Your storyboard settings changed. Check the new writing estimate first.", false)
             } else {
                 let device = uses_device(s)
                 plan(mut s, mut pool, false, device, preview)
             }
         },
-        .ExternalWriter(use) => s.external_writer = use,
+        .DeviceWriter(use) => s.use_device = use && s.device_writer && s.p.prefer_local_3d,
         .Outline => plan(mut s, mut pool, true, false, false),
         .Cinemify => suggest_direction(mut s, mut pool),
         .Board(action) => board_action(mut s, mut pool, action),
         .ReviewDirection { accept } => review_direction(mut s, accept),
-        .PreferLocal => prefer_local(mut s),
-        .RenderMode(local) => if local != s.p.prefer_local_3d { prefer_local(mut s) },
+        .RenderMode(mode) => choose_medium(mut s, mode),
         .Direct => {
             if s.ask.trim().is_empty() || s.locked() { return }
             if s.talking("") { return say(mut s, "One moment, a clip is still being changed.", false) }
@@ -2230,16 +2228,17 @@ priv fn end_blender(root: str, j: Job, pid: u64) needs { std.sys.Env, std.sys.Fs
     for name in [clip.clone(), "look-$clip"] { let _ = start_free(ba, ["--session", bench_for_pid(root, j.project, name, pid), "--no-start", "session.shutdown"]) }
 }
 
-priv fn prefer_local(mut s: Studio) {
-    if s.locked() { return }
+priv fn choose_medium(mut s: Studio, mode: StoryMode) {
+    if s.locked() || mode == story_mode(s.p) { return }
     let next = s.p.clone()
-    next.prefer_local_3d = !next.prefer_local_3d
+    set_story_mode(mut next, mode)
     if next.prefer_local_3d {
         if (try activate_local(mut next)) is .Err(e) { return say(mut s, e.message, true) }
         if (try validate_setup_change(s.p, next)) is .Err(e) { return say(mut s, e.message, true) }
     }
     s.hist.mark_selection(s.p, s.sel, s.also, "")
     s.p = move next
+    s.use_device = false
     touched(mut s)
     if pending_sound(s.p) { say(mut s, LOCAL_SOUND, false) }
 }
@@ -2278,20 +2277,19 @@ priv fn review_direction(mut s: Studio, accept: bool) {
 }
 
 priv fn matches_writer(s: Studio, writer: str, requests: u64) -> bool {
-    if !s.p.prefer_local_3d { return false }
     if uses_device(s) { return writer == "device" && requests == 0 }
     writer == s.p.provider.active && requests == brief_requests(s.p)
 }
 
 priv fn studio_plan_key(s: Studio) -> str {
-    let inputs: Vec<str> = [s.root.clone(), "${s.external_writer}", planning_key(s.p)]
+    let inputs: Vec<str> = [s.root.clone(), "${uses_device(s)}", planning_key(s.p)]
     direction_hash(std.json.encode(inputs))
 }
 
 priv fn planning_key(p: Project) -> str {
     let base = board_source(p)
     let inputs: Vec<str> = [base, std.json.encode(p.layers), std.json.encode(p.cast), std.json.encode(p.story_length), std.json.encode(p.render_3d), std.json.encode(p.audio_clips),
-        std.json.encode(p.muted), p.audio_track.clone(), "${p.prefer_local_3d}"]
+        std.json.encode(p.muted), p.audio_track.clone(), "${p.prefer_local_3d}", "${p.mixed_3d}"]
     direction_hash(std.json.encode(inputs))
 }
 
@@ -3770,11 +3768,11 @@ test "welcome and Ideas share a single suggestion and ignore obsolete or failed 
         let s = new_studio("/nowhere", "/nowhere", Project { id: "t", name: "T", brief: "A boat." })
         s.panel = .Ideas
         let controls = window_id().child("body").child("viewer").child("stage").child("welcome").child("camera").child("choices")
-        assert on_screen(s, [controls.child("video"), controls.child("local"), prompt_id(.Ask)])
+        assert on_screen(s, [controls.child("video"), controls.child("mixed"), controls.child("local"), prompt_id(.Ask)])
         assert !on_screen(s, [prompt_id(.Brief)])
         s.w = 720.0
         s.aside = true
-        assert on_screen(s, [fields_id().child("camera").child("choices").child("local")])
+        assert on_screen(s, [fields_id().child("camera").child("choices").child("local"), fields_id().child("camera").child("choices").child("mixed")])
         let job = Job { kind: "cinemify", project: "t", target: "", label: "Writing" }
         let event = JobEvent { suggestion: .Some(BriefPreview { source: camera_brief(s.p), notes: CameraNotes { direction: "Hold on the sail.", why: "It catches wind first." } }), done: true }
         s.jobs = [job.clone()]
@@ -3784,7 +3782,7 @@ test "welcome and Ideas share a single suggestion and ignore obsolete or failed 
         assert s.suggestion.is_none()
         on_event(mut s, job, JobEvent { done: true, error: "Service unavailable" })
         assert s.suggestion.is_none() && s.p.brief == "A boat." && s.note is .Some(n) && n.bad
-        prefer_local(mut s)
+        choose_medium(mut s, .Local)
         on_event(mut s, job, event)
         assert s.p.prefer_local_3d && s.suggestion.is_none()
         act(mut s, .Undo)

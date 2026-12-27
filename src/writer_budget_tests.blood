@@ -1,5 +1,65 @@
 namespace dxd_crimson
 
+test "mixed planning keeps the local setup, dialogue and separate media prices" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.Process.Test, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let p = Project { id: "cut", name: "Cut", mixed_3d: true, brief: "Turn the vase. Cut to Sam speaking." }
+        let schema = film_schema(p, false, true)
+        assert schema.contains("gemini_veo") && schema.contains("production") && schema.contains("bloodshot_3d")
+        assert !schema.contains("website") && !schema.contains("device_showcase")
+        let prompt = director_prompt(p, p.brief, 2, .None)
+        let contract = production_contract(p, "", Plan {})?
+        assert prompt.contains("AI video") && prompt.contains("- gemini_veo:") && prompt.contains("shot-02")
+        assert !prompt.contains("No generated footage") && !contract.contains("generation have no budget")
+        assert camera_prompt(p).contains("AI video") && contract.contains("gemini_veo")
+        let raw = r#"{"bpm":120,"seconds":8,"cast":[{"name":"Sam","kind":"person","look":"A potter."}],
+            "shots":[{"kind":"baku_3d","look":"world","prompt":"Turn the vase.","beats":8},
+            {"kind":"gemini_veo","prompt":"Sam lifts it.","beats":8,"cast":["Sam"],"dialogue":"Sam: Ready."}],
+            "production":{"bible":"One room.","worlds":[],"shots":[{"id":"shot-01","treatment":"Start on the rim.",
+            "renderer":"bloodshot_3d","template":"product_turntable","world":"","reset_world":false,"scene_json":"","bloodshot_json":"{\"shape\":\"vessel\"}","limitation":""},
+            {"id":"shot-02","treatment":"Match the rim.","renderer":"","template":"","world":"","reset_world":false,
+            "scene_json":"","bloodshot_json":"","limitation":""}]}}"#
+        let (plan, _) = develop_story("/mem", "/mem", p, p.brief, 2, .None, .File(raw), "", |_| {})?
+        apply_plan(mut p, plan)
+        assert p.creative_bible == "One room." && p.shots.len() == 2
+        let vase = p.shots[0].clone()
+        let film = p.shots[1].clone()
+        assert vase.kind == "bloodshot_3d" && vase.bloodshot is .Some(cfg) && cfg.shape == "vessel"
+        assert wants_local(p, vase) && local_picture(p, vase) && shot_cents(p, vase) == 0
+        assert film.kind == "gemini_veo" && film.dialogue == "Sam: Ready." && film.cast == ["Sam"]
+        assert film.prompt == "Sam lifts it." && film.treatment == "Match the rim." && film.local_issue.is_empty()
+        assert !wants_local(p, film) && film.render_override.is_empty() && shot_cents(p, film) > 0
+        assert !waiting_for_scene(p, film) && (try check_local_batch(p, [vase.id.clone(), film.id.clone()])).is_ok()
+        assert preview_ids(p, shots_to_render(p, true)) == ["shot-01"] && (try local_story_check(p)).is_err()
+        let blank = Shot { id: "empty", name: "Unbuilt", kind: "baku_3d", template: "world", prompt: "A kiln." }
+        assert waiting_for_scene(p, blank) && (try check_local_route(p, blank)).is_err()
+        assert !wants_local(p, Shot { render_override: "keep", ..blank.clone() })
+        assert wants_local(p, Shot { render_override: "local", ..film.clone() })
+        set_story_mode(mut p, .Local)
+        assert (try check_local_route(p, film)).is_err() && !film_schema(p, false, false).contains("gemini_veo")
+        set_story_mode(mut p, .Video)
+        assert !film_schema(p, false, false).contains("production") && !wants_local(p, blank)
+    }
+}
+
+test "mixed mode is saved, counts production requests and respects explicit legacy switches" {
+    let p = std.json.decode<Project>(r#"{"id":"cut","name":"Cut","prefer_local_3d":true}"#)?
+    assert story_mode(p) is .Local
+    let original = camera_brief(p)
+    let .Err(_) = (try story_mode_options(mut p, .Some(true), .Some(true))) else { assert false; return }
+    assert story_mode(p) is .Local
+    story_mode_options(mut p, .None, .Some(true))?
+    assert story_mode(p) is .Mixed && camera_brief(p) != original
+    assert story_mode(std.json.decode<Project>(std.json.encode(p))?) is .Mixed
+    p.story_length = StoryLength { target_ms: 120000 }
+    assert brief_requests(p) == 4 && writer_parts(p, 33) == 5
+    story_mode_options(mut p, .None, .None)?
+    assert story_mode(p) is .Mixed
+    story_mode_options(mut p, .Some(false), .None)?
+    assert story_mode(p) is .Video && brief_requests(p) == 1
+    assert story_mode_flag(["plan", "cut", "--mixed"])? == .Some(.Mixed)
+    assert (try story_mode_flag(["plan", "cut", "--mixed", "--local"])).is_err()
+}
+
 test "local writer builds its paper edit before the required matching production" {
     let p = Project { id: "cut", name: "Cut", prefer_local_3d: true }
     let schema = std.json.Value.parse(film_schema(p, false, false))?

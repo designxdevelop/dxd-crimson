@@ -2,8 +2,8 @@
 
 The shortest path to a moving cut starts on the empty canvas.
 
-1. **Write or dictate the idea.** Give the subject, an action or change, and the feeling you want. Select **Local 3D** to render on this computer. Select **AI video** to allow generated footage.
-2. **Create storyboard** asks the selected writing model to design the shots. Check the writing estimate first. In local mode the writer can supply complete 3D setups in this step.
+1. **Write or dictate the idea.** Give the subject, an action or change, and the feeling you want. Select **Local 3D** to render on this computer, **AI video** for generated footage, or **Mixed** for both.
+2. **Check the writer and request count.** Gemini is the default. **Settings → Choose providers & models** lets you save another writer. Choose **Create storyboard** for Mixed or AI video, or **Storyboard only** for Local 3D. Planning can incur writing fees. You decide when to make the AI clips.
 3. **Preview film** renders local motion and plays the edit. The button reads **Preview** in a narrow window. This action never orders new text, pictures, sound or video from a model.
 4. **Refine the cut.** In **Ideas → Direction**, change the overall vision and choose **Cinemify Storyboard**. Review the shared direction and accept or skip individual changes. To change one clip, select it and request a revision or choose **Convert shot**.
 5. **Export** finishes the movie. With Auto or Final quality, export replaces local drafts that still need full rendering. To render everything first, use **Make all** above the timeline. Review any price and exceptions before proceeding. **Ideas → Direction → More options → Local quality** sets a specific resolution or sample count.
@@ -14,15 +14,21 @@ With one shot selected, **Preview shot** checks that clip and **Render shot** us
 
 You can start at step 4 with an existing storyboard. The desktop **Ideas** panel also has **Cinemify Storyboard**. To try an actual storyboard response without sending a writing request, [open the Tideline instructions](../examples/direction/README.md#tideline).
 
+## Mix local 3D and AI video
+
+Select **Mixed** and describe the cuts. Try “Track a letter through a 3D printing press. Cut to AI video of the printer saying ‘Look closely.’ Return to the same press as the letter settles.” The writer can reuse the set and its last pose, and keep the cast and dialogue on the video shot.
+
+On an existing timeline, **Ideas → Direction → Mixed** keeps your shots and takes. Use **Convert shot** to switch an individual clip. **Preview film** skips unmade AI footage and any local shot that needs that footage first. Review the price for the missing clips and sounds before **Make all**. Switching to **Local 3D** blocks new AI footage unless you explicitly kept that shot’s method.
+
 ## Make a local preview
 
-Open **AI Plan**, enter a brief and enable **Prefer Local 3D**. With duration on **Auto**, “make a two minute brand film” fills in **2:00**. You can edit the time or select a preset.
+Enter a brief and select **Local 3D**. With duration on **Auto**, “make a two minute brand film” suggests **2:00**. You can edit the time or select a preset.
 
-- **Preview in local 3D** uses the selected text provider or OpenCode CLI. Review the model and writing request count before confirming. A two-minute film with 24 shots uses four writing requests. Writing may cost money. All video renders here.
-- **Board only** lets you review and edit the shots before rendering. The selected writer's text charges can still apply.
-- On a compatible Mac, choose **On this Mac · $0** in **Planner** and click **Make local preview** for on-device writing. This writer handles up to 24 shots and two minutes at a time. Allow two to eight seconds per shot. If unavailable, it never switches to a paid writer.
+- **Make local preview** uses the selected writer and renders the shots on this computer. A two-minute film with 24 shots uses four provider writing requests. Writing may cost money.
+- **Storyboard only** lets you review and edit the shots before rendering. The selected writer's text charges can still apply.
+- On Macs with Apple Intelligence available, select **This Mac** under **Writer** to write on device. This writer handles up to 24 shots and two minutes at a time. Allow two to eight seconds per shot. If writing fails, Crimson stops without switching providers. Changing modes or opening another project returns to the saved provider.
 
-Both preview actions replace the storyboard and open a separate draft MP4. They never buy footage, stills or sound. A blocked shot stops the new plan before it replaces your existing edit. Once a plan is saved, you can retry a failed render with **Preview film** without paying to rewrite it. Turn off **Add a local soundtrack to the preview** to skip the local score. Imported sound stays. Voice and sound suggestions remain editable until you choose to make them.
+**Make local preview** replaces the storyboard and plays the draft on the timeline. It never buys footage, stills or sound. A blocked shot stops the new plan before it replaces your existing edit. Once a plan is saved, you can retry a failed render with **Preview film** without paying to rewrite it. Imported sound stays. Voice and sound suggestions remain editable until you choose to make them.
 
 ### Local automation API
 
@@ -82,7 +88,7 @@ Uncheck **Apply to this shot** to keep a setup. When an earlier change would aff
 
 ## Local rendering and provider costs
 
-**Create storyboard** with Local 3D divides the work into writing requests. Count one request per 30 seconds of target time, rounding up. If the target is blank, use the minimum. A maximum alone adds no requests. When you specify a shot count, also count one request per eight shots, rounding up. Crimson uses the larger count, with at least one request. A two-minute film with 24 shots uses four requests with six shots each.
+**Local 3D** and **Mixed** divide provider writing into sections. Count one request per 30 seconds of target time, rounding up. If the target is blank, use the minimum. A maximum alone adds no requests. When you specify a shot count, also count one request per eight shots, rounding up. Crimson uses the larger count, with at least one request. A two-minute film with 24 shots uses four requests with six shots each. **AI video** uses one request per 120 seconds, rounded up.
 
 Each section carries forward the creative bible, cast, sets and last poses. Crimson checks the new setups before asking for more. If a section fails, the existing edit stays intact. Planning again starts from the beginning and may incur new writing charges. For your own writer, `plan --request` and `plan --response` still exchange a single complete answer for up to two minutes without contacting a provider.
 
@@ -180,7 +186,9 @@ crimson direction film --json
 crimson render film --dry-run
 ```
 
-`--vision` and `--bible` take inline text. `--bible-file` loads the expanded direction. `direction --file` accepts a JSON object with `creative_direction`, `creative_bible`, `prefer_local_3d`, `render_3d` and `worlds`. Omit fields to keep them. A complete example lives in [Glasswing’s direction file](../examples/direction/glasswing/direction.json).
+Use `crimson direction film --mixed` to switch an existing timeline without rewriting it. `crimson plan film --mixed --brief "..."` replaces the storyboard and may charge for writing. Both commands accept one of `--local`, `--mixed` or `--no-local`. Omit the flag to keep the saved mode. Use `crimson preview-film film` for a local preview. It saves the ready shots and reports any missing clips before assembly. `render --preview` selects render quality and can still order media.
+
+`--vision` and `--bible` take inline text. `--bible-file` loads the expanded direction. `direction --file` accepts a JSON object with `creative_direction`, `creative_bible`, `prefer_local_3d`, `mixed_3d`, `render_3d` and `worlds`. Omit fields to keep them. The direction and planning APIs accept `"mixed_3d": true` for Mixed or `"prefer_local_3d": true` for Local 3D. Setting both to true is invalid. A complete example lives in [Glasswing’s direction file](../examples/direction/glasswing/direction.json).
 
 ### Writing with a configured provider
 

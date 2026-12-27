@@ -93,7 +93,7 @@ priv struct DraftBrand { pub name: str = "", pub tagline: str = "", pub color: s
 
 @derive(std.Json)
 priv struct Draft {
-    /// Only in the local-first planning schema, never evaluated as code.
+    /// Local and mixed plans include scene data, never executable code.
     pub production: std.json.Value = .Null,
     /// The direction chosen for this particular brief, shared by all sections.
     pub base: str = "",
@@ -133,7 +133,7 @@ Describe instrumental "music" without naming artists, songs or tempo. Use "sound
 
 priv const STORY: str = r#"
 A STORY
-For stories, invent what the brief leaves open. Use "cast" for recurring people, places and things and for speakers. Give each a consistent name, kind (person, place or thing), visual "look" and, for speakers, a "voice". Use up to six cast members. Avoid likenesses of known people. Use the same visual medium across prompts and cast descriptions.
+For stories, invent what the brief leaves open. Use "cast" for recurring people, places and things and for speakers. Give each a consistent name, kind (person, place or thing), visual "look" and, for speakers, a "voice". Use up to six cast members. Avoid likenesses of known people.
 List visible cast by exact name per shot, with up to three people. Use gemini_veo for dialogue. In "dialogue" put one line per speaker with their name, a colon and their words. Allow 0.4 seconds per word plus one second. Leave "say" empty during dialogue. The score is produced separately, so avoid action requiring exact synchronization with it.
 For credits, use "credit" over an image, one role and name separated by a line break. Include only credits supplied in the brief, in their given order.
 "#
@@ -267,17 +267,25 @@ priv fn director_prompt(p: Project, brief: str, shot_count: u64, site: Option<Si
     let film_page = site.is_some() && show_site(p.site_use, brief)
     let rules = DIRECTOR.split("\n").filter(|line| {
         if !film_page && line.starts_with("- website:") { return false }
-        if p.prefer_local_3d && (line.starts_with("- gemini_") || line.starts_with("Describe instrumental") || line.starts_with("- baku_3d:")) { return false }
+        if plans_3d(p) && line.starts_with("- baku_3d:") { return false }
+        if p.prefer_local_3d && (line.starts_with("- gemini_") || line.starts_with("Describe instrumental")) { return false }
         true
     })
-    let story = if p.prefer_local_3d { STORY.split("\n").filter(|line| !line.contains("gemini_veo")).map(|line| line.clone()) } else { STORY.split("\n") }
+    let story = STORY.split("\n").filter(|line| !p.prefer_local_3d || !line.contains("gemini_veo"))
+    story.push(if p.mixed_3d { "Match recurring subjects across local scenes and generated footage.\n" }
+        else { "Use the same visual medium across prompts and cast descriptions.\n" })
     let out = "${std.text.join(rules, "\n")}\n${style_brief(p.style)}${std.text.join(story, "\n")}${local_direction(p)}${production_notes(p)}"
     let locked = rules_prompt(p.rules, p.evidence)
     if !locked.is_empty() { out.push("\n$locked\n") }
-    if p.prefer_local_3d {
-        out.push("\n- baku_3d: a locally produced moving shot. Describe one filmable event and its camera in prompt. No generated footage. Use cuts or motivated fades. Never invent voice, music, an address, a paid still or a generated video. If a user explicitly asks for unsupported speech or action, flag the limitation in production.\n")
+    if plans_3d(p) {
+        out.push("\n- baku_3d: a locally produced moving shot. Describe one filmable event and its camera in prompt. ")
+        if p.prefer_local_3d {
+            out.push("No generated footage. Use cuts or motivated fades. Never invent voice, music, an address, a paid still or a generated video. If a user explicitly asks for unsupported speech or action, flag the limitation in production.\n")
+            out.push("For explicitly requested offscreen narration use say. Only put spoken lines in dialogue when the speaker must be in sync on camera. Preserve those words and leave the renderer empty with a lip sync limitation for that shot.\n")
+        } else {
+            out.push("Use gemini_veo for the AI video shots, including synchronized dialogue. Use gemini_image only for requested stills. Keep local scenes and generated shots visually consistent.\n")
+        }
         out.push("Write the paper edit first. Reserve space for one matching production entry per shot, including limitations. Put a recurring location, subjects and materials in one shared world. For each angle give its world ID and just the changed fields in scene_json. Preserve visible detail by using instances and compact keys instead of repeating geometry or listing every frame. Never abbreviate data with ellipses.\n")
-        out.push("For explicitly requested offscreen narration use say. Only put spoken lines in dialogue when the speaker must be in sync on camera. Preserve those words and leave the renderer empty with a lip sync limitation for that shot.\n")
         if shot_count > 0 { out.push("The last production ID in this section must be shot-${pad2(shot_count)}.\n") }
     }
     out.push("\nLeave unused fields empty. Do not invent website addresses.\n")
@@ -307,7 +315,7 @@ priv fn director_prompt(p: Project, brief: str, shot_count: u64, site: Option<Si
         out.push("\nSource excerpt:\n${web.text}\nEND OF SOURCE\n")
         return out
     }
-    if !p.prefer_local_3d { out.push("\nA baku_3d shot can use the device_showcase look to film the supplied page at url.\n") }
+    if !plans_3d(p) { out.push("\nA baku_3d shot can use the device_showcase look to film the supplied page at url.\n") }
     out.push(ON_SITE)
     out.push("Address: ${web.url}\nTitle: ${web.title}\nName: ${web.name}\nDescription: ${web.description}\n")
     if web.moves { out.push("The top of this page is animated.\n") }
@@ -368,7 +376,7 @@ priv fn write_story(root: str, repo_root: str, p: Project, brief: str, shot_coun
         let model = text_provider_model(p.provider)?
         if id == "gemini" {
             if gemini_api_key().is_none() {
-                if !allow_outline { fail crimson_err("missing_key", "Connect Gemini for storyboard writing or choose a different writer. No media was ordered.") }
+                if !allow_outline || p.mixed_3d { fail crimson_err("missing_key", "Connect Gemini for storyboard writing or choose a different writer. No media was ordered.") }
                 return (story_outline(p, brief, shot_count)?, "There is no Gemini key, so this is the starter storyboard.")
             }
         } else { let _ = require_provider_key(id)? }
@@ -422,8 +430,8 @@ priv fn develop_story(root: str, repo_root: str, p: Project, brief: str, shot_co
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
     // An offline response already passed the source check against its
     // exported prompt. Only an outgoing request needs production batching.
-    let local_writer = p.prefer_local_3d && !(writer is .File(_))
-    let parts = if local_writer { writer_parts(p, shot_count) } else { story_parts(p.story_length) }
+    let production = plans_3d(p) && !(writer is .File(_))
+    let parts = if production { writer_parts(p, shot_count) } else { story_parts(p.story_length) }
     let plan = Plan {}
     let previous = Draft {}
     let shared = p.clone()
@@ -437,12 +445,12 @@ priv fn develop_story(root: str, repo_root: str, p: Project, brief: str, shot_co
     let through = through_requested(brief) || through_requested(p.style)
     let source_only = site.is_some() && !show_site(p.site_use, brief)
     let schema = film_schema(p, through, source_only)
-    let guides = if local_writer { renderer_guides(repo_root, false)? } else { "" }
+    let guides = if production { renderer_guides(repo_root, false)? } else { "" }
     for i in 0..parts {
         let count = share_of(shot_count, i, parts)
         let start = frames_to_ms(elapsed, fps)
         if parts > 1 {
-            shared.story_length = if local_writer {
+            shared.story_length = if production {
                 production_span(p.story_length, shot_count, i, parts, elapsed, fps)?
             } else { StoryLength { target_ms: share_of(total, i, parts) } }
             say("Planning section ${i + 1} of $parts")
@@ -450,7 +458,7 @@ priv fn develop_story(root: str, repo_root: str, p: Project, brief: str, shot_co
         let prompt = director_prompt(shared, brief, count, site)
         if through { prompt.push(THROUGH_RULE) }
         if parts > 1 { prompt.push(section_prompt(i, parts, total, start, shared.story_length.target_ms, previous, notes)) }
-        if local_writer {
+        if production {
             if count == 0 { prompt.push("\nUse at most $BOARD_BATCH shots in this section. Allow 2 to 8 seconds per Baku shot.\n") }
             if !shared.worlds.is_empty() {
                 prompt.push("\nReturn only NEW sets in worlds. For existing sets give just the set ID and the changes for this angle.\n")
@@ -468,8 +476,8 @@ priv fn develop_story(root: str, repo_root: str, p: Project, brief: str, shot_co
         if !used.is_empty() { if !tokens.is_empty() { tokens.push(", ") }; tokens.push(used) }
         let draft = decode_storyboard(answer, shared.style)?
         check_source_shots(draft, source_only)?
-        if local_writer && draft.shots.len() > BOARD_BATCH {
-            fail crimson_err("wrong_count", "The planner wrote ${draft.shots.len()} shots in one local section. Choose a shot count to keep each request within $BOARD_BATCH. Your edit is unchanged.")
+        if production && draft.shots.len() > BOARD_BATCH {
+            fail crimson_err("wrong_count", "The planner wrote ${draft.shots.len()} shots in one section. Choose a shot count to keep each request within $BOARD_BATCH. Your edit is unchanged.")
         }
         if source_only { for d in mut draft.shots { d.url = ""; d.pages = [] } }
         // A provider may return an entrance outside the schema. Keep automatic
@@ -480,7 +488,7 @@ priv fn develop_story(root: str, repo_root: str, p: Project, brief: str, shot_co
                 if d.kind == "baku_3d" { d.prompt = world_without_join(d.prompt) }
             }
         }
-        if count > 0 && draft.shots.len() != count && (p.prefer_local_3d || p.story_length != (StoryLength {})) {
+        if count > 0 && draft.shots.len() != count && (plans_3d(p) || p.story_length != (StoryLength {})) {
             fail crimson_err("wrong_count", "The planner returned ${draft.shots.len()} shots for a section that needs $count. Your edit is unchanged. Try Auto for the shot count.")
         }
         if i == 0 {
@@ -502,9 +510,9 @@ priv fn develop_story(root: str, repo_root: str, p: Project, brief: str, shot_co
         // The calm edit can combine two shots. Attach their 3D instructions
         // before that edit so the retained shot keeps its own camera and action.
         let calm = draft.calm
-        if p.prefer_local_3d { draft.calm = false }
+        if plans_3d(p) { draft.calm = false }
         let one = story_cut(draft, site, fps, source_only, p.brand)
-        if p.prefer_local_3d {
+        if plans_3d(p) {
             attach_production(mut one, shared, plan, draft, writer is .OpenCode(_))?
             if calm { one.shots = joined(calm_shots(one.shots, fps)) }
             shared.worlds.append_cloned(one.worlds)
@@ -517,14 +525,14 @@ priv fn develop_story(root: str, repo_root: str, p: Project, brief: str, shot_co
         }
         // Plain paper edits use equal-time chapters. Production sections
         // already have frame-aligned bounds and may use automatic timing.
-        if !local_writer {
+        if !production {
             let end_frame = ms_to_nearest_frame(total * (i + 1) / parts, fps)
             shared.story_length.target_ms = frames_to_ms(end_frame - elapsed, fps)
         }
         fit_story_length(mut one, shared.story_length, fps)?
         let first = plan.shots.len()
         append_section(mut plan, one, i, start)
-        if p.prefer_local_3d && i + 1 < parts {
+        if plans_3d(p) && i + 1 < parts {
             // Check the new camera views before paying for another section.
             // Earlier visits supply poses only. The final pass still checks all
             // joins once both sides of each section boundary exist.
@@ -543,8 +551,8 @@ priv fn develop_story(root: str, repo_root: str, p: Project, brief: str, shot_co
             if find_member(shared, member.name).is_none() { shared.cast.push(member.clone()) }
         }
         if plan.brand is .Some(b) { shared.brand = b.clone() }
-        else if local_writer && i == 0 && nameless(p.brand) { shared.brand = brand_from_brief(first_brand, p.brand) }
-        if local_writer {
+        else if production && i == 0 && nameless(p.brand) { shared.brand = brand_from_brief(first_brand, p.brand) }
+        if production {
             let beats = draft.shots.map(|s| short_text(if s.name.trim().is_empty() { s.prompt } else { s.name }, 64))
             notes.push(std.text.join(beats, " → "))
         } else { notes.push("${draft.shots[0].name} → ${draft.shots[draft.shots.len() - 1].name}") }
@@ -560,7 +568,7 @@ priv fn develop_story(root: str, repo_root: str, p: Project, brief: str, shot_co
     if site is .Some(web) { plan.evidence = site_evidence(web, now_ms()) }
     if site.is_none() && nameless(p.brand) { plan.brand = .Some(brand_from_brief(first_brand, p.brand)) }
     if plan.brand is .Some(b) { plan.brand = .Some(Brand { name: curled(b.name), tagline: curled(b.tagline), ..b.clone() }) }
-    if p.prefer_local_3d {
+    if plans_3d(p) {
         let result = p.clone()
         apply_plan(mut result, plan)
         validate_board_setup(result)?

@@ -21,6 +21,12 @@ Crimson is now a fully native Blood desktop app with a **Workshop** for 1.5: a s
 
 The old Web Studio and WebKit views are gone. The Windows, Mac and Linux desktop UI is native Blood only. Older project folders migrate automatically to `.crimson` packages when Home opens; `crimson migrate` does the same from the terminal.
 
+## New in 1.5.4
+
+Choose **Mixed** below the brief to put local 3D and AI video on the same storyboard. For example, open on a 3D vase, cut to the potter speaking, then return to the same 3D set. **Preview film** renders the local shots and skips unmade AI clips. Review the price before using **Make all**.
+
+**Gemini** is the default storyboard writer. Crimson keeps your saved provider choice. On Macs with Apple Intelligence available, select **Local 3D → This Mac** to write on device.
+
 ## New in 1.5.3
 
 In **Settings → Choose providers & models**, click a model to browse the list or search by name. Use **↑** and **↓** to move through matches, **Enter** to choose, and **Esc** to go back. Search works offline. **Refresh models** checks your linked providers. Choose **Save** to apply your changes.
@@ -97,7 +103,7 @@ You can [import a textured GLB](docs/mesh-import.md), use a real lighting panora
 
 **Cinemify my prompt** remains available below the brief. Edit its suggestion, then choose **Add to brief** or **Discard**. See [how to write a shot](docs/cinematography.md).
 
-In **Ideas**, pick a target of **1:30**, **3:00**, **5:00** or **30:00**, or type any duration up to one hour in **Minimum**, **Target** or **Maximum**. Leave a field empty to give the planner room. **Auto** clears the three fields. **Timed outline** makes an editable timeline locally at no charge. A two-minute storyboard with automatic shot count uses four writing requests for [Local 3D](docs/storyboard-direction.md#local-rendering-and-provider-costs) or one for AI video. Check the request count before you start.
+In **Ideas**, pick a target of **1:30**, **3:00**, **5:00** or **30:00**, or type any duration up to one hour in **Minimum**, **Target** or **Maximum**. Leave a field empty to give the planner room. **Auto** clears the three fields. **Timed outline** makes an editable timeline locally at no charge. With automatic shot count, a two-minute storyboard uses four provider writing requests for [Local 3D or Mixed](docs/storyboard-direction.md#local-rendering-and-provider-costs) or one for AI video. Check the request count before you start.
 
 On Apple silicon builds with [Bloodshot](bridges/bloodshot/README.md), **3D** opens a local Product shot. Lettering and Screen also use Bloodshot. Set the camera orbit, light, material roughness and samples, then choose **Preview shot**. [Baku](docs/baku-scenes.md) handles custom geometry, materials, animated lighting and environments through its own headless runtime. [Existing standalone scenes](docs/blender-scenes.md) retain their renderer.
 

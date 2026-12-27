@@ -100,6 +100,7 @@ def web(env):
             ({"story_length": limits(high=300000)}, limits(high=300000), 1),
             ({"story_length": limits(target=45000)}, limits(target=45000), 2),
             ({"prefer_local_3d": False}, limits(target=120000), 1),
+            ({"prefer_local_3d": False, "mixed_3d": True}, limits(target=120000), 4),
             ({"via": "device"}, limits(target=120000), 0),
             ({"via": "template"}, limits(target=120000), 0),
         ]:
@@ -108,12 +109,16 @@ def web(env):
         # Wrong endpoint, stale quote or stale version all stop before a
         # writer could run, on machines with or without an on-device model.
         request("POST", BASE + "/plan", local, headers={"X-Crimson-Writing-Requests": "1"}, status=409)
+        request("POST", "/api/plan-info", {"brief": brief, "mixed_3d": True, "via": "device"}, status=400)
+        request("POST", BASE + "/plan", {"brief": brief, "mixed_3d": True}, headers={"X-Crimson-Writing-Requests": "1"}, status=409)
+        request("POST", BASE + "/plan", dict(local, mixed_3d=True), status=400)
         request("POST", BASE + "/plan", dict(local, via="device"), status=400)
         request("POST", BASE + "/cinemify", dict(local, via="device"), status=400)
         preview = BASE + "/provider-preview"
         for via in ("", "device", "template"):
             request("POST", preview, dict(local, via=via), status=400)
         request("POST", preview, dict(local, via="provider", prefer_local_3d=False), status=400)
+        request("POST", preview, dict(local, via="provider", mixed_3d=True), status=400)
         paid = dict(local, via="provider")
         quote = request("POST", preview, paid)
         assert quote["provider"] == "gemini" and quote["requests"] == 4
@@ -128,7 +133,7 @@ def web(env):
         make = BASE + "/make-local-preview"
         request("POST", make, dict(local, via="device", approval=quote), status=400)
         request("POST", make, local, headers={"X-Crimson-Revision": "1"}, status=409)
-        for bad in ({"brief": "   "}, {"via": "provider"}, {"prefer_local_3d": False},
+        for bad in ({"brief": "   "}, {"via": "provider"}, {"prefer_local_3d": False}, {"mixed_3d": True},
                     {"shot_count": 2}, {"site_use": "promo"}, {"silent": "true"},
                     {"shot_count": 25}, {"story_length": limits(target=125000)}, {"site_use": "show"}):
             request("POST", make, dict(local, **bad), status=400)
@@ -241,6 +246,66 @@ def local_sections(home, env, binary):
     print("Local writer passed. Four bounded 3D sections, camera continuity, rollback and offline exchange.")
 
 
+def mixed_sections(home, env, binary):
+    from test_direction import response
+    from test_films import ANSWER, noted
+    from test_local_story import editor_job
+
+    def invoke(*args, success=True):
+        return cli(env, *args, binary=binary, success=success)
+
+    pid = "mixed-press"
+    brief = "Track a letter in 3D, cut to Ida speaking, then return to the press."
+    invoke("init", "Mixed press", "--id", pid, "--empty", "--fps", "24")
+    path = Path(env["CRIMSON_HOME"]) / "projects" / pid / "project.json"
+    before = path.read_bytes()
+    log = home / "calls"
+    args = ("plan", pid, "--mixed", "--brief", brief, "--shots", "3", "--target", "12")
+    for flag in ("--local", "--no-local", "--on-device", "--preview", "--render"):
+        invoke(*args, flag, success=False)
+    packet = json.loads(invoke(*args, "--request"))
+    assert "production" in packet["schema"]["required"] and "gemini_veo" in packet["prompt"]
+    assert not noted(log) and path.read_bytes() == before
+    production = response()
+    production["shots"][1]["id"] = "shot-03"
+    production["shots"].insert(1, dict(id="shot-02", treatment="Match the light.", renderer="", template="",
+                                        world="", reset_world=False, scene_json="", bloodshot_json="", limitation=""))
+    local = dict(kind="baku_3d", look="world", beats=8)
+    film = dict(kind="gemini_veo", name="Ida", beats=8, cast=["Ida"], dialogue="Ida: Look.", prompt="Ida waves.")
+    answer = dict(ANSWER, cast=ANSWER["cast"][:1], seconds=12, bpm=120, music="", production=production,
+                  shots=[dict(local, name="Press", prompt="Follow the letter."), film,
+                         dict(local, name="Return", prompt="The letter settles.")])
+    reply = home / "answer.json"
+    reply.write_text(json.dumps(answer))
+    invoke(*args, "--dry-run", "--response", reply, "--source", packet["source"])
+    assert not noted(log) and path.read_bytes() == before
+    invoke(*args)
+    call, = noted(log)
+    assert call["kind"] == "text" and "production" in call["schema"]["required"]
+    kinds = call["schema"]["properties"]["shots"]["items"]["properties"]["kind"]["enum"]
+    assert "gemini_veo" in kinds and "baku_3d" in kinds
+    p = schedule(json.loads(invoke("show", pid, "--json")), limits(target=12000), 288, 3)
+    assert p["mixed_3d"] and not p["prefer_local_3d"] and p["provider"]["active"] == "gemini"
+    a, b, c = p["shots"]
+    assert a["world"] == c["world"] == "press" and a["template"] == c["template"] == "directed"
+    assert b["kind"] == "gemini_veo" and b["cast"] == ["Ida"] and b["dialogue"] == film["dialogue"]
+    assert not b["render_override"] and not b["local_issue"] and b["treatment"] == "Match the light."
+    assert json.loads(invoke("scene", pid, "shot-03"))["objects"][0]["position"] == [1, 2, 3]
+    report = json.loads(invoke("render", pid, "--dry-run"))
+    assert [s["requires_local"] for s in report["queue"]] == [True, False, True] and report["estimated_cents"] > 0
+    assert not noted(log)
+    # The native storyboard action sends just one writing request, even with AI dialogue.
+    job = editor_job(env, binary, dict(p, worlds=[]), kind="plan", preview=False, text=brief)
+    assert job[-1]["plan"]["shots"][1]["kind"] == "gemini_veo" and [c["kind"] for c in noted(log)] == ["text"]
+    invoke("direction", pid, "--local")
+    invoke("render", pid, "--dry-run", success=False)
+    with studio(env, binary) as request:
+        result = request("POST", "/api/projects/" + pid + "/plan", dict(brief=brief, mixed_3d=True, shot_count=3))
+        assert result["project"]["mixed_3d"] and not result["project"]["prefer_local_3d"]
+        assert [c["kind"] for c in noted(log)] == ["text"]
+    print("Mixed storyboard passed. Shared 3D set, AI dialogue, native job, CLI and API. Only text requested.")
+
+
 def mock_sections(home):
     # This build redirects the provider transport to a local executable and
     # disables system key lookups. Never give the packaged binary a provider task.
@@ -261,6 +326,10 @@ def mock_sections(home):
     invoke("plan", "reel", "--brief", "Ida checks the lighthouse.", "--target", "3m")
     schedule(json.loads(invoke("show", "reel", "--json")), limits(target=180000), 4320, 36)
     assert not noted(home / "calls")
+    # A starter outline cannot fulfill a mixed request. Keep the existing edit intact.
+    before = manifest(env).read_bytes()
+    invoke("plan", "reel", "--mixed", "--brief", "A 3D set and a filmed interview.", success=False)
+    assert manifest(env).read_bytes() == before and not noted(home / "calls")
     env.update(KEYS)
     # Both editors request only text. A draft with a URL must neither film
     # a site nor change the on-disk edit, even if the provider answers badly.
@@ -322,6 +391,7 @@ def mock_sections(home):
     assert [layer["start_ms"] // 100000 for layer in saved["layers"]] == [0, 1, 2]
     print("Mock planner passed. Offline fallback, section continuity, joined timeline, credits and failed section rollback.")
     local_sections(home, env, binary)
+    mixed_sections(home, env, binary)
     from test_direction import mock_direction
     mock_direction(home, env, binary)
     from test_local_story import verify_preview, verify_writer

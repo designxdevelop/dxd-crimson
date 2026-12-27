@@ -39,7 +39,7 @@ Use the Crimson MCP tools when they are available; if they are not loaded, use t
 
 1. Check readiness with `crimson_doctor` when using MCP.
 2. Create the project with `crimson_create_project` (or `crimson init`): working title as the name; a unique kebab-case id; the full agreed brief in clear words; the agreed shape and fps (30 by default, 24 for a deliberately filmic piece); `brand_name` = the real brand or product if there is one, otherwise the working title — never leave the placeholder "Crimson by DXD"; primary_color only if given or unmistakable.
-3. Write the storyboard with `crimson_generate_storyboard` (or `crimson plan`). Pass the full brief, `style` as the agreed feeling and visual direction, the target runtime in `story_length` (for example `target_ms: 15000`; min/max only if agreed), and `site_use: "story"` when a link is being researched. Set `prefer_local_3d: true` when the direction leans on local rendering or the user wants to keep it local or free; otherwise let the planner pick the best mix of methods. All of Crimson's tools are fair game: Baku 3D with directed scenes and shaders, generated images or film, motion graphics, titles, website captures, their own media. Let the shot count fit the idea unless they asked for one. Before a step that sends the brief to a configured writing model or may cost a writing fee, tell them plainly how many writing requests it should take and wait for a yes; follow Crimson's consent rules. If they supplied media, import it with `crimson_media` and weave it into the project as media shots or cast pictures. If writing fails, report the actual error and offer the available local or CLI path; never invent a storyboard.
+3. Write the storyboard with `crimson_generate_storyboard` (or `crimson plan`). Pass the agreed brief, `style`, `story_length` (for example `target_ms: 15000`) and `site_use: "story"` for research. Choose `mixed_3d: true` (`--mixed`) to combine local 3D and AI video, or `prefer_local_3d: true` (`--local`) for local rendering. Keep the saved writer; Gemini is the default. Before sending the brief, explain the [writing estimate](#short-films) and wait for approval. Import supplied files with `crimson_media` and use them as media shots or cast pictures. If writing fails, report the error and offer an available local or CLI path.
 4. Read the saved plan back. Present a scannable board summary: logline and visual approach; runtime, shape and fps; a table of shots (# | time | shot | what happens or its purpose | method and ingredients); sound plan; anything still to decide. Don't dump raw JSON.
 
 ## Keep going
@@ -55,7 +55,7 @@ Ask what's next: preview it, change the direction or shots, start making, or lea
 
 1. `crimson_doctor`: check engines and key availability for the selected providers.
 2. `crimson_create_project`, or `crimson_list_projects` then `crimson_get_project`.
-3. For a new video, check `crimson_direction`. Use `crimson_generate_storyboard` with the requested `prefer_local_3d` and `site_use`. Use site content to tell a story by default, even for a website ad. Only `show` permits a requested page tour. Keep the original brief and explicit exclusions.
+3. For a new video, check `crimson_direction`. Use `crimson_generate_storyboard` with the agreed medium and `site_use`. Use site content to tell a story by default, even for a website ad. Only `show` permits a requested page tour. Keep the original brief and explicit exclusions.
 4. For an existing edit, [direct the shots together](#worlds-and-film). Preview the moving cut with `crimson_preview_film`. Inspect the action and cuts with `crimson_look`. Make only requested clips within the agreed budget.
 5. Use `crimson_canvas` and `crimson_motion` for sizing, framing, animation and graphics. For delivery, call `crimson_assemble_video` with the requested formats.
 6. `crimson_resolve_export`: FCPXML and EDL, with an optional live sync.
@@ -80,7 +80,7 @@ OpenCode adds the server name in front of each tool, so `crimson_doctor` is list
 | `crimson_cast` | **project_id**, name, kind, look, voice, picture, rename, make, remove | The cast of a film read, or one member added, changed, pictured or removed |
 | `crimson_edit_clip` | **project_id**, **clip_id**, set, keep, position, delete | One shot or sound changed, moved or deleted |
 | `crimson_words` | **project_id**, cut, remove_ums, shorten_pauses, captions, language | What is said in the video, with times. `cut` takes quotes and cuts the video there. Free, on this Mac |
-| `crimson_direction` | **project_id**, creative_direction, creative_bible, prefer_local_3d, render_3d, proposal, skip | Read or update direction, quality and local blockers |
+| `crimson_direction` | **project_id**, creative_direction, creative_bible, prefer_local_3d, mixed_3d, render_3d, proposal, skip | Read or update direction, quality and local blockers |
 | `crimson_cinemify_storyboard` | **project_id**, clip_id, instruction, source, response, include_manual | Read the edit and renderer guides or validate a proposed revision without a second provider |
 | `crimson_convert_shot` | **project_id**, **clip_id**, **to**, updated_at_ms | Reversible change to local, video, image, website or title. Use media to restore an existing import |
 | `crimson_scene` | **project_id**, **clip_id**, source, patch, scene, world, reset_world, only_here | Resolve a set, change specific fields, or keep a change on one shot |
@@ -88,7 +88,7 @@ OpenCode adds the server name in front of each tool, so `crimson_doctor` is list
 | `crimson_world` | **project_id**, **clip_id**, frames | Legacy script API. Use the data tools above for new scenes |
 | `crimson_make_clip` | **project_id**, **clip_id**, preview, budget_usd | That clip filmed, rendered or generated |
 | `crimson_look` | **project_id**, clip_id, at_ms | Pictures of a finished clip, or one of every clip |
-| `crimson_generate_storyboard` | **project_id**, brief, style, story_length, shot_count, site_use, prefer_local_3d | Replaces the paper edit. With local preference, asks for executable scene data in the writing request |
+| `crimson_generate_storyboard` | **project_id**, brief, style, story_length, shot_count, site_use, prefer_local_3d, mixed_3d | Replaces the storyboard. Local 3D and Mixed request executable scene data for local shots |
 | `crimson_generate_image` | **project_id**, **prompt**, filename, model, aspect | A generated still in `assets/` |
 | `crimson_generate_video` | **project_id**, **prompt**, filename, image_path, model, aspect, duration_ms | 3 to 15 seconds of AI video. `image_path` becomes its first frame |
 | `crimson_add_voiceover` | **project_id**, **text**, voice, style, start_ms, volume | A spoken line on the voice track |
@@ -113,7 +113,7 @@ The project saves `style` as `calm`, `upbeat`, `cinematic`, `hype` or the user's
 1. Read `crimson_direction`. Keep explicit shot exceptions. Save natural language in `creative_direction` and keep a separate `creative_bible` with scale, visual identity, movement and change across cuts.
 2. Call `crimson_cinemify_storyboard` for an edit or a single `clip_id`. Follow its installed renderer guides. A repeated room needs one set, stable IDs and separate cameras. Use only named project assets and validated JSON. Use the same source, targeting and options when sending the response for review. Leave manual shots out unless requested.
 3. Apply the reviewed proposal through `crimson_direction`. For a camera or material tweak read the current `crimson_scene` first. Send its `source` and a small `patch` using the existing IDs. Set `only_here` for an exception. Use `crimson_convert_shot` if the user wants a different medium.
-4. Run `crimson_preview_film` when a review cut is requested. Watch for composition, edges of frame, continuity of shadows and contacts, and visible change during motion. Revisit only the affected parts. Keep intentional abstraction or stillness. Resolve missing local setups without ordering a paid model.
+4. Run `crimson_preview_film` when a review cut is requested. In Mixed it saves eligible local renders and reports `needs_setup` if missing AI clips prevent assembly. Keep the saved mode and get approval before generating footage. The CLI equivalent is `crimson preview-film`; `render --preview` changes quality and can still order paid clips. Check composition, edges of frame, shadow continuity and visible motion. Revisit only the affected parts. Keep intentional abstraction or stillness.
 5. Use `crimson_make_clip` with `budget_usd` of zero for local shots. Assemble the requested final output when the clips are ready.
 
 Use a continuous join when requested. Set the `transition` on the second shot.
@@ -123,7 +123,7 @@ Use a continuous join when requested. Set the `transition` on the second shot.
 
 ## Short films
 
-`crimson_generate_storyboard` can plan a film up to one hour long with a script, cast and dialogue. Pass a requested duration in `story_length`, for example `{"target_ms":1800000}` for 30 minutes. Include `min_ms` or `max_ms` for bounds. Omit the object to keep saved settings or pass `{}` to clear them. Long targets use multiple planning requests, one per two minutes or fraction thereof.
+`crimson_generate_storyboard` can plan a film up to one hour long with a script, cast and dialogue. Pass a requested duration in `story_length`, for example `{"target_ms":1800000}` for 30 minutes. Include `min_ms` or `max_ms` for bounds. Omit the object to keep saved settings or pass `{}` to clear them. Estimate at least one writing request. Round the target or minimum up in 120-second units for AI video. For Local 3D or Mixed use 30-second units or groups of eight requested shots, whichever gives the higher count. A maximum alone adds no requests.
 
 For explicitly requested AI footage, use the actual quote in the project. Confirm the total before purchase. Keep local scenes and user media in place.
 
@@ -224,13 +224,13 @@ crimson provider <project_id> [--active gemini|openai|anthropic|zen] [--model ID
 crimson init "Launch Reel" [--id ID] [--brief TEXT] [--provider ID] [--aspect 16:9|9:16|1:1|4:5|3:2|21:9] [--size 4k|WxH] [--fps 30] [--brand NAME] [--color "#ff2e4c"]
 crimson list [--json]
 crimson show <project_id> [--json]
-crimson plan <project_id> [--brief TEXT] [--style calm|upbeat|cinematic|hype|"OWN WORDS"] [--shots 12] [--template]
+crimson plan <project_id> [--brief TEXT] [--style calm|upbeat|cinematic|hype|"OWN WORDS"] [--shots 12] [--local|--mixed|--no-local] [--template]
 crimson shot add <project_id> --name NAME --kind KIND [--duration-ms 3000] [--prompt TEXT] [--headline TEXT] [--template NAME] [--transition cut|fade|punch|flash|through|flow] [--cast "Rosa, Tom"] [--dialogue "Tom: I thought so."]
 crimson cast <project_id> [--json]
 crimson cast <project_id> NAME [--kind person|place|thing] [--look TEXT] [--voice TEXT] [--picture FILE|none] [--rename NAME] [--make] [--remove]
 
 crimson world <project_id> <shot_id> [--scene FILE.js] [--frames 1,48,96]
-crimson direction <project_id> [--local|--no-local] [--vision TEXT] [--quality draft|preview|final|custom] [--review 0|1|2]
+crimson direction <project_id> [--local|--mixed|--no-local] [--vision TEXT] [--quality draft|preview|final|custom] [--review 0|1|2]
 crimson convert <project_id> <shot_id> local|video|image|website|title|media
 crimson cinemify <project_id> [--request] [--shot ID --change TEXT]
 crimson preview-film <project_id>

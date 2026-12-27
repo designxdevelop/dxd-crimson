@@ -48,7 +48,7 @@ def exercise(home):
     assert "a quiet film about a lighthouse keeper" in words
     assert "not a launch-reel or ad template" in words and "shaders and materials" in words.lower()
     for concept in ("creative direction", "crimson_create_project", "crimson_generate_storyboard",
-                    "crimson_preview_film", "prefer_local_3d", "site_use", "question tool"):
+                    "crimson_preview_film", "prefer_local_3d", "mixed_3d", "site_use", "question tool"):
         assert concept in words, concept
     assert "crimson_generate_image" not in words
     for word in words.split():
@@ -76,6 +76,9 @@ def exercise(home):
     assert {"world", "scene", "reset_world"} <= add.keys()
     instructions = rpc("initialize")["instructions"]
     assert "crimson_cinemify_storyboard" in instructions and "crimson_make_local_preview" in instructions
+    assert all("mixed_3d" in guide and "Gemini is the default" in guide for guide in (instructions, words, command, skill))
+    assert "turn on prefer_local_3d" not in instructions
+    assert "30-second" in instructions and "eight specified shots" in instructions
     device = tools["crimson_make_local_preview"]
     assert device["required"] == ["project_id", "brief"]
     assert device["properties"]["site_use"]["enum"] == ["", "story"]
@@ -210,6 +213,10 @@ def exercise(home):
     assert after["creative_bible"] == wire["bible"] and after["shots"] == before["shots"]
     planning = tools["crimson_generate_storyboard"]["properties"]
     assert planning["site_use"]["enum"] == ["", "story", "show"] and planning["prefer_local_3d"]["type"] == "boolean"
+    assert planning["mixed_3d"]["type"] == tools["crimson_direction"]["properties"]["mixed_3d"]["type"] == "boolean"
+    call("generate_storyboard", mixed_3d="true", error="bad_field")
+    call("generate_storyboard", prefer_local_3d=True, mixed_3d=True, error="bad_field")
+    call("direction", prefer_local_3d=True, mixed_3d=True, error="bad_field")
     call("generate_storyboard", site_use="promo", error="bad_site_use")
     call("generate_storyboard", prefer_local_3d="false", error="bad_field")
     call("generate_storyboard", via="device", error="bad_field")
@@ -238,6 +245,10 @@ def exercise(home):
     assert swap["shots"][3]["medium"] == "title" and swap["shots"][3]["alternatives"] == ["local"]
     back = call("convert_shot", clip_id="Flacon", to="local")
     assert back["shots"][3]["method"] == "bloodshot_3d" and call("scene", clip_id="Flacon")["scene"] == studio
+    mixed = call("direction", mixed_3d=True)
+    assert mixed["mixed_3d"] and not mixed["prefer_local_3d"] and mixed["shots"][3]["local_required"]
+    assert call("direction")["mixed_3d"]
+    assert not call("direction", prefer_local_3d=True)["mixed_3d"]
     print("MCP passed. Offline request and review, shot overrides, shared poses, safe patches and local-only blocking.")
 
 

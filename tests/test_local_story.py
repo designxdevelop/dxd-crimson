@@ -48,6 +48,11 @@ def verify_preview(home, env, binary):
     made = [ev["shot"] for ev in result if ev["shot"]]
     assert len(made) == 1 and made[0]["id"] == "plate" and Path(made[0]["video_path"]).is_file(), result
     assert "3 skipped" in result[-1]["log"]
+    # Mixed uses the clip's own method without requiring any keep overrides.
+    mixed = dict(p, prefer_local_3d=False, mixed_3d=True, shots=[dict(s, render_override="") for s in p["shots"]])
+    result = editor_job(env, binary, mixed)
+    assert [ev["shot"]["id"] for ev in result if ev["shot"]] == ["plate"]
+    assert "1 local clip. 3 skipped" in result[-1]["log"] and not noted(home / "calls")
     assert (path / "project.json").read_bytes() == original
     assert "preview quality" in editor_job(env, binary, p, preview=False, success=False)[-1]["error"]
     # Even a hand-picked cloud method cannot turn the native local preview
@@ -70,6 +75,7 @@ def verify_preview(home, env, binary):
             created = request("POST", "/api/projects", body, status=201)["project"]
             assert created["render_3d"]["review"] == (2 if editor else 0)
             assert created["prefer_local_3d"] == (editor and sys.platform == "darwin" and platform.machine() == "arm64")
+            assert not created["mixed_3d"] and created["provider"]["active"] == "gemini"
             assert all(s["kind"] != "website" for s in created["shots"])
         request("PUT", base, p)
         report = request("POST", base + "/preview-film", {}, status=409)

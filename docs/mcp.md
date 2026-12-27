@@ -57,7 +57,7 @@ The tool returns the path to the separate draft under `master_mp4`, plus `total_
 
 ## Plan with a selected text provider
 
-For a new or empty project, `crimson_generate_storyboard` can ask the selected writer to plan the entire edit with local scene data. This replaces existing shots and can charge for writing. Confirm the project and the estimate first.
+`crimson_generate_storyboard` uses Gemini by default and respects a saved writer choice. It replaces existing shots and can charge for writing. Confirm the project and the estimate first. For Local 3D and Mixed, allow one request per 30 seconds or eight requested shots, whichever takes more requests. For AI video, allow one per 120 seconds. Round the target or minimum up, with at least one request.
 
 ```json
 {
@@ -69,7 +69,11 @@ For a new or empty project, `crimson_generate_storyboard` can ask the selected w
 }
 ```
 
-If you include a URL in the brief, `story` lets the writer use page text as research. Use `show` to allow footage for an explicit walkthrough. Omit the mode for automatic intent detection. Both options persist on the storyboard. When the person wants AI video, set `prefer_local_3d` to false or change the individual shot. The planning call does not order any footage.
+For a mixed storyboard, send `{"project_id":"reel","mixed_3d":true,"brief":"Open on a local 3D bottle. Cut to AI footage of a perfumer lifting it."}`. Local shots get scene instructions. AI shots keep their generation prompts, cast and dialogue. Obtain separate approval before ordering footage.
+
+`crimson_direction` accepts the same mode switches without rewriting the edit. Set `prefer_local_3d` to true for Local 3D or false for AI video. `mixed_3d: true` selects Mixed and cannot be combined with `prefer_local_3d: true`. Omit both to preserve the timeline’s mode.
+
+If you include a URL in the brief, `story` lets the writer use page text as research. Use `show` to allow footage for an explicit walkthrough. Use an empty `site_use` for automatic intent detection.
 
 Use `crimson_preview_film` with `{"project_id":"reel"}` to build a separate local MP4 of the edit. It renders only eligible pictures, keeps current takes and preserves final exports. If a picture is missing, resolve the reported clips before assembly. No writing or AI media purchase is possible in this step.
 

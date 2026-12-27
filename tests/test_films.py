@@ -811,6 +811,28 @@ def directed_baku_world(b):
         shots=[{"id": "moon", "name": "Moon", "kind": "baku_3d", "world": "sky", "duration_ms": 500}]))
 
 
+def test_mixed_preview_skips_new_footage_and_the_final_cut_contains_both(b):
+    directed_baku_world(b)
+    b.run("direction", "night", "--mixed")
+    b.run("shot", "add", "night", "--kind", "gemini_veo", "--name", "Shore",
+          "--prompt", "Waves break in moonlight.", "--duration-ms", "3000")
+    report = json.loads(b.run("render", "night", "--dry-run"))
+    assert report["mixed_3d"] and [item["requires_local"] for item in report["queue"]] == [True, False]
+    assert report["estimated_cents"] == 21
+    assert "over_budget" in b.run("render", "night", "--budget", "0", ok=False)
+    assert not b.paid() and not b.baku()
+    assert "needs_setup" in b.run("preview-film", "night", ok=False)
+    local, film_shot = b.load("night")["shots"]
+    assert Path(local["video_path"]).is_file() and not film_shot["video_path"]
+    assert frames(b.baku()) and not b.paid()
+    b.run("render", "night", "--budget", "1")
+    p = b.load("night")
+    assert kinds(b.paid()) == ["video"]
+    assert [s["kind"] for s in p["shots"]] == ["baku_3d", "gemini_veo"]
+    assert all(Path(s["video_path"]).is_file() for s in p["shots"])
+    assert Path(p["exports"]["master_mp4"]).is_file()
+
+
 def test_baku_reopens_only_before_pixels_and_checks_only_suspect_frames(b):
     directed_baku_world(b)
     render = ["render", "night", "--shot", "moon"]

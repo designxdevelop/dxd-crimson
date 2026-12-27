@@ -8,7 +8,7 @@ crimson plan teaser --brief "A 15-second teaser for my podcast. Fast cuts, dry v
 crimson render teaser
 ```
 
-`plan` uses your storyboard model. Add `--template` to begin with a starter storyboard and no key.
+`plan` uses your saved storyboard model. The default is Gemini. Add `--template` to begin with a starter storyboard and no key.
 
 With no saved style, the planner develops a direction from the brief. Choose a preset with `--style calm`, `upbeat`, `cinematic` or `hype`, or give your own direction with `--style "quiet nature documentary"`. Use `--style ""` to clear a saved style. The app has the same choice beside **Create storyboard**.
 
@@ -29,6 +29,12 @@ crimson render light --budget 0
 ```
 
 `plan` can charge for writing. A brief containing a URL uses page content for context by default. Use `--site show` to allow a page walkthrough, or `--site-text FILE` to supply the text without reading a site. Use `--no-local` when you want the normal provider workflow. `preview-film` builds a separate MP4 from local pictures and existing media. It cannot start paid generation. The [offline example](../examples/direction/README.md#tideline) includes a complete response for trying the workflow without a provider.
+
+### Combine local 3D and AI video
+
+Use `crimson plan light --mixed --brief "Open on a 3D lighthouse, cut to AI video of its keeper, then return to the same tower."` to replace a storyboard. To keep the existing shots and change the mode, use `crimson direction light --mixed`.
+
+Check `crimson render light --dry-run` for the methods and media estimate. `crimson preview-film light` saves eligible local renders and reports `needs_setup` if missing clips prevent assembly. `render --preview` changes quality and can still order AI clips.
 
 ### Bring in a model or a light
 
