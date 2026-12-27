@@ -42,10 +42,26 @@ cd "${ROOT}"
 
 echo "==> 1. Building release Blood native Metal GPU binary..."
 ./scripts/build.sh
-# Both the main app and the optional preview include the same renderer. A clean
-# checkout can bootstrap it, while repeat builds reuse the compiled film offline.
+
+# Auto-detect best signing identity: Developer ID Application -> Apple Development -> ad-hoc (-)
+if [[ -z "${IDENTITY}" ]]; then
+  IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"Developer ID Application: \([^"]*\)".*/Developer ID Application: \1/p' | head -n 1 || true)"
+fi
+if [[ -z "${IDENTITY}" ]]; then
+  IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"Apple Development: \([^"]*\)".*/Apple Development: \1/p' | head -n 1 || true)"
+fi
+if [[ -z "${IDENTITY}" ]]; then
+  IDENTITY="-"
+fi
+
+# Never sign a film on the strength of a timestamp or a local checkout.
+# A preview can reuse the working film without downloading the sources.
 if [[ "$(uname -m)" == arm64 ]]; then
-  ./scripts/build-bloodshot.sh --ensure
+  if [[ "${IDENTITY}" == "-" ]]; then
+    ./scripts/build-bloodshot.sh --ensure
+  else
+    ./scripts/build-bloodshot.sh --fetch
+  fi
   test -x bridges/bloodshot/crimson_studio && test -s bridges/bloodshot/NOTICE.txt || { echo "Bloodshot packaging failed." >&2; exit 1; }
 fi
 
@@ -81,17 +97,6 @@ find "${APP}/Contents/Resources" -name '__pycache__' -type d -exec rm -rf {} + 2
 
 echo "==> 3. Generating AppIcon.icns..."
 swift "${ROOT}/scripts/make-icon.swift" "${ROOT}/macos/AppIcon.svg" "${APP}/Contents/Resources/AppIcon.icns"
-
-# Auto-detect best signing identity: Developer ID Application -> Apple Development -> ad-hoc (-)
-if [[ -z "${IDENTITY}" ]]; then
-  IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"Developer ID Application: \([^"]*\)".*/Developer ID Application: \1/p' | head -n 1 || true)"
-fi
-if [[ -z "${IDENTITY}" ]]; then
-  IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"Apple Development: \([^"]*\)".*/Apple Development: \1/p' | head -n 1 || true)"
-fi
-if [[ -z "${IDENTITY}" ]]; then
-  IDENTITY="-"
-fi
 
 if [[ "${IDENTITY}" != "-" ]]; then
   # build.sh may have reused a pair of tools already in the checkout. Stage

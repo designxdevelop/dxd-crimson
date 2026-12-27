@@ -1,6 +1,6 @@
 # Baku templates
 
-Psychoscript scenes for Baku, Crimson’s bundled headless 3D runtime. Verified on `ba 0.6.1 (6f66abc 2026-12-13)`.
+Psychoscript scenes for Baku, Crimson’s on-demand headless 3D runtime. The [download pin](../../src/tools.blood) selects `ba 0.7.5 (9664773 2026-12-18)`. Crimson prefers its verified download, accepts an installed CLI reporting that version, and leaves other installations alone. Set `BAKU_BIN` to select a specific development build.
 
 For storyboard-directed scenes, [read the scene guide](../../docs/baku-scenes.md)
 and [field reference](SCENE.md). Crimson supplies the resolved JSON scene as
@@ -91,7 +91,7 @@ ba --session crimson-test session.save --path /abs/shot.blend
 ba --session crimson-test session.shutdown
 ```
 
-- **There is no `session.close` in 0.6.1.** It exits 2 with `UNKNOWN_COMMAND`. `session.shutdown` stops the daemon
+- `session.shutdown` stops the daemon
   and discards unsaved work; it exits 3 (`NOT_FOUND`) when the session is not running, which is safe to ignore.
   `ba session.list` shows what is still running.
 - Flags use underscores, as in `--out_dir` and `--encode_mp4`. `--encode_mp4` takes a path, not a boolean.

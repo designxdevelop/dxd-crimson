@@ -1,18 +1,40 @@
-"""Keep the same editor views at desktop and tile sizes for visual review."""
+"""Exercise the native editor and tool sheets with a browser that fails on use."""
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 
+if sys.argv[1] == "--unexpected-browser":
+    Path(sys.argv[2]).touch()
+    raise SystemExit(1)
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
+from stand_in import stand_in
+
 binary, out = map(Path, sys.argv[1:])
 out.mkdir(exist_ok=True, parents=True)
+if sys.platform == "darwin":
+    linked = subprocess.check_output(["otool", "-L", binary], text=True)
+    if "WebKit.framework/" in linked:
+        raise SystemExit("The desktop editor links WebKit")
+
 with tempfile.TemporaryDirectory(prefix="crimson-editor-") as workspace:
-    env = dict(os.environ, CRIMSON_HOME=workspace)
+    opened = Path(workspace) / "browser-opened"
+    browser = stand_in(Path(workspace), "browser", __file__, "--unexpected-browser", opened)
+    env = dict(os.environ, CRIMSON_HOME=workspace, CRIMSON_CHROME=str(browser), CRIMSON_NO_UPDATE_CHECK="1")
     subprocess.run([sys.executable, "examples/motion-study/create.py", workspace], env=env, check=True)
-    for size in ("1440x900", "720x760", "480x520"):
-        frame = out / f"editor-{size}.png"
-        subprocess.run([binary, "app", "--headless-render", frame, "--panel", "editor", "--size", size],
+    panels = ("editor", "timelines", "motion", "export", "canvas", "providers", "compare", "workshop")
+    rendered = {}
+    for panel, size in [(name, "1440x900") for name in panels] + [("editor", "720x760"), ("editor", "480x520")]:
+        frame = out / f"{panel}-{size}.png"
+        subprocess.run([binary, "app", "--headless-render", frame, "--panel", panel, "--size", size],
                        env=env, check=True, timeout=60)
-        if frame.stat().st_size < 14000:
-            raise SystemExit(f"{size} editor looks empty")
+        if opened.exists():
+            raise SystemExit(f"{panel} tried to launch a browser")
+        png = frame.read_bytes()
+        if len(png) < 14000 or not png.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise SystemExit(f"{size} {panel} looks empty")
+        if png in rendered:
+            raise SystemExit(f"{panel} rendered the same view as {rendered[png]}")
+        rendered[png] = panel

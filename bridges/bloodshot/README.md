@@ -19,7 +19,7 @@ A website capture loads the requested page in Chrome. Local text, pictures and p
 
 ## Build on Apple silicon
 
-From the Crimson repository, run the normal app build. It reuses an up-to-date film, builds from the prepared local source when available, or downloads and verifies the pinned source on a clean machine.
+Signed builds download the pinned source, verify its SHA-256 and rebuild the film before signing. Ad hoc builds and previews reuse an up-to-date film, build from prepared local source when available, or fetch the verified archive on a clean machine.
 
 ```sh
 # Main app
@@ -40,7 +40,7 @@ The preview uses its own bundle identifier and a home in `~/Movies/Crimson Studi
 Point this command at a **trusted, prepared checkout**. The example uses the currently tested source. The checkout must already contain its packages and pinned compiler. The comparison runs its build scripts, so only use sources you trust.
 
 ```sh
-./scripts/build-bloodshot.sh --candidate "$HOME/.local/share/bloodshot/0.1.0"
+./scripts/build-bloodshot.sh --candidate "$HOME/.local/share/bloodshot/0.1.1"
 ```
 
 The command reads the checkout's `workspace.blood` and `scripts/BLOOD_SHA`, builds Crimson's film in a disposable copy and prints the location of a separate candidate directory. It does not run setup, fetch a new release, install the app, or replace the working film. The default comparison uses the film inside `/Applications/Crimson.app`. To use another local baseline, add `--baseline "$PWD/bridges/bloodshot/crimson_studio"`. Python 3 and FFmpeg are needed for the report. The script can use Crimson's bundled FFmpeg.

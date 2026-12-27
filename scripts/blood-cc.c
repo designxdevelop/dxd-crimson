@@ -19,13 +19,7 @@ int main(void) {
     const wchar_t *more = wcsstr(rest, L"desktop_win.c") ? L" -D_INC_WCHAR -Dwmemchr(s,c,n)=(wcsnlen(s,n)<(n)?(s):0)"
         : wcsstr(rest, L"native/port/") || wcsstr(rest, L"native\\port\\") ? L" -march=x86-64-v3" : L"";
     const wchar_t *cc = named && wcslen(named) < 90 ? named : L"clang.exe";
-    if (wcsstr(rest, L"shell_win.c")) {
-        wchar_t path[MAX_PATH];
-        DWORD n = GetModuleFileNameW(NULL, path, MAX_PATH);
-        if (!n || n >= MAX_PATH || !wcsrchr(path, L'\\')) return 1;
-        *wcsrchr(path, L'\\') = 0;
-        swprintf(line, room, L"python.exe \"%ls\\ui-pointer.py\" \"%ls\"%ls", path, cc, rest);
-    } else swprintf(line, room, L"\"%ls\"%ls%ls", cc, more, rest);
+    swprintf(line, room, L"\"%ls\"%ls%ls", cc, more, rest);
     STARTUPINFOW start = { .cb = sizeof start };
     PROCESS_INFORMATION child;
     if (!CreateProcessW(NULL, line, NULL, NULL, TRUE, 0, NULL, NULL, &start, &child)) {

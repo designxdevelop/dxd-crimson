@@ -21,6 +21,10 @@ Crimson is now a fully native Blood desktop app with a **Workshop** for 1.5: a s
 
 The old Web Studio and WebKit views are gone. The Windows, Mac and Linux desktop UI is native Blood only. Older project folders migrate automatically to `.crimson` packages when Home opens; `crimson migrate` does the same from the terminal.
 
+## New in 1.5.2
+
+Crimson uses Baku 0.7.5 for local sets and ships Bloodshot 0.1.1 on Apple silicon. Small 3D previews keep their original size and frame rate when below the preview limits. Interrupted Baku renders start fresh after a renderer upgrade. Finished takes stay available. The native editor now uses Blood 0.0.24, including its mouse handling on Windows, X11 and Wayland.
+
 ## New in 1.5.1
 
 The guided `/crimson` flow is now a portable skill, [skills/crimson/SKILL.md](skills/crimson/SKILL.md). `crimson setup` writes it to `~/.agents/skills/crimson/SKILL.md`, links it into every detected OpenCode, Claude Code, Codex, Cursor and other local harness, refreshes the OpenCode `/crimson` command, and prints every link. T3 Code already scans `~/.agents/skills`; use `--skill-dir PATH` for another location. MCP setup stays separate: register Crimson's server or keep the `crimson` CLI available.
