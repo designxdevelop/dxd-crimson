@@ -353,8 +353,15 @@ export function wetLine(stage, g, base, roughness) {
 // references the same datablock. Authored transforms remain editable.
 export function boulder(stage, o, mat, seed) {
   if (!stage.boulderMesh) {
-    bpy.ops.import_scene.gltf({ filepath: stage.P.kit + '/surfaces/rock.gltf' });
-    const ob = bpy.context.selected_objects[0];
+    // Headless glTF imports can leave the selection empty or unchanged.
+    const before = new Set(D.objects.map(ob => ob.name));
+    const status = bpy.ops.import_scene.gltf({ filepath: stage.P.kit + '/surfaces/rock.gltf' });
+    bpy.context.view_layer.update();
+    const imported = D.objects.filter(ob => !before.has(ob.name));
+    if (!status.includes('FINISHED') || imported.length !== 1 || imported[0].type !== 'MESH') {
+      throw new Error('Baku scene: could not load the bundled rock mesh.');
+    }
+    const ob = imported[0];
     const mesh = ob.data;
     const a = ob.bound_box[0], b = ob.bound_box[6];
     const rows = [0, 1, 2].map(i => {
