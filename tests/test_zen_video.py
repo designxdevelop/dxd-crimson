@@ -156,7 +156,10 @@ def main():
     blood = shutil.which("blood") or str(Path.home() / ".blood" / "bin" / "blood")
     with tempfile.TemporaryDirectory(prefix="crimson-zen-video-") as name:
         work = Path(name).resolve()
-        for part in ("src", "native", "fonts"):
+        if str(ROOT / "ci") not in sys.path:
+            sys.path.insert(0, str(ROOT / "ci"))
+        from package_inputs import ZEN_VIDEO_FIXTURE_DIRS
+        for part in ZEN_VIDEO_FIXTURE_DIRS:
             shutil.copytree(ROOT / part, work / part)
         copy_package(ROOT, work)
         path = stand_in(work, "curl", __file__, "--mock", work)

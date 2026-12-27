@@ -17,6 +17,11 @@ import time
 import traceback
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "ci") not in sys.path:
+    sys.path.insert(0, str(ROOT / "ci"))
+from package_inputs import FILM_FIXTURE_DIRS
+
+FIXTURE_IMAGE_NAMES = ("picture.png", "picture.jpg")
 PROGRAM = "bin/crimson" + EXE
 TOOLS = str(ROOT / "bridges/ffmpeg")
 if os.name != "nt":
@@ -230,7 +235,7 @@ def mock_codex(work, args):
 def build(work):
     """A copy of the program that talks to the double. Which test is calling shows in the folder it runs in."""
     blood = shutil.which("blood") or str(Path.home() / ".blood" / "bin" / "blood")
-    for part in ("src", "native", "bridges", "fonts", "skills"):
+    for part in FILM_FIXTURE_DIRS:
         shutil.copytree(ROOT / part, work / part)
     copy_package(ROOT, work)
     double = stand_in(work, "curl", __file__, "--mock")
@@ -251,15 +256,30 @@ def build(work):
     subprocess.run([blood, "build", "dxd_crimson.main", "-o", PROGRAM], cwd=work, env=clean_env(), check=True, timeout=600)
 
 
+def prepare_fixture_images(directory):
+    """Generate the deterministic fixture image pair once per invocation."""
+    directory.mkdir(parents=True, exist_ok=True)
+    generated = {}
+    for name in FIXTURE_IMAGE_NAMES:
+        target = directory / name
+        ffmpeg("-f", "lavfi", "-i", "testsrc=s=1376x768", "-frames:v", "1", target)
+        generated[name] = target
+    return generated
+
+
 class Bench:
     """One test's workspace, and the log of what it asked for."""
 
-    def __init__(self, program, work):
+    def __init__(self, program, work, fixture_images=None):
         work.mkdir()
         self.program, self.work = program, work
         self.env = {**clean_env(), **KEYS, "CRIMSON_HOME": str(work / "home"), "CRIMSON_ROOT": str(program), "BAKU_BIN": str(program / ("baku-double" + EXE)), "CODEX_BIN": str(program / ("codex-double" + EXE))}
-        for name in ("picture.png", "picture.jpg"):
-            ffmpeg("-f", "lavfi", "-i", "testsrc=s=1376x768", "-frames:v", "1", work / name)
+        if fixture_images is None:
+            for name in FIXTURE_IMAGE_NAMES:
+                ffmpeg("-f", "lavfi", "-i", "testsrc=s=1376x768", "-frames:v", "1", work / name)
+        else:
+            for name in FIXTURE_IMAGE_NAMES:
+                shutil.copyfile(fixture_images[name], work / name)
 
     def run(self, *args, ok=True, stdin=""):
         out = subprocess.run([self.program / PROGRAM, *args], cwd=self.work, env=self.env, input=stdin, capture_output=True, encoding="utf-8", timeout=300)
@@ -1044,7 +1064,11 @@ def main():
         # Keep spaces in the project paths to exercise argument quoting, outside Clang's dependency files.
         program = Path(name).resolve()
         build(program)
-        running = [(said, pool.submit(test, Bench(program, program / f"test {n}"))) for n, (said, test) in enumerate(tests.items())]
+        fixture_images = prepare_fixture_images(program / "fixture-images")
+        running = [
+            (said, pool.submit(test, Bench(program, program / f"test {n}", fixture_images=fixture_images)))
+            for n, (said, test) in enumerate(tests.items())
+        ]
         for said, result in running:
             result.result()
             print("ok", said)

@@ -5,6 +5,10 @@ import re
 from pathlib import Path
 import subprocess
 
+import package_inputs
+
+ROOT = Path(__file__).resolve().parents[1]
+
 # These are inputs only to the standalone player job, never to the packaged app.
 PLAYER_ONLY = {
     "ci/player/make.py", "ci/player/play.c", "ci/player/run.sh",
@@ -66,7 +70,8 @@ def verified_run(repo, sha, tree):
     return None
 
 
-def main():
+def main(root=ROOT):
+    package_inputs.verify_inputs(root)
     event = os.environ["GITHUB_EVENT_NAME"]
     tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip()
     scope = "all"

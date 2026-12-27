@@ -5,6 +5,9 @@ have to be refused.
 import base64, http.server, json, os, pathlib, re, shutil, subprocess, sys, tarfile, tempfile, threading, time, zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+if str(ROOT / "ci") not in sys.path:
+    sys.path.insert(0, str(ROOT / "ci"))
+from package_inputs import UPDATE_FIXTURE_DIRS, UPDATE_FIXTURE_FILES
 WINDOWS = os.name == "nt"
 EXE = "crimson.exe" if WINDOWS else "crimson"
 ASSET = "Crimson-Windows-x86_64.zip" if WINDOWS else f"Crimson-Linux-{'arm64' if os.uname().machine == 'aarch64' else 'x86_64'}.tar.gz"
@@ -82,8 +85,8 @@ def lay_out(at, program, version):
                 os.chmod(error.filename, 0o600)
             time.sleep(.1)
     (at / "bin").mkdir(parents=True)
-    for part in "bridges", "fonts", ".opencode", "skills": shutil.copytree(ROOT / part, at / "share" / part)
-    shutil.copy(ROOT / "opencode.json", at / "share")
+    for part in UPDATE_FIXTURE_DIRS: shutil.copytree(ROOT / part, at / "share" / part)
+    for item in UPDATE_FIXTURE_FILES: shutil.copy(ROOT / item, at / "share")
     (at / "share/VERSION").write_text(version + "\n")
     if (ROOT / "bin").exists():
         for dll in (ROOT / "bin").glob("*.dll"): shutil.copy(dll, at / "bin")

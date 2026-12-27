@@ -20,7 +20,8 @@ strip --strip-unneeded "$APP/lib/libwgpu_native.so"
 
 cp LICENSE "$APP/share/LICENSE.txt"
 cp THIRD-PARTY-NOTICES.txt "$APP/share/"
-cp -R opencode.json bridges assets fonts .opencode skills "$APP/share/"
+mapfile -t SHARE_INPUTS < <(python3 ci/package_inputs.py --linux-share)
+cp -R "${SHARE_INPUTS[@]}" "$APP/share/"
 
 # A minimal desktop can run the editor and still lack the X11 capture or VA-API
 # libraries. Prefer the system's driver stack and use these copies as a fallback.
