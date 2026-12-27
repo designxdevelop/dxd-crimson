@@ -88,7 +88,10 @@ $window = Wait-Window 30
 Assert 'the command opens the app' ($window -and $window.Path -eq "$app\Crimson.exe")
 Stop-Process $window; $window.WaitForExit()
 
+# Opening Home migrates older project folders into .crimson packages and keeps their exports.
+$video = Get-ChildItem $person -Recurse -Filter 'windows-reel-master.mp4' | Select-Object -First 1
+Assert 'opening the app keeps the video' ($video -and (Test-Path -LiteralPath $video.FullName))
 Start-Install -Uninstall
 Assert 'it can be removed' ($code -eq 0 -and !(Test-Path $app) -and !(Test-Path $link) -and (Get-UserPath) -eq '%USERPROFILE%\own;C:\other\')
-Assert 'and leaves the videos' (Test-Path $video.FullName)
+Assert 'and leaves the videos' (Test-Path -LiteralPath $video.FullName)
 if ($wrong) { exit 1 }
