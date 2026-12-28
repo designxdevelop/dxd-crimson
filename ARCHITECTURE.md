@@ -1,6 +1,6 @@
 # How Crimson is built
 
-One [Blood](https://blood-lang.org/) 0.0.24 program runs the native desktop editor, command line, MCP server and optional local automation API. On a Mac it calls Objective-C for AppKit, ScreenCaptureKit, AVFoundation and the Core Image compositor, [elsewhere](#linux-and-windows) a part of its own in C. Other processes include FFmpeg, Chrome, Blender, Baku, DaVinci Resolve, OpenCode and provider clients.
+One [Blood](https://blood-lang.org/) 0.0.25 program runs the native desktop editor, command line, MCP server and optional local automation API. On a Mac it calls Objective-C for AppKit, ScreenCaptureKit, AVFoundation and the Core Image compositor, [elsewhere](#linux-and-windows) a part of its own in C. Other processes include FFmpeg, Chrome, Blender, Baku, DaVinci Resolve, OpenCode and provider clients.
 
 | File | What it does |
 | --- | --- |

@@ -1,0 +1,220 @@
+/// The shape of a move in time. Two marks give one push that builds, cruises and lands.
+/// More marks give one continuous curve that touches every mark without stopping at it.
+/// Two equal marks in a row are a hold, and the camera really does come to rest there.
+///
+/// Where the camera goes and when are worked out apart. The curve through the marks knows only their
+/// distances, and the clock along it only ever runs forwards. So a mark that comes early or late
+/// changes the speed, and never sends the camera past it and back.
+namespace bloodgrip
+
+/// Share of a move done `x` seconds into one of `length`, building for `rise` and landing for `fall`.
+/// Speed and acceleration are both zero at the two ends.
+priv fn push(x: f64, length: f64, rise: f64, fall: f64) -> f64 {
+    if !(x > 0.0) { return 0.0 }
+    if x >= length { return 1.0 }
+    let cruise = 1.0 / (length - 0.5 * (rise + fall))
+    if x < rise { return cruise * eased(x, rise) }
+    let left = length - x
+    if left < fall { return 1.0 - cruise * eased(left, fall) }
+    cruise * (x - 0.5 * rise)
+}
+
+/// Distance covered `x` seconds into an ease of `e` seconds that ends at unit speed.
+priv fn eased(x: f64, e: f64) -> f64 {
+    let s = e - x
+    if x < 0.5 * e { 2.0 * x * x * x / (3.0 * e * e) } else { 0.5 * e - s + 2.0 * s * s * s / (3.0 * e * e) }
+}
+
+/// Where something should be at a time.
+@derive(Copy)
+priv struct Key { pub at_s: f64, pub value: Vec3 }
+
+/// How a run of marks begins or ends.
+@derive(Copy, Eq)
+priv enum End { Rest, Rolling }
+
+/// A run of marks with no rest in it: a curve in space and a clock along it.
+priv struct Run {
+    pub keys: Vec<Key>
+    /// Distance along the marks at each one.
+    pub spots: Vec<f64>
+    /// Second derivative of the curve at each mark.
+    pub bends: Vec<Vec3>
+    /// Speed and acceleration along the marks at each one.
+    pub pace: Vec<f64>
+    pub gain: Vec<f64>
+    pub start: End
+    pub finish: End
+}
+
+/// The smoothest curve through the marks, natural at both ends.
+priv fn bends_of(keys: [Key], spots: [f64]) -> Vec<Vec3> {
+    let n = keys.len()
+    let out: Vec<Vec3> = Vec.filled(n, Vec3 {})
+    let follow: Vec<f64> = Vec.filled(n, 0.0)
+    for i in 1..(n - 1) {
+        let h = spots[i] - spots[i - 1]
+        let k = spots[i + 1] - spots[i]
+        let turn = keys[i + 1].value.sub(keys[i].value).scale(1.0 / k).sub(keys[i].value.sub(keys[i - 1].value).scale(1.0 / h))
+        let d = 2.0 * (h + k) - h * follow[i - 1]
+        follow[i] = k / d
+        out[i] = turn.scale(6.0).sub(out[i - 1].scale(h)).scale(1.0 / d)
+    }
+    for j in 2..n {
+        let i = n - j
+        out[i] = out[i].sub(out[i + 1].scale(follow[i]))
+    }
+    out
+}
+
+/// Position and speed `u` of the way through a stretch of `h` seconds, given both at its ends.
+priv fn glide(d: f64, h: f64, v0: f64, a0: f64, v1: f64, a1: f64, u: f64) -> (f64, f64) {
+    let p = v0 * h
+    let q = 0.5 * a0 * h * h
+    let r = 0.5 * a1 * h * h
+    let w = v1 * h
+    let c3 = 10.0 * d - 6.0 * p - 4.0 * w - 3.0 * q + r
+    let c4 = -15.0 * d + 8.0 * p + 7.0 * w + 3.0 * q - 2.0 * r
+    let c5 = 6.0 * d - 3.0 * (p + w) - q + r
+    (u * (p + u * (q + u * (c3 + u * (c4 + u * c5)))), (p + u * (2.0 * q + u * (3.0 * c3 + u * (4.0 * c4 + u * 5.0 * c5)))) / h)
+}
+
+priv fn runs_back(d: f64, h: f64, v0: f64, a0: f64, v1: f64, a1: f64) -> bool {
+    for i in 1..24 {
+        let (_, v) = glide(d, h, v0, a0, v1, a1, i.to_f64() / 24.0)
+        if v < 0.0 { return true }
+    }
+    false
+}
+
+priv fn Run.new(move keys: Vec<Key>, start: End, finish: End) -> Run {
+    let n = keys.len()
+    let spots: Vec<f64> = Vec.filled(n, 0.0)
+    for i in 1..n { spots[i] = spots[i - 1] + keys[i].value.sub(keys[i - 1].value).length() }
+    let pace: Vec<f64> = Vec.filled(n, 0.0)
+    let gain: Vec<f64> = Vec.filled(n, 0.0)
+    if n < 3 { return Run { keys: move keys, spots: move spots, bends: Vec.filled(n, Vec3 {}), pace: move pace, gain: move gain, start, finish } }
+    let asked: Vec<f64> = [(spots[i] - spots[i - 1]) / (keys[i].at_s - keys[i - 1].at_s) for i in 1..n]
+    let written: Vec<f64> = asked.clone()
+    // A stretch that starts or ends at rest runs up to half as quick again. When the next one asks for that, pass the mark at it.
+    if n > 3 && start is .Rest { asked[0] = std.f64.clamp(asked[1], asked[0], 1.5 * asked[0]) }
+    if n > 3 && finish is .Rest { asked[n - 2] = std.f64.clamp(asked[n - 3], asked[n - 2], 1.5 * asked[n - 2]) }
+    for i in 1..(n - 1) {
+        let h = keys[i].at_s - keys[i - 1].at_s
+        let k = keys[i + 1].at_s - keys[i].at_s
+        // Exact for even braking, and never more than either side can carry without running back. From or to
+        // rest that is 2.5 times its average speed.
+        let before = (if i == 1 && start is .Rest { 2.4 } else { 2.0 }) * written[i - 1]
+        let after = (if i == n - 2 && finish is .Rest { 2.4 } else { 2.0 }) * written[i]
+        pace[i] = std.f64.min((asked[i - 1] * k + asked[i] * h) / (h + k), std.f64.min(before, after))
+        gain[i] = 2.0 * (asked[i] - asked[i - 1]) / (h + k)
+    }
+    // From rest to rest through one mark it is at full speed there, so it must not slow down for the mark.
+    if n == 3 && start is .Rest && finish is .Rest {
+        pace[1] = std.f64.max(pace[1], std.f64.min(1.5 * pace[1], 2.2 * std.f64.min(asked[0], asked[1])))
+    }
+    if start is .Rolling { pace[0] = asked[0] }
+    if finish is .Rolling { pace[n - 1] = asked[n - 2] }
+    for round in 0..10 {
+        let calm = true
+        for i in 1..n {
+            if runs_back(spots[i] - spots[i - 1], keys[i].at_s - keys[i - 1].at_s, pace[i - 1], gain[i - 1], pace[i], gain[i]) {
+                calm = false
+                let k: f64 = if round < 8 { 0.5 } else { 0.0 }
+                gain[i - 1] *= k
+                gain[i] *= k
+            }
+        }
+        if calm { break }
+    }
+    let bends = bends_of(keys, spots)
+    Run { keys: move keys, spots: move spots, bends: move bends, pace: move pace, gain: move gain, start, finish }
+}
+
+/// Where the curve is `x` along the stretch that ends at mark `i`.
+priv fn Run.along(r: Run, i: u64, x: f64) -> Vec3 {
+    let h = r.spots[i] - r.spots[i - 1]
+    let b = x / h
+    let a = 1.0 - b
+    let k = h * h / 6.0
+    r.keys[i - 1].value.scale(a).add(r.keys[i].value.scale(b))
+        .add(r.bends[i - 1].scale((a * a * a - a) * k)).add(r.bends[i].scale((b * b * b - b) * k))
+}
+
+priv fn Run.at(r: Run, t: f64, ease: f64) -> Vec3 {
+    let n = r.keys.len()
+    let first = r.keys[0]
+    let last = r.keys[n - 1]
+    if n == 1 { return first.value }
+    if n == 2 {
+        let length = last.at_s - first.at_s
+        let rise = if r.start is .Rolling { 0.0 } else { ease * length }
+        let fall = if r.finish is .Rolling { 0.0 } else { ease * length }
+        return first.value.add(last.value.sub(first.value).scale(push(t - first.at_s, length, rise, fall)))
+    }
+    if t >= last.at_s { return last.value }
+    let i: u64 = 1
+    while t >= r.keys[i].at_s { i += 1 }
+    let h = r.keys[i].at_s - r.keys[i - 1].at_s
+    let (x, _) = glide(r.spots[i] - r.spots[i - 1], h, r.pace[i - 1], r.gain[i - 1], r.pace[i], r.gain[i], std.f64.max(0.0, t - r.keys[i - 1].at_s) / h)
+    r.along(i, x)
+}
+
+/// A quantity over time. It waits at its first value and stays at its last.
+priv struct Course { priv runs: Vec<Run>, priv ease: f64 }
+
+/// Going back the way it came, within 30 degrees. Nothing with weight does that without stopping.
+priv fn doubles_back(a: Vec3, b: Vec3, c: Vec3) -> bool {
+    let p = b.sub(a)
+    let q = c.sub(b)
+    q.length() > 1.0e-9 && p.dot(q) < -0.87 * p.length() * q.length()
+}
+
+/// Keys must be in time order. `ease` is the share of a two-mark move spent building, and landing.
+/// `start` and `finish` say whether the first and last marks are passed at speed.
+priv fn course_of(keys: [Key], ease: f64, start: End, finish: End) -> Course {
+    let runs: Vec<Run> = []
+    let from: u64 = 0
+    for i in 1..=keys.len() {
+        let rest = i == keys.len() || keys[i].value.sub(keys[i - 1].value).length() < 1.0e-9
+        if !rest {
+            if i + 1 < keys.len() && i > from && doubles_back(keys[i - 1].value, keys[i].value, keys[i + 1].value) {
+                let there: Vec<Key> = [k for k in keys[from..i + 1]]
+                runs.push(Run.new(move there, if from == 0 { start } else { .Rest }, .Rest))
+                from = i
+            }
+            continue
+        }
+        let part: Vec<Key> = [k for k in keys[from..i]]
+        runs.push(Run.new(move part, if from == 0 { start } else { .Rest }, if i == keys.len() { finish } else { .Rest }))
+        from = i
+    }
+    Course { runs: move runs, ease }
+}
+
+/// Longest the camera is assumed to have been going before its first mark, or to keep going after its last.
+priv const COAST_S: f64 = 1.0
+
+priv fn course_at(c: Course, t: f64) -> Vec3 {
+    let first = c.runs[0]
+    let start = first.keys[0].at_s
+    if t < start {
+        if first.start is .Rest || first.keys.len() < 2 { return first.keys[0].value }
+        let step: f64 = 0.0005
+        return first.keys[0].value.sub(first.at(start + step, c.ease).sub(first.keys[0].value).scale(std.f64.min(start - t, COAST_S) / step))
+    }
+    let now = first.keys[0].value
+    for r in c.runs {
+        if t < r.keys[0].at_s { return now }
+        let end = r.keys[r.keys.len() - 1]
+        if t < end.at_s { return r.at(t, c.ease) }
+        now = end.value
+    }
+    let last = c.runs[c.runs.len() - 1]
+    if last.finish is .Rolling && last.keys.len() > 1 {
+        let end = last.keys[last.keys.len() - 1]
+        let step: f64 = 0.0005
+        return now.add(now.sub(last.at(end.at_s - step, c.ease)).scale(std.f64.min(t - end.at_s, COAST_S) / step))
+    }
+    now
+}

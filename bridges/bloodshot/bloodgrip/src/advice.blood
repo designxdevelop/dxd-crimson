@@ -1,0 +1,235 @@
+/// Advice that has been tried. Before the report says "give it 2.9 s", BloodGrip makes the take again with
+/// 2.9 s and checks it.
+namespace bloodgrip
+
+/// A time after the stretch from `a` to `b` has been made `k` times as long and the rest moved along.
+priv fn later(t: f64, a: f64, b: f64, k: f64) -> f64 {
+    if t <= a { t } else if t >= b { t + (b - a) * (k - 1.0) } else { a + (t - a) * k }
+}
+
+priv fn longer_shot(s: Shot, a: f64, b: f64, k: f64) -> Shot {
+    let out = s.clone()
+    for x in mut out.eyes { x.at_s = later(x.at_s, a, b, k) }
+    for x in mut out.looks { x.at_s = later(x.at_s, a, b, k) }
+    for x in mut out.rolls { x.at_s = later(x.at_s, a, b, k) }
+    for x in mut out.whips {
+        let end = later(whip_end(x), a, b, k)
+        x.from_s = later(x.from_s, a, b, k)
+        x.to_s = later(x.to_s, a, b, k)
+        x.landing.settle_s = std.f64.max(0.0, end - x.to_s)
+    }
+    for x in mut out.passes { x.at_s = later(x.at_s, a, b, k) }
+    for x in mut out.follows {
+        x.from_s = later(x.from_s, a, b, k)
+        x.to_s = later(x.to_s, a, b, k)
+    }
+    for x in mut out.pulls {
+        x.from_s = later(x.from_s, a, b, k)
+        x.to_s = later(x.to_s, a, b, k)
+    }
+    for x in mut out.zooms {
+        x.from_s = later(x.from_s, a, b, k)
+        x.to_s = later(x.to_s, a, b, k)
+    }
+    out
+}
+
+@derive(Copy, Eq)
+priv enum Kind { Move, Whip, Settle }
+
+/// Where a fault belongs: from rest to rest, one whip, or one settling.
+@derive(Copy)
+priv struct Region { pub kind: Kind, pub span: Stretch }
+
+/// Stretches in which something travels or turns, joined where they touch.
+priv fn moves_of(s: Shot) -> Vec<Stretch> {
+    let parts: Vec<Stretch> = []
+    for i in 1..s.eyes.len() { if s.eyes[i].value.sub(s.eyes[i - 1].value).length() > 1.0e-9 { parts.push(Stretch { from_s: s.eyes[i - 1].at_s, to_s: s.eyes[i].at_s }) } }
+    let looks = s.looks.view_of()
+    for i in 1..looks.len() { if looks[i].value.sub(looks[i - 1].value).length() > 1.0e-9 { parts.push(Stretch { from_s: looks[i - 1].at_s, to_s: looks[i].at_s }) } }
+    for i in 1..s.rolls.len() { if s.rolls[i].value.sub(s.rolls[i - 1].value).length() > 1.0e-9 { parts.push(Stretch { from_s: s.rolls[i - 1].at_s, to_s: s.rolls[i].at_s }) } }
+    for w in s.whips { parts.push(Stretch { from_s: w.from_s, to_s: whip_end(w) }) }
+    parts.sort_by { a, b => by(a.from_s, b.from_s) }
+    let out: Vec<Stretch> = []
+    for p in parts {
+        let n = out.len()
+        if n > 0 && p.from_s < out[n - 1].to_s + 1.0e-6 { out[n - 1].to_s = std.f64.max(out[n - 1].to_s, p.to_s) } else { out.push(p) }
+    }
+    out
+}
+
+priv fn region_of(s: Shot, f: Finding) -> Option<Region> {
+    if f.rule.starts_with("turn.") {
+        for w in s.whips {
+            if w.slow { continue }
+            if f.at_s > w.from_s - 0.05 && f.at_s <= w.to_s + 0.03 { return .Some(Region { kind: .Whip, span: Stretch { from_s: w.from_s, to_s: w.to_s } }) }
+        }
+        for w in s.whips {
+            if w.slow { continue }
+            if f.at_s > w.to_s && f.at_s < whip_end(w) + 0.05 { return .Some(Region { kind: .Settle, span: Stretch { from_s: w.to_s, to_s: whip_end(w) } }) }
+        }
+    }
+    // The head may land a little after the last mark, so look there second.
+    for after in [0.1f64, 0.45] {
+        for m in moves_of(s) { if f.at_s > m.from_s - 0.1 && f.at_s < m.to_s + after { return .Some(Region { kind: .Move, span: m }) } }
+    }
+    .None
+}
+
+
+
+/// What is left of the trouble in a region when `a` to `b` is `k` times as long: 0 for none, else how many
+/// times longer it would still have to be. Nothing if the shot is refused.
+priv fn left_over(t: Take, fps: f64, r: Region, a: f64, b: f64, k: f64) -> Option<f64> {
+    let head_only = !(r.kind is .Move)
+    let shot = longer_shot(t.shot, a, b, k)
+    // Only the plan is judged, and only around the region.
+    shot.operator.shake = 0.0
+    let made = (try shot.take(t.from_s, later(t.to_s, a, b, k))).ok()
+    let .Some(take) = made else { return .None }
+    let worst: f64 = 0.0
+    let lo = later(r.span.from_s, a, b, k) - 0.1
+    let hi = later(r.span.to_s, a, b, k) + (if head_only { 0.1 } else { 0.3 })
+    let first = std.f64.max(0.0, std.f64.floor((lo - 1.0 - take.from_s) * fps))
+    for f in strained(take, take.from_s + first / fps, std.f64.min(take.to_s, hi + 1.0), fps, false) {
+        if !(f.level is .Fault && f.at_s > lo && f.at_s < hi) || (head_only && !f.rule.starts_with("turn.")) { continue }
+        // A whip, its settling and a move beside it are troubles with a cure each. One must not hide another's.
+        if region_of(shot, f) is .Some(q) { if q.kind != r.kind { continue } }
+        worst = std.f64.max(worst, std.f64.max(f.longer, 1.03))
+    }
+    .Some(worst)
+}
+
+/// The same factor once `length` times it has been rounded up for printing.
+priv fn printed(k: f64, length: f64, round: f64) -> f64 { std.f64.ceil(length * k / round - 1.0e-6) * round / length }
+
+/// How many times longer `a` to `b` has to be before the region passes. Nothing if time does not help.
+priv fn tried(t: Take, fps: f64, r: Region, a: f64, b: f64, first: f64, round: f64) -> Option<f64> {
+    // As it will be printed, rounded up.
+    let k = std.f64.max(first, 1.02)
+    let short: f64 = 1.0
+    for _ in 0..6 {
+        k = printed(k, b - a, round)
+        if k > 200.0 { return .None }
+        let .Some(worst) = left_over(t, fps, r, a, b, k) else { return .None }
+        if worst == 0.0 {
+            // Not more time than it takes.
+            for _ in 0..5 {
+                if k - short < 0.12 * k { break }
+                let half = printed(0.5 * (short + k), b - a, round)
+                if half >= k { break }
+                if left_over(t, fps, r, a, b, half) is .Some(q) { if q == 0.0 { k = half; continue } }
+                short = half
+            }
+            return .Some(k)
+        }
+        short = k
+        k *= std.f64.min(worst, 4.0) * 1.03
+    }
+    .None
+}
+
+/// Whether anything is marked after `t`, and so has to move along.
+priv fn goes_on(s: Shot, t: f64) -> bool {
+    for k in s.eyes { if k.at_s > t { return true } }
+    for k in s.looks { if k.at_s > t { return true } }
+    for w in s.whips { if w.from_s >= t { return true } }
+    for p in s.pulls { if p.from_s >= t { return true } }
+    false
+}
+
+/// What to do about some faults, in a sentence, and the stretch it is good for.
+priv struct Advice { pub fix: str, pub span: Stretch }
+
+priv fn advice(t: Take, fps: f64, r: Region, f: Finding) -> Advice {
+    let a = r.span.from_s
+    let b = r.span.to_s
+    let none = Advice { fix: "More time does not cure this one. Shorten the distance, change the marks or use another support.", span: r.span }
+    let rest = if goes_on(t.shot, b) { ", and move everything after it later" } else { "" }
+    match r.kind {
+        .Whip => {
+            if tried(t, fps, r, a, b, f.longer, 0.05) is .Some(k) { return Advice { fix: "Make the whip at ${sec(a)} last ${sec((b - a) * k)} instead of ${fixed(b - a, 2)}$rest.", span: r.span } }
+            none
+        }
+        .Settle => {
+            if b - a > 0.01 {
+                if tried(t, fps, r, a, b, f.longer, 0.05) is .Some(k) {
+                    return Advice { fix: "The whip that lands at ${sec(a)} settles too fast. Set its settle_s to ${fixed((b - a) * k, 2)} instead of ${fixed(b - a, 2)}$rest, or lower overshoot_deg.", span: r.span }
+                }
+            }
+            none
+        }
+        .Move => {
+            // Times inside a follow are somebody else's walk. Nobody can stretch them here.
+            for w in t.shot.follows {
+                if f.at_s > w.from_s - 0.05 && f.at_s < w.to_s + 0.3 {
+                    if f.at_s > w.to_s - 0.8 && w.to_s < t.to_s - 0.01 {
+                        return Advice {
+                            fix: "The follow ends at ${sec(w.to_s)} while they still move, so the camera stops dead. Follow them to the end of the take, or leave about 2 s before the next mark or hold.", span: Stretch { from_s: w.to_s - 0.8, to_s: w.to_s }
+                        }
+                    }
+                    return Advice { fix: "The one it follows starts, stops or turns harder than this support can go along with. Give them longer for it, follow from closer or more from behind, or use another support.", span: w }
+                }
+            }
+            if f.rule.starts_with("turn.") { if across(t, f.at_s) is .Some(q) {
+                return Advice { fix: "The aim crosses close to the camera on its way from one look to the next. Use shot.pan(${fixed(q.from_s, 2)}, ${fixed(q.to_s, 2)}, point) instead of the look at ${sec(q.to_s)}.", span: q }
+            } }
+            // First the stretch between the two marks around it, then the whole move evenly. Whichever adds less.
+            let times: Vec<f64> = []
+            for k in t.shot.eyes { times.push(k.at_s) }
+            for k in t.shot.looks { times.push(k.at_s) }
+            for w in t.shot.whips { times.push(w.from_s); times.push(whip_end(w)) }
+            let lo = a
+            let hi = b
+            for x in times {
+                if x <= f.at_s && x > lo && x < b - 1.0e-6 { lo = x }
+                if x > f.at_s && x < hi { hi = x }
+            }
+            let near = Stretch { from_s: lo, to_s: hi }
+            // A stretch that somebody walks through cannot be stretched here.
+            let walked = false
+            for w in t.shot.follows { if w.from_s < b - 0.01 && w.to_s > a + 0.01 { walked = true } }
+            let whole: Option<f64> = if walked { .None } else { tried(t, fps, r, a, b, f.longer, 0.1) }
+            // The rest of the move may have trouble of its own. That gets its own line, so judge this stretch alone.
+            let alone = false
+            let part: Option<f64> = if hi - lo < b - a - 0.01 && hi - lo > 0.05 {
+                let all = tried(t, fps, r, lo, hi, f.longer, 0.1)
+                if all.is_none() { alone = true }
+                if all.is_some() { all } else { tried(t, fps, Region { kind: .Move, span: near }, lo, hi, f.longer, 0.1) }
+            } else { .None }
+            if part is .Some(k) {
+                // With the rest of the move sound before, this stretch would only push the trouble next door.
+                let next_door = alone && whole.is_some()
+                if next_door {
+                    for q in strained(t, t.from_s, t.to_s, fps, false) {
+                        if q.at_s > a - 0.1 && q.at_s < b + 0.3 && (q.at_s < lo - 0.1 || q.at_s > hi + 0.1) { next_door = false }
+                    }
+                }
+                let less = if next_door { false } else if whole is .Some(w) { (hi - lo) * (k - 1.0) <= (b - a) * (w - 1.0) } else { true }
+                if less {
+                    let after = if goes_on(t.shot, hi) { ", and move everything after them later" } else { "" }
+                    return Advice { fix: "Put ${fixed((hi - lo) * k, 1)} s between the marks at ${fixed(lo, 2)} and ${sec(hi)} instead of ${fixed(hi - lo, 2)}$after.", span: if alone { near } else { r.span } }
+                }
+            }
+            if whole is .Some(k) {
+                let how = if hi - lo >= b - a - 0.01 { "Put ${fixed((b - a) * k, 1)} s between the marks at ${fixed(a, 2)} and ${sec(b)} instead of ${fixed(b - a, 2)}$rest." }
+                    else { "Stretch everything from ${fixed(a, 2)} to ${sec(b)} evenly, to ${fixed((b - a) * k, 1)} s instead of ${fixed(b - a, 2)}$rest." }
+                return Advice { fix: how, span: r.span }
+            }
+            none
+        }
+    }
+}
+
+/// The two looks around `t`, when they lie on opposite sides of the camera.
+priv fn across(t: Take, at: f64) -> Option<Stretch> {
+    let looks = t.shot.looks.view_of()
+    for i in 1..looks.len() {
+        let a = looks[i - 1]
+        let b = looks[i]
+        if at < a.at_s || at > b.at_s + 0.3 || followed(t.shot, at) { continue }
+        let eye = t.planned(at).eye
+        if a.value.sub(eye).angle_to(b.value.sub(eye)) > 90.0 { return .Some(Stretch { from_s: a.at_s, to_s: b.at_s }) }
+    }
+    .None
+}

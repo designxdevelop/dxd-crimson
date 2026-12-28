@@ -1,0 +1,385 @@
+/// Can this support make this move? Speeds, pushes and jolts against the support's limits, in
+/// physical units, whatever the frame rate. Works on a BloodGrip take or on any other camera.
+namespace bloodgrip
+
+@derive(Copy, Eq, Show)
+pub enum Level {
+    /// The support could not do this. Fix it, or declare why not.
+    Fault
+    /// Possible, but it may look wrong. Watch this moment.
+    Look
+}
+
+pub struct Finding {
+    pub level: Level
+    /// Stable name, such as `travel.speed` or `turn.jolt`.
+    pub rule: str
+    pub at_s: f64
+    pub from_s: f64
+    pub to_s: f64
+    pub value: f64 = 0.0
+    pub limit: f64 = 0.0
+    pub unit: str = ""
+    pub note: str
+    /// How many times longer this stretch would have to be. 1 when time is not the cure.
+    pub longer: f64 = 1.0
+    /// What to change, when BloodGrip knows. For a take it has been tried and it works.
+    pub fix: str = ""
+    /// Findings with one cause share a number.
+    priv group: u64 = 0
+}
+
+/// What to check, for a camera that is not a BloodGrip take.
+pub struct Inspection {
+    pub from_s: f64 = 0.0
+    pub to_s: f64
+    pub fps: f64 = 60.0
+    pub limits: Limits = Limits.general()
+    /// Pans that are meant to be fast.
+    pub whips: Vec<Stretch> = []
+}
+
+/// Evenly read poses of one uninterrupted take.
+priv struct Trace {
+    pub first_s: f64
+    /// Readings per second, and how many of them make one exposure.
+    pub rate: f64
+    pub per_frame: u64
+    pub eyes: Vec<Vec3>
+    /// Metres and degrees per second between readings, in world axes.
+    pub travel: Vec<Vec3>
+    pub turn: Vec<Vec3>
+    pub turned: Vec<Quat>
+    /// Focal length as a logarithm, and one over the focus distance: how both read in the picture.
+    pub lens: Vec<f64>
+    pub focus: Vec<f64>
+}
+
+priv fn when(t: Trace, i: f64) -> f64 { t.first_s + i / t.rate }
+
+priv fn trace_of(from_s: f64, to_s: f64, fps: f64, view: f64 -> Pose) -> Trace {
+    let per = std.f64.max(1.0, std.f64.ceil(96.0 / fps - 1.0e-9)).to_u64()
+    let rate = fps * per.to_f64()
+    let n = std.f64.floor((to_s - from_s) * fps + 1.0e-6).to_u64() * per + 1
+    let eyes: Vec<Vec3> = Vec.with_capacity(n)
+    let turned: Vec<Quat> = Vec.with_capacity(n)
+    let lens: Vec<f64> = Vec.with_capacity(n)
+    let focus: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let v = view(from_s + i.to_f64() / rate)
+        eyes.push(v.eye)
+        turned.push(turned_by(v.pan_deg, v.tilt_deg, v.roll_deg))
+        lens.push(std.f64.ln(std.f64.max(v.mm, 0.1)))
+        focus.push(1.0 / std.f64.max(v.focus_m, 0.05))
+    }
+    let travel: Vec<Vec3> = Vec.with_capacity(n)
+    let turn: Vec<Vec3> = Vec.with_capacity(n)
+    for i in 1..n {
+        travel.push(eyes[i].sub(eyes[i - 1]).scale(rate))
+        turn.push(turn_between(turned[i - 1], turned[i]).scale(rate))
+    }
+    Trace { first_s: from_s, rate, per_frame: per, eyes: move eyes, travel: move travel, turn: move turn, turned: move turned, lens: move lens, focus: move focus }
+}
+
+/// One measured quantity along the take, against its limit at each reading.
+priv struct Gauge {
+    pub rule: str
+    pub unit: str
+    pub note: str
+    pub values: Vec<f64> = []
+    pub limits: Vec<f64> = []
+    /// Reading number of the first value, and by which power more time brings it down.
+    pub offset: f64
+    pub power: f64
+}
+
+/// One finding for each stretch over the limit, at its worst moment.
+priv fn Gauge.report(g: Gauge, t: Trace, mut out: Vec<Finding>) {
+    let i: u64 = 0
+    let n = g.values.len()
+    while i < n {
+        if !over(g.values[i], g.limits[i]) { i += 1; continue }
+        let from = i
+        let worst = i
+        while i < n && over(g.values[i], g.limits[i]) {
+            if g.values[i] / g.limits[i] > g.values[worst] / g.limits[worst] { worst = i }
+            i += 1
+        }
+        let value = g.values[worst]
+        let limit = g.limits[worst]
+        out.push(Finding {
+            level: .Fault, rule: g.rule.clone(), unit: g.unit.clone(), note: g.note.clone(), value, limit
+            at_s: when(t, worst.to_f64() + g.offset), from_s: when(t, from.to_f64() + g.offset), to_s: when(t, (i - 1).to_f64() + g.offset)
+            longer: if g.power > 0.0 { std.f64.pow(value / limit, 1.0 / g.power) } else { 1.0 }
+        })
+    }
+}
+
+priv fn over(value: f64, limit: f64) -> bool { value > limit * 1.001 + 1.0e-6 }
+
+/// Change over `step` readings, per second.
+priv fn rates(x: [Vec3], step: u64, rate: f64) -> Vec<Vec3> {
+    let out: Vec<Vec3> = []
+    if x.len() > step { for i in step..x.len() { out.push(x[i].sub(x[i - step]).scale(rate / step.to_f64())) } }
+    out
+}
+
+/// Mean of each `step` neighbouring readings.
+priv fn means(x: [Vec3], step: u64) -> Vec<Vec3> {
+    let out: Vec<Vec3> = []
+    if x.len() < step { return out }
+    let sum = Vec3 {}
+    for i in 0..x.len() {
+        sum = sum.add(x[i])
+        if i >= step { sum = sum.sub(x[i - step]) }
+        if i + 1 >= step { out.push(sum.scale(1.0 / step.to_f64())) }
+    }
+    out
+}
+
+/// Speed, acceleration and jolt limits of a head, with room for a pan inside a declared whip.
+priv struct Head { pub limits: Budget, pub whips: Vec<Stretch> }
+
+priv fn Head.whipping(h: Head, from_s: f64, to_s: f64) -> bool {
+    for w in h.whips { if to_s > w.from_s + 1.0e-9 && from_s < w.to_s - 1.0e-9 { return true } }
+    false
+}
+
+/// `x` is the turn rate or one of its derivatives; each value covers `width` readings.
+priv fn head_gauges(t: Trace, h: Head, x: [Vec3], what: str, width: f64, normal: f64, fast: f64, unit: str, note: str, power: f64, mut out: Vec<Finding>) {
+    let main = Gauge { rule: "turn.$what", unit: unit.clone(), note: note.clone(), offset: 0.5 * width, power }
+    let off = Gauge { rule: "turn.${what}_off_axis", unit: unit.clone(), note: "Only the pan may whip. Give the tilt or roll more time.", offset: 0.5 * width, power }
+    for i in 0..x.len() {
+        let a = when(t, i.to_f64())
+        let whip = h.whipping(a, a + width / t.rate)
+        main.values.push(x[i].length())
+        main.limits.push(if whip { fast } else { normal })
+        off.values.push(if whip { std.f64.hypot(x[i].x, x[i].z) } else { 0.0 })
+        off.limits.push(normal)
+    }
+    main.report(t, mut out)
+    if h.whips.len() > 0 { off.report(t, mut out) }
+}
+
+/// Everything a support could not do.
+priv fn faults(t: Trace, limits: Limits, whips: [Stretch]) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    let n = t.eyes.len()
+    if n < 2 { return out }
+    let h = Head { limits: limits.turn, whips: [w for w in whips] }
+    // Jolts are judged over one 24th of a second, so a finer reading never makes a move look worse.
+    let stride = std.f64.max(1.0, std.f64.round(t.rate / 24.0)).to_u64()
+
+    let speed = Gauge { rule: "travel.speed", unit: "m/s", note: "Too fast.", offset: 0.5, power: 1.0 }
+    for v in t.travel { speed.values.push(v.length()); speed.limits.push(limits.travel.speed) }
+    speed.report(t, mut out)
+    head_gauges(t, h, t.turn, "speed", 1.0, limits.turn.speed, limits.whip.speed, "°/s", "Turns too fast.", 1.0, mut out)
+
+    for w in whips {
+        if w.from_s < t.first_s - 1.0e-6 || w.to_s > when(t, (n - 1).to_f64()) + 1.0e-6 {
+            out.push(Finding { level: .Look, rule: "whip.cut", at_s: w.from_s, from_s: w.from_s, to_s: w.to_s, note: "The whip runs past the end of the take. Fine if you cut on it." })
+        }
+    }
+
+    // A jump in speed between two readings, whatever the average says.
+    if n >= 3 && stride > 1 {
+        let far: f64 = 0.0
+        for p in t.eyes { far = std.f64.max(far, std.f64.max(p.x.abs(), std.f64.max(p.y.abs(), p.z.abs()))) }
+        // Room for cameras stored in single precision.
+        let noise = 8.0 * 1.1920929e-7 * far * t.rate
+        let ref_s = std.f64.max(1.0 / t.rate, 1.0 / 24.0)
+        let kick = Gauge { rule: "travel.kick", unit: "m/s", note: "The speed jumps from one moment to the next. Look for a corner or a missing ease.", offset: 1.0, power: 2.0 }
+        let snap = Gauge { rule: "turn.kick", unit: "°/s", note: "The turn starts, stops or changes at once. Look for a corner or a missing ease.", offset: 1.0, power: 2.0 }
+        for i in 1..t.travel.len() {
+            kick.values.push(t.travel[i].sub(t.travel[i - 1]).length())
+            kick.limits.push(limits.travel.acceleration * ref_s + noise)
+            snap.values.push(t.turn[i].sub(t.turn[i - 1]).length())
+            let whip = h.whipping(when(t, (i - 1).to_f64()), when(t, (i + 1).to_f64()))
+            snap.limits.push((if whip { limits.whip.acceleration } else { limits.turn.acceleration }) * ref_s + 0.001 * t.rate)
+        }
+        let from = out.len()
+        kick.report(t, mut out)
+        let split = out.len()
+        snap.report(t, mut out)
+        for i in from..out.len() {
+            let v = if i < split { kick.values.view_of() } else { snap.values.view_of() }
+            let at = std.f64.round((out[i].at_s - t.first_s) * t.rate).to_u64() - 1
+            let before = if at >= 2 { v[at - 2] } else { 0.0 }
+            let after = if at + 2 < v.len() { v[at + 2] } else { 0.0 }
+            // A push builds over several readings. A break is there in one.
+            if v[at] > 4.0 * std.f64.max(before, after) {
+                out[i].longer = 1.0
+                out[i].fix = "The camera jumps or changes speed at once here, and more time will not mend that. Remove the jump, or ease in and out over about half a second."
+            }
+        }
+    }
+
+    if n >= 3 {
+        let s = std.num.min<u64>(stride, (n - 1) / 2)
+        let v = means(t.travel, s)
+        let w = means(t.turn, s)
+        let push = Gauge { rule: "travel.acceleration", unit: "m/s²", note: "Starts or brakes too hard.", offset: s.to_f64(), power: 2.0 }
+        for a in rates(v, s, t.rate) { push.values.push(a.length()); push.limits.push(limits.travel.acceleration) }
+        push.report(t, mut out)
+        head_gauges(t, h, rates(w, s, t.rate), "acceleration", 2.0 * s.to_f64(), limits.turn.acceleration, limits.whip.acceleration, "°/s²", "The head starts or stops too hard.", 2.0, mut out)
+        // Changing course, apart from braking: only the speed common to both sides counts.
+        let corner = Gauge { rule: "travel.corner", unit: "m/s²", note: "Turns too sharply for its speed. Round the corner earlier or slow down first.", offset: s.to_f64(), power: 2.0 }
+        for i in s..v.len() {
+            let common = std.f64.min(v[i].length(), v[i - s].length())
+            let bend = v[i - s].angle_to(v[i]) * RAD
+            corner.values.push(if common > 0.10 { 2.0 * common * std.f64.sin(0.5 * bend) * t.rate / s.to_f64() } else { 0.0 })
+            corner.limits.push(limits.corner)
+        }
+        corner.report(t, mut out)
+    }
+    if n >= 4 {
+        let s = std.num.min<u64>(stride, (n - 1) / 3)
+        let jolt = Gauge { rule: "travel.jolt", unit: "m/s³", note: "The push comes on too suddenly. Ease in and out for longer.", offset: 1.5 * s.to_f64(), power: 3.0 }
+        for j in rates(rates(means(t.travel, s), s, t.rate), s, t.rate) { jolt.values.push(j.length()); jolt.limits.push(limits.travel.jolt) }
+        jolt.report(t, mut out)
+        head_gauges(t, h, rates(rates(means(t.turn, s), s, t.rate), s, t.rate), "jolt", 3.0 * s.to_f64(), limits.turn.jolt, limits.whip.jolt, "°/s³", "The head's push comes on too suddenly. Ease in and out for longer.", 3.0, mut out)
+    }
+    out
+}
+
+/// What a support may do, or with a body on it what the filmed camera may.
+priv fn allowed(s: Support, body: bool) -> Limits {
+    if !body { s.limits() } else if s.is_carried() { s.limits().in_hand() } else { s.limits().eased(1.5) }
+}
+
+/// Faults between two moments of the stretch `whole` that is being judged, on the frames it is shown at.
+priv fn strained_between(t: Take, whole: Stretch, a: f64, b: f64, fps: f64, body: bool, limits: Limits) -> Vec<Finding> {
+    let lo = whole.from_s + std.f64.max(0.0, std.f64.floor((a - whole.from_s) * fps)) / fps
+    let hi = std.f64.min(whole.to_s, b)
+    if hi - lo < 2.0 / fps { return [] }
+    let found = faults(trace_of(lo, hi, fps) { s => if body { t.at(s) } else { t.planned(s) } }, limits, t.whips)
+    [f.clone() for f in found if f.rule != "whip.cut" || f.from_s < whole.from_s - 1.0e-6 || f.to_s > whole.to_s + 1.0e-6]
+}
+
+/// Faults of a take: every stretch against the limits of what carries it there, and a hand-over against the
+/// wider of the two. `body` asks about the camera as filmed instead of the authored move.
+priv fn strained(t: Take, from_s: f64, to_s: f64, fps: f64, body: bool) -> Vec<Finding> {
+    let whole = Stretch { from_s, to_s }
+    if t.shot.passes.len() == 0 { return faults(trace_of(from_s, to_s, fps) { s => if body { t.at(s) } else { t.planned(s) } }, allowed(t.support, body), t.whips) }
+    let out: Vec<Finding> = []
+    let legs = legs_of(t.shot, t.from_s, t.to_s)
+    for i in 0..legs.len() {
+        let a = legs[i].from_s + 0.5 * legs[i].in_s
+        let b = legs[i].to_s - 0.5 * legs[i].out_s
+        let mine = allowed(legs[i].support, body)
+        for f in strained_between(t, whole, a, b, fps, body, mine) { if !told(out, f) { out.push(f.clone()) } }
+        if i == 0 { continue }
+        let before = allowed(legs[i - 1].support, body)
+        for f in strained_between(t, whole, a - legs[i].in_s - 0.1, a + 0.1, fps, body, widest(before, mine)) { if !told(out, f) { out.push(f.clone()) } }
+    }
+    out
+}
+
+/// A whip that runs past the end is mentioned once, whoever holds the camera.
+priv fn told(found: [Finding], f: Finding) -> bool {
+    for g in found { if g.rule == f.rule && (g.at_s - f.at_s).abs() < 1.0e-6 { return true } }
+    false
+}
+
+/// A solid part of the set, square to the axes.
+@derive(Copy)
+pub struct Solid { pub centre: Vec3, pub half: Vec3 }
+
+/// Distance from a point to the solid's surface. Zero inside.
+pub fn Solid.gap(s: Solid, p: Vec3) -> f64 {
+    let d = p.sub(s.centre)
+    v3(
+        std.f64.max(d.x.abs() - s.half.x, 0.0)
+        std.f64.max(d.y.abs() - s.half.y, 0.0)
+        std.f64.max(d.z.abs() - s.half.z, 0.0)
+    ).length()
+}
+
+/// Where the camera as filmed comes within `margin_m` of any solid, or goes through it.
+pub fn Take.touches(t: Take, solids: [Solid], margin_m: f64) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    let n = std.f64.floor((t.to_s - t.from_s) * RATE).to_u64() + 1
+    let eyes: Vec<Vec3> = [t.at(t.from_s + i.to_f64() / RATE).eye for i in 0..n]
+    for k in 0..solids.len() {
+        let from: Option<f64> = .None
+        let at: f64 = 0.0
+        let least: f64 = 1.0e9
+        for i in 0..=n {
+            let s = t.from_s + i.to_f64() / RATE
+            let gap: f64 = 1.0e9
+            if i < n {
+                // Walk from the last reading in steps of a centimetre, so nothing thin is jumped over.
+                let back = if i > 0 { eyes[i - 1] } else { eyes[i] }
+                let d = eyes[i].sub(back)
+                if solids[k].gap(eyes[i]) < margin_m + d.length() + 0.01 {
+                    let steps = std.f64.ceil(d.length() / 0.01).to_u64() + 1
+                    for j in 1..=steps { gap = std.f64.min(gap, solids[k].gap(back.add(d.scale(j.to_f64() / steps.to_f64())))) }
+                }
+            }
+            if gap <= 0.0 || gap < margin_m {
+                if from.is_none() { from = .Some(s) }
+                if gap < least { least = gap; at = s }
+            } else if from is .Some(a) {
+                let through = least <= 0.0
+                out.push(Finding {
+                    level: .Fault, rule: "set.touch", at_s: at, from_s: a, to_s: s, value: least, limit: margin_m, unit: "m"
+                    note: if through { "The camera goes through solid ${k + 1}." } else { "The camera passes too close to solid ${k + 1}." }
+                    fix: if followed(t.shot, at) { "Come closer or change the offset. If it is a trail swinging round that hits it, shot.follow does not swing." } else { "Move the marks around it." }
+                })
+                from = .None
+                least = 1.0e9
+            }
+        }
+    }
+    out
+}
+
+/// Where somebody leaves the picture, or is in it but soft. `who` gives the point to keep, such as a face,
+/// at any time. `edge` is how far out counts as inside: 1 is the edge of the frame, 0.9 leaves a little air.
+pub fn Take.keeps(t: Take, from_s: f64, to_s: f64, aspect: f64, edge: f64, who: f64 -> Vec3) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    if !(to_s > from_s && to_s - from_s <= 900.0) { return out }
+    let n = std.f64.floor((to_s - from_s) * 30.0 + 1.0e-6).to_u64() + 1
+    for kind in 0..2 {
+        let from: Option<f64> = .None
+        let at: f64 = 0.0
+        let worst: f64 = 0.0
+        for i in 0..=n {
+            let s = from_s + i.to_f64() / 30.0
+            let miss: f64 = 0.0
+            let bad = false
+            if i < n {
+                let p = who(s)
+                match t.frame(s, p, aspect) {
+                    .None => { miss = 99.0; bad = kind == 0 }
+                    .Some(f) => {
+                        if kind == 0 { miss = std.f64.max(f.x.abs(), f.y.abs()); bad = miss > edge }
+                        else if t.stop > 0.0 && std.f64.max(f.x.abs(), f.y.abs()) <= 1.0 {
+                            // Width of the blur in thousandths of the picture.
+                            let v = t.at(s)
+                            let lens = 0.001 * v.mm
+                            let blur = lens * lens / t.stop * (f.z - v.focus_m).abs() / (f.z * std.f64.max(v.focus_m - lens, 0.001))
+                            miss = 1.0e6 * blur / t.gate_mm
+                            bad = miss > 4.0
+                        }
+                    }
+                }
+            }
+            if bad {
+                if from.is_none() { from = .Some(s) }
+                if miss > worst { worst = miss; at = s }
+            } else if from is .Some(a) {
+                let v = t.at(at)
+                let depth = who(at).sub(v.eye).dot(v.forward())
+                out.push(if kind == 0 {
+                    Finding { level: .Look, rule: "frame.leaves", at_s: at, from_s: a, to_s: s, value: worst, limit: edge, note: if worst > 90.0 { "They are behind the camera." } else { "They leave the picture from ${sec(a)} to ${sec(s)}." } }
+                } else {
+                    Finding { level: .Look, rule: "frame.soft", at_s: at, from_s: a, to_s: s, value: worst, limit: 4.0, unit: "thousandths of the width", note: "They are out of focus from ${sec(a)} to ${sec(s)}: ${fixed(depth, 2)} m away with focus at ${fixed(v.focus_m, 2)} m." }
+                })
+                from = .None
+                worst = 0.0
+            }
+        }
+    }
+    out
+}

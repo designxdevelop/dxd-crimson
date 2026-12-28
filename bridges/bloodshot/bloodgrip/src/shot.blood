@@ -1,0 +1,410 @@
+/// What an agent writes: where the camera stands, what it looks at and when.
+///
+/// ```blood
+/// let shot = bloodgrip.Shot.on(.Shoulder)
+/// shot.mark(-0.8, bloodgrip.v3(0.0, 1.55, 7.0), bloodgrip.v3(0.0, 1.3, 0.0))   // before the take: moving when we cut in
+/// shot.mark(3.4, bloodgrip.v3(0.9, 1.50, 2.2), bloodgrip.v3(0.0, 1.4, 0.0))
+/// shot.hold(6.0)
+/// shot.pull(4.2, 5.0, bloodgrip.v3(-1.2, 1.4, -3.0))
+/// let take = shot.take(0.0, 6.0)?
+/// ```
+namespace bloodgrip
+
+/// Why a shot cannot be made. `detail` says what to change.
+pub struct Error { pub detail: str }
+
+@derive(Copy, Eq, Show)
+pub enum Manner {
+    /// Supported and professional. The body moves more than the picture.
+    Carried
+    /// Loose, urgent and close to documentary. The horizon rolls with every step.
+    Rough
+}
+
+/// Who or what carries the camera, and how much of that shows.
+/// Each layer runs from 0 (off) through 1 (as tuned) to 4. `shake` scales them all.
+pub struct Operator {
+    pub shake: f64 = 1.0
+    /// Slow body motion, there even on a planted hold.
+    pub breath: f64 = 1.0
+    /// Footfalls, driven by the ground the camera really covers.
+    pub steps: f64 = 1.0
+    /// The give and recovery when the move starts, brakes or turns. This is the weight.
+    pub response: f64 = 1.0
+    /// Hand tremor, or the rumble of track, road and air.
+    pub tremor: f64 = 1.0
+    /// Camera weight. Heavier swings further, slower, and trembles less. Unset uses the support's usual.
+    pub kg: Option<f64> = .None
+    pub step_m: f64 = 0.70
+    pub manner: Manner = .Carried
+    /// Another seed is another take of the same move.
+    pub seed: u64 = 1
+}
+
+@derive(Copy)
+pub struct Landing {
+    /// Seconds spent settling after the whip catches.
+    pub settle_s: f64 = 0.5
+    /// How far it swings past before coming back.
+    pub overshoot_deg: f64 = 0.7
+}
+
+/// `slow` is an ordinary pan: the same way round, without a whip's allowance.
+@derive(Copy)
+priv struct Whip { pub from_s: f64, pub to_s: f64, pub point: Vec3, pub landing: Landing, pub slow: bool = false }
+priv fn whip_end(w: Whip) -> f64 { w.to_s + w.landing.settle_s }
+/// No point means back to whatever the camera looks at.
+@derive(Copy)
+priv struct Pull { pub from_s: f64, pub to_s: f64, pub point: Option<Vec3> }
+@derive(Copy)
+priv struct Zoom { pub from_s: f64, pub to_s: f64, pub mm: f64 }
+
+/// The camera changes hands: who has it from now on, and how long both have a hand on it.
+pub struct Pass {
+    pub at_s: f64
+    pub support: Support
+    pub operator: Operator = Operator {}
+    pub over_s: f64 = 0.5
+}
+
+/// One camera, one uninterrupted take. Position, aim, roll, focus and lens each keep their own time.
+pub struct Shot {
+    pub support: Support
+    pub operator: Operator = Operator {}
+    /// Focal length at the start, and the width of the film it is for.
+    pub mm: f64 = 35.0
+    pub gate_mm: f64 = 36.0
+    /// f-number. 0 keeps everything sharp.
+    pub stop: f64 = 4.0
+    /// The set its lens comes from. `shot.lens(.Classic, 32.0)` fills this in.
+    pub lenses: Option<Lenses> = .None
+    /// Pivot of an arm: where a crane stands, or what an orbit goes round. The camera then swings about it
+    /// instead of cutting across.
+    pub arm: Option<Vec3> = .None
+    /// Share of a two-mark move spent building up, and again landing. 0.05 to 0.5. More marks pace themselves.
+    pub ease: f64 = 0.35
+    /// When both come to rest on one mark, the head lands this much after the feet. Unset uses 0.15 s, or
+    /// 0.3 s on a crane or jib, where two people work.
+    pub head_late_s: Option<f64> = .None
+    priv eyes: Vec<Key> = []
+    priv looks: Vec<Key> = []
+    priv rolls: Vec<Key> = []
+    priv whips: Vec<Whip> = []
+    priv pulls: Vec<Pull> = []
+    priv zooms: Vec<Zoom> = []
+    priv follows: Vec<Stretch> = []
+    priv holds: Vec<f64> = []
+    priv passes: Vec<Pass> = []
+}
+
+pub fn Shot.on(support: Support) -> Shot { Shot { support } }
+
+/// Stand at `eye` and look at the point `look`, at this moment. Marks between the first and last are
+/// passed through without stopping. So is a first mark before the take or a last mark after it.
+pub fn Shot.mark(mut s: Shot, at_s: f64, eye: Vec3, look: Vec3) { s.stand(at_s, eye); s.look(at_s, look) }
+/// Only the position. The aim keeps its own time.
+pub fn Shot.stand(mut s: Shot, at_s: f64, eye: Vec3) { s.eyes.push(Key { at_s, value: eye }) }
+/// Only the aim.
+pub fn Shot.look(mut s: Shot, at_s: f64, point: Vec3) { s.looks.push(Key { at_s, value: point }) }
+/// Stay on the last mark until this moment, looking at whatever the head is on by then. Needed only when
+/// another mark follows. Whips and pans may be written before or after it.
+pub fn Shot.hold(mut s: Shot, until_s: f64) {
+    if s.eyes.len() > 0 { s.stand(until_s, s.eyes[s.eyes.len() - 1].value) }
+    if s.rolls.len() > 0 { s.rolls.push(Key { at_s: until_s, value: s.rolls[s.rolls.len() - 1].value }) }
+    s.holds.push(until_s)
+}
+
+/// Hand the camera over to another support in the middle of the take, without a cut. The path and the aim run
+/// on; only what carries them changes, within half a second. Write a mark where it happens, and write passes
+/// in time order. Shake, breath and the rest go along; weight and manner stay behind with the old one.
+pub fn Shot.pass(mut s: Shot, at_s: f64, support: Support) {
+    let o = s.operator
+    s.pass_to(Pass { at_s, support, operator: Operator { shake: o.shake, breath: o.breath, steps: o.steps, response: o.response, tremor: o.tremor, step_m: o.step_m, seed: o.seed } })
+}
+/// The same with an operator of its own, or a slower hand-over.
+pub fn Shot.pass_to(mut s: Shot, move pass: Pass) { s.passes.push(pass) }
+
+/// What carries the camera at a moment. During a hand-over, whoever has more of it.
+priv fn holder(s: Shot, t: f64) -> Support {
+    let out = s.support
+    for p in s.passes { if t >= p.at_s { out = p.support } }
+    out
+}
+
+/// Seconds the camera takes to stop when a follow ends in the middle of a take.
+priv const ROLL_OUT_S: f64 = 1.4
+
+/// The shot with every hold's aim filled in, now that all its turns are known. A follow that ends before the
+/// take does, with nowhere to go next, rolls to a stop.
+priv fn settled(s: Shot, to_s: f64) -> Shot {
+    let out = s.clone()
+    let n = s.eyes.len()
+    for f in s.follows {
+        if n < 2 { break }
+        let last = s.eyes[n - 1]
+        if (f.to_s - last.at_s).abs() > 1.0e-6 || last.at_s > to_s - 0.01 { continue }
+        let step = last.value.sub(s.eyes[n - 2].value).scale(ROLL_OUT_S / (last.at_s - s.eyes[n - 2].at_s))
+        if step.length() > 0.02 { out.eyes.push(Key { at_s: last.at_s + ROLL_OUT_S, value: last.value.add(step.scale(0.5)) }) }
+    }
+    out.holds = []
+    for until in s.holds {
+        let aim: Option<Key> = .None
+        let place: u64 = 0
+        for k in out.looks { if k.at_s <= until { aim = .Some(k); place += 1 } }
+        let turning = false
+        for w in s.whips {
+            if w.from_s >= until { continue }
+            if until < whip_end(w) { turning = true }
+            if aim is .Some(k) { if k.at_s > w.from_s { continue } }
+            aim = .Some(Key { at_s: w.from_s, value: w.point })
+        }
+        let .Some(k) = aim else { continue }
+        // A turn still going on ends where it ends. A look at this very moment says it already.
+        if turning || (place > 0 && until - out.looks[place - 1].at_s < 0.001) { continue }
+        let looks: Vec<Key> = [out.looks[i] for i in 0..place]
+        looks.push(Key { at_s: until, value: k.value })
+        for i in place..out.looks.len() { looks.push(out.looks[i]) }
+        out.looks = move looks
+    }
+    out
+}
+
+/// Go with somebody who moves: `at` gives their place at any time, and the camera keeps `offset` from it, in
+/// scene axes. Give the height you want to look at in `at` itself. A sudden start or stop is softened over
+/// about half a second. `at` is never asked outside the span, so a cut there does not matter. On a `.Vehicle`,
+/// which is bolted on, it is hardly softened at all.
+pub fn Shot.follow(mut s: Shot, from_s: f64, to_s: f64, offset: Vec3, at: f64 -> Vec3) { s.go_with(from_s, to_s, offset, false, at) }
+/// The same, but the camera comes round when they turn. `offset` is seen from the one walking: `x` to their
+/// right, `y` up, `z` behind them. It takes up a turn about a second late, as people do, and a turn right
+/// back brings it right round them. If it should stay put instead, use `follow`.
+pub fn Shot.trail(mut s: Shot, from_s: f64, to_s: f64, offset: Vec3, at: f64 -> Vec3) { s.go_with(from_s, to_s, offset, true, at) }
+
+priv fn Shot.go_with(mut s: Shot, from_s: f64, to_s: f64, offset: Vec3, turning: bool, at: f64 -> Vec3) {
+    let bolted = holder(s, from_s) is .Vehicle
+    let reach: f64 = if bolted { 0.12 } else { 0.7 }
+    let step: f64 = if bolted { 0.1 } else { 0.5 }
+    // Marks beyond either end only serve to find the way they are walking.
+    let extra: u64 = if turning { 6 } else { 0 }
+    let n = std.f64.round(std.f64.clamp((to_s - from_s) / step, 1.0, 9000.0)).to_u64()
+    let gap = (to_s - from_s) / n.to_f64()
+    let places: Vec<Vec3> = []
+    for i in 0..=(n + 2 * extra) {
+        let t = from_s + gap * (i.to_f64() - extra.to_f64())
+        // A tent over the moments around it: steady walking comes through exactly.
+        let sum = Vec3 {}
+        let weight: f64 = 0.0
+        for j in 0..13 {
+            let u = (j.to_f64() - 6.0) / 7.0
+            let w = 1.0 - u.abs()
+            sum = sum.add(within(from_s, to_s, t + u * reach, bolted, at).scale(w))
+            weight += w
+        }
+        places.push(sum.scale(1.0 / weight))
+    }
+    let ways = if turning && gap > 0.0 { ways_of(places, gap, if bolted { 0.0 } else { REACTION_S }, if bolted { 0.1 } else { 1.2 }) } else { Vec.filled(places.len(), 0.0) }
+    for i in 0..=n {
+        let p = places[i + extra]
+        let pan = ways[i + extra]
+        // Whoever trails is half a second behind, still going the old way when the other has turned: past the
+        // corner first, then closing up. On a straight walk that comes to the same place.
+        let behind = if turning && !bolted { places[i + extra - 1] } else { p }
+        let from = behind.add(heading(pan, 0.0).scale(p.sub(behind).length()))
+        let eye = from.add(heading(pan + 90.0, 0.0).scale(offset.x)).add(heading(pan, 0.0).scale(-offset.z)).add(v3(0.0, offset.y, 0.0))
+        s.mark(from_s + gap * i.to_f64(), eye, p)
+    }
+    s.follows.push(Stretch { from_s, to_s })
+}
+
+/// Beyond either end they keep going as they were there, a car `bending` on round its curve: what they do
+/// after a cut is another shot.
+priv fn within(from_s: f64, to_s: f64, t: f64, bending: bool, at: f64 -> Vec3) -> Vec3 {
+    let h = std.f64.min(0.05, 0.5 * (to_s - from_s))
+    if !(h > 0.0) || (t >= from_s && t < to_s - 1.0e-9) { return at(t) }
+    // A hair inside, so a cut that falls exactly on the end does not count.
+    let end = if t < from_s { from_s + 0.02 * h } else { to_s - 0.02 * h }
+    let step = if t < from_s { 0.49 * h } else { -0.49 * h }
+    let p = at(end)
+    let q = at(end + step)
+    let r = at(end + 2.0 * step)
+    // The line, or the parabola, through three places just inside.
+    let x = (t - end) / step
+    if bending { p.scale(0.5 * (x - 1.0) * (x - 2.0)).sub(q.scale(x * (x - 2.0))).add(r.scale(0.5 * x * (x - 1.0))) } else { p.add(r.sub(p).scale(0.5 * x)) }
+}
+
+/// Seconds before somebody walking behind takes up a turn.
+priv const REACTION_S: f64 = 0.9
+
+/// Which way to be behind somebody at each place, in degrees of pan. Standing still keeps the last way. A
+/// turn is taken up late and spread over about two and a half seconds, as the one behind swings wide.
+priv fn ways_of(places: [Vec3], gap: f64, late_s: f64, spread_s: f64) -> Vec<f64> {
+    let n = places.len()
+    let raw: Vec<f64> = Vec.filled(n, 0.0)
+    let known = false
+    let last: f64 = 0.0
+    for i in 0..n {
+        let a = if i == 0 { 0 } else { i - 1 }
+        let b = std.num.min<u64>(i + 1, n - 1)
+        let d = places[b].sub(places[a])
+        // Creeping along counts as walking. Turning right round takes a clear step.
+        let round_about = known && (unwrap(pan_of(d), last) - last).abs() > 90.0
+        if std.f64.hypot(d.x, d.z) > (if round_about { 0.6 } else { 0.12 }) * gap * (b - a).to_f64() {
+            last = if known { unwrap(pan_of(d), last) } else { pan_of(d) }
+            // Before the first step they already face the way they will go.
+            if !known { for j in 0..i { raw[j] = last } }
+            known = true
+        }
+        raw[i] = last
+    }
+    let wide = std.f64.round(spread_s / gap).to_u64() + 1
+    let late = std.f64.round(late_s / gap).to_u64()
+    let out: Vec<f64> = []
+    for i in 0..n {
+        let sum: f64 = 0.0
+        let weight: f64 = 0.0
+        for j in 0..=(2 * wide) {
+            let k = std.num.min<u64>(n - 1, if i + j > wide + late { i + j - wide - late } else { 0 })
+            let w = 1.0 - (j.to_f64() - wide.to_f64()).abs() / (wide + 1).to_f64()
+            sum += w * raw[k]
+            weight += w
+        }
+        out.push(sum / weight)
+    }
+    out
+}
+
+/// Whether this moment belongs to somebody else's walk rather than to marks.
+priv fn followed(s: Shot, t: f64) -> bool {
+    for f in s.follows { if t > f.from_s - 0.01 && t < f.to_s + 0.01 { return true } }
+    false
+}
+
+/// Bank the camera: positive drops the right edge.
+pub fn Shot.roll(mut s: Shot, at_s: f64, degrees: f64) { s.rolls.push(Key { at_s, value: v3(degrees, 0.0, 0.0) }) }
+/// Snap the head round to `point`, catching it at `to_s`. The tilt settles a little after the pan.
+pub fn Shot.whip(mut s: Shot, from_s: f64, to_s: f64, point: Vec3, landing: Landing) {
+    s.whips.push(Whip { from_s, to_s, point, landing })
+}
+/// Turn from one thing to another at an ordinary pace. `look` follows something that moves; this goes
+/// from what the head is on to `point`, and focus goes with it.
+pub fn Shot.pan(mut s: Shot, from_s: f64, to_s: f64, point: Vec3) {
+    s.whips.push(Whip { from_s, to_s, point, landing: Landing { settle_s: 0.0, overshoot_deg: 0.0 }, slow: true })
+}
+/// Pull focus to `point`. Until the first pull, focus stays on what the camera looks at. A whip or a pan
+/// takes focus along to its own point.
+pub fn Shot.pull(mut s: Shot, from_s: f64, to_s: f64, point: Vec3) { s.pulls.push(Pull { from_s, to_s, point: .Some(point) }) }
+/// Give focus back to whatever the camera looks at.
+pub fn Shot.focus_on_aim(mut s: Shot, from_s: f64, to_s: f64) { s.pulls.push(Pull { from_s, to_s, point: .None }) }
+/// Change focal length.
+pub fn Shot.zoom(mut s: Shot, from_s: f64, to_s: f64, mm: f64) { s.zooms.push(Zoom { from_s, to_s, mm }) }
+
+priv fn refuse(detail: str) -> Error { Error { detail: detail.clone() } }
+priv fn sec(t: f64) -> str { "${fixed(t, 2)} s" }
+
+priv fn check_keys(keys: [Key], what: str) fails { Error } {
+    for i in 0..keys.len() {
+        if !std.f64.is_finite(keys[i].at_s) || !keys[i].value.is_finite() { fail refuse("$what ${i + 1} is not a finite number.") }
+        if keys[i].at_s.abs() > 86400.0 || keys[i].value.length() > 1.0e6 { fail refuse("$what ${i + 1} is out of range. Use seconds and metres.") }
+        if i > 0 && keys[i].at_s - keys[i - 1].at_s < 0.001 {
+            fail refuse("$what ${i + 1} is at ${fixed(keys[i].at_s, 3)} s, not after the one before it at ${fixed(keys[i - 1].at_s, 3)} s. Write marks in time order. A hold counts as a mark at the time it ends.")
+        }
+    }
+}
+
+priv fn check_spans(spans: [(f64, f64)], what: str) fails { Error } {
+    for i in 0..spans.len() {
+        let (a, b) = spans[i]
+        if !std.f64.is_finite(a) || !std.f64.is_finite(b) || a.abs() > 86400.0 || b.abs() > 86400.0 { fail refuse("$what ${i + 1} needs finite times.") }
+        if b - a < 0.04 - 1.0e-6 { fail refuse("$what ${i + 1} runs from ${sec(a)} to ${sec(b)}. Give it at least 0.04 s.") }
+        if i > 0 && a < spans[i - 1].1 - 1.0e-6 { fail refuse("$what ${i + 1} starts at ${sec(a)}, before the one before it ends. Start it at ${sec(spans[i - 1].1)} or later.") }
+    }
+}
+
+priv fn moves(keys: [Key]) -> bool {
+    for k in keys { if k.value.sub(keys[0].value).length() > 1.0e-6 { return true } }
+    false
+}
+
+/// Everything that can be refused before any motion is worked out.
+priv fn validate(s: Shot, from_s: f64, to_s: f64) fails { Error } {
+    if !std.f64.is_finite(from_s) || !std.f64.is_finite(to_s) || from_s.abs() > 86400.0 || to_s.abs() > 86400.0 { fail refuse("Give the take finite start and end times.") }
+    if to_s - from_s < 0.1 { fail refuse("The take runs from ${sec(from_s)} to ${sec(to_s)}. Give it at least 0.1 s.") }
+    if to_s - from_s > 900.0 { fail refuse("The take is longer than 15 minutes. Split it at the cuts.") }
+    if s.eyes.len() == 0 { fail refuse("The shot has no position. Start with shot.mark(0.0, eye, look).") }
+    if s.looks.len() == 0 { fail refuse("The shot has nothing to look at. Start with shot.mark(0.0, eye, look).") }
+    check_keys(s.eyes, "Position")?
+    check_keys(s.looks, "Aim")?
+    check_keys(s.rolls, "Roll")?
+    if s.eyes[0].at_s < from_s - 60.0 || s.looks[0].at_s < from_s - 60.0 { fail refuse("The first mark is more than a minute before the take. Start the take within a minute of it, and check that times are in seconds.") }
+    check_spans([(w.from_s, w.to_s + std.f64.max(0.0, w.landing.settle_s)) for w in s.whips], "Whip or pan")?
+    check_spans([(p.from_s, p.to_s) for p in s.pulls], "Focus pull")?
+    check_spans([(z.from_s, z.to_s) for z in s.zooms], "Zoom")?
+    for i in 0..s.whips.len() {
+        let w = s.whips[i]
+        let what = if w.slow { "Pan" } else { "Whip" }
+        if !w.point.is_finite() { fail refuse("$what ${i + 1} needs a finite point.") }
+        if w.to_s - w.from_s < 0.20 - 1.0e-6 { fail refuse("$what ${i + 1} lasts ${sec(w.to_s - w.from_s)}. A head needs at least 0.20 s.") }
+        if !(w.landing.settle_s >= 0.0 && w.landing.settle_s <= 10.0) || !(w.landing.overshoot_deg >= 0.0 && w.landing.overshoot_deg <= 10.0) {
+            fail refuse("Whip ${i + 1}: settle for 0 to 10 s and overshoot by 0 to 10 degrees.")
+        }
+        if w.landing.overshoot_deg > 0.0 && w.landing.settle_s < 0.15 { fail refuse("Whip ${i + 1} overshoots, so it needs at least 0.15 s to settle.") }
+        if s.looks[0].at_s > w.from_s { fail refuse("$what ${i + 1} starts at ${sec(w.from_s)}, before the camera has anything to look at. Add shot.look before then.") }
+        let end = whip_end(w)
+        for k in s.looks {
+            if (k.at_s - end).abs() < 0.001 && k.value.sub(w.point).length() > 1.0e-6 {
+                fail refuse("The aim at ${sec(k.at_s)} is the moment ${what.clone()} ${i + 1} lands on another point. Go to that point instead, or give the aim a later time.")
+            }
+            if k.at_s > w.from_s && k.at_s < end - 0.001 {
+                if followed(s, k.at_s) { fail refuse("$what ${i + 1} starts at ${sec(w.from_s)}, while the camera still follows somebody. End the follow at ${sec(w.from_s)}, or start the turn after it.") }
+                let later = if k.value.sub(w.point).length() > 1.0e-6 { "Give it a time after ${fixed(end + 0.005, 2)} s, with a second or so for the way there" }
+                    else { "Move it to ${fixed(end + 0.005, 2)} s or later" }
+                fail refuse("The aim at ${sec(k.at_s)} falls inside the turn from ${sec(w.from_s)} to ${sec(end)}. $later. A hold counts as an aim at the time it ends.")
+            }
+        }
+    }
+    for i in 0..s.pulls.len() { if !(s.pulls[i].point ?? Vec3 {}).is_finite() { fail refuse("Focus pull ${i + 1} needs a finite point.") } }
+    for i in 0..s.zooms.len() { if !(s.zooms[i].mm >= 4.0 && s.zooms[i].mm <= 2000.0) { fail refuse("Zoom ${i + 1}: use a focal length from 4 to 2000 mm.") } }
+    if !(s.mm >= 4.0 && s.mm <= 2000.0) { fail refuse("Use a focal length from 4 to 2000 mm.") }
+    if !(s.gate_mm >= 1.0 && s.gate_mm <= 200.0) { fail refuse("Use a film width from 1 to 200 mm. Full frame is 36.") }
+    if !(s.stop >= 0.0 && s.stop <= 128.0) { fail refuse("Use an f-number from 0 (all sharp) to 128.") }
+    if !(s.ease >= 0.05 && s.ease <= 0.5) { fail refuse("ease is the share of the move spent building, 0.05 to 0.5.") }
+    if !((s.head_late_s ?? 0.0) >= 0.0 && (s.head_late_s ?? 0.0) <= 1.0) { fail refuse("head_late_s runs from 0 to 1 s.") }
+    check_operator(s.support, s.operator)?
+    for i in 0..s.passes.len() {
+        let p = s.passes[i]
+        if !std.f64.is_finite(p.at_s) || !(p.over_s >= 0.1 && p.over_s <= 5.0) { fail refuse("Pass ${i + 1} needs a finite time and 0.1 to 5 s to change hands.") }
+        if p.at_s - 0.5 * p.over_s < from_s || p.at_s + 0.5 * p.over_s > to_s { fail refuse("Pass ${i + 1} at ${sec(p.at_s)} is not inside the take, ${sec(from_s)} to ${sec(to_s)}. Start the shot on that support, or move the pass.") }
+        if i > 0 && p.at_s - 0.5 * p.over_s < s.passes[i - 1].at_s + 0.5 * s.passes[i - 1].over_s { fail refuse("Pass ${i + 1} at ${sec(p.at_s)} begins before the one at ${sec(s.passes[i - 1].at_s)} is over.") }
+        check_operator(p.support, p.operator)?
+    }
+    if s.passes.len() > 0 && s.arm.is_some() { fail refuse("An arm swings the whole shot about one pivot, so it cannot change hands. Take the arm away and give the crane three or more marks along its arc.") }
+    let still = s.support is .Lock | .Head
+    if s.passes.len() == 0 {
+        if still && moves(s.eyes) { fail refuse("A ${s.support.name()} never leaves its mark, but the positions differ. Use .Dolly, .Shoulder or another support that travels.") }
+        if s.support is .Lock && (moves(s.looks) || s.whips.len() > 0 || moves(s.rolls)) { fail refuse("A lock never turns, but the aim changes. Use .Head.") }
+    }
+    if s.arm is .Some(pivot) {
+        if still { fail refuse("A ${s.support.name()} cannot move round a pivot. Take the arm away or use a support that travels.") }
+        if !pivot.is_finite() { fail refuse("The arm needs a finite pivot.") }
+        let first = s.eyes[0].value.sub(pivot).length()
+        for k in s.eyes {
+            let reach = k.value.sub(pivot).length()
+            if reach < 0.3 { fail refuse("The mark at ${sec(k.at_s)} is ${fixed(reach, 2)} m from the arm's pivot. Give it at least 0.3 m.") }
+            if s.support is .Jib && (reach - first).abs() > 0.02 {
+                fail refuse("A jib's arm keeps its length, but the mark at ${sec(k.at_s)} needs ${fixed(reach, 2)} m instead of ${fixed(first, 2)} m. Move the mark or use .Crane.")
+            }
+        }
+    }
+}
+
+priv fn check_operator(support: Support, o: Operator) fails { Error } {
+    for g in [o.shake, o.breath, o.steps, o.response, o.tremor] {
+        if !(g >= 0.0 && g <= 4.0) { fail refuse("Operator layers run from 0 to 4.") }
+    }
+    if o.manner is .Rough && !(support is .Shoulder | .Hip) { fail refuse("Only a .Shoulder or .Hip can be .Rough. Leave manner alone or change the support.") }
+    if !(o.step_m >= 0.35 && o.step_m <= 1.2) { fail refuse("step_m is one stride, 0.35 to 1.2 m.") }
+    if o.kg is .Some(kg) {
+        let least = usual_kg(support) / reach_of(support)
+        let most = usual_kg(support) * reach_of(support)
+        if !(kg >= least - 0.01 && kg <= most + 0.01) { fail refuse("${fixed(kg, 1)} kg on a ${support.name()}: use ${fixed(least, 1)} to ${fixed(most, 0)} kg, or another support.") }
+    }
+}

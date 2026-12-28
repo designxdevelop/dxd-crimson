@@ -1,0 +1,307 @@
+/// Moments that stay inside every limit and still look wrong: a kink, a stop nobody asked for, a pan
+/// that takes back what it did. An agent cannot see these in the numbers, so BloodGrip points at them.
+/// They are places to look, never faults.
+namespace bloodgrip
+
+/// Motion at the rate it will be shown.
+priv struct Shown { pub first_s: f64, pub rate: f64, pub eyes: Vec<Vec3>, pub travel: Vec<Vec3>, pub turn: Vec<Vec3>, pub turned: Vec<Quat> }
+
+priv fn shown(t: Trace) -> Shown {
+    let k = t.per_frame
+    let frames = (t.eyes.len() - 1) / k
+    let rate = t.rate / k.to_f64()
+    let eyes: Vec<Vec3> = [t.eyes[i * k] for i in 0..=frames]
+    let turned: Vec<Quat> = [t.turned[i * k] for i in 0..=frames]
+    let travel: Vec<Vec3> = []
+    let turn: Vec<Vec3> = []
+    for i in 0..frames {
+        travel.push(eyes[i + 1].sub(eyes[i]).scale(rate))
+        let sum = Vec3 {}
+        for j in 0..k { sum = sum.add(t.turn[i * k + j]) }
+        turn.push(sum.scale(1.0 / k.to_f64()))
+    }
+    Shown { first_s: t.first_s, rate, eyes: move eyes, travel: move travel, turn: move turn, turned: move turned }
+}
+priv fn Shown.time(s: Shown, i: f64) -> f64 { s.first_s + i / s.rate }
+
+priv fn most(x: [Vec3]) -> f64 {
+    let m: f64 = 0.0
+    for v in x { m = std.f64.max(m, v.length()) }
+    m
+}
+
+/// Everything worth a look. A declared whip and the time it takes to settle have limits of their own,
+/// so what a good whip does is not reported there.
+priv fn looks(t: Trace, whips: [Stretch], settled: [Stretch]) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    if (t.eyes.len() - 1) / t.per_frame < 4 { return out }
+    let s = shown(t)
+    let far: f64 = 0.0
+    for p in s.eyes { far = std.f64.max(far, std.f64.max(p.x.abs(), std.f64.max(p.y.abs(), p.z.abs()))) }
+    changes(s, false, 8.0 * 1.1920929e-7 * far * s.rate, mut out)
+    changes(s, true, 0.0002 * s.rate, mut out)
+    lines(s, mut out)
+    for head in [false, true] {
+        dips(s, head, 0.27, 0.15, mut out)
+        // Softer eases rest for longer and need a wider look.
+        let wide: Vec<Finding> = []
+        dips(s, head, 0.70, 0.50, mut wide)
+        for f in move wide {
+            let known = false
+            for g in out { if g.rule == f.rule && (g.at_s - f.at_s).abs() < 0.3 { known = true } }
+            if !known { out.push(move f) }
+        }
+    }
+    counterpans(s, mut out)
+    ends(s, mut out)
+    pops(t, t.lens, 0.02, "lens.jump", "The lens changes from one frame to the next. Zoom over time, or cut.", mut out)
+    pops(t, t.focus, 0.03, "focus.jump", "Focus jumps from one frame to the next. Pull it over time.", mut out)
+    let kept: Vec<Finding> = []
+    for f in move out {
+        let meant = false
+        if f.rule.starts_with("turn.") {
+            let room = if f.rule == "turn.dip" { 0.7 } else { 0.06 }
+            for w in whips { if f.at_s > w.from_s - room && f.at_s < w.to_s + room { meant = true } }
+            for w in settled { if f.at_s > w.from_s - room && f.at_s < w.to_s + room { meant = true } }
+        }
+        if !meant { kept.push(move f) }
+    }
+    kept
+}
+
+priv struct Candidate { pub first_order: bool, pub score: f64, pub finding: Finding }
+
+/// Compares the rates on either side of each moment with the trend around it, so a kink stands out
+/// and a steady tremor or a constant curve does not.
+priv fn changes(s: Shown, head: bool, noise: f64, mut out: Vec<Finding>) {
+    let v = if head { s.turn.view_of() } else { s.travel.view_of() }
+    let found: Vec<Candidate> = []
+    let widest = std.num.max<u64>(1, std.f64.round(0.085 * s.rate).to_u64())
+    for order in 1..=2 {
+        let x: Vec<Vec3> = if order == 1 { [q for q in v] } else { rates(v, 1, s.rate) }
+        let base: f64 = if order == 1 { if head { 0.65 } else { 0.035 } } else if head { 70.0 } else { 2.5 }
+        let floor = std.f64.max(base, noise * (if order == 2 { 2.0 * s.rate } else { 1.0 }))
+        let fraction: f64 = if order == 1 { 0.07 } else { 0.32 }
+        let contrast: f64 = if order == 1 { 1.65 } else { 2.4 }
+        for width in 1..=widest {
+            if x.len() < width + 3 { break }
+            for i in 1..(x.len() - width - 1) {
+                let j = i + width
+                let w = width.to_f64()
+                let a = x[i]
+                let b = x[j]
+                let before = a.sub(x[i - 1])
+                let after = x[j + 1].sub(b)
+                let actual = b.sub(a).length()
+                let odd = b.sub(a).sub(before.add(after).scale(0.5 * w)).length()
+                let near = 0.5 * w * (before.length() + after.length())
+                let threshold = std.f64.max(floor, std.f64.max(fraction * std.f64.max(a.length(), b.length()), contrast * near))
+                if !(odd > threshold && actual > 0.62 * odd) { continue }
+                // A tremor looks like a join at every turn. Compare with a longer stretch either side.
+                if order == 1 && actual < (if head { 3.0 } else { 0.075 }) {
+                    let reach = std.num.max<u64>(3, std.f64.round(0.16 * s.rate).to_u64())
+                    let steps: Vec<f64> = []
+                    for k in (if i > reach { i - reach } else { 0 })..i { steps.push(x[k + 1].sub(x[k]).length()) }
+                    for k in j..std.num.min<u64>(j + reach, x.len() - 1) { steps.push(x[k + 1].sub(x[k]).length()) }
+                    if middle(mut steps) * w > 0.21 * actual { continue }
+                }
+                let from = s.time((i + 1).to_f64())
+                let to = s.time((j + order - 1).to_f64())
+                let rule = "${if head { "turn" } else { "travel" }}.${if order == 1 { "kink" } else { "lurch" }}"
+                let unit = "${if head { "°" } else { "m" }}${if order == 1 { "/s" } else { "/s²" }}"
+                let note = if order == 1 {
+                    if head { "The ${axis_of(s, i, a, b)} changes speed abruptly here." }
+                    else { "The travel changes speed or direction abruptly here." }
+                } else if head { "The head's push changes abruptly here. Two eases may be meeting." }
+                else { "The push on the camera changes abruptly here. Two eases may be meeting." }
+                found.push(Candidate {
+                    first_order: order == 1, score: odd / (threshold * std.f64.pow(w, 0.6))
+                    finding: Finding { level: .Look, rule, unit, note, at_s: 0.5 * (from + to), from_s: from, to_s: to, value: actual }
+                })
+            }
+        }
+    }
+    found.sort_by { a, b =>
+        if a.first_order != b.first_order { if a.first_order { Ordering.Less } else { Ordering.Greater } }
+        else { by(b.score, a.score) }
+    }
+    let kept: Vec<f64> = []
+    for c in move found {
+        let near = false
+        for k in kept { if (k - c.finding.at_s).abs() < 0.14 { near = true } }
+        if near { continue }
+        let made = c
+        kept.push(made.finding.at_s)
+        out.push(move made.finding)
+    }
+}
+
+/// Middle value.
+priv fn middle(mut x: Vec<f64>) -> f64 {
+    if x.len() == 0 { return 0.0 }
+    x.sort_by { a, b => by(a, b) }
+    let h = x.len() / 2
+    if x.len() % 2 == 1 { x[h] } else { 0.5 * (x[h - 1] + x[h]) }
+}
+
+/// Which of the camera's own axes the change is mostly about.
+priv fn axis_of(s: Shown, i: u64, a: Vec3, b: Vec3) -> str {
+    let q = s.turned[std.num.min<u64>(i + 1, s.turned.len() - 1)]
+    let d = b.sub(a)
+    let tilt = d.dot(rotate(q, v3(1.0, 0.0, 0.0))).abs()
+    let pan = d.dot(rotate(q, v3(0.0, 1.0, 0.0))).abs()
+    let roll = d.dot(rotate(q, v3(0.0, 0.0, 1.0))).abs()
+    if pan >= tilt && pan >= roll { "pan" } else if tilt >= roll { "tilt" } else { "roll" }
+}
+
+/// A value that leaps in one frame while the frames either side hardly change.
+priv fn pops(t: Trace, x: [f64], least: f64, rule: str, note: str, mut out: Vec<Finding>) {
+    let k = t.per_frame
+    let n = (x.len() - 1) / k
+    let step: Vec<f64> = [(x[(i + 1) * k] - x[i * k]).abs() for i in 0..n]
+    for i in 0..n {
+        let before = if i > 0 { step[i - 1] } else { 0.0 }
+        let after = if i + 1 < n { step[i + 1] } else { 0.0 }
+        if step[i] < least || step[i] < 4.0 * std.f64.max(before, after) { continue }
+        out.push(Finding {
+            level: .Look, rule: rule.clone(), note: note.clone(), at_s: when(t, ((i + 1) * k).to_f64())
+            from_s: when(t, (i * k).to_f64()), to_s: when(t, ((i + 1) * k).to_f64()), value: step[i]
+        })
+    }
+}
+
+/// A curve that turns into a long, ruler-straight run.
+priv fn lines(s: Shown, mut out: Vec<Finding>) {
+    let span = std.num.max<u64>(2, std.f64.round(0.125 * s.rate).to_u64())
+    let long = std.f64.round(1.5 * s.rate).to_u64()
+    if s.eyes.len() < long + span { return }
+    let chords: Vec<Vec3> = [s.eyes[i + span].sub(s.eyes[i]) for i in 0..(s.eyes.len() - span)]
+    let speed: Vec<f64> = [c.length() * s.rate / span.to_f64() for c in chords]
+    let i: u64 = 0
+    let n = chords.len() - 1
+    while i < n {
+        if !straight(chords, speed, i, s.rate) { i += 1; continue }
+        let lo = i
+        while i < n && straight(chords, speed, i, s.rate) { i += 1 }
+        let stop = i + span
+        if (stop - lo).to_f64() < 1.75 * s.rate || lo < span { continue }
+        let ab = s.eyes[stop].sub(s.eyes[lo])
+        let distance = ab.length()
+        if distance < 0.9 { continue }
+        let prior = if lo > long { lo - long } else { 0 }
+        let slow = false
+        let bent: f64 = 0.0
+        for k in prior..lo {
+            if speed[k] < 0.12 { slow = true }
+            bent = std.f64.max(bent, chords[k].angle_to(ab))
+        }
+        if slow || bent < 7.0 { continue }
+        let off: f64 = 0.0
+        for k in lo..=stop { off = std.f64.max(off, s.eyes[k].sub(s.eyes[lo]).cross(ab.scale(1.0 / distance)).length()) }
+        if off > std.f64.max(0.002, 0.0008 * distance) { continue }
+        out.push(Finding {
+            level: .Look, rule: "path.straight", at_s: s.time(lo.to_f64()), from_s: s.time(lo.to_f64()), to_s: s.time(stop.to_f64()), value: distance, unit: "m"
+            note: "A curve gives way to a perfectly straight run. That can feel mechanical."
+        })
+    }
+}
+priv fn straight(chords: [Vec3], speed: [f64], i: u64, rate: f64) -> bool {
+    chords[i].angle_to(chords[i + 1]) * rate < 0.45 && std.f64.min(speed[i], speed[i + 1]) > 0.12
+}
+
+/// Two separate eases meeting: the camera nearly stops at a mark it was meant to pass.
+priv fn dips(s: Shown, head: bool, reach_s: f64, still_s: f64, mut out: Vec<Finding>) {
+    let v = if head { s.turn.view_of() } else { s.travel.view_of() }
+    let reach = std.num.max<u64>(2, std.f64.round(reach_s * s.rate).to_u64())
+    let speed: Vec<f64> = [q.length() for q in v]
+    let last: f64 = -1.0e9
+    if speed.len() < 2 * reach + 1 { return }
+    for i in reach..(speed.len() - reach) {
+        if !(speed[i] < speed[i - 1] && speed[i] <= speed[i + 1]) { continue }
+        let a = v[i - reach]
+        let b = v[i + reach]
+        let slower = std.f64.min(a.length(), b.length())
+        if slower < (if head { 4.0 } else { 0.22 }) || speed[i] > 0.13 * slower || a.angle_to(b) > 40.0 { continue }
+        let still: u64 = 0
+        for k in (i - reach)..=(i + reach) { if speed[k] < 0.13 * slower { still += 1 } }
+        if still > std.num.max<u64>(2, std.f64.round(still_s * s.rate).to_u64()) { continue }
+        let from = s.time(i.to_f64())
+        if from - last < 0.2 { last = s.time((i + 1).to_f64()); continue }
+        last = s.time((i + 1).to_f64())
+        out.push(Finding {
+            level: .Look, rule: if head { "turn.dip" } else { "travel.dip" }, at_s: 0.5 * (from + last), from_s: from, to_s: last
+            value: speed[i], unit: if head { "°/s" } else { "m/s" }
+            note: "The move nearly stops here, then goes on the same way. Use one move through the mark, or hold on purpose."
+        })
+    }
+}
+
+/// A short pan back after a much larger swing, then stillness: it reads as a correction.
+priv fn counterpans(s: Shown, mut out: Vec<Finding>) {
+    let yaw: Vec<f64> = [-q.y for q in s.turn]
+    let n = yaw.len()
+    let prev: Option<u64> = .None
+    for i in 0..n {
+        if yaw[i].abs() <= 1.0e-6 { continue }
+        let before = prev
+        prev = .Some(i)
+        let .Some(p) = before else { continue }
+        if yaw[p] * yaw[i] >= 0.0 { continue }
+        if i - p - 1 > std.num.max<u64>(1, std.f64.round(0.08 * s.rate).to_u64()) { continue }
+        let way: f64 = if yaw[p] > 0.0 { 1.0 } else { -1.0 }
+        let reach = std.f64.round(1.35 * s.rate).to_u64()
+        let swing: f64 = 0.0
+        let fast: f64 = -1.0e9
+        for k in (if i > reach { i - reach } else { 0 })..i { swing += way * yaw[k] / s.rate; fast = std.f64.max(fast, way * yaw[k]) }
+        if fast < 12.0 || swing < 9.0 { continue }
+        let stop = std.num.min<u64>(n, i + std.f64.round(1.4 * s.rate).to_u64())
+        if stop - i < std.f64.round(0.4 * s.rate).to_u64() { continue }
+        let peak = i
+        for k in i..stop { if -way * yaw[k] > -way * yaw[peak] { peak = k } }
+        let back = -way * yaw[peak]
+        if back < std.f64.max(3.0, 0.11 * fast) { continue }
+        let steady = true
+        for k in i..=peak { if -way * yaw[k] < 0.0 { steady = false } }
+        if !steady { continue }
+        let end: Option<u64> = .None
+        for k in peak..stop { if (-way * yaw[k]).abs() < 0.1 * back { end = .Some(k); break } }
+        let .Some(e) = end else { continue }
+        let rest = std.num.min<u64>(n, e + std.f64.round(0.3 * s.rate).to_u64())
+        if rest - e < std.f64.round(0.22 * s.rate).to_u64() { continue }
+        let loudest: f64 = 0.0
+        for k in e..rest { loudest = std.f64.max(loudest, yaw[k].abs()) }
+        if loudest > std.f64.max(1.5, 0.15 * back) { continue }
+        let returned: f64 = 0.0
+        for k in i..e { returned -= way * yaw[k] / s.rate }
+        if !(returned > 1.0 && returned < 0.55 * swing) { continue }
+        out.push(Finding {
+            level: .Look, rule: "turn.takes_back", at_s: s.time(i.to_f64()), from_s: s.time(i.to_f64()), to_s: s.time(e.to_f64()), value: returned, unit: "°"
+            note: "The pan reverses briefly before it settles, like a correction."
+        })
+    }
+}
+
+/// The whole move, start and stop, inside the take: the mark of a machine.
+priv fn ends(s: Shown, mut out: Vec<Finding>) {
+    let n = s.travel.len()
+    if n < 6 { return }
+    let fast = most(s.travel)
+    let swing = most(s.turn)
+    if fast < 0.02 && swing < 0.5 { return }
+    let head = n
+    let tail = n
+    for i in 0..n {
+        if s.travel[i].length() > std.f64.max(0.1 * fast, 0.004) || s.turn[i].length() > std.f64.max(0.1 * swing, 0.1) {
+            if head == n { head = i }
+            tail = n - 1 - i
+        }
+    }
+    let a = head.to_f64() / s.rate
+    let b = tail.to_f64() / s.rate
+    if head == 0 || tail == 0 || a >= 1.0 || b >= 1.0 { return }
+    let last = s.time(n.to_f64())
+    out.push(Finding {
+        level: .Look, rule: "move.ends", at_s: s.first_s, from_s: s.first_s, to_s: last
+        note: "Still for ${fixed(a, 2)} s, moves, still for ${fixed(b, 2)} s. Start the move before the cut and leave during it, or hold for a second on purpose."
+    })
+}

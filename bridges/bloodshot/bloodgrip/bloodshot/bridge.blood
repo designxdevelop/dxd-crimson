@@ -1,0 +1,106 @@
+/// BloodGrip in Bloodshot: a take as a `Camera3D`, and any `Camera3D` as something BloodGrip can check.
+/// Both use Y up and look along -Z, so points carry straight over. BloodGrip counts in metres; if a scene
+/// uses another unit, say how many metres one unit is.
+namespace bloodgrip
+
+/// A point in a scene counted in metres.
+pub fn from_scene(p: bloodshot.V3) -> Vec3 { v3(p.x.to_f64(), p.y.to_f64(), p.z.to_f64()) }
+pub fn Vec3.to_scene(p: Vec3) -> bloodshot.V3 { bloodshot.v3(p.x.to_f32(), p.y.to_f32(), p.z.to_f32()) }
+
+/// The camera as filmed at `seconds`. `aspect` is `stage.canvas.w / stage.canvas.h`.
+pub fn Take.camera(t: Take, seconds: f32, aspect: f32) -> bloodshot.Camera3D { t.camera_in(seconds, aspect, 1.0) }
+
+/// The same for a scene whose unit is `unit_m` metres, such as 0.1 for a table top.
+pub fn Take.camera_in(t: Take, seconds: f32, aspect: f32, unit_m: f64) -> bloodshot.Camera3D {
+    t.through(t.at(seconds.to_f64()), aspect, unit_m)
+}
+
+/// The authored move with nobody holding it.
+pub fn Take.bare_camera(t: Take, seconds: f32, aspect: f32) -> bloodshot.Camera3D { t.bare_camera_in(seconds, aspect, 1.0) }
+/// The same for a scene whose unit is `unit_m` metres.
+pub fn Take.bare_camera_in(t: Take, seconds: f32, aspect: f32, unit_m: f64) -> bloodshot.Camera3D {
+    t.through(t.planned(seconds.to_f64()), aspect, unit_m)
+}
+
+/// The same with the blur of the set its lens comes from. Bloodshot draws ovals only when it traces on a Mac.
+priv fn Take.through(t: Take, v: Pose, aspect: f32, unit_m: f64) -> bloodshot.Camera3D {
+    let c = v.camera(t.gate_mm, t.stop, aspect, unit_m)
+    let .Some(set) = t.lenses else { return c }
+    bloodshot.Camera3D { blades: set.blades(), anamorphic_squeeze: set.squeeze().to_f32(), ..c }
+}
+
+/// The whips for the film's `Scene.whips`. Bloodshot's motion check then expects titles and other flat layers
+/// to move fast there.
+pub fn Take.scene_whips(t: Take) -> Vec<bloodshot.Span> {
+    [bloodshot.Span { start_ns: (std.f64.max(w.from_s, 0.0) * 1.0e9).to_u64(), end_ns: (std.f64.max(w.to_s, 0.0) * 1.0e9).to_u64() } for w in t.whips if w.to_s > 0.0]
+}
+
+pub fn Pose.camera(v: Pose, gate_mm: f64, stop: f64, aspect: f32, unit_m: f64) -> bloodshot.Camera3D {
+    let k = 1.0 / unit_m
+    let far = std.f64.max(v.focus_m, 0.01)
+    bloodshot.Camera3D {
+        eye: v.eye.scale(k).to_scene()
+        target: v.eye.add(v.forward().scale(far)).scale(k).to_scene()
+        fov_y_deg: (2.0 * std.f64.atan2(0.5 * gate_mm / aspect.to_f64(), v.mm) * 180.0 / PI).to_f32()
+        focus_distance: (far * k).to_f32()
+        lens_radius: if stop > 0.0 { (0.0005 * v.mm / stop * k).to_f32() } else { 0.0 }
+        blades: 9u32
+        roll_deg: v.roll_deg.to_f32()
+    }
+}
+
+/// The lens on 36 mm film with this height of view in a 16:9 picture.
+priv fn mm_of(fov_y_deg: f32) -> f64 { 10.125 / std.f64.tan(std.f64.clamp(fov_y_deg.to_f64(), 0.1, 179.0) * PI / 360.0) }
+
+/// Any Bloodshot camera, for `bloodgrip.inspect`:
+/// `bloodgrip.inspect("orbit", bloodgrip.Inspection { to_s: 4.0 }) { t => bloodgrip.pose_of(my_camera(t.to_f32()), 1.0) }?`
+pub fn pose_of(c: bloodshot.Camera3D, unit_m: f64) -> Pose {
+    let eye = from_scene(c.eye).scale(unit_m)
+    let d = from_scene(c.target).scale(unit_m).sub(eye)
+    Pose { eye, pan_deg: pan_of(d), tilt_deg: tilt_of(d), roll_deg: c.roll_deg.to_f64(), focus_m: c.focus_distance.to_f64() * unit_m, mm: mm_of(c.fov_y_deg) }
+}
+
+test "a take and the camera made from it agree on where it stands, looks and focuses" {
+    let s = Shot.on(.Shoulder)
+    s.mark(0.0, v3(2.0, 1.5, 6.0), v3(0.0, 1.2, 0.0))
+    s.mark(3.0, v3(-1.0, 1.7, 3.0), v3(0.4, 1.3, -1.0))
+    s.roll(0.0, 4.0)
+    let t = s.take(0.0, 3.0)?
+    for unit in [1.0f64, 0.1, 0.01] {
+        for i in 0..=6 {
+            let x = 0.5 * i.to_f32()
+            let a = t.at(x.to_f64())
+            let c = t.camera_in(x, 16.0 / 9.0, unit)
+            let b = pose_of(c, unit)
+            assert a.eye.sub(b.eye).length() < 1.0e-5 && a.forward().angle_to(b.forward()) < 0.001
+            assert (a.roll_deg - b.roll_deg).abs() < 1.0e-5 && (a.focus_m - b.focus_m).abs() < 1.0e-5
+        }
+    }
+    // A 35 mm lens on full frame at 16:9 sees 32.3 degrees up and down.
+    assert (t.camera(1.0, 16.0 / 9.0).fov_y_deg - 32.27).abs() < 0.05
+}
+
+test "a lens from a set brings its film and its blur, and no set changes nothing" {
+    let s = Shot.on(.Head)
+    s.mark(0.0, v3(0.0, 1.5, 5.0), v3(0.0, 1.5, 0.0))
+    let plain = s.take(0.0, 1.0)?.camera(0.5, 2.39)
+    assert plain.blades == 9u32 && plain.anamorphic_squeeze == 1.0
+    s.lens(.Scope, 50.0)
+    let wide = s.take(0.0, 1.0)?.camera(0.5, 2.39)
+    // 2x on a film 21.95 mm wide: the height of the 50 it says, the width of a 25.
+    assert wide.blades == 11u32 && wide.anamorphic_squeeze == 2.0 && (wide.fov_y_deg - 20.82).abs() < 0.05
+    assert (wide.lens_radius - 0.0005 * 50.0 / 4.0).abs() < 1.0e-6
+}
+
+test "pan right, tilt up and bank right mean the same to BloodGrip and to Bloodshot" {
+    let s = Shot.on(.Virtual)
+    s.mark(0.0, v3(0.0, 1.5, 0.0), v3(0.0, 1.5, -5.0))
+    s.roll(0.0, 12.0)
+    let level = s.take(0.0, 1.0)?.camera(0.5, 1.5)
+    let up = level.finder(1.5).up()
+    assert up.x > 0.2 && up.y > 0.97
+    let v = Pose { eye: v3(0.0, 1.5, 0.0), focus_m: 5.0 }
+    let moved = Pose { pan_deg: 10.0, tilt_deg: 5.0, ..v }.camera(36.0, 4.0, 1.5, 1.0)
+    let same = v.camera(36.0, 4.0, 1.5, 1.0).moved(bloodshot.CameraOffset { pan_deg: 10.0, tilt_deg: 5.0 })
+    assert moved.finder(1.5).forward.sub(same.finder(1.5).forward).length() < 0.001
+}

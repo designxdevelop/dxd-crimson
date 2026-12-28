@@ -1,0 +1,326 @@
+/// Somebody who carries a camera: a figure in a jacket and trousers that bend with it, a cap and shoes.
+/// `gait.blood` says how it moves. Drawn by `Gear`.
+namespace bloodgrip
+
+/// Thigh and shin, upper arm and forearm, and how high the ankle is above the ground.
+priv const THIGH: f64 = 0.44
+priv const SHIN: f64 = 0.43
+priv const UPPER: f64 = 0.29
+priv const FORE: f64 = 0.27
+priv const ANKLE: f64 = 0.085
+/// From the middle of the hips: the hip joints, the belt, the ribs, the shoulders and the foot of the neck.
+priv const HIP_OUT: f64 = 0.088
+priv const RIBS: f64 = 0.30
+priv const SHOULDER_OUT: f64 = 0.180
+priv const SHOULDER_UP: f64 = 0.44
+/// From the ankle to the ball of the foot, standing flat, and how high the ball is.
+priv const BALL_AHEAD: f64 = 0.125
+priv const BALL_UP: f64 = 0.020
+/// How many people one picture can show.
+priv const CREW: u64 = 6
+
+/// Clothes that follow the bones: how much each point belongs to each bone, as they hang at rest.
+priv struct Cloth { pub at: Vec<bloodshot.V3>, pub out: Vec<bloodshot.V3>, pub share: Vec<[f32; 7]>, pub worn: Vec<bloodshot.DynamicMesh3D> }
+
+priv struct Body {
+    pub head: bloodshot.MeshId, pub cap: bloodshot.MeshId, pub shoe: bloodshot.MeshId, pub toe: bloodshot.MeshId, pub hand: bloodshot.MeshId
+    pub jacket: Cloth, pub trousers: Cloth
+}
+
+/// A bone: where its joint is, and how it is turned from rest.
+@derive(Copy)
+priv struct Bone { pub rest: bloodshot.V3, pub now: bloodshot.Transform3D }
+
+/// The bones of one person at one moment: hips, belt, ribs, left upper arm and forearm, right ones; then hips, left thigh and shin, right ones.
+@derive(Copy)
+priv struct Bones { pub jacket: [Bone; 7], pub trousers: [Bone; 7] }
+
+/// The clothes as they are at both ends of the exposure.
+priv struct Worn { frames: Vec<Vec<bloodshot.PatchVertex>> }
+impl bloodshot.PatchSource for Worn { fn sample_vertex(s: Worn, i: u64, t_ns: u64) -> bloodshot.PatchVertex { s.frames[t_ns][i] } }
+
+priv fn moulded(ops: [bloodshot.SdfOp3D], lo: bloodshot.V3, hi: bloodshot.V3, cell: f32) -> bloodshot.Mesh3D fails { bloodshot.Error } {
+    bloodshot.sdf_mesh(ops, bloodshot.SdfGrid3D { min: lo, max: hi, nx: ((hi.x - lo.x) / cell).to_u32(), ny: ((hi.y - lo.y) / cell).to_u32(), nz: ((hi.z - lo.z) / cell).to_u32() })?
+}
+
+/// 0 below `a`, 1 above `b`, smooth between.
+priv fn rise(a: f64, b: f64, x: f64) -> f64 { let u = std.f64.clamp((x - a) / (b - a), 0.0, 1.0); u * u * (3.0 - 2.0 * u) }
+
+/// Which way the arms point at rest: down and out.
+priv fn rest_arm(side: f64) -> Vec3 { v3(0.7071 * side, -0.7071, 0.0) }
+
+pub fn Cloth.cut(mut g: bloodshot.Geometry3D, move m: bloodshot.Mesh3D, share: Vec3 -> [f32; 7]) -> Cloth fails { bloodshot.Error } {
+    let c = Cloth { at: [], out: [], share: [], worn: [] }
+    for i in 0..m.positions.len() { c.at.push(m.positions[i]); c.out.push(m.normals[i]); c.share.push(share(from_scene(m.positions[i]))) }
+    for _ in 0..CREW {
+        let copy = bloodshot.Mesh3D {}
+        copy.push_mesh(m, bloodshot.Transform3D {})
+        c.worn.push(g.add_dynamic_mesh(move copy, true)?)
+    }
+    c
+}
+
+/// How much a point of the jacket belongs to each of its bones.
+priv fn jacket_share(p: Vec3) -> [f32; 7] {
+    let out: [f64; 7] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let side: f64 = if p.x < 0.0 { -1.0 } else { 1.0 }
+    let d = p.sub(v3(SHOULDER_OUT * side, SHOULDER_UP, 0.0))
+    let along = d.dot(rest_arm(side))
+    let off = d.sub(rest_arm(side).scale(along)).length()
+    // Inside the armpit the ribs win, however near the arm is.
+    let arm = rise(-0.045, 0.085, along) * (1.0 - rise(0.075, 0.125, off)) * rise(0.105, 0.165, p.x.abs() + 0.10 * std.f64.max(0.0, 0.44 - p.y))
+    let fore = rise(UPPER - 0.055, UPPER + 0.055, along)
+    let k: u64 = if side < 0.0 { 3 } else { 5 }
+    out[k] = arm * (1.0 - fore)
+    out[k + 1] = arm * fore
+    // The back bends like a curve through hips, belt and ribs.
+    let up = rise(-0.06, 0.42, p.y)
+    out[0] = (1.0 - arm) * (1.0 - up) * (1.0 - up)
+    out[1] = (1.0 - arm) * 2.0 * up * (1.0 - up)
+    out[2] = (1.0 - arm) * up * up
+    evened(out)
+}
+
+/// The same for the trousers: hips, left thigh and shin, right thigh and shin.
+priv fn trousers_share(p: Vec3) -> [f32; 7] {
+    let out: [f64; 7] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let leg = rise(-0.02, 0.13, -p.y)
+    let right = rise(-0.022, 0.022, p.x)
+    let shin = rise(THIGH - 0.04, THIGH + 0.08, -p.y)
+    out[0] = 1.0 - leg
+    out[1] = leg * (1.0 - right) * (1.0 - shin)
+    out[2] = leg * (1.0 - right) * shin
+    out[3] = leg * right * (1.0 - shin)
+    out[4] = leg * right * shin
+    evened(out)
+}
+
+priv fn evened(w: [f64; 7]) -> [f32; 7] {
+    let sum: f64 = 0.0
+    for x in w { sum += x }
+    let out: [f32; 7] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for i in 0..7 { out[i] = (w[i] / std.f64.max(sum, 1.0e-6)).to_f32() }
+    out
+}
+
+pub fn Body.build(mut g: bloodshot.Geometry3D) -> Body fails { bloodshot.Error } {
+    // The head sits on the neck's foot at the origin and looks along -Z.
+    let head = moulded([
+        .Sphere { center: b3(0.0, 0.185, 0.005), radius: 0.092 }, .Sphere { center: b3(0.0, 0.215, 0.018), radius: 0.090 }, .SmoothUnion { k: 0.05 }
+        .Capsule { a: b3(0.0, 0.125, -0.035), b: b3(0.0, 0.135, 0.0), radius: 0.058 }, .SmoothUnion { k: 0.07 }
+        .Capsule { a: b3(0.0, 0.010, 0.004), b: b3(0.0, 0.12, 0.010), radius: 0.048 }, .SmoothUnion { k: 0.04 }
+        .Capsule { a: b3(0.0, 0.165, -0.092), b: b3(0.0, 0.190, -0.086), radius: 0.012 }, .SmoothUnion { k: 0.03 }
+        .Capsule { a: b3(-0.088, 0.165, 0.012), b: b3(-0.090, 0.190, 0.018), radius: 0.013 }, .SmoothUnion { k: 0.012 }
+        .Capsule { a: b3(0.088, 0.165, 0.012), b: b3(0.090, 0.190, 0.018), radius: 0.013 }, .SmoothUnion { k: 0.012 }
+    ], b3(-0.13, -0.12, -0.14), b3(0.13, 0.33, 0.14), 0.006)?
+    let cap = moulded([
+        .Sphere { center: b3(0.0, 0.212, 0.012), radius: 0.103 }
+        .Plane { point: b3(0.0, 0.222, 0.0), normal: b3(0.0, -1.0, 0.0) }, .SmoothIntersect { k: 0.01 }
+        .Box { center: b3(0.0, 0.226, -0.115), half: b3(0.058, 0.004, 0.055), radius: 0.004 }, .SmoothUnion { k: 0.02 }
+    ], b3(-0.13, 0.19, -0.20), b3(0.13, 0.34, 0.14), 0.006)?
+    // Jacket with its sleeves, arms half raised. The origin is the middle of the hips.
+    let ops: Vec<bloodshot.SdfOp3D> = [
+        .Capsule { a: b3(-0.150, 0.435, 0.004), b: b3(0.150, 0.435, 0.004), radius: 0.068 }
+        .Capsule { a: b3(-0.115, 0.468, 0.012), b: b3(-0.020, 0.520, 0.012), radius: 0.044 }, .SmoothUnion { k: 0.06 }
+        .Capsule { a: b3(0.115, 0.468, 0.012), b: b3(0.020, 0.520, 0.012), radius: 0.044 }, .SmoothUnion { k: 0.06 }
+        .Box { center: b3(0.0, 0.325, 0.004), half: b3(0.098, 0.095, 0.042), radius: 0.066 }, .SmoothUnion { k: 0.09 }
+        .Box { center: b3(0.0, 0.140, 0.000), half: b3(0.074, 0.085, 0.030), radius: 0.064 }, .SmoothUnion { k: 0.12 }
+        .Box { center: b3(0.0, 0.010, 0.006), half: b3(0.092, 0.040, 0.044), radius: 0.062 }, .SmoothUnion { k: 0.10 }
+        .Capsule { a: b3(0.0, 0.49, 0.012), b: b3(0.0, 0.556, 0.004), radius: 0.059 }, .SmoothUnion { k: 0.05 }
+    ]
+    for side in [-1.0f64, 1.0] {
+        let top = v3(SHOULDER_OUT * side, SHOULDER_UP, 0.0)
+        for (from, to, radius, k) in [(0.0f64, 0.10f64, 0.061f64, 0.05f64), (0.10, 0.24, 0.053, 0.04), (0.24, 0.34, 0.048, 0.04), (0.34, 0.45, 0.046, 0.04), (0.45, 0.525, 0.040, 0.03)] {
+            ops.push(.Capsule { a: top.add(rest_arm(side).scale(from)).to_scene(), b: top.add(rest_arm(side).scale(to)).to_scene(), radius: radius.to_f32() })
+            ops.push(.SmoothUnion { k: k.to_f32() })
+        }
+    }
+    let jacket = moulded(ops, b3(-0.63, -0.14, -0.17), b3(0.63, 0.66, 0.17), 0.0095)?
+    let legs: Vec<bloodshot.SdfOp3D> = [
+        .Capsule { a: b3(-0.062, -0.015, 0.004), b: b3(0.062, -0.015, 0.004), radius: 0.094 }
+        .Box { center: b3(0.0, 0.05, 0.0), half: b3(0.062, 0.030, 0.020), radius: 0.056 }, .SmoothUnion { k: 0.06 }
+    ]
+    for side in [-1.0f64, 1.0] {
+        for (from, to, radius, k) in [(-0.03f64, -0.14f64, 0.083f64, 0.05f64), (-0.14, -0.28, 0.074, 0.04), (-0.28, -0.42, 0.064, 0.04), (-0.42, -0.50, 0.058, 0.04), (-0.50, -0.64, 0.058, 0.03), (-0.64, -0.76, 0.052, 0.03), (-0.76, -0.845, 0.050, 0.02)] {
+            // The calf sits a little behind the bone.
+            let z = 0.010 * rise(0.46, 0.58, -0.5 * (from + to)) * (1.0 - rise(0.62, 0.76, -0.5 * (from + to)))
+            legs.push(.Capsule { a: b3(HIP_OUT * side, from, z), b: b3(HIP_OUT * side, to, z), radius: radius.to_f32() })
+            legs.push(.SmoothUnion { k: k.to_f32() })
+        }
+    }
+    let trousers = moulded(legs, b3(-0.21, -0.92, -0.13), b3(0.21, 0.15, 0.13), 0.0095)?
+    // The ankle is the origin; the shoe points along -Z and ends at the ball, where the toes bend.
+    let sole = [
+        bloodshot.SdfOp3D.Capsule { a: b3(0.0, -0.040, 0.040), b: b3(0.0, -0.044, -0.125), radius: 0.041 }
+        .Capsule { a: b3(0.0, 0.012, 0.014), b: b3(0.0, -0.030, 0.012), radius: 0.043 }, .SmoothUnion { k: 0.05 }
+        .Plane { point: b3(0.0, -0.075, 0.0), normal: b3(0.0, -1.0, 0.0) }, .SmoothIntersect { k: 0.012 }
+        .Box { center: b3(0.0, -0.076, -0.040), half: b3(0.040, 0.006, 0.108), radius: 0.004 }, .Union
+    ]
+    let back: Vec<bloodshot.SdfOp3D> = []
+    let front: Vec<bloodshot.SdfOp3D> = []
+    for op in sole { back.push(op); front.push(op) }
+    back.push(.Plane { point: b3(0.0, 0.0, -0.128), normal: b3(0.0, 0.0, 1.0) })
+    back.push(.SmoothIntersect { k: 0.002 })
+    front.push(.Plane { point: b3(0.0, 0.0, -0.104), normal: b3(0.0, 0.0, -1.0) })
+    front.push(.SmoothIntersect { k: 0.002 })
+    let hand = moulded([
+        .Box { center: b3(0.0, -0.045, 0.0), half: b3(0.014, 0.030, 0.026), radius: 0.014 }
+        .Capsule { a: b3(0.0, -0.080, -0.022), b: b3(0.0, -0.100, 0.018), radius: 0.017 }, .SmoothUnion { k: 0.03 }
+        .Capsule { a: b3(0.0, -0.030, -0.035), b: b3(0.0, -0.066, -0.050), radius: 0.011 }, .SmoothUnion { k: 0.02 }
+    ], b3(-0.05, -0.14, -0.08), b3(0.05, 0.03, 0.06), 0.005)?
+    Body {
+        head: g.add(move head), cap: g.add(move cap), hand: g.add(move hand)
+        shoe: g.add(moulded(back, b3(-0.08, -0.10, -0.19), b3(0.08, 0.08, 0.11), 0.006)?), toe: g.add(moulded(front, b3(-0.08, -0.10, -0.19), b3(0.08, 0.08, 0.11), 0.006)?)
+        jacket: Cloth.cut(mut g, move jacket) { p => jacket_share(p) }?, trousers: Cloth.cut(mut g, move trousers) { p => trousers_share(p) }?
+    }
+}
+
+/// Where the parts that carry weight are at one moment.
+priv struct Stance {
+    /// The middle of the hips, which way they face, and how far their right side is up.
+    pub hip: Vec3
+    pub pan_deg: f64
+    pub tip_deg: f64 = 0.0
+    /// The same for the shoulders, against the hips, and how far the back leans ahead and to the right.
+    pub twist_deg: f64 = 0.0
+    pub roll_deg: f64 = 0.0
+    pub lean_deg: f64 = 0.0
+    pub side_deg: f64 = 0.0
+    /// What sits on the right shoulder: the ribs come to it.
+    pub shoulder: Option<Vec3> = .None
+    /// The left and the right foot.
+    pub feet: [Foot; 2]
+    /// What the left and the right hand hold, and how far the elbows are swung out, in metres.
+    pub hands: [Vec3; 2]
+    pub elbows: f64 = 0.0
+    pub look_pan: f64 = 0.0
+    pub look_tilt: f64 = 0.0
+    pub look_roll: f64 = 0.0
+}
+
+/// A foot: its ball, which way it points, and how far the heel is up (degrees, below 0 on the heel).
+@derive(Copy)
+priv struct Foot { pub ball: Vec3, pub pan_deg: f64, pub heel_deg: f64 = 0.0 }
+
+/// A foot flat on the ground whose ankle is above `at`.
+priv fn flat_foot(at: Vec3, pan_deg: f64) -> Foot { Foot { ball: at.add(heading(pan_deg, 0.0).scale(BALL_AHEAD)).add(v3(0.0, BALL_UP, 0.0)), pan_deg } }
+
+priv fn shoe_of(f: Foot) -> bloodshot.Transform3D {
+    let level = upright(f.ball, f.pan_deg)
+    let turned = level.rotated_about(level.x, (-f.heel_deg * PI / 180.0).to_f32())
+    bloodshot.Transform3D { origin: turned.point(b3(0.0, ANKLE - BALL_UP, BALL_AHEAD)), ..turned }
+}
+
+/// The joint between two bones, bent towards `toward`. `to` moves closer when it is out of reach.
+priv fn knee(from: Vec3, to: Vec3, first: f64, second: f64, toward: Vec3) -> (Vec3, Vec3) {
+    let d = to.sub(from)
+    let long = std.f64.clamp(d.length(), (first - second).abs() + 0.02, first + second - 0.004)
+    let one = d.scale(1.0 / std.f64.max(d.length(), 1.0e-6))
+    let along = (first * first - second * second + long * long) / (2.0 * long)
+    let out = std.f64.sqrt(std.f64.max(first * first - along * along, 0.0))
+    let side = toward.sub(one.scale(toward.dot(one)))
+    (from.add(one.scale(along)).add(side.scale(out / std.f64.max(side.length(), 1.0e-6))), from.add(one.scale(long)))
+}
+
+/// A bone hanging from `from` to `to`, its front along `front`.
+priv fn hung(from: Vec3, to: Vec3, front: Vec3) -> bloodshot.Transform3D {
+    let y = from.sub(to).to_scene().unit()
+    let f = front.to_scene()
+    let z = f.sub(y.mul(f.dot(y))).unit().mul(-1.0)
+    bloodshot.Transform3D { x: y.cross(z), y, z, origin: from.to_scene() }
+}
+
+/// `m` turned the shortest way so that what points along `rest` points along `to`, with its joint at `joint`.
+priv fn swung(m: bloodshot.Transform3D, rest: Vec3, to: Vec3, joint: Vec3) -> bloodshot.Transform3D {
+    let a = m.vector(rest.to_scene()).unit()
+    let b = to.to_scene().unit()
+    let axis = a.cross(b)
+    bloodshot.Transform3D { origin: joint.to_scene(), ..m.rotated_about(axis, std.f32.atan2(axis.length(), a.dot(b))) }
+}
+
+/// Halfway between two turns.
+priv fn midway(a: bloodshot.Transform3D, b: bloodshot.Transform3D) -> bloodshot.Transform3D {
+    let y = a.y.add(b.y).unit()
+    let x = a.x.add(b.x)
+    let side = x.sub(y.mul(x.dot(y))).unit()
+    bloodshot.Transform3D { x: side, y, z: side.cross(y), origin: a.origin.lerp(b.origin, 0.5) }
+}
+
+/// Puts somebody together. The clothes are drawn from the bones; the rest are parts.
+pub fn Parts.person(mut a: Parts, b: Body, s: Stance) {
+    let level = upright(s.hip, s.pan_deg)
+    let bowed = level.rotated_about(level.x, (-0.35 * s.lean_deg * PI / 180.0).to_f32())
+    let hips = bowed.rotated_about(level.z, (s.tip_deg * PI / 180.0).to_f32())
+    let turned = upright(s.hip, s.pan_deg + s.twist_deg)
+    let leaning = turned.rotated_about(turned.x, (-s.lean_deg * PI / 180.0).to_f32())
+    let ribs = leaning.rotated_about(turned.z, ((s.roll_deg - s.side_deg) * PI / 180.0).to_f32())
+    let belt = midway(hips, ribs)
+    ribs.origin = hips.point(b3(0.0, 0.10, 0.0)).add(belt.vector(b3(0.0, RIBS - 0.10, 0.0)))
+    if s.shoulder is .Some(p) { ribs.origin = p.to_scene().sub(ribs.vector(b3(SHOULDER_OUT, SHOULDER_UP - RIBS, 0.0))) }
+    belt.origin = hips.point(b3(0.0, 0.10, 0.0)).lerp(ribs.origin, 0.45)
+    let none = Bone { rest: b3(0.0, 0.0, 0.0), now: hips }
+    let bones = Bones { jacket: [none, Bone { rest: b3(0.0, 0.19, 0.0), now: belt }, Bone { rest: b3(0.0, RIBS, 0.0), now: ribs }, none, none, none, none], trousers: [none, none, none, none, none, none, none] }
+    let neck = from_scene(ribs.point(b3(0.0, 0.535 - RIBS, 0.004)))
+    let head = upright(neck, s.look_pan)
+    let nod = head.rotated_about(head.x, (s.look_tilt * PI / 180.0).to_f32()).rotated_about(head.z, (-s.look_roll * PI / 180.0).to_f32())
+    a.put(b.head, .Skin, nod)
+    a.put(b.cap, .Black, nod)
+    let fore = heading(s.pan_deg, 0.0)
+    let facing = heading(s.pan_deg + s.twist_deg, 0.0)
+    for k in 0..2 {
+        let side: f64 = if k == 0 { -1.0 } else { 1.0 }
+        let top = from_scene(hips.point(b3(HIP_OUT * side, -0.02, 0.0)))
+        let shoe = shoe_of(s.feet[k])
+        let points = heading(s.feet[k].pan_deg, 0.0)
+        let (mid, end) = knee(top, from_scene(shoe.origin), THIGH, SHIN, fore.add(points).add(heading(s.pan_deg + 90.0, 0.0).scale(0.12 * side)))
+        let thigh = swung(hips, v3(0.0, -1.0, 0.0), mid.sub(top), top)
+        let shin = swung(thigh, v3(0.0, -1.0, 0.0), end.sub(mid), mid)
+        bones.trousers[1 + 2 * k] = Bone { rest: b3(HIP_OUT * side, -0.02, 0.0), now: thigh }
+        bones.trousers[2 + 2 * k] = Bone { rest: b3(HIP_OUT * side, -0.02 - THIGH, 0.0), now: shin }
+        let worn = bloodshot.Transform3D { origin: end.to_scene(), ..shoe }
+        a.put(b.shoe, .Shoe, worn)
+        // The toes stay flat while the heel comes up, and hang a little in the air.
+        let ball = worn.point(b3(0.0, BALL_UP - ANKLE, -BALL_AHEAD))
+        let bend = std.f64.clamp(s.feet[k].heel_deg, 0.0, 38.0)
+        let toe = worn.rotated_about(worn.x, (bend * PI / 180.0).to_f32())
+        a.put(b.toe, .Shoe, bloodshot.Transform3D { origin: ball.sub(toe.vector(b3(0.0, BALL_UP - ANKLE, -BALL_AHEAD))), ..toe })
+        let shoulder = from_scene(ribs.point(b3(SHOULDER_OUT * side, SHOULDER_UP - RIBS, 0.0)))
+        // Elbows hang out and down, clear of the ribs.
+        let out = heading(s.pan_deg + s.twist_deg + 90.0, 0.0).scale((0.75 + s.elbows) * side).add(v3(0.0, -1.0, 0.0)).sub(facing.scale(0.25))
+        let (elbow, wrist) = knee(shoulder, s.hands[k], UPPER, FORE, out)
+        let upper = swung(ribs, rest_arm(side), elbow.sub(shoulder), shoulder)
+        let lower = swung(upper, rest_arm(side), wrist.sub(elbow), elbow)
+        let joint = v3(SHOULDER_OUT * side, SHOULDER_UP, 0.0)
+        bones.jacket[3 + 2 * k] = Bone { rest: joint.to_scene(), now: upper }
+        bones.jacket[4 + 2 * k] = Bone { rest: joint.add(rest_arm(side).scale(UPPER)).to_scene(), now: lower }
+        a.put(b.hand, .Skin, hung(wrist, wrist.add(wrist.sub(elbow)), facing))
+    }
+    a.crew.push(bones)
+}
+
+/// The points of a piece of clothing on these bones, seen from `from`: far from the middle of a scene numbers get coarse.
+pub fn Cloth.on(c: Cloth, bones: [Bone; 7], from: bloodshot.V3) -> Vec<bloodshot.PatchVertex> {
+    let out: Vec<bloodshot.PatchVertex> = []
+    out.reserve(c.at.len())
+    for i in 0..c.at.len() {
+        let p = b3(0.0, 0.0, 0.0)
+        let n = b3(0.0, 0.0, 0.0)
+        for k in 0..7 {
+            let w = c.share[i][k]
+            if w < 0.002 { continue }
+            p = p.add(bones[k].now.vector(c.at[i].sub(bones[k].rest)).add(bones[k].now.origin.sub(from)).mul(w))
+            n = n.add(bones[k].now.vector(c.out[i]).mul(w))
+        }
+        out.push(bloodshot.PatchVertex { point: p, normal: n })
+    }
+    out
+}
+
+/// Draws the clothes of person `k` of the picture between two moments.
+priv fn dress(b: Body, mut s: bloodshot.Scene3D, k: u64, open: Bones, close: Bones) {
+    if k >= CREW { return }
+    let from = open.jacket[0].now.origin
+    let here = bloodshot.Transform3D { origin: from }
+    s.dynamic_shutter_instance(b.jacket.worn[k], Worn { frames: [b.jacket.on(open.jacket, from), b.jacket.on(close.jacket, from)] }, 0, 1, here, here, Paint.Cloth.material())
+    s.dynamic_shutter_instance(b.trousers.worn[k], Worn { frames: [b.trousers.on(open.trousers, from), b.trousers.on(close.trousers, from)] }, 0, 1, here, here, Paint.Trousers.material())
+}

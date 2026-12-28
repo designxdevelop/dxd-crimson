@@ -9,7 +9,7 @@ Crimson is written in Blood. What it wants from the system is C behind one list 
 - **Media.** The `ffmpeg` and `ffprobe` programs read and write every file, from the packaged `bridges/ffmpeg` folder, a configured `FFMPEG_BIN` or the PATH. Pictures and sound come and go through pipes as plain numbers, and everything in between happens in `native/port`. The reader counts on exactly one picture for every time that ffmpeg prints, so ffmpeg must not repeat any: any version from 4.4 on should do, and the color test is worth a run with a new one.
 - **Linux.** The program uses the system's FreeType, HarfBuzz, Fontconfig, Wayland and X11 libraries, and brings wgpu-native along for the window. GLib, PipeWire and what else not every desktop has is opened while it runs, so that Crimson starts without them.
 - **Windows.** FreeType and HarfBuzz are inside of the program. Everything else is a part of Windows, but for the C runtime, which lies beside the program. `Crimson.exe` and `bin\crimson.exe` are the same program, the first with a mark that keeps Windows from opening a console for it.
-- **`BLOOD_CC`.** `scripts/blood-cc` and `scripts/blood-cc.c` match Blood's CPU targets for the native port. The Windows wrapper also handles the SDK's `wchar.h` intrinsics for `desktop_win.c`. Blood 0.0.24 forwards mouse buttons directly on Windows, X11 and Wayland. The native hosts compile unchanged.
+- **`BLOOD_CC`.** `scripts/blood-cc` and `scripts/blood-cc.c` match Blood's CPU targets for the native port. The Windows wrapper also handles the SDK's `wchar.h` intrinsics for `desktop_win.c`. Blood 0.0.25 keeps the 0.0.24 mouse handling on Windows, X11 and Wayland. The native hosts compile unchanged.
 
 ### Linux
 

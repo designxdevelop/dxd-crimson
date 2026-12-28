@@ -1,0 +1,543 @@
+/// The body behind the camera, in four layers on the authored move. Breath, steps and tremor are recordings
+/// of real cameras in real hands (recordings.blood), walked at the pace of the shot. A car's shake and a
+/// drone's drift are recordings too (rides.blood). The give is a model: a
+/// mass on a spring, pushed by the move's own acceleration.
+namespace bloodgrip
+
+priv const TAU: f64 = 6.283185307179586
+
+/// Six channels: across (+X), along (-Z), up (+Y), then pan, tilt and roll in degrees.
+@derive(Copy)
+priv struct Six { pub v: [f64; 6] = [0.0; 6] }
+
+priv fn eye_of(s: Six) -> Vec3 { v3(s.v[0], s.v[2], -s.v[1]) }
+
+/// Repeatable numbers from 0 to 1, read by position.
+priv struct Luck {
+    pub units: Vec<f64>
+    /// Where to come in on a loop. Seeds next to each other land far apart.
+    pub entry: f64 = 0.0
+}
+priv fn Luck.new(seed: u64, count: u64) -> Luck {
+    let c = Chance { seed }
+    let turns = 0.6180339887498949 * (seed % 1000000).to_f64()
+    Luck { units: [roll_unit(c, i) for i in 0..count], entry: turns - std.f64.floor(turns) }
+}
+priv fn Luck.phase(l: Luck, i: u64) -> f64 { -PI + TAU * l.units[i] }
+
+priv struct Layers { pub breath: Vec<Six>, pub steps: Vec<Six>, pub response: Vec<Six>, pub tremor: Vec<Six> }
+
+priv fn lowpass(x: [f64], dt: f64, seconds: f64) -> Vec<f64> {
+    let a = 1.0 - std.f64.exp(-dt / seconds)
+    let out: Vec<f64> = [q for q in x]
+    for i in 1..out.len() { out[i] = out[i - 1] + a * (x[i] - out[i - 1]) }
+    out
+}
+
+/// A mass on a damped spring, pulled towards `force`.
+priv fn spring(force: [Six], dt: f64, hz: f64, damping: f64) -> Vec<Six> {
+    let omega = TAU * hz
+    let n = std.f64.max(1.0, std.f64.ceil(omega * dt / 0.12)).to_u64()
+    let h = dt / n.to_f64()
+    let out: Vec<Six> = Vec.filled(force.len(), Six {})
+    let v = Six {}
+    let x = Six {}
+    for i in 1..force.len() {
+        for k in 0..n {
+            let u = (k.to_f64() + 0.5) / n.to_f64()
+            for c in 0..6 {
+                let target = force[i - 1].v[c] + (force[i].v[c] - force[i - 1].v[c]) * u
+                v.v[c] += h * (omega * omega * (target - x.v[c]) - 2.0 * damping * omega * v.v[c])
+                x.v[c] += h * v.v[c]
+            }
+        }
+        out[i] = x
+    }
+    out
+}
+
+/// Rate of change, central inside and one-sided at the ends.
+priv fn slope(x: [Six], dt: f64) -> Vec<Six> {
+    let n = x.len()
+    let out: Vec<Six> = Vec.filled(n, Six {})
+    if n < 2 { return out }
+    for i in 0..n {
+        let a = if i == 0 { 0 } else { i - 1 }
+        let b = if i + 1 == n { i } else { i + 1 }
+        let k = 1.0 / (dt * (b - a).to_f64())
+        for c in 0..6 { out[i].v[c] = (x[b].v[c] - x[a].v[c]) * k }
+    }
+    out
+}
+
+/// Running total by trapezoids, starting from zero.
+priv fn total(x: [f64], dt: f64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(x.len(), 0.0)
+    for i in 1..x.len() { out[i] = out[i - 1] + 0.5 * dt * (x[i - 1] + x[i]) }
+    out
+}
+
+/// From the operator's own right and forward to the set's.
+priv fn faced(s: Six, c: f64, k: f64) -> Six {
+    let out = s
+    out.v[0] = s.v[0] * c + s.v[1] * k
+    out.v[1] = -s.v[0] * k + s.v[1] * c
+    out
+}
+
+/// How far a supported camera falls behind each push.
+priv fn leaning(base: [Six], start: f64, dt: f64, hip: bool, weight: Weight, whips: [Stretch]) -> Vec<Six> {
+    let vel = slope(base, dt)
+    let acc = slope(vel, dt)
+    let lean: Vec<Six> = []
+    for i in 0..base.len() {
+        let c = std.f64.cos(base[i].v[3] * RAD)
+        let s = std.f64.sin(base[i].v[3] * RAD)
+        let (v, a) = pushed(vel[i], acc[i], whipping(whips, start + i.to_f64() * dt))
+        let forward = a.v[1] * c + a.v[0] * s
+        let side = a.v[0] * c - a.v[1] * s
+        lean.push(Six { v: [
+            -0.004 * std.f64.tanh(a.v[0] / 2.5), -0.005 * std.f64.tanh(a.v[1] / 2.5), -0.003 * std.f64.tanh(a.v[2] / 2.5)
+            -0.14 * std.f64.tanh(v.v[3] / 50.0) - 0.053 * std.f64.tanh(a.v[3] / 180.0)
+            -0.085 * std.f64.tanh(forward / 3.0) - 0.072 * std.f64.tanh(v.v[4] / 29.0)
+            -0.092 * std.f64.tanh(side / 3.0) - 0.050 * std.f64.tanh(v.v[3] / 40.0)
+        ] })
+    }
+    let out = spring(lean, dt, (if hip { 1.64 } else { 1.77 }) * weight.ring, 0.76)
+    for i in 0..out.len() { for k in 0..6 { out[i].v[k] *= weight.swing } }
+    out
+}
+
+/// The same for a loose hand, which gives as hard as it is pushed.
+priv fn recoiling(base: [Six], start: f64, dt: f64, hip: bool, weight: Weight, whips: [Stretch]) -> Vec<Six> {
+    let vel = slope(base, dt)
+    let acc = slope(vel, dt)
+    let recoil: Vec<Six> = []
+    for i in 0..base.len() {
+        let c = std.f64.cos(base[i].v[3] * RAD)
+        let s = std.f64.sin(base[i].v[3] * RAD)
+        let (v, a) = pushed(vel[i], acc[i], whipping(whips, start + i.to_f64() * dt))
+        let right = a.v[0] * c - a.v[1] * s
+        let forward = a.v[1] * c + a.v[0] * s
+        recoil.push(Six { v: [
+            -0.004 * a.v[0], -0.005 * a.v[1], -0.003 * a.v[2]
+            -0.012 * v.v[3] - 0.0014 * a.v[3]
+            -0.012 * v.v[4] - 0.11 * forward
+            -0.20 * right - 0.008 * v.v[3]
+        ] })
+    }
+    let out = spring(recoil, dt, (if hip { 1.85 } else { 2.25 }) * weight.ring, if hip { 0.62 } else { 0.71 })
+    for i in 0..out.len() { for k in 0..6 { out[i].v[k] *= weight.swing } }
+    out
+}
+
+/// Inside a whip the body does not drag the head.
+priv fn pushed(vel: Six, acc: Six, free: bool) -> (Six, Six) {
+    let v = vel
+    let a = acc
+    if free {
+        for k in 3..5 {
+            v.v[k] = 0.0
+            a.v[k] = 0.0
+        }
+    }
+    (v, a)
+}
+
+/// Metres a second the two loops were recorded at.
+priv const WALKED_AT: f64 = 1.65
+priv const RAN_AT: f64 = 4.4
+
+/// Shares of the recordings a hand lets through: pan, tilt and roll, then all of it standing.
+priv struct Grasp {
+    pub walk: Vec3
+    pub run: Vec3
+    pub still: f64 = 1.0
+    /// What is left, walking, of the nod and the bob that come with every footfall.
+    pub nod: f64 = 1.0
+    pub bob: f64 = 1.0
+}
+
+/// A film operator walking, measured against the recordings: Camera Shakify's Walk to the Store turns the
+/// lens 0.12, 0.41 and 0.47 times as much, and calm walks tracked in two other films have half
+/// the nod on each step that this leaves. Running, no such shot was found, so this is a guess in between.
+priv const STEADY: Grasp = Grasp { walk: Vec3 { x: 0.22, y: 0.41, z: 0.47 }, run: Vec3 { x: 0.60, y: 0.65, z: 0.65 }, nod: 0.45, bob: 0.42 }
+/// The recordings as they are. Camera Shakify's HandyCam Run turns 0.94, 1.11 and 0.90 times as much. The
+/// standing ones are film operators, so a loose hand gets more of those.
+priv const LOOSE: Grasp = Grasp { walk: Vec3 { x: 1.0, y: 1.0, z: 1.0 }, run: Vec3 { x: 1.0, y: 1.0, z: 1.0 }, still: 1.5 }
+
+/// Breath, steps and tremor from the recordings. The feet come down as often as the ground covered asks.
+priv fn carried(base: [Six], start: f64, dt: f64, luck: Luck, step_m: f64, weight: Weight, grasp: Grasp) -> Layers {
+    let n = base.len()
+    let speed = lowpass([std.f64.hypot(q.v[0], q.v[1]) for q in slope(base, dt)], dt, 0.098)
+    // The feet stop with the camera. The body's sway takes a moment longer, or braking would jolt it.
+    let pace = lowpass(speed, dt, 0.40)
+    // Out of breath: it builds up on the move and takes a few seconds to go.
+    let winded = lowpass([std.f64.clamp(s / 3.5, 0.0, 1.0) for s in speed], dt, 4.0)
+    let still = standing_tape()
+    let slow = calmed(still, 0.7)
+    let walk = walking_tape()
+    let run = running_tape()
+    // Averaged over one step, the walk without its footfalls.
+    let smooth_walk = calmed(walk, 2.0 * walk.seconds / steps_in(walk).to_f64())
+    // Left and right swap from one seed to the next, and everybody starts on another step.
+    let side: f64 = if luck.units[18] < 0.5 { 1.0 } else { -1.0 }
+    let other: f64 = if luck.units[19] < 0.5 { 1.0 } else { -1.0 }
+    let first = luck.entry * still.seconds
+    let feet = trodden(base, dt, luck, step_m, weight)
+    let ran = 2.0 * std.f64.floor(0.5 * luck.entry * steps_in(run).to_f64())
+    let steps: Vec<Six> = []
+    let breath: Vec<Six> = []
+    let tremor: Vec<Six> = []
+    for i in 0..n {
+        let c = std.f64.cos(base[i].v[3] * RAD)
+        let s = std.f64.sin(base[i].v[3] * RAD)
+        let v = pace[i]
+        let going = std.f64.tanh(v / 0.9)
+        let off = std.f64.clamp(v / 0.5, 0.0, 1.0)
+        let under_way = off * off * (3.0 - 2.0 * off)
+        let u = std.f64.clamp((v - 1.75) / 0.7, 0.0, 1.0)
+        let running = u * u * (3.0 - 2.0 * u)
+        let walked = feet[i]
+        let a = footfall(walk, walked)
+        let b = footfall(run, walked + ran)
+        // The share of the walk's nod and bob that is not the footfall itself stays.
+        let even = footfall(smooth_walk, walked)
+        a.v[4] = even.v[4] + grasp.nod * (a.v[4] - even.v[4])
+        a.v[2] = even.v[2] + grasp.bob * (a.v[2] - even.v[2])
+        // A slower body turns the camera less, and a slower walker bobs less. A slower runner does not.
+        let turn_walk = under_way * std.f64.pow(v / WALKED_AT, 0.35)
+        let bob_walk = under_way * std.f64.pow(v / WALKED_AT, 0.9)
+        let turn_run = under_way * std.f64.sqrt(std.f64.min(v, 7.0) / RAN_AT)
+        // Two recordings that know nothing of each other cancel out a little halfway, which would look like a lull.
+        let full = 1.0 / std.f64.hypot(running, 1.0 - running)
+        let turn_a = [grasp.walk.x, grasp.walk.y, grasp.walk.z]
+        let turn_b = [grasp.run.x, grasp.run.y, grasp.run.z]
+        let q = Six {}
+        for k in 0..6 {
+            let much_a = if k < 3 { bob_walk } else { turn_walk * turn_a[k - 3] * weight.knock }
+            let much_b = if k < 3 { under_way } else { turn_run * turn_b[k - 3] * weight.knock }
+            q.v[k] = (if k < 3 { 1.0 } else { full }) * ((1.0 - running) * much_a * a.v[k] + running * much_b * b.v[k])
+        }
+        steps.push(faced(mirrored(q, side), c, s))
+        // The recordings of walking hold their own tremor.
+        let t = start + i.to_f64() * dt + first
+        let all = moment(still, t)
+        let calm = moment(slow, t)
+        let fast = Six {}
+        for k in 0..6 {
+            fast.v[k] = grasp.still * (1.0 + winded[i]) * (all.v[k] - calm.v[k]) * weight.tremor * (1.0 - 0.8 * going)
+            calm.v[k] *= grasp.still * (1.0 + winded[i])
+        }
+        breath.push(faced(mirrored(calm, other), c, s))
+        tremor.push(faced(mirrored(fast, other), c, s))
+    }
+    Layers { breath: move breath, steps: move steps, response: Vec.filled(n, Six {}), tremor: move tremor }
+}
+
+/// Footfalls counted at every reading: a whole number is a foot taking the weight. Each step takes as long,
+/// against its neighbours, as it did in the recording that leads.
+priv fn trodden(base: [Six], dt: f64, luck: Luck, step_m: f64, weight: Weight) -> Vec<f64> {
+    let speed = lowpass([std.f64.hypot(q.v[0], q.v[1]) for q in slope(base, dt)], dt, 0.098)
+    let pace = lowpass(speed, dt, 0.40)
+    let walk = walking_tape()
+    let run = running_tape()
+    let walked = 2.0 * std.f64.floor(0.5 * luck.entry * steps_in(walk).to_f64()) + luck.units[22]
+    let ran = 2.0 * std.f64.floor(0.5 * luck.entry * steps_in(run).to_f64())
+    let out: Vec<f64> = []
+    for i in 0..base.len() {
+        let u = std.f64.clamp((pace[i] - 1.75) / 0.7, 0.0, 1.0)
+        walked += dt * cadence_of(speed[i], step_m, weight) * (if u * u * (3.0 - 2.0 * u) < 0.5 { haste(walk, walked) } else { haste(run, walked + ran) })
+        out.push(walked)
+    }
+    out
+}
+
+/// When somebody on foot takes the weight on a foot, and whether it is the left one. Read from the same count
+/// as the shake, so whatever is drawn or heard falls together with it.
+priv fn treads(base: [Six], start: f64, dt: f64, support: Support, o: Operator) -> Vec<(f64, bool)> {
+    let usual = usual_kg(support)
+    let weight = Weight.of(o.kg ?? usual, usual, reach_of(support))
+    if floats(support) { weight.short = true }
+    let luck = Luck.new(o.seed, 160)
+    let count = trodden(base, dt, luck, o.step_m, weight)
+    let vel = slope(base, dt)
+    let far: f64 = 0.0
+    for q in vel { far += std.f64.hypot(q.v[0], q.v[1]) * dt }
+    // In the recordings the walker sways to the right on the even steps and the runner to the left; a seed can swap them.
+    let runs = far / std.f64.max(base.len().to_f64() * dt, 0.1) > 2.1
+    let even_is_left = runs == (luck.units[18] < 0.5)
+    let out: Vec<(f64, bool)> = []
+    for i in 1..count.len() {
+        let whole = std.f64.floor(count[i])
+        if whole <= count[i - 1] { continue }
+        let u = (whole - count[i - 1]) / (count[i] - count[i - 1])
+        let even = 2.0 * std.f64.floor(0.5 * whole) == whole
+        out.push((start + (i.to_f64() - 1.0 + u) * dt, even == even_is_left))
+    }
+    out
+}
+
+/// Left for right.
+priv fn mirrored(q: Six, side: f64) -> Six {
+    Six { v: [side * q.v[0], q.v[1], q.v[2], side * q.v[3], q.v[4], side * q.v[5]] }
+}
+
+/// Footfalls a second at a pace. Longer steps before quicker ones.
+priv fn cadence_of(speed: f64, step_m: f64, weight: Weight) -> f64 {
+    let natural = speed / (stride_of(step_m, speed, weight) * (1.0 + 0.29 * std.f64.max(0.0, speed - 1.23)))
+    std.f64.min(1.86, natural) + 1.3 * std.f64.tanh(std.f64.max(natural - 1.86, 0.0) / 1.3)
+}
+
+/// What the camera's weight does to each layer. All 1 at the support's usual weight.
+@derive(Copy)
+priv struct Weight {
+    pub swing: f64 = 1.0
+    pub ring: f64 = 1.0
+    pub knock: f64 = 1.0
+    pub tremor: f64 = 1.0
+    /// Whether steps get shorter below a walking pace.
+    pub short: bool = false
+}
+
+/// Metres one step covers at a walking pace, shorter at a crawl.
+priv fn stride_of(step_m: f64, speed: f64, weight: Weight) -> f64 {
+    if weight.short { step_m * std.f64.clamp(std.f64.sqrt(speed / 1.23), 0.4, 1.0) } else { step_m }
+}
+
+/// The shot says how a whip lands. Inside one the body does not drag the head.
+priv fn whipping(whips: [Stretch], t: f64) -> bool {
+    for w in whips { if t > w.from_s && t < w.to_s { return true } }
+    false
+}
+
+/// `most` is how far from its usual the weight may count. A camera hardly changes how a car dives.
+priv fn Weight.of(kg: f64, usual: f64, most: f64) -> Weight {
+    // The same arms or arm holding m times the mass: it gives m times as far and rings at 1/sqrt(m).
+    let m = std.f64.clamp(kg / usual, std.f64.max(0.1, 1.0 / most), most)
+    let root = std.f64.sqrt(m)
+    Weight { swing: m, ring: std.f64.clamp(1.0 / root, 0.4, 2.2), knock: 1.0 / std.f64.pow(m, 0.35), tremor: 1.0 / root }
+}
+
+/// `x` for small values, never beyond `most`.
+priv fn soft(x: f64, most: f64) -> f64 { most * std.f64.tanh(x / most) }
+
+/// Metres a second the street was recorded at.
+priv const DRIVEN_AT: f64 = 14.5
+
+/// How much of the street a car feels at a speed: how far it is thrown about, and how far it turns. On the same
+/// road it bounces almost in proportion to its speed and tips hardly more. Faster roads are better ones.
+priv fn road_at(speed: f64) -> (f64, f64) {
+    let u = std.f64.clamp(speed / 2.0, 0.0, 1.0)
+    let going = u * u * (3.0 - 2.0 * u)
+    let v = std.f64.min(speed, 45.0) / DRIVEN_AT
+    if v < 1.0 { (going * std.f64.pow(v, 0.9), going * std.f64.pow(v, 0.4)) } else { (std.f64.sqrt(v), 1.0) }
+}
+
+/// Seconds a pilot spreads a change of bank over, before the turn and after it.
+priv const PILOT_S: f64 = 0.66
+
+/// Averaged over `half` readings on either side, three times over. It starts before a change as much as it ends after.
+priv fn foreseen(x: [f64], half: u64) -> Vec<f64> {
+    let n = x.len()
+    let now: Vec<f64> = [q for q in x]
+    for _ in 0..3 {
+        let sum: Vec<f64> = [0.0]
+        for i in 0..n { sum.push(sum[i] + now[i]) }
+        for i in 0..n {
+            let a = if i > half { i - half } else { 0 }
+            let b = std.num.min<u64>(i + half + 1, n)
+            now[i] = (sum[b] - sum[a]) / (b - a).to_f64()
+        }
+    }
+    now
+}
+
+/// How far a craft with its lens fixed to it leans into the turns ahead. The pull of the path itself may turn
+/// round in an instant; a pilot rolls through that in about a second.
+priv fn banking(base: [Six], acc: [Six], dt: f64) -> Vec<f64> {
+    let half = (0.5 * PILOT_S / dt).to_u64()
+    let across = foreseen([q.v[0] for q in acc], half)
+    let along = foreseen([q.v[1] for q in acc], half)
+    let heading = foreseen([q.v[3] for q in base], half)
+    [std.f64.atan((across[i] * std.f64.cos(heading[i] * RAD) - along[i] * std.f64.sin(heading[i] * RAD)) / 9.81) / RAD for i in 0..base.len()]
+}
+
+/// Everything that is not a person: track, arm, road and air.
+priv fn mounted(base: [Six], start: f64, dt: f64, give: Give, luck: Luck, weight: Weight, whips: [Stretch]) -> Layers {
+    let n = base.len()
+    let vel = slope(base, dt)
+    let acc = slope(vel, dt)
+    let pull: Vec<Six> = []
+    let tremor: Vec<Six> = []
+    // Whoever turns the head runs behind a change of pace, then catches up.
+    let driven: Vec<Six> = [if whipping(whips, start + i.to_f64() * dt) { Six {} } else { vel[i] } for i in 0..n]
+    let known_pan = lowpass([q.v[3] for q in driven], dt, 1.2)
+    let known_tilt = lowpass([q.v[4] for q in driven], dt, 1.2)
+    let speed = lowpass([std.f64.sqrt(q.v[0] * q.v[0] + q.v[1] * q.v[1] + q.v[2] * q.v[2]) for q in vel], dt, 0.12)
+    let ride: Option<Tape> = match give.ride { .Smooth => .None, .Street => .Some(street_tape()), .Air => .Some(hover_tape()) }
+    let side_of: f64 = if luck.units[18] < 0.5 { 1.0 } else { -1.0 }
+    for i in 0..n {
+        let heading = base[i].v[3] * RAD
+        let c = std.f64.cos(heading)
+        let s = std.f64.sin(heading)
+        let a = acc[i].v
+        let forward = soft(a[1] * c + a[0] * s, 14.0)
+        let side = soft(a[0] * c - a[1] * s, 14.0)
+        let t = start + i.to_f64() * dt
+        // Whoever turns the head drives it through a whip, and the shot says how far it swings past.
+        let free = whipping(whips, t)
+        let drag = if free { 0.0 } else { give.drag }
+        let behind = if free { 0.0 } else { give.behind_s }
+        let v = vel[i].v
+        pull.push(faced(Six { v: [
+            -give.flex.x * side, -give.flex.y * forward, -give.flex.z * soft(a[2], 14.0)
+            -drag * soft(a[3], 700.0) / 100.0 - behind * soft(v[3] - known_pan[i], 60.0)
+            give.nod * forward - drag * soft(a[4], 700.0) / 100.0 - behind * soft(v[4] - known_tilt[i], 60.0)
+            -give.lean * side
+        ] }, c, s))
+        let shake = Six {}
+        let rates: [f64; 5] = [0.29, 0.47, 0.74, 1.0, 1.46]
+        for k in 0..6 {
+            let size = if k < 3 { give.rumble_m * (if k == 2 { 1.0 } else { 0.45 }) } else { give.rumble_deg }
+            for j in 0..5 {
+                let hz = give.rumble_hz * rates[j] * (0.93 + 0.14 * luck.units[20 + 5 * k + j])
+                shake.v[k] += size * 0.42 * std.f64.sin(TAU * hz * t + luck.phase(60 + 5 * k + j))
+            }
+            shake.v[k] *= (give.idle + (1.0 - give.idle) * std.f64.tanh(1.3 * speed[i] / give.full_speed)) * std.f64.min(weight.tremor, 1.5)
+        }
+        if ride is .Some(tape) {
+            let (far, turned) = if give.ride is .Street { road_at(speed[i]) } else { (1.0f64, 1.0f64) }
+            let q = faced(mirrored(moment(tape, t + luck.entry * tape.seconds), side_of), c, s)
+            for k in 0..6 { shake.v[k] += (if k < 3 { far } else { turned }) * std.f64.min(weight.tremor, 1.5) * q.v[k] }
+        }
+        tremor.push(shake)
+    }
+    let response = spring(pull, dt, give.hz * weight.ring, give.damping)
+    for i in 0..n { for k in 0..6 { response[i].v[k] *= weight.swing } }
+    if give.banks {
+        let bank = banking(base, acc, dt)
+        for i in 0..n { response[i].v[5] += bank[i] }
+    }
+    Layers { breath: Vec.filled(n, Six {}), steps: Vec.filled(n, Six {}), response: move response, tremor: move tremor }
+}
+
+/// What reaches a lens that is kept level: shares of a loose hand's steps, of its breath and of the slow
+/// sway that comes with walking.
+@derive(Copy)
+priv struct Float { pub steps: [f64; 6], pub breath: f64, pub sway: f64 }
+/// Sized on the calm half of a five-minute Steadicam take, tracked from the picture. The whole take floats about
+/// 1.6 times as much, which read as too strong for a default.
+priv const STEADICAM: Float = Float { steps: [0.95, 0.95, 0.40, 0.09, 0.05, 0.07], breath: 0.52, sway: 0.62 }
+/// Sized on 980 walks through houses from RealEstate10K, most of them on gimbals.
+priv const GIMBAL: Float = Float { steps: [0.95, 0.95, 0.40, 0.08, 0.035, 0.05], breath: 0.30, sway: 0.4 }
+
+/// How much of the kit's give a supported carry shows, and how fast it rings.
+priv const CARRY_SWING: f64 = 3.0
+priv const CARRY_RING: f64 = 0.65
+/// How fast a step still reaches a 9 kg camera, in Hz. Heavier ones feel less of it.
+priv const FIRM_HZ: f64 = 6.0
+/// Degrees the picture sinks as somebody twists round in a whip.
+priv const WHIP_DIP: f64 = 0.75
+
+/// How much harder the feet land while the body brakes: the last steps of a run catch its weight.
+priv fn catching(base: [Six], dt: f64) -> Vec<f64> {
+    let speed = lowpass([std.f64.hypot(q.v[0], q.v[1]) for q in slope(base, dt)], dt, 0.12)
+    let brake: Vec<f64> = [if i == 0 { 0.0 } else { std.f64.max(0.0, speed[i - 1] - speed[i]) / dt } for i in 0..speed.len()]
+    [1.0 + 0.6 * std.f64.tanh(b / 1.8) for b in lowpass(brake, dt, 0.15)]
+}
+
+/// Nobody walks a perfect line at a perfect distance. Slow, uneven, and mostly there while walking.
+priv fn wandering(base: [Six], start: f64, dt: f64, luck: Luck) -> Vec<Six> {
+    let vel = slope(base, dt)
+    let gait = lowpass([std.f64.tanh(std.f64.hypot(q.v[0], q.v[1]) / 1.26) for q in vel], dt, 0.35)
+    let size: [f64; 6] = [0.034, 0.060, 0.010, 0.34, 0.24, 0.14]
+    let rates: [f64; 3] = [0.11, 0.19, 0.34]
+    let out: Vec<Six> = []
+    for i in 0..base.len() {
+        let t = start + i.to_f64() * dt
+        let q = Six {}
+        for k in 0..6 {
+            for j in 0..3 {
+                let hz = rates[j] * (0.85 + 0.3 * luck.units[100 + 3 * k + j])
+                q.v[k] += size[k] * 0.6 * std.f64.sin(TAU * hz * t + luck.phase(120 + 3 * k + j)) * (0.2 + 0.8 * gait[i])
+            }
+        }
+        let heading = base[i].v[3] * RAD
+        out.push(faced(q, std.f64.cos(heading), std.f64.sin(heading)))
+    }
+    out
+}
+
+/// The dip in a whip and its recovery just after the catch.
+priv fn dipping(base: [Six], start: f64, dt: f64, whips: [Stretch], weight: Weight) -> Vec<Six> {
+    let vel = slope(base, dt)
+    let pull: Vec<Six> = [
+        if whipping(whips, start + i.to_f64() * dt) {
+            let twist = std.f64.tanh(vel[i].v[3] / 220.0)
+            Six { v: [0.0, 0.0, -0.012 * twist.abs(), 0.0, -WHIP_DIP * twist.abs(), 0.45 * WHIP_DIP * twist] }
+        } else { Six {} } for i in 0..base.len()
+    ]
+    spring(pull, dt, 1.9 * weight.ring, 0.7)
+}
+
+/// The authored move with its body on it. `start` is the shot's time at the first reading, so the same
+/// moment keeps the same shake however early the take begins. Moving the first mark gives other steps. `whips` run until they have settled.
+priv fn performed(base: [Six], start: f64, dt: f64, support: Support, o: Operator, whips: [Stretch]) -> Vec<Six> {
+    let out: Vec<Six> = [q for q in base]
+    if support is .Lock | .Virtual || o.shake == 0.0 { return out }
+    let usual = usual_kg(support)
+    let weight = Weight.of(o.kg ?? usual, usual, reach_of(support))
+    let luck = Luck.new(o.seed, 160)
+    let give = give_of(support)
+    let hip = support is .Hip
+    let l: Layers = if floats(support) {
+        // A person walks under it. The arm takes the bounce but not the sway, and the lens stays nearly level.
+        let body = carried(base, start, dt, luck, o.step_m, Weight { short: true, ..weight }, LOOSE)
+        let post = mounted(base, start, dt, give, luck, weight, whips)
+        body.steps = spring(body.steps, dt, 2.2 * weight.ring, 0.8)
+        let f = if support is .Gimbal { GIMBAL } else { STEADICAM }
+        for i in 0..base.len() {
+            for k in 0..6 {
+                body.steps[i].v[k] *= f.steps[k]
+                body.breath[i].v[k] *= if k > 2 { f.breath } else { 0.55 }
+                body.tremor[i].v[k] *= if k > 2 { 0.12 } else { 0.30 }
+            }
+        }
+        body.response = move post.response
+        body
+    } else if !support.is_carried() {
+        mounted(base, start, dt, give, luck, weight, whips)
+    } else {
+        let loose = o.manner is .Rough
+        let hand = Weight { short: true, ..weight }
+        let body = carried(base, start, dt, luck, o.step_m, hand, if loose { LOOSE } else { STEADY })
+        body.steps = spring(body.steps, dt, (if loose { 2.0 } else { 1.0 }) * FIRM_HZ * weight.ring, 0.8)
+        body.response = if loose {
+            recoiling(base, start, dt, hip, hand, whips)
+        } else {
+            // An operator braces against a heavy camera, so it does not swing all of its weight further.
+            leaning(base, start, dt, hip, Weight { swing: CARRY_SWING * std.f64.pow(weight.swing, 0.75), ring: CARRY_RING * weight.ring, ..hand }, whips)
+        }
+        let caught = catching(base, dt)
+        for i in 0..base.len() { for k in 0..6 { body.steps[i].v[k] *= (if k > 2 { caught[i] } else { 1.0 }) * (if hip { 1.2 } else { 1.0 }) } }
+        body
+    }
+    if support.is_carried() {
+        let drift = wandering(base, start, dt, luck)
+        let dip = dipping(base, start, dt, whips, weight)
+        let level = floats(support)
+        let sway = if support is .Gimbal { GIMBAL.sway } else { STEADICAM.sway }
+        for i in 0..base.len() { for k in 0..6 {
+            l.breath[i].v[k] += drift[i].v[k] * (if !level { 1.0 } else if k > 2 { sway } else { 0.7 })
+            if !level { l.response[i].v[k] += dip[i].v[k] }
+        } }
+    }
+    for i in 0..out.len() {
+        for k in 0..6 {
+            out[i].v[k] += o.shake * (o.breath * l.breath[i].v[k] + o.steps * l.steps[i].v[k]
+                + o.response * l.response[i].v[k] + o.tremor * l.tremor[i].v[k])
+        }
+    }
+    out
+}

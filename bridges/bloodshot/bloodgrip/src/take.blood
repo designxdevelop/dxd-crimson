@@ -1,0 +1,422 @@
+/// A finished take. The whole move is worked out once, so any moment can be read in any order.
+namespace bloodgrip
+
+/// Readings per second. Well above anything the hand or a mount does.
+priv const RATE: f64 = 120.0
+/// Kept either side of the take, for shutters that open early or close late.
+priv const MARGIN_S: f64 = 0.5
+
+/// The camera at one moment.
+@derive(Copy)
+pub struct Pose {
+    pub eye: Vec3
+    /// Degrees, not wrapped: a full turn right reads 360.
+    pub pan_deg: f64 = 0.0
+    pub tilt_deg: f64 = 0.0
+    pub roll_deg: f64 = 0.0
+    /// Distance to the sharp plane, along the lens.
+    pub focus_m: f64 = 1.0
+    pub mm: f64 = 35.0
+}
+pub fn Pose.forward(v: Pose) -> Vec3 { heading(v.pan_deg, v.tilt_deg) }
+
+@derive(Copy, Eq)
+pub struct Stretch { pub from_s: f64, pub to_s: f64 }
+
+pub struct Take {
+    pub from_s: f64
+    pub to_s: f64
+    /// Who has it at the start.
+    pub support: Support
+    pub gate_mm: f64
+    pub stop: f64
+    pub lenses: Option<Lenses>
+    /// Declared whips. The pan may be fast here and nowhere else.
+    pub whips: Vec<Stretch>
+    /// What it was made from, so the checker can try a change before advising it.
+    priv shot: Shot
+    priv start_s: f64
+    priv plan: Vec<Six>
+    priv made: Vec<Six>
+    priv focus: Vec<f64>
+    priv lens: Vec<f64>
+}
+
+/// Aims with the head landing a little after the feet, where both come to rest together.
+priv fn late_looks(s: Shot) -> Vec<Key> {
+    let out: Vec<Key> = [k for k in s.looks]
+    let late = s.head_late_s ?? (if s.support is .Crane | .Jib { 0.3 } else { 0.15 })
+    if s.support is .Virtual || late <= 0.0 { return out }
+    for i in 1..out.len() {
+        let k = s.looks[i]
+        if k.value.sub(s.looks[i - 1].value).length() < 1.0e-9 { continue }
+        if i + 1 < out.len() {
+            let next = s.looks[i + 1]
+            if next.value.sub(k.value).length() > 1.0e-9 || next.at_s - k.at_s < 3.0 * late { continue }
+        }
+        for w in s.whips { if w.from_s >= k.at_s && w.from_s - k.at_s < 3.0 * late { return out } }
+        for j in 1..s.eyes.len() {
+            let e = s.eyes[j]
+            if (e.at_s - k.at_s).abs() > 1.0e-6 || e.value.sub(s.eyes[j - 1].value).length() < 1.0e-9 { continue }
+            if j + 1 == s.eyes.len() || s.eyes[j + 1].value.sub(e.value).length() < 1.0e-9 { out[i].at_s = k.at_s + late }
+        }
+    }
+    out
+}
+
+/// A first mark before the take or a last one after it is passed at speed. So is the end of a follow.
+priv fn ends_of(s: Shot, keys: [Key], from_s: f64, to_s: f64) -> (End, End) {
+    let first = keys[0].at_s
+    let last = keys[keys.len() - 1].at_s
+    let start: End = if first < from_s - 1.0e-9 { .Rolling } else { .Rest }
+    let finish: End = if last > to_s + 1.0e-9 { .Rolling } else { .Rest }
+    for f in s.follows {
+        if first <= from_s + 1.0e-6 && (f.from_s - first).abs() < 1.0e-6 { start = .Rolling }
+        if last >= to_s - 1.0e-6 && (f.to_s - last).abs() < 1.0e-6 { finish = .Rolling }
+    }
+    (start, finish)
+}
+
+/// Aim of the head: a stretch of ordinary looking for each gap between whips.
+priv struct Aim { pub stretches: Vec<Course>, pub whips: Vec<Whip> }
+
+priv fn aim_of(s: Shot, from_s: f64, to_s: f64) -> Aim {
+    let looks = late_looks(s)
+    let (start, finish) = ends_of(s, s.looks, from_s, to_s)
+    // Leaving at speed, the feet never come to rest, so the head has nothing to land after.
+    if finish is .Rolling { looks[looks.len() - 1].at_s = s.looks[s.looks.len() - 1].at_s }
+    let stretches: Vec<Course> = []
+    let whips: Vec<Whip> = [w for w in s.whips]
+    for i in 0..=whips.len() {
+        let keys: Vec<Key> = []
+        let from = if i == 0 { -1.0e9 } else { whip_end(whips[i - 1]) }
+        let to = if i == whips.len() { 1.0e9 } else { whips[i].from_s }
+        if i > 0 { keys.push(Key { at_s: from, value: whips[i - 1].point }) }
+        for k in looks {
+            if k.at_s >= from && k.at_s <= to && (keys.len() == 0 || k.at_s > keys[keys.len() - 1].at_s + 1.0e-6) { keys.push(k) }
+        }
+        stretches.push(course_of(keys, s.ease, if i == 0 { start } else { .Rest }, if i == whips.len() { finish } else { .Rest }))
+    }
+    Aim { stretches: move stretches, whips: move whips }
+}
+
+/// Points the head is leaving and heading for at `t`, how far the pan and tilt are between them,
+/// and the overshoot still to give back in degrees.
+priv struct Swing { pub from: Vec3, pub to: Vec3, pub pan: f64 = 0.0, pub tilt: f64 = 0.0, pub past_deg: f64 = 0.0, pub whip: u64 = 0 }
+
+priv fn Aim.at(a: Aim, t: f64) -> Swing {
+    let stretch: u64 = 0
+    for i in 0..a.whips.len() {
+        let w = a.whips[i]
+        if t < w.from_s { break }
+        let end = whip_end(w)
+        if t >= end { stretch = i + 1; continue }
+        let from = course_at(a.stretches[i], w.from_s)
+        let length = w.to_s - w.from_s
+        let x = t - w.from_s
+        if w.slow {
+            let u = push(x, length, 0.35 * length, 0.35 * length)
+            return Swing { from, to: w.point, pan: u, tilt: u, whip: i + 1 }
+        }
+        let settling = w.landing.settle_s > 0.0
+        let catch = push(x, length, 0.34 * length, (if settling { 0.50 } else { 0.46 }) * length)
+        let back = if t > w.to_s { push(t - w.to_s, w.landing.settle_s, 0.40 * w.landing.settle_s, 0.45 * w.landing.settle_s) } else { 0.0 }
+        let whole = length + w.landing.settle_s
+        return Swing {
+            from, to: w.point, pan: catch
+            tilt: push(x, whole, 0.42 * whole, 0.45 * whole)
+            past_deg: w.landing.overshoot_deg * catch * (1.0 - back)
+            whip: i + 1
+        }
+    }
+    let p = course_at(a.stretches[stretch], t)
+    Swing { from: p, to: p }
+}
+
+/// Far enough from straight up or down to have a pan.
+priv fn is_level(d: Vec3) -> bool { std.f64.hypot(d.x, d.z) > 1.0e-6 * d.length() }
+
+/// Marks as swing and boom in degrees and reach in metres, round an arm's pivot.
+priv fn on_arm(keys: [Key], pivot: Vec3) -> Vec<Key> {
+    let out: Vec<Key> = []
+    let swing: f64 = 0.0
+    // A mark straight above or below the pivot takes the swing of the first one that has any.
+    for k in keys {
+        let d = k.value.sub(pivot)
+        if is_level(d) { swing = pan_of(d); break }
+    }
+    for k in keys {
+        let d = k.value.sub(pivot)
+        if is_level(d) { swing = unwrap(pan_of(d), swing) }
+        out.push(Key { at_s: k.at_s, value: v3(swing, tilt_of(d), d.length()) })
+    }
+    out
+}
+
+/// The stretch of a take worked out at `RATE`, its margins included.
+@derive(Copy)
+priv struct Clock { pub from_s: f64, pub to_s: f64, pub start_s: f64, pub count: u64 }
+priv fn Clock.time(c: Clock, i: u64) -> f64 { c.start_s + i.to_f64() / RATE }
+priv fn shown_at(c: Clock, t: f64) -> bool { t >= c.from_s && t <= c.to_s }
+
+/// Works out the take between two moments. Marks may lie outside them: start the move before the cut.
+pub fn Shot.take(written: Shot, from_s: f64, to_s: f64) -> Take fails { Error } {
+    let s = settled(written, to_s)
+    validate(s, from_s, to_s)?
+    let start = std.f64.min(from_s, std.f64.min(s.eyes[0].at_s, s.looks[0].at_s)) - MARGIN_S
+    let clock = Clock { from_s, to_s, start_s: start, count: std.f64.ceil((to_s + MARGIN_S - start) * RATE).to_u64() + 1 }
+    let aim = aim_of(s, from_s, to_s)
+    let eyes = places_of(s, clock)
+    let plan = poses_of(s, clock, eyes, aim)?
+    let focus = focus_of(s, clock, eyes, plan, aim)?
+    stands_still(s, clock, plan)?
+    let made = relayed(s, clock, plan)
+    Take {
+        from_s, to_s, support: s.support, gate_mm: s.gate_mm, stop: s.stop, lenses: s.lenses
+        whips: [Stretch { from_s: w.from_s, to_s: w.to_s } for w in s.whips if !w.slow]
+        shot: s.clone(), start_s: start, plan: move plan, made: move made, focus: move focus, lens: lens_of(s, clock)
+    }
+}
+
+/// One stretch of the take with one thing carrying it.
+priv struct Leg { pub support: Support, pub operator: Operator, pub from_s: f64, pub to_s: f64, pub in_s: f64 = 0.0, pub out_s: f64 = 0.0 }
+
+priv fn legs_of(s: Shot, from_s: f64, to_s: f64) -> Vec<Leg> {
+    let out: Vec<Leg> = [Leg { support: s.support, operator: s.operator.clone(), from_s, to_s }]
+    for p in s.passes {
+        let n = out.len()
+        out[n - 1].to_s = p.at_s
+        out[n - 1].out_s = p.over_s
+        out.push(Leg { support: p.support, operator: p.operator.clone(), from_s: p.at_s, to_s, in_s: p.over_s })
+    }
+    out
+}
+pub fn Take.held_by(t: Take, seconds: f64) -> Support { holder(t.shot, seconds) }
+
+/// Every step of whoever carries it on this stretch.
+pub fn Take.treads(t: Take, l: Leg) -> Vec<(f64, bool)> {
+    let last = t.plan.len() - 1
+    let a = std.num.min<u64>(last, std.f64.max(0.0, (l.from_s - t.start_s - 0.5 * l.in_s - LEAD_S) * RATE).to_u64())
+    let b = std.num.min<u64>(last, std.f64.max(0.0, (l.to_s - t.start_s + 0.5 * l.out_s + 1.0) * RATE).to_u64())
+    let whole = t.shot.passes.len() == 0
+    let from = if whole { 0 } else { a }
+    treads(t.plan[from..(if whole { last } else { b }) + 1], t.start_s + from.to_f64() / RATE, 1.0 / RATE, l.support, l.operator)
+}
+
+/// Seconds of the move before it takes over that a body has felt already, so it does not start from nothing.
+priv const LEAD_S: f64 = 2.0
+
+/// The move with everybody who carries it on it, one after the other. Each one's share comes and goes
+/// smoothly while the camera changes hands.
+priv fn relayed(s: Shot, c: Clock, plan: [Six]) -> Vec<Six> {
+    let whips: Vec<Stretch> = [Stretch { from_s: w.from_s, to_s: whip_end(w) } for w in s.whips if !w.slow]
+    if s.passes.len() == 0 { return performed(plan, c.start_s, 1.0 / RATE, s.support, s.operator, whips) }
+    let out: Vec<Six> = [q for q in plan]
+    let last = c.count - 1
+    for l in legs_of(s, c.start_s, c.time(last)) {
+        let a = std.num.min<u64>(last, std.f64.max(0.0, (l.from_s - c.start_s - 0.5 * l.in_s - LEAD_S) * RATE).to_u64())
+        let b = std.num.min<u64>(last, std.f64.max(0.0, (l.to_s - c.start_s + 0.5 * l.out_s + 1.0) * RATE).to_u64())
+        let part = performed(plan[a..b + 1], c.time(a), 1.0 / RATE, l.support, l.operator, whips)
+        for i in a..=b {
+            let t = c.time(i)
+            let come = if l.in_s > 0.0 { push(t - l.from_s + 0.5 * l.in_s, l.in_s, 0.5 * l.in_s, 0.5 * l.in_s) } else { 1.0 }
+            let gone = if l.out_s > 0.0 { push(t - l.to_s + 0.5 * l.out_s, l.out_s, 0.5 * l.out_s, 0.5 * l.out_s) } else { 0.0 }
+            let share = come - gone
+            if share <= 0.0 { continue }
+            for k in 0..6 { out[i].v[k] += share * (part[i - a].v[k] - plan[i].v[k]) }
+        }
+    }
+    out
+}
+
+/// A tripod in a relay has to be standing before it is handed the camera, and until it gives it away.
+priv fn stands_still(s: Shot, c: Clock, plan: [Six]) fails { Error } {
+    if s.passes.len() == 0 { return }
+    for l in legs_of(s, c.from_s, c.to_s) {
+        if !(l.support is .Lock | .Head) { continue }
+        let a = ((l.from_s + 0.5 * l.in_s - c.start_s) * RATE).to_u64()
+        let b = std.num.min<u64>(c.count - 1, ((l.to_s - 0.5 * l.out_s - c.start_s) * RATE).to_u64())
+        for i in a..=b {
+            let d = eye_of(plan[i]).sub(eye_of(plan[a])).length()
+            let turned = (plan[i].v[3] - plan[a].v[3]).abs() + (plan[i].v[4] - plan[a].v[4]).abs() + (plan[i].v[5] - plan[a].v[5]).abs()
+            if d > 0.001 { fail refuse("The ${l.support.name()} has the camera at ${sec(c.time(i))}, but it still moves. Pass it over after the last mark, or hold there.") }
+            if l.support is .Lock && turned > 0.01 { fail refuse("The lock has the camera at ${sec(c.time(i))}, but the aim still turns. Use .Head, or pass it over later.") }
+        }
+    }
+}
+
+/// Where the camera stands, straight or swinging about its arm.
+priv fn places_of(s: Shot, c: Clock) -> Vec<Vec3> {
+    let (go, stop) = ends_of(s, s.eyes, c.from_s, c.to_s)
+    if s.arm is .Some(pivot) {
+        let path = course_of(on_arm(s.eyes, pivot), s.ease, go, stop)
+        return [{ let at = course_at(path, c.time(i)); pivot.add(heading(at.x, at.y).scale(at.z)) } for i in 0..c.count]
+    }
+    let path = course_of(s.eyes, s.ease, go, stop)
+    [course_at(path, c.time(i)) for i in 0..c.count]
+}
+
+/// Position, pan, tilt and roll. The pan is unwound all the way, so it never jumps through due south.
+priv fn poses_of(s: Shot, c: Clock, eyes: [Vec3], aim: Aim) -> Vec<Six> fails { Error } {
+    let bank = if s.rolls.len() > 0 {
+        let (a, b) = ends_of(s, s.rolls, c.from_s, c.to_s)
+        Option<Course>.Some(course_of(s.rolls, s.ease, a, b))
+    } else { Option<Course>.None }
+    let plan: Vec<Six> = []
+    // Looking straight down has no pan. Start on the first one the move gives it.
+    let pan: f64 = 0.0
+    for i in 0..c.count {
+        let d = aim.at(c.time(i)).from.sub(eyes[i])
+        if is_level(d) { pan = pan_of(d); break }
+    }
+    let turn: f64 = 0.0
+    let whip: u64 = 0
+    for i in 0..c.count {
+        let t = c.time(i)
+        let inside = shown_at(c, t)
+        let eye = eyes[i]
+        let q = aim.at(t)
+        let a = q.from.sub(eye)
+        let b = q.to.sub(eye)
+        if inside && (a.length() < 0.02 || b.length() < 0.02) {
+            for k in 1..s.looks.len() {
+                let u = s.looks[k - 1]
+                let v = s.looks[k]
+                if t > u.at_s && t < v.at_s && v.value.sub(u.value).length() > 0.1 && !followed(s, t) {
+                    fail refuse("At ${sec(t)} the aim passes through the camera on its way from one look to the next. Use shot.pan(${fixed(u.at_s, 2)}, ${fixed(v.at_s, 2)}, point) instead of the look at ${sec(v.at_s)}.")
+                }
+            }
+            fail refuse("At ${sec(t)} the camera is on top of the point it looks at. Move the point further on.")
+        }
+        if q.whip != whip {
+            pan += turn
+            turn = 0.0
+            whip = q.whip
+        }
+        let leave = if is_level(a) { unwrap(pan_of(a), pan) } else { pan }
+        if inside && q.whip == 0 && (leave - pan).abs() > 30.0 && tilt_of(a).abs() > 75.0 {
+            fail refuse("At ${sec(t)} the camera passes straight over or under the point it looks at, so the picture flips. Pass well to one side, or look at a point further ahead.")
+        }
+        pan = leave
+        let to_pan = leave
+        if q.pan > 0.0 {
+            if is_level(b) { turn = unwrap(pan_of(b) - leave, turn) }
+            // A turn that is nearly all tilt does not swing past sideways.
+            to_pan = leave + turn * q.pan + q.past_deg * std.f64.clamp(turn / 3.0, -1.0, 1.0)
+        }
+        let tilt = tilt_of(a) + (tilt_of(b) - tilt_of(a)) * q.tilt
+        let roll = if bank is .Some(tilted) { course_at(tilted, t).x } else { 0.0 }
+        plan.push(Six { v: [eye.x, -eye.z, eye.y, to_pan, tilt, roll] })
+    }
+    plan
+}
+
+/// Focus in metres. It moves evenly in 1/distance, which is how it reads on a lens barrel.
+priv fn focus_of(s: Shot, c: Clock, eyes: [Vec3], plan: [Six], aim: Aim) -> Vec<f64> fails { Error } {
+    let out: Vec<f64> = []
+    // What a turn leaves from, and focus one reading ago: a turn starts from there, even straight after another.
+    let rest: f64 = 1.0
+    let held: f64 = 1.0
+    let whip: u64 = 0
+    for i in 0..c.count {
+        let t = c.time(i)
+        let eye = eyes[i]
+        let q = aim.at(t)
+        if q.whip != whip {
+            whip = q.whip
+            rest = held
+        }
+        let forward = heading(plan[i].v[3], plan[i].v[4])
+        let turning = q.whip > 0
+        let aimed = 1.0 / std.f64.max((if turning { q.to } else { q.from }).sub(eye).length(), 0.02)
+        let near = if turning { rest + (aimed - rest) * q.pan } else { aimed }
+        let since: f64 = -1.0e9
+        for w in s.whips { if w.from_s <= t { since = w.from_s } }
+        for j in 0..s.pulls.len() {
+            let p = s.pulls[j]
+            if t <= p.from_s { break }
+            // Overtaken by a later pull that has landed, or by a turn that took focus with it.
+            if p.from_s < since || (j + 1 < s.pulls.len() && t >= s.pulls[j + 1].to_s) { continue }
+            let length = p.to_s - p.from_s
+            let done = push(t - p.from_s, length, 0.4 * length, 0.4 * length)
+            let goal = aimed
+            if p.point is .Some(point) {
+                let far = point.sub(eye).length()
+                let depth = point.sub(eye).dot(forward)
+                if turning { depth = far + (depth - far) * q.pan }
+                if depth < 0.05 {
+                    if shown_at(c, t) {
+                        fail refuse("At ${sec(t)} the focus point of the pull from ${sec(p.from_s)} is ${if depth > 0.0 { "level with" } else { "behind" }} the lens. Before the camera passes it or turns away, pull to something else or give focus back with shot.focus_on_aim(from, to).")
+                    }
+                    depth = 0.05
+                }
+                goal = 1.0 / depth
+            }
+            near += (goal - near) * done
+        }
+        held = near
+        out.push(1.0 / near)
+    }
+    out
+}
+
+/// Focal length in millimetres, changing by even steps to the eye.
+priv fn lens_of(s: Shot, c: Clock) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0..c.count {
+        let mm = std.f64.ln(s.mm)
+        for z in s.zooms {
+            let length = z.to_s - z.from_s
+            mm += (std.f64.ln(z.mm) - mm) * push(c.time(i) - z.from_s, length, 0.35 * length, 0.35 * length)
+        }
+        out.push(std.f64.exp(mm))
+    }
+    out
+}
+
+/// Smooth reading between two samples, using the ones either side for the slope.
+priv fn read(x: [Six], i: u64, u: f64) -> Six {
+    let last = x.len() - 1
+    let a = x[if i == 0 { 0 } else { i - 1 }].v
+    let b = x[i].v
+    let c = x[std.num.min<u64>(i + 1, last)].v
+    let d = x[std.num.min<u64>(i + 2, last)].v
+    let out = Six {}
+    for k in 0..6 {
+        let m = 0.5 * (c[k] - a[k])
+        let q = 0.5 * (d[k] - b[k])
+        let e = c[k] - b[k]
+        out.v[k] = b[k] + u * (m + u * (3.0 * e - 2.0 * m - q + u * (m + q - 2.0 * e)))
+    }
+    out
+}
+
+priv fn Take.pose(t: Take, x: [Six], seconds: f64) -> Pose {
+    let last = x.len() - 1
+    let at = if std.f64.is_finite(seconds) { std.f64.clamp((seconds - t.start_s) * RATE, 0.0, last.to_f64()) } else { 0.0 }
+    let i = std.num.min<u64>(at.to_u64(), last - 1)
+    let u = at - i.to_f64()
+    let s = read(x, i, u)
+    Pose {
+        eye: eye_of(s), pan_deg: s.v[3], tilt_deg: s.v[4], roll_deg: s.v[5]
+        focus_m: t.focus[i] + (t.focus[i + 1] - t.focus[i]) * u
+        mm: t.lens[i] + (t.lens[i + 1] - t.lens[i]) * u
+    }
+}
+
+/// The camera as filmed. Pure: any moment, any order, the same answer.
+pub fn Take.at(t: Take, seconds: f64) -> Pose { t.pose(t.made, seconds) }
+/// The authored move with nobody holding it. For comparing, or for a clean plate.
+pub fn Take.planned(t: Take, seconds: f64) -> Pose { t.pose(t.plan, seconds) }
+
+/// Where a point falls in the picture: x and y run from -1 to 1 across the frame, right and up, and z is
+/// its distance along the lens in metres. Nothing when it is behind the camera.
+pub fn Take.frame(t: Take, seconds: f64, point: Vec3, aspect: f64) -> Option<Vec3> {
+    let v = t.at(seconds)
+    let q = turned_by(v.pan_deg, v.tilt_deg, v.roll_deg)
+    let d = rotate(Quat { w: q.w, x: -q.x, y: -q.y, z: -q.z }, point.sub(v.eye))
+    let depth = -d.z
+    if depth < 0.01 { return .None }
+    let k = v.mm / (0.5 * t.gate_mm * depth)
+    .Some(v3(d.x * k, d.y * k * aspect, depth))
+}

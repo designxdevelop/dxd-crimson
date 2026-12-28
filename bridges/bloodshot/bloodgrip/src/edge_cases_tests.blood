@@ -1,0 +1,381 @@
+/// Shots at the edges: hard brakes, tight corners, turns back to back, exact limits.
+namespace bloodgrip
+
+priv fn refusal(s: Shot, to_s: f64) -> str { match try s.take(0.0, to_s) { .Ok(_) => "", .Err(e) => e.detail.clone() } }
+priv fn aside(pan: f64, far: f64) -> Vec3 { v3(0.0, 1.5, 0.0).add(heading(pan, 0.0).scale(far)) }
+
+/// Largest and smallest planned push while the subject brakes evenly.
+priv fn braking(t: Take, from: f64, to: f64) -> (f64, f64) {
+    let least: f64 = 1.0e9
+    let most: f64 = 0.0
+    let h: f64 = 0.02
+    for i in 0..=100 {
+        let x = from + (to - from) * i.to_f64() / 100.0
+        let a = t.planned(x + h).eye.add(t.planned(x - h).eye).sub(t.planned(x).eye.scale(2.0)).scale(1.0 / (h * h)).length()
+        least = std.f64.min(least, a)
+        most = std.f64.max(most, a)
+    }
+    (least, most)
+}
+
+test "following an even brake brakes evenly, and a car mount stays on its car" {
+    // 14 m/s, then 5 m/s² from t = 3.
+    let car: fn(f64) -> Vec3 = { t =>
+        let b = std.f64.clamp(t - 3.0, 0.0, 2.8)
+        v3(0.0, 1.2, -(14.0 * std.f64.min(t, 3.0) + 14.0 * b - 2.5 * b * b))
+    }
+    let s = Shot.on(.Vehicle)
+    s.follow(0.0, 8.0, v3(1.2, 0.3, -0.6)) { t => car(t) }
+    let t = s.take(0.0, 8.0)?
+    let (least, most) = braking(t, 3.3, 5.5)
+    assert least > 4.6 && most < 5.4
+    for i in 0..=160 {
+        let x = 0.05 * i.to_f64()
+        assert t.planned(x).eye.sub(car(x)).sub(v3(1.2, 0.3, -0.6)).length() < 0.03
+    }
+    assert t.check(60.0).is_clean()
+    let w = Shot.on(.Stabilizer)
+    w.follow(0.0, 8.0, v3(0.0, 0.3, 3.0)) { t => car(t).scale(0.2) }
+    let (_, hard) = braking(w.take(0.0, 8.0)?, 3.3, 5.5)
+    assert hard < 1.3
+}
+
+test "a follow is already going at the cut" {
+    let s = Shot.on(.Shoulder)
+    s.follow(0.0, 8.0, v3(0.0, 0.1, 2.0)) { t => v3(0.0, 1.5, -1.4 * t) }
+    let t = s.take(0.0, 8.0)?
+    for i in 0..79 { assert near(t.planned(0.1 * i.to_f64()).eye.z - t.planned(0.1 * i.to_f64() + 0.1).eye.z, 0.14, 0.001) }
+    assert t.check(24.0).findings.len() == 0
+}
+
+test "trailing somebody round a corner stays behind them, in frame and possible" {
+    // Down the hall at 1.3 m/s, then right.
+    let walker: fn(f64) -> Vec3 = { t => if t < 4.0 { v3(0.0, 1.5, -1.3 * t) } else { v3(1.3 * (t - 4.0), 1.5, -5.2) } }
+    for kind in 0..2 {
+        let s = Shot.on(if kind == 0 { .Shoulder } else { .Stabilizer })
+        s.trail(0.0, 10.0, v3(0.4, 0.1, 2.4)) { t => walker(t) }
+        let t = s.take(0.0, 10.0)?
+        assert near(t.planned(0.5).eye.sub(walker(0.5)).sub(v3(0.4, 0.1, 2.4)).length(), 0.0, 0.02)
+        assert near(t.planned(9.0).eye.sub(walker(9.0)).sub(v3(-2.4, 0.1, 0.4)).length(), 0.0, 0.02)
+        assert t.keeps(0.0, 10.0, 16.0 / 9.0, 0.5) { x => walker(x) }.len() == 0
+        assert t.check(60.0).is_clean()
+    }
+    // Somebody who stands still for a while keeps the camera where it is.
+    let still = Shot.on(.Shoulder)
+    still.trail(0.0, 6.0, v3(0.0, 0.1, 2.0)) { _ => v3(1.0, 1.5, 1.0) }
+    assert still.take(0.0, 6.0)?.planned(5.0).eye.sub(v3(1.0, 1.6, 3.0)).length() < 1.0e-6
+}
+
+test "a fault inside a follow is never blamed on marks nobody made" {
+    let s = Shot.on(.Stabilizer)
+    s.follow(0.0, 8.0, v3(0.0, 0.1, 3.0)) { t => v3(0.0, 1.5, -9.0 * std.f64.min(t, 4.0)) }
+    let t = s.take(0.0, 8.0)?
+    let r = t.check(24.0)
+    assert !r.is_clean() && !r.text().contains("marks at") && r.text().contains("The one it follows")
+    let hit = t.touches([Solid { centre: v3(0.0, 1.5, -10.0), half: v3(1.0, 1.5, 0.1) }], 0.1)
+    assert hit.len() == 1 && hit[0].fix.contains("change the offset")
+}
+
+test "a move through three even marks does not sag in the middle" {
+    let s = Shot.on(.Dolly)
+    for i in 0..3 { s.mark(4.0 * i.to_f64(), v3(0.0, 1.5, 8.0 - 4.0 * i.to_f64()), v3(0.0, 1.5, -20.0)) }
+    let t = s.take(-1.0, 9.0)?
+    let pace: fn(Take, f64) -> f64 = { t, x => (t.planned(x + 0.05).eye.z - t.planned(x - 0.05).eye.z).abs() * 10.0 }
+    let peak: f64 = 0.0
+    for i in 0..=80 { peak = std.f64.max(peak, pace(t, 0.1 * i.to_f64())) }
+    assert pace(t, 4.0) > 0.9 * peak
+}
+
+test "turning back stops exactly on the mark" {
+    let s = Shot.on(.Dolly)
+    s.mark(0.0, v3(0.0, 1.5, 6.0), v3(0.0, 1.5, 0.0))
+    s.mark(5.0, v3(0.0, 1.5, 1.0), v3(0.0, 1.5, 0.0))
+    s.mark(7.0, v3(0.0, 1.5, 1.5), v3(0.0, 1.5, 0.0))
+    let t = s.take(-1.0, 8.0)?
+    for i in 0..=80 { assert t.planned(0.1 * i.to_f64()).eye.z > 1.0 - 1.0e-6 }
+}
+
+test "focus never jumps between turns that follow each other directly" {
+    let s = Shot.on(.Head)
+    s.mark(0.0, v3(0.0, 1.5, 0.0), aside(0.0, 2.0))
+    s.pan(1.0, 2.5, aside(40.0, 8.0))
+    s.pan(2.5, 4.0, aside(80.0, 4.0))
+    let t = s.take(0.0, 5.0)?
+    for i in 1..600 {
+        let a = 1.0 / t.planned((i - 1).to_f64() / 120.0).focus_m
+        assert (1.0 / t.planned(i.to_f64() / 120.0).focus_m - a).abs() < 0.02
+    }
+    assert near(t.planned(4.5).focus_m, 4.0, 1.0e-6)
+}
+
+test "a move alongside that leaves at speed keeps looking straight across" {
+    let s = Shot.on(.Dolly)
+    s.mark(-1.0, v3(0.0, 1.5, 3.0), v3(0.0, 1.5, 0.0))
+    s.mark(5.1, v3(8.54, 1.5, 3.0), v3(8.54, 1.5, 0.0))
+    let t = s.take(0.0, 5.0)?
+    for i in 0..=50 { assert t.planned(0.1 * i.to_f64()).pan_deg.abs() < 0.001 }
+}
+
+test "a whip lands as declared whatever carries it and however heavy it is" {
+    for on in [Support.Crane, Support.Jib, Support.Drone, Support.Dolly, Support.Head] { for heavy in [false, true] {
+        let q = Shot.on(on)
+        if heavy { q.operator.kg = .Some(usual_kg(on) * reach_of(on)) }
+        q.mark(0.0, aside(0.0, 0.0), aside(0.0, 5.0))
+        q.whip(2.0, 2.75, aside(90.0, 5.0), Landing {})
+        let t = q.take(0.0, 5.0)?
+        for i in 0..=150 { assert t.at(2.75 + 0.015 * i.to_f64()).pan_deg - 90.0 < 0.95 }
+    } }
+    for kg in [2.0f64, 9.0, 30.0, 54.0] {
+        for rough_hand in [false, true] {
+            let s = Shot.on(.Shoulder)
+            s.operator = Operator { kg: .Some(kg), manner: if rough_hand { .Rough } else { .Carried }, breath: 0.0, steps: 0.0, tremor: 0.0 }
+            s.mark(0.0, aside(0.0, 0.0), aside(0.0, 5.0))
+            s.whip(2.0, 2.6, aside(63.0, 5.0), Landing {})
+            let t = s.take(0.0, 5.0)?
+            let past = t.at(2.6).pan_deg - 63.0
+            assert past > 0.5 && past < 0.9
+            assert (t.at(3.4).pan_deg - 63.0).abs() < 0.1 && t.at(2.6).roll_deg.abs() < 0.3
+        }
+    }
+}
+
+test "a whip and its settling both get a cure, and the cures work" {
+    let s = Shot.on(.Head)
+    s.mark(0.0, aside(0.0, 0.0), aside(0.0, 5.0))
+    s.whip(1.0, 1.4, aside(90.0, 5.0), Landing { settle_s: 0.2, overshoot_deg: 2.0 })
+    let text = s.take(0.0, 4.0)?.check(24.0).text()
+    assert text.contains("Make the whip at 1.00 s last") && text.contains("Set its settle_s to") && !text.contains("does not cure")
+    let two = Shot.on(.Head)
+    two.mark(0.0, aside(0.0, 0.0), aside(0.0, 5.0))
+    two.whip(1.0, 1.3, aside(90.0, 5.0), Landing {})
+    two.whip(1.8, 2.1, aside(0.0, 5.0), Landing {})
+    let both = two.take(0.0, 4.0)?.check(24.0).text()
+    assert !both.contains("does not cure") && both.contains("Make the whip at 1.80 s last") && both.contains("move everything after it later")
+}
+
+test "two hard legs in one move get a line each, not a slower film" {
+    let s = Shot.on(.Dolly)
+    let t: f64 = 0.0
+    for i in 0..8 {
+        s.mark(t, v3(0.0, 1.5, 10.0 - 1.5 * i.to_f64()), v3(0.0, 1.5, -20.0))
+        t += if i == 1 || i == 5 { 0.5 } else { 2.0 }
+    }
+    let r = s.take(0.0, 11.0)?.check(24.0)
+    let text = r.text()
+    assert !text.contains("Stretch everything")
+    assert text.contains("between the marks at 2.00 and 2.50 s") && text.contains("between the marks at 8.50 and 9.00 s")
+}
+
+test "looks on opposite sides of the camera are sent to a pan" {
+    let s = Shot.on(.Shoulder)
+    s.mark(0.0, aside(0.0, 0.0), aside(0.0, 4.0))
+    s.look(4.0, aside(180.0, 4.0))
+    assert refusal(s, 5.0).contains("Use shot.pan(0.00, 4.00, point)")
+    let q = Shot.on(.Shoulder)
+    q.mark(0.0, aside(0.0, 0.0), aside(0.0, 4.0))
+    q.look(4.0, aside(170.0, 4.0))
+    assert q.take(0.0, 5.0)?.check(24.0).text().contains("Use shot.pan(0.00, 4.00, point)")
+    let good = Shot.on(.Shoulder)
+    good.mark(0.0, aside(0.0, 0.0), aside(0.0, 4.0))
+    good.pan(0.0, 4.0, aside(170.0, 4.0))
+    assert good.take(0.0, 5.0)?.check(24.0).is_clean()
+}
+
+test "advice followed to the letter works on random hard moves" {
+    let c = Chance { seed: 77 }
+    let cured: u64 = 0
+    let asked: u64 = 0
+    let kinds: [Support; 5] = [.Dolly, .Shoulder, .Stabilizer, .Crane, .Drone]
+    for i in 0..24 {
+        let u: fn(Chance, u64) -> f64 = { c, k => roll_unit(c, k) }
+        let k = i * 8
+        let length = 0.6 + 1.8 * u(c, k)
+        let support = kinds[i % 5]
+        let build: fn(Support, f64, f64, f64, f64) -> Shot = { support, length, x, z, look =>
+            let s = Shot.on(support)
+            s.mark(0.0, v3(0.0, 1.5, 6.0), v3(0.0, 1.4, -4.0))
+            s.mark(length, v3(x, 1.7, 6.0 - z), v3(look, 1.4, -4.0))
+            s
+        }
+        let x = 3.0 * u(c, k + 1) - 1.5
+        let z = 1.0 + 4.0 * u(c, k + 2)
+        let look = 4.0 * u(c, k + 3) - 2.0
+        let r = build(support, length, x, z, look).take(0.0, 9.0)?.check(24.0)
+        if r.is_clean() { continue }
+        asked += 1
+        // "Put 2.8 s between the marks at ..."
+        let words = r.text().split("Put ")
+        let next: str = ""
+        let n: u64 = 0
+        for w in words { if n == 1 { next = w.clone() }; n += 1 }
+        let number: f64 = 0.0
+        for w in next.split(" ") { number = (try std.num.parse_f64(w)).ok() ?? 0.0; break }
+        if number > 0.0 && build(support, number, x, z, look).take(0.0, 9.0)?.check(24.0).is_clean() { cured += 1 }
+    }
+    assert asked > 12 && cured == asked
+}
+
+test "limits hold at their exact values, and settings that would do nothing are refused" {
+    for from in [0.5f64, 1.0, 1.1, 2.1] {
+        let s = Shot.on(.Head)
+        s.mark(0.0, aside(0.0, 0.0), aside(0.0, 4.0))
+        s.whip(from, from + 0.2, aside(20.0, 4.0), Landing {})
+        assert refusal(s, 4.0) == ""
+    }
+    let car = Shot.on(.Vehicle)
+    car.mark(0.0, aside(0.0, 0.0), aside(0.0, 4.0))
+    car.operator.kg = .Some(120.0)
+    assert refusal(car, 2.0).contains("13.3 to 30 kg")
+    let rough_dolly = Shot.on(.Dolly)
+    rough_dolly.mark(0.0, aside(0.0, 0.0), aside(0.0, 4.0))
+    rough_dolly.operator.manner = .Rough
+    assert refusal(rough_dolly, 2.0).contains("Only a .Shoulder or .Hip")
+}
+
+test "an outside move is told to slow down as a whole, or to ease" {
+    let whole: fn(f64, f64) -> Pose = { t, k =>
+        let u = std.f64.clamp((t - 1.0) / (1.9 * k), 0.0, 1.0)
+        Pose { eye: v3(0.0, 1.5, -6.5 * u * u * u * (u * (6.0 * u - 15.0) + 10.0)) }
+    }
+    let r = inspect("push", Inspection { to_s: 5.0, fps: 24.0 }) { t => whole(t, 1.0) }?
+    assert r.count(.Fault) > 0 && r.text().contains("times as long")
+    assert inspect("push", Inspection { to_s: 5.0, fps: 24.0 }) { t => whole(t, 1.25) }?.is_clean()
+    let blunt = inspect("pan", Inspection { to_s: 5.0, fps: 24.0 }) { t => Pose { eye: v3(0.0, 1.5, 0.0), pan_deg: 40.0 * std.f64.clamp(t - 1.0, 0.0, 3.0) } }?
+    assert !blunt.is_clean() && blunt.text().contains("ease in and out over")
+}
+
+test "a lens or focus that jumps is seen, and a zoom is not" {
+    let r = inspect("pop", Inspection { to_s: 4.0 }) { t => Pose { eye: v3(0.0, 1.5, -0.5 * t), mm: if t < 2.0 { 24.0 } else { 80.0 }, focus_m: if t < 1.0 { 1.0 } else { 4.0 } } }?
+    let lens = false
+    let focus = false
+    for f in r.findings { if f.rule == "lens.jump" { lens = true }; if f.rule == "focus.jump" { focus = true } }
+    assert lens && focus
+    let s = Shot.on(.Lock)
+    s.mark(0.0, aside(0.0, 0.0), aside(0.0, 4.0))
+    s.zoom(1.0, 1.6, 85.0)
+    s.pull(1.0, 1.4, aside(3.0, 1.0))
+    assert s.take(0.0, 3.0)?.check(24.0).findings.len() == 0
+}
+
+test "slow walking takes short steps" {
+    // Zero crossings of the height give the steps.
+    let pace: fn(f64) -> f64 = { v =>
+        let s = Shot.on(.Shoulder)
+        s.operator = Operator { breath: 0.0, response: 0.0, tremor: 0.0 }
+        s.mark(-1.0, v3(0.0, 1.5, 0.0), v3(0.0, 1.5, -90.0))
+        s.mark(41.0, v3(0.0, 1.5, -42.0 * v), v3(0.0, 1.5, -90.0))
+        let n: u64 = 0
+        if (try s.take(0.0, 40.0)).ok() is .Some(t) {
+            for i in 1..2400 { if (t.at(i.to_f64() / 60.0).eye.y - 1.5) * (t.at((i - 1).to_f64() / 60.0).eye.y - 1.5) < 0.0 { n += 1 } }
+        }
+        n.to_f64() / 80.0
+    }
+    assert near(pace(0.25), 0.8, 0.2) && near(pace(1.3), 1.85, 0.2)
+}
+
+test "the ordinary hand never faults a move its support can make, at any weight or speed" {
+    for s in [Support.Shoulder, Support.Hip, Support.Crane, Support.Drone] { for v in [1.4f64, 2.8] { for w in 0..2 {
+        let q = Shot.on(s)
+        q.operator.kg = .Some(usual_kg(s) * (if w == 0 { 1.0 / reach_of(s) } else { reach_of(s) }))
+        q.mark(0.0, v3(0.0, 1.5, 0.0), v3(0.0, 1.5, -100.0))
+        q.stand(5.0, v3(0.0, 1.5, -2.5 * v * (if s is .Crane { 1.0 } else { 2.0 })))
+            assert q.take(0.0, 7.0)?.check(60.0).is_clean()
+    } } }
+}
+
+test "a hold before a whip and a hold after it are the same shot" {
+    let build: fn(u64) -> Shot = { order =>
+        let s = Shot.on(.Shoulder)
+        s.mark(0.0, aside(0.0, 0.0), aside(0.0, 4.0))
+        if order == 0 { s.hold(4.6) }
+        s.whip(1.5, 2.3, aside(90.0, 4.0), Landing {})
+        if order == 1 { s.hold(4.6) }
+        s.mark(9.0, v3(2.0, 1.5, 0.0), aside(90.0, 4.0))
+        if order == 2 { s.hold(9.5) }
+        s
+    }
+    for order in 0..3 {
+        let t = build(order).take(0.0, 9.0)?
+        for x in [2.9f64, 4.0, 5.0, 6.0, 8.0] { assert near(t.planned(x).pan_deg, 90.0, 0.01) }
+        if order < 2 { assert t.planned(4.5).eye.sub(aside(0.0, 0.0)).length() < 1.0e-9 }
+    }
+}
+
+test "a car mount turns with its car" {
+    let car: fn(f64) -> Vec3 = { t => v3(15.0 - 15.0 * std.f64.cos(0.4 * t), 1.2, -15.0 * std.f64.sin(0.4 * t)) }
+    let s = Shot.on(.Vehicle)
+    s.trail(0.0, 8.0, v3(0.0, 0.8, 6.0)) { t => car(t) }
+    let t = s.take(0.0, 8.0)?
+    for i in 0..=16 {
+        let x = 0.5 * i.to_f64()
+        assert near(unwrap(t.planned(x).pan_deg, 0.4 * x / RAD), 0.4 * x / RAD, 0.3)
+    }
+    assert t.check(24.0).is_clean()
+}
+
+test "somebody who stands and turns back is not circled before they do" {
+    let walker: fn(f64) -> Vec3 = { t => v3(0.0, 1.5, if t < 3.0 { -1.3 * t } else if t < 6.0 { -3.9 } else { -3.9 + 1.3 * (t - 6.0) }) }
+    let s = Shot.on(.Shoulder)
+    s.trail(0.0, 11.0, v3(0.0, 0.05, 2.4)) { t => walker(t) }
+    let t = s.take(0.0, 11.0)?
+    assert t.planned(5.0).pan_deg.abs() < 1.0
+    assert near(t.planned(10.5).pan_deg.abs(), 180.0, 3.0)
+    assert t.check(24.0).is_clean()
+}
+
+test "a follow knows nothing of the shots before and after it" {
+    let face: fn(f64) -> Vec3 = { t => if t < 8.0 { v3(0.0, 1.5, -1.3 * t) } else { v3(20.0 + 1.3 * (t - 8.0), 1.5, 5.0) } }
+    for turning in [false, true] {
+        let s = Shot.on(.Shoulder)
+        if turning { s.trail(8.0, 13.0, v3(0.5, 0.05, 2.6)) { t => face(t) } } else { s.follow(8.0, 13.0, v3(0.5, 0.05, 2.6)) { t => face(t) } }
+        let t = s.take(8.0, 13.0)?
+        assert t.check(60.0).peak_speed < 1.4
+        let e = Shot.on(.Shoulder)
+        if turning { e.trail(2.0, 8.0, v3(0.5, 0.05, 2.6)) { t => face(t) } } else { e.follow(2.0, 8.0, v3(0.5, 0.05, 2.6)) { t => face(t) } }
+        assert e.take(2.0, 8.0)?.check(60.0).peak_speed < 1.4
+    }
+}
+
+test "a follow that ends within the take rolls to a stop" {
+    for on in [Support.Shoulder, Support.Stabilizer] {
+        let s = Shot.on(on)
+        s.follow(0.0, 5.0, v3(0.5, 0.05, 2.0)) { t => v3(0.0, 1.5, -1.3 * t) }
+        s.whip(5.0, 5.8, v3(5.0, 1.5, -6.0), Landing {})
+        let r = s.take(0.0, 8.0)?.check(60.0)
+        assert r.is_clean()
+    }
+    let inside = Shot.on(.Shoulder)
+    inside.follow(0.0, 5.0, v3(0.5, 0.05, 2.0)) { t => v3(0.0, 1.5, -1.3 * t) }
+    inside.whip(3.0, 3.8, v3(5.0, 1.5, -6.0), Landing {})
+    assert refusal(inside, 8.0).contains("while the camera still follows somebody")
+    let empty = Shot.on(.Shoulder)
+    empty.trail(2.0, 2.0, v3(0.5, 0.05, 2.0)) { t => v3(0.0, 1.5, -1.3 * t) }
+    assert refusal(empty, 5.0) != ""
+}
+
+test "a pan beside a whip has a cure, and a hard turn is not called a jump" {
+    let s = Shot.on(.Head)
+    s.mark(0.0, aside(0.0, 0.0), aside(0.0, 5.0))
+    s.pan(0.5, 1.7, aside(120.0, 5.0))
+    s.whip(1.8, 2.1, aside(30.0, 5.0), Landing {})
+    assert !s.take(0.0, 4.0)?.check(24.0).text().contains("does not cure")
+    let q = Shot.on(.Stabilizer)
+    q.mark(0.0, aside(0.0, 0.0), aside(0.0, 5.0))
+    q.look(1.0, aside(0.0, 5.0))
+    q.look(1.1, aside(20.0, 5.0))
+    let text = q.take(0.0, 4.0)?.check(24.0).text()
+    assert !text.contains("will not mend") && text.contains("between the marks at 1.00 and 1.10 s")
+}
+
+test "nothing rolls back before it starts" {
+    let s = Shot.on(.Dolly)
+    for k in [(0.0f64, 0.0f64), (3.5, 1.75), (5.7, 6.25), (8.7, 9.25), (12.0, 13.0)] { s.mark(k.0, v3(0.0, 1.2, -k.1), v3(0.0, 1.2, -300.0)) }
+    let t = s.take(-0.5, 12.5)?
+    for i in 0..300 { assert t.planned(0.01 * i.to_f64()).eye.z < 1.0e-6 }
+}
+
+test "somebody who creeps along is still trailed from behind" {
+    let s = Shot.on(.Shoulder)
+    s.trail(0.0, 10.0, v3(0.0, 0.05, 2.0)) { t => v3(0.2 * t, 1.5, 0.0) }
+    assert near(s.take(0.0, 10.0)?.planned(5.0).pan_deg, 90.0, 1.0)
+}

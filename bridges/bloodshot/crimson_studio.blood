@@ -29,6 +29,7 @@ priv struct Design {
     rim_power: f32, fill: f32, wall: f32, floor: f32
     lens: f32, aperture: f32, elevation: f32, crane: f32, arc: f32
     distance: f32, dolly: f32, aim: f32, offset: f32, focus: f32, rack: f32, yaw: f32, gate: f32
+    support: bloodgrip.Support, shake: f64
     exposure: f32, contrast: f32, bloom: f32, grain: f32, vignette: f32, print: f32
 }
 
@@ -47,6 +48,17 @@ priv struct Settings {
 
 priv const RAD: f32 = std.f32.PI / 180.0
 priv const CLEAR_GLASS: f32 = 0.1
+/// One studio scene unit is ten centimetres, so BloodGrip receives metres.
+priv const UNIT_M: f64 = 0.1
+
+priv fn support_of(name: str) -> bloodgrip.Support {
+    match name {
+        "lock" => .Lock, "head" => .Head, "slider" => .Slider, "pedestal" => .Pedestal
+        "jib" => .Jib, "crane" => .Crane, "shoulder" => .Shoulder, "hip" => .Hip
+        "stabilizer" => .Stabilizer, "gimbal" => .Gimbal, "vehicle" => .Vehicle
+        "drone" => .Drone, "fpv" => .Fpv, "virtual" => .Virtual, _ => .Dolly
+    }
+}
 
 priv fn value(mut params: bloodshot.FilmParams, name: str, initial: f64, min: f64, max: f64, help: str) -> f32 fails { bloodshot.Error } {
     params.float(bloodshot.FloatParam { name: name.clone(), domain: .Look, initial, min, max, help: help.clone() })?.to_f32()
@@ -134,6 +146,15 @@ priv fn studio_design(mut params: bloodshot.FilmParams, color: ui.Color, shape: 
         rack: optic(mut params, "rack", 0.0, -1.5, 1.5, "Focus shift in 10 cm units")?
         yaw: optic(mut params, "yaw", -0.5 * orbit, -180.0, 180.0, "Initial subject rotation in degrees")? * RAD
         gate: optic(mut params, "gate", 1.0, 1.0, 8.0, "Automatic safety correction from scouting")?
+        support: support_of(params.choice(bloodshot.ChoiceParam {
+            name: "support", domain: .Camera, initial: "dolly", choices: [
+                "dolly", "slider", "pedestal", "jib", "crane", "head", "lock",
+                "shoulder", "hip", "stabilizer", "gimbal", "vehicle", "drone", "fpv", "virtual"
+            ], help: "BloodGrip support that carries the camera"
+        })?)
+        shake: params.float(bloodshot.FloatParam {
+            name: "shake", domain: .Camera, initial: 1.0, min: 0.0, max: 4.0, help: "How much of the support's body shows"
+        })?
         exposure: value(mut params, "exposure", 0.0, -4.0, 4.0, "Exposure offset in stops")?
         contrast: value(mut params, "contrast", 1.0, 0.6, 1.5, "Log contrast")?
         bloom: value(mut params, "bloom", 0.0, 0.0, 0.6, "Highlight bloom")?
@@ -220,6 +241,7 @@ priv struct Studio {
     glow: bloodshot.Map3D
     feather: bloodshot.Map3D
     softbox: bloodshot.MeshId
+    take: Option<bloodgrip.Take>
 }
 
 @derive(Copy)
@@ -818,11 +840,9 @@ priv fn turn(q: Settings, t: f32) -> bloodshot.Transform3D {
     bloodshot.Transform3D {}.yaw(q.orbit * (t - pivot))
 }
 
-// A 24 mm gate, 10 cm scene units. Set camera distance once from the object
-// envelope, independent of focal length, to keep changing the lens meaningful.
-priv fn take_lens(q: Settings, bounds: Bounds, t: f32, aspect: f32) -> bloodshot.Camera3D {
+// A directed studio view in scene units before BloodGrip puts a body on it.
+priv fn directed_view(q: Settings, bounds: Bounds, t: f32, aspect: f32) -> (bloodshot.V3, bloodshot.V3, f32) {
     let d = q.design
-    if !d.enabled { return lens_for(q.subject, bounds, q.orbit, t, aspect) }
     let a = d.arc * RAD * (t - 0.5)
     let e = (d.elevation + d.crane * t) * RAD
     let target = v(bounds.w * d.offset, bounds.h * d.aim, 0.0)
@@ -832,8 +852,58 @@ priv fn take_lens(q: Settings, bounds: Bounds, t: f32, aspect: f32) -> bloodshot
     let arm = v(std.f32.sin(a) * std.f32.cos(e), std.f32.sin(e), std.f32.cos(a) * std.f32.cos(e))
     let eye = target.add(arm.mul(distance))
     let focus = std.num.max<f32>(0.05, distance - 0.47 * bounds.d + d.focus + d.rack * t)
+    (eye, target, focus)
+}
+
+// A 24 mm gate, 10 cm scene units. Set camera distance once from the object
+// envelope, independent of focal length, to keep changing the lens meaningful.
+priv fn take_lens(q: Settings, bounds: Bounds, t: f32, aspect: f32) -> bloodshot.Camera3D {
+    let d = q.design
+    if !d.enabled { return lens_for(q.subject, bounds, q.orbit, t, aspect) }
+    let (eye, target, focus) = directed_view(q, bounds, t, aspect)
     let lens = bloodshot.Camera3D.photograph(eye, target, focus, 0.24 * d.gate, d.lens * 0.01, d.aperture)
     bloodshot.Camera3D { blades: 9u32, ..lens }
+}
+
+// BloodGrip works in metres. A studio move is evaluated once here and then
+// read at any shutter moment, so every frame sees the same weighted camera.
+priv fn camera_span(q: Settings) -> f64 {
+    std.f64.clamp(q.duration_ns.to_f64() / 1.0e9, 0.1, 900.0)
+}
+
+priv fn camera_take(q: Settings, bounds: Bounds) -> Option<bloodgrip.Take> fails { bloodgrip.Error } {
+    let d = q.design
+    if !d.enabled { return .None }
+    let (eye0, target0, _) = directed_view(q, bounds, 0.0, 1.0)
+    let (eye1, target1, _) = directed_view(q, bounds, 1.0, 1.0)
+    let shot = bloodgrip.Shot.on(d.support)
+    shot.mm = d.lens.to_f64()
+    shot.stop = d.aperture.to_f64()
+    shot.operator.shake = d.shake
+    let span = camera_span(q)
+    shot.mark(0.0, bloodgrip.from_scene(eye0).scale(UNIT_M), bloodgrip.from_scene(target0).scale(UNIT_M))
+    shot.mark(span, bloodgrip.from_scene(eye1).scale(UNIT_M), bloodgrip.from_scene(target1).scale(UNIT_M))
+    .Some(shot.take(0.0, span)?)
+}
+
+priv fn aspect_scale(bounds: Bounds, aspect: f32) -> f32 {
+    let wide = std.num.max<f32>(bounds.h, bounds.w)
+    let fit = std.num.max<f32>(bounds.h, bounds.w / std.num.max<f32>(aspect, 0.01))
+    (2.72 * fit + 0.5 * bounds.d) / (2.72 * wide + 0.5 * bounds.d)
+}
+
+priv fn camera_at(q: Settings, bounds: Bounds, take: bloodgrip.Take, seconds: f64, eased: f32, aspect: f32) -> bloodshot.Camera3D {
+    let d = q.design
+    let pose = take.at(seconds)
+    let k = aspect_scale(bounds, aspect)
+    let centre = v(bounds.w * d.offset, bounds.h * d.aim, 0.0)
+    let raw_eye = pose.eye.scale(1.0 / UNIT_M).to_scene()
+    let eye = centre.add(raw_eye.sub(centre).mul(k))
+    let forward = pose.forward()
+    let look = eye.add(forward.scale(1.0 / UNIT_M).to_scene().mul(std.num.max<f32>(pose.focus_m.to_f32() * k, 0.01)))
+    let focus = std.num.max<f32>(0.05, pose.focus_m.to_f32() * 10.0 * k - 0.47 * bounds.d + d.focus + d.rack * eased)
+    let lens = bloodshot.Camera3D.photograph(eye, look, focus, 0.24 * d.gate, d.lens * 0.01, d.aperture)
+    bloodshot.Camera3D { blades: 9u32, roll_deg: pose.roll_deg.to_f32(), ..lens }
 }
 
 priv fn pose(part: Part, rotation: bloodshot.Transform3D, lift: f32, t: f32) -> bloodshot.Transform3D {
@@ -957,13 +1027,25 @@ priv fn motion_window(q: Settings, ns: u64, fps: bloodshot.Fps, shutter: f32) ->
         let t = ease(phase)
         return (t, t, ease(phase + std.num.min<f32>(0.04, shutter / bloodshot.secs(q.duration_ns))))
     }
+    let (a, b, c) = camera_phases(q, ns, fps, shutter)
+    (ease(a), ease(b), ease(c))
+}
+
+// The raw normalized times of the shutter. BloodGrip eases its own path and
+// weighs the move in real seconds, so it reads this clock directly.
+priv fn camera_phases(q: Settings, ns: u64, fps: bloodshot.Fps, shutter: f32) -> (f32, f32, f32) {
+    if !q.design.enabled {
+        let phase = ns.to_f32() / q.duration_ns.to_f32()
+        let t = ease(phase)
+        return (t, t, ease(phase + std.num.min<f32>(0.04, shutter / bloodshot.secs(q.duration_ns))))
+    }
     let count = bloodshot.total_frames_for(q.duration_ns, fps)
     if count <= 1 || ns == 0 { return (0.0, 0.0, 0.0) }
     let last = bloodshot.frame_to_ns(count - 1, fps)
     if ns >= last { return (1.0, 1.0, 1.0) }
     let phase = (ns.to_f64() / last.to_f64()).to_f32()
     let half = std.num.min<f32>(0.02, 0.5 * shutter / bloodshot.secs(last))
-    (ease(phase - half), ease(phase), ease(phase + half))
+    (std.num.clamp<f32>(phase - half, 0.0, 1.0), phase, std.num.clamp<f32>(phase + half, 0.0, 1.0))
 }
 
 // The sampler cares if the picture changes. Metal only needs motion
@@ -1037,11 +1119,22 @@ impl bloodshot.Painter for Studio {
         view.stack("Studio", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _view => () }
         let q = r.settings
         let (start, t, end) = motion_window(q, sample.t_ns, stage.output.fps, stage.shutter_s)
+        let (open_phase, center_phase, close_phase) = camera_phases(q, sample.t_ns, stage.output.fps, stage.shutter_s)
+        let span = camera_span(q)
         let aspect = stage.canvas.w / stage.canvas.h
         let d = q.design
-        let lens = take_lens(q, r.bounds, start, aspect)
-        if moving_lens(d) { stage.scene3d.begin_shutter(lens, take_lens(q, r.bounds, end, aspect), trace(q, sample.frame)) }
-        else { stage.scene3d.begin(lens, trace(q, sample.frame)) }
+        let lens = if r.take is .Some(cam) {
+            camera_at(q, r.bounds, cam, center_phase.to_f64() * span, t, aspect)
+        } else { take_lens(q, r.bounds, start, aspect) }
+        if r.take is .Some(cam) {
+            if moving_lens(d) || !(d.support is .Lock) {
+                stage.scene3d.begin_shutter(
+                    camera_at(q, r.bounds, cam, open_phase.to_f64() * span, start, aspect),
+                    camera_at(q, r.bounds, cam, close_phase.to_f64() * span, end, aspect), trace(q, sample.frame))
+            } else { stage.scene3d.begin(lens, trace(q, sample.frame)) }
+        } else if moving_lens(d) {
+            stage.scene3d.begin_shutter(lens, take_lens(q, r.bounds, end, aspect), trace(q, sample.frame))
+        } else { stage.scene3d.begin(lens, trace(q, sample.frame)) }
         let a = turn(q, start)
         let b = turn(q, end)
         for part in r.pieces {
@@ -1073,7 +1166,7 @@ impl bloodshot.Painter for Studio {
                 let y = r.bounds.h + t * d.lift
                 let z = r.bounds.d * 0.5
                 let center = turn(q, t)
-                stage.subject("Subject", take_lens(q, r.bounds, t, aspect).finder(aspect), [
+                stage.subject("Subject", lens.finder(aspect), [
                     center.point(v(-x, 0.0, z)), center.point(v(x, 0.0, z)), center.point(v(-x, y, z)), center.point(v(x, y, z))
                     center.point(v(-x, 0.0, -z)), center.point(v(x, 0.0, -z)), center.point(v(-x, y, -z)), center.point(v(x, y, -z))
                 ])
@@ -1176,7 +1269,7 @@ priv fn metal_silk(u: f32, t: f32) -> f32 {
     ui.clamp01((edge * broad * 0.88 + narrow * 0.68) * std.f32.sin(std.f32.PI * t))
 }
 
-priv fn film(q: Settings, artwork: str, profile: str) -> bloodshot.Scene<Studio> needs { bloodshot.Host } fails { bloodshot.Error } {
+priv fn film(q: Settings, artwork: str, profile: str) -> bloodshot.Scene<Studio> needs { bloodshot.Host } fails { bloodshot.Error, bloodgrip.Error } {
     let g = bloodshot.Geometry3D {}
     let subject = if profile.is_empty() { model(mut g, q, artwork)? } else { turned_product(mut g, q, profile)? }
     let feather = bloodshot.Map3D {}
@@ -1201,11 +1294,12 @@ priv fn film(q: Settings, artwork: str, profile: str) -> bloodshot.Scene<Studio>
     }
     let radius = if q.design.enabled { std.num.max<f32>(1.19, subject.bounds.w * 0.57) } else { 1.19f32 }
     let (sweep, glow) = cyclorama(mut g, q.design)?
+    let take = camera_take(q, subject.bounds)?
     let rig = Studio {
         settings: q, bounds: subject.bounds, pieces: move subject.pieces
         halo: g.add(bloodshot.Mesh3D.ring(if q.design.enabled { radius - 0.03 } else { 1.16 }, radius, 0.033, 0.013, 144))
         sweep, glow, feather, tabletop: if q.design.enabled { .Some(tabletop(mut g)) } else { .None }
-        softbox: g.add(bloodshot.Mesh3D.panel())
+        softbox: g.add(bloodshot.Mesh3D.panel()), take
     }
     let seq = bloodshot.Seq.new()
     let _ = seq.beat("Orbit")
@@ -1233,7 +1327,8 @@ pub fn main() -> u8 {
             if params.finish()? is .Some(opts) { return bloodshot.run_scene_cli(film(q, artwork, profile)?, opts) }
             0u8
         } catch {
-            e => { std.sys.Stdio.eprintln("Crimson Studio: ${e.detail}"); 1u8 }
+            bloodshot.Error { detail, .. } => { std.sys.Stdio.eprintln("Crimson Studio: $detail"); 1u8 }
+            bloodgrip.Error { detail } => { std.sys.Stdio.eprintln("Crimson Studio: $detail"); 1u8 }
         }
     }
 }

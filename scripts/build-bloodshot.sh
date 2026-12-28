@@ -57,10 +57,15 @@ if [[ "$mode" == candidate ]]; then
   if [[ "$skip_patch" == 1 ]]; then guard=""; fi
 elif [[ "$mode" == ensure && -z "${CRIMSON_BLOODSHOT_SOURCE:-}" ]]; then
   film="$bridge/crimson_studio"
+  fresh=0
   if [[ -x "$film" && -s "$bridge/NOTICE.txt" && "$film" -nt "$film.blood" && "$film" -nt "$pin" &&
         "$film" -nt "$0" && ( -z "$guard" || ( -f "$bridge/metal-budget.patch" && "$film" -nt "$bridge/metal-budget.patch" ) ) ]]; then
-    exit 0
+    fresh=1
+    if [[ -d "$bridge/bloodgrip" && -n "$(find "$bridge/bloodgrip" -type f -newer "$film" -print 2>/dev/null | head -n 1)" ]]; then
+      fresh=0
+    fi
   fi
+  if [[ "$fresh" == 1 ]]; then exit 0; fi
   if [[ ! -d "$source_dir/pkg/ui" ]]; then mode=fetch; fi
 fi
 
@@ -116,6 +121,10 @@ cp -R "$tc" "$stage/film/.toolchain/"
 # A candidate must not be able to redirect the film copy or patch to its original checkout.
 [[ ! -L "$stage/film/src" && ! -L "$stage/film/src/examples" && ! -L "$stage/film/src/examples/flagship" &&
    ! -L "$stage/film/src/examples/flagship/crimson_studio.blood" ]] || die "Use a regular source tree for film compilation."
+[[ -d "$bridge/bloodgrip/src" && -d "$bridge/bloodgrip/bloodshot" && -f "$bridge/bloodgrip/LICENSE" ]] ||
+  die "Missing the bundled BloodGrip library in $bridge/bloodgrip."
+rm -rf "$stage/film/src/examples/studies/bloodgrip"
+cp -R "$bridge/bloodgrip" "$stage/film/src/examples/studies/bloodgrip"
 cp "$bridge/crimson_studio.blood" "$stage/film/src/examples/flagship/"
 (
   cd "$stage/film"
@@ -136,7 +145,7 @@ if [[ "$mode" == candidate ]]; then
   out="$(mktemp -d "${TMPDIR:-/tmp}/crimson-bloodshot-candidate.XXXXXXXX")"
   echo "Candidate directory: $out"
 fi
-cat "$source_dir/LICENSE" "$source_dir/THIRD-PARTY-NOTICES.md" > "$out/NOTICE.txt"
+cat "$source_dir/LICENSE" "$source_dir/THIRD-PARTY-NOTICES.md" "$bridge/bloodgrip/LICENSE" > "$out/NOTICE.txt"
 install -m 755 "$stage/film/target/crimson_studio" "$out/crimson_studio"
 if [[ "$mode" == candidate ]]; then
   python3 "$root/scripts/compare_bloodshot.py" "$out" "$baseline" "$compiler" "$checkout_rev" "$host_sha" "${guard:+patched}"

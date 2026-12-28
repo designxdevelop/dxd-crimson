@@ -1,0 +1,306 @@
+/// What came out of a check, in words an agent can act on and in JSON a script can read.
+namespace bloodgrip
+
+pub struct Report {
+    /// What was checked, such as "dolly".
+    pub name: str
+    pub from_s: f64
+    pub to_s: f64
+    pub fps: f64
+    pub peak_speed: f64
+    pub peak_turn: f64
+    /// In time order.
+    pub findings: Vec<Finding>
+    /// Made by BloodGrip on a support, rather than handed in.
+    priv held: bool
+}
+
+priv fn in_order(mut x: Vec<Finding>) {
+    x.sort_by { a, b => by(a.from_s, b.from_s) }
+}
+
+/// The finding that says most about its group: a break in the path, or else what needs most time.
+priv fn leads(a: Finding, b: Finding) -> bool {
+    let broken = a.longer == 1.0 && a.fix.len() > 0
+    if broken != (b.longer == 1.0 && b.fix.len() > 0) { return broken }
+    a.longer > b.longer
+}
+
+/// Checks a take at the frame rate it will be shown at.
+pub fn Take.check(t: Take, fps: f64) -> Report {
+    let rate = if std.f64.is_finite(fps) && fps >= 1.0 && fps <= 1000.0 { fps } else { 24.0 }
+    let plan = trace_of(t.from_s, t.to_s, rate) { s => t.planned(s) }
+    let found = strained(t, t.from_s, t.to_s, rate, false)
+    // BloodGrip never breaks a path, so what looks like a break here is a very hard push. Time does mend it.
+    for f in mut found {
+        if f.fix.len() > 0 {
+            f.fix = ""
+            f.longer = std.f64.sqrt(f.value / f.limit)
+        }
+    }
+    let bad = false
+    let group: u64 = 0
+    for i in 0..found.len() {
+        if !(found[i].level is .Fault) { continue }
+        bad = true
+        // Everything one change would cure is one trouble.
+        while found[i].group == 0 {
+            group += 1
+            let .Some(r) = region_of(t.shot, found[i]) else { found[i].group = group; break }
+            let same: Vec<u64> = [j for j in i..found.len() if found[j].level is .Fault && found[j].group == 0 && belongs(t.shot, found[j], r)]
+            let worst = i
+            for j in same { if leads(found[j], found[worst]) { worst = j } }
+            found[worst].group = group
+            if found[worst].fix.len() > 0 {
+                for j in same { if (found[j].at_s - found[worst].at_s).abs() < 0.3 { found[j].group = group } }
+                continue
+            }
+            let to_do = advice(t, rate, r, found[worst])
+            for j in same {
+                if found[j].at_s < to_do.span.from_s - 0.12 || found[j].at_s > to_do.span.to_s + 0.32 { continue }
+                found[j].group = group
+                if found[j].fix.len() == 0 { found[j].fix = to_do.fix.clone() }
+            }
+        }
+    }
+    if !bad {
+        // The move is sound, so anything left comes from the body on it. A runner's feet add most.
+        let note = "The body shoves the camera harder than anybody would."
+        for f in strained(t, t.from_s, t.to_s, rate, true) {
+            if f.level is .Look { continue }
+            let fix = if t.held_by(f.at_s).is_carried() { "Lower shake, steps, response or tremor." } else { "Lower shake, response or tremor. A very light kg also trembles more." }
+            found.push(Finding { rule: "shake.${f.rule}", note: note.clone(), fix: fix.clone(), longer: 1.0, group: 1, unit: f.unit.clone(), level: f.level, at_s: f.at_s, from_s: f.from_s, to_s: f.to_s, value: f.value, limit: f.limit })
+        }
+    }
+    for f in looks(plan, t.whips, [Stretch { from_s: w.to_s, to_s: whip_end(w) } for w in t.shot.whips if !w.slow]) {
+        // A hold is a stop somebody asked for.
+        if f.rule.ends_with(".dip") && holds_at(if f.rule.starts_with("travel") { t.shot.eyes.view_of() } else { t.shot.looks.view_of() }, f.at_s) { continue }
+        let g = f.clone()
+        if followed(t.shot, f.at_s) && (f.rule == "travel.lurch" || f.rule == "travel.kink") {
+            g.note = "The one it follows starts, stops or turns abruptly here."
+            let told = false
+            for h in found { if h.rule == g.rule && (h.at_s - g.at_s).abs() < 0.35 { told = true } }
+            if told { continue }
+        }
+        found.push(move g)
+    }
+    found.append_move(lens_troubles(t.shot, t.from_s))
+    if t.support is .Jib | .Crane { if t.shot.arm is .Some(pivot) {
+        let keys = on_arm(t.shot.eyes, pivot)
+        for i in 1..keys.len() {
+            let swing = (keys[i].value.x - keys[i - 1].value.x).abs()
+            if swing > 90.0 {
+                found.push(Finding {
+                    level: .Look, rule: "arm.swing", at_s: keys[i - 1].at_s, from_s: keys[i - 1].at_s, to_s: keys[i].at_s, value: swing, limit: 90.0, unit: "°"
+                    note: "The arm swings the camera right round its pivot here. Unless you mean that, put the pivot where the crane stands, with both marks on the same side of it."
+                })
+            }
+        }
+    } }
+    in_order(mut found)
+    Report {
+        name: names_of(t), from_s: t.from_s, to_s: t.to_s, fps: rate
+        peak_speed: most(plan.travel), peak_turn: most(plan.turn), findings: move found, held: true
+    }
+}
+
+/// Everything that carries it, in order: "shoulder, vehicle, crane".
+priv fn names_of(t: Take) -> str {
+    let out = t.support.name()
+    for p in t.shot.passes { out = "$out, ${p.support.name()}" }
+    out
+}
+
+priv fn belongs(s: Shot, f: Finding, r: Region) -> bool {
+    if region_of(s, f) is .Some(q) { q.span == r.span && q.kind == r.kind } else { false }
+}
+
+priv fn holds_at(keys: [Key], at: f64) -> bool {
+    for i in 1..keys.len() {
+        if keys[i].value.sub(keys[i - 1].value).length() < 1.0e-9 && keys[i].at_s - keys[i - 1].at_s >= 0.15
+            && at > keys[i - 1].at_s - 0.3 && at < keys[i].at_s + 0.3 { return true }
+    }
+    false
+}
+
+/// The stretch around a moment in which the camera never comes near rest.
+priv fn moving(t: Trace, at_s: f64) -> Stretch {
+    let n = t.travel.len()
+    let fast = std.f64.max(0.02 * most(t.travel), 0.002)
+    let swing = std.f64.max(0.02 * most(t.turn), 0.02)
+    let at = std.num.min<u64>(n - 1, std.f64.max(0.0, (at_s - t.first_s) * t.rate).to_u64())
+    let a = at
+    let b = at
+    while a > 0 && (t.travel[a - 1].length() > fast || t.turn[a - 1].length() > swing) { a -= 1 }
+    while b + 1 < n && (t.travel[b + 1].length() > fast || t.turn[b + 1].length() > swing) { b += 1 }
+    Stretch { from_s: when(t, a.to_f64()), to_s: when(t, (b + 1).to_f64()) }
+}
+
+/// Checks any camera, BloodGrip or not. `view` gives the pose at a time in seconds, in metres.
+pub fn inspect(name: str, how: Inspection, view: f64 -> Pose) -> Report fails { Error } {
+    if !(std.f64.is_finite(how.from_s) && std.f64.is_finite(how.to_s) && how.to_s - how.from_s >= 0.1 && how.to_s - how.from_s <= 900.0) { fail refuse("Inspect between 0.1 s and 15 minutes at a time.") }
+    if !(how.fps >= 1.0 && how.fps <= 1000.0) { fail refuse("Give the frame rate the camera will be shown at, 1 to 1000.") }
+    let t = trace_of(how.from_s, how.to_s, how.fps, view)
+    for i in 0..t.eyes.len() {
+        if !t.eyes[i].is_finite() || !std.f64.is_finite(t.turned[i].w) { fail refuse("The camera is not finite at ${sec(when(t, i.to_f64()))}.") }
+    }
+    let found = faults(t, how.limits, how.whips)
+    in_order(mut found)
+    let seen = looks(t, how.whips, [])
+    // Without marks to go by, faults that overlap are one trouble.
+    let group: u64 = 0
+    let i: u64 = 0
+    while i < found.len() {
+        group += 1
+        // The advice names the whole move, from rest to rest: slowing only the bad moment would break it.
+        let whole = moving(t, found[i].at_s)
+        let from = std.f64.min(found[i].from_s, whole.from_s)
+        let to = std.f64.max(found[i].to_s, whole.to_s)
+        let worst = i
+        let j = i
+        while j < found.len() && found[j].from_s <= to + 0.1 {
+            to = std.f64.max(to, found[j].to_s)
+            found[j].group = group
+            if leads(found[j], found[worst]) { worst = j }
+            j += 1
+        }
+        let more = found[worst].longer * 1.05
+        let blunt = false
+        for q in seen { if q.rule.ends_with(".kink") && (q.at_s - found[worst].at_s).abs() < 0.12 { blunt = true } }
+        let fix = if found[worst].fix.len() > 0 { found[worst].fix.clone() }
+            else if blunt { "The move starts, stops or changes at once here. Ease in and out over about half a second." }
+            else if !(more > 1.05 && more < 20.0) { "The camera passes too close to what it looks at, or the distance is too great. More time alone does not cure that." }
+            else if from < how.from_s + 0.05 && to > how.to_s - 0.05 { "Slow the camera down around ${sec(found[worst].at_s)}: this part needs about ${fixed(more, 1)} times as long." }
+            else { "Make the move from ${fixed(from, 2)} to ${sec(to)} about ${fixed(more, 1)} times as long." }
+        for k in i..j { found[k].fix = fix.clone() }
+        i = j
+    }
+    found.append_move(move seen)
+    in_order(mut found)
+    Report {
+        name: name.clone(), from_s: how.from_s, to_s: how.to_s, fps: how.fps
+        peak_speed: most(t.travel), peak_turn: most(t.turn), findings: move found, held: false
+    }
+}
+
+pub fn Report.count(r: Report, level: Level) -> u64 {
+    let n: u64 = 0
+    for f in r.findings { if f.level == level { n += 1 } }
+    n
+}
+/// No faults. There may still be moments to look at.
+pub fn Report.is_clean(r: Report) -> bool { r.count(.Fault) == 0 }
+
+/// Adds findings from elsewhere, such as `take.touches(..)`.
+pub fn Report.insert(mut r: Report, move more: Vec<Finding>) {
+    let top: u64 = 0
+    for f in r.findings { top = std.num.max<u64>(top, f.group) }
+    for f in move more {
+        let g = f
+        if g.level is .Fault { top += 1; g.group = top }
+        r.findings.push(move g)
+    }
+    in_order(mut r.findings)
+}
+
+priv fn plural(n: u64, one: str) -> str { if n == 1 { "1 $one" } else { "$n ${one}s" } }
+
+priv fn Report.headline(r: Report) -> str {
+    let shaken = false
+    let hit = false
+    for f in r.findings {
+        if !(f.level is .Fault) { continue }
+        if f.rule.starts_with("shake.") { shaken = true }
+        else if f.rule.starts_with("set.") { hit = true }
+        else { return if r.held { "The support cannot make this move." } else { "This is more than the limits it was checked against." } }
+    }
+    if shaken { return "The move is fine, but the shake is too strong." }
+    if hit { return "The move is fine, but the camera hits something." }
+    if r.held { "The support can make this move." } else { "Within its limits." }
+}
+
+/// Most lines of one sort before the rest are counted.
+priv const MANY: u64 = 5
+
+/// One line for each trouble, worst part first, with what to do about it.
+pub fn Report.text(r: Report) -> str {
+    let look = r.count(.Look)
+    let out = "${r.name} ${fixed(r.from_s, 2)} to ${sec(r.to_s)} at ${fixed(r.fps, 0)} fps. Fastest ${fixed(r.peak_speed, 2)} m/s, ${fixed(r.peak_turn, 1)}°/s. ${r.headline()}"
+    if look > 0 { out.push(" ${plural(look, "moment")} to look at.") }
+    out.push("\n")
+    let told: Set<u64> = Set.new()
+    let lines: Vec<(f64, str)> = []
+    for i in 0..r.findings.len() {
+        let g = r.findings[i].group
+        if !(r.findings[i].level is .Fault) || told.contains(g) { continue }
+        let _ = told.insert(g)
+        if lines.len() >= 4 * MANY { continue }
+        let worst = i
+        for j in i..r.findings.len() { if r.findings[j].group == g && r.findings[j].level is .Fault && leads(r.findings[j], r.findings[worst]) { worst = j } }
+        let f = r.findings[worst]
+        let also: Vec<str> = []
+        for j in i..r.findings.len() {
+            let q = r.findings[j]
+            if q.group == g && q.level is .Fault && q.rule != f.rule && !also.contains(q.rule) { also.push(q.rule.clone()) }
+        }
+        let line = "FAULT ${sec(f.at_s)}  ${f.rule} ${fixed(f.value, 2)} ${f.unit}, limit ${fixed(f.limit, 2)}. ${f.note}"
+        if f.fix.len() > 0 { line.push(" ${f.fix}") }
+        if also.len() > 0 { line.push(" Also ${std.text.join(also, ", ")}.") }
+        line.push("\n")
+        lines.push((f.at_s, move line))
+    }
+    lines.sort_by { a, b => by(a.0, b.0) }
+    for l in lines { out.push(l.1) }
+    if told.len() > lines.len() { out.push("And ${told.len() - lines.len()} more like these. So many mean a noisy path: smooth it first.\n") }
+    let counted: Vec<str> = []
+    for i in 0..r.findings.len() {
+        let f = r.findings[i]
+        if f.level is .Fault || counted.contains(f.rule) { continue }
+        let n: u64 = 0
+        let worst = i
+        for j in i..r.findings.len() { if r.findings[j].rule == f.rule { n += 1; if r.findings[j].value > r.findings[worst].value { worst = j } } }
+        let w = r.findings[worst]
+        if n > MANY {
+            counted.push(f.rule.clone())
+            out.push("LOOK  ${f.rule} $n times from ${sec(f.at_s)}, most at ${sec(w.at_s)}: ${fixed(w.value, 2)} ${w.unit}. ${w.note} So many mean a noisy path: smooth it first.\n")
+            continue
+        }
+        out.push("LOOK  ${sec(f.at_s)}  ${f.rule}")
+        if f.unit.len() > 0 { out.push(" ${fixed(f.value, 2)} ${f.unit}") }
+        out.push(". ${f.note}\n")
+    }
+    out
+}
+
+priv fn number(x: f64) -> str { if std.f64.is_finite(x) && x.abs() < 9.0e11 { fixed(x, 4) } else { "null" } }
+priv fn quoted(s: str) -> str {
+    let hex = "0123456789abcdef"
+    let out: str = "\""
+    for c in s.chars() {
+        if c == 34 { out.push("\\\"") }
+        else if c == 92 { out.push("\\\\") }
+        else if c == 10 { out.push("\\n") }
+        else if c < 32 {
+            let hi = (c / 16).to_u64()
+            let lo = (c % 16).to_u64()
+            out.push("\\u00${hex[hi..hi + 1]}${hex[lo..lo + 1]}")
+        }
+        else { out.push(std.text.from_scalar(c)) }
+    }
+    out.push("\"")
+    out
+}
+
+pub fn Report.json(r: Report) -> str {
+    let out = "{\"name\":${quoted(r.name)},\"from_s\":${number(r.from_s)},\"to_s\":${number(r.to_s)},\"fps\":${number(r.fps)},\"clean\":${r.is_clean()},\"peak_speed\":${number(r.peak_speed)},\"peak_turn\":${number(r.peak_turn)},\"findings\":["
+    // A shaking camera can have thousands. The first few hundred say it all.
+    let most_told = std.num.min<u64>(r.findings.len(), 400)
+    for i in 0..most_told {
+        let f = r.findings[i]
+        if i > 0 { out.push(",") }
+        out.push("{\"level\":\"${if f.level is .Fault { "fault" } else { "look" }}\",\"rule\":${quoted(f.rule)},\"at_s\":${number(f.at_s)},\"from_s\":${number(f.from_s)},\"to_s\":${number(f.to_s)}")
+        out.push(",\"value\":${number(f.value)},\"limit\":${number(f.limit)},\"unit\":${quoted(f.unit)},\"note\":${quoted(f.note)},\"fix\":${quoted(f.fix)}}")
+    }
+    out.push("],\"left_out\":${r.findings.len() - most_told}}")
+    out
+}

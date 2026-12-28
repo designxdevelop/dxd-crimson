@@ -2,6 +2,8 @@
 
 The Apple silicon app bundles one compiled film from the [approved Bloodshot revision](release.json). The editor sends settings and local artwork to that film. It renders with Metal and returns a clip to the normal Crimson timeline. Editing and rendering these shots require no account or provider key.
 
+The film includes [BloodGrip](https://github.com/IchoTolotos/bloodgrip), vendored under `bloodgrip/` at upstream commit `11d4df0433af5e434c621bf3ec02e1b52d9391e2`. Directed studio moves use it for camera weight: `design.support` chooses the mount (`dolly` by default) and `design.shake` from 0 to 4 scales the visible body. The build copies the vendored library into the disposable Bloodshot tree, so offline and clean builds use the same reviewed source.
+
 ## Choose a scene
 
 On Apple silicon with the film installed, **3D** starts with **Product**. New storyboards choose Bloodshot first when the subject fits the studio. Existing shots retain their renderer. Choose Baku in **Renderer** to build a larger set.
@@ -40,7 +42,7 @@ The preview uses its own bundle identifier and a home in `~/Movies/Crimson Studi
 Point this command at a **trusted, prepared checkout**. The example uses the currently tested source. The checkout must already contain its packages and pinned compiler. The comparison runs its build scripts, so only use sources you trust.
 
 ```sh
-./scripts/build-bloodshot.sh --candidate "$HOME/.local/share/bloodshot/0.1.1"
+./scripts/build-bloodshot.sh --candidate "$HOME/.local/share/bloodshot/0.1.2"
 ```
 
 The command reads the checkout's `workspace.blood` and `scripts/BLOOD_SHA`, builds Crimson's film in a disposable copy and prints the location of a separate candidate directory. It does not run setup, fetch a new release, install the app, or replace the working film. The default comparison uses the film inside `/Applications/Crimson.app`. To use another local baseline, add `--baseline "$PWD/bridges/bloodshot/crimson_studio"`. Python 3 and FFmpeg are needed for the report. The script can use Crimson's bundled FFmpeg.
@@ -52,7 +54,7 @@ The command reads the checkout's `workspace.blood` and `scripts/BLOOD_SHA`, buil
 ### Update the approved version
 
 1. Check the upstream revision and review scheduler changes. The default build refuses a changed Metal header. If upstream has addressed the issue, try the **candidate only** with `--no-metal-patch`. Repeat full-resolution glass and long motion tests before retiring the guard.
-2. Update [release.json](release.json) in one edit. Set `version`, the full Git `revision`, and the `compiler` directory from the report. Set `archive_sha256` from the verified GitHub codeload tarball for that exact revision, using `shasum -a 256`. A local source directory without Git metadata is reported as unverified. The pinned archive is the reproducible source for a clean build.
+2. Update [release.json](release.json) in one edit. Set `version`, the full Git `revision`, and the `compiler` directory from the report. Set `archive_sha256` from the verified GitHub codeload tarball for that exact revision, using `shasum -a 256`. A local source directory without Git metadata is reported as unverified. The pinned archive is the reproducible source for a clean build. Review `bloodgrip/` against the newer Bloodshot API; the build always copies that bundled library into its disposable source tree.
 3. For a retained patch, review [metal-budget.patch](metal-budget.patch) against the new source and set `metal_header_sha256` to the digest of the original `src/mac/pathtrace_strips.h`. To explicitly approve upstream scheduling, set the value to `""`. A missing key is an error. Rerun the candidate without overrides to exercise the approved configuration.
 4. Run `python3 tests/test_bloodshot_upgrade.py --report /path/to/report.json`. Once approved, `./scripts/build-bloodshot.sh --fetch` checks the archive and rebuilds the working film. Run the studio checks below before packaging. The Mac app build automatically rechecks changes to the pin, film, builder or active patch.
 

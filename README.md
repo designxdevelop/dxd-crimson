@@ -21,6 +21,12 @@ Crimson is now a fully native Blood desktop app with a **Workshop** for 1.5: a s
 
 The old Web Studio and WebKit views are gone. The Windows, Mac and Linux desktop UI is native Blood only. Older project folders migrate automatically to `.crimson` packages when Home opens; `crimson migrate` does the same from the terminal.
 
+## New in 1.6.0
+
+**BloodGrip camera weight in Bloodshot.** Directed studio shots now put a BloodGrip body on the camera move. Set `support` in the Bloodshot `design` object to choose what carries it (`dolly` by default, or `slider`, `crane`, `shoulder`, `hip`, `gimbal`, `drone` and the other BloodGrip mounts), and `shake` from 0 to 4 for how much of that body shows. Camera paths, timing, focus and framing stay the same at the endpoints; BloodGrip adds weight, breath and small give in between.
+
+**Latest engines.** Crimson now builds with Blood 0.0.25 and ships Bloodshot 0.1.2 on Apple silicon, with [BloodGrip](https://github.com/IchoTolotos/bloodgrip) bundled in the painted studio. The Metal scheduler patch is retained for the updated host.
+
 ## New in 1.5.5
 
 **Words edits wording, not just cuts.** Select words, choose **Edit words**, and type new wording. The transcript and captions update while the video stays the same length. For a voiceover, the new line becomes its prompt, and **Rerun audio** makes a fresh take. **Listen again** forgets hand edits and transcribes the audio again. The command line and MCP share `--edit` and `--relisten`.
