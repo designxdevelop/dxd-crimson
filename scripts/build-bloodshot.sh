@@ -123,6 +123,7 @@ cp -R "$tc" "$stage/film/.toolchain/"
    ! -L "$stage/film/src/examples/flagship/crimson_studio.blood" ]] || die "Use a regular source tree for film compilation."
 [[ -d "$bridge/bloodgrip/src" && -d "$bridge/bloodgrip/bloodshot" && -f "$bridge/bloodgrip/LICENSE" ]] ||
   die "Missing the bundled BloodGrip library in $bridge/bloodgrip."
+mkdir -p "$stage/film/src/examples/studies"
 rm -rf "$stage/film/src/examples/studies/bloodgrip"
 cp -R "$bridge/bloodgrip" "$stage/film/src/examples/studies/bloodgrip"
 cp "$bridge/crimson_studio.blood" "$stage/film/src/examples/flagship/"
