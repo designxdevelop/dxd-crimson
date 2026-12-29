@@ -158,6 +158,7 @@ def press(pid, name):
 $window = $ui::FromHandle((Get-Process -Id {pid}).MainWindowHandle)
 $is = New-Object Windows.Automation.PropertyCondition $ui::NameProperty, '{name}'
 foreach ($i in 1..100) {{ $button = $window.FindFirst('Descendants', $is); if ($button) {{ break }}; Start-Sleep -Milliseconds 200 }}
+if (!$button) {{ $names = $window.FindAll('Descendants', [Windows.Automation.Condition]::TrueCondition) | ForEach-Object {{ $_.Current.Name }}; throw "Missing UI button '{name}'; visible accessibility names: $($names -join ', ')" }}
 $button.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()""")
 
 
@@ -257,6 +258,12 @@ try:
     print("an open editor was left alone, and the update went in when it closed")
 
     if WINDOWS:
+        # The previous case installed NEW on close and left its post-update
+        # release-notes marker in LOCALAPPDATA. This case simulates an independent
+        # installation of OLD, so it must not inherit that other install's cache.
+        previous_marker = pathlib.Path(env["LOCALAPPDATA"]) / "Crimson/cache/just_updated"
+        assert previous_marker.read_text(encoding="utf-8").strip() == NEW
+        env["LOCALAPPDATA"] = str(work / "restart-local")
         # Restart now: it goes, and comes back as the new version.
         lay_out(app, old, OLD)
         editor = subprocess.Popen([str(app / "Crimson.exe"), "app"], env=env, cwd=home)
@@ -265,9 +272,11 @@ try:
         assert editor.wait(20) == 0 and version() == (NEW, NEW)
         back = wait_window()
         assert len(back) == 1 and editor.pid not in back, back
+        # A real restart into NEW should show What's New exactly here.
+        press(next(iter(back)), "Continue")
         subprocess.run(["taskkill", "/F", "/T", "/PID", str(*back)])  # complains when one of its helpers ends by itself just now
         time.sleep(1)
-        print("it restarted into the update")
+        print("it restarted into the update and showed release notes")
 
     # What people build themselves stays.
     mine = ROOT / "bin" / EXE
