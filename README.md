@@ -39,7 +39,7 @@ The old Web Studio and WebKit views are gone. The Windows, Mac and Linux desktop
 
 **BloodGrip camera weight in Bloodshot.** Directed studio shots now put a BloodGrip body on the camera move. Set `support` in the Bloodshot `design` object to choose what carries it (`dolly` by default, or `slider`, `crane`, `shoulder`, `hip`, `gimbal`, `drone` and the other BloodGrip mounts), and `shake` from 0 to 4 for how much of that body shows. Camera paths, timing, focus and framing stay the same at the endpoints; BloodGrip adds weight, breath and small give in between.
 
-**Latest engines.** Crimson now builds with Blood 0.0.25 and ships Bloodshot 0.1.2 on Apple silicon, with [BloodGrip](https://github.com/IchoTolotos/bloodgrip) bundled in the painted studio. The Metal scheduler patch is retained for the updated host.
+**Latest engines.** Crimson now builds with Blood 0.0.26 and ships Bloodshot 0.1.2 on Apple silicon, with [BloodGrip](https://github.com/IchoTolotos/bloodgrip) bundled in the painted studio. The Metal scheduler patch is retained for the updated host.
 
 ## New in 1.5.5
 
