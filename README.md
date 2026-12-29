@@ -21,6 +21,12 @@ Crimson is now a fully native Blood desktop app with a **Workshop** for 1.5: a s
 
 The old Web Studio and WebKit views are gone. The Windows, Mac and Linux desktop UI is native Blood only. Older project folders migrate automatically to `.crimson` packages when Home opens; `crimson migrate` does the same from the terminal.
 
+## New in 1.6.1
+
+**Reliable 3D + AI storyboards.** Combined storyboards (now labeled **3D + AI**) support per-key Baku easing and low-poly geometry (`segments` 3–128) so model-authored 3D scenes no longer abort planning during preflight. Single-section planning reports live status updates, includes a **Stop** button on Welcome, and keeps any planning error visible inline until you retry or change your brief.
+
+**Editorial website capture styles without beat-pulsing.** Website captures no longer scale-pulse to fast music. Choose from eight website presentations in the inspector or storyboard planner: **Scroll**, **Stay**, **Browser** (framed browser window on a studio backdrop), **Showcase** (angled 3D sweep), **Focus** (close-up hero reveal), **Drift** (diagonal editorial pan), **Fly in**, and **Wall**.
+
 ## New in 1.6.0
 
 **BloodGrip camera weight in Bloodshot.** Directed studio shots now put a BloodGrip body on the camera move. Set `support` in the Bloodshot `design` object to choose what carries it (`dolly` by default, or `slider`, `crane`, `shoulder`, `hip`, `gimbal`, `drone` and the other BloodGrip mounts), and `shake` from 0 to 4 for how much of that body shows. Camera paths, timing, focus and framing stay the same at the endpoints; BloodGrip adds weight, breath and small give in between.

@@ -124,6 +124,63 @@ class WebsiteMotion(unittest.TestCase):
             for p, q in zip(a["parts"], b["parts"]):
                 self.assertTrue(0 <= q[0] - p[0] < 0.1 and q[1] <= p[1])
 
+    @unittest.skipUnless(shutil.which("node"), "Node.js needed for website presentation scenes")
+    def test_website_looks_do_not_pulse_and_animate_smoothly(self):
+        script = f"""
+          const fs = require("fs");
+          const html = fs.readFileSync({json.dumps(str(Path(__file__).resolve().parents[1] / "bridges" / "web" / "scene.html"))}, "utf8");
+          const scene = html.split("<script>")[1].split("</script>")[0];
+          const node = tag => ({{
+            tag, style: {{}}, children: [], textContent: "", offsetHeight: 3200,
+            append(child) {{ this.children.push(child); }},
+            decode: () => Promise.resolve(),
+            getContext: () => ({{ measureText: () => ({{ width: 1 }}) }}),
+          }});
+          async function run(look, width, height, bg) {{
+            const imgs = [];
+            const createElement = tag => {{
+              const el = node(tag);
+              if (tag === "img") imgs.push(el);
+              return el;
+            }};
+            const document = {{ createElement, documentElement: node("html"), body: node("body"), images: imgs }};
+            const window = {{ PARAMS: {{
+              look, width, height, seconds: 4, bg, ink: "#ffffff", accent: "#ff2e4c",
+              pulse: 0.46875, side: 1, start: 0, url: "https://www.example.com/work",
+              pages: ["https://www.example.com/work"], pictures: ["file:///p0.png", "file:///p1.png"],
+            }} }};
+            new Function("window", "document", scene)(window, document);
+            await window.start(6);
+            const layer = document.body.children[0];
+            const scales = [];
+            const frames = [];
+            for (let i = 0; i <= 24; i++) {{
+              window.frame(i * 4 / 24, 1 / 30);
+              const m = layer.style.transform.match(/scale\\(([\\d.]+)\\)/);
+              scales.push(m ? +m[1] : -1);
+              const plane = layer.children[0];
+              frames.push(plane.style.transform || "");
+            }}
+            const text = JSON.stringify(layer);
+            return {{ scales, first: frames[0], mid: frames[12], last: frames[24], hasHost: text.includes("example.com") }};
+          }}
+          (async () => {{
+            const out = {{}};
+            for (const look of ["browser", "showcase", "focus", "drift", "fly", "wall"]) {{
+              out[look] = await run(look, 1920, 1080, "#0b0b10");
+            }}
+            out.browserLight = await run("browser", 1080, 1920, "#f5f5f5");
+            console.log(JSON.stringify(out));
+          }})();
+        """
+        data = json.loads(subprocess.check_output(["node"], input=script, text=True, timeout=30))
+        for look in ("browser", "showcase", "focus", "drift", "fly", "wall"):
+            self.assertEqual(set(data[look]["scales"]), {1}, f"{look} should never pulse on the beat")
+            self.assertNotEqual(data[look]["first"], data[look]["last"], f"{look} should animate smoothly")
+        self.assertTrue(data["browser"]["hasHost"])
+        self.assertEqual(set(data["browserLight"]["scales"]), {1})
+        self.assertNotEqual(data["browserLight"]["first"], data["browserLight"]["last"])
+
     def test_invalid_motion_is_not_executed(self):
         good = {"time": 0, "position": 25}
         invalid = [[], "bad", True, {"selector": ""}, {"selector": "#x" * 257}, {"selector": "x\0"},

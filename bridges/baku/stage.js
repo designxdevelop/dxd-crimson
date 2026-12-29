@@ -68,7 +68,11 @@ export function animate(ob, path, index, keys, interpolation) {
   const curve = anim.action.fcurve_ensure_for_datablock(ob, path, index === null ? {} : { index });
   curve.keyframe_points.add(keys.length);
   curve.keyframe_points.foreach_set('co', keys.flat());
-  if (interpolation) for (const k of curve.keyframe_points) k.interpolation = interpolation;
+  if (Array.isArray(interpolation)) {
+    for (let i = 0; i < curve.keyframe_points.length; i++) {
+      if (interpolation[i]) curve.keyframe_points[i].interpolation = interpolation[i];
+    }
+  } else if (interpolation) for (const k of curve.keyframe_points) k.interpolation = interpolation;
   curve.update();
   return curve;
 }

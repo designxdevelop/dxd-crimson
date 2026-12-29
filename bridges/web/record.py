@@ -688,6 +688,7 @@ def scene(chrome, look, w, h, fps, dark, folder):
             starts = {}
             look["pictures"] = list(pool.map(lambda u: photograph(u, *size, dark, folder, starts, look["look"] == "wall"), pages))
             look["start"] = starts[pages[0]]
+            look["url"] = pages[0]
     here, face = Path(__file__).resolve(), ""
     if sys.platform != "darwin":  # where the Mac's typeface has to be replaced
         face = Path(shutil.copy(here.parents[2] / "fonts" / "NunitoSans.ttf", folder)).as_uri()

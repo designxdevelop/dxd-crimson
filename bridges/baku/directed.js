@@ -5,7 +5,7 @@ import bpy from 'bpy';
 import { Euler, Matrix, Vector } from 'mathutils';
 import { composite } from './finish.js';
 import { Stage, animate, hex, nodes, pose, random } from './stage.js';
-import { cylinderRows, fluteLayout, isGeometry, keyed, need, origin, own, rimSteps, scans, track, trajectory, usesBoulder, validate } from './scene_spec.js';
+import { cylinderRows, fluteLayout, isGeometry, keyed, need, origin, own, rimSteps, scans, track, trackEase, trajectory, usesBoulder, validate } from './scene_spec.js';
 import { boulder, boulderMaps, lightPanorama, mappedSurface, surfaceGrain, weather, wetLine } from './surfaces.js';
 
 const D = bpy.data;
@@ -14,19 +14,21 @@ const one = [1, 1, 1];
 
 // Build one F curve for each authored channel. Sparse keys interpolate only
 // their own values. No random per-frame sampling, ticker or generated code.
-const interpolation = o => ({ smooth: 'BEZIER', linear: 'LINEAR', hold: 'CONSTANT' })[o.ease ?? 'smooth'];
+const easeMode = e => ({ smooth: 'BEZIER', linear: 'LINEAR', hold: 'CONSTANT' })[e ?? 'smooth'];
+const interpolation = o => easeMode(o.ease);
 const frame = t => 1 + t * (PARAMS.frames - 1);
 function channel(ob, property, o, k, base, map = v => v, owner = ob) {
   const values = track(o, k, base).map(([t, v]) => [frame(t), map(v)]);
+  const modes = trackEase(o, k).map(easeMode);
   ob[property] = values[0][1];
   if (values.length === 1 || PARAMS.frames < 2) return;
   const path = owner === ob ? property : ob.path_from_id(property);
   if (Array.isArray(values[0][1])) {
     values[0][1].forEach((_, i) => {
       const keys = values.map(([f, v]) => [f, v[i]]);
-      if (keys.some(([, v]) => v !== keys[0][1])) animate(owner, path, i, keys, interpolation(o));
+      if (keys.some(([, v]) => v !== keys[0][1])) animate(owner, path, i, keys, modes);
     });
-  } else animate(owner, path, null, values, interpolation(o));
+  } else animate(owner, path, null, values, modes);
 }
 function shaderChannel(g, m, k, initial, map) {
   if (!keyed(m, k)) return map(initial);
@@ -251,7 +253,7 @@ function lathe(o, draft) {
   if (o.type === 'cylinder') profile = cylinder(o, n, draft);
   if (o.type === 'sphere' || o.type === 'torus') {
     const sphere = o.type === 'sphere';
-    const rings = Math.ceil(n / 2);
+    const rings = sphere ? Math.ceil(n / 2) : Math.max(3, Math.ceil(n / 2));
     profile = Array.from({ length: rings + Number(sphere) }, (_, j) => {
       const a = (sphere ? -Math.PI / 2 : 0) + (sphere ? 1 : 2) * Math.PI * j / rings;
       return sphere ? [Math.cos(a), Math.sin(a) / 2] : [o.radius + o.tube * Math.cos(a), o.tube * Math.sin(a)];
@@ -727,6 +729,7 @@ function illuminate(stage, o) {
 // a pause and never overshoot a hold. The same timebase drives gaze and camera.
 function sample(o, key, base) {
   const knots = track(o, key, base);
+  const eases = trackEase(o, key);
   if (knots.length === 1) return () => knots[0][1];
   const slope = (i, k) => (knots[i + 1][1][k] - knots[i][1][k]) / (knots[i + 1][0] - knots[i][0]);
   const tangent = (i, k) => {
@@ -738,10 +741,11 @@ function sample(o, key, base) {
     let i = 0;
     while (i + 1 < knots.length && knots[i + 1][0] <= t) i++;
     const [start, a] = knots[i];
-    if (i === knots.length - 1 || o.ease === 'hold') return a;
+    const mode = eases[i] ?? o.ease ?? 'smooth';
+    if (i === knots.length - 1 || mode === 'hold') return a;
     const [end, b] = knots[i + 1];
     const h = end - start, u = (t - start) / h;
-    if (o.ease === 'linear') return a.map((v, k) => v + u * (b[k] - v));
+    if (mode === 'linear') return a.map((v, k) => v + u * (b[k] - v));
     return a.map((v, k) => v + u * u * (3 - 2 * u) * (b[k] - v)
       + h * u * (1 - u) * ((1 - u) * tangent(i, k) - u * tangent(i + 1, k)));
   };
@@ -761,7 +765,7 @@ function photograph(s, c) {
   const position = sample(c, 'position', c.position);
   const target = sample(c, 'target', c.target);
   const roll = sample({
-    ease: c.ease, keys: (c.keys ?? []).filter(k => own(k, 'roll')).map(k => ({ t: k.t, roll: [k.roll] })),
+    ease: c.ease, keys: (c.keys ?? []).filter(k => own(k, 'roll')).map(k => ({ t: k.t, roll: [k.roll], ...(own(k, 'ease') ? { ease: k.ease } : own(k, 'easing') ? { ease: k.easing } : {}) })),
   }, 'roll', [c.roll ?? 0]);
   const seconds = (s.P.frames - 1) / s.P.fps;
   const count = s.through ? s.P.frames : !c.keys && !c.shake ? 1 : Math.min(s.P.frames, 1200);
@@ -810,7 +814,7 @@ function photograph(s, c) {
     const distances = keyed(c, 'focus') ? track(c, 'focus', c.focus ?? focus[0][1]).map(([t, v]) => [frame(t), v])
       : c.focus ? [[1, c.focus]] : focus;
     data.dof.focus_distance = distances[0][1];
-    if (distances.length > 1 && s.P.frames > 1) animate(data, 'dof.focus_distance', null, distances, keyed(c, 'focus') ? interpolation(c) : mode);
+    if (distances.length > 1 && s.P.frames > 1) animate(data, 'dof.focus_distance', null, distances, keyed(c, 'focus') ? trackEase(c, 'focus').map(easeMode) : mode);
   }
   return data;
 }

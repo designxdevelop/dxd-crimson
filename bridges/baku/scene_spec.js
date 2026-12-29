@@ -12,6 +12,13 @@ export function track(o, k, initial) {
   if (!keys.length || keys[0][0] > 0) keys.unshift([0, initial]);
   return keys;
 }
+export function trackEase(o, k) {
+  const base = o.ease ?? 'smooth';
+  const list = (o.keys ?? []).filter(a => own(a, k));
+  const out = list.map(a => a.ease ?? a.easing ?? base);
+  if (!list.length || list[0].t > 0) out.unshift(base);
+  return out;
+}
 
 // Validate the complete plan before allocating a single mesh or shader. Unknown
 // keys are errors, including keys a different local renderer might understand.
@@ -55,14 +62,15 @@ const optics = { position: vec, target: vec, lens: num(4, 400), focus: length, a
 const illumination = { position: vec, target: vec, power, color };
 
 function motion(channels) {
+  const ease = choice('smooth', 'linear', 'hold');
   return {
-    ease: choice('smooth', 'linear', 'hold'),
+    ease,
     keys(keys, path) {
       let previous = -1;
       list(1, 32, (k, p) => {
-        fields(k, { t: unit, ...channels }, p, ['t']);
+        fields(k, { t: unit, ease, easing: ease, ...channels }, p, ['t']);
         need(k.t > previous, p, 'needs increasing key times.');
-        need(Object.keys(k).length > 1, p, 'must change at least one property.');
+        need(Object.keys(k).some(key => key !== 't' && key !== 'ease' && key !== 'easing'), p, 'must change at least one property.');
         previous = k.t;
       })(keys, path);
     },
@@ -298,7 +306,7 @@ function physics(v, p) {
       need(!own(v, k), p + '.' + k, 'needs physics.ground in metres.');
   }
 }
-const segments = int(8, 128);
+const segments = int(3, 128);
 const flutes = (v, p) => fields(v, {
   count: int(2, 72), depth: num(0.0001, 0.4), twist: num(-360, 360),
   phase: num(-360, 360), crest: num(0.25, 8), weights: list(2, 80, unit),
