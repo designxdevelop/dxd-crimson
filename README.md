@@ -21,7 +21,9 @@ Crimson is now a fully native Blood desktop app with a **Workshop** for 1.5: a s
 
 The old Web Studio and WebKit views are gone. The Windows, Mac and Linux desktop UI is native Blood only. Older project folders migrate automatically to `.crimson` packages when Home opens; `crimson migrate` does the same from the terminal.
 
-## New in 1.6.1
+## New in 1.6.2
+
+**What’s new after updates.** Crimson now displays release notes right after you restart into a new version, and you can reopen them anytime from **Settings → What’s new**.
 
 **Reliable 3D + AI storyboards.** Combined storyboards (now labeled **3D + AI**) support per-key Baku easing and low-poly geometry (`segments` 3–128) so model-authored 3D scenes no longer abort planning during preflight. Single-section planning reports live status updates, includes a **Stop** button on Welcome, and keeps any planning error visible inline until you retry or change your brief.
 
