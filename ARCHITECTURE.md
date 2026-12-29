@@ -5,6 +5,10 @@ One [Blood](https://blood-lang.org/) 0.0.25 program runs the native desktop edit
 | File | What it does |
 | --- | --- |
 | `src/main.blood` | The command line |
+| `src/film_data.blood`, `src/film_direct.blood`, `src/film_checks.blood`, `src/film_command.blood` | Project-wide sets and cast, per-shot blocking and effects, continuity at cuts, strict sequence edits and the CLI/MCP sample |
+| `src/film_ui.blood`, `src/film_ui_view.blood` | The Film inspector and transactional native edits |
+| `src/bloodshot.blood`, `bridges/bloodshot/crimson_studio.blood` | Resolve the referenced designs into data for the bundled Metal film. Studio and character takes share preview, export and recovery. |
+| `src/film_code.blood`, `scripts/crimson-film-code.py` | Explicit local CLI for trusted native source. It can import the resulting movie as normal media. There is no project or MCP code execution path. |
 | `src/desktop.blood`, `src/desktop_view.blood` | The editor: its state and every change to it, and how it is drawn. Nothing in here waits |
 | `src/jobs.blood` | Slow work. `crimson job` is a second copy of the program that gets a project on stdin, makes files and reports on stdout. Only the editor saves the project |
 | `src/player.blood`, `native/crimson_av.m` | Playback, film strips and wave forms through AVFoundation, and the text view for prompts |

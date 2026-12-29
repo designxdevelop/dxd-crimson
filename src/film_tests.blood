@@ -1,0 +1,96 @@
+namespace dxd_crimson
+
+test "Character film shares only referenced definitions and survives round trips" {
+    let p = Project { id: "p", name: "First" }
+    let legacy = std.json.encode(p)
+    assert !legacy.contains("film_sets") && !legacy.contains("film_cast")
+    assert !std.json.encode(BloodshotSettings {}).contains("film")
+    film_demo(mut p)?
+    validate_project(p, "")?
+    let seq = film_sequence(p)
+    assert seq.actors.len() == 1 && seq.sets.len() == 1 && seq.shots.len() == 3
+    let clone = Project { id: "q", name: "Next" }
+    apply_film_sequence(mut clone, read_film_sequence(std.json.Value.parse(std.json.encode(seq))?)?)?
+    assert film_sequence(clone) == seq
+    let render = shot_render_key(p, p.shots[0])
+    let source = board_source(p)
+    p.film_cast.push(FilmActor { id: "Spare" })
+    p.film_sets.push(FilmSet { id: "Elsewhere" })
+    assert shot_render_key(p, p.shots[0]) == render
+    assert board_source(p) != source
+    p.film_cast[0].color = "#3388FA"
+    assert shot_render_key(p, p.shots[0]) != render
+    let other = shot_render_key(p, p.shots[1])
+    p.film_sets[0].power = 1.3
+    assert shot_render_key(p, p.shots[1]) != other
+    assert std.json.decode<Project>(std.json.encode(p))? == p
+    assert has_takes(p.shots[0])
+}
+
+test "Character film snapshots trimmed positions, lens, and active emitter clocks across cuts" {
+    let p = Project { id: "p", name: "P", format: Format { fps: 24 } }
+    add_film_shot(mut p, "a")?
+    let seq = film_sequence(p)
+    seq.shots[0].duration_ms = 4000
+    seq.shots[0].film.actors[0].keys = [FilmPose {}, FilmPose { t: 1.0, at: [4.0, 2.0, 0.0], yaw: 70.0 }]
+    seq.shots[0].film.camera = [FilmCamera {}, FilmCamera { t: 1.0, lens: 65.0, eye: [2.0, 1.25, 5.0] }]
+    seq.shots[0].film.effects = [FilmEffect { start: 0.25, age: 0.5 }, FilmEffect { end: 0.4 }, FilmEffect { start: 0.8 }]
+    apply_film_sequence(mut p, seq)?
+    set_shot_frames(mut p, 0, 48, 24)
+    assert render_span(p.shots[0]) == 4000
+    p.shots.push(Shot { id: "end", name: "End" })
+    insert_film_shot(mut p, "b", 1)?
+    let f = film_sequence(p).shots[1].film
+    assert f.actors[0].keys[0].at[0] == 2.0 && f.actors[0].keys[0].yaw == 35.0
+    assert f.camera[0].lens == 55.0 && f.camera[0].eye[0] == 1.0
+    assert f.offset == 2.0 && f.effects.len() == 1 && f.effects[0].age == 1.5
+    assert f.effects[0].start == 0.0 && f.effects[0].end == 1.0
+    assert p.shots[2].id == "end"
+    set_shot_frames(mut p, 1, 7200, 24)
+    assert p.shots[1].duration_ms == 60000
+}
+
+test "Character film refuses broken links, duplicate actors, excessive geometry and invalid camera segments atomically" {
+    let p = Project { id: "p", name: "P" }
+    film_demo(mut p)?
+    let before = p.clone()
+    for n in 0..13 {
+        let seq = film_sequence(p)
+        let f = seq.shots[0].film.clone()
+        if n == 0 { f.set = "absent" }
+        if n == 1 { f.actors[0].id = "absent" }
+        if n == 2 { let dup = f.actors[0].clone(); f.actors.push(dup) }
+        if n == 3 { f.actors[0].keys[1].t = 0.0 }
+        if n == 4 { f.camera[0].eye = [0.0, 1.0] }
+        if n == 5 { f.camera = [FilmCamera {}, FilmCamera { t: 1.0, eye: [0.0, 1.0, -5.0] }] }
+        if n == 6 { f.effects[0].count = 129 }
+        if n == 7 { f.effects = [FilmEffect { count: 128 }, FilmEffect { count: 128 }, FilmEffect { count: 128 }, FilmEffect {}] }
+        if n == 8 { seq.actors[0].style = "unknown" }
+        if n == 9 { seq.sets[0].props[0].size = [-1.0, 2.0, 0.2] }
+        if n == 10 { seq.shots[0].duration_ms = 60001 }
+        if n == 11 { f.effects[0].start = 1.0 }
+        if n == 12 { f.actors[0].keys[0].pose = "unsupported" }
+        seq.shots[0].film = move f
+        assert (try apply_film_sequence(mut p, seq)).is_err()
+        assert p == before
+    }
+    for bad in [r#"{"actors":[{"id":"Pip","source":"film.blood"}]}"#,
+        r#"{"sets":[{"id":"a","props":[{"script":"x"}]}]}"#,
+        r#"{"shots":[{"id":"x","name":"Test","film":{"set":"Courtyard","camera":[{"fov":12}]}}]}"#] {
+        assert (try read_film_sequence(std.json.Value.parse(bad)?)).is_err()
+    }
+}
+
+test "Character film keeps concurrent costume and set edits separate and treats prop order as one change" {
+    let p = Project { id: "p", name: "P" }
+    add_film_shot(mut p, "one")?
+    let mine = p.clone()
+    let disk = p.clone()
+    mine.film_cast[0].style = "robot"
+    mine.film_sets[0].props[1].yaw = 40.0
+    disk.film_sets[0].sky = "#FCFCFC"
+    disk.film_sets[0].props[2].yaw = 50.0
+    let both = merged(p, mine, move disk)?
+    assert both.film_cast[0].style == "robot" && both.film_sets[0].sky == "#FCFCFC"
+    assert both.film_sets[0].props == mine.film_sets[0].props
+}

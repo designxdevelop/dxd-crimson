@@ -12,6 +12,8 @@ pub struct BloodshotSettings {
     /// Absent on legacy takes. Keep their encoded settings and media keys byte-for-byte.
     @std.Json(omit_empty: true)
     pub design: Option<std.json.Value> = .None,
+    @std.Json(omit_empty: true)
+    pub film: Option<FilmShot> = .None,
 }
 
 pub const STUDIO_SHAPES: [(str, str); 3] = [("monolith", "Monolith"), ("perfume", "Perfume"), ("vessel", "Vessel")]
@@ -28,20 +30,21 @@ pub fn studio_scene(s: Shot) -> bool {
 
 /// A generated Blender file in renders/ is an output. Hand-authored scenes must keep their inputs.
 pub fn can_use_bloodshot(s: Shot) -> bool {
-    studio_scene(s) && s.script_path.is_empty() && (s.image_path.is_empty() || s.template == "device_showcase") && (s.blend_path.is_empty() || output_blend(s.blend_path))
+    (studio_scene(s) || is_film_scene(s)) && s.script_path.is_empty() && (s.image_path.is_empty() || s.template == "device_showcase") && (s.blend_path.is_empty() || output_blend(s.blend_path))
 }
 
 /// Decode the model's proposal strictly before the JSON derive can discard unknown fields.
 pub fn studio_settings(data: std.json.Value) -> BloodshotSettings fails { CrimsonError } {
     let .Object { keys, .. } = data else { fail studio_error("Use an object for Bloodshot settings.") }
     for i in 0..keys.len() {
-        if !["shape", "orbit", "light", "roughness", "samples", "design"].any(|k| k == keys[i]) {
+        if !["shape", "orbit", "light", "roughness", "samples", "design", "film"].any(|k| k == keys[i]) {
             fail studio_error("Bloodshot does not support '${keys[i]}'. Put studio controls under design.")
         }
     }
     if data.get_view("design") is .Some(d) && !(d is .Object { .. }) {
         fail studio_error("Bloodshot design must be an object.")
     }
+    if data.get_view("film") is .Some(f) { film_track_fields(f)? }
     let .Ok(cfg) = try std.json.decode<BloodshotSettings>(data.encode()) else {
         fail studio_error("Use a shape name and whole numbers for orbit, light, roughness and samples.")
     }
@@ -197,15 +200,23 @@ pub fn check_studio_settings(cfg: BloodshotSettings) fails { CrimsonError } {
     if cfg.light < 10 || cfg.light > 300 { fail crimson_err("bad_light", "Light must be between 10% and 300%.") }
     if cfg.roughness < 5 || cfg.roughness > 95 { fail crimson_err("bad_roughness", "Roughness must be between 5% and 95%.") }
     if cfg.samples < 1 || cfg.samples > 64 { fail crimson_err("bad_samples", "Choose between 1 and 64 samples per pixel.") }
+    if cfg.film is .Some(f) {
+        if cfg.design.is_some() { fail film_error("Use a film set or a studio design, one at a time.") }
+        check_film_tracks(f)?
+    }
     if cfg.design is .Some(d) { check_design(d, cfg.shape)? }
 }
 
 pub fn check_bloodshot(s: Shot) fails { CrimsonError } {
     if !can_use_bloodshot(s) {
-        fail crimson_err("bad_bloodshot_scene", "Bloodshot handles Product, Lettering and Screen. Choose Baku for a custom scene.")
+        fail crimson_err("bad_bloodshot_scene", "Bloodshot handles Product, Lettering, Screen and Film. Remove external inputs or choose another renderer.")
     }
     let cfg = s.bloodshot.clone() ?? BloodshotSettings {}
     check_studio_settings(cfg)?
+    if is_film_scene(s) != cfg.film.is_some() { fail film_error("Use the character_film template with Bloodshot film tracks.") }
+    if is_film_scene(s) && (s.duration_ms > 60000 || s.trim_in_ms > 60000 - s.duration_ms || s.scene_span_ms > 60000) {
+        fail film_error("Film shots can run for up to 60 seconds including trims. Continue the action in another shot.")
+    }
     if !product_scene(s) && cfg.design is .Some(d) {
         for key in ["profile", "flutes", "depth", "twist", "lift", "halo", "transmission", "label"] {
             if d.get_view(key).is_some() { fail studio_error("The '$key' control needs a Product shot.") }
@@ -592,7 +603,12 @@ pub fn bloodshot_render_shot(repo_root: str, p: Project, s: Shot, preview: bool,
     defer remove_if_exists(plain)
     let video = if overlay { plain.clone() } else { out.clone() }
     let args = bloodshot_args(p, s, preview, video)
-    if scene != "product" || !label.is_empty() { args.append_cloned(["--set", "scene=$scene", "--set", "artwork=${real_path(art)}"]) }
+    if is_film_scene(s) && s.bloodshot is .Some(settings) && settings.film is .Some(f) {
+        check_film_project(p)?
+        let data = film_recipe(p, f)?
+        args.append_cloned(["--set", "film=$data"])
+        say("Film · ${f.set} · ${f.actors.len()} actors · ${f.effects.len()} effects")
+    } else if scene != "product" || !label.is_empty() { args.append_cloned(["--set", "scene=$scene", "--set", "artwork=${real_path(art)}"]) }
     let review = if s.bloodshot is .Some(cfg) && cfg.design is .Some(design) {
         scout_studio(bin, mut args, design, p.render_3d.review)?
     } else { "" }
@@ -615,7 +631,7 @@ pub fn bloodshot_render_shot(repo_root: str, p: Project, s: Shot, preview: bool,
     if !cache.is_empty() && (try std.sys.Fs.remove_tree(slot)).is_err() {
         say("Bloodshot · render saved. Could not clear its recovery cache.")
     }
-    let label = if scene == "product" { (s.bloodshot.clone() ?? BloodshotSettings {}).shape } else { scene }
+    let label = if is_film_scene(s) { "character film" } else if scene == "product" { (s.bloodshot.clone() ?? BloodshotSettings {}).shape } else { scene }
     "Bloodshot · ${w}×$h · ${samples} samples · $label$report$review"
 }
 

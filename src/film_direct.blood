@@ -1,0 +1,230 @@
+namespace dxd_crimson
+
+/// A portable sequence can be moved to another production independently
+/// of its rendered takes. Same IDs replace definitions, never other media.
+@derive(std.Json, std.Eq)
+pub struct FilmCue {
+    pub id: str,
+    pub name: str,
+    pub duration_ms: u64 = 3000,
+    pub samples: u64 = 8,
+    pub film: FilmShot,
+}
+
+@derive(std.Json, std.Eq)
+pub struct FilmSequence {
+    pub sets: Vec<FilmSet> = [],
+    pub actors: Vec<FilmActor> = [],
+    pub shots: Vec<FilmCue> = [],
+}
+
+priv fn film_list(v: std.json.Value, key: str, max: u64) -> Vec<std.json.Value> fails { CrimsonError } {
+    if v.get_view(key).is_none() { return [] }
+    let .List { items } = scene_field(v, key) else { fail film_error("Use a list for $key.") }
+    if items.len() > max { fail film_error("Use at most $max entries in $key.") }
+    let out: Vec<std.json.Value> = []
+    for i in 0..items.len() { out.push(items[i].clone()) }
+    out
+}
+
+priv fn film_track_fields(f: std.json.Value) fails { CrimsonError } {
+    mcp_fields(f, "set actors camera effects offset", false)?
+    for track in film_list(f, "actors", 8)? {
+        mcp_fields(track, "id keys", false)?
+        for pose in film_list(track, "keys", 64)? { mcp_fields(pose, "t at yaw pose face weight", false)? }
+    }
+    for k in film_list(f, "camera", 64)? { mcp_fields(k, "t eye aim lens focus aperture", false)? }
+    for fx in film_list(f, "effects", 8)? { mcp_fields(fx, "kind at color count seed size age speed start end", false)? }
+}
+
+pub fn read_film_sequence(data: std.json.Value) -> FilmSequence fails { CrimsonError } {
+    mcp_fields(data, "sets actors shots", false)?
+    for place in film_list(data, "sets", 128)? {
+        mcp_fields(place, "id sky floor key power props", false)?
+        for prop in film_list(place, "props", 64)? { mcp_fields(prop, "shape at size color metal yaw", false)? }
+    }
+    for actor in film_list(data, "actors", 128)? { mcp_fields(actor, "id style color accent scale", false)? }
+    for cue in film_list(data, "shots", 512)? {
+        mcp_fields(cue, "id name duration_ms samples film", false)?
+        film_track_fields(scene_field(cue, "film"))?
+    }
+    let .Ok(seq) = try std.json.decode<FilmSequence>(data.encode()) else {
+        fail film_error("Check the film JSON. Each shot needs id, name and film with a set ID and camera keys.")
+    }
+    seq
+}
+
+pub fn film_sequence(p: Project) -> FilmSequence {
+    let seq = FilmSequence { sets: p.film_sets.clone(), actors: p.film_cast.clone() }
+    for s in p.shots {
+        if is_film_scene(s) && s.bloodshot is .Some(cfg) && cfg.film is .Some(f) {
+            seq.shots.push(FilmCue { id: s.id.clone(), name: s.name.clone(), duration_ms: s.duration_ms, samples: cfg.samples, film: f.clone() })
+        }
+    }
+    move seq
+}
+
+priv fn film_shot_from(cue: FilmCue) -> Shot {
+    Shot { id: cue.id.clone(), name: cue.name.clone(), duration_ms: cue.duration_ms, kind: "bloodshot_3d",
+        template: "character_film", independent: true, camera_motion: "static",
+        bloodshot: .Some(BloodshotSettings { samples: cue.samples, orbit: 0, film: .Some(cue.film.clone()) }) }
+}
+
+pub fn apply_film_sequence(mut p: Project, seq: FilmSequence) fails { CrimsonError } {
+    let next = p.clone()
+    let sets = Set.new<str>()
+    for place in seq.sets {
+        if !sets.insert(place.id.clone()) { fail film_error("Repeated set ID ‘${place.id}’.") }
+        if next.film_sets.find_index(|item| item.id == place.id) is .Some(i) { next.film_sets[i] = place.clone() }
+        else { next.film_sets.push(place.clone()) }
+    }
+    let actors = Set.new<str>()
+    for a in seq.actors {
+        if !actors.insert(a.id.clone()) { fail film_error("Repeated actor ID ‘${a.id}’.") }
+        if next.film_cast.find_index(|item| item.id == a.id) is .Some(i) { next.film_cast[i] = a.clone() }
+        else { next.film_cast.push(a.clone()) }
+    }
+    let seen = Set.new<str>()
+    for cue in seq.shots {
+        if !film_id(cue.id) || !seen.insert(cue.id.clone()) || cue.name.trim().is_empty() || find_audio_index(next, cue.id).is_some() {
+            fail film_error("Give each film shot a unique ID and a name. Check ‘${cue.id}’.")
+        }
+        let shot = film_shot_from(cue)
+        if find_shot_index(next, cue.id) is .Some(i) {
+            if !is_film_scene(next.shots[i]) { fail film_error("‘${cue.id}’ already belongs to a different clip.") }
+            next.shots[i].name = cue.name.clone()
+            next.shots[i].duration_ms = cue.duration_ms
+            next.shots[i].bloodshot = shot.bloodshot.clone()
+        } else { next.shots.push(move shot) }
+    }
+    check_film_project(next)?
+    p = move next
+}
+
+priv fn film_mix(a: f64, b: f64, t: f64) -> f64 { a + (b - a) * t }
+
+priv fn film_xyz_mix(a: [f64], b: [f64], t: f64) -> Vec<f64> {
+    [film_mix(a[0], b[0], t), film_mix(a[1], b[1], t), film_mix(a[2], b[2], t)]
+}
+
+priv fn film_ease(time: f64, a: f64, b: f64) -> f64 {
+    let t = std.num.clamp((time - a) / (b - a), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Snapshot the actual cut. Moving the new shot later never rewrites its blocking.
+priv fn film_handoff(p: Project, s: Shot, f: FilmShot) -> FilmShot {
+    let ms = set_time_at_cut(p, s)
+    let time = std.num.min(1.0, ms.to_f64() / std.num.max(render_span(s), 1u64).to_f64())
+    let next = film_at(f, time)
+    next.offset = std.num.min(3600.0, f.offset + ms.to_f64() / 1000.0)
+    next.effects = f.effects.filter(|fx| fx.start <= time && fx.end >= time)
+    for fx in mut next.effects {
+        fx.age = std.num.min(3600.0, fx.age + (time - fx.start) * render_span(s).to_f64() / 1000.0)
+        fx.start = 0.0
+        fx.end = 1.0
+    }
+    move next
+}
+
+priv fn film_focus(k: FilmCamera) -> f64 {
+    if k.focus > 0.0 { return k.focus }
+    let sq = 0.0f64
+    for i in 0..3 { let d = k.eye[i] - k.aim[i]; sq += d * d }
+    std.f64.sqrt(sq)
+}
+
+priv fn film_at(f: FilmShot, time: f64) -> FilmShot {
+    let next = f.clone()
+    for i in 0..f.actors.len() {
+        let keys = f.actors[i].keys
+        let pose = keys[keys.len() - 1].clone()
+        for j in 1..keys.len() {
+            if keys[j].t < time { continue }
+            let a = keys[j - 1]
+            let b = keys[j]
+            let t = film_ease(time, a.t, b.t)
+            pose = if t < 0.5 { a.clone() } else { b.clone() }
+            pose.at = film_xyz_mix(a.at, b.at, t)
+            pose.yaw = film_mix(a.yaw, b.yaw, t)
+            pose.weight = film_mix(a.weight, b.weight, t)
+            break
+        }
+        pose.t = 0.0
+        next.actors[i].keys = [pose]
+    }
+    let lens = f.camera[f.camera.len() - 1].clone()
+    for j in 1..f.camera.len() {
+        if f.camera[j].t < time { continue }
+        let a = f.camera[j - 1]
+        let b = f.camera[j]
+        let t = film_ease(time, a.t, b.t)
+        lens.eye = film_xyz_mix(a.eye, b.eye, t)
+        lens.aim = film_xyz_mix(a.aim, b.aim, t)
+        lens.lens = film_mix(a.lens, b.lens, t)
+        if t == 0.0 { lens = a.clone() }
+        else if t == 1.0 { lens = b.clone() }
+        else {
+            lens.focus = std.num.min(200.0, film_mix(film_focus(a), film_focus(b), t))
+            let da = if a.aperture == 0.0 { 0.0 } else { a.lens / a.aperture }
+            let db = if b.aperture == 0.0 { 0.0 } else { b.lens / b.aperture }
+            let pupil = film_mix(da, db, t)
+            lens.aperture = if pupil == 0.0 { 0.0 } else { std.num.clamp(lens.lens / pupil, 1.0, 32.0) }
+        }
+        break
+    }
+    lens.t = 0.0
+    next.camera = [lens]
+    move next
+}
+
+priv fn film_courtyard() -> FilmSet {
+    let props: Vec<FilmProp> = [
+        FilmProp { shape: "arch", at: [0.0, 1.95, -3.5], size: [4.8, 3.9, 0.42], color: "#557781", metal: 0.25 },
+        FilmProp { shape: "sphere", at: [1.15, 2.12, -4.5], size: [1.1, 1.1, 1.1], color: "#FFD592", metal: 0.55 },
+    ]
+    for side in [-1.0f64, 1.0] {
+        for i in 0..3u64 {
+            let h = 0.5 + 0.45 * i.to_f64()
+            let x = side * (2.05 + i.to_f64() * 0.46)
+            props.push(FilmProp { shape: "cylinder", at: [x, h * 0.5, -1.0], size: [0.43, h, 0.43], color: "#72969B", metal: 0.2 })
+            props.push(FilmProp { shape: "cylinder", at: [x, h, -1.0], size: [0.46, 0.07, 0.46], color: "#E6AE64", metal: 0.75 })
+        }
+    }
+    FilmSet { id: "Courtyard", props }
+}
+
+priv fn opening_film(mut p: Project) -> FilmShot {
+    if p.film_sets.is_empty() { p.film_sets.push(film_courtyard()) }
+    if p.film_cast.is_empty() { p.film_cast.push(FilmActor { id: "Pip" }) }
+    FilmShot { set: p.film_sets[0].id.clone(), actors: [FilmTrack { id: p.film_cast[0].id.clone(), keys: [
+        FilmPose { yaw: 24.0 }, FilmPose { t: 0.45, pose: "wave", face: "happy" },
+        FilmPose { t: 1.0, pose: "idle", face: "happy" },
+    ] }], camera: [FilmCamera { eye: [1.4, 1.5, 6.0] }, FilmCamera { t: 1.0, eye: [0.0, 1.1, 4.8] }],
+        effects: [FilmEffect { kind: "sparks", at: [1.3, 0.05, -0.4] }] }
+}
+
+pub fn insert_film_shot(mut p: Project, id: str, at: u64) fails { CrimsonError } {
+    if !film_id(id) || at > p.shots.len() || find_shot_index(p, id).is_some() || find_audio_index(p, id).is_some() {
+        fail film_error("Choose a new film shot ID and a valid insertion point.")
+    }
+    check_film_project(p)?
+    let next = p.clone()
+    let film = opening_film(mut next)
+    for back in 0..at {
+        let prev = p.shots[at - back - 1]
+        if is_film_scene(prev) && prev.bloodshot is .Some(cfg) && cfg.film is .Some(f) {
+            film = film_handoff(p, prev, f)
+            break
+        }
+    }
+    let clip = film_shot_from(FilmCue { id: id.clone(), name: "Film ${at + 1}", film })
+    if (try next.shots.insert(at, move clip)).is_err() { fail film_error("Choose a cut on the timeline.") }
+    check_film_project(next)?
+    p = move next
+}
+
+pub fn add_film_shot(mut p: Project, id: str) fails { CrimsonError } {
+    let at = p.shots.len()
+    insert_film_shot(mut p, id, at)?
+}

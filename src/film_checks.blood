@@ -1,0 +1,147 @@
+namespace dxd_crimson
+
+priv fn film_error(message: str) -> CrimsonError { crimson_err("bad_film", message) }
+
+priv fn film_id(id: str) -> bool { is_safe_segment(id) && id == id.trim() && id.len() <= 64 && !id.contains("=") }
+
+priv fn film_rgb(color: str) -> bool {
+    color.len() == 7 && color.starts_with("#") && parse_hex(color).is_some()
+}
+
+priv fn film_xyz(xyz: [f64], low: f64) -> bool {
+    xyz.len() == 3 && xyz.all(|n| n >= low && n <= 100.0)
+}
+
+priv fn check_film_set(place: FilmSet) fails { CrimsonError } {
+    if !film_id(place.id) || !film_rgb(place.key) || !film_rgb(place.sky) || !film_rgb(place.floor) ||
+        !(place.power >= 0.1 && place.power <= 10.0) || place.props.len() > 64 {
+        fail film_error("Give each set an ID, #RRGGBB colors, light power 0.1–10 and at most 64 props.")
+    }
+    for prop in place.props {
+        if !["box", "sphere", "cylinder", "arch"].any(|shape| shape == prop.shape) ||
+            !film_xyz(prop.at, -100.0) || !film_xyz(prop.size, 0.01) || !film_rgb(prop.color) ||
+            !(prop.metal >= 0.0 && prop.metal <= 1.0 && prop.yaw >= -720.0 && prop.yaw <= 720.0) {
+            fail film_error("Check the props in ‘${place.id}’. Use box, sphere, cylinder or arch, XYZ size 0.01–100, a hex color and metal 0–1.")
+        }
+    }
+}
+
+priv fn check_film_actor(actor: FilmActor) fails { CrimsonError } {
+    if !film_id(actor.id) || !["scout", "robot", "sprout"].any(|style| style == actor.style) ||
+        !film_rgb(actor.color) || !film_rgb(actor.accent) || !(actor.scale >= 0.1 && actor.scale <= 5.0) {
+        fail film_error("Check ‘${actor.id}’. Use scout, robot or sprout, #RRGGBB colors and scale 0.1–5.")
+    }
+}
+
+priv fn check_film_time(t: f64, previous: f64) fails { CrimsonError } {
+    if !(t >= 0.0 && t <= 1.0 && (if previous < 0.0 { t == 0.0 } else { t - previous >= 0.00001 })) {
+        fail film_error("Start each track at t=0. Put its keys in increasing order through t=1.")
+    }
+}
+
+/// Eye and aim share an interpolation parameter. Check the closest approach
+/// along the entire segment, including paths which cross between frames.
+priv fn check_film_view(a: FilmCamera, b: FilmCamera) fails { CrimsonError } {
+    let x = a.eye[0] - a.aim[0]
+    let z = a.eye[2] - a.aim[2]
+    let dx = b.eye[0] - b.aim[0] - x
+    let dz = b.eye[2] - b.aim[2] - z
+    let sq = dx * dx + dz * dz
+    let t = if sq > 0.0 { std.num.clamp(-(x * dx + z * dz) / sq, 0.0, 1.0) } else { 0.0 }
+    if (x + dx * t) * (x + dx * t) + (z + dz * t) * (z + dz * t) < 0.0001 {
+        fail film_error("The camera moves through or vertically above its aim. Add a key to arc around the subject.")
+    }
+}
+
+priv fn check_film_tracks(f: FilmShot) fails { CrimsonError } {
+    if !film_id(f.set) || f.actors.len() > 8 || f.camera.is_empty() || f.camera.len() > 64 ||
+        f.effects.len() > 8 || !(f.offset >= 0.0 && f.offset <= 3600.0) {
+        fail film_error("Choose a set, 1–64 camera keys, up to 8 actors, 8 effects and a time offset of 0–3600 seconds.")
+    }
+    let ids = Set.new<str>()
+    for track in f.actors {
+        if !film_id(track.id) || !ids.insert(track.id.clone()) || track.keys.is_empty() || track.keys.len() > 64 {
+            fail film_error("Give each actor a unique track with 1–64 keys.")
+        }
+        let prev = -1.0f64
+        for k in track.keys {
+            check_film_time(k.t, prev)?
+            prev = k.t
+            if !film_xyz(k.at, -100.0) || !(k.yaw >= -720.0 && k.yaw <= 720.0 && k.weight >= 0.0 && k.weight <= 1.0) ||
+                !["idle", "wave", "reach", "walk", "jump", "bow", "cheer"].any(|pose| pose == k.pose) ||
+                !["calm", "happy", "surprised", "blink"].any(|face| face == k.face) {
+                fail film_error("Check ‘${track.id}’ at ${k.t}. Use a supported pose and face, XYZ coordinates within ±100, yaw ±720 and weight 0–1.")
+            }
+        }
+    }
+    let prev = -1.0f64
+    for i in 0..f.camera.len() {
+        let k = f.camera[i]
+        check_film_time(k.t, prev)?
+        prev = k.t
+        if !film_xyz(k.eye, -100.0) || !film_xyz(k.aim, -100.0) || !(k.lens >= 12.0 && k.lens <= 180.0 &&
+            k.focus >= 0.0 && k.focus <= 200.0 && (k.aperture == 0.0 || (k.aperture >= 1.0 && k.aperture <= 32.0))) {
+            fail film_error("Check the camera at ${k.t}. Use XYZ coordinates within ±100, lens 12–180 mm, focus 0–200 and aperture 0 or f/1–32.")
+        }
+        check_film_view(f.camera[if i == 0 { 0 } else { i - 1 }], k)?
+    }
+    let total = 0u64
+    for fx in f.effects {
+        if !["sparks", "snow", "fire", "fountain", "pool"].any(|name| name == fx.kind) ||
+            !film_rgb(fx.color) || !film_xyz(fx.at, -100.0) || fx.seed > 65535 || fx.count == 0 || fx.count > 128 ||
+            !(fx.age >= 0.0 && fx.age <= 3600.0 && fx.size >= 0.05 && fx.size <= 10.0 && fx.speed >= 0.1 && fx.speed <= 4.0 && fx.start >= 0.0 && fx.start < fx.end && fx.end <= 1.0) {
+            fail film_error("Check ‘${fx.kind}’. Use sparks, snow, fire, fountain or pool, 1–128 particles, size 0.05–10, speed 0.1–4 and 0 ≤ start < end ≤ 1.")
+        }
+        total += fx.count
+    }
+    if total > 384 { fail film_error("Use at most 384 particles across this shot.") }
+}
+
+/// The packaged film receives only the referenced geometry, costumes and
+/// validated numeric tracks. No project paths or source code cross this boundary.
+pub fn film_recipe(p: Project, f: FilmShot) -> str fails { CrimsonError } {
+    let .Some(place) = p.film_sets.find(|item| item.id == f.set) else { fail film_error("Missing film set ‘${f.set}’.") }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field("set", place)
+    w.key("actors")
+    w.begin_array()
+    for track in f.actors {
+        let .Some(a) = p.film_cast.find(|item| item.id == track.id) else { fail film_error("Missing film actor ‘${track.id}’.") }
+        w.begin_object()
+        w.field_str("id", a.id)
+        w.field_str("style", a.style)
+        w.field_str("color", a.color)
+        w.field_str("accent", a.accent)
+        w.field("scale", a.scale)
+        w.field("keys", track.keys)
+        w.end_object()
+    }
+    w.end_array()
+    w.field("camera", f.camera)
+    w.field("effects", f.effects)
+    w.field("offset", f.offset)
+    w.end_object()
+    let data = w.finish()
+    if data.len() > 49152 { fail film_error("The resolved shot exceeds 48 KiB. Use fewer props or keyframes.") }
+    data
+}
+
+pub fn check_film_project(p: Project) fails { CrimsonError } {
+    if p.film_sets.len() > 128 || p.film_cast.len() > 128 { fail film_error("Use at most 128 sets and 128 actors per project.") }
+    let sets = Set.new<str>()
+    for place in p.film_sets {
+        if !sets.insert(place.id.clone()) { fail film_error("Repeated film set ‘${place.id}’.") }
+        check_film_set(place)?
+    }
+    let cast = Set.new<str>()
+    for actor in p.film_cast {
+        if !cast.insert(actor.id.clone()) { fail film_error("Repeated film actor ‘${actor.id}’.") }
+        check_film_actor(actor)?
+    }
+    for s in p.shots {
+        if !is_film_scene(s) { continue }
+        check_bloodshot(s)?
+        if s.bloodshot is .Some(cfg) && cfg.film is .Some(f) { let _ = film_recipe(p, f)? }
+    }
+}

@@ -1,0 +1,345 @@
+namespace dxd_crimson
+
+// Cursors belong to the inspector. The project stores only the animation.
+// Clamp on read since changing takes, undo and external edits can all shorten tracks.
+@derive(Eq, Copy)
+pub enum FilmPage { Acting, Camera, Effects, Set }
+
+@derive(Copy)
+pub struct FilmPanel {
+    pub page: FilmPage = .Acting,
+    pub actor: u64 = 0,
+    pub pose: u64 = 0,
+    pub camera: u64 = 0,
+    pub effect: u64 = 0,
+    pub prop: u64 = 0,
+    pub casting: bool = false,
+    pub sets: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+pub enum FilmEntry {
+    Body, Accent, Scale, PoseTime, Position(u64), Yaw, Weight,
+    CameraTime, Eye(u64), Aim(u64), Lens, Focus, Aperture,
+    FxPosition(u64), FxStart, FxEnd, FxColor, FxCount, FxSize, FxSpeed, FxSeed, FxAge, Offset,
+    Sky, Floor, Key, Power, PropPosition(u64), PropSize(u64), PropColor, PropMetal, PropYaw,
+}
+
+@derive(Eq)
+pub enum FilmAction {
+    Page(FilmPage), Actor(u64), Pose(u64), Camera(u64), Effect(u64), Prop(u64), Casting, Sets,
+    Cast(str), Uncast, AddPose, DropPose, AddCamera, DropCamera,
+    Style(str), Gesture(str), Face(str), Frame(str), Follow, NewEffect(str), DropEffect,
+    LinkSet(str), CopySet, NewProp(str), DropProp,
+}
+
+priv fn film_cursor(at: u64, count: u64) -> u64 { if count == 0 { 0 } else { std.num.min(at, count - 1) } }
+
+priv fn film_panel_at(s: Studio, f: FilmShot) -> FilmPanel {
+    let ui_ = s.film_ui
+    ui_.actor = film_cursor(ui_.actor, f.actors.len())
+    ui_.pose = if f.actors.is_empty() { 0 } else { film_cursor(ui_.pose, f.actors[ui_.actor].keys.len()) }
+    ui_.camera = film_cursor(ui_.camera, f.camera.len())
+    ui_.effect = film_cursor(ui_.effect, f.effects.len())
+    if s.p.film_sets.find_index(|a| a.id == f.set) is .Some(ix) { ui_.prop = film_cursor(ui_.prop, s.p.film_sets[ix].props.len()) }
+    ui_
+}
+
+priv fn may_add_film_demo(s: Studio) -> bool {
+    s.bloodshot_ready && s.p.shots.is_empty() && s.p.audio_clips.is_empty() && s.p.layers.is_empty() &&
+        s.p.film_sets.is_empty() && s.p.film_cast.is_empty() && s.suggestion.is_none()
+}
+
+priv fn add_film_demo(mut s: Studio) {
+    if !may_add_film_demo(s) || s.busy() { return }
+    let next = s.p.clone()
+    if (try film_demo(mut next)) is .Err(e) { return say(mut s, e.message, true) }
+    s.hist.mark_selection(s.p, s.sel, s.also, "")
+    s.p = move next
+    touched(mut s)
+    show_clip(mut s, s.p.shots[0].id.clone())
+}
+
+priv fn insert_film_clip(mut s: Studio) {
+    if !s.bloodshot_ready { return say(mut s, "Creating a Film shot needs the Bloodshot renderer on an Apple silicon Mac.", true) }
+    let id = next_shot_id(s.p)
+    let next = s.p.clone()
+    if (try insert_film_shot(mut next, id, s.insert_at())) is .Err(e) { return say(mut s, e.message, true) }
+    s.hist.mark_selection(s.p, s.sel, s.also, "")
+    s.p = move next
+    touched(mut s)
+    show_clip(mut s, id)
+}
+
+priv fn edit_film_view(mut cursor: FilmPanel, action: FilmAction) -> bool {
+    match action {
+        .Page(tab) => { cursor.page = tab; cursor.casting = false; cursor.sets = false },
+        .Actor(i) => { cursor.actor = i; cursor.pose = 0 },
+        .Pose(i) => { cursor.pose = i },
+        .Camera(i) => { cursor.camera = i },
+        .Effect(i) => { cursor.effect = i },
+        .Prop(i) => { cursor.prop = i },
+        .Casting => { cursor.casting = !cursor.casting },
+        .Sets => { cursor.sets = !cursor.sets },
+        _ => return false,
+    }
+    true
+}
+
+/// Sample a new key between neighbors, or extend the final pose to 100%.
+/// Keeping the first key fixed lets the animator always return to the opening pose.
+priv fn film_key_slot(times: [f64], at: u64) -> (u64, f64) fails { CrimsonError } {
+    if times.len() >= 64 { fail scene_error("A track holds up to 64 keys.") }
+    if at >= times.len() { fail scene_error("Select a key first.") }
+    if at + 1 == times.len() && times[at] < 1.0 { return (at + 1, 1.0) }
+    let slot = if at + 1 == times.len() { at } else { at + 1 }
+    if slot == 0 { fail scene_error("The first key must start at zero.") }
+    let t = (times[slot - 1] + times[slot]) * 0.5
+    if t - times[slot - 1] < 0.00001 || times[slot] - t < 0.00001 { fail scene_error("Move the adjacent keys apart before inserting a key.") }
+    (slot, t)
+}
+
+priv fn film_new_actor(mut p: Project, mut f: FilmShot, id: str) fails { CrimsonError } {
+    if f.actors.len() >= 8 { fail scene_error("Use up to eight characters in a shot.") }
+    let who = id.clone()
+    if who.is_empty() {
+        who = spare_id("actor", |n| p.film_cast.any(|actor| actor.id == n))
+        p.film_cast.push(FilmActor { id: who.clone(), style: "robot", color: "#57AAC5" })
+    }
+    let n = f.actors.len()
+    let x = ((n + 1) / 2).to_f64() * (if n % 2 == 0 { -1.3 } else { 1.3 })
+    f.actors.push(FilmTrack { id: who, keys: [FilmPose { at: [x, 0.0, 0.0] }] })
+}
+
+priv fn film_new_effect(kind: str, n: u64) -> FilmEffect {
+    let e = FilmEffect { kind: kind.clone(), seed: n + 1 }
+    if kind == "snow" { e.at = [0.0, 3.0, 0.0]; e.color = "#DEEEFF"; e.size = 2.5; e.count = 80 }
+    if kind == "fire" { e.color = "#FF6D29" }
+    if kind == "fountain" || kind == "pool" { e.color = "#41B8D2"; e.at = [1.4, 0.18, -0.5]; e.size = 0.9 }
+    e
+}
+
+priv fn film_set_index(p: Project, f: FilmShot) -> u64 fails { CrimsonError } {
+    let .Some(at) = p.film_sets.find_index(|item| item.id == f.set) else { fail scene_error("Choose a set from this film.") }
+    at
+}
+
+priv fn film_cast_index(p: Project, track: FilmTrack) -> u64 fails { CrimsonError } {
+    let .Some(at) = p.film_cast.find_index(|item| item.id == track.id) else { fail scene_error("Choose a character from this film.") }
+    at
+}
+
+/// Place this camera key on the selected actor. Keep the chosen aperture and
+/// let focus track the new aim. An empty stage uses the same scale at its origin.
+priv fn frame_actor(p: Project, f: FilmShot, u: FilmPanel, size: str) -> FilmCamera fails { CrimsonError } {
+    let k = f.camera[u.camera].clone()
+    let at: Vec<f64> = [0.0, 0.0, 0.0]
+    let scale = 1.0f64
+    if u.actor < f.actors.len() {
+        let index = film_cast_index(p, f.actors[u.actor])?
+        scale = p.film_cast[index].scale
+        at = film_at(f, k.t).actors[u.actor].keys[0].at.clone()
+    }
+    let (lens, height, distance, aim) = if size == "wide" { (35.0f64, 1.8f64, 6.5f64, 0.85f64) }
+        else if size == "close" { (65.0f64, 1.25f64, 3.1f64, 1.12f64) }
+        else { (45.0f64, 1.25f64, 5.0f64, 0.85f64) }
+    FilmCamera { t: k.t, lens, aperture: k.aperture,
+        eye: [at[0], at[1] + scale * height, at[2] + scale * distance],
+        aim: [at[0], at[1] + scale * aim, at[2]] }
+}
+
+/// Use the current viewing angle for the whole path. The sampled positions
+/// become ordinary camera keys so lens or framing can still change at each beat.
+priv fn follow_actor(p: Project, mut f: FilmShot, mut u: FilmPanel) fails { CrimsonError } {
+    if u.actor >= f.actors.len() || u.camera >= f.camera.len() { fail scene_error("Choose an actor and camera key.") }
+    let scale = p.film_cast[film_cast_index(p, f.actors[u.actor])?].scale
+    let base = f.camera[u.camera].clone()
+    let path: Vec<FilmCamera> = []
+    for key in f.actors[u.actor].keys {
+        let cam = base.clone()
+        cam.t = key.t
+        cam.focus = 0.0
+        cam.aim = [key.at[0], key.at[1] + scale * 0.85, key.at[2]]
+        for i in 0..3 { cam.eye[i] = cam.aim[i] + base.eye[i] - base.aim[i] }
+        path.push(move cam)
+    }
+    f.camera = move path
+    u.camera = 0
+}
+
+priv fn film_change(mut p: Project, mut f: FilmShot, mut u: FilmPanel, action: FilmAction) fails { CrimsonError } {
+    check_film_tracks(f)?
+    match action {
+        .Cast(id) => { film_new_actor(mut p, mut f, id)?; u.actor = f.actors.len() - 1; u.pose = 0; u.casting = false },
+        .Uncast => { let _ = f.actors.try_remove(u.actor); u.pose = 0 },
+        .LinkSet(id) => { f.set = id.clone(); u.prop = 0; u.sets = false },
+        .CopySet => {
+            let copy = p.film_sets[film_set_index(p, f)?].clone()
+            copy.id = spare_id("set", |n| p.film_sets.any(|item| item.id == n))
+            f.set = copy.id.clone()
+            p.film_sets.push(move copy)
+            u.sets = false
+        },
+        .NewProp(shape) => {
+            let at = film_set_index(p, f)?
+            u.prop = p.film_sets[at].props.len()
+            let prop = FilmProp { shape: shape.clone(), at: [-1.5, 0.5, -1.0] }
+            if shape == "arch" { prop.at = [0.0, 1.5, -2.0]; prop.size = [3.2, 3.0, 0.5] }
+            p.film_sets[at].props.push(move prop)
+        },
+        .DropProp => { let at = film_set_index(p, f)?; let _ = p.film_sets[at].props.try_remove(u.prop) },
+        .NewEffect(kind) => { u.effect = f.effects.len(); f.effects.push(film_new_effect(kind, u.effect)) },
+        .DropEffect => { let _ = f.effects.try_remove(u.effect) },
+        .AddCamera => {
+            let (slot, t) = film_key_slot(f.camera.map(|k| k.t), u.camera)?
+            let key = film_at(f, t).camera[0].clone()
+            key.t = t
+            if (try f.camera.insert(slot, move key)).is_err() { fail scene_error("Select a camera key first.") }
+            u.camera = slot
+        },
+        .DropCamera => { if u.camera > 0 { let _ = f.camera.try_remove(u.camera); u.camera -= 1 } },
+        .Frame(size) => if u.camera < f.camera.len() { f.camera[u.camera] = frame_actor(p, f, u, size)? },
+        .Follow => follow_actor(p, mut f, mut u)?,
+        .AddPose | .DropPose | .Style(_) | .Gesture(_) | .Face(_) => {
+            if u.actor >= f.actors.len() || u.pose >= f.actors[u.actor].keys.len() { fail scene_error("Add a character first.") }
+            match action {
+                .AddPose => {
+                    let (slot, t) = film_key_slot(f.actors[u.actor].keys.map(|k| k.t), u.pose)?
+                    let key = film_at(f, t).actors[u.actor].keys[0].clone()
+                    key.t = t
+                    if (try f.actors[u.actor].keys.insert(slot, move key)).is_err() { fail scene_error("Select a character key first.") }
+                    u.pose = slot
+                },
+                .DropPose => if u.pose > 0 { let _ = f.actors[u.actor].keys.try_remove(u.pose); u.pose -= 1 },
+                .Style(style) => { let at = film_cast_index(p, f.actors[u.actor])?; p.film_cast[at].style = style.clone() },
+                .Gesture(pose) => { f.actors[u.actor].keys[u.pose].pose = pose.clone() },
+                .Face(face) => { f.actors[u.actor].keys[u.pose].face = face.clone() },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn commit_film_edit(mut s: Studio, move next: Project, cursor: FilmPanel, tag: str) fails { CrimsonError } {
+    check_film_project(next)?
+    s.film_ui = cursor
+    if next == s.p { return }
+    s.hist.mark_selection(s.p, s.sel, s.also, tag)
+    s.p = move next
+    touched(mut s)
+}
+
+pub fn film_action(mut s: Studio, action: FilmAction) {
+    let .Some(ix) = s.shot() else { return }
+    if !is_film_scene(s.p.shots[ix]) { return }
+    let .Some(cfg) = s.p.shots[ix].bloodshot.clone() else { return }
+    let .Some(f) = cfg.film.clone() else { return }
+    let u = film_panel_at(s, f)
+    s.typing = .None
+    s.film_error = ""
+    s.hist.tag = ""
+    if edit_film_view(mut u, action) { s.film_ui = u; return }
+    if s.locked() { return }
+    let next = s.p.clone()
+    if (try film_change(mut next, mut f, mut u, action)) is .Err(e) { return say(mut s, e.message, true) }
+    cfg.film = .Some(move f)
+    next.shots[ix].bloodshot = .Some(move cfg)
+    if (try commit_film_edit(mut s, move next, u, "")) is .Err(e) { say(mut s, e.message, true) }
+}
+
+priv fn film_vector(mut vector: Vec<f64>, axis: u64, n: f64) fails { CrimsonError } {
+    if vector.len() != 3 || axis >= 3 { fail scene_error("Use three values for this position.") }
+    vector[axis] = n
+}
+
+// All scalar controls share the same validation as imported films. An incomplete
+// number or hex color stays in the text field and never reaches disk or a renderer.
+priv fn film_assign(mut p: Project, mut f: FilmShot, u: FilmPanel, entry: FilmEntry, text: str) fails { CrimsonError } {
+    let n = if entry is .Body | .Accent | .Sky | .Floor | .Key | .FxColor | .PropColor { 0.0f64 }
+        else if (try std.num.parse_f64(text)) is .Ok(number) { number }
+        else { fail scene_error("Enter a number.") }
+    match entry {
+        .Body | .Accent | .Scale | .PoseTime | .Position(_) | .Yaw | .Weight => {
+            if u.actor >= f.actors.len() || u.pose >= f.actors[u.actor].keys.len() { fail scene_error("Select an actor and a key first.") }
+            let at = film_cast_index(p, f.actors[u.actor])?
+            match entry {
+                .Body => { p.film_cast[at].color = text.clone() },
+                .Accent => { p.film_cast[at].accent = text.clone() },
+                .Scale => { p.film_cast[at].scale = n },
+                .PoseTime => { f.actors[u.actor].keys[u.pose].t = n / 100.0 },
+                .Position(i) => film_vector(mut f.actors[u.actor].keys[u.pose].at, i, n)?,
+                .Yaw => { f.actors[u.actor].keys[u.pose].yaw = n },
+                .Weight => { f.actors[u.actor].keys[u.pose].weight = n / 100.0 },
+                _ => {},
+            }
+        },
+        .CameraTime | .Eye(_) | .Aim(_) | .Lens | .Focus | .Aperture => {
+            if u.camera >= f.camera.len() { fail scene_error("Select a camera key first.") }
+            match entry {
+                .CameraTime => { f.camera[u.camera].t = n / 100.0 },
+                .Eye(i) => film_vector(mut f.camera[u.camera].eye, i, n)?,
+                .Aim(i) => film_vector(mut f.camera[u.camera].aim, i, n)?,
+                .Lens => { f.camera[u.camera].lens = n },
+                .Focus => { f.camera[u.camera].focus = n },
+                .Aperture => { f.camera[u.camera].aperture = n },
+                _ => {},
+            }
+        },
+        .FxPosition(_) | .FxStart | .FxEnd | .FxColor | .FxCount | .FxSize | .FxSpeed | .FxSeed | .FxAge => {
+            if u.effect >= f.effects.len() { fail scene_error("Select an effect first.") }
+            match entry {
+                .FxPosition(i) => film_vector(mut f.effects[u.effect].at, i, n)?,
+                .FxStart => { f.effects[u.effect].start = n / 100.0 },
+                .FxEnd => { f.effects[u.effect].end = n / 100.0 },
+                .FxColor => { f.effects[u.effect].color = text.clone() },
+                .FxCount => { f.effects[u.effect].count = std.num.parse_u64(text) ?? 0 },
+                .FxSize => { f.effects[u.effect].size = n },
+                .FxSpeed => { f.effects[u.effect].speed = n },
+                .FxAge => { f.effects[u.effect].age = n },
+                .FxSeed => { f.effects[u.effect].seed = std.num.parse_u64(text) ?? 65536 },
+                _ => {},
+            }
+        },
+        .Offset => { f.offset = n },
+        _ => {
+            let at = film_set_index(p, f)?
+            match entry {
+                .Sky => { p.film_sets[at].sky = text.clone() },
+                .Floor => { p.film_sets[at].floor = text.clone() },
+                .Key => { p.film_sets[at].key = text.clone() },
+                .Power => { p.film_sets[at].power = n },
+                _ => {
+                    if u.prop >= p.film_sets[at].props.len() { fail scene_error("Select a prop first.") }
+                    match entry {
+                        .PropPosition(i) => film_vector(mut p.film_sets[at].props[u.prop].at, i, n)?,
+                        .PropSize(i) => film_vector(mut p.film_sets[at].props[u.prop].size, i, n)?,
+                        .PropColor => { p.film_sets[at].props[u.prop].color = text.clone() },
+                        .PropMetal => { p.film_sets[at].props[u.prop].metal = n / 100.0 },
+                        .PropYaw => { p.film_sets[at].props[u.prop].yaw = n },
+                        _ => {},
+                    }
+                },
+            }
+        },
+    }
+}
+
+priv fn edit_film_entry(mut s: Studio, entry: FilmEntry, text: str) {
+    if s.locked() { return }
+    let .Some(ix) = s.shot() else { return }
+    if !is_film_scene(s.p.shots[ix]) { return }
+    let .Some(cfg) = s.p.shots[ix].bloodshot.clone() else { return }
+    let .Some(f) = cfg.film.clone() else { return }
+    let u = film_panel_at(s, f)
+    let next = s.p.clone()
+    s.typing = .Some(Typing { field: .Film(entry), text: text.clone(), value: "" })
+    s.film_error = ""
+    try {
+        film_assign(mut next, mut f, u, entry, text.trim())?
+        cfg.film = .Some(move f)
+        next.shots[ix].bloodshot = .Some(move cfg)
+        let tag = "film ${s.sel} $entry ${u.actor} ${u.pose} ${u.camera} ${u.effect} ${u.prop}"
+        commit_film_edit(mut s, move next, u, tag)?
+    } catch { e => { s.film_error = e.message.clone() } }
+}

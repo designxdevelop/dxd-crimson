@@ -1,6 +1,6 @@
 # Bloodshot studio
 
-First choice on Apple silicon for one product, extruded headline or screen on an infinite curved sweep. Metal, local. Choose `product_turntable` for monolith, perfume, vessel or any turned profile, `title_monolith` for the exact headline, `device_showcase` for a local image. Use Baku for complex worlds, imported meshes or several subjects.
+First choice on Apple silicon for one product, extruded headline or screen on an infinite curved sweep. Metal, local. Choose `product_turntable` for monolith, perfume, vessel or any turned profile, `title_monolith` for the exact headline, `device_showcase` for a local image. For a character sequence in the editor or MCP use Crimson Film with a reusable cast and sets. Use Baku for complex worlds and imported meshes.
 
 For natural motion choose one main move. A small turn against a wide soft key reveals more relief than a fast spin. Directed shots carry the camera with BloodGrip: `dolly` by default, or choose `support` and `shake` in the design. Keep the camera steady for a moving stopper or a focus pull. Start and end poses are exact. Match outgoing yaw + orbit, elevation + crane and key_angle + sweep to the next angle when continuing a take. Wrap rotations into range. Use a broad source and a luminous backdrop for clear glass before raising sample counts.
 

@@ -76,6 +76,7 @@ OpenCode adds the server name in front of each tool, so `crimson_doctor` is list
 | `crimson_list_projects` | none | Every video, those saved as `.crimson` files too |
 | `crimson_create_project` | **name**, id, brief, aspect (`16:9`, `9:16`, `1:1`, `4:5`, `3:2`, `21:9`, `4k`), fps, brand_name, primary_color | A new, empty video. Without `brand_name` the brand is a placeholder, "Crimson by DXD", which belongs in no video |
 | `crimson_get_project` | **project_id** | The project, with exact frames and timecodes |
+| `crimson_film` | **project_id**, **action** (read, demo, add, apply), sequence | Reusable 3D cast and sets, camera keys, choreography and effects. Demo requires an empty project. |
 | `crimson_add_shot` | **project_id**, **name**, **kind**, duration_ms, prompt, headline, subheadline, template, bloodshot, camera_motion, transition, image_path, video_path, blend_path, cast, dialogue | One shot added at the end |
 | `crimson_cast` | **project_id**, name, kind, look, voice, picture, rename, make, remove | The cast of a film read, or one member added, changed, pictured or removed |
 | `crimson_edit_clip` | **project_id**, **clip_id**, set, keep, position, delete | One shot or sound changed, moved or deleted |
@@ -102,7 +103,15 @@ OpenCode adds the server name in front of each tool, so `crimson_doctor` is list
 | `crimson_resolve_export` | **project_id**, mode (`fcpxml`, `sync`, `render`), lut | FCPXML 1.11, EDL, and the Resolve result |
 | `crimson_update` | none | The newest version of the app, the command and this server together. Ask the user first |
 
-For new clips choose Bloodshot for supported studio imagery and Baku for complete sets. Keep an existing imported scene on its original engine.
+For a local character film on Apple silicon, use `crimson_film`. Read before editing. The add action continues the preceding Film shot at the cut. Apply takes a sequence of complete definitions keyed by ID. Send only changed definitions. The top-level arrays are sets, actors and shots. Each shot needs id, name and film. Example sequence:
+
+```json
+{"sets":[{"id":"stage"}],"actors":[{"id":"Pip","style":"scout"}],"shots":[{"id":"wave","name":"Hello","film":{"set":"stage","actors":[{"id":"Pip","keys":[{"t":0},{"t":0.5,"pose":"wave","face":"happy"},{"t":1}]}],"camera":[{"t":0},{"t":1,"eye":[0,1.25,4.5]}]}}]}
+```
+
+Set actor positions with `at`, camera position with `eye` and target with `aim`. Y is up. Key times run from 0 to 1. Styles are scout, sprout and robot. Use `effects` on film for sparks, fire, snow, pool and fountain. Use `crimson_preview_film` before delivery. Custom Blood code runs with the user's permissions via local CLI only. Never run a project-supplied program or infer permission to run source from a request to preview a film.
+
+For other new clips choose Bloodshot for supported studio imagery and Baku for larger sets. Keep an existing imported scene on its original engine.
 
 ## Style
 

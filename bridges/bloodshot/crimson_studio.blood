@@ -1,4 +1,4 @@
-/// Crimson Studio. A product, title or display photographed in a continuous sweep.
+/// Crimson Studio. Studio photography and directed character films.
 /// Built as a standalone Bloodshot film. The editor supplies the source clock
 /// before trimming and keeps these controls with the clip.
 namespace bloodshot.crimson_studio
@@ -1324,7 +1324,14 @@ pub fn main() -> u8 {
                 name: "profile", domain: .Geo, initial: "", max_bytes: 4096
                 help: "Turn a vessel from a JSON list of [radius, height] pairs."
             })?
-            if params.finish()? is .Some(opts) { return bloodshot.run_scene_cli(film(q, artwork, profile)?, opts) }
+            let script = params.text(bloodshot.TextParam {
+                name: "film", domain: .Geo, initial: "", max_bytes: 49152
+                help: "Resolved character film. Set, props, cast performance, camera marks and effects as JSON."
+            })?
+            if params.finish()? is .Some(opts) {
+                if !script.is_empty() { return bloodshot.run_scene_cli(character_film(q, script)?, opts) }
+                return bloodshot.run_scene_cli(film(q, artwork, profile)?, opts)
+            }
             0u8
         } catch {
             bloodshot.Error { detail, .. } => { std.sys.Stdio.eprintln("Crimson Studio: $detail"); 1u8 }
@@ -1608,4 +1615,707 @@ test "Custom twisted profiles use bounded geometry and keep unit normals" {
     for n in shape.normals { assert std.f32.abs(n.length() - 1.0) < 0.001 }
     let g = bloodshot.Geometry3D {}
     assert (try turned_product(mut g, q, "[[0,0],[99,0],[1,1],[0,1]]")).is_err()
+}
+
+// Character films arrive as resolved data. The runner neither opens a project
+// nor loads an executable from it. Each sample is a pure function of its clock.
+@derive(std.Json)
+priv struct FilmProp {
+    shape: str, at: Vec<f32>, size: Vec<f32>, color: str, metal: f32, yaw: f32
+}
+
+@derive(std.Json)
+priv struct FilmSet {
+    sky: str, floor: str, key: str, power: f32, props: Vec<FilmProp>
+}
+
+@derive(std.Json)
+priv struct FilmKey {
+    t: f32, at: Vec<f32>, yaw: f32, pose: str, face: str, weight: f32
+}
+
+@derive(std.Json)
+priv struct FilmActor {
+    id: str, color: str, accent: str, scale: f32, style: str, keys: Vec<FilmKey>
+}
+
+@derive(std.Json)
+priv struct FilmCamera {
+    t: f32, eye: Vec<f32>, aim: Vec<f32>, lens: f32, focus: f32, aperture: f32
+}
+
+@derive(std.Json)
+priv struct FilmEffect {
+    kind: str, at: Vec<f32>, color: str, count: u64, size: f32, seed: u64
+    start: f32, end: f32, speed: f32, age: f32 = 0.0
+}
+
+@derive(std.Json)
+priv struct FilmData {
+    set: FilmSet, actors: Vec<FilmActor>, camera: Vec<FilmCamera>, effects: Vec<FilmEffect>, offset: f32
+}
+
+priv fn rgb(hex: str) -> bloodshot.V3 {
+    let bytes: [u8; 3] = [0, 0, 0]
+    if hex.len() == 7 && hex.starts_with("#") && (try std.enc.hex_decode(hex[1..7], mut bytes)).is_ok() {
+        return bloodshot.V3.srgb(bytes[0], bytes[1], bytes[2])
+    }
+    v(0.0, 0.0, 0.0)
+}
+
+priv fn valid_rgb(color: str) -> bool {
+    let bytes: [u8; 3] = [0, 0, 0]
+    color.len() == 7 && color.starts_with("#") && (try std.enc.hex_decode(color[1..7], mut bytes)).is_ok()
+}
+
+priv fn xyz(a: Vec<f32>) -> bloodshot.V3 { v(a[0], a[1], a[2]) }
+
+priv fn valid_xyz(a: Vec<f32>) -> bool {
+    a.len() == 3 && a.all(|n| n >= -100.0 && n <= 100.0)
+}
+
+priv fn read_film(data: str) -> FilmData fails { bloodshot.Error } {
+    let bad = bloodshot.err(.Cli, "Give film a resolved set, cast, camera and effects within the Crimson film limits.")
+    let .Ok(book) = try std.json.decode<FilmData>(data) else { fail bad }
+    if !valid_rgb(book.set.sky) || !valid_rgb(book.set.floor) || !valid_rgb(book.set.key) ||
+        book.set.props.len() > 64 || book.actors.len() > 8 || book.camera.is_empty() || book.camera.len() > 64 ||
+        book.camera[0].t != 0.0 ||
+        book.effects.len() > 8 || !(book.offset >= 0.0 && book.offset <= 3600.0) ||
+        !(book.set.power >= 0.1 && book.set.power <= 10.0) { fail bad }
+    for prop in book.set.props {
+        if !valid_rgb(prop.color) || !valid_xyz(prop.at) || !valid_xyz(prop.size) || !prop.size.all(|n| n >= 0.01) ||
+            !(prop.metal >= 0.0 && prop.metal <= 1.0 && std.f32.abs(prop.yaw) <= 720.0) ||
+            !["box", "sphere", "cylinder", "arch"].any(|s| s == prop.shape) { fail bad }
+    }
+    for actor in book.actors {
+        if !valid_rgb(actor.color) || !valid_rgb(actor.accent) || actor.keys.is_empty() || actor.keys[0].t != 0.0 ||
+            actor.keys.len() > 64 || !(actor.scale >= 0.1 && actor.scale <= 5.0) ||
+            !["scout", "robot", "sprout"].any(|s| s == actor.style) { fail bad }
+        let previous = -1.0f32
+        for key in actor.keys {
+            if !valid_xyz(key.at) || !(key.t > previous && key.t >= 0.0 && key.t <= 1.0 &&
+                key.weight >= 0.0 && key.weight <= 1.0 && std.f32.abs(key.yaw) <= 720.0) ||
+                !["idle", "wave", "reach", "walk", "jump", "bow", "cheer"].any(|s| s == key.pose) ||
+                !["calm", "happy", "surprised", "blink"].any(|s| s == key.face) { fail bad }
+            previous = key.t
+        }
+    }
+    let last = -1.0f32
+    for cam in book.camera {
+        if !valid_xyz(cam.eye) || !valid_xyz(cam.aim) || xyz(cam.eye).distance(xyz(cam.aim)) < 0.001 ||
+            !(cam.t > last && cam.t >= 0.0 && cam.t <= 1.0 &&
+            cam.lens >= 12.0 && cam.lens <= 180.0 && cam.focus >= 0.0 && cam.focus <= 200.0 &&
+            (cam.aperture == 0.0 || (cam.aperture >= 1.0 && cam.aperture <= 32.0))) { fail bad }
+        last = cam.t
+    }
+    let total = 0u64
+    for fx in book.effects {
+        if !valid_rgb(fx.color) || !valid_xyz(fx.at) || fx.count < 1 || fx.count > 128 || fx.seed > 65535 ||
+            !(fx.start >= 0.0 && fx.start < fx.end && fx.end <= 1.0 && fx.age >= 0.0 && fx.age <= 3600.0 &&
+              fx.speed >= 0.1 && fx.speed <= 4.0 &&
+              fx.size >= 0.05 && fx.size <= 10.0) ||
+            !["sparks", "fire", "snow", "fountain", "pool"].any(|s| s == fx.kind) { fail bad }
+        total += fx.count
+    }
+    if total > 384 { fail bad }
+    book
+}
+
+priv struct FilmKit {
+    ball: bloodshot.MeshId, bead: bloodshot.MeshId, box: bloodshot.MeshId, shell: bloodshot.MeshId
+    drum: bloodshot.MeshId, arch: bloodshot.MeshId, trim: bloodshot.MeshId, smile: bloodshot.MeshId
+    panel: bloodshot.MeshId, deck: bloodshot.MeshId, leaf: bloodshot.MeshId
+    pools: Vec<bloodshot.DynamicMesh3D>
+}
+
+priv struct FilmRig { q: Settings, book: FilmData, kit: FilmKit }
+
+priv fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+priv fn tween(t: f32, a: f32, b: f32) -> f32 {
+    if b <= a { return 0.0 }
+    let u = ui.clamp01((t - a) / (b - a))
+    u * u * (3.0 - 2.0 * u)
+}
+
+// Use a 24 mm gate and interpolate the pupil diameter, rather than f/numbers.
+// A transition to or from a pinhole must never divide by a number near zero.
+priv fn film_camera(book: FilmData, t: f32) -> bloodshot.Camera3D {
+    let i = 0u64
+    while i + 1 < book.camera.len() && book.camera[i + 1].t <= t { i += 1 }
+    let a = book.camera[i]
+    let b = book.camera[std.num.min(i + 1, book.camera.len() - 1)]
+    let u = tween(t, a.t, b.t)
+    let eye = xyz(a.eye).lerp(xyz(b.eye), u)
+    let aim = xyz(a.aim).lerp(xyz(b.aim), u)
+    if aim.distance(eye) < 0.0001 { aim = eye.add(v(0.0, 0.0, -1.0)) }
+    let focus_a = if a.focus > 0.0 { a.focus } else { xyz(a.eye).distance(xyz(a.aim)) }
+    let focus_b = if b.focus > 0.0 { b.focus } else { xyz(b.eye).distance(xyz(b.aim)) }
+    let da = if a.aperture > 0.0 { a.lens / a.aperture } else { 0.0f32 }
+    let db = if b.aperture > 0.0 { b.lens / b.aperture } else { 0.0f32 }
+    let lens = bloodshot.Camera3D.photograph(eye, aim, std.f32.max(0.001, mix(focus_a, focus_b, u)),
+        0.024, mix(a.lens, b.lens, u) * 0.001, 0.0)
+    bloodshot.Camera3D { lens_radius: mix(da, db, u) * 0.0005, blades: 9u32, ..lens }
+}
+
+priv fn local(parent: bloodshot.Transform3D, x: f32, y: f32, z: f32) -> bloodshot.Transform3D {
+    bloodshot.Transform3D { origin: parent.point(v(x, y, z)), ..parent }
+}
+
+priv fn banked(parent: bloodshot.Transform3D, angle: f32) -> bloodshot.Transform3D {
+    parent.rotated_about(parent.z, angle)
+}
+
+priv fn stage_set(r: FilmRig, mut scene: bloodshot.Scene3D) {
+    let set = r.book.set
+    let kit = r.kit
+    let key = rgb(set.key)
+    let sky = rgb(set.sky)
+    scene.instance(kit.deck, bloodshot.Transform3D {}.pitch(-0.5 * std.f32.PI).scaled(512.0, 512.0, 1.0),
+        bloodshot.Material3D { albedo: rgb(set.floor), roughness: 0.38, grain: .Pigment, texture_scale: 5.5, texture_strength: 0.27 })
+    for prop in set.props {
+        let d = xyz(prop.size)
+        let at = bloodshot.Transform3D.at(xyz(prop.at)).yaw(prop.yaw * RAD).scaled(d.x, d.y, d.z)
+        let mat = bloodshot.Material3D {
+            albedo: rgb(prop.color), roughness: mix(0.54, 0.22, prop.metal), metallic: prop.metal
+            grain: if prop.metal > 0.5 { .Tarnish } else { .Pigment }, texture_scale: 4.0, texture_strength: 0.25
+        }
+        if prop.shape == "arch" {
+            scene.instance(kit.arch, local(at, 0.0, 0.14, 0.0).pitch(std.f32.PI * 0.5).scaled(1.0, 1.0, 0.72), mat)
+            for side in [-1.0f32, 1.0f32] {
+                scene.instance(kit.box, local(at, 0.45 * side, -0.18, 0.0).scaled(0.1, 0.64, 1.0), mat)
+                for h in [-0.472f32, 0.119f32] {
+                    scene.instance(kit.box, local(at, 0.45 * side, h, 0.0).scaled(0.12, 0.056, 1.08), mat)
+                }
+            }
+        } else {
+            let mesh = if prop.shape == "sphere" { kit.ball } else if prop.shape == "cylinder" { kit.drum } else { kit.box }
+            scene.instance(mesh, at, mat)
+        }
+    }
+    // World-space fixtures stay put as the camera cuts or a character moves.
+    // Feathered silks avoid visible rectangles in the shot and soften highlights.
+    let aim = v(0.0, 0.85, 0.0)
+    scene.aimed_silk(kit.panel, bloodshot.AimedSilk {
+        position: v(-3.4, 4.6, 3.5), target: aim, width: 4.2, height: 3.95, flux: key.mul(330.0 * set.power)
+    })
+    scene.aimed_silk(kit.panel, bloodshot.AimedSilk {
+        position: v(3.15, 2.75, 3.8), target: aim, width: 5.4, height: 4.0
+        flux: v(82.0, 93.0, 115.0).add(sky.mul(110.0)).mul(set.power)
+    })
+    scene.aimed_silk(kit.panel, bloodshot.AimedSilk {
+        position: v(1.8, 3.1, -2.65), target: aim, width: 2.2, height: 1.25
+        flux: key.mul(144.0).add(sky.mul(94.0)).mul(set.power)
+    })
+    scene.contact_shadows(kit.panel, 0.065, 0.32)
+}
+
+// Named channels blend the two enclosing keys, including rest; motion continues
+// through a cut because the gait, breathing and blink clocks include offset.
+@derive(Copy)
+priv struct Acting {
+    at: bloodshot.V3, yaw: f32
+    walk: f32, wave: f32, reach: f32, jump: f32, bow: f32, cheer: f32
+    happy: f32, surprise: f32, shut: f32, crouch: f32
+}
+
+priv fn channel(a: str, b: str, name: str, from: f32, to: f32) -> f32 {
+    (if a == name { from } else { 0.0f32 }) + (if b == name { to } else { 0.0f32 })
+}
+
+@derive(Copy)
+priv struct FilmClock { t: f32, seconds: f32, span: f32 }
+
+// A jump mark is the apex. Fit the flight inside its neighbours but respect
+// gravity on longer shots. Keep the feet planted for wind-up and absorption.
+priv fn flight(a: FilmKey, b: FilmKey, clock: FilmClock, scale: f32, blend: f32) -> (f32, f32) {
+    if (a.pose == "jump") == (b.pose == "jump") {
+        return (if a.pose == "jump" { mix(a.weight, b.weight, blend) } else { 0.0 }, 0.0)
+    }
+    let rise = b.pose == "jump"
+    let strength = if rise { b.weight } else { a.weight }
+    let apex = if rise { b.t } else { a.t }
+    let span = (b.t - a.t) * clock.span
+    let delta = std.f32.abs(clock.t - apex) * clock.span
+    let half = std.f32.min(0.79 * span, std.f32.sqrt(2.0 * 0.54 * strength * scale / 9.81))
+    if half <= 0.000001 { return (0.0, 0.0) }
+    if delta <= half {
+        let ratio = delta / half
+        return (strength * (1.0 - ratio * ratio), 0.0)
+    }
+    let pulse = std.f32.min(span - half, if rise { 0.26 } else { 0.22 })
+    let strain = std.f32.sin(std.f32.PI * ui.clamp01((delta - half) / std.f32.max(0.000001, pulse)))
+    (0.0, strength * strain * strain)
+}
+
+priv fn acting(actor: FilmActor, clock: FilmClock) -> Acting {
+    let t = clock.t
+    let i = 0u64
+    while i + 1 < actor.keys.len() && actor.keys[i + 1].t <= t { i += 1 }
+    let a = actor.keys[i]
+    let b = actor.keys[std.num.min(i + 1, actor.keys.len() - 1)]
+    let u = tween(t, a.t, b.t)
+    let from = (1.0 - u) * a.weight
+    let to = u * b.weight
+    let (jump, crouch) = flight(a, b, clock, actor.scale, u)
+    let gait = if a.pose == "walk" && b.pose != "walk" { a.weight * (1.0 - tween(u, 0.73, 1.0)) }
+        else if a.pose != "walk" && b.pose == "walk" { b.weight * tween(u, 0.0, 0.27) }
+        else { channel(a.pose, b.pose, "walk", from, to) }
+    Acting {
+        at: xyz(a.at).lerp(xyz(b.at), u), yaw: mix(a.yaw, b.yaw, u) * RAD
+        walk: gait, wave: channel(a.pose, b.pose, "wave", from, to)
+        reach: channel(a.pose, b.pose, "reach", from, to), jump, crouch
+        bow: channel(a.pose, b.pose, "bow", from, to), cheer: channel(a.pose, b.pose, "cheer", from, to)
+        happy: channel(a.face, b.face, "happy", 1.0 - u, u)
+        surprise: channel(a.face, b.face, "surprised", 1.0 - u, u)
+        shut: channel(a.face, b.face, "blink", 1.0 - u, u)
+    }
+}
+
+priv fn seam(color: bloodshot.V3) -> bloodshot.Material3D {
+    bloodshot.Material3D {
+        albedo: color, roughness: 0.74, grain: .Knit, texture_strength: 0.24, texture_scale: 85.0
+        fuzz_weight: 0.25, fuzz_color: color.lerp(v(1.0, 1.0, 1.0), 0.035)
+    }
+}
+
+// Sample contact positions at fixed points of the *world-space* path. A sole
+// holds its mark during stance and swings to the next mark over the other leg.
+// Clamp extension for paths faster than this character can physically walk.
+priv fn footfall(actor: FilmActor, clock: FilmClock, side: f32, shift: f32) -> bloodshot.V3 {
+    let time = ui.clamp01(clock.t + shift / std.f32.max(clock.span, 0.000001))
+    let mark = acting(actor, FilmClock { t: time, ..clock })
+    bloodshot.Transform3D.at(mark.at).yaw(mark.yaw).point(v(0.15 * side, 0.102, 0.035).mul(actor.scale))
+}
+
+priv fn boot_pose(actor: FilmActor, clock: FilmClock, root: bloodshot.Transform3D, a: Acting, side: f32) -> bloodshot.Transform3D {
+    let phase = bloodshot.fract01(clock.seconds * 1.5 + if side > 0.0 { 0.25 } else { 0.75 })
+    let lift = if phase < 0.5 { std.f32.sin(phase * std.f32.TAU) } else { 0.0f32 }
+    let boot = local(root, side * 0.15, 0.102 + a.jump * 0.073, 0.035 - 0.074 * a.jump)
+    if a.walk > 0.0 {
+        let plant = footfall(actor, clock, side, (0.75 - phase) / 1.5)
+        let last = footfall(actor, clock, side, (-0.25 - phase) / 1.5)
+        let point = last.lerp(plant, tween(phase, 0.0, 0.5))
+        let delta = v(point.x - boot.origin.x, 0.0, point.z - boot.origin.z)
+        let k = std.f32.min(1.0, actor.scale * 0.285 / std.f32.max(0.00001, delta.length()))
+        boot.origin = boot.origin.add(delta.mul(k * a.walk)).add(v(0.0, lift * lift * 0.157 * actor.scale * a.walk, 0.0))
+    }
+    boot.pitch(-0.195 * a.jump + 0.135 * lift * lift * a.walk)
+}
+
+// Two joint pivots per arm. The forearm inherits the shoulder swing, then
+// pronates independently. Feet swing in opposition and lift only in recovery.
+priv fn limbs(k: FilmKit, mut s: bloodshot.Scene3D, body: bloodshot.Transform3D, root: bloodshot.Transform3D,
+              a: Acting, clock: FilmClock, actor: FilmActor, coat: bloodshot.Material3D, trim: bloodshot.Material3D, robot: bool) {
+    let seconds = clock.seconds
+    let dark = metal(v(0.036, 0.043, 0.057), 0.36)
+    for side in [-1.0f32, 1.0f32] {
+        let step = std.f32.sin(seconds * 1.5 * std.f32.TAU) * side * a.walk
+        let boot = boot_pose(actor, clock, root, a, side)
+        let hip = local(root, side * 0.15, 0.465 - 0.095 * a.crouch, 0.0)
+        let thigh = hip.origin.sub(boot.origin)
+        let unit = hip.x.length()
+        let leg = bloodshot.Transform3D.align_y(hip.origin.lerp(boot.origin, 0.5), thigh)
+        s.instance(k.ball, leg.scaled(unit * 0.173, thigh.length() + unit * 0.088, unit * 0.169), if robot { dark.clone() } else { coat.clone() })
+        s.instance(k.shell, boot.scaled(0.245, 0.199, 0.328), trim)
+        s.instance(k.shell, local(boot, 0.0, -0.062, 0.0).scaled(0.246, 0.08, 0.335), dark)
+        let wave = if side > 0.0 { a.wave } else { 0.0f32 }
+        let lift_arm = 0.245 + 1.42 * wave + 1.73 * a.cheer + 0.94 * a.jump + 0.14 * a.reach
+        let swing = 0.13 + 0.64 * step - 1.13 * a.reach - 0.3 * wave - 0.4 * a.bow
+        let shoulder = banked(local(body, side * 0.29, 0.125, 0.0), side * lift_arm).pitch(swing)
+        let elbow = banked(local(shoulder, 0.0, -0.228, 0.0),
+            side * (wave * (0.77 + 0.46 * std.f32.sin(12.0 * seconds)) + 0.31 * a.cheer)).pitch(-0.28 - a.reach * 0.14)
+        let hand = local(elbow, 0.0, -0.207, 0.0)
+        s.instance(k.ball, local(shoulder, 0.0, -0.104, 0.0).scaled(0.192, 0.322, 0.212), coat)
+        if robot { s.instance(k.ball, elbow.scaled(0.154, 0.154, 0.154), dark) }
+        s.instance(k.ball, local(elbow, 0.0, -0.079, 0.0).scaled(0.162, 0.254, 0.169), coat)
+        s.instance(k.drum, local(elbow, 0.0, -0.12, 0.0).scaled(0.183, 0.056, 0.183), trim)
+        s.instance(k.ball, hand.scaled(0.211, 0.222, 0.213), trim)
+        s.instance(k.bead, local(hand, -0.063 * side, 0.003, 0.068).scaled(0.093, 0.11, 0.091), trim)
+    }
+}
+
+priv fn expression(k: FilmKit, mut s: bloodshot.Scene3D, face: bloodshot.Transform3D, a: Acting, seconds: f32, robot: bool) {
+    let dark = lacquer(v(0.009, 0.012, 0.019), 0.165)
+    let light = bloodshot.Material3D { albedo: v(0.91, 0.97, 1.0), emission: v(1.75, 2.2, 2.64), roughness: 0.16 }
+    let ink = if robot { light.clone() } else { dark.clone() }
+    let blink = std.f32.max(a.shut, tween(std.f32.sin(seconds * 2.02 - 1.68), 0.987, 0.9998))
+    let h = mix(0.125 + a.surprise * 0.033, 0.013, blink)
+    for side in [-1.0f32, 1.0f32] {
+        let eye = local(face, side * 0.149, 0.029 + a.surprise * 0.015, if robot { 0.0 } else { -0.01 })
+        s.instance(if robot { k.shell } else { k.ball }, eye.scaled(0.08, h, 0.044), ink)
+        if !robot {
+            if blink < 0.64 {
+                s.instance(k.bead, local(eye, -0.012, h * 0.23, 0.018).scaled(0.017, 0.017, 0.011), light)
+            }
+            s.instance(k.bead, local(face, side * 0.214, -0.062, -0.026).yaw(side * 0.25).scaled(0.115, 0.053, 0.016),
+                bloodshot.Material3D { albedo: v(0.91, 0.281, 0.198), roughness: 0.75 })
+        }
+    }
+    let width = 0.083 + 0.066 * a.happy - 0.021 * a.surprise
+    let mouth = local(face, 0.0, -0.077 + 0.014 * a.happy, 0.004)
+    if a.surprise > 0.16 {
+        s.instance(k.ball, mouth.scaled(width, 0.021 + 0.076 * a.surprise, 0.02), ink)
+    } else {
+        s.instance(k.smile, mouth.pitch(-std.f32.PI * 0.5).scaled(width, 0.019, 0.043 + 0.06 * a.happy), ink)
+    }
+}
+
+priv fn perform(k: FilmKit, mut s: bloodshot.Scene3D, actor: FilmActor, a: Acting, clock: FilmClock) {
+    let seconds = clock.seconds
+    let color = rgb(actor.color)
+    let accent = rgb(actor.accent)
+    let robot = actor.style == "robot"
+    let sprout = actor.style == "sprout"
+    let coat = if robot { lacquer(color, 0.24) } else { seam(color) }
+    let trim = if robot { metal(accent, 0.29) } else { seam(accent) }
+    let brass = metal(v(0.89, 0.48, 0.135), 0.26)
+    let cream = bloodshot.Material3D { albedo: v(0.93, 0.798, 0.581), roughness: 0.53, base_ior: 1.27 }
+    let scale = actor.scale
+    let hop = 0.54 * a.jump
+    let root = bloodshot.Transform3D.at(a.at).yaw(a.yaw).scaled(scale, scale, scale)
+    let foot = local(root, 0.0, hop, 0.0)
+    let gait = std.f32.sin(seconds * 1.5 * std.f32.TAU)
+    let bounce = 0.042 * a.walk * (1.0 - gait * gait) + 0.011 * std.f32.sin(seconds * 3.72) - 0.116 * a.crouch
+    let waist = local(foot, -a.walk * gait * 0.034, 0.374 + bounce, 0.0).pitch(0.75 * a.bow + 0.085 * a.walk - 0.08 * a.jump + 0.156 * a.crouch)
+    let body = banked(local(waist, 0.0, 0.197, 0.0), 0.047 * a.walk * gait - 0.083 * a.wave)
+    let head = banked(local(body, 0.0, 0.566, 0.036), 0.075 * a.wave + 0.042 * a.happy).pitch(0.295 * a.bow - 0.104 * a.surprise)
+    limbs(k, mut s, body, foot, a, clock, actor, coat, trim, robot)
+    s.instance(if robot { k.shell } else { k.ball }, body.scaled(0.665, 0.633, 0.54), coat)
+    s.instance(k.ball, local(body, 0.0, 0.22, 0.0).scaled(0.736, 0.165, 0.625), trim)
+    let badge = local(body, 0.0, 0.142, 0.291).pitch(1.403)
+    s.instance(k.drum, badge.scaled(0.104, 0.031, 0.104), brass)
+    s.instance(k.bead, local(badge, 0.0, 0.012, 0.0).scaled(0.074, 0.052, 0.074), brass)
+    if robot {
+        s.instance(k.shell, head.scaled(1.005, 0.71, 0.652), coat)
+        s.instance(k.shell, local(head, 0.0, 0.0, 0.122).scaled(0.895, 0.564, 0.483), trim)
+        s.instance(k.shell, local(head, 0.0, 0.0, 0.14).scaled(0.855, 0.52, 0.494), lacquer(v(0.009, 0.022, 0.035), 0.17))
+        for side in [-1.0f32, 1.0f32] {
+            let receiver = banked(local(head, 0.50 * side, 0.0, 0.0), std.f32.PI * 0.5)
+            s.instance(k.drum, receiver.scaled(0.31, 0.095, 0.31), trim)
+            s.instance(k.drum, local(receiver, 0.0, -side * 0.046, 0.0).scaled(0.231, 0.043, 0.231), brass)
+        }
+        s.instance(k.drum, local(head, 0.0, 0.425, 0.0).scaled(0.028, 0.17, 0.028), brass)
+        s.instance(k.ball, local(head, 0.0, 0.51, 0.0).scaled(0.129, 0.129, 0.129), trim)
+        expression(k, mut s, local(head, 0.0, 0.0, 0.387), a, seconds, true)
+    } else {
+        s.instance(k.ball, head.scaled(1.022, 0.866, 0.826), coat)
+        s.instance(k.ball, local(head, 0.0, -0.013, 0.305).scaled(0.809, 0.59, 0.303), cream)
+        expression(k, mut s, local(head, 0.0, -0.013, 0.456), a, seconds, false)
+        if sprout {
+            let stem = banked(local(head, 0.0, 0.398, 0.0), 0.123 * std.f32.sin(4.4 * seconds) - 0.14 * a.walk)
+            s.instance(k.drum, local(stem, 0.0, 0.048, 0.0).scaled(0.045, 0.15, 0.045), trim)
+            for side in [-1.0f32, 1.0f32] {
+                let leaf = banked(local(stem, 0.0, 0.105, 0.0), -side * (1.12 + side * 0.21))
+                s.instance(k.leaf, leaf.pitch(0.19).scaled(0.208, 0.373, 0.085), trim)
+            }
+        } else {
+            let cap = banked(local(head, -0.041, 0.307, -0.035), 0.066).pitch(-0.032)
+            s.instance(k.ball, local(cap, 0.0, 0.012, 0.0).scaled(0.897, 0.415, 0.827), trim)
+            s.instance(k.ball, local(cap, 0.0, -0.016, 0.213).scaled(0.903, 0.071, 0.665), trim)
+            s.instance(k.drum, local(cap, 0.0, 0.215, 0.0).scaled(0.105, 0.044, 0.105), brass)
+            let crest = local(cap, 0.0, 0.081, 0.392).pitch(1.186)
+            s.instance(k.drum, crest.scaled(0.119, 0.039, 0.119), brass)
+            s.instance(k.drum, local(crest, 0.0, 0.019, 0.0).scaled(0.075, 0.016, 0.075), coat)
+        }
+    }
+}
+
+priv fn character_film(q: Settings, data: str) -> bloodshot.Scene<FilmRig> fails { bloodshot.Error } {
+    let book = read_film(data)?
+    let g = bloodshot.Geometry3D {}
+    let unit = v(1.0, 1.0, 1.0)
+    let kit = FilmKit {
+        ball: g.add(bloodshot.Mesh3D.sphere(0.5, 2)), bead: g.add(bloodshot.Mesh3D.sphere(0.5, 1))
+        box: g.add(bloodshot.Mesh3D.slab(unit, 0.036)), shell: g.add(bloodshot.Mesh3D.slab(unit, 0.279))
+        drum: g.add(bloodshot.Mesh3D.cylinder(0.5, 1.0, 64, true))
+        arch: g.add(bloodshot.Mesh3D.arc_shell(bloodshot.ArcShellOptions { segments: 64 }))
+        trim: g.add(bloodshot.Mesh3D.ring(0.97, 1.03, 0.187, 0.018, 96))
+        smile: g.add(bloodshot.Mesh3D.arc_shell(bloodshot.ArcShellOptions { r_inner: 0.337, r_outer: 0.496, segments: 24 }))
+        panel: g.add(bloodshot.Mesh3D.panel()), deck: g.add(bloodshot.Mesh3D.panel())
+        leaf: g.add(bloodshot.Mesh3D.lathe([
+            p(0.0, 0.0), p(0.21, 0.095), p(0.41, 0.23), p(0.5, 0.43), p(0.47, 0.601), p(0.34, 0.775), p(0.0, 1.0)
+        ], 48))
+        pools: []
+    }
+    for effect in book.effects {
+        if effect.kind == "pool" { kit.pools.push(g.add_dynamic_mesh(water_mesh(), false)?) }
+    }
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Action")
+    seq.seek(q.duration_ns)
+    bloodshot.Scene<FilmRig> {
+        title: "Crimson Film", spec: bloodshot.CanvasSpec.hd1080p60(), duration_ns: q.duration_ns
+        rig: FilmRig { q, book: move book, kit: move kit }, geometry: move g, tl: seq.compile_timeline()?, audio: []
+    }
+}
+
+impl bloodshot.Painter for FilmRig {
+    fn draw(r: FilmRig, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut view: ui.View<bloodshot.PreviewMsg>) {
+        view.stack("Film", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _view => () }
+        let frames = bloodshot.total_frames_for(r.q.duration_ns, stage.output.fps)
+        let t = if frames <= 1 { 0.0f32 } else {
+            ui.clamp01((sample.t_ns.to_f64() / bloodshot.frame_to_ns(frames - 1, stage.output.fps).to_f64()).to_f32())
+        }
+        let seconds = r.book.offset + bloodshot.secs(sample.t_ns)
+        let clock = FilmClock { t, seconds, span: if frames <= 1 { 0.0 } else { bloodshot.secs(bloodshot.frame_to_ns(frames - 1, stage.output.fps)) } }
+        let cam = film_camera(r.book, t)
+        let sky = rgb(r.book.set.sky)
+        stage.scene3d.begin(cam, bloodshot.Trace3D {
+            spp: r.q.samples, bounces: if r.q.samples < 4u32 { 3u32 } else { 5u32 }
+            environment: sky, exposure: 1.15, denoise_passes: 3u32, coverage_filter: 0.79
+            firefly_limit: 6.0, min_spp: std.num.min<u32>(8u32, r.q.samples), sample_key: .Some(719)
+            fog: bloodshot.Fog { color: sky, start_m: 5.0, density: 0.044, max_opacity: 1.0 }
+        })
+        stage_set(r, mut stage.scene3d)
+        film_effects(r, mut stage.scene3d, t, bloodshot.secs(sample.t_ns), stage.shutter_s)
+        for actor in r.book.actors {
+            let a = acting(actor, clock)
+            perform(r.kit, mut stage.scene3d, actor, a, clock)
+            if stage.scouting {
+                let w = actor.scale * 0.65
+                let h = actor.scale * (1.7 + 0.54 * a.jump)
+                stage.subject(actor.id, cam.finder(stage.canvas.w / stage.canvas.h), [
+                    a.at.add(v(-w, 0.0, 0.0)), a.at.add(v(w, 0.0, 0.0)), a.at.add(v(-w, h, 0.0)), a.at.add(v(w, h, 0.0))
+                ])
+            }
+        }
+        stage.set_cinema_grade(bloodshot.gpu.CinemaGrade {
+            agx_ocio: true, log_contrast: 1.055, bloom_threshold: 1.35, bloom_radius_px: 16.0,
+            bloom_intensity: 0.105, star_intensity: 0.0, vignette: 0.21
+        })
+    }
+}
+
+// Stable per-lane random numbers keep independent streams reproducible even when
+// the editor asks for one frame, renders a range or cuts to another camera.
+priv fn varied(seed: u64, lane: u64) -> f32 {
+    let bits = std.hash.mix64(seed ^ std.hash.mix64(lane + 97u64))
+    (bits >> 40u64).to_f32() / 16777216.0
+}
+
+priv fn spray(fx: FilmEffect, k: FilmKit, mut scene: bloodshot.Scene3D, time: f32, shutter: f32) {
+    let fluid = fx.kind == "fountain"
+    let snow = fx.kind == "snow"
+    let fire = fx.kind == "fire"
+    let tint = rgb(fx.color)
+    let at = xyz(fx.at)
+    let cloud = bloodshot.SphereCloud3D {}
+    for i in 0..fx.count {
+        let random = fx.seed * 137 + i
+        let phase = varied(random, 0)
+        let angle = varied(random, 1) * std.f32.TAU
+        let r = varied(random, 2)
+        let width = varied(random, 3)
+        let velocity = varied(random, 4)
+        let dx = std.f32.cos(angle)
+        let dz = std.f32.sin(angle)
+        if snow {
+            let falling = 0.52 + velocity * 0.65
+            let u = bloodshot.fract01(phase + time * falling / 3.6)
+            let flutter = angle * 2.1 + time * 1.71
+            if fx.start > 0.0 && 3.6 * u > time * falling { continue }
+            let spot = v(2.35 * dx * std.f32.sqrt(r) + 0.16 * std.f32.sin(flutter), -3.6 * u, 1.6 * dz * std.f32.sqrt(r) + 0.08 * std.f32.cos(flutter))
+            if at.y + spot.y * fx.size >= 0.0 {
+                cloud.push_droplet(bloodshot.Droplet {
+                    position: spot, radius: 0.006 + width * 0.012
+                    velocity: v(0.273 * std.f32.cos(flutter), -falling, -0.137 * std.f32.sin(flutter)).mul(shutter)
+                })
+            }
+        } else if fire {
+            let life = 0.39 + 0.39 * velocity
+            let age = bloodshot.fract01(time / life + phase)
+            let rise = age * life
+            if fx.start > 0.0 && rise > time { continue }
+            let radius = (0.053 + 0.061 * width) * (1.0 - age * 0.92)
+            let drift = 0.18 * r * (1.0 - age) + 0.034 * std.f32.sin(angle + rise * 15.7)
+            // Plumes narrow as buoyancy accelerates the embers.
+            let x = dx * drift + age * 0.075 * std.f32.sin(9.7 * time + age)
+            let heat = 1.0 - age * age
+            cloud.push_droplet(bloodshot.Droplet {
+                position: v(x, 0.057 + rise * (0.54 + rise), dz * drift)
+                radius, stretch: 1.66, axis: .Some(v(0.13 * dx, 1.0, 0.13 * dz))
+                tint: v(heat, heat * heat, heat * heat * heat)
+            })
+        } else {
+            // Exact ballistic flight in metres. With identical launch and landing
+            // heights the flight lasts 2*vy/g. Distribute start times over a full
+            // cycle, so a cut never has to replay an emitter to get to its offset.
+            let up = if fluid { 3.08 + 1.06 * velocity } else { 1.92 + 3.45 * velocity }
+            let speed = if fluid { 0.48 + 0.59 * r } else { 0.28 + 1.49 * r }
+            let life = 2.0 * up / 9.81
+            let u = bloodshot.fract01(time / life + phase)
+            let age = life * u
+            if fx.start > 0.0 && age > time { continue }
+            let spot = v(speed * dx * age, age * (up - 4.905 * age), speed * dz * age)
+            let motion = v(speed * dx, up - 9.81 * age, speed * dz)
+            let rad = if fluid { 0.014 + 0.025 * width } else { 0.005 + 0.009 * width }
+            let heat = if fluid { 1.0f32 } else { 1.0 - u * u }
+            cloud.push_droplet(bloodshot.Droplet {
+                position: spot.sub(motion.mul(shutter * 0.5)), radius: rad, velocity: motion.mul(shutter)
+                stretch: if fluid { 1.0 + 0.24 * motion.length() } else { 1.42 }
+                axis: .Some(motion.unit()), tint: v(heat, heat, heat)
+            })
+        }
+    }
+    let material = if snow {
+        bloodshot.Material3D { albedo: tint, roughness: 0.85, emission: tint.mul(0.26) }
+    } else if fluid {
+        bloodshot.Material3D { albedo: tint.lerp(v(1.0, 1.0, 1.0), 0.16), roughness: 0.101, metallic: 0.21, clearcoat: 0.96, coat_roughness: 0.049 }
+    } else {
+        bloodshot.Material3D { albedo: tint, emission: tint.mul(if fire { 6.3 } else { 14.0 }), shadow_group: 31u8 }
+    }
+    scene.sphere_cloud(cloud, bloodshot.Transform3D.at(at).scaled(fx.size, fx.size, fx.size), material)
+    if fluid {
+        // The coherent core tapers as it leaves the nozzle, breaking up into
+        // the simulated drops. Start with a short rise on a delayed emitter.
+        let opened = if fx.start > 0.0 { tween(time, 0.0, 0.167) } else { 1.0f32 }
+        if opened > 0.001 {
+            let pressure = 0.47 + 0.047 * std.f32.sin(12.0 * time + varied(fx.seed, 0) * std.f32.TAU)
+            let frame = bloodshot.Transform3D.at(at).scaled(fx.size, fx.size, fx.size)
+            let core = 0.035 + 0.007 * std.f32.sqrt(fx.count.to_f32())
+            scene.instance(k.leaf, local(frame, 0.0, -0.047, 0.0).scaled(core, pressure * opened, core), material)
+        }
+    }
+    if fire {
+        let flicker = time * 9.81 + varied(fx.seed, 8) * std.f32.TAU
+        let power = (1.4 + 0.19 * std.f32.sin(flicker) + 0.14 * std.f32.sin(2.41 * flicker)) * fx.size * fx.size
+        scene.point_light(k.panel, bloodshot.PointLight3D {
+            position: at.add(v(0.0, 0.40 * fx.size, 0.0)), intensity: tint.mul(power), ignore: 31u8
+            softening2: 0.037 * fx.size * fx.size, radius: fx.size * 0.143
+        })
+    }
+}
+
+// The radial wave solver runs on a bounded time window ending at this exposure.
+// It integrates the damped wave equation with a central source and a reflecting
+// rim. No previous frame and no per-frame mesh cache are needed.
+priv const RINGS: u64 = 48
+priv const SPOKES: u64 = 96
+priv struct Waves { height: buf<f32>, time: f32 }
+
+priv fn waves(fx: FilmEffect, time: f32) -> Waves {
+    let h = std.buf.filled<f32>(RINGS + 1, 0.0)
+    let velocity = std.buf.filled<f32>(RINGS + 1, 0.0)
+    let drive = 9.0 + 4.4 * varied(fx.seed, 91) + fx.count.to_f32() * 0.065
+    let phase = std.f32.TAU * varied(fx.seed, 43)
+    for tick in 0..192 {
+        let clock = time - (191 - tick).to_f32() / 90.0
+        h[0] = 0.052 * std.f32.sin(clock * drive + phase) + 0.024 * std.f32.sin(clock * 23.1 + phase * 0.5)
+        for j in 1..(RINGS + 1) {
+            let right = if j == RINGS { h[j - 1] } else { h[j + 1] }
+            let left = h[j - 1]
+            let laplace = (right + left - 2.0 * h[j]) + (right - left) / (2.0 * j.to_f32())
+            velocity[j] = 0.976 * velocity[j] + 0.254 * laplace
+        }
+        for j in 1..(RINGS + 1) { h[j] += velocity[j] }
+    }
+    Waves { height: move h, time }
+}
+
+priv fn radial(index: u64) -> (u64, f32, f32) {
+    if index == 0 { return (0, 0.0, 0.0) }
+    let angle = ((index - 1) % SPOKES).to_f32() * std.f32.TAU / SPOKES.to_f32()
+    (1 + (index - 1) / SPOKES, std.f32.cos(angle), -std.f32.sin(angle))
+}
+
+priv fn water_mesh() -> bloodshot.Mesh3D {
+    let mesh = bloodshot.Mesh3D {}
+    for i in 0..(RINGS * SPOKES + 1) {
+        let (j, dx, dz) = radial(i)
+        let radius = j.to_f32() / RINGS.to_f32()
+        let x = dx * radius
+        let z = dz * radius
+        mesh.vertex(v(x, 0.0, z), v(0.0, 1.0, 0.0), x * 0.5 + 0.5, z * 0.5 + 0.5)
+        if i == 0 { continue }
+        let next = if i % SPOKES == 0 { i - (SPOKES - 1) } else { i + 1 }
+        if j == 1 { mesh.triangle(0, i, next) }
+        else {
+            mesh.triangle(i - SPOKES, i, next)
+            mesh.triangle(i - SPOKES, next, next - SPOKES)
+        }
+    }
+    mesh
+}
+
+impl bloodshot.PatchSource for Waves {
+    fn sample_vertex(w: Waves, index: u64, _ns: u64) -> bloodshot.PatchVertex {
+        let (j, dx, dz) = radial(index)
+        let x = dx * j.to_f32() / RINGS.to_f32()
+        let z = dz * j.to_f32() / RINGS.to_f32()
+        let slope = if j == 0 || j == RINGS { 0.0f32 }
+                    else { 0.5 * RINGS.to_f32() * (w.height[j + 1] - w.height[j - 1]) }
+        let wind = x * 13.0 + z * 18.0 - 6.9 * w.time
+        let y = w.height[j] + 0.004 * std.f32.sin(wind)
+        let gradient = 0.004 * std.f32.cos(wind)
+        bloodshot.PatchVertex {
+            point: v(x, y, z), normal: v(-slope * dx - 13.0 * gradient, 1.0, -slope * dz - 18.0 * gradient).unit()
+        }
+    }
+}
+
+priv fn film_effects(r: FilmRig, mut scene: bloodshot.Scene3D, t: f32, seconds: f32, shutter: f32) {
+    let water = 0u64
+    for fx in r.book.effects {
+        let mesh = water
+        if fx.kind == "pool" { water += 1 }
+        if t < fx.start || t > fx.end { continue }
+        let time = (fx.age + std.f32.max(0.0, seconds - fx.start * bloodshot.secs(r.q.duration_ns))) * fx.speed
+        if fx.kind == "pool" {
+            let tint = rgb(fx.color)
+            let at = bloodshot.Transform3D.at(xyz(fx.at)).scaled(fx.size, fx.size, fx.size)
+            scene.instance(r.kit.trim, local(at, 0.0, -0.048, 0.0), metal(v(0.66, 0.338, 0.109), 0.243))
+            scene.instance(r.kit.drum, local(at, 0.0, -0.149, 0.0).scaled(2.016, 0.061, 2.016), metal(v(0.113, 0.126, 0.133), 0.291))
+            scene.dynamic_instance(r.kit.pools[mesh], waves(fx, time), 0, at,
+                bloodshot.Material3D { albedo: tint, roughness: 0.092, clearcoat: 0.98, coat_roughness: 0.041,
+                    metallic: 0.28, base_ior: 1.333 })
+        } else {
+            spray(fx, r.kit, mut scene, time, shutter * fx.speed)
+        }
+    }
+}
+
+test "Crimson Film rejects malformed tracks and holds a final mark" {
+    let source = r##"{"set":{"sky":"#122334","floor":"#102030","key":"#ffccaa","power":1,"props":[]},"actors":[],"camera":[{"t":0,"eye":[0,1,5],"aim":[0,1,0],"lens":45,"focus":0,"aperture":0},{"t":0.75,"eye":[1,1,5],"aim":[0,1,0],"lens":65,"focus":3,"aperture":2}],"effects":[],"offset":0}"##
+    let book = read_film(source)?
+    let start = film_camera(book, 0.0)
+    let middle = film_camera(book, 0.375)
+    let end = film_camera(book, 1.0)
+    assert start.eye.x == 0.0 && start.lens_radius == 0.0 && start.focus_distance == 5.0
+    assert middle.eye.x == 0.5 && middle.lens_radius > 0.0 && middle.lens_radius < end.lens_radius
+    assert end.eye.x == 1.0 && end.focus_distance == 3.0
+    assert (try read_film(source.replace("[0,1,5]", "[0,1]"))).is_err()
+    assert (try read_film(source.replace("#122334", "#zzzzzz"))).is_err()
+    assert (try read_film(source.replace("0.75", "0"))).is_err()
+}
+
+test "Crimson Film places the jump apex at its authored key and absorbs landing" {
+    let stand = FilmKey { t: 0.0, at: [0.0, 0.0, 0.0], yaw: 0.0, pose: "idle", face: "calm", weight: 1.0 }
+    let apex = FilmKey { t: 0.5, pose: "jump", ..stand.clone() }
+    let actor = FilmActor { id: "Scout", color: "#FF0000", accent: "#FFAA00", scale: 1.0, style: "scout",
+        keys: [stand.clone(), apex, FilmKey { t: 1.0, ..stand.clone() }] }
+    let clock = FilmClock { t: 0.5, seconds: 1.0, span: 2.0 }
+    assert acting(actor, clock).jump == 1.0
+    let up = acting(actor, FilmClock { t: 0.4, ..clock })
+    let down = acting(actor, FilmClock { t: 0.6, ..clock })
+    assert up.jump > 0.5 && std.f32.abs(up.jump - down.jump) < 0.000001
+    let landed = acting(actor, FilmClock { t: 0.72, ..clock })
+    assert landed.jump == 0.0 && landed.crouch > 0.92
+    assert acting(actor, FilmClock { t: 1.0, ..clock }).crouch == 0.0
+}
+
+test "Crimson Film reconstructs the same surface without the previous frame" {
+    let fx = FilmEffect { kind: "pool", at: [0.0, 0.19, 0.0], color: "#0088DD", count: 24, size: 1.0, seed: 47, start: 0.0, end: 1.0, speed: 1.0 }
+    let now = waves(fx, 0.82)
+    let other = waves(fx, 1.1)
+    let repeat = waves(fx, 0.82)
+    let mesh = water_mesh()
+    assert mesh.positions.len() == RINGS * SPOKES + 1
+    assert mesh.indices.len() == 3 * SPOKES * (RINGS * 2 - 1)
+    let sum = 0.0f32
+    for j in 0..(RINGS + 1) {
+        assert now.height[j] == repeat.height[j] && std.f32.abs(now.height[j]) < 0.15
+        sum += std.f32.abs(other.height[j] - now.height[j])
+    }
+    assert sum > 0.1
 }

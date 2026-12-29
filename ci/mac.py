@@ -19,6 +19,8 @@ tests = {"color": ["python3", "tests/test_color.py"], "studio": ["python3", "tes
   "surface_assets": ["python3", "tests/test_surface_assets.py"],
   "import_mesh": ["python3", "tests/test_import_mesh.py"],
   "local_films": ["python3", "tests/test_direction_examples.py"],
+  "character_film": ["python3", "tests/test_character_film.py"],
+  "film_code": ["python3", "tests/test_film_code.py"],
   "bloodshot": ["python3", "tests/test_directed_bloodshot.py"],
   "bloodshot_upgrade": ["python3", "tests/test_bloodshot_upgrade.py"],
   "mac_ffmpeg": ["python3", "tests/test_mac_ffmpeg.py"],

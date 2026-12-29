@@ -10,6 +10,7 @@ On Apple silicon with the film installed, **3D** starts with **Product**. New st
 
 | Scene | Inputs | Renderer |
 | --- | --- | --- |
+| [Film](../../docs/character-film.md) | Shared characters and sets, acting tracks, camera keys and effects | Bloodshot |
 | Product | Monolith, perfume bottle or vessel with an optional caption | Bloodshot |
 | Lettering | The headline in your brand font, extruded as a 3D object | Bloodshot |
 | Screen | A picture, a website capture or a title on a physical display | Bloodshot |
