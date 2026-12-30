@@ -100,13 +100,15 @@ def prepare_windows(root, sha, key, destination):
     if not key:
         raise RuntimeError("No updater verification key")
     local = taildrop_name()
-    archive = root.parent / f"Crimson-Windows-source-{sha[:12]}.zip"
+    archive = root.parent / "source.zip"
     sp.run(["git", "archive", "--format=zip", "-o", archive, sha], check=True)
     with zipfile.ZipFile(archive, "a") as zipped:
         if zipped.comment != sha.encode() or "ci/local_windows.py" not in zipped.namelist():
             raise RuntimeError("The current main commit lacks the Windows worker.")
         zipped.writestr("ci/windows-input.json", json.dumps({"sha": sha, "public_key": key}))
     digest = windows_bundle.digest(archive)
+    # A new attempt at the same commit may carry a different updater key.
+    archive = archive.rename(root.parent / f"Crimson-Windows-source-{sha[:12]}-{digest[:12]}.zip")
     print(f"{archive.name} SHA-256 {digest}", flush=True)
     sp.run(["tailscale", "file", "cp", archive, destination + ":"], check=True, timeout=300)
     print("Run from PowerShell on the trusted Windows PC:", flush=True)

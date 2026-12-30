@@ -156,6 +156,44 @@ class Handoff(unittest.TestCase):
                 release.main()
             fetch.assert_not_called()
 
+    def test_prepare_only_sends_the_export_and_prints_its_return_address(self):
+        def make_archive(args, **kwargs):
+            if args[:2] == ["git", "archive"]:
+                with zipfile.ZipFile(args[-2], "x") as export:
+                    export.comment = args[-1].encode()
+                    export.writestr("ci/local_windows.py", "test worker")
+            else:
+                self.assertEqual(args[:3], ["tailscale", "file", "cp"])
+                self.assertEqual(args[-1], "worker:")
+                archive = args[-2]
+                digest = bundle.digest(archive)
+                self.assertEqual(archive.name, f"Crimson-Windows-source-{SHA[:12]}-{digest[:12]}.zip")
+                with zipfile.ZipFile(archive) as export:
+                    self.assertEqual(json.loads(export.read("ci/windows-input.json")), {"sha": SHA, "public_key": KEY})
+
+        with patch("sys.argv", ["release.py", "--prepare-windows", "worker"]), \
+                patch("release.fetch_main", return_value=SHA), patch("release.gh", return_value=KEY) as gh, \
+                patch("release.taildrop_name", return_value="build-mac"), \
+                patch("release.sp.run", side_effect=make_archive) as runner, patch("sys.stdout", io.StringIO()) as out:
+            release.main()
+            self.assertEqual(runner.call_count, 2)
+            gh.assert_called_once_with("variable", "get", "CRIMSON_PUBLIC_KEY")
+            self.assertIn("-ReturnTo build-mac", out.getvalue())
+            self.assertIn(runner.call_args.args[0][-2].name, out.getvalue())
+
+    def test_failure_stops_dispatch_and_offline_uses_the_hosted_build(self):
+        with patch("sys.argv", ["release.py"]), patch("release.fetch_main", return_value=SHA), \
+                patch("release.platform.system", return_value="Darwin"), patch("release.routes", return_value=[]), \
+                patch("release.configured_pc", return_value="worker"), patch("release.sp.run"), \
+                patch("release.request_windows", return_value=True), patch("release.gh", return_value=KEY) as gh, \
+                patch("release.output", return_value=SHA), patch("release.sys.stdin", io.StringIO("failed\noffline\n")):
+            with self.assertRaisesRegex(RuntimeError, "Stopping before dispatch"):
+                release.main()
+            gh.assert_called_once_with("variable", "get", "CRIMSON_PUBLIC_KEY")
+            release.main()
+            self.assertEqual(gh.call_args.args,
+                             ("workflow", "run", "build.yml", "--ref", "main", "-f", "release_candidate=true"))
+
     def test_early_failure_still_runs_headless_suites(self):
         with patch("windows_checks.run") as runner, patch("sys.stderr", io.StringIO()):
             runner.side_effect = [subprocess.CalledProcessError(1, "Blood")] + [None] * 50
