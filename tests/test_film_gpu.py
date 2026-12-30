@@ -21,10 +21,16 @@ from test_story_length import cli, environment, manifest
 from test_studio import BINARY, run
 
 
-def hardware_adapter(info):
+def hardware_adapter(info, backend=None):
     # wgpu-native 29 uses types 1 and 2 for discrete and integrated adapters.
     assert re.search(r"\btype=[12]\b", info), info
     assert not re.search(r"llvmpipe|lavapipe|swiftshader|warp adapter|basic render", info, re.I), info
+    if backend and backend.lower() != "auto":
+        # Stills and DCI emit raw lines. The CLI stores the same label in render notes.
+        labels = re.findall(r"(?:^compute: |wgpu \()([A-Za-z0-9]+) ", info, re.M)
+        assert {name.lower() for name in labels} == {backend.lower()}, (backend, info)
+        if backend.lower() == "d3d12":
+            assert "compiler=dxc" in info and "compiler=fxc" not in info, info
 
 
 def check_pool_pixels(frames):
@@ -72,7 +78,7 @@ def verify_pools(home, env, renderer, ffmpeg, hardware):
         if env.get("BLOODSHOT_TRACE") == "wgpu":
             assert "trace: wgpu " in log and "trace: CPU (" not in log, log[-1600:]
             if hardware:
-                hardware_adapter(log)
+                hardware_adapter(log, env.get("BLOODSHOT_WGPU_BACKEND"))
         frames.append(run(env, ffmpeg, "-v", "error", "-i", path, "-frames:v", "1",
                           "-pix_fmt", "rgb24", "-f", "rawvideo", "-"))
     check_pool_pixels(frames)
@@ -89,7 +95,7 @@ def verify_dci(home, env, renderer, ffmpeg):
     assert result.returncode == 0, log[-1800:]
     if media.get("BLOODSHOT_TRACE") == "wgpu":
         assert "trace: wgpu " in log and "trace: CPU (" not in log, log[-1600:]
-        hardware_adapter(log)
+        hardware_adapter(log, media.get("BLOODSHOT_WGPU_BACKEND"))
     check(media, movie, 4096, 2160, 1)
     print("Decoded a full 4096x2160 Film frame.", flush=True)
 
@@ -159,7 +165,7 @@ def verify(home, mode):
             assert "wgpu" in notes and "CPU fallback" not in notes, notes
             if mode == "hardware":
                 assert "wgpu (" in notes, notes
-                hardware_adapter(notes)
+                hardware_adapter(notes, env.get("BLOODSHOT_WGPU_BACKEND"))
         movie = path.parent / shot["video_path"]
         check(media, movie, 320, 180, 8)
         pixels = run(media, tool(media, "ffmpeg"), "-v", "error", "-i", movie, "-vf", "scale=96:54,format=gray",

@@ -79,15 +79,27 @@ def fetch_main():
     return sha
 
 
+def taildrop_name():
+    """Treat a disconnected client or missing identity like an offline worker."""
+    try:
+        status = json.loads(sp.check_output(["tailscale", "status", "--json"], timeout=15))
+    except ValueError as exc:
+        raise OSError("Invalid Taildrop status") from exc
+    identity = status.get("Self") if isinstance(status, dict) else None
+    dns = identity.get("DNSName") if isinstance(identity, dict) else None
+    local = dns.split(".", 1)[0] if isinstance(dns, str) else ""
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]*", local):
+        raise OSError("Missing release Mac Taildrop name")
+    return local
+
+
 def prepare_windows(root, sha, key, destination):
     """Send reviewed main source + a public key. Nothing runs on receipt."""
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]*", destination):
         raise ValueError("Expected a Taildrop device name.")
     if not key:
         raise RuntimeError("No updater verification key")
-    local = json.loads(output("tailscale", "status", "--json"))["Self"]["DNSName"].split(".")[0]
-    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]*", local):
-        raise ValueError("Expected the release Mac's Taildrop name")
+    local = taildrop_name()
     archive = root.parent / f"Crimson-Windows-source-{sha[:12]}.zip"
     sp.run(["git", "archive", "--format=zip", "-o", archive, sha], check=True)
     with zipfile.ZipFile(archive, "a") as zipped:

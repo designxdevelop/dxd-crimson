@@ -4,6 +4,7 @@ import io
 import json
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -124,6 +125,20 @@ class Handoff(unittest.TestCase):
             with patch("release.sys.stdin", io.StringIO(answer)), self.assertRaises(RuntimeError):
                 release.returned_windows(SHA)
 
+    def test_taildrop_discovery_failure_keeps_the_hosted_build(self):
+        with patch("release.sys.stdin.isatty", return_value=True), patch("release.sp.check_output") as status, \
+                patch("release.sp.run") as transfer:
+            for data in (b"", b"not json", b"[]", b"{}", b'{"Self": null}', b'{"Self":{"DNSName":3}}',
+                         b'{"Self":{"DNSName":"bad name"}}'):
+                status.return_value = data
+                self.assertFalse(release.request_windows(ROOT, SHA, KEY, "worker"))
+            status.return_value = b'{"Self":{"DNSName":"release-mac.example."}}'
+            self.assertEqual(release.taildrop_name(), "release-mac")
+            status.assert_called_with(["tailscale", "status", "--json"], timeout=15)
+            status.side_effect = subprocess.TimeoutExpired("tailscale", 15)
+            self.assertFalse(release.request_windows(ROOT, SHA, KEY, "worker"))
+            transfer.assert_not_called()
+
     def test_no_remote_request_without_a_trusted_console(self):
         with patch("release.prepare_windows") as prepare, patch("release.sys.stdin") as console:
             console.isatty.return_value = False
@@ -148,6 +163,20 @@ class Handoff(unittest.TestCase):
                 windows_checks.check_source()
             for name in ("providers", "transcribe", "zen_video", "films"):
                 self.assertIn("tests/test_" + name + ".py", [call.args[-1] for call in runner.call_args_list])
+
+    def test_requested_gpu_backend_must_match_the_renderer(self):
+        with patch.object(sys, "path", [str(ROOT / "tests"), *sys.path]):
+            from test_film_gpu import hardware_adapter
+        for label, backend in (("Vulkan GeForce (driver), type=1", "vulkan"),
+                               ("D3D12 GeForce (driver), type=1, compiler=dxc", "d3d12")):
+            for trace in ("compute: " + label + "\ntrace: wgpu 1", "Film · wgpu (" + label + ")"):
+                hardware_adapter(trace, backend)
+                with self.assertRaises(AssertionError):
+                    hardware_adapter(trace, "d3d12" if backend == "vulkan" else "vulkan")
+        for bad in ("compute: D3D12 GeForce (driver), type=1, compiler=fxc",
+                    "compute: wgpu unknown, type=2", "D3D12 type=1, compiler=dxc"):
+            with self.assertRaises(AssertionError):
+                hardware_adapter(bad, "d3d12")
 
     def test_required_gpu_runs(self):
         with patch.object(windows_checks, "run") as runner:

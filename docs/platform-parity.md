@@ -89,6 +89,12 @@ python3 tests/test_directed_bloodshot.py --sections
 
 The first check renders three shots with two water surfaces, a fountain, snow, sparks and fire. It decodes every frame, checks motion and contrast, and verifies the final 24-frame export. On Windows and Linux it requires a hardware adapter and GPU tracing for each shot. It also renders three fixed-camera stills, advancing each water surface separately to catch frozen or coupled ripples. Use `--pools` to run only those stills. Use `--wgpu` to test the movie pipeline on software Vulkan. The other tests cover a longer sequence, product scenes, lettering, display shots, camera framing and the timing of joined sections. [Custom Film code](film-code.md) has its own compiler setup and explicit trust step.
 
+### Hardware tested for 2.1.0
+
+The three-shot reel, independent water surfaces and a 4096×2160 frame passed on an M2 Max with Metal, a GeForce RTX 5070 Ti with both Vulkan and Direct3D 12, and Intel UHD Graphics (Ice Lake GT1) with Vulkan on Linux. On the Intel GPU, the automatic and explicitly selected wgpu renders matched byte for byte.
+
+Linux ARM64 was tested with software Vulkan. Debian 13 rendered the 24-frame reel. Debian 12 passed both water checks and a four-frame product shot, but its full character sequence timed out. Both software adapters reported a 128 MiB buffer limit. A physical ARM64 Linux GPU still needs testing.
+
 ## Where systems differ
 
 - **Linux coverage.** The x86-64 package is tested on Arch, Debian 12 and 13, Fedora, openSUSE Tumbleweed and Ubuntu 22.04 and 24.04. The desktop checks use X11 and Sway. The architecture and driver requirements above still apply. A terminal and MCP work without the Vulkan window.
