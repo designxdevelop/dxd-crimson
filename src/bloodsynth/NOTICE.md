@@ -2,8 +2,12 @@
 
 Crimson synthesizes its built-in effects with an adapted subset of
 [Bloodsynth](https://github.com/LordEmonad/bloodsynth/tree/dee673e5ee1f8ddbce69034b3a476ea050fd155a) by The Emonad Foundation.
-The renderer combines 17 procedural gestures and eight additional voices at 48 kHz.
+The original 16 presets draw on 17 procedural gestures and eight additional voices at 48 kHz.
 The source revision is pinned to dee673e5ee1f8ddbce69034b3a476ea050fd155a.
+
+Crimson adds 32 original sounds in `transitions.blood`, `signals.blood`,
+`everyday.blood`, `ambience.blood` and `drums.blood`. These use Bloodsynth's
+cue renderer, gesture helpers, noise and resonators. They use no added recordings.
 
 Crimson limits the original cue API to its local effects, isolates the source under
 the Crimson namespace, and uses the Blood toolchain’s audio and audio.sfx packages.

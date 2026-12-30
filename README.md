@@ -10,7 +10,9 @@ We made *The Trouble With One Drop* in Crimson. Pip sets out to paint the C and 
 
 ## New in 2.2
 
-**Make sound effects offline.** Open **Effect** to hear 16 [Bloodsynth](https://github.com/LordEmonad/bloodsynth) presets, from a switch click to a can landing on steel. Adjust pitch, force and variation, then choose **Add at playhead**. Each take travels with your project as an editable sound and a stereo WAV. [Try it in the editor](docs/editing.md#sound-effects) or [from the command line](docs/command-line.md#offline-sound-effects).
+**Make sound effects offline.** Open **Effect** to hear [Bloodsynth](https://github.com/LordEmonad/bloodsynth) synthesize a sound. Adjust pitch, force and variation, then choose **Add at playhead**. Each take travels with your project as an editable sound and a stereo WAV. [Try it in the editor](docs/editing.md#sound-effects) or [from the command line](docs/command-line.md#offline-sound-effects).
+
+**In development.** The source build expands the 16 presets in 2.2.1 to 48. Try a whip pan for a cut, a soft confirmation tone, a camera shutter, ocean surf or a snare hit. Crimson generates each sound locally from its settings.
 
 ## Film on all three desktops
 
@@ -114,7 +116,7 @@ We used AI for help with code, narration, music and sound effects. The film cont
 ## Projects behind Crimson
 
 - **Editor and Film.** Anomaly created [Blood](https://github.com/anomalyco/blood), the language and tools we use to build Crimson, and [Bloodshot](https://github.com/anomalyco/bloodshot), the renderer behind [Film](bridges/bloodshot/README.md). Pablo Thiermann’s [BloodGrip](https://github.com/IchoTolotos/bloodgrip) supplies camera motion.
-- **Sound effects.** Crimson includes an adapted part of [Bloodsynth](https://github.com/LordEmonad/bloodsynth) by The Emonad Foundation. It synthesizes sounds locally and saves each take as a WAV in your project. The [source and model credits](src/bloodsynth/NOTICE.md) list the contributors, datasets and licenses.
+- **Sound effects.** Crimson adapts the offline renderer and synthesis tools from [Bloodsynth](https://github.com/LordEmonad/bloodsynth) by The Emonad Foundation. Crimson adds 32 original sounds built with those tools. The [source and model credits](src/bloodsynth/NOTICE.md) list the contributors, datasets and licenses.
 - **Media and speech.** [FFmpeg and ffprobe](https://ffmpeg.org/) read and encode media. [whisper.cpp](https://github.com/ggml-org/whisper.cpp) transcribes speech on your device for **Words**. On Mac, Crimson uses Apple Speech when available.
 - **Sets and lighting.** [Baku](https://github.com/anomalyco/baku) renders 3D sets on demand. Crimson uses scans and lighting published by [Poly Haven](https://polyhaven.com/). See the [individual artist credits](bridges/baku/surfaces/NOTICE.md).
 

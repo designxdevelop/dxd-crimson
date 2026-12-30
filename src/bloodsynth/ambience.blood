@@ -1,0 +1,139 @@
+namespace dxd_crimson.bloodsynth
+
+// Pressure, midrange wash and spray move independently. Keep the control
+// clock on the cue timeline so extending a cue preserves its opening.
+@derive(Copy)
+priv struct AmbienceMix {
+    low: f64
+    mid: f64
+    high: f64
+    gust: f64 = 0.0
+}
+
+priv fn ambience_mix(c: Cue, frame: u64) -> AmbienceMix {
+    let drift = world_waypoint(c.seed, frame, 63361)
+    let flicker = world_waypoint(c.seed ^ 83273, frame, 5983)
+    let heat = 0.5 + 0.31 * drift + 0.19 * flicker
+    if c.sound == "rain" {
+        let fall = (0.45 + 0.75 * c.force) * (0.74 + 0.51 * heat)
+        return AmbienceMix { low: 0.36 * fall, mid: 0.21 * fall, high: 0.16 * fall }
+    }
+    if c.sound == "wind" {
+        let gust = world_curve(0.27 * c.force + 0.31 + 0.28 * drift + 0.063 * flicker
+            + 0.18 * world_waypoint(c.seed ^ 194, frame, 21901))
+        return AmbienceMix { low: 0.32 + 0.86 * gust, mid: 0.04 + 0.18 * gust,
+            high: 0.006 + 0.040 * gust * gust, gust }
+    }
+    if c.sound == "campfire" {
+        let flame = 0.53 + heat + 0.24 * world_waypoint(c.seed ^ 753, frame, 1421)
+        return AmbienceMix { low: 0.65 * flame, mid: 0.068 * flame, high: 0.024 * flame * flame }
+    }
+    // A breaker pushes low air first. The wash runs up the sand and the
+    // last fine bubbles recede well after the pressure has fallen away.
+    let period = 213600 + (43800.0 * unit23(c.seed, 715)).to_u64()
+    let clock = frame + (33000.0 * unit23(c.seed, 177)).to_u64()
+    let t = (clock % period).to_f64() / period.to_f64()
+    let height = (0.57 + 0.76 * c.force) * (0.69 + 0.49 * unit23(c.seed ^ 792, clock / period))
+    let crest = world_curve(t / 0.21) * world_curve((0.56 - t) / 0.34) * height
+    let wash = world_curve((t - 0.16) / 0.13) * world_curve((0.98 - t) / 0.67) * height
+    let foam = wash * (0.59 + 0.83 * heat)
+    AmbienceMix { low: 0.36 + 1.47 * crest, mid: 0.064 + 0.21 * crest + 0.17 * wash, high: 0.022 + 0.22 * foam }
+}
+
+// Independent near-field events in jittered two-millisecond cells.
+// A drop splashes then rings. A split ember can shed a trail of sparks.
+priv fn ambience_events(mut g: Gesture, rain: bool) {
+    let density = if rain { 0.10 + 0.51 * g.force } else { 0.036 + 0.14 * g.force }
+    for cell in 0..((g.end + 95) / 96) {
+        let h = std.rand.splitmix_word(g.seed ^ 30705, cell)
+        let at = 96 * cell + (96.0 * unit23(h, 1)).to_u64()
+        let patches = world_waypoint(g.seed ^ 72, at, 7849)
+        if unit23(h, 2) >= density * (1.0 + patches * (if rain { 0.21 } else { 0.84 })) { continue }
+        let pan = 0.84 * gesture_noise(h, 3)
+        let size = unit23(h, 4)
+        let near = unit23(h, 5)
+        if rain {
+            let level = 0.042 + 0.23 * near * near
+            let pitch = (0.51 + g.color) * g.pitch
+            grain23(mut g, at, h, 6.0 + 18.0 * size, level, 0.07, 0.51 * pitch, pan)
+            let tone = (470.0 + 3730.0 * (1.0 - size) * (1.0 - size)) * g.pitch
+            mode23(mut g, at + 15, tone, 6.0 + 11.0 * size, 0.35 * level, pan)
+        } else {
+            let level = 0.033 + 0.37 * near * near * near
+            let rate = g.pitch * (0.60 + 0.39 * size)
+            grain23(mut g, at, h, 2.7 + 4.5 * size, level, 0.075, 0.84 * rate, pan)
+            mode23(mut g, at, 1370.0 * rate, 8.0, 0.22 * level, pan)
+            if near > 0.94 {
+                mode23(mut g, at, 390.0 * rate, 21.0, 0.19 * level, pan)
+                for j in 0..5 {
+                    let spark = std.rand.splitmix_word(h, j + 15)
+                    let delay = (5300.0 * unit23(spark, 6)).to_u64()
+                    grain23(mut g, at + delay, spark, 3.0, level * 0.37, 0.12, 0.89 * rate, pan)
+                }
+            }
+        }
+    }
+}
+
+priv fn ambience_voice(c: Cue) -> audio.Buffer {
+    // Decouple noise sources when several beds share a variation seed.
+    let seed = match c.sound {
+        "rain" => c.seed ^ 17341
+        "wind" => c.seed ^ 28427
+        "campfire" => c.seed ^ 54989
+        "surf" => c.seed ^ 37151
+        _ => { return audio.Buffer { sample_rate: 48000, samples: Vec.filled<f32>(0, 0.0) } }
+    }
+    let pitch = std.f64.pow(2.0, 1.34 * (c.pitch - 0.5))
+    let g = voice_gesture(c, pitch)
+    g.seed = seed
+    let wind = c.sound == "wind"
+    if c.sound == "rain" || c.sound == "campfire" { ambience_events(mut g, c.sound == "rain") }
+
+    // Two poles tame the high octave. Successively slower stages separate
+    // the wash and bass, then remove the subsonic part of the bass.
+    let edge = [0.0f64; 2]
+    let air = [0.0f64; 2]
+    let body = [0.0f64; 2]
+    let bass = [0.0f64; 2]
+    let dc = [0.0f64; 2]
+    let band = [0.0f64; 2]
+    let resonance = [0.0f64; 2]
+    let cutoff = std.num.min(0.92, pitch * (0.24 + 0.42 * c.color))
+    let next = ambience_mix(c, 0)
+    for block in 0..((c.length + 239) / 240) {
+        let start = block * 240
+        let prev = next
+        next = ambience_mix(c, start + 240)
+        for i in start..std.num.min(c.length, start + 240) {
+            let t = (i - start).to_f64() / 240.0
+            let rumble = prev.low + t * (next.low - prev.low)
+            let wash = prev.mid + t * (next.mid - prev.mid)
+            let spray = prev.high + t * (next.high - prev.high)
+            let center = 0.52 * gesture_noise(seed, 3 * i)
+            for ch in 0..2 {
+                let noise = center + 0.64 * gesture_noise(seed, 3 * i + ch + 1)
+                edge[ch] += cutoff * (noise - edge[ch])
+                air[ch] += cutoff * (edge[ch] - air[ch])
+                body[ch] += 0.104 * pitch * (air[ch] - body[ch])
+                bass[ch] += 0.014 * pitch * (body[ch] - bass[ch])
+                dc[ch] += 0.0038 * (bass[ch] - dc[ch])
+                let y = rumble * (bass[ch] - dc[ch]) + wash * (body[ch] - bass[ch]) + spray * (air[ch] - body[ch])
+                if wind {
+                    // A narrow noise resonance follows the speed of the gust.
+                    let speed = prev.gust + t * (next.gust - prev.gust)
+                    let k = pitch * (0.024 + 0.032 * speed)
+                    resonance[ch] += k * band[ch]
+                    band[ch] += k * (air[ch] - resonance[ch] - 0.046 * band[ch])
+                    y += band[ch] * (0.037 + 0.096 * speed * speed)
+                }
+                // Soften coincident close impacts without compressing the bed.
+                let pop = g.pcm[2 * i + ch].to_f64()
+                if pop != 0.0 { y += pop / std.f64.sqrt(1.0 + 26.0 * pop * pop) }
+                g.pcm[2 * i + ch] = y.to_f32()
+            }
+        }
+    }
+    position(mut g.pcm[0..2 * c.length], c.pan, 1.0)
+    audio.Buffer { sample_rate: 48000, samples: move g.pcm }
+}

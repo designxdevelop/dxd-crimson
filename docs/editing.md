@@ -44,7 +44,17 @@ Import audio files together or add them one by one from **Media** to place them 
 3. Press **Add at playhead**. With **Pinned to shot** on, the sound follows the shot when you trim earlier clips. Turn it off for a fixed time.
 4. Select the effect and choose **Edit sound** to try another take. **Update sound** replaces it in place. **Undo** restores the earlier take.
 
-These 16 presets run offline. For a custom prompt, choose **Effect → Describe with ChatGPT**. Change the prompt or write **Feedback for the next take** and choose **Rerun effect**. Music also accepts a **Genre** and has its own **Rerun music** button.
+Crimson 2.2.1 has 16 offline sounds under **Hits**, **Clicks**, **Objects** and **Textures**. The development build has 48. When the timeline leaves little space, click **All groups** to switch groups and scroll for the controls.
+
+| For | Choose | Sounds |
+| --- | --- | --- |
+| Transitions | Cuts and Builds | Whoosh, whip pan, tape stop, glitch cut, riser, reverse hit, bass drop, cinematic boom |
+| Interface feedback | UI and Alerts | Bubble pop, toggle, select, dismiss, message, confirm, error, power up |
+| Foley | Foley | Footstep, page turn, camera shutter, zipper |
+| Eight seconds of ambience | Nature | Rain, wind gusts, campfire, ocean surf |
+| Percussion | Drums and Cymbals | Kick, snare, handclap, low tom, closed and open hi-hats, ride, crash |
+
+The offline controls shape a built-in sound. To describe a different sound in words, choose **Effect → Describe with ChatGPT**. This uses an online provider. Change the prompt or write **Feedback for the next take** and choose **Rerun effect**. Music also accepts a **Genre** and has its own **Rerun music** button.
 
 ### Imported files
 

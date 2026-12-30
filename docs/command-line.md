@@ -80,7 +80,9 @@ crimson words interview --edit 4-6="the new wording" --relisten
 
 ## Offline sound effects
 
-Bloodsynth runs inside Crimson on Mac, Windows and Linux. List the 16 presets or write a preview without opening a project. Choose a new filename for each preview. These commands work offline without a provider account.
+Bloodsynth runs inside Crimson on Mac, Windows and Linux. List the available presets or write a preview without opening a project. Choose a new filename for each preview. These commands work offline without a provider account.
+
+The development build adds 32 [transitions, UI sounds, Foley, ambience and percussion](editing.md#sound-effects) to the 16 presets in 2.2.1. For example, run `crimson audio preview --preset rain --seed 4 --out rain.wav` for an eight-second background. Use the IDs from `audio presets --json` when scripting across versions.
 
 ```sh
 crimson audio presets --json
