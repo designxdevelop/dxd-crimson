@@ -3,6 +3,7 @@
 No flags checks the isolated package without a display. --render also decodes
 every frame. --hardware requires a real GPU, not just a successful GPU API call.
 Use --wgpu for a software Vulkan runner. No user settings or cloud account.
+--pools runs only the three fixed-camera water stills. --hardware includes them.
 """
 import argparse
 from copy import deepcopy
@@ -17,6 +18,64 @@ import tempfile
 from test_bloodshot import check, tool
 from test_story_length import cli, environment, manifest
 from test_studio import BINARY, run
+
+
+def hardware_adapter(info):
+    # wgpu-native 29 uses types 1 and 2 for discrete and integrated adapters.
+    assert re.search(r"\btype=[12]\b", info), info
+    assert not re.search(r"llvmpipe|lavapipe|swiftshader|warp adapter|basic render", info, re.I), info
+
+
+def check_pool_pixels(frames):
+    # At 192x108 these rectangles lie entirely inside the water, clear of the
+    # rims and floor. Blue is on the left, orange on the right.
+    assert all(len(frame) == 192 * 108 * 3 for frame in frames)
+    for name, cx, sign, changed, held in (("left", 52, 1, 1, 2), ("right", 140, -1, 2, 1)):
+        region = [3 * (y * 192 + x) for y in range(39, 72) for x in range(cx - 21, cx + 21)]
+        luma = []
+        for index, frame in enumerate(frames):
+            colored = sum(sign * (frame[p + 2] - frame[p]) > 32 for p in region)
+            assert colored > len(region) // 2, (name, "missing pool", index, colored)
+            luma.append([(frame[p] + 2 * frame[p + 1] + frame[p + 2]) / 4 for p in region])
+        delta = [a - b for a, b in zip(luma[changed], luma[0])]
+        movement = sum(map(abs, delta)) / len(region)
+        noise = sum(abs(a - b) for a, b in zip(luma[held], luma[0])) / len(region)
+        print(f"{name} pool mean pixel change {movement:.2f}, control {noise:.2f}", flush=True)
+        assert movement > max(4, 4 * noise), (name, "frozen or coupled pools", movement, noise)
+        # Moving ripples redistribute highlights in both directions. Reject a
+        # uniform brightness change or a handful of isolated noisy pixels.
+        for direction in (-1, 1):
+            assert sum(direction * d > 10 for d in delta) > len(region) // 20, (name, "missing ripples", direction)
+
+
+def verify_pools(home, env, renderer, ffmpeg, hardware):
+    # Keep the camera, frame and sampling seed fixed. Advance one simulation
+    # clock at a time, so the other pool is a control for renderer noise.
+    def pool(x, color, seed, age):
+        return dict(kind="pool", at=[x, 0.23, 0], size=0.97, color=color, count=24,
+                    seed=seed, age=age, speed=1, start=0, end=1)
+
+    film = dict(set=dict(id="Studio", sky="#455A71", floor="#22272B", key="#FFFAF5", power=1, props=[]),
+                actors=[], offset=0, camera=[dict(t=0, eye=[0, 4.25, -3.5], aim=[0, 0.23, 0],
+                                                 lens=44, focus=0, aperture=0)])
+    frames = []
+    for i, (left, right) in enumerate(((0, 0), (0.21, 0), (0, 0.21))):
+        film["effects"] = [pool(1.16, "#089DE7", 31, left), pool(-1.16, "#F55711", 23, right)]
+        path = home / f"Pools {i}.png"
+        result = subprocess.run([renderer, "--still", path, "--at", "0s", "--size", "192x108",
+                                 "--fps", "24", "--set", "duration=1000ms", "--set", "samples=8",
+                                 "--set", "film=" + json.dumps(film, separators=(",", ":"))],
+                                capture_output=True, cwd=home, env=env, timeout=600)
+        log = result.stderr.decode("utf-8", "replace")
+        assert result.returncode == 0, (i, log[-1600:])
+        if env.get("BLOODSHOT_TRACE") == "wgpu":
+            assert "trace: wgpu " in log and "trace: CPU (" not in log, log[-1600:]
+            if hardware:
+                hardware_adapter(log)
+        frames.append(run(env, ffmpeg, "-v", "error", "-i", path, "-frames:v", "1",
+                          "-pix_fmt", "rgb24", "-f", "rawvideo", "-"))
+    check_pool_pixels(frames)
+    print("Both water surfaces changed independently under the fixed camera.", flush=True)
 
 
 def verify(home, mode):
@@ -38,11 +97,15 @@ def verify(home, mode):
     if mode is None:
         return
 
-    if mode in ("hardware", "wgpu") and sys.platform != "darwin":
+    if mode in ("hardware", "wgpu", "pools") and sys.platform != "darwin":
         env.update(BLOODSHOT_TRACE="wgpu", BLOODSHOT_GPU_INFO="1", CRIMSON_BLOODSHOT_FRESH="1")
         for name in ("BLOODSHOT_WGPU_BACKEND", "VK_DRIVER_FILES", "VK_ICD_FILENAMES", "XDG_RUNTIME_DIR"):
             if os.environ.get(name):
                 env[name] = os.environ[name]
+    if mode in ("hardware", "pools"):
+        verify_pools(home, env, renderer, tools["ffmpeg"]["path"], mode == "hardware")
+        if mode == "pools":
+            return
     cli(env, "init", "Film smoke", "--id", "reel", "--empty", "--size", "320x180", "--fps", "24")
     sequence = json.loads(cli(env, "film", "reel", "--demo"))
     # Retain the same cast, several camera moves, pool, fountain and sparks.
@@ -76,9 +139,8 @@ def verify(home, mode):
         if env.get("BLOODSHOT_TRACE") == "wgpu":
             assert "wgpu" in notes and "CPU fallback" not in notes, notes
             if mode == "hardware":
-                # wgpu-native 29 uses types 1 and 2 for discrete and integrated adapters.
-                assert re.search(r"wgpu \(.+type=[12]\b", notes), notes
-                assert not re.search(r"llvmpipe|lavapipe|swiftshader|warp adapter|basic render", notes, re.I), notes
+                assert "wgpu (" in notes, notes
+                hardware_adapter(notes)
         movie = path.parent / shot["video_path"]
         check(media, movie, 320, 180, 8)
         pixels = run(media, tool(media, "ffmpeg"), "-v", "error", "-i", movie, "-vf", "scale=96:54,format=gray",
@@ -96,7 +158,7 @@ def verify(home, mode):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     options = parser.add_mutually_exclusive_group()
-    for mode in ("render", "wgpu", "hardware"):
+    for mode in ("render", "wgpu", "hardware", "pools"):
         options.add_argument("--" + mode, action="store_const", const=mode, dest="mode")
     with tempfile.TemporaryDirectory(prefix="Crimson GPU ") as folder:
         verify(Path(folder).resolve(), parser.parse_args().mode)

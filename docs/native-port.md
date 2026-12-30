@@ -29,7 +29,7 @@ scripts/package-linux.sh                        # dist/Crimson-Linux-<arch>.tar.
 
 ### Windows
 
-With Visual Studio's C++ tools, LLVM, vcpkg, Python 3, CMake, MSYS2 UCRT64 and [Blood](https://blood-lang.org/) installed, in PowerShell:
+With Visual Studio's C++ tools, LLVM, vcpkg, Python 3, CMake, MSYS2 UCRT64 and [Blood](https://blood-lang.org/) installed, run the Windows build from PowerShell 7.
 
 ```powershell
 scripts\windows-build-deps.ps1                  # FreeType and HarfBuzz

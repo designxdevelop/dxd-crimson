@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -36,8 +37,8 @@ class FilmCode(unittest.TestCase):
             self.env["CRIMSON_FILM_PYTHON"] = sys.executable
 
     def invoke(self, *flags):
-        return subprocess.run([sys.executable, "-I", BRIDGE, "--crimson", BINARY, *flags],
-                              capture_output=True, text=True, env=self.env, cwd=self.home, timeout=10)
+        return subprocess.run([sys.executable, "-I", "-X", "utf8", BRIDGE, "--crimson", BINARY, *flags],
+                              capture_output=True, encoding="utf-8", env=self.env, cwd=self.home, timeout=10)
 
     def test_starter_does_not_run_or_overwrite(self):
         result = self.invoke("--starter", self.source)
@@ -86,6 +87,23 @@ class FilmCode(unittest.TestCase):
         self.assertIn("already exists", result.stderr)
         self.assertEqual(self.movie.read_bytes(), b"prior movie")
 
+    @unittest.skipUnless(os.name == "nt", "Windows extended filenames")
+    def test_windows_copies_and_removes_deep_compiler_cache(self):
+        copy_path = film_code.copy_path
+        self.assertEqual(copy_path(Path(r"\\host\share\film")), Path(r"\\?\UNC\host\share\film"))
+        base = copy_path(self.home)
+        self.assertEqual(copy_path(base), base)
+        with tempfile.TemporaryDirectory(dir=base) as tmp:
+            root = self.home / Path(tmp).name
+            source, cache = root / "store", root / "cache"
+            entry = Path("pkg") / ("a" * 110) / ("b" * 110) / "proof"
+            self.assertGreater(len(str(source / entry)), 260)
+            copy_path(source / entry).parent.mkdir(parents=True)
+            copy_path(source / entry).write_bytes(b"proof")
+            shutil.copytree(copy_path(source), copy_path(cache))
+            self.assertEqual(copy_path(cache / entry).read_bytes(), b"proof")
+        self.assertFalse(root.exists())
+
     def test_windows_setup_paths_are_data(self):
         script = (r"$env:CC = 'C:\Program Files\LLVM\bin\clang.exe'" "\n"
                   r"$env:INCLUDE = 'D:\Tools\Win\include;C:\SDK''s\include'" "\n"
@@ -100,6 +118,79 @@ class FilmCode(unittest.TestCase):
                         script.replace("$env:CC", "$env:CONDITIONAL")):
             with self.assertRaisesRegex(ValueError, "windows-setup"):
                 film_code.windows_sdk(invalid)
+
+    def test_windows_film_gets_the_packaged_dxc_pair_beside_the_executable(self):
+        bridge = self.home / "Crimson app/share/bridges/bloodshot"
+        tools = self.home / "sdk/target/win/bin"
+        stage = self.home / "film"
+        for directory in (bridge, tools, stage):
+            directory.mkdir(parents=True)
+        (stage / "film.exe").touch()
+        (bridge / "crimson_studio.exe").touch()
+        (bridge / "wgpu_native.dll").write_bytes(b"studio runtime only")
+        for name in ("dxcompiler.dll", "dxil.dll"):
+            (bridge / name).write_bytes(b"packaged " + name.encode())
+            (tools / name).write_bytes(b"other SDK")
+        with patch.object(film_code, "BRIDGE", bridge), patch.dict(os.environ, {"PATH": ""}):
+            film_code.stage_windows_dxc(self.home / "sdk", stage)
+        self.assertEqual({p.name for p in stage.iterdir()}, {"film.exe", "dxcompiler.dll", "dxil.dll"})
+        for name in ("dxcompiler.dll", "dxil.dll"):
+            self.assertEqual((stage / name).read_bytes(), (bridge / name).read_bytes())
+
+    def test_windows_dxc_never_combines_partial_pairs_or_searches_the_callers_path(self):
+        bridge = self.home / "bridge"
+        tools = self.home / "sdk/target/win/bin"
+        stage = self.home / "film"
+        other = self.home / "untrusted"
+        for directory in (bridge, tools, stage, other):
+            directory.mkdir(parents=True)
+        for name in ("dxcompiler.dll", "dxil.dll"):
+            (other / name).write_bytes(b"wrong")
+        with patch.object(film_code, "BRIDGE", bridge), patch.dict(os.environ, {"PATH": str(other)}):
+            film_code.stage_windows_dxc(self.home / "sdk", stage)
+            self.assertFalse(list(stage.iterdir()))
+            (tools / "dxil.dll").write_bytes(b"prepared")
+            with self.assertRaisesRegex(ValueError, "matching dxcompiler.dll"):
+                film_code.stage_windows_dxc(self.home / "sdk", stage)
+            (tools / "dxcompiler.dll").write_bytes(b"prepared")
+            (bridge / "dxcompiler.dll").write_bytes(b"packaged")
+            with self.assertRaisesRegex(ValueError, "matching dxcompiler.dll"):
+                film_code.stage_windows_dxc(self.home / "sdk", stage)
+            self.assertFalse(list(stage.iterdir()))
+            (bridge / "dxcompiler.dll").unlink()
+            film_code.stage_windows_dxc(self.home / "sdk", stage)
+            for name in ("dxcompiler.dll", "dxil.dll"):
+                self.assertEqual((stage / name).read_bytes(), b"prepared")
+
+    def test_windows_studio_requires_regular_nonempty_dxc_files(self):
+        bridge = self.home / "bridge"
+        stage = self.home / "film"
+        bridge.mkdir()
+        stage.mkdir()
+        (bridge / "crimson_studio.exe").touch()
+        with patch.object(film_code, "BRIDGE", bridge):
+            with self.assertRaisesRegex(ValueError, "matching dxcompiler.dll"):
+                film_code.stage_windows_dxc(self.home / "sdk", stage)
+            (bridge / "dxcompiler.dll").write_bytes(b"compiler")
+            (bridge / "dxil.dll").touch()
+            with self.assertRaisesRegex(ValueError, "matching dxcompiler.dll"):
+                film_code.stage_windows_dxc(self.home / "sdk", stage)
+            self.assertFalse(list(stage.iterdir()))
+
+    def test_windows_dxc_rejects_redirected_dlls(self):
+        bridge = self.home / "bridge"
+        stage = self.home / "film"
+        bridge.mkdir()
+        stage.mkdir()
+        (bridge / "dxcompiler.dll").write_bytes(b"compiler")
+        (self.home / "dxil.dll").write_bytes(b"untrusted")
+        try:
+            (bridge / "dxil.dll").symlink_to(self.home / "dxil.dll")
+        except OSError as error:
+            self.skipTest(str(error))
+        with patch.object(film_code, "BRIDGE", bridge), self.assertRaisesRegex(ValueError, "matching dxcompiler.dll"):
+            film_code.stage_windows_dxc(self.home / "sdk", stage)
+        self.assertFalse(list(stage.iterdir()))
 
     def test_linux_preparation_patches_the_disposable_host_and_ui_shaders(self):
         native = self.home / "src/linux"

@@ -48,8 +48,10 @@ mkdir "$work/film"
   cd "$work/film"
   extra=()
   if [[ "$ext" == .exe ]]; then
-    # Use native threads and static zlib/libgcc so MSYS2 is not needed at run time.
-    extra=(--disable-pthreads --enable-w32threads --extra-cflags="-I$prefix/include" --extra-ldflags="-L$prefix/lib -static-libgcc")
+    # libavutil still pulls in the MinGW threading runtime with w32threads.
+    # Link just that archive statically so a clean PC doesn't need MSYS2.
+    extra=(--disable-pthreads --enable-w32threads --extra-cflags="-I$prefix/include"
+           --extra-ldflags="-L$prefix/lib -static-libgcc" --extra-libs=-l:libwinpthread.a)
   fi
   "$work/ffmpeg/configure" --prefix="$work/film-sdk" --disable-autodetect --enable-zlib \
     --disable-static --enable-shared --disable-programs --disable-doc --disable-debug \
@@ -58,6 +60,7 @@ mkdir "$work/film"
     --disable-encoders --enable-encoder=prores_ks --disable-muxers --enable-muxer=mov "${extra[@]}"
   make -j"$jobs" install-libs install-headers
   if [[ "$ext" == .exe ]]; then
+    cp "${MINGW_PREFIX:-/ucrt64}/share/licenses/winpthreads/COPYING" "$work/film-sdk/COPYING.winpthreads"
     for lib in avcodec avformat avutil swscale; do
       cp "$work/film-sdk/lib/$lib"-*.def "$work/film-sdk/lib/$lib.def"
       test -s "$work/film-sdk/bin/$lib"-*.dll

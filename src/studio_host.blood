@@ -1,5 +1,16 @@
 namespace dxd_crimson
 
+/// The pinned headless host spawns the literal "ffmpeg". A differently
+/// named executable would pass Crimson's checks but run some other encoder.
+priv fn check_studio_encoder(ffmpeg: str, windows: bool) fails { CrimsonError } {
+    let name = std.path.file_name(ffmpeg) ?? ""
+    // Windows may supply the executable suffix when resolving "ffmpeg".
+    let selected = if windows { std.text.lower(name) } else { name.clone() }
+    if selected == "ffmpeg" || (windows && selected == "ffmpeg.exe") { return }
+    let expected = if windows { "ffmpeg.exe" } else { "ffmpeg" }
+    fail crimson_err("bad_ffmpeg_path", "Film needs an encoder named '$expected'. Set FFMPEG_BIN to a file with that name or unset it to use the bundled encoder.")
+}
+
 /// The headless Bloodshot hosts start FFmpeg by name. Supply the folder of
 /// Crimson's selected encoder to this child only, retaining the driver's env.
 /// Windows spells Path case-insensitively and uses semicolons between entries.
@@ -13,16 +24,29 @@ priv fn studio_path(folder: str, inherited: str, windows: bool) -> str fails { C
 }
 
 priv fn studio_launch(bin: str, args: [str], ffmpeg: str) -> std.sys.Output
-    needs { std.sys.Env, std.sys.Process } fails { CrimsonError } {
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { CrimsonError } {
     let cmd = command_of(bin, args, "", 3600)
     if !(std.os.target() is .MacOs) {
         let windows = std.os.target() is .Windows
         let folder = std.path.parent(ffmpeg) ?? ""
+        // which() can return a relative FFMPEG_BIN. Make only its parent
+        // absolute so PATH survives a cwd change and symlink names stay intact.
+        if !folder.is_empty() && !is_full_path(folder) { folder = real_path(folder) }
+        if !is_full_path(folder) { fail crimson_err("bad_ffmpeg_path", "Set FFMPEG_BIN to the full path of the Film encoder.") }
         let env: Vec<str> = []
         let inherited = ""
         for (name, value) in std.sys.Env.vars() {
             if name == "PATH" || (windows && std.text.lower(name) == "path") { inherited = value.clone() }
-            else { env.push("$name=$value") }
+            else if windows && std.text.lower(name) == "bloodshot_params" {
+                // Resolve from Crimson's cwd before switching to the encoder
+                // folder. The host must read the same file as studio_recipe.
+                let raw = value.trim()
+                if !raw.is_empty() && !raw.starts_with("{") && !is_full_path(raw) {
+                    let path = real_path(raw)
+                    if !is_full_path(path) { fail crimson_err("film_parameters", "Could not locate the BLOODSHOT_PARAMS file '$raw'.") }
+                    env.push("$name=$path")
+                } else { env.push("$name=$value") }
+            } else { env.push("$name=$value") }
         }
         let path = studio_path(folder, inherited, windows)?
         env.push("PATH=$path")
@@ -83,6 +107,12 @@ priv fn studio_trace_summary(trace: StudioTrace) -> str {
 }
 
 test "Film hosts keep the bundled encoder first without adding the current folder to PATH" {
+    check_studio_encoder("C:/Studio App/ffmpeg/FFMPEG.EXE", true)?
+    check_studio_encoder("C:/Studio App/ffmpeg/ffmpeg", true)?
+    check_studio_encoder("/opt/Crimson/ffmpeg/ffmpeg", false)?
+    assert (try check_studio_encoder("C:/bin/ffmpeg-8.exe", true)).is_err()
+    assert (try check_studio_encoder("/opt/bin/ffmpeg-8", false)).is_err()
+    assert (try check_studio_encoder("/opt/bin/FFMPEG", false)).is_err()
     assert studio_path("C:/Studio App/ffmpeg", "C:\\Windows", true)? == "C:\\Studio App\\ffmpeg;C:\\Windows"
     assert studio_path("/opt/Crimson/ffmpeg", "/usr/local/bin:/usr/bin", false)? == "/opt/Crimson/ffmpeg:/usr/local/bin:/usr/bin"
     assert studio_path("/opt/Crimson/ffmpeg", "", false)? == "/opt/Crimson/ffmpeg"

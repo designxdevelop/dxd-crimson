@@ -20,7 +20,8 @@ class Planning(unittest.TestCase):
     def test_film_renderer_and_media_changes_build_each_desktop(self):
         for path in ("bridges/bloodshot/crimson_studio.blood", "src/film_ui.blood", "src/studio_host.blood",
                      "scripts/build-windows-bloodshot.ps1", "scripts/build-port-ffmpeg.sh", "scripts/package-linux.sh",
-                     "tests/test_film_gpu.py"):
+                     "tests/test_film_gpu.py", "tests/test_directed_bloodshot.py",
+                     "tests/test_mcp_direction.py", "tests/test_bloodshot_recovery.py"):
             self.assertTrue(plan.film_inputs([path]), path)
         self.assertFalse(plan.film_inputs(["src/desktop.blood", "README.md", "docs/film-code.md"]))
 

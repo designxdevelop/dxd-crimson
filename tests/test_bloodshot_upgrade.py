@@ -32,9 +32,29 @@ class ReleaseContract(unittest.TestCase):
         self.assertRegex(fields["version"], r"^\d+\.\d+\.\d+")
         self.assertRegex(fields["compiler"], r"^blood-\d+\.\d+\.\d+-[a-f0-9]{9}$")
         self.assertRegex(fields["archive_sha256"], "^[a-f0-9]{64}$")
+        self.assertRegex(fields["history3d_sha256"], "^[a-f0-9]{64}$")
+        self.assertTrue((ROOT / "scripts/portable-bloodshot-pose.blood").is_file())
         if fields["metal_header_sha256"] != "":
             self.assertRegex(fields["metal_header_sha256"], "^[a-f0-9]{64}$")
             self.assertTrue((PIN.parent / "metal-budget.patch").is_file())
+
+    def test_portable_archive_guard_and_existing_stage(self):
+        with tempfile.TemporaryDirectory(prefix="Film stage ") as tmp:
+            directory = Path(tmp) / "renderer"
+            archive = Path(tmp) / "wrong.tar.gz"
+            archive.write_bytes(b"not the pinned tarball")
+            args = (sys.executable, "-I", ROOT / "scripts/prepare-bloodshot.py", directory, "--archive", archive)
+            bad = run(*args)
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("does not match", bad.stderr)
+            self.assertEqual(list(Path(tmp).iterdir()), [archive])
+            directory.mkdir()
+            marker = directory / "user.txt"
+            marker.write_bytes(b"keep")
+            taken = run(*args)
+            self.assertNotEqual(taken.returncode, 0)
+            self.assertIn("already exists", taken.stderr)
+            self.assertEqual(marker.read_bytes(), b"keep")
 
     def test_compatibility_rejects_removed_choices_fields_and_narrower_ranges(self):
         previous = {"shape": {"type": "choice", "choices": ["perfume", "vessel"]},

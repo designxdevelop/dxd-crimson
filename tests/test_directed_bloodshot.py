@@ -1,16 +1,14 @@
-"""Offline studio contract and optional real Metal integration.
+"""Offline studio contract and optional desktop renderer integration.
 
 Run python3 tests/test_directed_bloodshot.py after building bin/crimson.
-Add --metal on Apple silicon after building the pinned Bloodshot film.
+Add --render after building the pinned Bloodshot film.
 """
 import argparse
 import json
-import os
 from pathlib import Path
-import shutil
 import tempfile
 
-from test_bloodshot import check
+from test_bloodshot import check, studio_tools, tool
 from test_story_length import cli, environment, manifest
 from test_studio import BINARY, ROOT, run
 from render_monitor import check_monitor
@@ -22,9 +20,8 @@ EXAMPLES = ROOT / "examples" / "direction" / "bloodshot"
 def studio_contract(home, render, sections):
     env = environment(home)
     if render:
-        # The local developer checkout can use Homebrew FFmpeg or the bundled copy.
-        paths = [str(Path(tool).parent) for name in ("ffmpeg", "ffprobe") if (tool := shutil.which(name))]
-        env["PATH"] = os.pathsep.join([str(ROOT / "bridges/ffmpeg"), *paths, env["PATH"]])
+        # The editor job gets the same resource directory as its parent.
+        env["CRIMSON_ROOT"] = str(studio_tools(env))
     cli(env, "init", "Studio", "--empty", "--id", "reel", "--size", "640x360", "--fps", "24")
     file = manifest(env)
     cli(env, "direction", "reel", "--local", "--review", "2")
@@ -62,10 +59,10 @@ def studio_contract(home, render, sections):
         clip = file.parent / saved["video_path"]
         # Prefer Local 3D + Auto previews the whole half second at 24 fps.
         check(env, clip, 640, 360, 12)
-        rate = run(env, "ffprobe", "-v", "error", "-show_entries", "stream=avg_frame_rate,duration", "-of", "json", clip)
+        rate = run(env, tool(env, "ffprobe"), "-v", "error", "-show_entries", "stream=avg_frame_rate,duration", "-of", "json", clip)
         stream = json.loads(rate)["streams"][0]
         assert stream["avg_frame_rate"] == "24/1" and float(stream["duration"]) == 0.5, stream
-        pixels = run(env, "ffmpeg", "-v", "error", "-i", clip, "-vf", "scale=96:54,format=gray",
+        pixels = run(env, tool(env, "ffmpeg"), "-v", "error", "-i", clip, "-vf", "scale=96:54,format=gray",
                      "-f", "rawvideo", "-")
         frame = 96 * 54
         delta = sum(abs(a - b) for a, b in zip(pixels[:frame], pixels[-frame:]))
@@ -77,7 +74,7 @@ def studio_contract(home, render, sections):
             assert b"2 sections" in report, report
             clip = file.parent / json.loads(file.read_text())["shots"][-1]["video_path"]
             check(env, clip, 640, 360, 12)
-            stream = json.loads(run(env, "ffprobe", "-v", "error", "-show_entries",
+            stream = json.loads(run(env, tool(env, "ffprobe"), "-v", "error", "-show_entries",
                                     "stream=avg_frame_rate,duration:frame=pts_time", "-of", "json", clip))
             assert stream["streams"][0]["avg_frame_rate"] == "24/1", stream
             assert float(stream["streams"][0]["duration"]) == 0.5, stream
@@ -94,15 +91,14 @@ def studio_contract(home, render, sections):
             # Rendering an already-current shot deliberately requests another take.
             assert check_monitor(BINARY, env, file, 12) != clip
     print("Bloodshot passed. Recipe persistence, non-destructive camera changes, rejected settings"
-          + (" and real Metal previews with a safety-gate correction." if render else "."))
+          + (" and rendered previews with a camera framing correction." if render else "."))
 
 
 def two_angles(home, render):
     """Use one approved product over a cut, then edit its first shot."""
     env = environment(home)
     if render:
-        paths = [str(Path(tool).parent) for name in ("ffmpeg", "ffprobe") if (tool := shutil.which(name))]
-        env["PATH"] = os.pathsep.join([str(ROOT / "bridges/ffmpeg"), *paths, env["PATH"]])
+        studio_tools(env)
     cli(env, "init", "Two angles", "--id", "angles", "--empty", "--size", "640x360", "--fps", "24")
     for name, prompt in [("wide", "The fluted bottle turns into the light."), ("near", "Cut closer to its label.")]:
         cli(env, "shot", "add", "angles", "--id", name, "--name", name, "--prompt", prompt,
@@ -147,9 +143,9 @@ def two_angles(home, render):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--metal", action="store_true", help="render and inspect local draft clips")
-    parser.add_argument("--sections", action="store_true", help="also render a multi-section Metal final and check timestamps")
+    parser.add_argument("--render", "--metal", action="store_true", help="render and inspect local draft clips")
+    parser.add_argument("--sections", action="store_true", help="also render a multi-section final and check timestamps")
     opts = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="Crimson directed studio ") as tmp:
-        studio_contract(Path(tmp).resolve(), opts.metal or opts.sections, opts.sections)
-        two_angles(Path(tmp).resolve(), opts.metal or opts.sections)
+        studio_contract(Path(tmp).resolve(), opts.render or opts.sections, opts.sections)
+        two_angles(Path(tmp).resolve(), opts.render or opts.sections)

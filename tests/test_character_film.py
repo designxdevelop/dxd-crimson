@@ -1,12 +1,11 @@
 """Local Film CLI + MCP round trip. Add --render to decode the full demo on any desktop."""
 from copy import deepcopy
 import json
-import os
 from pathlib import Path
 import sys
 import tempfile
 
-from test_bloodshot import check, tool
+from test_bloodshot import check, studio_tools, tool
 from test_story_length import cli, environment, manifest
 from test_studio import BINARY, run
 
@@ -52,9 +51,7 @@ def verify(home, render):
     assert json.loads(cli(env, "film", "reel", "--apply", spec)) == demo
     assert json.loads(cli(env, "film", "reel")) == demo
     if render:
-        tools = json.loads(cli(env, "doctor", "--json"))["tools"]
-        assert tools["bloodshot"]["available"], tools["bloodshot"]
-        env["PATH"] = str(Path(tools["ffmpeg"]["path"]).parent) + os.pathsep + env["PATH"]
+        studio_tools(env)
         cli(env, "render", "reel", "--budget", "0")
         clips = json.loads(path.read_text())["shots"]
         assert len(clips) == 3

@@ -19,7 +19,9 @@ def limits(low=0, target=0, high=0):
 
 def environment(home):
     # An explicit invalid value also prevents falling back to a system key store.
+    # Disposable MCP clients have no need to prefetch optional desktop tools.
     return dict(isolated_home(home), CRIMSON_HOME=str(home / "workspace"), CRIMSON_ROOT=str(ROOT),
+                CRIMSON_MCP_AUTO_SETUP="0",
                 GEMINI_API_KEY="no key", OPENAI_API_KEY="no key", ANTHROPIC_API_KEY="no key", OPENCODE_API_KEY="no key")
 
 

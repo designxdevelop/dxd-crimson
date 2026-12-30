@@ -227,7 +227,7 @@ pub fn check_bloodshot(s: Shot) fails { CrimsonError } {
     }
 }
 
-priv const NO_FILM_RENDERER: str = "This copy of Crimson is missing the Film renderer. Run crimson doctor to check the installation."
+priv const NO_FILM_RENDERER: str = "The Film renderer is unavailable. Run crimson doctor to check the installation."
 
 pub fn bloodshot_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let chosen = slashes(std.sys.Env.var("CRIMSON_BLOODSHOT_BIN") ?? "")
@@ -359,7 +359,7 @@ priv fn expose_studio(bin: str, args: Vec<str>, ffmpeg: str, mut trace: StudioTr
     }
 }
 
-priv struct StudioTake { project: str, shot: str, frames: u64, fps: u64, span: u64 }
+priv struct StudioTake { project: str, shot: str, frames: u64, fps: u64, span: u64, ffmpeg: str = "" }
 
 /// A new take gets a new destination. The actual lens gate, film binary and
 /// rasterized art must still match, even when the file names are unchanged.
@@ -374,13 +374,26 @@ priv fn studio_recipe(bin: str, args: Vec<str>, take: StudioTake) -> str needs {
             recipe[i] = "artwork=$art"
         }
     }
-    recipe.append_cloned(["sections-v1", film, take.project.clone(), take.shot.clone(), "${take.frames}", "${take.span}"])
+    // v1 did not record BLOODSHOT_PARAMS, so even a take without overrides
+    // must not reuse an older checkpoint of unknown exposure.
+    recipe.append_cloned(["sections-v2", film, take.project.clone(), take.shot.clone(), "${take.frames}", "${take.span}"])
+    // Match FilmParams.load_env. Editing the file in place changes the take,
+    // while the same JSON passed inline or by file has the same identity.
+    let params = (std.sys.Env.var("BLOODSHOT_PARAMS") ?? "").trim()
+    if !params.is_empty() {
+        let digest = if params.starts_with("{") { sha256_text(params) } else {
+            let .Ok(info) = try std.sys.Fs.stat(params) else { return "" }
+            if info.kind != .File { return "" }
+            let .Ok(value) = try file_sha256(params) else { return "" }
+            value
+        }
+        recipe.push("PARAMS=$digest")
+    }
     // These upstream overrides are inherited by the child film. Changed
     // sampling, glossy filtering or denoising must never mix into a partial take.
-    // Preserve existing checkpoint keys when no overrides were supplied.
     for name in ["SPP", "BOUNCES", "ADAPTIVE_ERROR", "FILTER_GLOSSY", "NO_QUARTET",
         "DENOISE", "DENOISE_AUX", "DENOISE_F32", "DENOISE_QUALITY", "OIDN_LIB",
-        "TRACE", "WGPU_BACKEND", "LIGHT_TREE"] {
+        "TRACE", "TRACE_DETAIL", "TEMPORAL_MERGE", "WGPU_BACKEND", "LIGHT_TREE"] {
         if std.sys.Env.var("BLOODSHOT_$name") is .Some(value) { recipe.push("$name=$value") }
     }
     let hash = std.crypto.Sha256.new()
@@ -477,7 +490,7 @@ priv fn studio_frames(bin: str, args: Vec<str>, take: StudioTake, cache: str, sa
     let retries = 0u64
     let log = ""
     let trace = StudioTrace {}
-    let ffmpeg = if span < frames || !(std.os.target() is .MacOs) { need_ffmpeg()? } else { "" }
+    let ffmpeg = take.ffmpeg
     if span >= frames {
         say(studio_step(0, frames, 0, 0))
         retries = expose_studio(bin, args, ffmpeg, mut trace, |t| say(t))?
@@ -531,7 +544,7 @@ priv fn studio_frames(bin: str, args: Vec<str>, take: StudioTake, cache: str, sa
                     },
                 }
                 if !cache.is_empty() && studio_recipe(bin, args, take) != (std.path.file_name(cache) ?? "") {
-                    fail crimson_err("bloodshot_changed", "The Bloodshot film or artwork changed during rendering. Render again to use the new version.")
+                    fail crimson_err("bloodshot_changed", "The Bloodshot film, artwork or settings changed during rendering. Render again to use the new version.")
                 }
                 if !valid_section(probe, part, args[3], end - start, fps) {
                     fail crimson_err("bloodshot_failed", "Bloodshot could not verify the picture or timing of $range. Retry to render this section again.")
@@ -573,6 +586,10 @@ pub fn bloodshot_render_shot(repo_root: str, p: Project, s: Shot, preview: bool,
         fail crimson_err("missing_bloodshot", NO_FILM_RENDERER)
     }
     let (w, h, fps, samples) = directed_size(p, s, preview)
+    let frames = std.num.max(ms_to_nearest_frame(s.duration_ms, fps), 1u64)
+    let span = studio_span(s.bloodshot ?? BloodshotSettings {}, frames, w, h, samples)
+    let ffmpeg = if span < frames || !(std.os.target() is .MacOs) { need_ffmpeg()? } else { "" }
+    if !(std.os.target() is .MacOs) { check_studio_encoder(ffmpeg, std.os.target() is .Windows)? }
     let sized = p.clone()
     sized.format.width = w
     sized.format.height = h
@@ -629,9 +646,7 @@ pub fn bloodshot_render_shot(repo_root: str, p: Project, s: Shot, preview: bool,
         scout_studio(bin, mut args, design, p.render_3d.review)?
     } else { "" }
     if !review.is_empty() { say(review.trim()) }
-    let frames = std.num.max(ms_to_nearest_frame(s.duration_ms, fps), 1u64)
-    let span = studio_span(s.bloodshot ?? BloodshotSettings {}, frames, w, h, samples)
-    let take = StudioTake { project: p.id.clone(), shot: s.id.clone(), frames, fps, span }
+    let take = StudioTake { project: p.id.clone(), shot: s.id.clone(), frames, fps, span, ffmpeg }
     let key = if span < frames { studio_recipe(bin, args, take) } else { "" }
     let slot = studio_slot(key)
     let (cache, held) = studio_turn(slot, key)

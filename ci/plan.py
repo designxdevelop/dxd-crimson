@@ -47,10 +47,12 @@ def film_inputs(paths):
     # desktop packages, including a normal pull request before release.
     return any(path.startswith(("bridges/bloodshot/", "examples/custom-film/", "src/film", "src/bloodshot",
                                 "src/studio_host.", "tests/test_film_", "tests/test_character_film.",
-                                "tests/test_bloodshot.", "scripts/crimson-film-code.", "scripts/package-"))
+                                "tests/test_bloodshot", "tests/test_directed_bloodshot.",
+                                "scripts/crimson-film-code.", "scripts/package-"))
                or (path.startswith("scripts/") and "bloodshot" in path)
                or path in {"scripts/build-port-ffmpeg.sh", "scripts/build-macos-app.sh", "src/doctor.blood",
-                           "src/mcp.blood", "src/board_planner.blood", "src/storyboard.blood"}
+                           "src/mcp.blood", "src/board_planner.blood", "src/storyboard.blood",
+                           "tests/test_mcp_direction.py", "tests/test_direction_examples.py"}
                for path in paths)
 
 

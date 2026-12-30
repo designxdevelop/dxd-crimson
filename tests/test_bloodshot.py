@@ -1,7 +1,6 @@
 """Exercise the packaged studio renderer without a compiler or provider key.
 
-Run python3 tests/test_bloodshot.py after scripts/build-bloodshot.sh and scripts/build.sh.
-Set CRIMSON_BIN to exercise the signed app in isolation.
+Set CRIMSON_BIN to a packaged CLI, then run python3 tests/test_bloodshot.py.
 """
 import json
 import os
@@ -29,13 +28,19 @@ def check(env, path, width, height, frames):
     assert len(pixels) == 128 * 72 and max(pixels) - min(pixels) > 40, path
 
 
-def smoke(home):
-    env = environment(home)
+def studio_tools(env):
     # Look up the film and the title-card bridge relative to the application, never the checkout or cwd.
-    env.pop("CRIMSON_ROOT")
+    env.pop("CRIMSON_ROOT", None)
     tools = json.loads(cli(env, "doctor", "--json"))["tools"]
     assert tools["bloodshot"]["available"], tools["bloodshot"]
+    assert tools["ffmpeg"]["available"], tools["ffmpeg"]
     env["PATH"] = str(Path(tools["ffmpeg"]["path"]).parent) + os.pathsep + env["PATH"]
+    return Path(tools["bloodshot"]["path"]).parents[2]
+
+
+def smoke(home):
+    env = environment(home)
+    studio_tools(env)
     cli(env, "init", "Studio", "--id", "reel", "--size", "640x360", "--fps", "24")
     file = manifest(env)
     pic = file.parent / "assets" / "crimson #4 = screen.png"

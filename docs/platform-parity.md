@@ -74,15 +74,18 @@ Open a project, choose **Try the 3-shot Bloodshot demo**, then **Preview shot**.
 
 Run `crimson doctor --json` and check `tools.bloodshot` to confirm the program can load its controls. That check works without a display. On Linux, the installer reports missing runtime libraries. On Debian or Ubuntu, the additional packages are `libglu1-mesa libfribidi0 libexif12 libcairo2`.
 
+To run Film over MCP without fetching unrelated tools at startup, set `CRIMSON_MCP_AUTO_SETUP=0` in the MCP server environment. Tools you explicitly request can still download their dependencies.
+
 On Windows and Linux the renderer can use the CPU for unsupported operations. A software Vulkan adapter can also render a complete movie. To check a physical GPU, set `CRIMSON_BIN` to the absolute path of the packaged CLI and run these from the source directory with Python 3.
 
 ```sh
 python3 tests/test_film_gpu.py --hardware
 python3 tests/test_character_film.py --render
 python3 tests/test_bloodshot.py
+python3 tests/test_directed_bloodshot.py --sections
 ```
 
-The first check renders three shots with two water surfaces, a fountain, snow, sparks and fire. It decodes every frame, checks motion and contrast, and verifies the final 24-frame export. On Windows and Linux it requires a hardware adapter and GPU tracing for each shot. Use `--wgpu` to exercise the same pipeline on software Vulkan. The next two tests cover a longer sequence and product, lettering and display shots. [Custom Film code](film-code.md) has its own compiler setup and explicit trust step.
+The first check renders three shots with two water surfaces, a fountain, snow, sparks and fire. It decodes every frame, checks motion and contrast, and verifies the final 24-frame export. On Windows and Linux it requires a hardware adapter and GPU tracing for each shot. It also renders three fixed-camera stills, advancing each water surface separately to catch frozen or coupled ripples. Use `--pools` to run only those stills. Use `--wgpu` to test the movie pipeline on software Vulkan. The other tests cover a longer sequence, product scenes, lettering, display shots, camera framing and the timing of joined sections. [Custom Film code](film-code.md) has its own compiler setup and explicit trust step.
 
 ## Where systems differ
 

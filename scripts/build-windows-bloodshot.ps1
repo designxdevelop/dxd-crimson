@@ -58,7 +58,8 @@ try {
     }
     Expand-Archive -LiteralPath $DxcArchive -DestinationPath "$stage\dxc"
     Copy-Item -LiteralPath "$stage\dxc\bin\x64\dxcompiler.dll", "$stage\dxc\bin\x64\dxil.dll" -Destination $work
-    $notices = "$tree\NOTICE.txt", "$sdk\COPYING.LGPLv2.1", "$stage\dxc\LICENCE-MIT.txt", "$stage\dxc\LICENSE-LLVM.txt", "$stage\dxc\LICENSE-MS.txt"
+    $notices = "$tree\NOTICE.txt", "$sdk\COPYING.LGPLv2.1", "$sdk\COPYING.winpthreads",
+               "$stage\dxc\LICENCE-MIT.txt", "$stage\dxc\LICENSE-LLVM.txt", "$stage\dxc\LICENSE-MS.txt"
     $texts = foreach ($file in $notices) { [IO.File]::ReadAllText($file) }
     [IO.File]::WriteAllText("$work\NOTICE.txt", ($texts -join [Environment]::NewLine))
 

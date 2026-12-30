@@ -74,7 +74,9 @@ Remove-Item -LiteralPath $archive.FullName
 & "$source\scripts\windows-setup.ps1"
 ```
 
-The packaged Windows app includes Python. For a source build without Crimson’s managed Python, set `CRIMSON_FILM_PYTHON` to the absolute path to a trusted `python.exe`.
+The Windows package includes Python and the DirectX Shader Compiler. To render a trusted film with Direct3D 12, set `$env:BLOODSHOT_WGPU_BACKEND = "d3d12"` in PowerShell. Crimson copies the matching `dxcompiler.dll` and `dxil.dll` beside the temporary film executable. You can also select `"vulkan"`.
+
+For a source build without Crimson’s managed Python, set `CRIMSON_FILM_PYTHON` to the absolute path to a trusted `python.exe`.
 
 ### Check the renderer
 

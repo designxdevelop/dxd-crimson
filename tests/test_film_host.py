@@ -7,11 +7,13 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 
 from stand_in import EXE, stand_in
 from test_story_length import cli, environment
+from test_studio import BINARY
 
 
 def record(path, args):
@@ -25,6 +27,7 @@ def record(path, args):
         "film": json.loads(params.read_bytes())["film"],
         "path": os.environ["PATH"],
         "trace": os.environ.get("BLOODSHOT_TRACE"),
+        "settings": str(Path(os.environ["BLOODSHOT_PARAMS"]).resolve()),
     }), encoding="utf-8")
     sys.exit(17)
 
@@ -67,14 +70,47 @@ def check(home):
     scene = home / "six actors.json"
     scene.write_text(json.dumps(dict(sets=demo["sets"], actors=actors, shots=[first])), encoding="utf-8")
     cli(env, "film", "reel", "--apply", scene)
-    cli(env, "render", "reel", "--shot", first["id"], "--budget", "0", success=False)
+    # The Windows host changes cwd before launch. Keep a relative override
+    # pointing at the original file, even with a namesake beside the encoder.
+    settings = home / "studio settings.json"
+    settings.write_text('{"exposure":1}', encoding="utf-8")
+    (ffmpeg.parent / settings.name).write_text('{"exposure":2}', encoding="utf-8")
+    env["BLOODSHOT_PARAMS"] = settings.name
+    render = ["render", "reel", "--shot", first["id"], "--budget", "0"]
+    cli(env, *render, success=False)
     call = json.loads(result.read_bytes())
     assert not Path(call["file"]).exists()
+    assert Path(call["settings"]).samefile(settings)
     assert len(call["film"]) > 32767 and call["trace"] == "wgpu"
     assert json.loads(call["film"])["actors"] == [dict(**actor, keys=track["keys"]) for actor, track in zip(actors, tracks)]
     if sys.platform != "darwin":
         assert Path(call["path"].split(os.pathsep)[0]).samefile(ffmpeg.parent)
-    print("Film host passed. Trusted executable lookup, large take, child environment and cleanup.")
+        result.unlink()
+        alternate = home / "Other encoder" / ffmpeg.name
+        alternate.parent.mkdir()
+        shutil.copy2(ffmpeg, alternate)
+        cli(dict(env, FFMPEG_BIN=str(alternate.relative_to(home))), *render, success=False)
+        call = json.loads(result.read_bytes())
+        selected = Path(call["path"].split(os.pathsep)[0])
+        assert selected.is_absolute() and selected.samefile(alternate.parent), selected
+        assert Path(call["settings"]).samefile(settings)
+
+    # A valid override and the default encoder coexist. A host that launches
+    # "ffmpeg" by name would silently run the second one instead of ffmpeg-8.
+    result.unlink()
+    custom = ffmpeg.with_name("ffmpeg-8" + EXE)
+    shutil.copy2(ffmpeg, custom)
+    rejected = subprocess.run([BINARY, *render, "--workspace", env["CRIMSON_HOME"]],
+                              env=dict(env, FFMPEG_BIN=str(custom)), cwd=home, capture_output=True, timeout=60)
+    assert rejected.returncode != 0
+    if sys.platform == "darwin":
+        # The native encoder never searches for a literal ffmpeg.
+        assert result.exists()
+    else:
+        error = rejected.stdout + rejected.stderr
+        assert b"FFMPEG_BIN" in error and ffmpeg.name.encode() in error, error[-900:]
+        assert not result.exists(), "renderer started with an ambiguous encoder"
+    print("Film host passed. Trusted lookup, encoder selection, large take, child environment and cleanup.")
 
 
 if __name__ == "__main__":

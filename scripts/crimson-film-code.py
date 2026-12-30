@@ -105,6 +105,25 @@ def windows_sdk(script):
     return env
 
 
+def stage_windows_dxc(source, folder):
+    # Bloodshot searches beside the executable before System32 and PATH.
+    # Put both parts of DXC there together, without exposing the bridge's
+    # other DLLs to a film built against a developer's own SDK.
+    for root in (BRIDGE, source / "target/win/bin"):
+        pair = (root / "dxcompiler.dll", root / "dxil.dll")
+        # A source checkout may have only a prepared Vulkan toolchain.
+        packaged = root == BRIDGE and (root / "crimson_studio.exe").is_file()
+        if not packaged and not any(os.path.lexists(path) for path in pair):
+            continue
+        if any(path.is_symlink() or not path.is_file() or path.stat().st_size == 0
+               or path.resolve() != root.resolve() / path.name for path in pair):
+            raise ValueError(f"Restore a matching dxcompiler.dll and dxil.dll pair in {root}.")
+        for path in pair:
+            with path.open("rb") as src, (folder / path.name).open("xb") as dest:
+                shutil.copyfileobj(src, dest)
+        return
+
+
 def prepare_portable_pose(folder, pin):
     # Bloodshot 0.1.2 validates multi-mesh deformations in Blood. Its
     # portable sampled-mesh ABI accepts only a small, single final mesh.
@@ -186,6 +205,20 @@ def build_environment(host, source, folder, store, probe):
     return env
 
 
+def copy_path(path):
+    # The compiler store and its cache contain paths longer than MAX_PATH.
+    # Use extended paths for Python's recursive copy and cleanup only. The
+    # compiler and renderer still expect ordinary Windows paths.
+    if os.name != "nt":
+        return path
+    name = os.path.abspath(path)
+    if name.startswith("\\\\?\\"):
+        return Path(name)
+    if name.startswith("\\\\"):
+        name = "UNC\\" + name[2:]
+    return Path("\\\\?\\" + name)
+
+
 def build_and_render(crimson, args, folder):
     host = platform.system()
     source, compiler, store, pin = prepared_source(host)
@@ -195,7 +228,7 @@ def build_and_render(crimson, args, folder):
     # The prepared engine and native film are trusted. Discard compiler
     # state and the executable after this run. Never install dependencies.
     for part in ("src", "pkg", "tools", store):
-        shutil.copytree(source / part, folder / part)
+        shutil.copytree(copy_path(source / part), copy_path(folder / part))
     (folder / compiler.parent).mkdir(exist_ok=True, parents=True)
     shutil.copy2(source / compiler, folder / compiler)
     shutil.copyfile(source / "workspace.blood", folder / "workspace.blood")
@@ -239,6 +272,8 @@ def build_and_render(crimson, args, folder):
         program = program.with_suffix(".exe")
     if not program.is_file() or program.is_symlink():
         raise ValueError("The compiler did not produce a film executable.")
+    if host == "Windows":
+        stage_windows_dxc(source, program.parent)
     command = [program, "--render", movie, "--size", args.size, "--fps", str(args.fps)]
     for pair in args.set:
         command.extend(["--set", pair])
@@ -328,8 +363,9 @@ def main(argv):
         parser.error("--fps must be from 1 to 120.")
     if any(not re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*=.+", pair) for pair in args.set):
         parser.error("Use --set NAME=VALUE for each control.")
-    with tempfile.TemporaryDirectory(prefix="crimson-film-") as tmp:
-        probe = build_and_render(crimson, args, Path(tmp).resolve() / "film")
+    base = Path(tempfile.gettempdir()).resolve()
+    with tempfile.TemporaryDirectory(prefix="crimson-film-", dir=copy_path(base)) as tmp:
+        probe = build_and_render(crimson, args, base / Path(tmp).name / "film")
     print(f"Rendered {args.out}", flush=True)
     if args.project:
         import_movie(crimson, args, probe)
