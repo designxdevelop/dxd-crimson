@@ -17,6 +17,7 @@ bin/crimson --version
 blood test
 python3 tests/test_audition.py
 python3 tests/test_bloodsynth.py
+python3 tests/test_bloodsynth_music.py
 python3 tests/test_update.py
 scripts/build-linux-bloodshot.sh
 bash ci/check-linux-film.sh

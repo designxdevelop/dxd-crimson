@@ -93,7 +93,8 @@ OpenCode adds the server name in front of each tool, so `crimson_doctor` is list
 | `crimson_generate_image` | **project_id**, **prompt**, filename, model, aspect | A generated still in `assets/` |
 | `crimson_generate_video` | **project_id**, **prompt**, filename, image_path, model, aspect, duration_ms | 3 to 15 seconds of AI video. `image_path` becomes its first frame |
 | `crimson_add_voiceover` | **project_id**, **text**, voice, style, start_ms, volume | A spoken line on the voice track |
-| `crimson_add_music` | **project_id**, **prompt**, genre, start_ms, volume | An instrumental on the music track |
+| `crimson_add_music` | **project_id**, **prompt**, genre, start_ms, volume | An instrumental from a description |
+| `crimson_instrument` | **action**, project_id, clip_id, instrument, notes, bpm, division, repeats, force, seed, start_ms or anchor, name, volume | List, preview, add or update editable notes, chords and drum loops offline |
 | `crimson_bloodsynth` | **action**, project_id, clip_id, preset, pitch, force, seed, start_ms or anchor, name, volume | List, preview, add or update built-in effects offline |
 | `crimson_add_sound` | **project_id**, prompt, feedback, seconds or path, track (`effect`, `music`, `voice`), name, start_ms, volume | A sound effect made from words, or a sound file copied into the project, on the timeline. One that is much too quiet is made louder |
 | `crimson_render_baku` | **project_id**, **shot_id**, preview | A Baku render and a reusable `.blend` |
@@ -160,7 +161,7 @@ For credits, use text layers in `crimson_motion` and only the names provided. Fo
 
 People name videos and clips the way they think of them. `project_id` takes the id, the name, the path of a `.crimson` file or `open` for the video that is open in the app. `clip_id` takes the id, the name or `selected`.
 
-`crimson_edit_clip` changes one shot (`shot-03`) or sound (`audio-02`). `set` holds only the fields that change, under the names `crimson_get_project` shows. A clip whose words, prompt or voice changed has to be made again: `crimson_make_clip`. For music and sound effects, set `feedback` (what should be different) or music `genre`, then `crimson_make_clip` reruns the clip from its prompt, genre and feedback. A new length, place or volume needs nothing.
+`crimson_edit_clip` changes one shot (`shot-03`) or sound (`audio-02`). `set` holds only the fields that change, under the names `crimson_get_project` shows. After changing words, a prompt or a voice, call `crimson_make_clip`. For prompted music and effects, set `feedback` or music `genre` before remaking the clip. For local music or effects, use `update` on `crimson_instrument` or `crimson_bloodsynth` respectively. Changing length, position or volume alone takes no new render.
 
 - A `prompt` always describes the whole clip, never only the change.
 - Another `kind` in `set` turns the clip into that, in the same place and with the same length: a photo into film, a title into a world. Its media goes, so send the new `prompt` or `headline` along.
@@ -188,10 +189,22 @@ Use Crimson tools to update projects. Do not write `project.json` directly while
 ### Voice, music and effects
 
 - Use only spoken words in the voice clip's `prompt` or the `text` argument of `crimson_add_voiceover`. Put delivery notes in `style`. Gemini through Zen skips delivery notes.
-- Give music tempo in BPM. For timed changes, start each cue on a new line with its time in the video in `m:ss.sss` format. Pictures pulse on the beat in a hype video, and from 120 BPM when no preset is picked.
+- For music from a description, give `crimson_add_music` a prompt with the tempo in BPM. For timed changes, start each cue on a new line with its time in the video in `m:ss.sss` format. Pictures pulse on the beat in a hype video, and from 120 BPM when no preset is picked.
 - For offline effects, call `crimson_bloodsynth` with `action: "list"`. Use `preview` with a preset for a WAV, or `add` with a project and preset. Set `anchor` to `shot-02@625` to follow the shot or use `start_ms` for a fixed time. Use `update` with project and clip IDs to change the preset, pitch or force (0–100, default 50), or seed (0–2147483647, default 0). Omitted controls carry forward.
 - For custom prompts through Codex, describe one effect per `crimson_add_sound` call. Use `start_ms` for its position and `seconds` for its length, from 1 to 30.
-- Music can take a `genre` (suggestions include Cinematic, Lo-fi, Synthwave, Jazz and Rock). For music or a prompted effect, write `feedback` for the next take and rerun it with `crimson_make_clip` or `crimson audio rerun`.
+- Prompted music can take a `genre` (suggestions include Cinematic, Lo-fi, Synthwave, Jazz and Rock). For a prompted track or effect, write `feedback` for the next take and rerun it with `crimson_make_clip` or `crimson audio rerun`.
+
+### Offline instruments and loops
+
+In Crimson 2.3, call `crimson_instrument` with one object per call. Use the actual project and clip IDs.
+
+1. List the instruments with `{"action":"list"}`. Preview bass with `{"action":"preview","instrument":"sub","notes":"D2 . A1 ~","repeats":4}`. MCP and CLI previews write a full WAV without changing the project. The editor auditions whole cycles up to 16 seconds.
+2. To save an editable part, change the action to `add` and supply `project_id`. Layer parts at the same `start_ms` (default 0) or `anchor` such as `shot-02@625`. For drums, try `{"action":"add","project_id":"film","instrument":"kit","notes":"kick+closed-hat . snare closed-hat","repeats":4,"volume":55}`. Only `add` uses position, `name` and `volume` (0–100, default 70).
+3. Edit a part in place with `{"action":"update","project_id":"film","clip_id":"audio-01","instrument":"pad","notes":"D4:min7 ~ ~ ~"}`. Omitted settings carry forward. Supply the whole phrase when replacing `notes`.
+
+Send `notes` as one string of 1–16 space-separated steps. Use C1–B6 with optional `#` or `b` and optional `:maj`, `:min`, `:5`, `:sus2`, `:sus4`, `:7`, `:maj7` or `:min7`. A dot rests. Each `~` extends the preceding pitched note or chord. For `kit`, combine distinct hits with `+` from `kick`, `snare`, `clap`, `tom`, `closed-hat`, `open-hat`, `ride` and `crash`.
+
+Keep the full clip within 60 seconds. Set `bpm` to 60–240 (default 120), `division` to 4, 8 or 16 (default 4, also 1 or 2 for a single step), and `repeats` to 1–8 total plays (default 1). Use `force` for playing intensity (0–100, default 50) and `seed` for repeatable variation (0–2147483647, default 0).
 
 ## Framing and delivery
 
@@ -250,6 +263,10 @@ crimson render <project_id> [--shot ID] [--preview] [--budget DOLLARS]
 crimson gemini image --prompt TEXT --out FILE [--model MODEL] [--aspect 16:9]
 crimson gemini video --prompt TEXT --out FILE [--image FILE] [--seconds 5] [--model MODEL] [--aspect 16:9]
 crimson audio voice <project_id> --text TEXT [--voice Kore] [--style "warm, unhurried"] [--at MS] [--volume 100]
+crimson audio instruments [--json]
+crimson audio preview --instrument sub --notes "D2 . A1 ~" --bpm 120 --repeats 4 --out bass.wav
+crimson audio music <project_id> --instrument pad --notes "D4:min7" --division 1 --repeats 4 [--at MS | --anchor shot-02@625] [--name NAME] [--volume 70]
+crimson audio rerun <project_id> <audio_id> [--instrument ID] [--notes STEPS] [--bpm N] [--division N] [--repeats N] [--force N] [--seed N]
 crimson audio music <project_id> --prompt TEXT [--genre NAME] [--at MS] [--volume 70]
 crimson audio effect <project_id> --prompt TEXT [--seconds 2] [--at MS] [--volume 100]
 crimson audio rerun <project_id> <audio_id> [--feedback TEXT] [--genre NAME]

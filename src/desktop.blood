@@ -9,7 +9,7 @@ pub const WIN_H: f32 = 900.0
 
 /// What the panel on the right shows.
 @derive(Eq, Copy)
-pub enum Panel { Clip, Style, Ideas, Words, Media, Sounds }
+pub enum Panel { Clip, Style, Ideas, Words, Media, Sounds, Music }
 
 /// What floats over the editor.
 @derive(Eq, Copy)
@@ -127,6 +127,7 @@ pub enum StudioMsg {
     Do(Act),
     Show(Panel),
     Synth(SynthAction),
+    Compose(MusicAction),
     Open(Sheet),
     /// The arrow keys in the menu: this line is next.
     Reach(u64),
@@ -248,6 +249,7 @@ pub struct Studio {
     /// Consecutive adds from Media at this frame continue after the selected import.
     pub sound_origin: Option<u64> = .None,
     pub synth: SynthPanel = SynthPanel {},
+    pub music: MusicEditor = MusicEditor {},
     pub wall_ms: u64 = 0,
     pub health: Option<HealthReport> = .None,
     /// Completed key edits take precedence over startup scans still in flight.
@@ -483,7 +485,7 @@ pub fn shot_cents(p: Project, s: Shot) -> u64 {
 }
 
 /// An effect is part of the ChatGPT plan.
-pub fn audio_cents(c: AudioClip) -> u64 { if is_draft_sound(c) { 0 } else if c.track == "voice" { 1 } else if c.track == "effect" { 0 } else { 10 } }
+pub fn audio_cents(c: AudioClip) -> u64 { if c.bloodsynth.is_some() || is_draft_sound(c) { 0 } else if c.track == "voice" { 1 } else if c.track == "effect" { 0 } else { 10 } }
 
 /// What making these clips and sounds costs. A picture that several of them wait for is paid for once.
 pub fn cents_for(p: Project, ids: [str]) -> u64 {
@@ -1978,9 +1980,10 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
             if a is .Delete | .DeleteGap | .Cut { for id in gone { if !on_timeline(s.p, id) { stop(mut s, mut pool, id) } } }
         },
         .Show(panel) => {
-            if panel is .Sounds {
+            if panel is .Sounds | .Music {
                 stop_audition(mut s)
                 s.synth.editing = ""
+                s.synth.choosing_group = false
             }
             s.aside = s.small() && !(s.aside && s.panel == panel)
             if panel is .Clip && s.sel.is_empty() && s.showing() is .Some(ix) { select(mut s, s.p.shots[ix].id.clone()) }
@@ -2003,6 +2006,7 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
         },
         .Reach(i) => { s.line = .Some(i) },
         .Synth(action) => if (try synth_action(mut s, action)) is .Err(e) { say(mut s, e.message, true) },
+        .Compose(action) => if (try compose_action(mut s, action)) is .Err(e) { say(mut s, e.message, true) },
         .Add(kind) => { add_clip(mut s, kind); s.aside = s.small() },
         .Film(action) => film_action(mut s, action),
         .Import => pick_media(mut s, mut pool, false),
@@ -2514,7 +2518,7 @@ priv fn add_over(mut s: Studio, paths: [str]) needs { std.sys.Env, std.sys.Fs, s
 
 /// Brings the player in line with the project: the edit, the playhead, the speed.
 priv fn sync_player(mut s: Studio) needs { Av } {
-    if s.synth.playing && (!shows(s, .Sounds) || s.home || !(s.sheet is .None) || s.speed != 0 || s.seek.is_some()) {
+    if s.synth.playing && (!(shows(s, .Sounds) || shows(s, .Music)) || s.home || !(s.sheet is .None) || s.speed != 0 || s.seek.is_some()) {
         stop_audition(mut s)
     }
     if s.host == 0 { return }
@@ -2833,6 +2837,7 @@ pub fn run_desktop_app(work_root: str, repo_root: str, document: str) -> u8 need
         r.sh.on_quit(.Quit)
         if s.fd != 0 { r.sh.fd(s.fd.to_i32(), .Wake) }
         if !s.jobs.is_empty() { r.sh.every("jobs", std.time.millis(150), .Tick) }
+        if shows(s, .Music) && s.synth.playing && s.music.listening { r.sh.every("music-step", std.time.millis(32), .Wake) }
         if !s.home { r.sh.every("disk", std.time.seconds(2), .CheckDisk) }
         if s.recorder.phase == "recording" { r.sh.every("second", std.time.seconds(1), .Record(.Second)) }
         if !s.app.is_empty() && !(std.os.target() is .MacOs) { r.sh.every("bell", std.time.seconds(2), .Listen) }
@@ -2955,7 +2960,7 @@ pub fn run_desktop_headless_render(work_root: str, repo_root: str, out_png: str,
     if panel == "about" { s.sheet = .About }
     if panel == "whats-new" || panel == "notes" { s.sheet = .ReleaseNotes }
     let film_panel = ["film", "film-camera", "film-effects", "film-set"].any(|which| which == panel)
-    if film_panel || ["media", "sounds", "sound-clip", "timelines", "editor", "style", "words", "clip", "ideas", "quality", "lens", "materials", "material-list", "textures", "scene", "convert", "plan", "ask", "shader", "budget", "rules", "motion", "output", "export", "canvas", "providers", "models", "compare", "workshop"].any(|which| which == panel) {
+    if film_panel || ["media", "sounds", "sound-clip", "music", "music-loop", "timelines", "editor", "style", "words", "clip", "ideas", "quality", "lens", "materials", "material-list", "textures", "scene", "convert", "plan", "ask", "shader", "budget", "rules", "motion", "output", "export", "canvas", "providers", "models", "compare", "workshop"].any(|which| which == panel) {
         let id = ""
         if !document.is_empty() {
             let .Ok(where) = try document_location(document) else { return 2u8 }
@@ -2982,6 +2987,19 @@ pub fn run_desktop_headless_render(work_root: str, repo_root: str, out_png: str,
             if panel == "words" { s.panel = .Words }
             if panel == "media" { s.panel = .Media }
             if panel == "sounds" { s.panel = .Sounds; s.aside = s.small() }
+            if panel == "music" || panel == "music-loop" {
+                s.panel = .Music
+                s.aside = s.small()
+                if panel == "music-loop" {
+                    music_example(mut s.music)
+                    for clip in s.p.audio_clips {
+                        if clip.bloodsynth is .Some(fx) && fx.music.is_some() && (try music_editor(fx)) is .Ok(opened) {
+                            s.music = move opened
+                            break
+                        }
+                    }
+                }
+            }
             if panel == "sound-clip" && s.p.audio_clips.find_index(|c| c.bloodsynth.is_some()) is .Some(ix) {
                 select(mut s, s.p.audio_clips[ix].id.clone())
                 s.aside = s.small()

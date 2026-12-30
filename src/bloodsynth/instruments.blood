@@ -1,0 +1,219 @@
+// Original Crimson instruments on Bloodsynth's 48 kHz stereo clock.
+namespace dxd_crimson.bloodsynth
+
+// Each partial is a damped sinusoid. The two-pole recurrence preserves
+// fractional periods without a per-frame sin() or a rounded wavetable.
+priv fn note_partial(mut g: Gesture, ratio: f64, amp: f64, decay_ms: f64 = 0.0,
+                     pan: f64 = 0.0, phase: f64 = 0.0) {
+    let hz = g.pitch * ratio
+    if hz >= 20800.0 { return }
+    let w = TAU * hz / 48000.0
+    let r = if decay_ms > 0.0 { std.f64.exp(-1.0 / (48.0 * decay_ms)) } else { 1.0 }
+    let n = if decay_ms > 0.0 { std.num.min(g.end, (480.0 * decay_ms).to_u64()) } else { g.end }
+    let a = 2.0 * r * std.f64.cos(w)
+    let b = r * r
+    let prev = amp * std.f64.sin(phase - w) / r
+    let x = amp * std.f64.sin(phase)
+    for i in 0..n {
+        gesture_put(mut g, i, x, pan)
+        let next = a * x - b * prev
+        prev = x
+        x = next
+    }
+}
+
+// A pair of slightly detuned ranks. The direct fundamental stays in the
+// middle so collapsing the ensemble to mono retains the played pitch.
+priv fn note_pair(mut g: Gesture, ratio: f64, amp: f64, detune: f64, phase: f64) {
+    note_partial(mut g, ratio * (1.0 - detune), amp, 0.0, -0.71, phase)
+    note_partial(mut g, ratio * (1.0 + detune), amp, 0.0, 0.71, -phase)
+}
+
+// A resonant state-variable low-pass closes over a band-limited saw.
+// Trapezoidal integration keeps the feedback stable at the top of the sweep.
+priv fn note_acid(mut g: Gesture, touch: f64) {
+    for j in 1..33 {
+        let h = j.to_f64()
+        note_partial(mut g, h, 0.76 / h)
+    }
+    let base = 0.011 + g.pitch * 0.000093
+    let sweep = 0.2 + 0.3 * touch
+    let decay = std.f64.exp(-1.0 / (3400.0 + 3200.0 * touch))
+    let damping = 0.42 - 0.19 * g.force
+    let s1 = 0.0
+    let s2 = 0.0
+    for i in 0..g.end {
+        let k = base + sweep
+        let v1 = (s1 + k * (g.pcm[2 * i].to_f64() - s2)) / (1.0 + k * (k + damping))
+        let v2 = s2 + k * v1
+        s1 = 2.0 * v1 - s1
+        s2 = 2.0 * v2 - s2
+        let out = (v2 / std.f64.sqrt(1.0 + 0.74 * v2 * v2)).to_f32()
+        g.pcm[2 * i] = out
+        g.pcm[2 * i + 1] = out
+        sweep *= decay
+    }
+}
+
+@derive(Copy)
+priv struct NoteGate { attack: f64, release: f64 }
+
+// Decay times and gate ramps are in milliseconds. Velocity changes the
+// excitation as well as the output level. Seed never moves the tuning.
+priv fn note_patch(mut g: Gesture, key: str) -> NoteGate {
+    let touch = (0.28 + 0.72 * g.force) * (1.0 + 0.1 * gesture_noise(g.seed, 0))
+    let phase = 0.45 * gesture_noise(g.seed, 1)
+    let drift = 1.0 + 0.15 * gesture_noise(g.seed, 2)
+    match key {
+        "sub" => {
+            note_partial(mut g, 1.0, 0.98)
+            note_partial(mut g, 2.0, 0.19 * touch, 0.0, 0.14, phase)
+            note_partial(mut g, 3.0, 0.12 * touch, 64.0, -0.21)
+            NoteGate { attack: 5.0, release: 48.0 }
+        },
+        "pluck-bass" => {
+            let pick = 0.22 + 0.045 * gesture_noise(g.seed, 3)
+            note_partial(mut g, 1.0, 1.0, 493.0)
+            for j in 2..14 {
+                let h = j.to_f64()
+                let amp = touch * 1.42 * std.f64.sin(0.5 * TAU * h * pick) / (h * std.f64.sqrt(h))
+                note_partial(mut g, h, amp, 580.0 / h, 0.19 * gesture_noise(g.seed, j))
+            }
+            grain23(mut g, 0, g.seed, 18.0, 0.26 * touch, 0.18, 0.62, 0.0)
+            NoteGate { attack: 1.8, release: 71.0 }
+        },
+        "reese" => {
+            note_partial(mut g, 1.0, 0.84)
+            for j in 1..13 {
+                let h = j.to_f64()
+                note_pair(mut g, h, (0.25 + 0.14 * touch) / h, 0.0105 * drift, h * (0.35 + phase))
+            }
+            NoteGate { attack: 12.0, release: 94.0 }
+        },
+        "acid" => {
+            note_acid(mut g, touch)
+            note_partial(mut g, 3.0, 0.16 * touch, 113.0, -0.27, phase)
+            note_partial(mut g, 5.0, 0.15 * touch, 71.0, 0.28)
+            NoteGate { attack: 1.6, release: 35.0 }
+        },
+        "electric" => {
+            note_partial(mut g, 1.0, 0.91, 1090.0)
+            note_partial(mut g, 1.003, 0.14, 940.0, 0.84, phase + 0.84)
+            note_partial(mut g, 0.997, 0.14, 940.0, -0.84, phase - 0.84)
+            note_partial(mut g, 2.0, 0.28, 680.0, -0.23, phase)
+            note_partial(mut g, 3.0, 0.30 * touch, 307.0, 0.23)
+            note_partial(mut g, 4.018, 0.32 * touch, 214.0, -0.36)
+            note_partial(mut g, 7.94, 0.29 * touch, 143.0, 0.35)
+            NoteGate { attack: 3.5, release: 165.0 }
+        },
+        "bell" => {
+            note_partial(mut g, 1.0, 0.77, 1420.0)
+            note_partial(mut g, 2.003, 0.24, 810.0, -0.53)
+            note_partial(mut g, 2.754, 0.36 * touch, 930.0, 0.48, phase)
+            note_partial(mut g, 4.068, 0.28 * touch, 470.0, -0.31)
+            note_partial(mut g, 5.416, 0.22 * touch, 260.0, 0.35)
+            note_partial(mut g, 7.133, 0.18 * touch, 91.0, -0.11)
+            NoteGate { attack: 2.6, release: 310.0 }
+        },
+        "organ" => {
+            note_partial(mut g, 1.0, 0.78)
+            note_partial(mut g, 2.0, 0.38, 0.0, 0.31, phase)
+            note_partial(mut g, 3.0, 0.43, 0.0, -0.26)
+            note_pair(mut g, 3.0, 0.10, 0.002 * drift, phase)
+            note_partial(mut g, 4.0, 0.15 * touch, 0.0, 0.21)
+            note_partial(mut g, 6.0, 0.13 * touch, 0.0, -0.13)
+            note_partial(mut g, 8.0, 0.20 * touch, 43.0)
+            NoteGate { attack: 7.0, release: 52.0 }
+        },
+        "mallet" => {
+            note_partial(mut g, 1.0, 1.08, 238.0)
+            note_partial(mut g, 3.99, 0.46 * touch, 68.0, -0.17)
+            note_partial(mut g, 9.71, 0.31 * touch, 37.0, 0.22, phase)
+            note_partial(mut g, 13.32, 0.17 * touch, 16.0, 0.10)
+            grain23(mut g, 0, g.seed, 19.0, 0.36 * touch, 0.06, 0.51, 0.0)
+            NoteGate { attack: 1.2, release: 102.0 }
+        },
+        "pad" => {
+            note_partial(mut g, 1.0, 0.73)
+            note_pair(mut g, 1.0, 0.18, 0.0032 * drift, phase)
+            note_pair(mut g, 2.0, 0.19, 0.0041 * drift, 1.1 + phase)
+            note_pair(mut g, 3.0, 0.13 * touch, 0.0023 * drift, -0.8)
+            note_pair(mut g, 5.0, 0.07 * touch, 0.0016 * drift, 1.5)
+            NoteGate { attack: 293.0, release: 470.0 }
+        },
+        "strings" => {
+            note_partial(mut g, 1.0, 0.81)
+            for j in 1..15 {
+                let h = j.to_f64()
+                let gain = if j == 1 { 0.13 } else { (0.33 + 0.32 * touch) / h }
+                let spread = 0.0045 + 0.0015 * gesture_noise(g.seed, j)
+                note_pair(mut g, h, gain, spread, 2.3 * gesture_noise(g.seed, j + 20))
+            }
+            grain23(mut g, 0, g.seed, 490.0, 0.066 * touch, 0.18, 0.54, 0.0)
+            NoteGate { attack: 89.0, release: 240.0 }
+        },
+        "lead" => {
+            // Soft reed with a little vibrato from opposite sidebands.
+            note_partial(mut g, 1.0, 0.88)
+            let offset = (5.4 + 0.45 * phase) / g.pitch
+            note_partial(mut g, 1.0 - offset, -0.105)
+            note_partial(mut g, 1.0 + offset, 0.105)
+            note_partial(mut g, 2.0, 0.33 * touch, 141.0, 0.0, phase)
+            note_partial(mut g, 3.0, -0.34, 0.0, -0.19)
+            note_partial(mut g, 5.0, 0.19 * touch, 0.0, 0.11)
+            note_pair(mut g, 3.0, 0.10, 0.005 * drift, 1.1 + phase)
+            note_pair(mut g, 7.0, 0.09 * touch, 0.004 * drift, phase)
+            NoteGate { attack: 14.0, release: 85.0 }
+        },
+        "pulse" => {
+            let width = 0.31 + 0.09 * gesture_noise(g.seed, 17)
+            for j in 1..27 {
+                let h = j.to_f64()
+                let level = if j == 1 { 1.0 } else { 0.6 + 0.38 * touch }
+                let pan = if j == 1 { 0.0 } else { 0.22 * gesture_noise(g.seed, j) }
+                note_partial(mut g, h, level * std.f64.sin(0.5 * TAU * width * h) / h, 0.0, pan, TAU * 0.25)
+            }
+            NoteGate { attack: 1.8, release: 28.0 }
+        },
+        _ => NoteGate { attack: 1.0, release: 1.0 },
+    }
+}
+
+/// Add one tuned instrument to a 48 kHz interleaved stereo mix. The gate,
+/// including its release, fits entirely inside the available frame range.
+pub fn play_note(mut pcm: Vec<f32>, instrument: str, at: u64, frames: u64,
+                 hz: f64, force: f64, seed: u64, pan: f64) {
+    if at >= pcm.len() / 2 || !hz.is_finite() || hz < 20.0 || hz > 4200.0 ||
+        !force.is_finite() || !pan.is_finite() { return }
+    let n = std.num.min(frames, pcm.len() / 2 - at)
+    if n < 3 { return }
+    let velocity = std.num.clamp(force, 0.0, 1.0)
+    let g = voice_gesture(Cue { sound: instrument.clone(), length: n, seed, force: velocity }, hz)
+    let gate = note_patch(mut g, instrument)
+    let attack = std.num.min(48.0 * gate.attack, 0.29 * n.to_f64())
+    let release = std.num.min(48.0 * gate.release, 0.2 * n.to_f64())
+    // Remove the windowed mean from this note alone, including short bass
+    // notes that contain only a fraction of a cycle. Preserve both edges.
+    let sum = [0.0f64; 2]
+    let peak = 0.0
+    let area = 0.0
+    for i in 0..n {
+        let edge = world_curve(i.to_f64() / attack) * world_curve((n - i - 1).to_f64() / release)
+        area += edge
+        for ch in 0..2 {
+            let x = edge * g.pcm[2 * i + ch].to_f64()
+            sum[ch] += x
+            peak = std.num.max(peak, x.abs())
+        }
+    }
+    let balance = std.num.clamp(pan, -1.0, 1.0)
+    let upper = peak + std.num.max(sum[0].abs(), sum[1].abs()) / area
+    let gain = velocity * 0.9 / std.num.max(1.8, upper)
+    let left = gain * std.f64.sqrt(1.0 - std.num.max(balance, 0.0))
+    let right = gain * std.f64.sqrt(1.0 + std.num.min(balance, 0.0))
+    for i in 0..n {
+        let edge = world_curve(i.to_f64() / attack) * world_curve((n - i - 1).to_f64() / release)
+        pcm[2 * (at + i)] += (left * edge * (g.pcm[2 * i].to_f64() - sum[0] / area)).to_f32()
+        pcm[2 * (at + i) + 1] += (right * edge * (g.pcm[2 * i + 1].to_f64() - sum[1] / area)).to_f32()
+    }
+}

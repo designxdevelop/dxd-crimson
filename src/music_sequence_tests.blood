@@ -1,0 +1,110 @@
+namespace dxd_crimson
+
+test "music names round-trip C1 through B6 and chord qualities keep their intervals" {
+    for i in 24..96 {
+        let (root, suffix) = music_pitch(music_note_name(i))?
+        assert root == i && suffix.is_empty()
+    }
+    assert music_pitch("Db3:min7")? == (49u64, "min7")
+    assert music_pitch("bb4")? == (70u64, "")
+    let suffixes = ["5", "maj", "min", "sus2", "sus4", "7", "maj7", "min7"]
+    let chords = [
+        [60u64, 67, 0, 0], [60, 64, 67, 0], [60, 63, 67, 0], [60, 62, 67, 0],
+        [60, 65, 67, 0], [60, 64, 67, 70], [60, 64, 67, 71], [60, 63, 67, 70],
+    ]
+    for i in 0..suffixes.len() {
+        let (notes, suffix) = music_chord("C4:${suffixes[i]}")?
+        assert notes == chords[i] && suffix == suffixes[i]
+    }
+    for token in ["", ".", "::", "C0", "C7", "C-1", "F##4", "C#b", "H4", "C4:", "C4::", "C4:m", "C4:7:5", "C4 E4", "😀"] {
+        assert (try music_pitch(token)).is_err()
+    }
+}
+
+test "music rejects orphan ties, mixed kits, empty scores and invalid controls before rendering" {
+    for text in [".", "~", "~ C3", "C3 . ~", "kick", "A3 ~ . ~", "C4 D4 E4 F4 G4 A4 B4 C4 C4 C4 C4 C4 C4 C4 C4 C4 C4"] {
+        let fx = SynthSettings { preset: "sub", music: .Some(MusicPart { steps: text.split(" ") }) }
+        assert (try music_ms(fx)).is_err()
+    }
+    for text in ["", "~", "C3", "kick+", "+snare", "kick++snare", "kick+kick", "clap+.", "ride+hat"] {
+        let fx = SynthSettings { preset: "kit", music: .Some(MusicPart { steps: [text.clone()] }) }
+        assert (try music_ms(fx)).is_err()
+    }
+    for part in [
+        MusicPart {}, MusicPart { steps: ["A3"], bpm: 59 }, MusicPart { steps: ["A3"], bpm: std.u64.MAX },
+        MusicPart { steps: ["A3"], repeats: 0 }, MusicPart { steps: ["A3"], repeats: 9 },
+        MusicPart { steps: ["A3"], division: 0 }, MusicPart { steps: ["A3", "."], division: 2 },
+        MusicPart { steps: ["A3", "."], division: 1 }, MusicPart { steps: ["A3"], division: std.u64.MAX },
+    ] {
+        assert (try music_ms(SynthSettings { preset: "sub", music: .Some(part.clone()) })).is_err()
+    }
+    let note = MusicPart { steps: ["A4"], division: 1 }
+    assert music_ms(SynthSettings { preset: "sub", music: .Some(note.clone()) })? == 2000
+    assert (try music_ms(SynthSettings { preset: "sub", pitch: 51, music: .Some(note.clone()) })).is_err()
+    assert (try music_ms(SynthSettings { preset: "sub", force: 101, music: .Some(note.clone()) })).is_err()
+    assert (try music_ms(SynthSettings { preset: "sub", seed: std.u64.MAX, music: .Some(note.clone()) })).is_err()
+    assert (try music_ms(SynthSettings { preset: "kick", music: .Some(note.clone()) })).is_err()
+}
+
+test "music rounds absolute beat positions, previews complete cycles and bounds full duration" {
+    let steps = Vec.filled<str>(16, ".")
+    steps[0] = "A3"
+    let part = MusicPart { steps: steps.clone(), bpm: 137, division: 8, repeats: 8 }
+    let fx = SynthSettings { preset: "sub", music: .Some(part) }
+    let score = music_score(fx, false)?
+    assert music_ms(fx)? == 28029 && music_frame(score, 127) == 1334891
+    assert music_frame(score, 128) == 28029 * 48
+    let preview = music_buffer(fx, true)?
+    assert preview.frames() == 14015 * 48 && preview.all_finite()
+    let long = MusicPart { steps: steps.clone(), bpm: 60, repeats: 4 }
+    assert (try music_ms(SynthSettings { preset: "sub", music: .Some(long) })).is_err()
+    let exact = MusicPart { steps: steps.slice(0, 15), bpm: 60, repeats: 4 }
+    assert music_ms(SynthSettings { preset: "sub", music: .Some(exact) })? == 60000
+}
+
+test "music ties hold a chord, rests are silent and repeats have stable tuning and headroom" {
+    let part = MusicPart { steps: ["C4:min7", "~", "~", "."], repeats: 2, division: 16 }
+    let fx = SynthSettings { preset: "electric", music: .Some(part) }
+    let score = music_score(fx, false)?
+    assert score.steps[0].hold == 3 && score.steps[1].notes[0] == 0
+    let buf = music_buffer(fx, false)?
+    assert buf.frames() == 48000 && buf.sample_rate == 48000 && buf.all_finite()
+    let peak = 0.0f32
+    for i in 0..48000 {
+        assert buf.samples[i] == buf.samples[i + 48000]
+        if i >= 36000 { assert buf.samples[i] == 0.0 }
+        peak = std.f32.max(peak, buf.samples[i].abs())
+    }
+    assert (peak - audio.db_to_lin(-5.0f32)).abs() < 0.00001f32
+}
+
+test "music kit carries tails through rests and across plays, then fades to zero" {
+    let part = MusicPart { steps: [".", "kick+ride"], repeats: 2, division: 16, bpm: 240 }
+    let fx = SynthSettings { preset: "kit", music: .Some(part), seed: SYNTH_MAX_SEED, force: 100 }
+    let buf = music_buffer(fx, false)?
+    assert buf.frames() == 12000 && buf.all_finite()
+    let tail = 0.0f32
+    for i in 0..6000 {
+        assert buf.samples[i] == 0.0
+        tail += buf.samples[12000 + i].abs()
+    }
+    assert tail > 0.1f32
+    for sample in buf.samples { assert sample.abs() < 0.8f32 }
+    assert buf.samples[23998] == 0.0 && buf.samples[23999] == 0.0
+}
+
+test "music variation and force preserve the clock and short previews match final audio" {
+    let part = MusicPart { steps: ["A4"], bpm: 240, division: 16 }
+    let fx = SynthSettings { preset: "sub", music: .Some(part) }
+    let preview = music_buffer(fx, true)?
+    let final = music_buffer(fx, false)?
+    assert preview.frames() == 63 * 48 && preview.samples == final.samples
+    fx.seed = 1
+    let changed = music_buffer(fx, false)?
+    assert changed.frames() == preview.frames() && changed.samples != preview.samples
+    fx.force = 0
+    let quiet = music_buffer(fx, false)?
+    let peak = 0.0f32
+    for x in quiet.samples { peak = std.f32.max(peak, x.abs()) }
+    assert (peak - audio.db_to_lin(-17.0f32)).abs() < 0.00001f32
+}

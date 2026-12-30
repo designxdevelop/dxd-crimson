@@ -1,6 +1,6 @@
 """Run python3 tests/test_bloodsynth.py with bin/crimson or CRIMSON_BIN.
 
-Exercise local Foley through the CLI and MCP without providers, helpers or playback.
+Exercise local effects through the CLI and MCP without providers, helpers or playback.
 """
 import json
 import os
@@ -13,6 +13,20 @@ from test_story_length import environment, manifest
 from test_studio import ROOT, run
 
 CLI = Path(os.environ.get("CRIMSON_BIN", ROOT / "bin" / ("crimson" + EXE))).resolve()
+
+# Preset IDs are saved in project files and in recipes outside Crimson.
+ORIGINAL = """can-land wood rubber glass button-down button-up relay bolt-stop
+              coin-feed coin-tumble ding can-tab carbonation can-roll motor hum""".split()
+ADDITIONS = {
+    "Cuts": "whoosh whip-pan tape-stop glitch",
+    "Builds": "riser reverse-hit bass-drop boom",
+    "UI": "pop toggle select dismiss",
+    "Alerts": "notify confirm error power-up",
+    "Foley": "footstep page-turn shutter zipper",
+    "Nature": "rain wind campfire surf",
+    "Drums": "kick snare clap tom",
+    "Cymbals": "closed-hat open-hat ride crash",
+}
 
 
 def samples(path, ms):
@@ -51,11 +65,24 @@ def exercise(home):
     # Audition without a project. A preview and a saved take must sound identical.
     presets = json.loads(cli("audio", "presets", "--json"))
     durations = {item["id"]: item["duration_ms"] for item in presets}
-    assert len(durations) == len(presets) >= 16
-    assert {"wood", "glass", "rubber", "can-tab", "can-land"} <= durations.keys()
+    assert len(durations) == len(presets) and set(ORIGINAL) <= durations.keys()
+    groups = {item["id"]: item["group"] for item in presets}
+    for group, names in ADDITIONS.items():
+        assert all(groups[name] == group for name in names.split()), group
     assert all(item["name"] and item["group"] and item["duration_ms"] > 0 for item in presets)
     assert "crimson_bloodsynth" in {tool["name"] for tool in rpc("tools/list")["tools"]}
     assert call("list") == presets
+    # Audition one sound from each new group on both surfaces, including
+    # one of the 8-second stereo backgrounds and the shortest transients.
+    for group, names in ADDITIONS.items():
+        key = names.split()[-1]
+        path = home / f"{key}.wav"
+        cli("audio", "preview", "--preset", key, "--seed", "7", "--out", path)
+        pcm = samples(path, durations[key])
+        take = call("preview", preset=key, seed=7)
+        assert samples(take["path"], durations[key]) == pcm, group
+        other = call("preview", preset=key, seed=8)
+        assert samples(other["path"], durations[key]) != pcm, group
     options = dict(preset="wood", pitch=63, force=84, seed=123)
     flags = ("--preset", "wood", "--pitch", "63", "--force", "84", "--seed", "123")
     out = home / "Wood hit.wav"
@@ -107,6 +134,10 @@ def exercise(home):
     assert (changed["id"], changed["name"], changed["volume"], changed["start_ms"]) == (bounce["id"], "Bounce", 46, 250)
     assert changed["bloodsynth"] == dict(preset="glass", pitch=75, force=50, seed=0)
     assert samples(changed["path"], changed["duration_ms"]) != rubber
+    call("update", project_id="reel", clip_id=bounce["id"], preset="page-turn", seed=11)
+    _, page = clips()
+    assert page["bloodsynth"] == dict(preset="page-turn", pitch=75, force=50, seed=11)
+    paper = samples(page["path"], durations["page-turn"])
     assert json.loads(cli("verify", "reel", "--media"))["ok"]
 
     # Close and move the document, leaving no access to the original takes.
@@ -114,7 +145,7 @@ def exercise(home):
     cli("copy", "reel", "--document", document)
     moved = document.rename(home / "Moved project.crimson")
     project.parent.rename(home / "Original")
-    copied, _ = clips(moved)
+    copied, copied_page = clips(moved)
     assert moved in Path(copied["path"]).resolve().parents
     assert samples(copied["path"], copied["duration_ms"]) == wood
     # The saved recipe alone can recover a missing WAV inside the new copy.
@@ -124,6 +155,12 @@ def exercise(home):
     assert (rerun["id"], rerun["start_ms"], rerun["bloodsynth"]) == (hit["id"], 1875, options)
     assert moved in Path(rerun["path"]).resolve().parents
     assert samples(rerun["path"], rerun["duration_ms"]) == wood
+    assert moved in Path(copied_page["path"]).resolve().parents
+    Path(copied_page["path"]).unlink()
+    cli("audio", "rerun", moved, page["id"])
+    _, restored = clips(moved)
+    assert (restored["bloodsynth"], restored["start_ms"], restored["volume"]) == (page["bloodsynth"], 250, 46)
+    assert samples(restored["path"], restored["duration_ms"]) == paper
     cli("audio", "rerun", moved, hit["id"], "--pitch", "20")
     pitched, _ = clips(moved)
     assert pitched["bloodsynth"] == dict(options, pitch=20)

@@ -11,6 +11,7 @@ tests = {"color": ["python3", "tests/test_color.py"], "studio": ["python3", "tes
   "apple_director": ["python3", "-m", "unittest", "discover", "-s", "tests", "-p", "test_*director*.py"],
   "local_sound": ["python3", "tests/test_local_sound.py"],
   "bloodsynth": ["python3", "tests/test_bloodsynth.py"],
+  "bloodsynth-music": ["python3", "tests/test_bloodsynth_music.py"],
   "audition": ["python3", "tests/test_audition.py"],
   "local_story": ["python3", "tests/test_local_story.py"],
   "direction": ["python3", "tests/test_direction.py"],

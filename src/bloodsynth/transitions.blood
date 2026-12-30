@@ -1,0 +1,165 @@
+// Original Crimson transitions for the Bloodsynth cue renderer.
+namespace dxd_crimson.bloodsynth
+
+// A swept band of air with a changing stereo position. The narrowest pass
+// has the most treble, followed by a lower wake as the source moves away.
+priv fn air_pass(mut g: Gesture, whip: bool, rising: bool) {
+    let centre = 0.43 + 0.06 * gesture_noise(g.seed, 35)
+    let speed = (if whip { 10.8 } else { 5.1 }) * (0.75 + 0.36 * g.force)
+    let width = (if whip { 0.94 } else { 0.61 }) * (0.85 + 0.15 * gesture_noise(g.seed, 14))
+    let rate = TAU * g.pitch / 48000.0
+    let low = 0.0
+    let a = 0.0
+    let b = 0.0
+    let side = 0.0
+    let phase = 0.0
+    for i in 0..g.end {
+        let u = i.to_f64() / g.end.to_f64()
+        let x = (u - centre) * speed
+        let distance = std.f64.sqrt(1.0 + x * x)
+        let travel = x / distance
+        let near = if rising { u * u } else { 1.0 / (distance * distance) }
+        let brightness = if whip { 0.54 } else if rising { 0.34 } else { 0.22 }
+        let cut = std.num.min(0.92, g.pitch * (0.025 + brightness * near * (0.55 + 0.63 * g.force)))
+        let white = gesture_noise(g.seed, i)
+        a += cut * (white - a)
+        b += cut * (a - b)
+        low += (0.002 + 0.06 * cut) * (b - low)
+        side += cut * (gesture_noise(g.seed ^ 593, i) - side)
+        let pan = if rising { 0.0 } else { width * travel }
+        let envelope = near * world_curve(u * 9.0) * world_curve((1.0 - u) * (if rising { 48.0 } else { 7.0 }))
+        let f = if rising { 82.0 * std.f64.pow(2.0, 3.86 * u) }
+                else { (if whip { 365.0 } else { 148.0 }) * (1.0 - 0.53 * travel) }
+        phase += f * rate
+        let core = if rising {
+            0.23 * std.f64.sin(phase) + 0.12 * std.f64.sin(1.013 * phase) + 0.06 * std.f64.sin(2.01 * phase)
+        } else { (if whip { 0.14 } else { 0.077 }) * std.f64.sin(phase) }
+        let air = (b - low + core) * envelope
+        let spread = side * 0.26 * envelope
+        g.pcm[2 * i] = ((air + spread) * (1.0 - pan)).to_f32()
+        g.pcm[2 * i + 1] = ((air - spread) * (1.0 + pan)).to_f32()
+    }
+    if whip {
+        let at = (centre * g.end.to_f64()).to_u64()
+        grain23(mut g, at, g.seed ^ 77, 57.0, 1.55 * g.force, 0.11, 0.88, 0.05)
+        mode23(mut g, at, 181.0 * g.pitch, 102.0, 0.42, 0.0)
+    }
+}
+
+// Braking slows both the pitched whirr and the noise on the spool.
+priv fn tape_brake(mut g: Gesture) {
+    let phase = 0.0
+    let dust = 0.0
+    let wobble = 0.19 * gesture_noise(g.seed, 9)
+    for i in 0..g.end {
+        let u = i.to_f64() / g.end.to_f64()
+        let speed = 1.0 - world_curve(u * (1.05 + 0.22 * g.force))
+        let flutter = 1.0 + 0.012 * std.f64.sin(39.0 * u + wobble) + 0.004 * std.f64.sin(121.0 * u)
+        phase += TAU * 252.0 * g.pitch * speed * flutter / 48000.0
+        dust += 0.55 * speed * (gesture_noise(g.seed, i) - dust)
+        let body = std.f64.sin(phase) + 0.47 * std.f64.sin(1.503 * phase) + 0.3 * std.f64.sin(3.0 * phase)
+        let gain = world_curve(u * 38.0) * world_curve(speed * 4.8)
+        gesture_put(mut g, i, (body + dust * (0.22 + g.force)) * gain, 0.0)
+    }
+    let at = g.end * 87 / 100
+    grain23(mut g, at, g.seed, 74.0, 0.74, 0.02, 0.31, 0.11)
+    mode23(mut g, at, 107.0 * g.pitch, 81.0, 0.33, 0.0)
+}
+
+// Freeze and repeat a short burst of noise. Each stutter uses a different
+// repeat period and an independent amplitude envelope, with gaps between.
+priv fn data_skip(mut g: Gesture) {
+    let at = 0u64
+    let spans = [33u64, 24, 54, 18, 19, 87, 36, 23, 76]
+    for k in 0..spans.len() {
+        let span = spans[k]
+        let seed = std.rand.splitmix_word(g.seed, k)
+        let period = ((36.0 + 259.0 * unit23(seed, 1)) / g.pitch).to_u64()
+        let n = (span.to_f64() * 48.0 * (0.5 + 0.45 * g.force)).to_u64()
+        let pan = 0.6 * gesture_noise(seed, 2)
+        // Short repeated noise fragments can have a large DC offset.
+        let bias = 0.0
+        for j in 0..period { bias += gesture_noise(seed, j / (3 + k)) }
+        bias /= period.to_f64()
+        let tone = 0.0
+        for j in 0..n {
+            if at + j >= g.end { return }
+            let step = (j % period) / (3 + k)
+            tone += 0.46 * (gesture_noise(seed, step) - bias - tone)
+            let env = world_curve(j.to_f64() / 48.0) * world_curve((n - j).to_f64() / 162.0)
+            gesture_put(mut g, at + j, tone * env, pan)
+        }
+        at += span * 48
+    }
+}
+
+// Ring a metal body with scattered grit, then read both channels backwards.
+priv fn reverse_hit(mut g: Gesture) {
+    for i in 0..16 {
+        let seed = std.rand.splitmix_word(g.seed, i)
+        let freq = g.pitch * (480.0 + 6200.0 * unit23(seed, 35))
+        let pan = gesture_noise(seed, 41) * 0.69
+        let at = (std.num.min(g.end.to_f64() * 0.25, 1180.0) * unit23(seed, 12)).to_u64()
+        mode23(mut g, at, freq, 590.0 + 470.0 * unit23(seed, 4), 0.052, pan)
+        grain23(mut g, at, seed, 541.0, 0.23 + g.force * 0.3, 0.13, 0.61, pan)
+    }
+    for i in 0..g.end / 2 {
+        for ch in 0..2 {
+            let j = 2 * (g.end - i - 1) + ch
+            let saved = g.pcm[j]
+            g.pcm[j] = g.pcm[2 * i + ch]
+            g.pcm[2 * i + ch] = saved
+        }
+    }
+}
+
+// Two rates of decay distinguish the sharp pressure front from the sub tail.
+// Keep the low frequencies centred and spread only the reflected energy.
+priv fn low_impact(mut g: Gesture, boom: bool) {
+    let pitch = std.f64.sqrt(g.pitch)
+    let sub = if boom { 44.0 } else { 36.0 }
+    let phase = 0.0
+    let low = 0.0
+    let mid = 0.0
+    let pan = 0.27 * gesture_noise(g.seed, 56)
+    let fall = if boom { 17.0 } else { 3.7 }
+    for i in 0..g.end {
+        let t = i.to_f64() / 48000.0
+        let bend = (0.35 + g.force) * std.f64.exp(-fall * t)
+        phase += TAU * pitch * (sub + 99.0 * bend + 110.0 * std.f64.exp(-140.0 * t)) / 48000.0
+        let grit = gesture_noise(g.seed, i)
+        mid += (0.017 + 0.147 * bend) * (grit - mid)
+        low += 0.003 * (mid - low)
+        let bass = std.f64.sin(phase) + 0.38 * std.f64.sin(phase * 2.0) + 0.17 * std.f64.sin(phase * 3.0)
+        let attack = world_curve(300.0 * t)
+        let tone = attack * std.f64.exp(-(if boom { 4.6 } else { 3.7 }) * t)
+        gesture_put(mut g, i, bass * tone, 0.0)
+        let rumble = if boom { 2.35 * std.f64.exp(-2.63 * t) } else { bend }
+        gesture_put(mut g, i, (mid - low) * rumble, pan)
+    }
+    if boom {
+        grain23(mut g, 0, g.seed, 146.0, 1.2, 0.069, 0.53, 0.0)
+        for echo in 1..13 {
+            let seed = std.rand.splitmix_word(g.seed, echo)
+            let at = echo * 3300 + (1480.0 * unit23(seed, 8)).to_u64()
+            let side = gesture_noise(seed, 45) * 0.82
+            let level = 0.69 / std.f64.sqrt(echo.to_f64())
+            grain23(mut g, at, seed, 810.0, level, 0.009, 0.088, side)
+            mode23(mut g, at, pitch * (62.0 + 43.0 * unit23(seed, 14)), 1380.0, level * 0.31, side)
+        }
+    }
+}
+
+priv fn transition_voice(c: Cue) -> audio.Buffer {
+    let pitch = std.f64.pow(2.0, 1.8 * (c.pitch - 0.5) + 0.036 * gesture_noise(c.seed, 49))
+    let g = voice_gesture(c, pitch)
+    match c.sound {
+        "whoosh" | "whip-pan" | "riser" => air_pass(mut g, c.sound == "whip-pan", c.sound == "riser"),
+        "tape-stop" => tape_brake(mut g),
+        "glitch" => data_skip(mut g),
+        "reverse-hit" => reverse_hit(mut g),
+        _ => low_impact(mut g, c.sound == "boom"),
+    }
+    position(mut g.pcm[0..2 * c.length], c.pan, 1.0)
+    audio.Buffer { sample_rate: 48000, samples: move g.pcm }
+}

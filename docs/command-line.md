@@ -80,7 +80,9 @@ crimson words interview --edit 4-6="the new wording" --relisten
 
 ## Offline sound effects
 
-Bloodsynth runs inside Crimson on Mac, Windows and Linux. List the 16 presets or write a preview without opening a project. Choose a new filename for each preview. These commands work offline without a provider account.
+Bloodsynth runs inside Crimson on Mac, Windows and Linux. List the available presets or write a preview without opening a project. Choose a new filename for each preview. These commands work offline without a provider account.
+
+Crimson 2.3 adds 32 [transitions, UI sounds, Foley, ambience and percussion](editing.md#sound-effects) to the 16 presets in 2.2.1. For example, run `crimson audio preview --preset rain --seed 4 --out rain.wav` for an eight-second background. Use the IDs from `audio presets --json` when scripting across versions.
 
 ```sh
 crimson audio presets --json
@@ -96,9 +98,34 @@ Pitch and force run from 0 to 100. Both default to 50. The variation seed runs f
 
 In MCP, call `crimson_bloodsynth` with `action` set to `list`, `preview`, `add` or `update`. Preview returns a local WAV path in the workspace. Add takes a `project_id`, `preset` and optional `anchor` or `start_ms`. Update takes a `project_id`, `clip_id` and the controls to change.
 
+## Offline instruments and loops
+
+Crimson 2.3 adds 12 pitched instruments and a drum kit to Bloodsynth. List them and preview a bass part without a project. Choose a new WAV filename. The three `audio music` commands layer eight seconds of bass, chords and drums at the start of `film`.
+
+```sh
+crimson audio instruments --json
+crimson audio preview --instrument sub --notes "D2 . A1 ~" --bpm 120 --repeats 4 --out bass.wav
+crimson audio music film --instrument sub --notes "D2 . A1 ~" --bpm 120 --repeats 4 --at 0 --volume 65
+crimson audio music film --instrument pad --notes "D4:min7" --division 1 --repeats 4 --at 0 --volume 40
+crimson audio music film --instrument kit --notes "kick+closed-hat closed-hat snare+closed-hat open-hat" --repeats 4 --at 0 --volume 55
+crimson show film --json
+crimson audio rerun film audio-01 --instrument pluck-bass --force 65 --seed 7
+```
+
+Use the bass clip ID from `show` in place of `audio-01`. Rerun changes only the settings you supply. The clip keeps its position, mix and compatible trims. To replace the whole phrase, supply a new `--notes` string.
+
+- **Notes.** Quote 1–16 space-separated steps. Use C1–B6, including common sharps and flats (`F#3`, `Bb4`). Add `:maj`, `:min`, `:5`, `:sus2`, `:sus4`, `:7`, `:maj7` or `:min7` for a chord. A dot (`.`) rests for one step. Each `~` holds the preceding note or chord for one more step.
+- **Drums.** With `kit`, choose `kick`, `snare`, `clap`, `tom`, `closed-hat`, `open-hat`, `ride` or `crash`. Join simultaneous hits with `+`. Use `.` for a rest. Drum tails ring across steps without ties.
+- **Timing.** `--bpm` takes 60–240 (default 120). `--division` sets the step length to a quarter (4, default), eighth (8) or sixteenth (16) note. A single step also accepts a whole (1) or half (2) note. `--repeats` counts total plays, 1–8 (default 1). The full clip can last up to 60 seconds.
+- **Mix.** `--force` controls playing intensity (0–100, default 50). `--seed` selects a repeatable variation (0–2147483647, default 0). When adding a part, use `--name` to label it and `--volume` for its mix level (0–100, default 70). Music gets quieter under speech. Set `--at` in milliseconds (default 0) or use `--anchor shot-02@625` to follow a shot.
+
+CLI and MCP previews write the full WAV without changing the project. The editor plays as many complete cycles as fit in 16 seconds. Adding a clip saves the full part and its editable settings.
+
+In MCP, call `crimson_instrument` with `{"action":"list"}` or `{"action":"preview","instrument":"electric","notes":"D4:min7"}`. Preview returns the workspace WAV path. Use `add` with `project_id`, `instrument` and `notes` to save a music clip. Only `add` accepts `name`, `volume` and either `start_ms` or `anchor`. Use `update` with `project_id`, `clip_id` and the settings to change.
+
 ## Music and described effects
 
-Use `crimson audio effect film --prompt "A door closing in a stone hall"` for an effect made through ChatGPT. Use `crimson audio rerun` with feedback to revise a prompted sound. Music also accepts a genre. In MCP, use `crimson_edit_clip` followed by `crimson_make_clip`.
+For music from a description, use `crimson audio music` with `--prompt` and an optional genre. Use `crimson audio effect film --prompt "A door closing in a stone hall"` for an effect made through ChatGPT. Use `crimson audio rerun` with feedback to revise a prompted sound. In MCP, start with `crimson_add_music` or `crimson_add_sound`. Revise the prompt with `crimson_edit_clip` followed by `crimson_make_clip`.
 
 ```sh
 crimson audio music film --prompt "Warm strings and soft drums" --genre Cinematic
@@ -201,7 +228,7 @@ crimson audio take film audio-02 1
 
 ## Edit the timeline from the command line
 
-Timeline edits use the same typed operations as the desktop editor and MCP. Anchored cues follow cuts, manual sound moves detach, captions and overlays are cut with `cut`, and music keeps its own start clock.
+Timeline edits use the same typed operations as the desktop editor and MCP. Anchored cues follow cuts, manual sound moves detach, captions and overlays are cut with `cut`, and unanchored music keeps its own start clock.
 
 ```sh
 crimson edit trim film shot-02 --duration-ms 2500

@@ -1,0 +1,220 @@
+namespace dxd_crimson
+
+/// Short, editable phrases. A step is one note value (4 = quarter, 8 =
+/// eighth, 16 = sixteenth). The repeat count includes the first play.
+@derive(std.Json, std.Eq)
+pub struct MusicPart {
+    pub bpm: u64 = 120,
+    pub division: u64 = 4,
+    pub repeats: u64 = 1,
+    pub steps: Vec<str> = [],
+}
+
+priv const MUSIC_DRUMS: [str; 8] = ["kick", "snare", "clap", "tom", "closed-hat", "open-hat", "ride", "crash"]
+
+priv fn music_note_name(midi: u64) -> str {
+    let name = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"][midi % 12]
+    "$name${(midi / 12).to_i64() - 1}"
+}
+
+priv fn music_pitch(token: str) -> (u64, str) fails { CrimsonError } {
+    let (notes, suffix) = music_chord(token)?
+    (notes[0], move suffix)
+}
+
+priv fn invalid_music_note() -> CrimsonError {
+    crimson_err("bad_music", "Use C1 through B6, optionally with # or b and a chord, like F#3:min or Bb4:maj7.")
+}
+
+priv fn music_chord(token: str) -> ([u64; 4], str) fails { CrimsonError } {
+    if token.len() < 2 || token.len() > 8 { fail invalid_music_note() }
+    let mark = token.byte(1)
+    let n = if mark == '#' || mark == 'b' { 3u64 } else { 2u64 }
+    if token.len() < n { fail invalid_music_note() }
+    let octave = token.byte(n - 1)
+    if octave < '1' || octave > '6' { fail invalid_music_note() }
+    let semitone = match token.byte(0) {
+        'C' | 'c' => 0u64, 'D' | 'd' => 2, 'E' | 'e' => 4, 'F' | 'f' => 5,
+        'G' | 'g' => 7, 'A' | 'a' => 9, 'B' | 'b' => 11, _ => fail invalid_music_note()
+    }
+    if n == 3 {
+        if mark == '#' && semitone != 4 && semitone != 11 { semitone += 1 }
+        else if mark == 'b' && semitone != 0 && semitone != 5 { semitone -= 1 }
+        else { fail invalid_music_note() }
+    }
+    let root = 12 * (1 + (octave - '0').to_u64()) + semitone
+    let suffix = if token.len() == n { "" }
+        else if token.byte(n) == ':' && token.len() > n + 1 { token[n + 1..token.len()].clone() }
+        else { fail invalid_music_note() }
+    // Zero marks unused chord voices. The octave limit applies to the root.
+    let notes = match suffix {
+        "" => [root, 0, 0, 0]
+        "5" => [root, root + 7, 0, 0]
+        "maj" => [root, root + 4, root + 7, 0]
+        "min" => [root, root + 3, root + 7, 0]
+        "sus2" => [root, root + 2, root + 7, 0]
+        "sus4" => [root, root + 5, root + 7, 0]
+        "7" => [root, root + 4, root + 7, root + 10]
+        "maj7" => [root, root + 4, root + 7, root + 11]
+        "min7" => [root, root + 3, root + 7, root + 10]
+        _ => fail crimson_err("bad_music", "Choose maj, min, 5, sus2, sus4, 7, maj7 or min7 after the colon.")
+    }
+    (notes, move suffix)
+}
+
+priv fn music_drum_mask(token: str) -> u64 fails { CrimsonError } {
+    let bad = crimson_err("bad_music", "Use a drum name, a + combination like kick+closed-hat, or . for a rest.")
+    if token.is_empty() || token.len() > 50 { fail bad }
+    let mask = 0u64
+    for name in token.split("+") {
+        let bit = 0u64
+        for j in 0..MUSIC_DRUMS.len() {
+            if name == MUSIC_DRUMS[j] { bit = 1u64 << j }
+        }
+        if bit == 0 { fail bad }
+        if mask & bit != 0 { fail crimson_err("bad_music", "Use each drum only once per step.") }
+        mask |= bit
+    }
+    mask
+}
+
+@derive(Copy)
+priv struct MusicStep {
+    notes: [u64; 4] = [0; 4],
+    hold: u64 = 1,
+    drums: u64 = 0,
+}
+
+priv struct MusicScore {
+    steps: [MusicStep; 16] = [MusicStep {}; 16],
+    count: u64,
+    plays: u64,
+    rate: u64,
+    drums: u64 = 0,
+}
+
+// Compile one cycle and bound all arithmetic before allocating audio.
+priv fn music_score(fx: SynthSettings, preview: bool) -> MusicScore fails { CrimsonError } {
+    let .Some(part) = fx.music else { fail crimson_err("bad_music", "Provide a music part.") }
+    if !instrument_valid(fx.preset) { fail crimson_err("bad_music", "Choose a music instrument or kit.") }
+    if fx.pitch != 50 || fx.force > 100 || fx.seed > SYNTH_MAX_SEED {
+        fail crimson_err("bad_music", "Notes set pitch. Keep pitch at 50, force at 0 to 100 and seed at 0 to $SYNTH_MAX_SEED.")
+    }
+    let count = part.steps.len()
+    if count == 0 || count > 16 { fail crimson_err("bad_music", "Use 1 to 16 music steps.") }
+    if part.bpm < 60 || part.bpm > 240 || part.repeats < 1 || part.repeats > 8 {
+        fail crimson_err("bad_music", "Use 60 to 240 BPM and 1 to 8 plays.")
+    }
+    let div = part.division
+    if div != 4 && div != 8 && div != 16 && !(count == 1 && (div == 1 || div == 2)) {
+        fail crimson_err("bad_music", "Use division 4, 8 or 16. A single step also allows 1 or 2.")
+    }
+    let rate = part.bpm * div
+    if count * part.repeats * 240000 > 60000 * rate { fail crimson_err("bad_music", "Keep the music clip within 60 seconds.") }
+    let plays = if preview { std.num.min(part.repeats, 16000 * rate / (240000 * count)) } else { part.repeats }
+    let score = MusicScore { count, plays, rate }
+    let onset = 0u64
+    let audible = false
+    for i in 0..count {
+        let token = part.steps[i]
+        if token == "." { continue }
+        if fx.preset == "kit" {
+            let mask = music_drum_mask(token)?
+            score.steps[i].drums = mask
+            score.drums |= mask
+        } else if token == "~" {
+            if i == 0 || part.steps[i - 1] == "." { fail crimson_err("bad_music", "A tie must follow a note, chord or another tie.") }
+            score.steps[onset].hold += 1
+        } else {
+            let (notes, _) = music_chord(token)?
+            score.steps[i].notes = notes
+            onset = i
+        }
+        audible = true
+    }
+    if !audible { fail crimson_err("bad_music", "Include at least one note, chord or drum hit.") }
+    score
+}
+
+// Each step lasts 240000 / (BPM * division) milliseconds. Round absolute
+// positions independently, with only the clip boundary on the project ms grid.
+priv fn score_ms(score: MusicScore) -> u64 {
+    (240000 * score.count * score.plays + score.rate / 2) / score.rate
+}
+
+priv fn music_ms(fx: SynthSettings) -> u64 fails { CrimsonError } {
+    score_ms(music_score(fx, false)?)
+}
+
+priv fn music_frame(score: MusicScore, step: u64) -> u64 {
+    if step == score.count * score.plays { return 48 * score_ms(score) }
+    (step * 240000 * 48 + score.rate / 2) / score.rate
+}
+
+priv fn music_kit(mut pcm: Vec<f32>, fx: SynthSettings, score: MusicScore) fails { CrimsonError } {
+    // Render each used drum once. Add its entire tail at every onset, even
+    // across cycle boundaries. Only the end of the complete clip cuts a tail.
+    for j in 0..MUSIC_DRUMS.len() {
+        let bit = 1u64 << j
+        if score.drums & bit == 0 { continue }
+        let drum = effect_buffer(SynthSettings { preset: MUSIC_DRUMS[j].clone(), force: fx.force, seed: fx.seed })?
+        for i in 0..(score.count * score.plays) {
+            if score.steps[i % score.count].drums & bit == 0 { continue }
+            let offset = 2 * music_frame(score, i)
+            let length = std.num.min(drum.samples.len(), pcm.len() - offset)
+            for k in 0..length { pcm[offset + k] += drum.samples[k] }
+        }
+    }
+    let fade = std.num.min(240u64, pcm.len() / 2)
+    for i in 0..fade {
+        let u = i.to_f32() / fade.to_f32()
+        let gain = u * u * (3.0 - 2.0 * u)
+        for ch in 0..2 { pcm[pcm.len() - 2 - 2 * i + ch] *= gain }
+    }
+}
+
+priv fn music_tones(mut pcm: Vec<f32>, fx: SynthSettings, score: MusicScore) {
+    let force = synth_control(0.7, fx.force)
+    for i in 0..(score.count * score.plays) {
+        let step = i % score.count
+        let hit = score.steps[step]
+        if hit.notes[0] == 0 { continue }
+        let at = music_frame(score, i)
+        let end = music_frame(score, i + hit.hold)
+        let voices = 1u64
+        while voices < 4 && hit.notes[voices] != 0 { voices += 1 }
+        for j in 0..voices {
+            let hz = 440.0 * std.f64.pow(2.0, (hit.notes[j].to_f64() - 69.0) / 12.0)
+            let pan = if voices == 1 { 0.0 } else { 0.36 * j.to_f64() / (voices - 1).to_f64() - 0.18 }
+            let seed = std.rand.splitmix_word(fx.seed, 4 * step + j)
+            bloodsynth.play_note(mut pcm, fx.preset, at, end - at, hz, force, seed, pan)
+        }
+        if voices > 1 {
+            let gain = 1.0f32 / std.f32.sqrt(voices.to_f32())
+            for k in (2 * at)..(2 * end) { pcm[k] *= gain }
+        }
+    }
+}
+
+priv fn music_buffer(fx: SynthSettings, preview: bool) -> audio.Buffer fails { CrimsonError } {
+    let score = music_score(fx, preview)?
+    let frames = 48 * score_ms(score)
+    let pcm = Vec.filled<f32>(2 * frames, 0.0)
+    if score.drums != 0 { music_kit(mut pcm, fx, score)? }
+    else { music_tones(mut pcm, fx, score) }
+    for ch in 0..2 {
+        pcm[ch] = 0.0
+        pcm[pcm.len() - 2 + ch] = 0.0
+    }
+    let peak = 0.0f32
+    for x in pcm {
+        if !x.is_finite() { fail crimson_err("bad_music", "Invalid sample in music render.") }
+        peak = std.f32.max(peak, x.abs())
+    }
+    if peak < 0.00001f32 { fail crimson_err("bad_music", "The music clip was silent.") }
+    let delta = fx.force.to_f32() - 50.0
+    let db = -5.0f32 + delta * (if delta < 0.0 { 0.24f32 } else { 0.04f32 })
+    let gain = audio.db_to_lin(db) / peak
+    for x in mut pcm { x *= gain }
+    audio.Buffer { sample_rate: 48000, samples: move pcm }
+}
