@@ -243,6 +243,39 @@ class Handoff(unittest.TestCase):
             os.environ["CRIMSON_TAILSCALE_BIN"] = str(custom)
             self.assertEqual(local_windows.transfer_program(), custom)
 
+    def test_failed_transfer_survives_launcher_cleanup(self):
+        with tempfile.TemporaryDirectory() as name:
+            cache = Path(name) / "win-x64-v1"
+            cache.mkdir()
+            program = Path("tailscale.exe")
+            filename = "Crimson-Windows-0123456789ab-0123456789ab.zip"
+            with tempfile.TemporaryDirectory(dir=name) as launch:
+                zip_path = Path(launch) / "package.zip"
+                zip_path.write_bytes(b"verified worker output")
+                digest = bundle.digest(zip_path)
+                with patch("local_windows.subprocess.run", side_effect=subprocess.CalledProcessError(1, "transfer")), \
+                        patch("sys.stdout", io.StringIO()) as log:
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        local_windows.send_verified(program, zip_path, filename, digest, cache, "mac", {})
+                    self.assertIn(digest, log.getvalue())
+                    self.assertIn("Delivery unconfirmed", log.getvalue())
+            saved, = list((cache.parent / "returns").glob("*/" + filename))
+            self.assertEqual(bundle.digest(saved), digest)
+
+            # A separate successful attempt may not remove the retained transfer.
+            with patch("local_windows.subprocess.run") as send, patch("sys.stdout", io.StringIO()):
+                local_windows.send_verified(program, saved, filename, digest, cache, "mac", {})
+                args = send.call_args.args[0]
+                self.assertEqual(args[-1], "mac:")
+                self.assertEqual(args[-2].name, filename)
+                self.assertNotEqual(saved, args[-2])
+                self.assertFalse(args[-2].exists())
+                self.assertEqual(bundle.digest(saved), digest)
+                with self.assertRaisesRegex(ValueError, "copy changed"):
+                    local_windows.send_verified(program, saved, filename, "0" * 64, cache, "mac", {})
+                send.assert_called_once()
+            self.assertEqual(list((cache.parent / "returns").glob("*/" + filename)), [saved])
+
     def test_required_gpu_runs(self):
         with patch.object(windows_checks, "run") as runner:
             windows_checks.check_gpu(self.path)

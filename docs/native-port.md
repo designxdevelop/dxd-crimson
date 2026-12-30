@@ -135,8 +135,18 @@ Run `python3 ci/release.py --plan` to check availability, then `python3 ci/relea
 **Ship macOS as soon as it passes.** The launcher prints `mac validation passed` independently while Linux can still be running. Build the same commit with Developer ID, notarize and staple it, then unpack the final ZIP and verify its signature, version and Gatekeeper acceptance. The test app itself has an ad-hoc signature and must never ship. Follow the [publication steps](platform-parity.md#before-publication) immediately, without waiting for the launcher to exit or for another platform's CI.
 
 - A Mac with Blood, CMake, npm, FFmpeg and Xcode runs the Mac checks. Installed Resolve is hidden from the offline export test.
-- An existing SSH alias named `omarchy` with rootless Podman builds Linux x64, runs the offline fixtures and transfers a digest-checked bundle via a temporary GitHub draft. Only the public updater key is sent. After importing the bundle, discard the unpublished `stage-…` draft. Never publish it.
+- With OrbStack running, the Mac builds Linux x64 and ARM64 in separate AlmaLinux 9 containers. The x64 job also runs the offline fixtures. The launcher verifies the packages and sends a single bundle through a temporary GitHub draft. Discard the unpublished `stage-…` draft after Actions imports the bundle.
 - An optional [Windows worker](windows-worker.md) compiles the app and Film renderer, packages both and tests the ZIP on Vulkan and Direct3D 12. Its output goes to a temporary draft for signing. Discard that draft after the workflow imports the package.
-- Blacksmith still runs the Linux ARM64 build, distribution and window tests, Windows installer and desktop tests, Authenticode signing and publishing. Public pull requests never contact a personal machine.
+- Blacksmith runs the Linux distribution, recording and window tests, Windows installer and desktop tests, Authenticode signing and publishing. Public pull requests never contact a personal machine.
 
-A missing machine, SSH disconnect, timeout or failed transfer routes the affected build back to Blacksmith. A failed test stops the launcher. If the release Mac itself is offline, use **Run workflow** with **Run all platforms and distributions** from any device. Leave all local verification fields blank. The `--hosted` flag selects the same hosted path from the command line.
+If a machine or image is unavailable, a transfer fails or a job times out, Blacksmith builds the affected package. Each Linux architecture can fall back independently. A failed test stops the launcher. If the release Mac itself is offline, use **Run workflow** with **Run all platforms and distributions** from any device. Leave all local verification fields blank. The `--hosted` flag selects the same hosted path from the command line.
+
+#### Build Linux on the Mac
+
+Start OrbStack and check `python3 ci/release.py --plan`. On Apple silicon, OrbStack runs ARM64 natively and translates x64. The launcher addresses the local `orbstack` Docker context directly. It leaves the selected Docker context alone.
+
+For a Linux-only rehearsal, run `python3 -u ci/release.py --prepare-linux /tmp/crimson-linux-test` with a new output directory. The command builds the current GitHub `main` commit and writes the two unsigned packages, matching media sources and speech fixture. It never uploads, signs or dispatches. Use a separate directory for each run.
+
+The first run builds the compiler and media images. Docker caches the tools by architecture, compiler version and build scripts. App version bumps reuse those layers. Each build gets a clean Linux filesystem and the public updater key. Source, private signing keys and the Mac home directory stay out of the image cache.
+
+For Film changes, copy the verified x64 package to a Linux machine with a physical GPU and run the [hardware check](platform-parity.md#local-film-rendering). The Linux machine only needs to run the package and tests. The containers do the compilation.

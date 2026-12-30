@@ -49,6 +49,33 @@ def transfer_program():
     return exe
 
 
+def send_verified(program, archive, name, digest, inputs, target, env):
+    # The launcher removes the source and build directories even when Taildrop fails.
+    # A separate directory per delivery also avoids replacing a previous attempt.
+    outbox = inputs.parent / "returns"
+    outbox.mkdir(exist_ok=True)
+    folder = Path(tempfile.mkdtemp(dir=outbox, prefix="crimson-"))
+    package = folder / name
+    try:
+        shutil.copyfile(archive, package)
+        if bundle.digest(package) != digest:
+            raise ValueError("Windows transfer copy changed")
+    except BaseException:
+        package.unlink(missing_ok=True)
+        folder.rmdir()
+        raise
+    try:
+        subprocess.run([program, "file", "cp", package, target + ":"],
+                       env=env, check=True, timeout=600)
+    except (OSError, subprocess.SubprocessError, KeyboardInterrupt):
+        print("The Windows build passed. Delivery unconfirmed. Check the Mac before resending.", flush=True)
+        print("Retained", package, "SHA-256", digest, flush=True)
+        raise
+    print("Transferred", name, flush=True)
+    package.unlink()
+    folder.rmdir()
+
+
 def dependencies(inputs):
     wanted = set(MEDIA + RECIPES)
     for folder in TREES:
@@ -174,9 +201,7 @@ def main():
     digest = bundle.verify(archive, sha, key, ROOT)
     name = "Crimson-Windows-" + sha[:12] + "-" + digest[:12] + ".zip"
     if args.return_to:
-        subprocess.run([program, "file", "cp", "--name", name, archive, args.return_to + ":"],
-                       env=transfer_env, check=True, timeout=600)
-        print("Transferred", name, flush=True)
+        send_verified(program, archive, name, digest, inputs, args.return_to, transfer_env)
     else:
         print(archive)
     print("Verified", sha, "SHA-256", digest, flush=True)
