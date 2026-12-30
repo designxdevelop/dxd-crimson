@@ -1,7 +1,7 @@
 name: Crimson
-# A change is built and tested on x64 Linux. The Mac, Windows, ARM and the other distributions cost much more, so they only
-# run for release candidates: select the full build, request signing, or push the dedicated test-build tag.
-# Nothing here renders 3D. Before a release do that by hand: python3 ci/creative.py bin/crimson out --3d
+# Start with x64 Linux. Film changes also build the Mac and Windows packages
+# and decode a short film on software Vulkan. Full builds add ARM and other
+# distributions. Before release, check tests/test_film_gpu.py --hardware on each desktop.
 on:
   push:
     branches: [main]
@@ -46,6 +46,7 @@ jobs:
     outputs:
       tree: ${{ steps.plan.outputs.tree }}
       scope: ${{ steps.plan.outputs.scope }}
+      film: ${{ steps.plan.outputs.film }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with: { persist-credentials: false, fetch-depth: 2 }
@@ -56,8 +57,9 @@ jobs:
           GH_TOKEN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.token || '' }}
 
   mac:
+    needs: plan
     if: >-
-      (inputs.release_candidate || inputs.sign || github.ref_type == 'tag') &&
+      (needs.plan.outputs.film == 'true' || inputs.release_candidate || inputs.sign || github.ref_type == 'tag') &&
       !(github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
         inputs.release_candidate && inputs.mac_checked == github.sha)
     runs-on: blacksmith-6vcpu-macos-26
@@ -92,6 +94,16 @@ jobs:
           codesign --verify --deep --strict "$app"
           "$app/Contents/MacOS/Crimson" --version
           test -x "$app/Contents/Resources/bridges/bloodshot/crimson_studio"
+          # Virtual Macs can have Metal without access to a ray-tracing device.
+          raytracing=$(xcrun swift -e 'import Metal; print(MTLCreateSystemDefaultDevice()?.supportsRaytracing == true ? "yes" : "no")')
+          gpu_args=()
+          if [[ "$raytracing" == yes ]]; then
+            gpu_args+=(--hardware)
+          else
+            echo "No Metal ray tracing on this runner. Checking the installed package. The release Mac runs the render test."
+          fi
+          CRIMSON_BIN="$app/Contents/MacOS/Crimson" python3 tests/test_film_gpu.py "${gpu_args[@]}"
+          CRIMSON_BIN="$app/Contents/MacOS/Crimson" python3 tests/test_character_film.py
           test -s "$app/Contents/Resources/skills/crimson/SKILL.md"
           PATH="$HOME/.blood/bin:$PATH" CRIMSON_BIN="$app/Contents/MacOS/Crimson" python3 tests/test_story_length.py --with-mock
       # At once, so that a later step may fail.
@@ -132,7 +144,9 @@ jobs:
           set -euo pipefail
           test -x "$BLENDER_BIN"
           bin/crimson doctor --json | python3 -c 'import json, os, sys; b=json.load(sys.stdin)["tools"]["blender"]; assert b["available"] and b["path"] == os.environ["BLENDER_BIN"], "Expected explicit legacy test runtime"'
+      # The legacy Cycles preview can stall on a virtual Mac's GPU.
       - run: python3 ci/mac.py
+        env: { CRIMSON_BLENDER_DEVICE: CPU }
       - run: python3 ci/editor.py bin/crimson out
         if: ${{ !cancelled() && hashFiles('bin/crimson') != '' }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -223,6 +237,7 @@ jobs:
         with:
           key: "media-linux-${{ matrix.arch }}-${{ hashFiles('scripts/build-port-ffmpeg.sh', 'scripts/build-speech.py') }}"
           path: &linux-media |
+            dist/film-sdk
             bridges/ffmpeg/ffmpeg
             bridges/ffmpeg/ffprobe
             bridges/ffmpeg/COPYING.txt
@@ -231,6 +246,11 @@ jobs:
             dist/Crimson-FFmpeg-sources.tar.gz
       - run: scripts/build-port-ffmpeg.sh && python3 scripts/build-speech.py
         if: env.LOCAL != 'true' && steps.codecs.outputs.cache-hit != 'true'
+      - name: Build Linux Film host and verify the CLI and MCP
+        if: env.LOCAL != 'true'
+        run: |
+          scripts/build-linux-bloodshot.sh
+          bash ci/check-linux-film.sh
       - run: scripts/package-linux.sh
         if: env.LOCAL != 'true'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -366,7 +386,7 @@ jobs:
     if: "!cancelled() && needs.linux.result == 'success'"
     # Use separate machines because both suites check for orphan processes with pgrep.
     name: ${{ matrix.display == 'x11' && 'linux-window' || 'linux-wayland' }} (${{ matrix.target.arch }}, ${{ matrix.display == 'wayland' && matrix.target.wayland || matrix.target.runner }})
-    needs: linux
+    needs: [linux, plan]
     strategy:
       fail-fast: false
       matrix:
@@ -377,7 +397,7 @@ jobs:
           || '[{"arch": "x86_64", "runner": "blacksmith-4vcpu-ubuntu-2404", "wayland": "blacksmith-2vcpu-ubuntu-2404"}]') }}
     # Compare the lighter, display-only job on two cores. Full builds retain four.
     runs-on: ${{ matrix.display == 'wayland' && matrix.target.wayland || matrix.target.runner }}
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with: { persist-credentials: false }
@@ -386,6 +406,12 @@ jobs:
       # With a driver that draws without a graphics card.
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq xvfb xdotool sway ffmpeg mesa-vulkan-drivers libvulkan1 fonts-dejavu-core >/dev/null
       - run: tar xzf Crimson-Linux-${{ matrix.target.arch }}.tar.gz
+      - name: Render and decode the packaged Film demo with software Vulkan
+        if: matrix.display == 'x11' && (needs.plan.outputs.film == 'true' || inputs.release_candidate || inputs.sign || github.ref_type == 'tag')
+        run: |
+          sudo apt-get install -y -qq libglu1-mesa libfribidi0 libexif12 libcairo2 >/dev/null
+          export XDG_RUNTIME_DIR="$(mktemp -d)"
+          CRIMSON_BIN="$PWD/Crimson/bin/crimson" python3 tests/test_film_gpu.py --wgpu
       - run: python3 tests/test_window.py Crimson/bin/crimson out/wayland --wayland
         if: matrix.display == 'wayland'
       - run: python3 tests/test_window.py Crimson/bin/crimson out
@@ -467,7 +493,8 @@ jobs:
         with: { name: test-recorder-Wayland, path: "out/*.[lm][op][g4]" }
 
   windows:
-    if: inputs.release_candidate || inputs.sign || github.ref_type == 'tag'
+    needs: plan
+    if: needs.plan.outputs.film == 'true' || inputs.release_candidate || inputs.sign || github.ref_type == 'tag'
     runs-on: blacksmith-4vcpu-windows-2025
     timeout-minutes: 75
     steps:
@@ -506,6 +533,7 @@ jobs:
         with:
           key: "media-windows-x64-${{ hashFiles('scripts/build-port-ffmpeg.sh', 'scripts/build-speech.py') }}"
           path: |
+            dist/film-sdk
             bridges/ffmpeg/*.exe
             bridges/ffmpeg/COPYING.txt
             bridges/speech/whisper-*
@@ -529,11 +557,20 @@ jobs:
         with:
           key: ${{ steps.codecs.outputs.cache-primary-key }}
           path: |
+            dist/film-sdk
             bridges/ffmpeg/*.exe
             bridges/ffmpeg/COPYING.txt
             bridges/speech/whisper-*
             bin/jfk.wav
       - run: '"$pwd\bridges\ffmpeg" | Out-File -Append $env:GITHUB_PATH'
+      - name: Build Windows Film host and verify the CLI and MCP
+        env: { CRIMSON_BIN: bin/crimson.exe }
+        run: |
+          ./scripts/build-windows-bloodshot.ps1
+          foreach ($test in 'film_host', 'character_film', 'film_code', 'mcp_direction', 'directed_bloodshot') {
+            python -X utf8 "tests/test_$test.py"
+            if ($LASTEXITCODE) { throw "Film test failed ($test)" }
+          }
       - run: python -X utf8 ci/editor.py bin/crimson.exe out
       - run: tests/test_window.ps1 bin/crimson.exe out
       - run: python tests/test_color.py && python tests/test_studio.py && python tests/test_over.py && python tests/test_motion_pixels.py
@@ -551,6 +588,11 @@ jobs:
       - run: python -X utf8 tests/test_films.py
         if: ${{ !cancelled() && hashFiles('bin/crimson.exe') != '' }}
       - run: scripts/package-windows.ps1
+      - name: Check the Windows package without compiler or SDK paths
+        run: |
+          Expand-Archive dist/Crimson-Windows-x86_64.zip "$env:RUNNER_TEMP\Film test"
+          $env:CRIMSON_BIN = "$env:RUNNER_TEMP\Film test\Crimson\bin\crimson.exe"
+          python -X utf8 tests/test_film_gpu.py
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with: { name: windows-unsigned, path: dist/*.zip, if-no-files-found: error }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -587,12 +629,13 @@ jobs:
           endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
           signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
           certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
-          files: |
+          files: &windows-payload |
             ${{ github.workspace }}\stage\Crimson\Crimson.exe
             ${{ github.workspace }}\stage\Crimson\bin\crimson.exe
             ${{ github.workspace }}\stage\Crimson\share\bridges\ffmpeg\ffmpeg.exe
             ${{ github.workspace }}\stage\Crimson\share\bridges\ffmpeg\ffprobe.exe
             ${{ github.workspace }}\stage\Crimson\share\bridges\speech\whisper-cli.exe
+            ${{ github.workspace }}\stage\Crimson\share\bridges\bloodshot\crimson_studio.exe
           file-digest: SHA256
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
@@ -614,10 +657,14 @@ jobs:
           timestamp-digest: SHA256
       - name: Every signature is good and ours
         if: env.SIGN == 'true'
+        env:
+          PAYLOAD: *windows-payload
         run: |
           Remove-Item -Recurse stage; Expand-Archive dist/Crimson-Windows-x86_64.zip stage
-          $files = @(Get-Item dist/*Setup.exe) + @(Get-ChildItem stage -Recurse -Filter *.exe | Where-Object FullName -notlike '*\python\*')
-          if ($files.Count -ne 6) { throw "Expected 6 programs, found: $($files.Name)" }
+          $expected = @($env:PAYLOAD -split '\r?\n' | Where-Object { $_ })
+          $apps = @(Get-ChildItem stage -Recurse -Filter *.exe | Where-Object FullName -notlike '*\python\*')
+          if (Compare-Object $expected $apps.FullName) { throw "Signed programs do not match the packaged executables." }
+          $files = $apps + @(Get-Item -LiteralPath 'dist/Crimson-Windows-x86_64-Setup.exe' -ErrorAction Stop)
           foreach ($file in $files) {
             $s = Get-AuthenticodeSignature -LiteralPath $file.FullName
             "$($file.Name): $($s.Status), $($s.SignerCertificate.Subject)"

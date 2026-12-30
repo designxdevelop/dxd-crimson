@@ -103,7 +103,7 @@ OpenCode adds the server name in front of each tool, so `crimson_doctor` is list
 | `crimson_resolve_export` | **project_id**, mode (`fcpxml`, `sync`, `render`), lut | FCPXML 1.11, EDL, and the Resolve result |
 | `crimson_update` | none | The newest version of the app, the command and this server together. Ask the user first |
 
-For a local character film on Apple silicon, use `crimson_film`. Read before editing. The add action continues the preceding Film shot at the cut. Apply takes a sequence of complete definitions keyed by ID. Send only changed definitions. The top-level arrays are sets, actors and shots. Each shot needs id, name and film. Example sequence:
+For a local character film, use `crimson_film`. Check `crimson_doctor` for Bloodshot before promising a local preview or render. Mac, Windows and Linux use the same shot data. Read before editing. The add action continues the preceding Film shot at the cut. Apply takes a sequence of complete definitions keyed by ID. Send only changed definitions. The top-level arrays are sets, actors and shots. Each shot needs id, name and film. Example sequence:
 
 ```json
 {"sets":[{"id":"stage"}],"actors":[{"id":"Pip","style":"scout"}],"shots":[{"id":"wave","name":"Hello","film":{"set":"stage","actors":[{"id":"Pip","keys":[{"t":0},{"t":0.5,"pose":"wave","face":"happy"},{"t":1}]}],"camera":[{"t":0},{"t":1,"eye":[0,1.25,4.5]}]}}]}

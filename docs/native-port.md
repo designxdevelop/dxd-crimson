@@ -7,6 +7,7 @@ Crimson is written in Blood. What it wants from the system is C behind one list 
 `package.blood` names the C files and libraries of each system. Blood compiles and links them into the one program that is the editor, the command line and the MCP server.
 
 - **Media.** The `ffmpeg` and `ffprobe` programs read and write every file, from the packaged `bridges/ffmpeg` folder, a configured `FFMPEG_BIN` or the PATH. Pictures and sound come and go through pipes as plain numbers, and everything in between happens in `native/port`. The reader counts on exactly one picture for every time that ffmpeg prints, so ffmpeg must not repeat any: any version from 4.4 on should do, and the color test is worth a run with a new one.
+- **Film.** The Film renderer runs in a separate process. The Linux and Windows packages supply wgpu and their own replaceable FFmpeg libraries. The driver comes from the system. The editor, CLI and MCP use the same executable. See [build details](../bridges/bloodshot/README.md#build-on-windows-and-linux).
 - **Linux.** The program uses the system's FreeType, HarfBuzz, Fontconfig, Wayland and X11 libraries, and brings wgpu-native along for the window. GLib, PipeWire and what else not every desktop has is opened while it runs, so that Crimson starts without them.
 - **Windows.** FreeType and HarfBuzz are inside of the program. Everything else is a part of Windows, but for the C runtime, which lies beside the program. `Crimson.exe` and `bin\crimson.exe` are the same program, the first with a mark that keeps Windows from opening a console for it.
 - **`BLOOD_CC`.** `scripts/blood-cc` and `scripts/blood-cc.c` match Blood's CPU targets for the native port. The Windows wrapper also handles the SDK's `wchar.h` intrinsics for `desktop_win.c`. Blood 0.0.25 keeps the 0.0.24 mouse handling on Windows, X11 and Wayland. The native hosts compile unchanged.
@@ -22,12 +23,13 @@ blood pkg fetch && blood check && blood test
 mkdir -p bin && blood build --release dxd_crimson.main -o bin/crimson
 scripts/build-port-ffmpeg.sh
 python3 scripts/build-speech.py
+scripts/build-linux-bloodshot.sh
 scripts/package-linux.sh                        # dist/Crimson-Linux-<arch>.tar.gz
 ```
 
 ### Windows
 
-With Visual Studio's C++ tools, LLVM, vcpkg, Python 3, CMake, MSYS2 UCRT64 and [Blood](https://blood-lang.org/) installed, in PowerShell:
+With Visual Studio's C++ tools, LLVM, vcpkg, Python 3, CMake, MSYS2 UCRT64 and [Blood](https://blood-lang.org/) installed, run the Windows build from PowerShell 7.
 
 ```powershell
 scripts\windows-build-deps.ps1                  # FreeType and HarfBuzz
@@ -37,6 +39,7 @@ blood pkg fetch; blood check; blood test
 mkdir bin; blood build --release dxd_crimson.main -o bin/crimson.exe
 # Run scripts/build-port-ffmpeg.sh in MSYS2 UCRT64 first. See the Windows job for build dependencies.
 python scripts/build-speech.py
+scripts\build-windows-bloodshot.ps1
 scripts\package-windows.ps1                     # dist\Crimson-Windows-x86_64.zip
 scripts\build-installer.ps1                     # requires Inno Setup 6
 ```
@@ -45,7 +48,7 @@ CI produces unsigned test builds. The release owner signs both Windows entry poi
 
 ## How it is tested
 
-`.github/workflows/build.yml` runs these tests and keeps the pictures and films that they make. All of it runs on Blacksmith. Pull requests run x64 Linux checks. A change confined to Blood source, packaged prompts and version metadata can skip the independent C and JavaScript player harness. A change confined to that harness runs just its checks. Shared and unknown paths run both. On main, CI can reuse a successful same-repository PR result only when the merged file tree matches the tested tree. Missing proof runs the Linux checks again.
+`.github/workflows/build.yml` runs these tests and keeps the pictures and films that they make. All of it runs on Blacksmith. Pull requests run x64 Linux checks. Changes to Film or its packaging also build the Mac and Windows apps and verify the bundled renderer. A change confined to Blood source, packaged prompts and version metadata can skip the independent C and JavaScript player harness. A change confined to that harness runs just its checks. Shared and unknown paths run both. On main, CI can reuse a successful same-repository PR result only when the merged file tree matches the tested tree. Missing proof runs the Linux checks again.
 
 For routine testing, **Run workflow** runs all x64 Linux checks. For Windows and Linux releases, select **Run all platforms and distributions** or push the release candidate with `git push -f origin HEAD:refs/tags/test-build`. Requesting Windows signing also runs the full suite. Use artifacts from the release commit. [Publish macOS independently](#release-builds-on-trusted-machines).
 

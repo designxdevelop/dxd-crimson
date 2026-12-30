@@ -4,7 +4,7 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import platform
 import re
 import shutil
@@ -36,52 +36,264 @@ def publish(origin, target):
         os.link(staged, target)
 
 
-def prepared_source():
-    if (platform.system(), platform.machine()) != ("Darwin", "arm64"):
-        raise ValueError("Compiling Bloodshot films requires an Apple silicon Mac.")
-    pin = json.loads((BRIDGE / "release.json").read_text())
+def git_program(host):
+    if host != "Windows":
+        return Path("/usr/bin/git")
+    for key, relative in (("ProgramFiles", "Git/cmd/git.exe"), ("LOCALAPPDATA", "Programs/Git/cmd/git.exe")):
+        binary = Path(os.environ.get(key, "")) / relative
+        if binary.is_absolute() and binary.is_file():
+            return binary
+    raise ValueError("Install Git for Windows to check the Bloodshot revision, or use the verified release archive.")
+
+
+def prepared_source(host):
+    supported = {"Darwin": ("arm64",), "Linux": ("x86_64", "aarch64"), "Windows": ("amd64", "x86_64")}
+    if platform.machine().lower() not in supported.get(host, ()):
+        raise ValueError("Use Apple silicon, Linux x86-64 or ARM64, or Windows x64 to build a custom film.")
+    pin = json.loads((BRIDGE / "release.json").read_text(encoding="utf-8"))
     source = Path(os.environ.get("CRIMSON_BLOODSHOT_SOURCE") or
                   Path.home() / ".local/share/bloodshot" / pin["version"])
     compiler = Path(".toolchain") / pin["compiler"] / "bin/blood"
-    if not source.is_absolute() or not all((source / f).exists() for f in (
-        "workspace.blood", "scripts/BLOOD_SHA", "src/examples/flagship", "pkg/ui", "tools",
-        compiler, compiler.parent / "std-store/sysroot.k2",
-    )):
+    store = compiler.parent / "std-store"
+    required = ["workspace.blood", "scripts/BLOOD_SHA", "src/examples/flagship", "pkg/ui", "tools"]
+    if host == "Windows":
+        compiler = Path("target/win/bin/blood.exe")
+        store = Path("target/win/std-store")
+        required.extend(["target/win/env.ps1", "target/win/include", "target/win/lib"])
+    elif host == "Linux":
+        required.extend(["scripts/lib/wgpu.sh", "scripts/fonts-linux.conf"])
+    required.extend([compiler, store / "sysroot.k2"])
+    if not source.is_absolute() or not all((source / f).exists() for f in required):
         raise ValueError(f"Prepare Bloodshot {pin['version']} at {source} or set CRIMSON_BLOODSHOT_SOURCE "
                          "to its absolute folder. See docs/film-code.md in the Crimson repository.")
-    revision = (source / "scripts/BLOOD_SHA").read_text().strip()
-    version = re.search(r'^\s*toolchain:\s*"([\d.]+)"', (source / "workspace.blood").read_text(), re.M)
-    if not version or f"blood-{version[1]}-{revision[:9]}" != pin["compiler"]:
+    revision = (source / "scripts/BLOOD_SHA").read_text(encoding="utf-8").strip()
+    workspace = (source / "workspace.blood").read_text(encoding="utf-8")
+    version = re.search(r'^\s*toolchain:\s*"([\d.]+)"', workspace, re.M)
+    if (not version or not re.fullmatch("[a-f0-9]{40}", revision)
+            or f"blood-{version[1]}-{revision[:9]}" != pin["compiler"]):
         raise ValueError(f"The prepared source needs {pin['compiler']}.")
     if (source / ".git").exists():
-        commit = subprocess.check_output(["/usr/bin/git", "-C", source, "rev-parse", "HEAD"], text=True).strip()
+        commit = subprocess.check_output([git_program(host), "rev-parse", "HEAD"], cwd=source, text=True,
+                                         env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")}).strip()
         if commit != pin["revision"]:
             raise ValueError(f"Use Bloodshot revision {pin['revision']}.")
-    return source, compiler, pin["metal_header_sha256"]
+    return source, compiler, store, pin
 
 
-def video_probe():
-    for path in (ROOT / "bridges/ffmpeg/ffprobe", Path("/opt/homebrew/bin/ffprobe"), Path("/usr/local/bin/ffprobe")):
-        if path.is_file() and path.with_name("ffmpeg").is_file():
+def video_probe(source):
+    windows = platform.system() == "Windows"
+    roots = [ROOT / "bridges/ffmpeg"]
+    if windows:
+        roots.append(source / "target/win/bin")
+    else:
+        roots.extend([Path("/usr/bin"), Path("/opt/homebrew/bin"), Path("/usr/local/bin")])
+    for folder in roots:
+        path = folder / ("ffprobe.exe" if windows else "ffprobe")
+        if path.is_file() and path.with_name("ffmpeg" + path.suffix).is_file():
             return path
     raise ValueError("Install FFmpeg or restore Crimson’s bundled FFmpeg and ffprobe to verify the movie.")
 
 
-def build_and_render(args, folder, probe):
-    source, compiler, header_hash = prepared_source()
-    # No project search, shell evaluation, dependency installation or changes
-    # to the original engine checkout. The resulting native code is trusted,
-    # not sandboxed. Discard compiler state and the executable after this run.
-    for part in ("src", "pkg", "tools", compiler.parent.parent):
-        shutil.copytree(source / part, folder / part)
+def windows_sdk(script):
+    # Read only the literal path lists emitted by windows-setup.ps1. Do not run
+    # PowerShell, cmd.exe or a script in the user's current working directory.
+    env = {k: v.replace("''", "'") for k, v in
+           re.findall(r"^\$env:(CC|INCLUDE|LIB)[ \t]*=[ \t]*'((?:[^'\r\n]|'')*)'[ \t]*$", script, re.M)}
+    if not all(key in env and all(PureWindowsPath(p).is_absolute() for p in env[key].split(";"))
+               for key in ("CC", "INCLUDE", "LIB")) or PureWindowsPath(env["CC"]).name.lower() != "clang.exe":
+        raise ValueError("Re-run Bloodshot's scripts/windows-setup.ps1 to prepare the Windows SDK paths.")
+    return env
+
+
+def stage_windows_dxc(source, folder):
+    # Bloodshot searches beside the executable before System32 and PATH.
+    # Put both parts of DXC there together, without exposing the bridge's
+    # other DLLs to a film built against a developer's own SDK.
+    for root in (BRIDGE, source / "target/win/bin"):
+        pair = (root / "dxcompiler.dll", root / "dxil.dll")
+        # A source checkout may have only a prepared Vulkan toolchain.
+        packaged = root == BRIDGE and (root / "crimson_studio.exe").is_file()
+        if not packaged and not any(os.path.lexists(path) for path in pair):
+            continue
+        if any(path.is_symlink() or not path.is_file() or path.stat().st_size == 0
+               or path.resolve() != root.resolve() / path.name for path in pair):
+            raise ValueError(f"Restore a matching dxcompiler.dll and dxil.dll pair in {root}.")
+        for path in pair:
+            with path.open("rb") as src, (folder / path.name).open("xb") as dest:
+                shutil.copyfileobj(src, dest)
+        return
+
+
+def prepare_portable_pose(folder, pin):
+    # Bloodshot 0.1.2 validates multi-mesh deformations in Blood. Its
+    # portable sampled-mesh ABI accepts only a small, single final mesh.
+    # Use the ordinary scene ABI for the same fully posed geometry.
+    unit = folder / "src/host/ffi/history3d.blood"
+    if unit.resolve() != folder.resolve() / "src/host/ffi/history3d.blood":
+        raise ValueError("Prepare a regular copy of history3d.blood before compiling.")
+    original = unit.read_text(encoding="utf-8")
+    if hashlib.sha256(original.encode("utf-8")).hexdigest() != pin["history3d_sha256"]:
+        raise ValueError("The Film host differs from the pinned version. Check the prepared Bloodshot source.")
+    helper = (ROOT / "scripts/portable-bloodshot-pose.blood").read_text(encoding="utf-8")
+    header = "    let ok = if current.patch.state is .Ready {\n"
+    start = original.index(header) + len(header)
+    end = original.index("    } else {\n        // Ask the scene", start)
+    unit.write_text(original[:start] + "        crimson_portable_pose(scene.geometry, current)\n"
+                    + original[end:] + "\n" + helper, encoding="utf-8")
+
+
+def prepare_canvas(folder, host):
+    """Negotiate the full Film frame on the disposable wgpu host."""
+    shared = "src/linux/canvas_wgpu_shared.h"
+    include = '#include "crimson_canvas.h"\n'
+    start = '  if (!prepare(device, w, h)) {'
+    guard = ('  if (!crimson_canvas_fits(device, w, h, frame.error, sizeof frame.error)) return;\n' + start)
+    edits = {shared: [
+        ("BS_CANVAS_WGPU_MAX_DIM = 4096u", "BS_CANVAS_WGPU_MAX_DIM = 8192u"),
+        ("#define BS_CANVAS_SHUTTER_MAX_BYTES (128ull << 20)",
+         include + "#define BS_CANVAS_SHUTTER_MAX_BYTES CRIMSON_CANVAS_BYTES"),
+        ("from WebGPU's default maxStorageBufferBindingSize", "for a Crimson project"),
+    ]}
+    if host == "Windows":
+        edits["src/win/canvas.c"] = [(start, guard)]
+        descriptor = "  WGPUDeviceDescriptor descriptor = WGPU_DEVICE_DESCRIPTOR_INIT;"
+        edits["src/win/gpu.h"] = [
+            ('#include "png_write.h"', '#include "png_write.h"\n#include "../linux/crimson_canvas.h"'),
+            (descriptor, descriptor + """
+  WGPULimits available = WGPU_LIMITS_INIT, want = WGPU_LIMITS_INIT;
+  if (wgpuAdapterGetLimits(c->adapter, &available) == WGPUStatus_Success) {
+    crimson_request_canvas(&available, &want);
+    descriptor.requiredLimits = &want;
+  }"""),
+        ]
+    elif host == "Linux":
+        edits["src/linux/canvas.c"] = [(start, guard)]
+        request = "    WGPULimits want = WGPU_LIMITS_INIT;"
+        edits["pkg/ui/linux/wgpu_linux.c"] = [
+            ('#include <webgpu/wgpu.h>', '#include <webgpu/wgpu.h>\n#include "../../../src/linux/crimson_canvas.h"'),
+            (request, request + "\n    crimson_request_canvas(&lim, &want);"),
+        ]
+    else:
+        raise ValueError(f"Unsupported wgpu host {host}.")
+    pending = {}
+    for name, changes in edits.items():
+        unit = folder / name
+        if unit.resolve() != folder.resolve() / name:
+            raise ValueError(f"Prepare a regular copy of {name} before compiling.")
+        text = unit.read_text(encoding="utf-8")
+        for old, new in changes:
+            if text.count(old) != 1:
+                raise ValueError(f"Unexpected {name}. Check the pinned Bloodshot release.")
+            text = text.replace(old, new)
+        pending[unit] = text
+    with (folder / "src/linux/crimson_canvas.h").open("xb") as target:
+        target.write((ROOT / "scripts/portable-bloodshot-canvas.h").read_bytes())
+    for unit, text in pending.items():
+        unit.write_text(text, encoding="utf-8")
+
+
+def prepare_linux(folder):
+    """Adapt a disposable, fully prepared tree for both packaged and custom films."""
+    # glibc 2.34 and 2.35 lack arc4random, used for temporary output names.
+    native = folder / "src/linux"
+    shim = "linux-bloodshot-compat.h"
+    shutil.copyfile(ROOT / "scripts" / shim, native / shim)
+    for name in ("linear_writer.c", "exr.c"):
+        unit = native / name
+        text = unit.read_text(encoding="utf-8")
+        marker = "#define _GNU_SOURCE\n"
+        if text.count(marker) != 1 or shim in text:
+            raise ValueError(f"Unexpected {name}. Check the pinned Bloodshot release.")
+        unit.write_text(text.replace(marker, marker + f'#include "{shim}"\n'), encoding="utf-8")
+
+    # Some Mesa drivers accept the native half-float operations but return
+    # black pixels. Keep the same buffer layout in the UI and host shaders.
+    half = (ROOT / "scripts/linux-bloodshot-half.wgsl").read_text(encoding="utf-8")
+    for relative in ("pkg/ui/linux/shaders.wgsl.inc", "src/linux/geometry.wgsl.inc",
+                     "src/linux/shutter.wgsl.inc", "src/linux/stamp/mips.wgsl.inc"):
+        unit = folder / relative
+        if unit.resolve() != folder.resolve() / relative:
+            raise ValueError(f"Prepare a regular copy of {relative} before compiling.")
+        text = unit.read_text(encoding="utf-8")
+        if "unpack2x16float(" not in text:
+            raise ValueError(f"Unexpected {relative}. Check the pinned Bloodshot release.")
+        text = text.replace("unpack2x16float(", "crimsonExpand(").replace("pack2x16float(", "crimsonNarrow(")
+        unit.write_text(text + "\n" + half, encoding="utf-8")
+
+
+def build_environment(host, source, folder, store, probe):
+    keep = ("HOME", "USER", "TMPDIR", "LANG", "DEVELOPER_DIR", "BLOODSHOT_GPU_INFO",
+            "BLOODSHOT_TRACE", "BLOODSHOT_WGPU_BACKEND")
+    if host == "Windows":
+        keep += ("SystemRoot", "WINDIR", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "ProgramData")
+    if host == "Linux":
+        keep += ("XDG_RUNTIME_DIR", "XDG_CACHE_HOME", "XDG_DATA_HOME", "WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER")
+    env = {k: os.environ[k] for k in keep if k in os.environ}
+    # The staged compiler must not switch to a different global toolchain.
+    env.update(BLOOD_TOOLCHAIN="local", BLOOD_CACHE_DIR=str(folder.parent / "cache"),
+               BLOOD_STD_STORE=str(folder / store), BLOODSHOT_ROOT=str(folder))
+    paths = [probe.parent]
+    if host == "Windows":
+        tools = source / "target/win"
+        env.update(windows_sdk((tools / "env.ps1").read_text(encoding="utf-8-sig")))
+        env.update(BLOOD_CC=env["CC"], CPATH=str(tools / "include"), LIBRARY_PATH=str(tools / "lib"),
+                   WGPU_HOME=str(tools), BLOODSHOT_NATIVE_ROOT=str(folder))
+        system = Path(env["SystemRoot"])
+        paths.extend([tools / "bin", Path(env["CC"]).parent, system / "System32", system])
+        if os.environ.get("VULKAN_SDK"):
+            paths.append(Path(os.environ["VULKAN_SDK"]) / "Bin")
+    else:
+        paths.extend(map(Path, ("/usr/bin", "/bin", "/usr/sbin", "/sbin", "/usr/local/bin")))
+    if host == "Linux":
+        env["FONTCONFIG_FILE"] = str(source / "scripts/fonts-linux.conf")
+        for key in ("BLOOD_CC", "WGPU_HOME", "WGPU_NATIVE_DIR"):
+            if os.environ.get(key):
+                if not Path(os.environ[key]).is_absolute():
+                    raise ValueError(f"Set {key} to an absolute path.")
+                env[key] = os.environ[key]
+    env["PATH"] = os.pathsep.join(str(p) for p in paths if p.is_absolute() and os.pathsep not in str(p))
+    return env
+
+
+def copy_path(path):
+    # The compiler store and its cache contain paths longer than MAX_PATH.
+    # Use extended paths for Python's recursive copy and cleanup only. The
+    # compiler and renderer still expect ordinary Windows paths.
+    if os.name != "nt":
+        return path
+    name = os.path.abspath(path)
+    if name.startswith("\\\\?\\"):
+        return Path(name)
+    if name.startswith("\\\\"):
+        name = "UNC\\" + name[2:]
+    return Path("\\\\?\\" + name)
+
+
+def build_and_render(crimson, args, folder):
+    host = platform.system()
+    source, compiler, store, pin = prepared_source(host)
+    probe = video_probe(source)
+    if args.project:
+        crimson_cli(crimson, args, probe, "show", args.project, "--json")
+    # The prepared engine and native film are trusted. Discard compiler
+    # state and the executable after this run. Never install dependencies.
+    for part in ("src", "pkg", "tools", store):
+        shutil.copytree(copy_path(source / part), copy_path(folder / part))
+    (folder / compiler.parent).mkdir(exist_ok=True, parents=True)
+    shutil.copy2(source / compiler, folder / compiler)
     shutil.copyfile(source / "workspace.blood", folder / "workspace.blood")
     grip = folder / "src/examples/studies/bloodgrip"
     if grip.exists():
         shutil.rmtree(grip)
     shutil.copytree(BRIDGE / "bloodgrip", grip)
-    if header_hash:
+    if host in ("Linux", "Windows"):
+        prepare_portable_pose(folder, pin)
+        prepare_canvas(folder, host)
+    if host == "Linux":
+        prepare_linux(folder)
+    if host == "Darwin" and pin["metal_header_sha256"]:
         header = folder / "src/mac/pathtrace_strips.h"
-        if hashlib.sha256(header.read_bytes()).hexdigest() != header_hash:
+        if hashlib.sha256(header.read_bytes()).hexdigest() != pin["metal_header_sha256"]:
             raise ValueError("The Metal host differs from the pinned version. Check the prepared Bloodshot source.")
         with (BRIDGE / "metal-budget.patch").open("rb") as patch:
             subprocess.run(["/usr/bin/patch", "-f", "-F", "0", "-p1"], cwd=folder, stdin=patch, check=True)
@@ -89,16 +301,30 @@ def build_and_render(args, folder, probe):
     authored = folder / "src/examples/flagship/crimson_custom.blood"
     shutil.copyfile(args.source, authored)
     match = re.search(r"^namespace\s+(bloodshot(?:\.[A-Za-z_][A-Za-z_0-9]*)+)\s*;?\s*$",
-                      authored.read_text(), re.M)
+                      authored.read_text(encoding="utf-8"), re.M)
     if not match:
         raise ValueError("Give the source a namespace such as bloodshot.orrery and a public main function.")
     program = folder / "film"
     movie = folder / "render.mp4"
-    env = {k: os.environ[k] for k in ("HOME", "USER", "TMPDIR", "LANG", "DEVELOPER_DIR") if k in os.environ}
-    env.update(PATH="/usr/bin:/bin:/usr/sbin:/sbin", BLOOD_CACHE_DIR=str(folder.parent / "cache"),
-               BLOOD_STD_STORE=str(folder / compiler.parent / "std-store"))
-    subprocess.run([folder / compiler, "build", match[1] + ".main", "-o", program],
-                   cwd=folder, env=env, check=True)
+    env = build_environment(host, source, folder, store, probe)
+    version = subprocess.check_output([folder / compiler, "--version"], cwd=folder, env=env, text=True)
+    if version.split()[:2] != ["blood", pin["compiler"].split("-")[1]]:
+        raise ValueError(f"The prepared source needs {pin['compiler']}.")
+    build = [folder / compiler, "build", match[1] + ".main", "-o", program]
+    if host == "Linux":
+        # Blood clears CPATH. Reuse the pinned launcher’s compiler adapter to
+        # pass the wgpu headers and library to clang, writing only under $PWD.
+        # Paths and the validated entry point stay separate argv elements.
+        build = ["/bin/bash", "--noprofile", "--norc", "-euc",
+                 'ROOT="$PWD"; source "$1"; shift; exec "$@"', "crimson-film-code",
+                 source / "scripts/lib/wgpu.sh", *build]
+    subprocess.run(build, cwd=folder, env=env, check=True)
+    if host == "Windows" and program.with_suffix(".exe").is_file():
+        program = program.with_suffix(".exe")
+    if not program.is_file() or program.is_symlink():
+        raise ValueError("The compiler did not produce a film executable.")
+    if host == "Windows":
+        stage_windows_dxc(source, program.parent)
     command = [program, "--render", movie, "--size", args.size, "--fps", str(args.fps)]
     for pair in args.set:
         command.extend(["--set", pair])
@@ -116,6 +342,7 @@ def build_and_render(args, folder, probe):
             or Fraction(stream["avg_frame_rate"]) != args.fps):
         raise ValueError("The film did not render the requested dimensions or frame rate.")
     publish(movie, args.out)
+    return probe
 
 
 def crimson_cli(crimson, args, probe, *argv):
@@ -123,8 +350,8 @@ def crimson_cli(crimson, args, probe, *argv):
     if args.workspace:
         command.extend(["--workspace", args.workspace])
     # Resolve the app's own tools even when started inside a project folder.
-    env = dict(os.environ, CRIMSON_ROOT=str(ROOT), FFMPEG_BIN=str(probe.with_name("ffmpeg")))
-    return subprocess.check_output(command, env=env, text=True)
+    env = dict(os.environ, CRIMSON_ROOT=str(ROOT), FFMPEG_BIN=str(probe.with_name("ffmpeg" + probe.suffix)))
+    return subprocess.check_output(command, env=env, text=True, encoding="utf-8")
 
 
 def import_movie(crimson, args, probe):
@@ -187,11 +414,9 @@ def main(argv):
         parser.error("--fps must be from 1 to 120.")
     if any(not re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*=.+", pair) for pair in args.set):
         parser.error("Use --set NAME=VALUE for each control.")
-    probe = video_probe()
-    if args.project:
-        crimson_cli(crimson, args, probe, "show", args.project, "--json")
-    with tempfile.TemporaryDirectory(prefix="crimson-film-") as tmp:
-        build_and_render(args, Path(tmp).resolve() / "film", probe)
+    base = Path(tempfile.gettempdir()).resolve()
+    with tempfile.TemporaryDirectory(prefix="crimson-film-", dir=copy_path(base)) as tmp:
+        probe = build_and_render(crimson, args, base / Path(tmp).name / "film")
     print(f"Rendered {args.out}", flush=True)
     if args.project:
         import_movie(crimson, args, probe)

@@ -17,6 +17,14 @@ import test_films
 
 
 class Planning(unittest.TestCase):
+    def test_film_renderer_and_media_changes_build_each_desktop(self):
+        for path in ("bridges/bloodshot/crimson_studio.blood", "src/film_ui.blood", "src/studio_host.blood",
+                     "scripts/build-windows-bloodshot.ps1", "scripts/build-port-ffmpeg.sh", "scripts/package-linux.sh",
+                     "tests/test_film_gpu.py", "tests/test_directed_bloodshot.py",
+                     "tests/test_mcp_direction.py", "tests/test_bloodshot_recovery.py"):
+            self.assertTrue(plan.film_inputs([path]), path)
+        self.assertFalse(plan.film_inputs(["src/desktop.blood", "README.md", "docs/film-code.md"]))
+
     def test_independent_changes(self):
         self.assertEqual(plan.affected(["src/desktop.blood", "src/update.blood"]), "app")
         self.assertEqual(plan.affected(["ci/player/play.c", "tests/test_curves.c"]), "player")
@@ -48,7 +56,8 @@ class Planning(unittest.TestCase):
                 with patch.dict(os.environ, env), patch.object(plan, "api", side_effect=OSError) as api, \
                         patch.object(plan.subprocess, "check_output", side_effect=["abc", OSError()]):
                     plan.main()
-                    self.assertEqual(output.read_text(), "scope=all\ntree=abc\n")
+                    film = "film=true\n" if event == "pull_request" else ""
+                    self.assertEqual(output.read_text(), "scope=all\ntree=abc\n" + film)
                     self.assertEqual(api.called, event == "push" and ref == "refs/heads/main")
 
     def setUp(self):

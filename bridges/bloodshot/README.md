@@ -1,12 +1,12 @@
 # Local 3D with Bloodshot
 
-The Apple silicon app bundles one compiled film from the [approved Bloodshot revision](release.json). The editor sends settings and local artwork to that film. It renders with Metal and returns a clip to the normal Crimson timeline. Editing and rendering these shots require no account or provider key.
+Crimson bundles a film compiled against a [pinned revision](release.json) of [Anomaly’s Bloodshot](https://github.com/anomalyco/bloodshot). The editor sends settings and local artwork to the film and gets a clip back on the timeline. Editing and rendering these shots require no account or provider key. See [desktop support](../../docs/platform-parity.md#local-film-rendering) for GPU drivers and differences between releases.
 
-The film includes [BloodGrip](https://github.com/IchoTolotos/bloodgrip), vendored under `bloodgrip/` at upstream commit `11d4df0433af5e434c621bf3ec02e1b52d9391e2`. Directed studio moves use it for camera weight: `design.support` chooses the mount (`dolly` by default) and `design.shake` from 0 to 4 scales the visible body. The build copies the vendored library into the disposable Bloodshot tree, so offline and clean builds use the same reviewed source.
+The film includes [BloodGrip](https://github.com/IchoTolotos/bloodgrip), vendored under `bloodgrip/` at upstream commit `11d4df0433af5e434c621bf3ec02e1b52d9391e2`. The clothing example in `bloodshot/person.blood` uses the `DynamicShutterSpec` argument required by Bloodshot 0.1.2. Directed studio moves use BloodGrip for camera weight. `design.support` chooses the mount (`dolly` by default) and `design.shake` from 0 to 4 scales the visible body. The build copies the vendored library into the disposable Bloodshot tree, so offline and clean builds use the same reviewed source.
 
 ## Choose a scene
 
-On Apple silicon with the film installed, **3D** starts with **Product**. New storyboards choose Bloodshot first when the subject fits the studio. Existing shots retain their renderer. Choose Baku in **Renderer** to build a larger set.
+With the film installed, **3D** starts with **Product**. New storyboards choose Bloodshot first when the subject fits the studio. Existing shots retain their renderer. Choose Baku in **Renderer** to build a larger set.
 
 | Scene | Inputs | Renderer |
 | --- | --- | --- |
@@ -19,6 +19,16 @@ On Apple silicon with the film installed, **3D** starts with **Product**. New st
 A website capture loads the requested page in Chrome. Local text, pictures and products render offline. Set **Orbit** from −180° to 180° to turn the subject. In a directed shot, use `arc` for camera travel. **Light** adjusts brightness from 10% to 300%. **Roughness** ranges from 5% to 95%. **Samples** ranges from 1 to 64. Higher values generally reduce noise and take more time.
 
 **Preview film** on a local Auto storyboard uses up to 640 pixels, 24 fps and six samples. Explicit Draft uses up to eight frames per second and two samples. At export, Auto caps an unchanged writer-designed studio shot at 24 samples. Final uses the project format and your sample count. **Compare takes** can play two saved takes side by side or with a draggable split. **Blind** hides their names and randomizes the sides until you reveal them.
+
+## Build on Windows and Linux
+
+Follow the [native build instructions](../../docs/native-port.md). Run `scripts/build-port-ffmpeg.sh` first. Then run `scripts/build-windows-bloodshot.ps1` in PowerShell or `scripts/build-linux-bloodshot.sh` on Linux. Both validate the release archive, build in a private directory with the compiler pinned by Bloodshot, and check the program with `--params --json`. A packaged Film project needs no compiler or SDK. Building new [custom source](../../docs/film-code.md) does.
+
+The Windows package includes wgpu-native, the DirectX Shader Compiler and the FFmpeg shared libraries. The Linux package shares wgpu-native with the editor and keeps the Film libraries beside the renderer. The external FFmpeg and FFprobe tools handle H.264 export and inspection.
+
+The pinned portable host accepts a single small sampled mesh. The [pose helper](../../scripts/portable-bloodshot-pose.blood) applies validated vertex records to a private geometry buffer before submitting the frame. This keeps all 4,609 vertices in each pool. Droplets use moving instances of a shared mesh with the same start and end times as the Metal version. The [Linux shader helper](../../scripts/linux-bloodshot-half.wgsl) preserves the half-float layout on drivers that return black frames for native packing operations.
+
+Use `BLOODSHOT_GPU_INFO=1` for adapter details in the render notes. To require GPU tracing without CPU fallback, set `BLOODSHOT_TRACE=wgpu`. On Windows, `BLOODSHOT_WGPU_BACKEND=vulkan` or `d3d12` selects a backend. A software adapter can still run wgpu. Use the [hardware check](../../docs/platform-parity.md#local-film-rendering) to verify a real GPU.
 
 ## Build on Apple silicon
 
@@ -57,7 +67,8 @@ The command reads the checkout's `workspace.blood` and `scripts/BLOOD_SHA`, buil
 1. Check the upstream revision and review scheduler changes. The default build refuses a changed Metal header. If upstream has addressed the issue, try the **candidate only** with `--no-metal-patch`. Repeat full-resolution glass and long motion tests before retiring the guard.
 2. Update [release.json](release.json) in one edit. Set `version`, the full Git `revision`, and the `compiler` directory from the report. Set `archive_sha256` from the verified GitHub codeload tarball for that exact revision, using `shasum -a 256`. A local source directory without Git metadata is reported as unverified. The pinned archive is the reproducible source for a clean build. Review `bloodgrip/` against the newer Bloodshot API; the build always copies that bundled library into its disposable source tree.
 3. For a retained patch, review [metal-budget.patch](metal-budget.patch) against the new source and set `metal_header_sha256` to the digest of the original `src/mac/pathtrace_strips.h`. To explicitly approve upstream scheduling, set the value to `""`. A missing key is an error. Rerun the candidate without overrides to exercise the approved configuration.
-4. Run `python3 tests/test_bloodshot_upgrade.py --report /path/to/report.json`. Once approved, `./scripts/build-bloodshot.sh --fetch` checks the archive and rebuilds the working film. Run the studio checks below before packaging. The Mac app build automatically rechecks changes to the pin, film, builder or active patch.
+4. Check whether the portable renderer can now submit the full mesh poses directly. If the adapter is still needed, review the pose layout and update `history3d_sha256` from the unmodified `src/host/ffi/history3d.blood` in the pinned tarball. Review the Linux shader replacements against the same version.
+5. Run `python3 tests/test_bloodshot_upgrade.py --report /path/to/report.json`. Rebuild the Mac film with `./scripts/build-bloodshot.sh --fetch` and the Windows and Linux films with their [platform scripts](#build-on-windows-and-linux). Run the [desktop checks](../../docs/platform-parity.md#local-film-rendering) and test a trusted custom source on each system.
 
 ### Measured upgrade check
 

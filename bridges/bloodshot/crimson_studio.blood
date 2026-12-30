@@ -1187,6 +1187,24 @@ impl bloodshot.Painter for Studio {
     }
 }
 
+// The renderer can be invoked directly. Keep local drive paths on Windows
+// while rejecting relative paths, network shares and device namespaces.
+priv fn local_artwork(path: str, windows: bool) -> bool {
+    if windows {
+        return !path.starts_with("\\") && !path.starts_with("/") && std.path.is_fully_qualified_win(path)
+    }
+    path.starts_with("/") && !path.starts_with("//")
+}
+
+test "Studio artwork accepts native local files" {
+    assert local_artwork("/tmp/My image.png", false)
+    assert local_artwork("C:\\Film files\\mask.png", true)
+    assert local_artwork("d:/Images/Artwork.png", true)
+    assert !local_artwork("C:relative.png", true) && !local_artwork("relative.png", false)
+    assert !local_artwork("\\\\server\\mask.png", true) && !local_artwork("//server/mask.png", false)
+    assert !local_artwork("\\\\?\\C:\\mask.png", true)
+}
+
 priv fn model(mut g: bloodshot.Geometry3D, q: Settings, artwork: str) -> Model
     needs { bloodshot.Host } fails { bloodshot.Error } {
     if q.subject is .Product {
@@ -1196,7 +1214,7 @@ priv fn model(mut g: bloodshot.Geometry3D, q: Settings, artwork: str) -> Model
             .Vessel => vessel(mut g, q)?
         }
         if q.design.enabled && !artwork.is_empty() {
-            if !artwork.starts_with("/") || artwork.starts_with("//") || q.shape is .Vessel {
+            if !local_artwork(artwork, std.os.target_os() == 2u8) || q.shape is .Vessel {
                 fail bloodshot.err(.Cli, "Use a local letter mask with perfume or monolith.")
             }
             pieces.push(foil(mut g, q, bloodshot.decode_image_rgba(artwork)?)?)
@@ -1209,8 +1227,8 @@ priv fn model(mut g: bloodshot.Geometry3D, q: Settings, artwork: str) -> Model
         }
         return Model { pieces: move pieces, bounds }
     }
-    if !artwork.starts_with("/") || artwork.starts_with("//") {
-        fail bloodshot.err(.Cli, "Supply --set artwork=/absolute/path/to/local/image.png for this scene")
+    if !local_artwork(artwork, std.os.target_os() == 2u8) {
+        fail bloodshot.err(.Cli, "Supply the absolute path to a local image with --set artwork for this scene")
     }
     let img = bloodshot.decode_image_rgba(artwork)?
     if q.subject is .Lettering { return lettering(mut g, q, img)? }
@@ -2094,12 +2112,46 @@ priv fn varied(seed: u64, lane: u64) -> f32 {
     (bits >> 40u64).to_f32() / 16777216.0
 }
 
+// The Metal host traces analytical droplets. The pinned wgpu host cannot
+// trace SphereCloud3D, but it does trace moving mesh instances. Feed both
+// paths the same particles, including stretch, linear tint and shutter time.
+priv fn drop_poses(at: bloodshot.V3, size: f32, drop: bloodshot.Droplet) -> (bloodshot.Transform3D, bloodshot.Transform3D) {
+    let center = at.add(drop.position.mul(size))
+    let offset = drop.velocity.mul(size * 0.5)
+    let axis = drop.axis ?? drop.velocity
+    let diameter = 2.0 * drop.radius * size
+    let open = bloodshot.Transform3D.align_y(center.sub(offset), axis).scaled(diameter, diameter * drop.stretch, diameter)
+    (open, bloodshot.Transform3D { origin: center.add(offset), ..open })
+}
+
+priv fn spray_drop(mut cloud: bloodshot.SphereCloud3D, mut scene: bloodshot.Scene3D, ball: bloodshot.MeshId,
+    at: bloodshot.V3, size: f32, material: bloodshot.Material3D, drop: bloodshot.Droplet) {
+    if std.os.target() is .MacOs {
+        cloud.push_droplet(drop)
+        return
+    }
+    let (open, close) = drop_poses(at, size, drop)
+    let c = material.albedo
+    let mat = bloodshot.Material3D {
+        albedo: v(c.x * drop.tint.x, c.y * drop.tint.y, c.z * drop.tint.z), ..material.clone()
+    }
+    if drop.velocity.length() > 0.0 { scene.moving_instance(ball, open, close, mat) }
+    else { scene.instance(ball, open, mat) }
+}
+
 priv fn spray(fx: FilmEffect, k: FilmKit, mut scene: bloodshot.Scene3D, time: f32, shutter: f32) {
     let fluid = fx.kind == "fountain"
     let snow = fx.kind == "snow"
     let fire = fx.kind == "fire"
     let tint = rgb(fx.color)
     let at = xyz(fx.at)
+    let material = if snow {
+        bloodshot.Material3D { albedo: tint, roughness: 0.85, emission: tint.mul(0.26) }
+    } else if fluid {
+        bloodshot.Material3D { albedo: tint.lerp(v(1.0, 1.0, 1.0), 0.16), roughness: 0.101, metallic: 0.21, clearcoat: 0.96, coat_roughness: 0.049 }
+    } else {
+        bloodshot.Material3D { albedo: tint, emission: tint.mul(if fire { 6.3 } else { 14.0 }), shadow_group: 31u8 }
+    }
     let cloud = bloodshot.SphereCloud3D {}
     for i in 0..fx.count {
         let random = fx.seed * 137 + i
@@ -2117,7 +2169,7 @@ priv fn spray(fx: FilmEffect, k: FilmKit, mut scene: bloodshot.Scene3D, time: f3
             if fx.start > 0.0 && 3.6 * u > time * falling { continue }
             let spot = v(2.35 * dx * std.f32.sqrt(r) + 0.16 * std.f32.sin(flutter), -3.6 * u, 1.6 * dz * std.f32.sqrt(r) + 0.08 * std.f32.cos(flutter))
             if at.y + spot.y * fx.size >= 0.0 {
-                cloud.push_droplet(bloodshot.Droplet {
+                spray_drop(mut cloud, mut scene, k.ball, at, fx.size, material, bloodshot.Droplet {
                     position: spot, radius: 0.006 + width * 0.012
                     velocity: v(0.273 * std.f32.cos(flutter), -falling, -0.137 * std.f32.sin(flutter)).mul(shutter)
                 })
@@ -2132,7 +2184,7 @@ priv fn spray(fx: FilmEffect, k: FilmKit, mut scene: bloodshot.Scene3D, time: f3
             // Plumes narrow as buoyancy accelerates the embers.
             let x = dx * drift + age * 0.075 * std.f32.sin(9.7 * time + age)
             let heat = 1.0 - age * age
-            cloud.push_droplet(bloodshot.Droplet {
+            spray_drop(mut cloud, mut scene, k.ball, at, fx.size, material, bloodshot.Droplet {
                 position: v(x, 0.057 + rise * (0.54 + rise), dz * drift)
                 radius, stretch: 1.66, axis: .Some(v(0.13 * dx, 1.0, 0.13 * dz))
                 tint: v(heat, heat * heat, heat * heat * heat)
@@ -2151,21 +2203,16 @@ priv fn spray(fx: FilmEffect, k: FilmKit, mut scene: bloodshot.Scene3D, time: f3
             let motion = v(speed * dx, up - 9.81 * age, speed * dz)
             let rad = if fluid { 0.014 + 0.025 * width } else { 0.005 + 0.009 * width }
             let heat = if fluid { 1.0f32 } else { 1.0 - u * u }
-            cloud.push_droplet(bloodshot.Droplet {
+            spray_drop(mut cloud, mut scene, k.ball, at, fx.size, material, bloodshot.Droplet {
                 position: spot.sub(motion.mul(shutter * 0.5)), radius: rad, velocity: motion.mul(shutter)
                 stretch: if fluid { 1.0 + 0.24 * motion.length() } else { 1.42 }
                 axis: .Some(motion.unit()), tint: v(heat, heat, heat)
             })
         }
     }
-    let material = if snow {
-        bloodshot.Material3D { albedo: tint, roughness: 0.85, emission: tint.mul(0.26) }
-    } else if fluid {
-        bloodshot.Material3D { albedo: tint.lerp(v(1.0, 1.0, 1.0), 0.16), roughness: 0.101, metallic: 0.21, clearcoat: 0.96, coat_roughness: 0.049 }
-    } else {
-        bloodshot.Material3D { albedo: tint, emission: tint.mul(if fire { 6.3 } else { 14.0 }), shadow_group: 31u8 }
+    if std.os.target() is .MacOs {
+        scene.sphere_cloud(cloud, bloodshot.Transform3D.at(at).scaled(fx.size, fx.size, fx.size), material)
     }
-    scene.sphere_cloud(cloud, bloodshot.Transform3D.at(at).scaled(fx.size, fx.size, fx.size), material)
     if fluid {
         // The coherent core tapers as it leaves the nozzle, breaking up into
         // the simulated drops. Start with a short rise on a delayed emitter.
@@ -2302,6 +2349,18 @@ test "Crimson Film places the jump apex at its authored key and absorbs landing"
     let landed = acting(actor, FilmClock { t: 0.72, ..clock })
     assert landed.jump == 0.0 && landed.crouch > 0.92
     assert acting(actor, FilmClock { t: 1.0, ..clock }).crouch == 0.0
+}
+
+test "Crimson Film particle instances retain the cloud center, diameter, stretch and exposure" {
+    let drop = bloodshot.Droplet { position: v(1.0, 0.0, -1.0), radius: 0.125, velocity: v(0.5, 0.0, 0.0), stretch: 2.0 }
+    let (a, b) = drop_poses(v(0.0, 1.0, 0.0), 2.0, drop)
+    assert a.origin.x == 1.5 && b.origin.x == 2.5
+    assert a.origin.y == 1.0 && b.origin.z == -2.0
+    assert a.x.length() == 0.5 && a.y.x == 1.0 && a.z.length() == 0.5
+    let (c, d) = drop_poses(v(0.0, 0.0, 0.0), 1.0, bloodshot.Droplet {
+        position: v(0.0, 0.0, 0.0), radius: 0.5, stretch: 1.5, axis: .Some(v(0.0, 1.0, 0.0))
+    })
+    assert c.y.y == 1.5 && c.origin.distance(d.origin) == 0.0
 }
 
 test "Crimson Film reconstructs the same surface without the previous frame" {

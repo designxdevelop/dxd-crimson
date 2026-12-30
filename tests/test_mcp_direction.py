@@ -1,20 +1,27 @@
 """Offline public MCP contract. Run python3 tests/test_mcp_direction.py after building Crimson.
 
-Only data is exchanged. The test supplies a local editor binary as a discovery
-sentinel so every renderer guide is covered on machines without those engines.
+Only data is exchanged. The test supplies a Film control listing so every
+renderer guide is covered on machines without those engines.
 """
 from copy import deepcopy
 import json
 from pathlib import Path
+import shutil
+import sys
 import tempfile
 
+from stand_in import EXE, stand_in
 from test_direction import response, shot
 from test_story_length import cli, environment, manifest
 from test_studio import BINARY, ROOT, run
 
 
 def exercise(home):
-    env = dict(environment(home), BAKU_BIN=str(BINARY), BLENDER_BIN=str(BINARY), CRIMSON_BLOODSHOT_BIN=str(BINARY))
+    film = stand_in(home, "film", __file__, "--film")
+    encoder = home / ("ffmpeg" + EXE)
+    shutil.copy2(film, encoder)
+    env = dict(environment(home), BAKU_BIN=str(BINARY), BLENDER_BIN=str(BINARY),
+               CRIMSON_BLOODSHOT_BIN=str(film), FFMPEG_BIN=str(encoder))
     file = manifest(env)
 
     def rpc_raw(method, **params):
@@ -121,6 +128,13 @@ def exercise(home):
     assert "## blender_3d" not in prompt
     for engine in ("baku", "bloodshot"):
         assert "## " + engine + "_3d" in prompt, engine
+    incompatible = dict(env, CRIMSON_BLOODSHOT_BIN=str(BINARY))
+    other = json.loads(cli(incompatible, "cinemify", "reel", "--request"))["prompt"]
+    assert "## bloodshot_3d" not in other and "## baku_3d" in other
+    if sys.platform != "darwin":
+        # Same libx264 capability, but the wrong executable name for Film.
+        other = json.loads(cli(dict(env, FFMPEG_BIN=str(film)), "cinemify", "reel", "--request"))["prompt"]
+        assert "## bloodshot_3d" not in other and "## baku_3d" in other
     assert str(home) not in prompt and "unshared-reference" not in prompt and "gemini_text_model" not in prompt
     assert json.loads(prompt.split("Editorial input:\n")[-1])["requested_ids"] == ["shot-01", "shot-02"]
     call("cinemify_storyboard", source="wrong", response=response(), error="stale_direction")
@@ -253,5 +267,12 @@ def exercise(home):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--film", "-hide_banner", "-v", "error", "-encoders"]:
+        print(" V..... libx264 H.264")
+        sys.exit(0)
+    if sys.argv[1:] == ["--film", "--params", "--json"]:
+        print('{"params":[{"name":"film"}]}')
+        sys.exit(0)
+    assert "--film" not in sys.argv
     with tempfile.TemporaryDirectory(prefix="Crimson MCP direction ") as temp:
         exercise(Path(temp))

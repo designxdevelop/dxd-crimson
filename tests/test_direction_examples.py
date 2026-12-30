@@ -159,7 +159,8 @@ class DirectionExamples(unittest.TestCase):
         coast = json.loads(cli("scene", "tideline", "shot-01"))
         for field in ("environment", "camera", "finish", "lights"):
             self.assertEqual(coast.get(field), before.get(field))
-        changed = {a["id"] for a, b in zip(before["objects"], coast["objects"], strict=True) if a != b}
+        self.assertEqual(len(before["objects"]), len(coast["objects"]))
+        changed = {a["id"] for a, b in zip(before["objects"], coast["objects"]) if a != b}
         self.assertEqual(changed, {"lip", "tooth"})
         finishes = {m["id"]: m for m in coast["materials"]}
         slab = finishes["shore-slate"]

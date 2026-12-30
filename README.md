@@ -1,4 +1,4 @@
-# Crimson 2.0
+# Crimson 2.1
 
 Crimson is a free, open-source video studio for Mac, Windows and Linux. Direct a 3D scene, cut footage and mix sound on one timeline. Work in the desktop editor or ask a coding agent to edit the same project.
 
@@ -8,9 +8,11 @@ Crimson is a free, open-source video studio for Mac, Windows and Linux. Direct a
 
 We made *The Trouble With One Drop* in Crimson. Pip sets out to paint the C and ends up painting an ocean. [At 1:02](https://designxdevelop.com/tools/crimson/one-drop.mp4#t=62), the film cuts to the editor so you can see how we made him wave.
 
-## New in 2.0
+## New in 2.1
 
-Keep a cast and set across shots. Change a gesture on one key, have the camera follow an actor, or time a splash to the moment a hand reaches the water. The new **Film** controls are also available through [the CLI and MCP](docs/character-film.md#from-a-terminal).
+**Render Film shots locally on Mac, Windows and Linux.** Open the three-shot demo, change an expression and choose **Preview shot**. Crimson uses Metal on Mac, Vulkan or Direct3D 12 on Windows, and Vulkan on Linux.
+
+Keep a cast and set across shots. Change a gesture on one key, have the camera follow an actor, or time a splash to the moment a hand reaches the water. The **Film** controls are also available through [the CLI and MCP](docs/character-film.md#from-a-terminal).
 
 [![Crimson’s editor showing Pip beside the fountain, the Acting controls set to Wave and Happy, and the three shots on the timeline.](docs/images/film-editor.png)](https://designxdevelop.com/tools/crimson/docs/#first-edit)
 
@@ -29,10 +31,10 @@ curl -fsSL https://github.com/designxdevelop/dxd-crimson/releases/latest/downloa
 [Download the four starter projects](https://designxdevelop.com/tools/crimson/crimson-2-starter-scenes.zip), unzip the folder and choose **Open Project** in Crimson. Each project includes its finished clips, so you can play and edit the timeline on all three platforms without an API key.
 
 1. Open `Pip's wave.crimson` and play the 4.5-second shot.
-2. [Compare Pip’s wave and bow](https://designxdevelop.com/tools/crimson/docs/#first-edit). To try it in the Mac app, select **A little hello**, open **Acting**, change **Wave** to **Bow** and choose **Preview shot**.
+2. [Compare Pip’s wave and bow](https://designxdevelop.com/tools/crimson/docs/#first-edit). To try it in Crimson, select **A little hello**, open **Acting**, change **Wave** to **Bow** and choose **Preview shot**.
 3. On any platform, try [trimming 12 frames](https://designxdevelop.com/tools/crimson/docs/#edit-footage) from the original shot. Choose **Export** and select H.264 MP4 to save a copy.
 
-Crimson 2.0 includes the Film renderer in the Mac app. See [platform support](docs/platform-parity.md#where-systems-differ) for local 3D options on Windows and Linux.
+On Windows and Linux, use **2.1.0 or later** to render new Film shots. Run `crimson doctor` to check the local renderer. See [GPU requirements and driver checks](docs/platform-parity.md#local-film-rendering).
 
 ## What you can make
 
@@ -58,7 +60,7 @@ Choose **Local 3D** and **Storyboard only** to review the plan first. A provider
 
 Drag a clip edge to trim, press **S** to split at the playhead, or open **Words** to cut speech by its transcript. In **Motion**, animate text and layers with keyframes. In **Workshop**, preview an edit plan before applying it.
 
-To try the Mac app’s Film renderer from a terminal, use a fresh project ID. If `crimson` isn’t on your path, run `/Applications/Crimson.app/Contents/MacOS/Crimson` in its place.
+To try Film from a terminal, use a fresh project ID. On Mac, you can also run `/Applications/Crimson.app/Contents/MacOS/Crimson`.
 
 ```sh
 crimson init Courtyard --id courtyard --empty --fps 24 --size 1280x720
@@ -116,12 +118,13 @@ Crimson is written in [Blood](https://blood-lang.org/). For [Windows and Linux](
 ```sh
 ./scripts/build.sh                      # checks, tests, lints and builds bin/crimson
 ./bin/crimson app
-./scripts/build-macos-app.sh            # bundles dist/Crimson.app with Bloodshot on Apple silicon
+./scripts/build-macos-app.sh            # bundles dist/Crimson.app with the Film renderer
 ./scripts/build-macos-app.sh --preview  # separate Studio Preview app and workspace
 python3 tests/test_color.py             # HDR, alpha, playback and framing
 python3 tests/test_studio.py            # command line and local automation API
 python3 tests/test_story_length.py --with-mock  # timing and section continuity
-python3 tests/test_bloodshot.py          # GPU smoke test on Apple silicon
+python3 tests/test_bloodshot.py          # product, lettering and screen renders
+python3 tests/test_film_gpu.py --hardware  # verify the GPU and decode three moving shots
 python3 tests/test_films.py             # short films, with a stand-in for the paid models
 ```
 

@@ -78,6 +78,16 @@ install() {
     fi
   done
 
+  # Check native dependencies without requesting a GPU or a display. Keep
+  # the editor usable on machines where only the optional Film host fails.
+  film="$new/Crimson/share/bridges/bloodshot/crimson_studio"
+  if [ -f "$film" ] && ! env -i "$film" --params --json >"$new/why" 2>&1; then
+    cat "$new/why" >&2
+    echo "Install the following libraries to preview and render Film shots:" >&2
+    packages "glu fribidi libexif cairo" "libglu1-mesa libfribidi0 libexif12 libcairo2" \
+      "mesa-libGLU fribidi libexif cairo" "libGLU1 libfribidi0 libexif12 libcairo2" >&2
+  fi
+
   if [ -e "$APP" ]; then mv "$APP" "$new/old"; fi
   mv "$new/Crimson" "$APP"
   if [ -e "$LINK" ] && [ ! -L "$LINK" ]; then echo "Left your own $LINK as it is."; else ln -sf "$APP/bin/crimson" "$LINK"; fi

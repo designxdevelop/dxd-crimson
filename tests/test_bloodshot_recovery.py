@@ -130,6 +130,21 @@ os.execv(film, [film, *args])
         render("all", ["f0"], **{name: value})
         restore()
 
+    # Load a real exposure override from a relative file and interrupt again.
+    # Identical inline JSON can resume it. Rewriting the same file, changing
+    # the inline exposure, or losing the file must start at the first frame.
+    params = home / "exposure settings.json"
+    low, high = '{"exposure":-1}', '{"exposure":2}'
+    params.write_text(low, encoding="utf-8")
+    render("f10", ["f0", "f10"], BLOODSHOT_PARAMS=params.name)
+    render("f10", ["f10"], BLOODSHOT_PARAMS=f"  {low}  ")
+    params.write_text(high, encoding="utf-8")
+    render("all", ["f0"], BLOODSHOT_PARAMS=params.name)
+    render("all", ["f0"], BLOODSHOT_PARAMS=high)
+    params.unlink()
+    render("all", ["f0"], BLOODSHOT_PARAMS=params.name)
+    restore()
+
     # Binary identity changes even at the same executable path.
     original = wrapper.read_bytes()
     wrapper.write_bytes(original + b"\n# new film revision\n")
