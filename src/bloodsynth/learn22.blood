@@ -1,0 +1,175 @@
+// Adapted from Bloodsynth. See NOTICE.md for source and license details.
+/// Conditional spectral texture synthesis for offline Foley.
+/// The dictionary contains amplitudes and event statistics only. The
+/// spectrum, phase, state trajectory and stereo image are generated here.
+namespace dxd_crimson.bloodsynth
+
+priv fn code22(bank:str,i:u64)->f64 {
+    let b=bank.byte(i)
+    (if b>92 {b-38} else {b-37}).to_f64()
+}
+
+priv fn state22(bank:str,t:u64,last:u64,noise:f64)->u64 {
+    let p=[0.0f64;32]
+    let sum=0.0
+    for s in 0..32 {
+        let count=code22(bank,32*(529+32+t)+s)
+        let trans=code22(bank,32*529+32*last+s)
+        let likelihood=if t==0 {1.0} else {1.0+0.12*trans*trans}
+        sum+=count*count*likelihood
+        p[s]=sum
+    }
+    let point=(0.5+noise*0.5)*sum
+    for s in 0..32 {if p[s]>point {return s}}
+    0
+}
+
+priv struct Synth22 {
+    bank:str
+    gain:Vec<f64>
+    re:Vec<f32>
+    im:Vec<f32>
+    pcm:Vec<f32>
+    start:u64
+    ratio:f64
+}
+
+priv fn grain22(mut b:Synth22,c:Cue,seed:u64,s:u64,center:u64,level:f64,phase:u64) {
+    let end=b.start+c.length
+    if center+384<=b.start || center>=end+384 {return}
+    let offset=s*529
+    let peak=b.gain[code22(b.bank,offset+16).to_u64()]
+    let sec=phase.to_f64()*0.008
+    let contour=std.f64.exp(-45.0*sec)
+    peak=0.35+0.55*peak
+    peak*=contour
+    if peak<0.0002 {return}
+    let power=0.000000001
+    let detune=b.ratio*(1.0+c.roughness*0.028*gesture_noise(seed,3547))
+    b.re[0]=0.0
+    b.im[0]=0.0
+    b.re[512]=0.0
+    b.im[512]=0.0
+    for k in 1..512 {
+        let pos=k.to_f64()/detune
+        let j=pos.to_u64()
+        let mag=0.0f64
+        if j>0 && j<511 {
+            let l=b.gain[code22(b.bank,offset+17+j).to_u64()]
+            let r=b.gain[code22(b.bank,offset+18+j).to_u64()]
+            let bright=k.to_f64()/(52.0+k.to_f64())
+            let tilt=std.f64.exp((c.color-0.73-0.55*c.wetness)*(2.9*bright-0.75))
+            mag=(l+(r-l)*(pos-j.to_f64()))*tilt
+            mag*=std.f64.sqrt(mag)
+        }
+        let phi=gesture_noise(seed,k)*std.f64.PI
+        b.re[k]=(mag*std.f64.cos(phi)).to_f32()
+        b.re[1024-k]=b.re[k]
+        b.im[k]=(mag*std.f64.sin(phi)).to_f32()
+        b.im[1024-k]= -b.im[k]
+        power+=mag*mag
+    }
+    audio.ifft_radix2_inplace(mut b.re,mut b.im,1024)
+    let gain=0.72*level*peak*1024.0/std.f64.sqrt(2.0*power)
+    let pan=0.14*gesture_noise(seed,999)
+    let first=if center<b.start+384 {b.start+384-center} else {0u64}
+    let stop=std.num.min(768u64,end+384-center)
+    for i in first..stop {
+        let t=center+i-384
+        let frame=2*(t-b.start)
+        let j=std.num.min(16u64,(i+24)/48)
+        let a=code22(b.bank,offset+(if j>0 {j-1} else {0u64}))
+        let d=code22(b.bank,offset+std.num.min(15u64,j))
+        let env=(a+(d-a)*((i+24)%48).to_f64()/48.0)/21.0
+        let fine=std.f64.pow(0.15+env*0.85,1.06+1.2*c.roughness)
+        let w=std.f64.sin(std.f64.PI*(i.to_f64()+0.5)/768.0)
+        let x=b.re[i].to_f64()*gain*fine*w
+        b.pcm[frame]+=(x*(1.0-pan)).to_f32()
+        b.pcm[frame+1]+=(x*(1.0+pan)).to_f32()
+    }
+}
+
+priv fn event22(mut b:Synth22,c:Cue,at:u64,seed:u64,span:u64,level:f64) {
+    let n=b.bank.len()/32-529-32
+    let last=0u64
+    let count=(span+383)/384
+    for i in 0..count {
+        let center=at+i*384
+        if center>=b.start+c.length+384 {break}
+        let phase=i*n/count
+        last=state22(b.bank,phase,last,gesture_noise(seed,i))
+        let salt=std.rand.splitmix_word(seed,i+701)
+        grain22(mut b,c,salt,last,center,level,phase)
+        resonate22(mut b,salt,last,center,level,phase)
+    }
+}
+
+priv fn learn22(c:Cue,start:u64,total:u64)->audio.Buffer {
+    let pitch=std.f64.pow(2.0,1.28*(c.pitch-0.5)+0.93*(0.5-c.scale)+0.08*gesture_noise(c.seed,755))
+    let lut=Vec.new<f64>()
+    for i in 0..89 {lut.push(std.f64.exp((i.to_f64()-88.0)/9.4))}
+    let b=Synth22 {bank:learned22(),gain:move lut,re:Vec.filled<f32>(1024,0.0),im:Vec.filled<f32>(1024,0.0),
+        pcm:Vec.filled<f32>(2*c.length,0.0),start,ratio:pitch}
+    {
+        let factor=0.82+0.36*c.scale+0.095*gesture_noise(c.seed,838)
+        let span=std.num.min(total,((350.0*48.0)*factor).to_u64())
+        event22(mut b,c,0,c.seed,span,1.0)
+    }
+    let gain=(0.12+0.32*c.force)*1.24
+    for i in 0..c.length {
+        let t=start+i
+        let fade=world_curve(t.to_f64()/24.0)*world_curve((total-1-t).to_f64()/std.num.min(600.0,total.to_f64()*0.16))
+        for j in 2*i..2*i+2 {
+            let x=b.pcm[j].to_f64()*gain
+            b.pcm[j]=(fade*x/std.f64.sqrt(1.0+x*x)).to_f32()
+        }
+    }
+    position(mut b.pcm[0..2*c.length],c.pan,1.0)
+    audio.Buffer {sample_rate:48000,samples:move b.pcm}
+}
+
+// Sustain narrow resonant peaks excited by the first contact.
+priv fn resonate22(mut b:Synth22,seed:u64,state:u64,at:u64,level:f64,phase:u64) {
+    if phase>0 {return}
+    let k=state*529
+    let strength=b.gain[code22(b.bank,k+16).to_u64()]
+    strength=0.55+strength*0.45
+    let modes=7u64
+    let low=5u64
+    let high=39u64
+    let count=b.pcm.len()/2
+    for m in 0..modes {
+        let salt=std.rand.splitmix_word(seed,2832+m)
+        let best=0.0
+        let bin=low
+        for j in 0..16 {
+            let pick=low+std.rand.splitmix_word(salt,j)%(high-low)
+            let mag=b.gain[code22(b.bank,k+17+pick).to_u64()]
+            if mag>best {best=mag;bin=pick}
+        }
+        let hz=46.875*(bin.to_f64()+0.45*gesture_noise(salt,17))*b.ratio
+        if hz>=19000.0 {continue}
+        let life=0.142*(1.0+0.42*gesture_noise(salt,18))
+        let t=at
+        let stop=std.num.min(b.start+count,t+(48000.0*life).to_u64())
+        if stop<=b.start || t>=stop {continue}
+        let angle=TAU*hz/48000.0
+        let decay=std.f64.exp(-6.4/(48000.0*life))
+        let a=std.f64.cos(angle)*decay
+        let d=std.f64.sin(angle)*decay
+        let pan=gesture_noise(salt,20)*0.11
+        let amp=0.52*level*strength
+        let x=amp*gesture_noise(salt,24)
+        let y=0.0f64
+        for i in t..stop {
+            let old=x
+            x=a*x-d*y
+            y=d*old+a*y
+            if i>=b.start {
+                let base=2*(i-b.start)
+                b.pcm[base]+=(y*(1.0-pan)).to_f32()
+                b.pcm[base+1]+=(y*(1.0+pan)).to_f32()
+            }
+        }
+    }
+}

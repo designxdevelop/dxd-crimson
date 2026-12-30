@@ -21,6 +21,7 @@ strip --strip-unneeded "$APP/lib/libwgpu_native.so"
 
 cp LICENSE "$APP/share/LICENSE.txt"
 cp THIRD-PARTY-NOTICES.txt "$APP/share/"
+cp src/bloodsynth/NOTICE.md "$APP/share/Bloodsynth-NOTICE.md"
 mapfile -t SHARE_INPUTS < <(python3 ci/package_inputs.py --linux-share)
 cp -R "${SHARE_INPUTS[@]}" "$APP/share/"
 install -Dm644 scripts/crimson-film-code.py "$APP/share/scripts/crimson-film-code.py"

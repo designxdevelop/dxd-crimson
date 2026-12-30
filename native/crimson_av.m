@@ -65,6 +65,7 @@ enum { SLOT_VIEWER = 1, SLOT_TIMELINE = 2, KIND_PIXEL_BUFFER = 1 };
 
 // crimson_av_pull(): the playhead frame in the low 32 bits, these flags above it.
 static const uint64_t PULL_PLAYING = 1uLL << 32, PULL_ENDED = 1uLL << 33, PULL_MEDIA = 1uLL << 34, PULL_TYPED = 1uLL << 35, PULL_LEFT = 1uLL << 36, PULL_SETTINGS = 1uLL << 37, PULL_UPDATE = 1uLL << 38, PULL_REPLY = 1uLL << 39, PULL_SENT = 1uLL << 40, PULL_MENU = 1uLL << 41;
+static const uint64_t PULL_AUDITION_DONE = 1uLL << 43, PULL_AUDITION_FAILED = 1uLL << 44;
 
 static uint64_t g_host;
 static int g_pipe[2] = { -1, -1 };
@@ -314,6 +315,90 @@ uint64_t crimson_av_fill(void) {
 
 // ---- Playback -------------------------------------------------------------------------------
 
+// A preview never replaces the player's edit. Device startup and shutdown can
+// block, so the audio engine and its node belong to a serial queue. Tickets
+// keep a late completion from stopping a newer sound.
+static dispatch_queue_t g_audition_queue;
+static AVAudioEngine *g_audition_engine;
+static AVAudioPlayerNode *g_audition_node;
+static _Atomic uint64_t g_audition; // current ticket, 0 when done, UINT64_MAX on device failure
+static bool g_audition_pending; // only the UI thread reads and writes this
+
+static void stop_audition(void) {
+    [g_audition_node stop];
+    [g_audition_engine stop];
+    g_audition_node = nil;
+    g_audition_engine = nil;
+}
+
+static void finish_audition(uint64_t ticket, bool failed) {
+    if (atomic_compare_exchange_strong(&g_audition, &ticket, failed ? UINT64_MAX : 0)) {
+        poke();
+        stop_audition();
+    }
+}
+
+static void interrupt_audition(void) {
+    if (atomic_exchange(&g_audition, 0)) {
+        dispatch_async(g_audition_queue, ^{ stop_audition(); });
+        poke();
+    }
+}
+
+static void start_audition(AVAudioPCMBuffer *pcm, uint64_t ticket) {
+    if (g_audition != ticket) return;
+    @try {
+        [g_audition_node stop];
+        if (!g_audition_engine) {
+            AVAudioEngine *engine = [AVAudioEngine new];
+            AVAudioPlayerNode *node = [AVAudioPlayerNode new];
+            [engine attachNode:node];
+            [engine connect:node to:engine.mainMixerNode format:pcm.format];
+            g_audition_engine = engine;
+            g_audition_node = node;
+        }
+        if (!g_audition_engine.running && ![g_audition_engine startAndReturnError:nil]) {
+            finish_audition(ticket, true);
+            return;
+        }
+        if (g_audition != ticket) return;
+        [g_audition_node scheduleBuffer:pcm completionCallbackType:AVAudioPlayerNodeCompletionDataPlayedBack
+            completionHandler:^(AVAudioPlayerNodeCompletionCallbackType type) {
+                (void)type;
+                dispatch_async(g_audition_queue, ^{ finish_audition(ticket, false); });
+            }];
+        [g_audition_node play];
+    } @catch (NSException *error) {
+        // A missing audio component or a disconnected output can raise in AVFAudio.
+        finish_audition(ticket, true);
+    }
+}
+
+uint64_t crimson_av_audition(const float *samples, size_t count) {
+    if (!count) { interrupt_audition(); return 1; }
+    if (!g_host || g_rate != 0 || !samples || count % 2 || count > 16 * 48000 * 2) return 0;
+    @autoreleasepool {
+        AVAudioFormat *format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:48000 channels:2];
+        if (!format) return 0;
+        AVAudioFrameCount frames = (AVAudioFrameCount)(count / 2);
+        AVAudioPCMBuffer *pcm = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format frameCapacity:frames];
+        if (!pcm) return 0;
+        pcm.frameLength = frames;
+        float *const *channels = pcm.floatChannelData;
+        for (size_t i = 0; i < frames; i++) {
+            channels[0][i] = samples[i * 2];
+            channels[1][i] = samples[i * 2 + 1];
+        }
+        static uint64_t next;
+        uint64_t ticket = ++next;
+        if (!g_audition_queue) g_audition_queue = dispatch_queue_create("crimson.audition", DISPATCH_QUEUE_SERIAL_WITH_AUTORELEASE_POOL);
+        g_audition_pending = true;
+        g_audition = ticket;
+        dispatch_async(g_audition_queue, ^{ start_audition(pcm, ticket); });
+        return 1;
+    }
+}
+
 // A second of silence: one sample of it at the end keeps the composition as long as the edit, even
 // when the last shots have no media yet.
 static AVAssetTrack *silence_track(void) {
@@ -362,6 +447,7 @@ uint64_t crimson_av_load(const uint8_t *json, size_t len) {
     @autoreleasepool {
         NSDictionary *e = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:json length:len] options:0 error:nil];
         if (![e isKindOfClass:NSDictionary.class]) return 0;
+        interrupt_audition();
         CGSize size = CGSizeMake([e[@"w"] doubleValue], [e[@"h"] doubleValue]);
         g_fps = MAX(1, [e[@"fps"] intValue]);
         g_frames = [e[@"frames"] longLongValue];
@@ -493,6 +579,7 @@ static void seek_next(void) {
 
 uint64_t crimson_av_seek(uint64_t frame) {
     @autoreleasepool {
+        interrupt_audition();
         g_want = (int64_t)frame;
         g_ended = false;
         seek_next();
@@ -503,6 +590,7 @@ uint64_t crimson_av_seek(uint64_t frame) {
 // `percent` is the speed times 100; 0 pauses, a negative speed plays backwards.
 uint64_t crimson_av_play(int64_t percent) {
     @autoreleasepool {
+        interrupt_audition();
         g_rate = (float)percent / 100.0f;
         if (g_rate == 0) [g_player pause];
         else if (!g_seeking && g_want < 0) g_player.rate = g_rate;
@@ -547,6 +635,15 @@ uint64_t crimson_av_pull(void) {
             g_rate = 0;
         }
         if (g_rate != 0) flags |= PULL_PLAYING;
+        if (g_audition_pending) {
+            uint64_t ticket = g_audition;
+            if (!ticket || ticket == UINT64_MAX) {
+                g_audition_pending = false;
+                g_audition = 0;
+                flags |= PULL_AUDITION_DONE;
+                if (ticket) flags |= PULL_AUDITION_FAILED;
+            }
+        }
         if (atomic_exchange(&g_media, false)) flags |= PULL_MEDIA;
         if (g_typed) flags |= PULL_TYPED;
         if (g_left) flags |= PULL_LEFT;

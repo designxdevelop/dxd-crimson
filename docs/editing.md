@@ -37,7 +37,16 @@ Open **Media** to import footage, photos and sound without adding them to the ti
 
 Import audio files together or add them one by one from **Media** to place them in sequence. Moving the playhead or changing the selection starts a new sequence. A new voice looks for space between other voice lines and on-camera dialogue. As recordings finish, Crimson adjusts the lines it placed to fit their actual lengths. Drag or nudge a line to choose its position yourself. Music and effects can still play under speech.
 
-To change a generated music clip or sound effect, select it and edit its prompt, pick a **Genre** (typing narrows the genre suggestions), or write **Feedback for the next take**. **Rerun music** or **Rerun effect** makes a new take from the prompt, genre and feedback; the feedback stays with the clip, so you can keep adjusting it. Imported sounds have no prompt and are left as they are.
+### Sound effects
+
+1. Move the playhead to the action and open **Effect**. Click a sound in **Bloodsynth** to hear it. This leaves the timeline as it was.
+2. Adjust **Pitch**, **Force** or **Variation** and press **Preview**. The same settings reproduce the same sound.
+3. Press **Add at playhead**. With **Pinned to shot** on, the sound follows the shot when you trim earlier clips. Turn it off for a fixed time.
+4. Select the effect and choose **Edit sound** to try another take. **Update sound** replaces it in place. **Undo** restores the earlier take.
+
+These 16 presets run offline. For a custom prompt, choose **Effect → Describe with ChatGPT**. Change the prompt or write **Feedback for the next take** and choose **Rerun effect**. Music also accepts a **Genre** and has its own **Rerun music** button.
+
+### Imported files
 
 Crimson copies what you import into the project, in the background. You can use a clip right away: until its copy is complete, Crimson uses the original. The originals are never moved or deleted. Footage in a project from an earlier version stays where it is until you choose **Copy into project**.
 

@@ -39,6 +39,7 @@ Each cell names the strongest check completed for that feature. **App** means a 
 | Voiceover streaming, partial responses and service errors | Double | Double | Double |
 | One to four takes, keep old files, switch takes and retry | Double | Test | Double |
 | Sound effects through Codex | Double | Test | Double |
+| Local Bloodsynth WAVs, previews and editable effects | Media, layout | Media and mixer test under Wine, native run open | Media, ARM64 and x86-64 |
 | Motion rows, graph, easing, keyframes, grouping and transforms | Test | Test | Test |
 | Editor and compositor numeric agreement | 42,242 checks | 42,242 checks | 42,242 checks |
 | Text by character, word and line, parents, four matte modes and shutter blur | Media | Media | Media |
@@ -61,6 +62,16 @@ Each cell names the strongest check completed for that feature. **App** means a 
 | Installer and removal | Open | Package | Package |
 
 The checks live in [the build workflow](../.github/workflows/build.yml), [the Mac suite](../ci/mac.py), [the player harness](../ci/player/run.sh) and [tests](../tests). `blood test` covers shared editor state and platform-specific branches. Frame tests decode the exported files. Service tests use local stand-ins and synthetic credentials. No live generation is required.
+
+## Offline sound effects
+
+**Effect** uses the same Bloodsynth presets, project settings, CLI and MCP tool on all three desktops. Local previews use AVFoundation on Mac and the existing miniaudio player on Windows and Linux. Project audio is ordinary stereo WAV at 48 kHz.
+
+The CLI, MCP, shot anchors, portable projects and preview mixer were exercised on an Apple M2 Max and in AlmaLinux 9 containers on that Mac, both ARM64 and emulated x86-64. The export check used a four-impact timeline. The Linux runs regenerated missing WAVs from a Mac project before export. The first emulated x86-64 video encode stalled. Two subsequent exports completed, and the hit times agreed with Mac and ARM64 to within one sample.
+
+The Windows x64 synthesis and playback tests ran under Wine 11.0 on the same Mac. All 16 presets at two settings each produced byte-identical WAVs to the Mac build. A separate Windows test program used the sound commands to edit a Mac project and the Mac build reopened it with the changes intact. These checks cover the engine and project code. The packaged editor on Windows and physical speaker output on all three systems remain open.
+
+After building Crimson, run `python3 tests/test_bloodsynth.py` for the CLI and MCP checks and `python3 tests/test_audition.py` for the speaker-free mixer test.
 
 ## Local Film rendering
 

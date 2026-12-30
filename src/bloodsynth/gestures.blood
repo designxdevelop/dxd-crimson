@@ -1,0 +1,162 @@
+// Adapted from Bloodsynth. See NOTICE.md for source and license details.
+/// Original procedural gestures. A seed selects the strike point, body
+/// detune, foot pressure and texture. All times are on the cue clock.
+namespace dxd_crimson.bloodsynth
+
+priv fn gesture_id(key: str) -> Option<u64> {
+    match key {
+        "gesture.steel-shell" => .Some(1)
+        "gesture.oak-block" => .Some(2)
+        "gesture.glass-rim" => .Some(3)
+        "gesture.padded-drop" => .Some(4)
+        "gesture.appliance" => .Some(32)
+        "gesture.roll" => .Some(36)
+        "gesture.wood-knock" => .Some(40)
+        "gesture.rubber-rebound" => .Some(44)
+        "gesture.indicator" => .Some(47)
+        "gesture.dash-relay" => .Some(53)
+        "gesture.coin-edge" => .Some(55)
+        "gesture.panel-knock" => .Some(58)
+        "gesture.can-tab" => .Some(61)
+        "gesture.carbonation" => .Some(62)
+        "gesture.dc-motor" => .Some(63)
+        "gesture.bolt-slide" => .Some(65)
+        "gesture.coin-settle" => .Some(66)
+        _ => .None
+    }
+}
+
+priv fn gesture_noise(seed:u64,i:u64)->f64 {
+    (std.rand.splitmix_word(seed,i)>>11).to_f64()/4503599627370496.0-1.0
+}
+
+priv struct Gesture {
+    pcm:Vec<f32>
+    id:u64
+    start:u64
+    end:u64
+    total:u64
+    seed:u64
+    pitch:f64
+    force:f64
+    color:f64
+    grit:f64
+    damp:f64
+}
+
+priv fn gesture_put(mut g:Gesture,frame:u64,x:f64,pan:f64) {
+    let k=2*(frame-g.start)
+    g.pcm[k]+=(x*(1.0-pan)).to_f32()
+    g.pcm[k+1]+=(x*(1.0+pan)).to_f32()
+}
+
+// A single damped mode with absolute phase and exponential loss.
+// Advance with a complex rotation to avoid a trigonometric pair per frame.
+priv fn gesture_ring(mut g:Gesture,at:u64,hz:f64,life:f64,amp:f64,pan:f64) {
+    let start=std.num.max(at,g.start)
+    let stop=std.num.min(g.end,at+(life*48000.0).to_u64())
+    if start>=stop || hz>=20500.0 {return}
+    let omega=TAU*hz/48000.0
+    let fall= -7.4/(life*48000.0)
+    let c=std.f64.cos(omega)*std.f64.exp(fall)
+    let s=std.f64.sin(omega)*std.f64.exp(fall)
+    let t=(start-at).to_f64()
+    let level=amp*std.f64.exp(fall*t)
+    let x=std.f64.cos(omega*t)*level
+    let y=std.f64.sin(omega*t)*level
+    for i in start..stop {
+        gesture_put(mut g,i,y,pan)
+        let old=x
+        x=c*x-s*y
+        y=c*y+s*old
+    }
+}
+
+// The short noise of physical contact and the lower-frequency pressure
+// pulse are distinct from the modes of the object and its floor.
+priv fn gesture_scuff(mut g:Gesture,at:u64,ms:u64,level:f64,bright:f64) {
+    let end=std.num.min(g.end,at+ms*48)
+    if at>=end {return}
+    let air=0.0
+    let wall=0.0
+    let cutoff=std.num.clamp(bright*(0.22+g.color),0.017,0.94)
+    let release=48000.0/(ms.to_f64()*48.0)
+    let salt=std.rand.splitmix_word(g.seed,at)
+    let decay=std.f64.exp(-5.8*release/48000.0)
+    let power=level
+    for i in at..end {
+        let f=gesture_noise(salt,i)
+        air+=cutoff*(f-air)
+        wall+=0.013*(air-wall)
+        let t=i-at
+        let envelope=std.num.min(1.0,t.to_f64()/18.0)
+        if i>=g.start {gesture_put(mut g,i,power*(air-wall)*envelope,0.0)}
+        power*=decay
+    }
+}
+
+priv fn gesture_impact(mut g:Gesture) {
+    let k=g.id
+    let ratio:[f64;7]=match k {
+        0=>[1.0,1.997,2.015,2.396,3.008,4.033,5.226]
+        1=>[1.0,1.405,2.72,3.09,4.36,6.31,9.92]
+        2=>[1.0,1.921,2.611,4.28,5.54,8.7,12.44]
+        3=>[1.0,1.008,2.668,2.717,5.108,6.84,8.81]
+        _=>[1.0,1.36,1.70,2.91,3.477,4.24,5.94]
+    }
+    let base=[284.0f64,468.0,219.0,955.0,79.0][k]*g.pitch
+    let decay=[4.16f64,1.28,0.36,1.92,0.22][k]*g.damp
+    let tap=0.32+0.24*gesture_noise(g.seed,90)
+    let power=if k==4 {0.31} else {0.236}
+    for j in 0..7 {
+        let rank=j.to_f64()
+        let hz=base*ratio[j]*(1.0+0.0027*gesture_noise(g.seed,33+j))
+        let weight=0.37+0.63*std.f64.sin(std.f64.PI*(rank+1.0)*tap).abs()
+        let amp=power*weight/(1.0+rank*(0.22+0.63*(1.0-g.color)))
+        let sustain=decay/(1.0+rank*0.23)
+        let pan=0.23*gesture_noise(g.seed,58+j)
+        gesture_ring(mut g,8,hz,sustain,amp,pan)
+    }
+    let width=[52u64,44,89,26,196][k]
+    let sharp=[0.64f64,0.72,0.38,0.81,0.055][k]
+    gesture_scuff(mut g,2,width,0.36,sharp)
+}
+
+priv fn gesture_render(c:Cue)->Option<audio.Buffer> {
+    let id=gesture_id(c.sound) ?? return .None
+    let start=0u64
+    let total=c.length
+    if id==66 {return .Some(coin27(c,start,total))}
+    if id==65 {return .Some(bolt27(c,start,total))}
+    if id==61 || id==62 || id==63 {return .Some(machine27(c,id,start,total))}
+    if id==58 {return .Some(contacts27(c,id,start,total))}
+    if id==53 || id==55 {return .Some(material24(c,id,start,total))}
+    if id==47 {return .Some(material23(c,id,start,total))}
+    if id==36 {return .Some(roll21(c,start,total))}
+    if id==40 {return .Some(learn22(c,start,total))}
+    if id==44 {return .Some(contact22(c,start,total))}
+    let pitch=std.f64.pow(2.0,(c.pitch-0.5)*1.93+(0.5-c.scale)*1.38+0.027*gesture_noise(c.seed,765))
+    let g=Gesture {pcm:Vec.filled<f32>(2*c.length,0.0),id,start,end:start+c.length,total,seed:c.seed,pitch,
+        force:c.force,color:c.color,grit:c.roughness,damp:(0.61+0.78*c.scale)*(1.0-0.71*c.wetness)}
+    if id<5 {gesture_impact(mut g)}
+    else {motor21_load(mut g)}
+    let bed=id==32
+    let attack=if bed {1224.0} else {16.0}
+    let release=if bed {3360.0} else {552.0}
+    let left=0.0
+    let right=0.0
+    let gain=0.27+0.96*c.force
+    for i in 0..c.length {
+        let t=start+i
+        let boundary=world_curve(t.to_f64()/std.num.min(attack,total.to_f64()*0.15))*
+            world_curve((total-1-t).to_f64()/std.num.min(release,total.to_f64()*0.24))
+        let l=g.pcm[2*i].to_f64()*gain
+        let r=g.pcm[2*i+1].to_f64()*gain
+        left+=0.0012*(l-left)
+        right+=0.0012*(r-right)
+        g.pcm[2*i]=((l-left)*boundary/std.f64.sqrt(1.0+l*l)).to_f32()
+        g.pcm[2*i+1]=((r-right)*boundary/std.f64.sqrt(1.0+r*r)).to_f32()
+    }
+    position(mut g.pcm[0..2*c.length],c.pan,1.0)
+    .Some(audio.Buffer {sample_rate:48000,samples:move g.pcm})
+}

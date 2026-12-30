@@ -94,6 +94,7 @@ OpenCode adds the server name in front of each tool, so `crimson_doctor` is list
 | `crimson_generate_video` | **project_id**, **prompt**, filename, image_path, model, aspect, duration_ms | 3 to 15 seconds of AI video. `image_path` becomes its first frame |
 | `crimson_add_voiceover` | **project_id**, **text**, voice, style, start_ms, volume | A spoken line on the voice track |
 | `crimson_add_music` | **project_id**, **prompt**, genre, start_ms, volume | An instrumental on the music track |
+| `crimson_bloodsynth` | **action**, project_id, clip_id, preset, pitch, force, seed, start_ms or anchor, name, volume | List, preview, add or update built-in effects offline |
 | `crimson_add_sound` | **project_id**, prompt, feedback, seconds or path, track (`effect`, `music`, `voice`), name, start_ms, volume | A sound effect made from words, or a sound file copied into the project, on the timeline. One that is much too quiet is made louder |
 | `crimson_render_baku` | **project_id**, **shot_id**, preview | A Baku render and a reusable `.blend` |
 | `crimson_render_blender` | **project_id**, **shot_id**, preview | Compatibility for an existing custom .blend only |
@@ -188,8 +189,9 @@ Use Crimson tools to update projects. Do not write `project.json` directly while
 
 - Use only spoken words in the voice clip's `prompt` or the `text` argument of `crimson_add_voiceover`. Put delivery notes in `style`. Gemini through Zen skips delivery notes.
 - Give music tempo in BPM. For timed changes, start each cue on a new line with its time in the video in `m:ss.sss` format. Pictures pulse on the beat in a hype video, and from 120 BPM when no preset is picked.
-- Describe one effect per call. Use `start_ms` for its position and `seconds` for its length, from 1 to 30.
-- Music can take a `genre` (suggestions include Cinematic, Lo-fi, Synthwave, Jazz and Rock). For music or an effect, write `feedback` for the next take and rerun it with `crimson_make_clip` or `crimson audio rerun`.
+- For offline effects, call `crimson_bloodsynth` with `action: "list"`. Use `preview` with a preset for a WAV, or `add` with a project and preset. Set `anchor` to `shot-02@625` to follow the shot or use `start_ms` for a fixed time. Use `update` with project and clip IDs to change the preset, pitch or force (0–100, default 50), or seed (0–2147483647, default 0). Omitted controls carry forward.
+- For custom prompts through Codex, describe one effect per `crimson_add_sound` call. Use `start_ms` for its position and `seconds` for its length, from 1 to 30.
+- Music can take a `genre` (suggestions include Cinematic, Lo-fi, Synthwave, Jazz and Rock). For music or a prompted effect, write `feedback` for the next take and rerun it with `crimson_make_clip` or `crimson audio rerun`.
 
 ## Framing and delivery
 

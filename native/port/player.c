@@ -25,6 +25,8 @@ extern uint64_t blood_linux_image(uint64_t host, uint64_t image, const uint8_t *
 #define MEDIA (1uLL << 34)
 #define REPLY (1uLL << 39)
 #define QUIT (1uLL << 42)
+#define AUDITION_DONE (1uLL << 43)
+#define AUDITION_FAILED (1uLL << 44)
 
 enum { MOVING = 1280, STILL = 1920, REST = 100, REVERSE_BATCH = 24 }; // the longest side of a picture, the ms until the good one, and the pictures read at once
 typedef struct { atomic_int refs; Doc doc; const J *clips, *layers; int w, h; double fps; int64_t frames; Mix *mix; } Edit;
@@ -45,6 +47,8 @@ static bool g_blank, g_ended, g_fade_in, g_fade_out; // blank: a new edit, and n
 static struct { unsigned serial; int64_t frame; } g_shown = { .frame = -1 };
 static Shot g_ready;             // for the window to take
 static atomic_bool g_media, g_quit;
+typedef struct { float *samples; size_t at, count; } Audition;
+static Audition g_audition;
 
 static void drop(Edit *e) {
     if (!e || atomic_fetch_sub(&e->refs, 1) != 1) return;
@@ -106,8 +110,56 @@ static void put_head(double at) {
 }
 static int64_t frame_of(const Edit *e, double at) { return (int64_t)limit(floor(at + 1e-6), 0, (double)(e->frames - 1)); }
 
+// The preview borrows the speakers, never the timeline clock. Only the window
+// allocates or frees samples. The callback copies one buffer under the player's lock.
+static void interrupt_audition(void) {
+    if (g_audition.at < g_audition.count) {
+        g_audition.at = g_audition.count;
+        poke();
+    }
+}
+
+uint64_t crimson_av_audition(const float *samples, size_t count) {
+    if (!g_lock) return count == 0;
+    if (!count) {
+        lock(g_lock);
+        interrupt_audition();
+        unlock(g_lock);
+        return 1;
+    }
+    if (!samples || count % 2 || count > 16 * SOUND_RATE * 2) return 0;
+    float *copy = malloc(count * sizeof(float));
+    if (!copy) return 0;
+    memcpy(copy, samples, count * sizeof(float));
+    lock(g_lock);
+    if (g_rate != 0) {
+        unlock(g_lock);
+        free(copy);
+        return 0;
+    }
+    float *old = g_audition.samples;
+    g_audition = (Audition){ .samples = copy, .count = count };
+    g_fade_out = false;
+    unlock(g_lock);
+    free(old);
+    speakers(true);
+    return 1;
+}
+
 void play_into(float *out, int n) {
     lock(g_lock);
+    if (g_audition.at < g_audition.count && !speakers_missing()) {
+        const size_t requested = (size_t)n * 2;
+        size_t take = requested;
+        if (take > g_audition.count - g_audition.at) take = g_audition.count - g_audition.at;
+        memcpy(out, g_audition.samples + g_audition.at, take * sizeof(float));
+        if (take < requested) memset(out + take, 0, (requested - take) * sizeof(float));
+        g_audition.at += take;
+        bool finished = g_audition.at == g_audition.count;
+        unlock(g_lock);
+        if (finished) poke();
+        return;
+    }
     double now = now_ms(), rate = g_rate, from = g_next;
     bool runs = g_edit && rate != 0 && now >= g_hold, out_ = !runs && g_edit && g_fade_out, in = runs && g_fade_in;
     Edit *e = runs || out_ ? hold(g_edit) : NULL;
@@ -386,6 +438,7 @@ uint64_t crimson_av_load(const uint8_t *json, size_t n) {
     e->mix = mix_new(d.root);
     if (e->frames < 1 || e->w < 2 || e->h < 2) { drop(e); e = NULL; }
     lock(g_lock);
+    interrupt_audition();
     Edit *old = g_edit;
     g_edit = e;
     g_serial++;
@@ -403,6 +456,7 @@ uint64_t crimson_av_load(const uint8_t *json, size_t n) {
 uint64_t crimson_av_seek(uint64_t frame) {
     if (!g_lock) return 0;
     lock(g_lock);
+    interrupt_audition();
     if (g_edit) put_head((double)frame_of(g_edit, (double)frame) + .001); // a hair past the edge
     g_serial++;
     g_blank = g_ended = g_alone = false;
@@ -420,6 +474,7 @@ uint64_t crimson_av_seek(uint64_t frame) {
 uint64_t crimson_av_play(int64_t percent) {
     if (!g_lock) return 0;
     lock(g_lock);
+    interrupt_audition();
     double rate = g_edit ? (double)percent / 100 : 0, now = now_ms();
     if (rate == 0 && g_rate != 0) {
         put_head(position());
@@ -450,6 +505,13 @@ uint64_t crimson_av_pull(void) {
     take_pokes();
     lock(g_lock);
     uint64_t flags = (g_rate != 0 ? PLAYING : 0) | (g_ended ? ENDED : 0);
+    float *finished = NULL;
+    if (g_audition.samples && (g_audition.at == g_audition.count || speakers_missing())) {
+        if (g_audition.at < g_audition.count) flags |= AUDITION_FAILED;
+        finished = g_audition.samples;
+        g_audition = (Audition){0};
+        flags |= AUDITION_DONE;
+    }
     uint64_t frame = g_edit ? (uint64_t)frame_of(g_edit, position()) : 0;
     // Silent shuttle has no audio to follow. Keep its clock and a split on the visible frame
     // while the next reverse batch decodes. The internal clock still sets the playback rate.
@@ -459,6 +521,10 @@ uint64_t crimson_av_pull(void) {
     g_ready.px = NULL;
     g_ended = false;
     unlock(g_lock);
+    if (finished) {
+        if (!(flags & PLAYING)) speakers(false);
+        free(finished);
+    }
     if (s.px) show_pixels(SLOT_VIEWER, s.px, s.w, s.h);
     free(s.px);
     if (atomic_exchange(&g_media, false)) flags |= MEDIA;

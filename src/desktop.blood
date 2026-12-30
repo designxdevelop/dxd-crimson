@@ -9,7 +9,7 @@ pub const WIN_H: f32 = 900.0
 
 /// What the panel on the right shows.
 @derive(Eq, Copy)
-pub enum Panel { Clip, Style, Ideas, Words, Media }
+pub enum Panel { Clip, Style, Ideas, Words, Media, Sounds }
 
 /// What floats over the editor.
 @derive(Eq, Copy)
@@ -126,6 +126,7 @@ pub enum StudioMsg {
     Zoom(f32),
     Do(Act),
     Show(Panel),
+    Synth(SynthAction),
     Open(Sheet),
     /// The arrow keys in the menu: this line is next.
     Reach(u64),
@@ -246,6 +247,7 @@ pub struct Studio {
     pub to_copy: Vec<str> = [],
     /// Consecutive adds from Media at this frame continue after the selected import.
     pub sound_origin: Option<u64> = .None,
+    pub synth: SynthPanel = SynthPanel {},
     pub wall_ms: u64 = 0,
     pub health: Option<HealthReport> = .None,
     /// Completed key edits take precedence over startup scans still in flight.
@@ -610,7 +612,7 @@ pub fn Studio.unmade(s: Studio) -> (Vec<str>, u64) {
         let sh = s.p.shots[ix]
         if s.due(sh) && !unsaid(sh) { ids.push(sh.id.clone()) }
     }
-    for c in s.p.audio_clips { if batch_audio(s.p, c) && audio_needs_render(c) && !wordless(c.track, c.prompt) { ids.push(c.id.clone()) } }
+    for c in s.p.audio_clips { if batch_audio(s.p, c) && audio_needs_render(c) && (c.bloodsynth.is_some() || !wordless(c.track, c.prompt)) { ids.push(c.id.clone()) } }
     let cents = cents_for(s.p, ids)
     (ids, cents)
 }
@@ -1378,7 +1380,7 @@ priv fn queue(mut s: Studio, id: str) {
         s.p.shots[ix].last_error = ""
     } else if find_audio_index(s.p, id) is .Some(ix) {
         let c = s.p.audio_clips[ix].clone()
-        if wordless(c.track, c.prompt) { return ask_words(mut s, id, c.track) }
+        if c.bloodsynth.is_none() && wordless(c.track, c.prompt) { return ask_words(mut s, id, c.track) }
         provider = if c.track == "voice" { s.p.provider.voices.clone() } else if c.track == "effect" { "" } else { "gemini" }
         s.p.audio_clips[ix].last_error = ""
     } else if id.starts_with(CAST_JOB) { provider = s.p.provider.images.clone() }
@@ -1855,6 +1857,8 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
         },
         .Wake => {
             let got = unpack_pull(Av.pull())
+            if got.audition_failed && s.synth.playing { say(mut s, "Could not play the preview. Check the audio output device.", true) }
+            if got.audition_ended { s.synth.playing = false }
             if got.reply {
                 if (try finish_tool(mut s, mut pool, mut cmds)) is .Err(e) { say(mut s, e.message, true); s.quit_after_capture = false }
                 if s.quit_after_capture && !s.recording && !(s.sheet is .Tool) && s.save_at == 0 { cmds.send(.Quit) }
@@ -1974,6 +1978,10 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
             if a is .Delete | .DeleteGap | .Cut { for id in gone { if !on_timeline(s.p, id) { stop(mut s, mut pool, id) } } }
         },
         .Show(panel) => {
+            if panel is .Sounds {
+                stop_audition(mut s)
+                s.synth.editing = ""
+            }
             s.aside = s.small() && !(s.aside && s.panel == panel)
             if panel is .Clip && s.sel.is_empty() && s.showing() is .Some(ix) { select(mut s, s.p.shots[ix].id.clone()) }
             s.panel = panel
@@ -1994,6 +2002,7 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
             if s.sheet is .Workshop { workshop_open(mut s) }
         },
         .Reach(i) => { s.line = .Some(i) },
+        .Synth(action) => if (try synth_action(mut s, action)) is .Err(e) { say(mut s, e.message, true) },
         .Add(kind) => { add_clip(mut s, kind); s.aside = s.small() },
         .Film(action) => film_action(mut s, action),
         .Import => pick_media(mut s, mut pool, false),
@@ -2505,6 +2514,9 @@ priv fn add_over(mut s: Studio, paths: [str]) needs { std.sys.Env, std.sys.Fs, s
 
 /// Brings the player in line with the project: the edit, the playhead, the speed.
 priv fn sync_player(mut s: Studio) needs { Av } {
+    if s.synth.playing && (!shows(s, .Sounds) || s.home || !(s.sheet is .None) || s.speed != 0 || s.seek.is_some()) {
+        stop_audition(mut s)
+    }
     if s.host == 0 { return }
     if s.gesture.is_none() && s.loaded_rev != s.rev {
         s.loaded_rev = s.rev
@@ -2783,7 +2795,7 @@ pub fn run_desktop_app(work_root: str, repo_root: str, document: str) -> u8 need
     let r = ui.app.Runner.open<ui.app.Main, StudioMsg>()
     defer r.close()
     // On Windows the toolkit takes the window off the screen and then waits for its last picture, which waits for the screen.
-    defer { if std.os.target() is .Windows { let _ = Av.open(0) } }
+    defer { let _ = Av.audition([]); if std.os.target() is .Windows { let _ = Av.open(0) } }
     let pool = Vec.new_linear<std.sys.IoChild>()
     defer { pool.drain_with({ move c => c.abort() }) }
     defer { tell_closed(work_root) }
@@ -2943,7 +2955,7 @@ pub fn run_desktop_headless_render(work_root: str, repo_root: str, out_png: str,
     if panel == "about" { s.sheet = .About }
     if panel == "whats-new" || panel == "notes" { s.sheet = .ReleaseNotes }
     let film_panel = ["film", "film-camera", "film-effects", "film-set"].any(|which| which == panel)
-    if film_panel || ["media", "timelines", "editor", "style", "words", "clip", "ideas", "quality", "lens", "materials", "material-list", "textures", "scene", "convert", "plan", "ask", "shader", "budget", "rules", "motion", "output", "export", "canvas", "providers", "models", "compare", "workshop"].any(|which| which == panel) {
+    if film_panel || ["media", "sounds", "sound-clip", "timelines", "editor", "style", "words", "clip", "ideas", "quality", "lens", "materials", "material-list", "textures", "scene", "convert", "plan", "ask", "shader", "budget", "rules", "motion", "output", "export", "canvas", "providers", "models", "compare", "workshop"].any(|which| which == panel) {
         let id = ""
         if !document.is_empty() {
             let .Ok(where) = try document_location(document) else { return 2u8 }
@@ -2969,6 +2981,11 @@ pub fn run_desktop_headless_render(work_root: str, repo_root: str, out_png: str,
             }
             if panel == "words" { s.panel = .Words }
             if panel == "media" { s.panel = .Media }
+            if panel == "sounds" { s.panel = .Sounds; s.aside = s.small() }
+            if panel == "sound-clip" && s.p.audio_clips.find_index(|c| c.bloodsynth.is_some()) is .Some(ix) {
+                select(mut s, s.p.audio_clips[ix].id.clone())
+                s.aside = s.small()
+            }
             if panel == "timelines" { s.sheet = .Timelines; s.saves = old_saves(work_root, s.p.id) }
             if panel == "workshop" { s.sheet = .Workshop; workshop_open(mut s) }
             if panel == "motion" || panel == "export" || panel == "output" || panel == "canvas" || panel == "providers" || panel == "models" || panel == "compare" {

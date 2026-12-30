@@ -1,0 +1,120 @@
+// Adapted from Bloodsynth. See NOTICE.md for source and license details.
+/// Native procedural sources. Each event has an absolute start and bounded
+/// support. Seek by reconstructing only the events that can reach this page.
+/// No tables of sampled events, recording keys, linked files or model calls.
+namespace dxd_crimson.bloodsynth
+
+priv fn unit23(seed:u64,k:u64)->f64 {
+    0.5+0.5*gesture_noise(seed,k)
+}
+
+// Short resonances excited by a force impulse. ms is time to -60 dB.
+// Begin the recurrence at the same point on every page for exact recall.
+priv fn mode23(mut g:Gesture,at:u64,hz:f64,ms:f64,a:f64,pan:f64) {
+    let n=(48.0*ms).to_u64()
+    if at>=g.end || at+n<=g.start || hz>=20700.0 || n<2 {return}
+    let w=TAU*hz/48000.0
+    let r=std.f64.exp(-6.908/n.to_f64())
+    let b=2.0*r*std.f64.cos(w)
+    let d=r*r
+    let u=0.0
+    let y=a*std.f64.sin(w)
+    for i in at..std.num.min(g.end,at+n) {
+        if i>=g.start {gesture_put(mut g,i,y,pan)}
+        let next=b*y-d*u
+        u=y
+        y=next
+    }
+}
+
+// Localized grain with separately controlled pressure rise and spectral
+// tilt. A two-pole low pass limits the top octave. The displaced air and
+// the fast scrape share an excitation, so their envelopes stay coupled.
+priv fn grain23(mut g:Gesture,at:u64,h:u64,ms:f64,a:f64,lo:f64,hi:f64,pan:f64) {
+    let n=(ms*48.0).to_u64()
+    if at>=g.end || at+n<=g.start || n<2 {return}
+    let r=std.f64.exp(-6.5/n.to_f64())
+    let attack=std.f64.exp(-42.0/n.to_f64())
+    let s=std.num.clamp(hi,0.01,1.0)
+    let p=std.num.clamp(lo,0.002,0.98)
+    let low=0.0
+    let x=0.0
+    let y=0.0
+    let drive=1.0
+    let level=a
+    for i in at..std.num.min(at+n,g.end) {
+        x+=s*(gesture_noise(h,i-at)-x)
+        y+=s*(x-y)
+        low+=p*(y-low)
+        if i>=g.start {gesture_put(mut g,i,level*(1.0-drive)*(y-low),pan)}
+        drive*=attack
+        level*=r
+    }
+}
+
+// Small, shared reflections around a single object. Reuse only the direct
+// signal for taps. No delay feedback or history from the previous page.
+priv fn material23(c:Cue,id:u64,start:u64,total:u64)->audio.Buffer {
+    let first=start.saturating_sub(5056)
+    let end=start+c.length
+    let pitch=std.f64.pow(2.0,1.22*(c.pitch-0.5)+0.88*(0.5-c.scale))
+    let g=Gesture {pcm:Vec.filled<f32>(2*(end-first),0.0),id,start:first,end,total,seed:c.seed,pitch,
+        force:c.force,color:c.color,grit:c.roughness,damp:1.0-0.6*c.wetness}
+    relay23(mut g,c.evolution)
+    let out=Vec.filled<f32>(c.length*2,0.0)
+    let spread=0.23
+    let rise=19.0
+    let fall=610.0
+    let output=3.15
+    let delays=[97u64,181,331,540,839,957,1489,1997,2381,2938,3771,4904]
+    let gains=[0.19f64,-0.121,0.122,0.115,-0.088,0.056,-0.062,0.047,0.042,-0.035,0.031,-0.021]
+    for ch in 0..2 {
+        for j in 0..delays.len() {
+            let k=(delays[j].to_f64()*spread).to_u64()+ch*(5+7*j)
+            let amp=gains[j]*0.63
+            for i in std.num.max(start,k)..end {
+                let v=g.pcm[2*(i-first-k)+ch]
+                out[2*(i-start)+ch]+=v*amp.to_f32()
+            }
+        }
+        for i in start..end {
+            let edge=world_curve(i.to_f64()/std.num.min(rise,0.16*total.to_f64()))*
+                world_curve((total-1-i).to_f64()/std.num.min(fall,0.22*total.to_f64()))
+            let j=2*(i-start)+ch
+            let x=output*(g.pcm[2*(i-first)+ch]+out[j]).to_f64()*(0.35+0.77*c.force)
+            out[j]=(edge*x/std.f64.sqrt(1.0+x*x)).to_f32()
+        }
+    }
+    position(mut out[0..2*c.length],c.pan,1.0)
+    audio.Buffer {sample_rate:48000,samples:move out}
+}
+
+priv fn relay23(mut g:Gesture,rate:f64) {
+    let period=(16100.0/(0.98+0.69*rate)).to_u64()
+    for k in g.start.saturating_sub(6200)/period..((g.end+period-1)/period) {
+        let pull=k%2==0
+        let h=std.rand.splitmix_word(g.seed,k)
+        let at=k*period+610+(if pull {0u64} else {366u64})
+        if at+1300>=g.total {continue}
+        let pitch=g.pitch*(if pull {1.02} else {0.8})*(1.0+0.006*gesture_noise(h,4))
+        let amp=(if pull {0.66} else {0.55})*(1.0+0.025*gesture_noise(h,7))
+        let front=if pull {129u64} else {201u64}
+        for j in 0..3 {
+            let tap=at+[0u64,front,front+88+h%36][j]
+            let a=amp*[0.7f64,1.0,0.45][j]
+            let s=std.rand.splitmix_word(h,31+j)
+            let snap=a*(0.46+0.75*g.color)
+            grain23(mut g,tap,s,4.4,snap*0.38,0.14,0.76,0.0)
+            mode23(mut g,tap,1461.0*pitch,14.0*g.damp,a*0.188,0.0)
+            mode23(mut g,tap+2,3042.0*pitch,11.7*g.damp,-snap*0.144,0.01)
+            mode23(mut g,tap+3,5719.0*pitch,5.3*g.damp,snap*0.13,-0.01)
+            mode23(mut g,tap+7,695.0*pitch,17.0*g.damp,a*0.16,-0.015)
+        }
+        grain23(mut g,at+43,h,71.0,amp*0.42,0.065,0.32,0.0)
+        mode23(mut g,at+front+11,358.0*g.pitch,45.0*g.damp,amp*0.101,0.0)
+        grain23(mut g,at+front+306,h^187,29.0,amp*0.275,0.095,0.56,0.02)
+        mode23(mut g,at+front+335,816.0*pitch,17.0,amp*0.043,0.01)
+        grain23(mut g,at+1105,h^95,97.0,0.117,0.026,0.26,-0.12)
+        mode23(mut g,at+88,196.0,60.0*g.damp,amp*0.028,0.0)
+    }
+}

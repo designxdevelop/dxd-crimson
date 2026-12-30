@@ -1,4 +1,4 @@
-# Crimson 2.1
+# Crimson 2.2
 
 Crimson is a free, open-source video studio for Mac, Windows and Linux. Direct a 3D scene, cut footage and mix sound on one timeline. Work in the desktop editor or ask a coding agent to edit the same project.
 
@@ -8,7 +8,11 @@ Crimson is a free, open-source video studio for Mac, Windows and Linux. Direct a
 
 We made *The Trouble With One Drop* in Crimson. Pip sets out to paint the C and ends up painting an ocean. [At 1:02](https://designxdevelop.com/tools/crimson/one-drop.mp4#t=62), the film cuts to the editor so you can see how we made him wave.
 
-## New in 2.1
+## New in 2.2
+
+**Make sound effects offline.** Open **Effect** to hear 16 [Bloodsynth](https://github.com/LordEmonad/bloodsynth) presets, from a switch click to a can landing on steel. Adjust pitch, force and variation, then choose **Add at playhead**. Each take travels with your project as an editable sound and a stereo WAV. [Try it in the editor](docs/editing.md#sound-effects) or [from the command line](docs/command-line.md#offline-sound-effects).
+
+## Film on all three desktops
 
 **Render Film shots locally on Mac, Windows and Linux.** Open the three-shot demo, change an expression and choose **Preview shot**. Crimson uses Metal on Mac, Vulkan or Direct3D 12 on Windows, and Vulkan on Linux.
 
@@ -60,6 +64,8 @@ Choose **Local 3D** and **Storyboard only** to review the plan first. A provider
 
 Drag a clip edge to trim, press **S** to split at the playhead, or open **Words** to cut speech by its transcript. In **Motion**, animate text and layers with keyframes. In **Workshop**, preview an edit plan before applying it.
 
+**Keep effects in sync.** Leave **Pinned to shot** on when you add a sound so it follows the action as you trim earlier clips. Select it and choose **Edit sound** to change the take without moving it.
+
 To try Film from a terminal, use a fresh project ID. On Mac, you can also run `/Applications/Crimson.app/Contents/MacOS/Crimson`.
 
 ```sh
@@ -105,9 +111,18 @@ We edited 19 shots, mixed the sound and exported the 86-second film in Crimson. 
 
 We used AI for help with code, narration, music and sound effects. The film contains no AI-generated video. [Watch with English captions](https://designxdevelop.com/tools/crimson/#theater) or [build a trusted custom scene](docs/film-code.md).
 
+## Projects behind Crimson
+
+- **Editor and Film.** Anomaly created [Blood](https://github.com/anomalyco/blood), the language and tools we use to build Crimson, and [Bloodshot](https://github.com/anomalyco/bloodshot), the renderer behind [Film](bridges/bloodshot/README.md). Pablo Thiermann’s [BloodGrip](https://github.com/IchoTolotos/bloodgrip) supplies camera motion.
+- **Sound effects.** Crimson includes an adapted part of [Bloodsynth](https://github.com/LordEmonad/bloodsynth) by The Emonad Foundation. It synthesizes sounds locally and saves each take as a WAV in your project. The [source and model credits](src/bloodsynth/NOTICE.md) list the contributors, datasets and licenses.
+- **Media and speech.** [FFmpeg and ffprobe](https://ffmpeg.org/) read and encode media. [whisper.cpp](https://github.com/ggml-org/whisper.cpp) transcribes speech on your device for **Words**. On Mac, Crimson uses Apple Speech when available.
+- **Sets and lighting.** [Baku](https://github.com/anomalyco/baku) renders 3D sets on demand. Crimson uses scans and lighting published by [Poly Haven](https://polyhaven.com/). See the [individual artist credits](bridges/baku/surfaces/NOTICE.md).
+
+See the [third-party notices](THIRD-PARTY-NOTICES.txt) for additional libraries, artists and licenses.
+
 ## What it costs
 
-Recording, editing, local rendering, captions and export need no provider key. A model or agent can charge for writing a plan, even if every frame renders locally. Generated footage, images and audio use the providers you connect. See [providers and costs](docs/providers.md).
+Recording, editing, local rendering, Bloodsynth effects, captions and export need no provider key. A model or agent can charge for writing a plan, even if every frame renders locally. AI footage, images, voiceovers, music and effects made with **Describe with ChatGPT** use the providers you connect. See [providers and costs](docs/providers.md).
 
 **Your data.** Crimson stores keys in the macOS Keychain, Windows Credential Manager or Linux desktop keyring. Without a Linux keyring, it uses a file readable only by your account. A provider receives the prompt and media needed for your request. Connected agents may send what they read to their own providers. **Words** runs locally. Crimson verifies the signature of app updates before installing them.
 

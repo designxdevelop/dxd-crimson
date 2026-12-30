@@ -1,0 +1,151 @@
+// Adapted from Bloodsynth. See NOTICE.md for source and license details.
+/// Offline, phase-free decoder for learned contact envelopes. All excitation
+/// is generated here. A seed chooses new carriers and a new contact pattern.
+/// Each event starts on an absolute cue tick, independent of page boundaries.
+namespace dxd_crimson.bloodsynth
+
+priv struct Bands24 {
+    levels:Vec<f64>
+    n:u64
+}
+
+priv fn bands24(f:u64)->Bands24 {
+    let data=levels24(f)
+    let n=data.len()/45
+    let levels=Vec.filled<f64>((n+1)*45,0.0)
+    let lookup=[0.0f64;89]
+    for i in 0..89 {lookup[i]=std.f64.exp((i.to_f64()-88.0)*0.11512925465)}
+    for t in 0..n {
+        let power=0.0
+        for k in 0..45 {
+            let b=data.byte(t*45+k)
+            let v=lookup[(if b>92 {b-38} else {b-37}).to_u64()]
+            levels[k*(n+1)+t]=v
+            if k<44 {power+=v*v}
+        }
+        // Subband integration smears a fast hit. Restore its independently
+        // fitted broadband pressure before interpolating the spectral gains.
+        let pressure=levels[44*(n+1)+t]
+        let correction=std.num.clamp(pressure/std.f64.sqrt(power+1e-12),0.04,2.1)
+        let gate=world_curve(t.to_f64()/3.7)*world_curve((n-t).to_f64()/(n.to_f64()*0.29))
+        for k in 0..44 {levels[k*(n+1)+t]*=correction*gate}
+    }
+    Bands24 {levels:move levels,n}
+}
+
+// Independent band-limited noise from random partials inside each
+// log-frequency interval. Generate new phases even for adjacent grains.
+// Recurrences restart at the event origin for sample-exact random access.
+priv fn contact24(mut g:Gesture,b:Bands24,at:u64,seed:u64,amount:f64,pitch:f64,pan:f64) {
+    let n=b.n
+    let stop=std.num.min(g.end,at+n*48)
+    if at>=stop || stop<=g.start || amount<0.000001 {return}
+    let carriers=5u64
+    let tone=(g.color-0.5)*0.91
+    let v=amount*std.f64.sqrt(2.0/carriers.to_f64())
+    let q=pitch*g.pitch
+    let front=209.0+11.0*gesture_noise(seed,193)
+    let size=stop-at
+    let mix=Vec.filled<f64>(size,0.0)
+    for k in 0..44 {
+        let hz=49.0*std.f64.pow(2.0,k.to_f64()/5.0)*q
+        if hz>20400.0 {continue}
+        let offset=k*(n+1)
+        let h=std.rand.splitmix_word(seed,k+524)
+        let gain=v*std.f64.exp(tone*(k.to_f64()-24.0)/20.0)*(1.0+0.24*gesture_noise(h,76))
+        for m in 0..carriers {
+            let u=(m.to_f64()+unit23(h,m))/carriers.to_f64()
+            let w=TAU*hz*(0.933+u*0.139)/48000.0
+            let phase=if m==0 && k>12 {gesture_noise(h,88)*2.14} else {gesture_noise(h,m+99)*std.f64.PI}
+            let angle=phase-front*w
+            let a=2.0*std.f64.cos(w)
+            let last=std.f64.cos(angle-w)*gain
+            let y=std.f64.cos(angle)*gain
+            for t in 0..((size+47)/48) {
+                let level=b.levels[offset+t]
+                let step=(b.levels[offset+t+1]-level)/48.0
+                for i in t*48..std.num.min(size,(t+1)*48) {
+                    mix[i]+=level*y
+                    level+=step
+                    let next=a*y-last
+                    last=y
+                    y=next
+                }
+            }
+        }
+    }
+    for i in std.num.max(at,g.start)..stop {
+        let j=i-at
+        let loss=std.f64.exp((g.damp-1.0)*3.3*j.to_f64()/(n*48).to_f64())
+        gesture_put(mut g,i,mix[j]*loss,pan)
+    }
+}
+
+priv fn material24(c:Cue,id:u64,start:u64,total:u64)->audio.Buffer {
+    let pitch=std.f64.pow(2.0,1.22*(c.pitch-0.5)+0.88*(0.5-c.scale))
+    let g=Gesture {pcm:Vec.filled<f32>(2*c.length,0.0),id,start,end:start+c.length,total,seed:c.seed,pitch,
+        force:c.force,color:c.color,grit:c.roughness,damp:1.0-0.6*c.wetness}
+    if id==53 {tick24(mut g,c.evolution)} else {coin24(mut g,c.surface)}
+    let attack=32.0
+    let release=558.0
+    let gain=(0.32+0.92*c.force)*(if id==53 {1.0} else {1.44})
+    for i in 0..c.length {
+        let t=start+i
+        let fade=world_curve(t.to_f64()/std.num.min(attack,total.to_f64()*0.15))*
+            world_curve((total-1-t).to_f64()/std.num.min(release,total.to_f64()*0.24))
+        for ch in 0..2 {
+            let k=2*i+ch
+            let v=gain*g.pcm[k].to_f64()
+            g.pcm[k]=(fade*v/std.f64.sqrt(1.0+v*v)).to_f32()
+        }
+    }
+    position(mut g.pcm[0..2*c.length],c.pan,1.0)
+    audio.Buffer {sample_rate:48000,samples:move g.pcm}
+}
+
+priv fn tick24(mut g:Gesture,rate:f64) {
+    let pull=bands24(1)
+    let drop=bands24(2)
+    let period=(16290.0/(1.0+0.68*rate)).to_u64()
+    for k in g.start.saturating_sub(5400)/period..((g.end+period-1)/period) {
+        let at=k*period+512
+        if at+1150>=g.total {continue}
+        let h=std.rand.splitmix_word(g.seed,k)
+        let a=1.0+0.044*gesture_noise(h,11)
+        let r=1.0+0.008*gesture_noise(h,3)
+        grain23(mut g,at+203,h^329,67.0,0.094*a,0.041,0.32,0.0)
+        mode23(mut g,at+206,468.0*g.pitch,45.0,0.027,0.0)
+        if k%2==0 {contact24(mut g,pull,at,h,0.164*a,r,0.0)}
+        else {contact24(mut g,drop,at,h,0.124*a,0.883*r,0.0)}
+    }
+}
+
+priv fn coin24(mut g:Gesture,surface:u64) {
+    if g.start>108000 {return}
+    let b=bands24(4)
+    let tune=g.pitch*(1.0+0.043*gesture_noise(g.seed,13))
+    let hard=if surface==5 || surface==8 {0.24} else {1.0}
+    let gap=8870.0*(0.48+0.71*g.force)*(1.0+0.18*gesture_noise(g.seed,51))
+    let at=28u64
+    let phase=0.0
+    for j in 0..31 {
+        let h=std.rand.splitmix_word(g.seed,j+61)
+        let u=j.to_f64()/30.0
+        let pan=0.09*u
+        let angle=0.48+0.38*std.f64.sin(phase)
+        let a=if j<4 {[1.0f64,0.63,0.44,0.23][j]} else {0.14*std.f64.pow(1.0-u,0.87)}
+        let load=a*(0.9+0.34*gesture_noise(h,36))*hard
+        let t=at+193
+        let life=(if j<3 {1.0} else {0.52-0.37*u})*g.damp
+        contact24(mut g,b,at,h,0.093*load,0.98+0.027*gesture_noise(h,22),pan)
+        mode23(mut g,t,7432.0*tune,182.0*life,0.17*angle*load,pan)
+        mode23(mut g,t+1,12310.0*tune,133.0*life,0.189*(1.0-angle)*load,pan)
+        mode23(mut g,t+2,3100.0*tune,73.0*life,-0.069*load,pan)
+        mode23(mut g,t+3,318.0,55.0*life,0.042*a,pan)
+        grain23(mut g,t+5,h,35.0,0.24*a,0.07,0.55,pan)
+        if j<3 {gap*=0.91-0.075*j.to_f64()+0.218*gesture_noise(h,93)} else {gap=407.0+2920.0*std.f64.pow(1.0-u,1.75)}
+        at+=(gap*(1.0+0.129*gesture_noise(h,31))).to_u64()
+        phase+=2.75+0.7*gesture_noise(h,65)
+    }
+    grain23(mut g,at,g.seed^57,28.0,0.091*hard,0.13,0.7,0.1)
+}
