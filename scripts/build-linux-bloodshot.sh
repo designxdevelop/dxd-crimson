@@ -36,7 +36,9 @@ done
   python3 -I - "$OLDPWD/scripts/crimson-film-code.py" <<'PY'
 from pathlib import Path
 import runpy, sys
-runpy.run_path(sys.argv[1])["prepare_linux"](Path.cwd())
+helper = runpy.run_path(sys.argv[1])
+helper["prepare_linux"](Path.cwd())
+helper["prepare_canvas"](Path.cwd(), "Linux")
 PY
   ./scripts/bloodshot build crimson_studio
 )

@@ -76,6 +76,8 @@ Run `crimson doctor --json` and check `tools.bloodshot` to confirm the program c
 
 To run Film over MCP without fetching unrelated tools at startup, set `CRIMSON_MCP_AUTO_SETUP=0` in the MCP server environment. Tools you explicitly request can still download their dependencies.
 
+On Windows and Linux, the renderer asks the GPU for the buffer size needed for larger canvases. A 4096×2160 frame needs 135 MiB per shutter buffer. On adapters limited to 128 MiB, choose 3840×2160. Run `python3 tests/test_film_gpu.py --dci` to render and decode a full DCI 4K frame on a capable GPU.
+
 On Windows and Linux the renderer can use the CPU for unsupported operations. A software Vulkan adapter can also render a complete movie. To check a physical GPU, set `CRIMSON_BIN` to the absolute path of the packaged CLI and run these from the source directory with Python 3.
 
 ```sh

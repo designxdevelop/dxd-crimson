@@ -142,6 +142,56 @@ def prepare_portable_pose(folder, pin):
                     + original[end:] + "\n" + helper, encoding="utf-8")
 
 
+def prepare_canvas(folder, host):
+    """Negotiate the full Film frame on the disposable wgpu host."""
+    shared = "src/linux/canvas_wgpu_shared.h"
+    include = '#include "crimson_canvas.h"\n'
+    start = '  if (!prepare(device, w, h)) {'
+    guard = ('  if (!crimson_canvas_fits(device, w, h, frame.error, sizeof frame.error)) return;\n' + start)
+    edits = {shared: [
+        ("BS_CANVAS_WGPU_MAX_DIM = 4096u", "BS_CANVAS_WGPU_MAX_DIM = 8192u"),
+        ("#define BS_CANVAS_SHUTTER_MAX_BYTES (128ull << 20)",
+         include + "#define BS_CANVAS_SHUTTER_MAX_BYTES CRIMSON_CANVAS_BYTES"),
+        ("from WebGPU's default maxStorageBufferBindingSize", "for a Crimson project"),
+    ]}
+    if host == "Windows":
+        edits["src/win/canvas.c"] = [(start, guard)]
+        descriptor = "  WGPUDeviceDescriptor descriptor = WGPU_DEVICE_DESCRIPTOR_INIT;"
+        edits["src/win/gpu.h"] = [
+            ('#include "png_write.h"', '#include "png_write.h"\n#include "../linux/crimson_canvas.h"'),
+            (descriptor, descriptor + """
+  WGPULimits available = WGPU_LIMITS_INIT, want = WGPU_LIMITS_INIT;
+  if (wgpuAdapterGetLimits(c->adapter, &available) == WGPUStatus_Success) {
+    crimson_request_canvas(&available, &want);
+    descriptor.requiredLimits = &want;
+  }"""),
+        ]
+    elif host == "Linux":
+        edits["src/linux/canvas.c"] = [(start, guard)]
+        request = "    WGPULimits want = WGPU_LIMITS_INIT;"
+        edits["pkg/ui/linux/wgpu_linux.c"] = [
+            ('#include <webgpu/wgpu.h>', '#include <webgpu/wgpu.h>\n#include "../../../src/linux/crimson_canvas.h"'),
+            (request, request + "\n    crimson_request_canvas(&lim, &want);"),
+        ]
+    else:
+        raise ValueError(f"Unsupported wgpu host {host}.")
+    pending = {}
+    for name, changes in edits.items():
+        unit = folder / name
+        if unit.resolve() != folder.resolve() / name:
+            raise ValueError(f"Prepare a regular copy of {name} before compiling.")
+        text = unit.read_text(encoding="utf-8")
+        for old, new in changes:
+            if text.count(old) != 1:
+                raise ValueError(f"Unexpected {name}. Check the pinned Bloodshot release.")
+            text = text.replace(old, new)
+        pending[unit] = text
+    with (folder / "src/linux/crimson_canvas.h").open("xb") as target:
+        target.write((ROOT / "scripts/portable-bloodshot-canvas.h").read_bytes())
+    for unit, text in pending.items():
+        unit.write_text(text, encoding="utf-8")
+
+
 def prepare_linux(folder):
     """Adapt a disposable, fully prepared tree for both packaged and custom films."""
     # glibc 2.34 and 2.35 lack arc4random, used for temporary output names.
@@ -238,6 +288,7 @@ def build_and_render(crimson, args, folder):
     shutil.copytree(BRIDGE / "bloodgrip", grip)
     if host in ("Linux", "Windows"):
         prepare_portable_pose(folder, pin)
+        prepare_canvas(folder, host)
     if host == "Linux":
         prepare_linux(folder)
     if host == "Darwin" and pin["metal_header_sha256"]:

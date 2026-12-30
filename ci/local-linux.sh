@@ -33,6 +33,7 @@ podman run --rm -v "$work:/build" -v "$media:/media-cache" -w /build \
     mv /media-cache/{new,tools}.tar
   fi
   scripts/build-linux-bloodshot.sh
+  bash ci/check-linux-film.sh
   scripts/package-linux.sh
   # Keep concurrent 4K encoders from exhausting the workstation memory.
   CRIMSON_SERIAL_FILMS=1 PYTHONUNBUFFERED=1 ci/linux-fixtures.sh

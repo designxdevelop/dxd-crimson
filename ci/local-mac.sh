@@ -16,6 +16,8 @@ app="$temp/Applications/Crimson.app"
 codesign --verify --deep --strict "$app"
 "$app/Contents/MacOS/Crimson" --version
 test -x "$app/Contents/Resources/bridges/bloodshot/crimson_studio"
+CRIMSON_BIN="$app/Contents/MacOS/Crimson" python3 tests/test_film_gpu.py --hardware
+CRIMSON_BIN="$app/Contents/MacOS/Crimson" python3 tests/test_film_gpu.py --dci
 CRIMSON_BIN="$app/Contents/MacOS/Crimson" python3 tests/test_story_length.py --with-mock
 python3 ci/mac.py
 python3 ci/editor.py bin/crimson out

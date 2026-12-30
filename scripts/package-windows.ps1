@@ -59,7 +59,7 @@ try {
     if (@(Get-ChildItem -LiteralPath $film -Filter "$name-*.dll" -File).Count -ne 1) { throw "Missing or ambiguous Film library: $name" }
   }
   New-Item -ItemType Directory "$app\share\scripts", "$app\share\examples\custom-film" -Force | Out-Null
-  Copy-Item scripts\crimson-film-code.py, scripts\portable-bloodshot-pose.blood "$app\share\scripts"
+  Copy-Item scripts\crimson-film-code.py, scripts\portable-bloodshot-pose.blood, scripts\portable-bloodshot-canvas.h "$app\share\scripts"
   Copy-Item examples\custom-film\scene.blood "$app\share\examples\custom-film"
   Copy-Item LICENSE "$app\share\LICENSE.txt"
   Copy-Item THIRD-PARTY-NOTICES.txt "$app\share"

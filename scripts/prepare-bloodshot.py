@@ -63,6 +63,9 @@ def stage(target, archive=None):
             raise SystemExit("Bloodshot compiler pin mismatch.")
         helper = runpy.run_path(str(Path(__file__).with_name("crimson-film-code.py")))
         helper["prepare_portable_pose"](tree, pin)
+        # Linux's device is created in pkg/ui, populated later by setup.
+        if os.name == "nt":
+            helper["prepare_canvas"](tree, "Windows")
         examples = tree / "src/examples"
         shutil.copytree(BRIDGE / "bloodgrip", examples / "studies/bloodgrip")
         shutil.copyfile(BRIDGE / "crimson_studio.blood", examples / "flagship/crimson_studio.blood")

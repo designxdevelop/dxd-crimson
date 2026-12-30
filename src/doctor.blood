@@ -180,7 +180,7 @@ pub fn need_ffmpeg() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } f
 priv fn writes_h264(ffmpeg: str) -> bool needs { std.sys.Process } {
     if std.os.target() is .MacOs { return true }
     let out = try { run_cmd(ffmpeg, ["-hide_banner", "-v", "error", "-encoders"], "", 30)? } catch { CrimsonError { .. } => return false }
-    out.stdout.contains(" libx264 ")
+    exit_code_of(out.status) == 0 && out.stdout.contains(" libx264 ")
 }
 
 /// Python for our own scripts. On a Mac without Apple's developer tools, /usr/bin/python3 is only a window that
@@ -364,9 +364,8 @@ test "provider key names are distinct and statuses expose no credentials" {
     assert !is_provider_key("a\"b") && !is_provider_key("a\\b")
 }
 
-// Loading the controls also checks the native libraries. It needs neither
-// a display nor an active GPU, so doctor can run in a headless session.
-priv fn probe_studio() -> ToolStatus needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+// Listing the controls loads eager imports without opening a display or GPU.
+priv fn probe_studio_controls() -> ToolStatus needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let .Some(bin) = bloodshot_bin() else {
         return ToolStatus { available: false, path: "", detail: "Not bundled" }
     }
@@ -390,17 +389,110 @@ priv fn probe_studio() -> ToolStatus needs { std.sys.Env, std.sys.Fs, std.sys.Pr
     ToolStatus { available: false, path: bin, detail: "This renderer does not expose the Film controls." }
 }
 
+// Windows loads compute only on the first dispatch. Do not assume the release
+// layout for a custom renderer, a source checkout, or an older installation.
+priv fn check_studio_dlls(bin: str, encoder: str) needs { std.sys.Fs, std.sys.Env } fails { CrimsonError } {
+    if !(std.sys.Env.var("CRIMSON_BLOODSHOT_BIN") ?? "").is_empty() { return }
+    let dir = std.path.parent(bin) ?? ""
+    let share = std.path.parent(std.path.parent(dir) ?? "") ?? ""
+    if !is_full_path(share) || (std.path.file_name(share) ?? "") != "share" { return }
+    let version = (std.sys.Fs.read_text("$share/VERSION") ?? "").trim()
+    if version != "2.1.0" && !is_newer(version, "2.1.0") { return }
+    // The launcher's working directory and PATH can also supply wgpu.
+    let gpu = "wgpu_native.dll"
+    if !studio_library("$dir/$gpu") && !studio_library("$encoder/$gpu") {
+        let path = (std.sys.Env.var("PATH") ?? "").split(";")
+        if !path.any(|p| is_full_path(p) && studio_library("$p/$gpu")) {
+            fail crimson_err("missing_film_library", "Film needs $gpu. Reinstall the complete Crimson package.")
+        }
+    }
+    // Windows uses WIC for stills, and the packaged FFmpeg libraries for
+    // video I/O. Their ABI suffixes come from the release's media SDK.
+    let libs = std.sys.Fs.list(dir) ?? []
+    for prefix in ["avcodec-", "avformat-", "avutil-", "swscale-"] {
+        if !libs.any(|item| film_media_dll(item.name, prefix) && studio_library("$dir/${item.name}")) {
+            fail crimson_err("missing_film_library", "Film needs the packaged ${prefix}*.dll library. Reinstall the complete Crimson package.")
+        }
+    }
+}
+
+priv fn studio_library(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat(path)) is .Ok(info) && info.kind == .File && info.len > 0
+}
+
+priv fn film_media_dll(file: str, prefix: str) -> bool {
+    let name = std.text.lower(file)
+    name.starts_with(prefix) && name.ends_with(".dll") && name.len() > prefix.len() + 4 && only_digits(name[prefix.len()..name.len() - 4])
+}
+
+test "Windows Film checks delayed imports in the installed layout, not older or external renderers" {
+    provide { std.sys.Host } {
+        let root = "${temp_dir()}/crimson-film-check-${std.sys.Process.pid()}-${now_ms()}"
+        let dir = "$root/share/bridges/bloodshot"
+        let bin = "$dir/crimson_studio.exe"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()) } {
+            check_studio_dlls(bin, root)?
+            std.sys.write_text("$root/share/VERSION", "2.0.0")?
+            check_studio_dlls(bin, root)?
+            std.sys.write_text("$root/share/VERSION", "2.1.0\r\n")?
+            assert (try check_studio_dlls(bin, root)).is_err()
+            std.sys.write_text("$dir/wgpu_native.dll", "gpu")?
+            for name in ["avcodec-62", "avformat-62", "avutil-60", "swscale-bad"] {
+                std.sys.write_text("$dir/$name.dll", "media")?
+            }
+            assert (try check_studio_dlls(bin, root)).is_err()
+            std.sys.write_text("$dir/swscale-9.dll", "media")?
+            check_studio_dlls(bin, root)?
+            std.sys.Fs.rename("$dir/wgpu_native.dll", "$root/share/wgpu_native.dll")?
+        }
+        let env = std.sys.EnvMap.empty().set("PATH", "$root/share")?
+        provide { std.sys.Env.Fixed(move env) } { check_studio_dlls(bin, root)? }
+        let custom = std.sys.EnvMap.empty().set("CRIMSON_BLOODSHOT_BIN", bin)?
+        provide { std.sys.Env.Fixed(move custom) } { check_studio_dlls(bin, root)? }
+    }
+}
+
+priv fn check_studio_tools(bin: str, checked: Option<ToolStatus>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    let ffmpeg = if checked is .Some(tool) {
+        if !tool.available { fail crimson_err("missing_ffmpeg", tool.detail.clone()) }
+        tool.path.clone()
+    } else { need_ffmpeg()? }
+    let windows = std.os.target() is .Windows
+    check_studio_encoder(ffmpeg, windows)?
+    let folder = studio_encoder_folder(ffmpeg)?
+    let _ = studio_path(folder, "", windows)?
+    if windows { check_studio_dlls(bin, folder)? }
+}
+
+// Doctor already checks libx264. Reuse its result, while editor and planner
+// calls only query the encoder when there is a compatible Film host.
+priv fn probe_studio_with(checked: Option<ToolStatus>) -> ToolStatus needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let film = probe_studio_controls()
+    if film.available && !(std.os.target() is .MacOs) {
+        if (try check_studio_tools(film.path, checked)) is .Err(e) {
+            return ToolStatus { available: false, path: film.path.clone(), detail: e.message.clone() }
+        }
+    }
+    film
+}
+
+priv fn probe_studio() -> ToolStatus needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    probe_studio_with(.None)
+}
+
 pub fn run_doctor() -> HealthReport needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let root = resolve_workspace_root()
     let blood = probe_version(resolve_blood_bin(), "--version")
     let opencode = probe_version(resolve_opencode_bin(), "--version")
-    let bloodshot = probe_studio()
     let baku = probe_version(resolve_ba_bin(), "--version")
     let blender = probe_version(resolve_blender_bin(), "--version")
     let resolve = probe_version(resolve_python_bin(), "--version")
     let ffmpeg = try { probe_version(.Some(need_ffmpeg()?), "-version") } catch {
         CrimsonError { message, .. } => ToolStatus { available: false, path: resolve_ffmpeg_bin() ?? "", detail: message },
     }
+    let bloodshot = probe_studio_with(.Some(ffmpeg.clone()))
     // Asking Chrome for its version would open it.
     let browser = resolve_chrome_bin() ?? ""
     let chrome = ToolStatus { available: !browser.is_empty(), path: browser.clone(), detail: if browser.is_empty() { "not found" } else { std.path.file_name(browser) ?? "installed" } }

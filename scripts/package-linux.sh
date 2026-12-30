@@ -25,6 +25,7 @@ mapfile -t SHARE_INPUTS < <(python3 ci/package_inputs.py --linux-share)
 cp -R "${SHARE_INPUTS[@]}" "$APP/share/"
 install -Dm644 scripts/crimson-film-code.py "$APP/share/scripts/crimson-film-code.py"
 install -Dm644 scripts/portable-bloodshot-pose.blood "$APP/share/scripts/portable-bloodshot-pose.blood"
+install -Dm644 scripts/portable-bloodshot-canvas.h "$APP/share/scripts/portable-bloodshot-canvas.h"
 install -Dm644 scripts/linux-bloodshot-compat.h "$APP/share/scripts/linux-bloodshot-compat.h"
 install -Dm644 scripts/linux-bloodshot-half.wgsl "$APP/share/scripts/linux-bloodshot-half.wgsl"
 install -Dm644 examples/custom-film/scene.blood "$APP/share/examples/custom-film/scene.blood"

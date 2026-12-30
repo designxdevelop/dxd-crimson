@@ -33,6 +33,7 @@ REQUIRED_FILES = tuple(dict.fromkeys(
         "scripts/crimson.desktop",
         "scripts/crimson-film-code.py",
         "scripts/portable-bloodshot-pose.blood",
+        "scripts/portable-bloodshot-canvas.h",
         "scripts/linux-bloodshot-compat.h",
         "scripts/linux-bloodshot-half.wgsl",
         "bridges/bloodshot/crimson_studio.blood",

@@ -57,6 +57,26 @@ def check(home):
     assert Path(doctor(CRIMSON_BLOODSHOT_BIN=str(override))["path"]).samefile(override)
     assert not doctor(CRIMSON_BLOODSHOT_BIN=override.name)["available"]
     assert not doctor(CRIMSON_BLOODSHOT_BIN=str(home / "missing"))["available"]
+    if sys.platform != "darwin":
+        # An executable with no H.264 support cannot finish Film output.
+        broken_dir = home / "Incomplete encoder"
+        broken_dir.mkdir()
+        small = broken_dir / ffmpeg.name
+        shutil.copy2(broken, small)
+        report = doctor(FFMPEG_BIN=str(small))
+        assert not report["available"] and "H.264" in report["detail"], report
+    if os.name == "nt":
+        # --params can load before the GPU or media libraries are resolved.
+        (share / "VERSION").write_text("2.1.0\n", encoding="utf-8")
+        report = doctor()
+        assert not report["available"] and "wgpu_native.dll" in report["detail"], report
+        assert doctor(CRIMSON_BLOODSHOT_BIN=str(override))["available"]
+        (film.parent / "wgpu_native.dll").write_bytes(b"gpu")
+        report = doctor()
+        assert not report["available"] and "avcodec-" in report["detail"], report
+        for lib in ("avcodec-62", "avformat-62", "avutil-60", "swscale-9"):
+            (film.parent / (lib + ".dll")).write_bytes(b"media")
+        assert doctor()["available"]
 
     cli(env, "init", "Cast", "--id", "reel", "--empty", "--fps", "24", "--size", "320x180")
     demo = json.loads(cli(env, "film", "reel", "--demo"))
@@ -100,13 +120,15 @@ def check(home):
     result.unlink()
     custom = ffmpeg.with_name("ffmpeg-8" + EXE)
     shutil.copy2(ffmpeg, custom)
+    readiness = doctor(FFMPEG_BIN=str(custom))
     rejected = subprocess.run([BINARY, *render, "--workspace", env["CRIMSON_HOME"]],
                               env=dict(env, FFMPEG_BIN=str(custom)), cwd=home, capture_output=True, timeout=60)
     assert rejected.returncode != 0
     if sys.platform == "darwin":
         # The native encoder never searches for a literal ffmpeg.
-        assert result.exists()
+        assert readiness["available"] and result.exists(), readiness
     else:
+        assert not readiness["available"] and "FFMPEG_BIN" in readiness["detail"], readiness
         error = rejected.stdout + rejected.stderr
         assert b"FFMPEG_BIN" in error and ffmpeg.name.encode() in error, error[-900:]
         assert not result.exists(), "renderer started with an ambiguous encoder"

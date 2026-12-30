@@ -51,6 +51,7 @@ def film_inputs(paths):
                                 "scripts/crimson-film-code.", "scripts/package-"))
                or (path.startswith("scripts/") and "bloodshot" in path)
                or path in {"scripts/build-port-ffmpeg.sh", "scripts/build-macos-app.sh", "src/doctor.blood",
+                           "ci/check-linux-film.sh", "ci/local-linux.sh", "ci/local-mac.sh",
                            "src/mcp.blood", "src/board_planner.blood", "src/storyboard.blood",
                            "tests/test_mcp_direction.py", "tests/test_direction_examples.py"}
                for path in paths)
