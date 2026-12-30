@@ -180,7 +180,8 @@ jobs:
     permissions: { contents: write }
     timeout-minutes: 5
     outputs:
-      ready: ${{ steps.store.outcome == 'success' }}
+      ready: ${{ steps.store.outcome == 'success' && steps.fetch.outputs.x64 == 'true' }}
+      arm64: ${{ steps.store.outcome == 'success' && steps.fetch.outputs.arm64 == 'true' }}
     steps:
       - id: fetch
         continue-on-error: true
@@ -188,10 +189,20 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           DIGEST: ${{ inputs.linux_bundle }}
         run: |
+          set -euo pipefail
           [[ "$DIGEST" =~ ^[0-9a-f]{64}$ ]]
           tag="stage-$GITHUB_SHA-${DIGEST:0:12}"
+          gh release view "$tag" -R "$GITHUB_REPOSITORY" --json isDraft,targetCommitish \
+            | jq -e --arg sha "$GITHUB_SHA" '.isDraft and .targetCommitish == $sha'
           gh release download "$tag" -R "$GITHUB_REPOSITORY" -p linux.tar
           echo "$DIGEST  linux.tar" | sha256sum -c -
+          # Only an x64 transfer includes the source archive and the fixture tests.
+          if tar tf linux.tar dist/Crimson-Linux-x86_64.tar.gz dist/Crimson-FFmpeg-sources.tar.gz bin/jfk.wav >/dev/null 2>&1; then
+            echo "x64=true" >> "$GITHUB_OUTPUT"
+          fi
+          if tar tf linux.tar dist/Crimson-Linux-arm64.tar.gz >/dev/null 2>&1; then
+            echo "arm64=true" >> "$GITHUB_OUTPUT"
+          fi
       - id: store
         if: steps.fetch.outcome == 'success'
         continue-on-error: true
@@ -212,30 +223,45 @@ jobs:
     container: almalinux:9
     timeout-minutes: 65
     env:
-      LOCAL: ${{ matrix.arch == 'x86_64' && needs.transfer.outputs.ready == 'true' }}
       BLOOD_CC: ${{ github.workspace }}/scripts/blood-cc
     steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        if: env.LOCAL == 'true'
+      - id: download
+        if: >-
+          (matrix.arch == 'x86_64' && needs.transfer.outputs.ready == 'true') ||
+          (matrix.arch == 'arm64' && needs.transfer.outputs.arm64 == 'true')
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with: { name: staged-linux }
-      - run: tar xf linux.tar dist/Crimson-Linux-x86_64.tar.gz dist/Crimson-FFmpeg-sources.tar.gz bin/jfk.wav
-        if: env.LOCAL == 'true'
+      - id: imported
+        if: steps.download.outcome == 'success'
+        continue-on-error: true
+        env:
+          DIGEST: ${{ inputs.linux_bundle }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -eu
+          echo "$DIGEST  linux.tar" | sha256sum -c -
+          if [ "$ARCH" = x86_64 ]; then
+            tar xf linux.tar dist/Crimson-Linux-x86_64.tar.gz dist/Crimson-FFmpeg-sources.tar.gz bin/jfk.wav
+          else
+            tar xf linux.tar dist/Crimson-Linux-arm64.tar.gz
+          fi
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        if: env.LOCAL != 'true'
+        if: steps.imported.outcome != 'success'
         with: { persist-credentials: false }
       - uses: ./.github/actions/linux-setup
-        if: env.LOCAL != 'true'
+        if: steps.imported.outcome != 'success'
         with: { public-key: "${{ vars.CRIMSON_PUBLIC_KEY }}" }
       - run: blood check
-        if: env.LOCAL != 'true'
+        if: steps.imported.outcome != 'success'
       - run: mkdir -p bin && blood build --release dxd_crimson.main -o bin/crimson && bin/crimson --version
-        if: env.LOCAL != 'true'
+        if: steps.imported.outcome != 'success'
       - run: blood test
-        if: env.LOCAL != 'true'
+        if: steps.imported.outcome != 'success'
       - run: python3 tests/test_update.py
-        if: env.LOCAL != 'true'
+        if: steps.imported.outcome != 'success'
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        if: env.LOCAL != 'true'
+        if: steps.imported.outcome != 'success'
         id: codecs
         with:
           key: "media-linux-${{ matrix.arch }}-${{ hashFiles('scripts/build-port-ffmpeg.sh', 'scripts/build-speech.py') }}"
@@ -248,14 +274,14 @@ jobs:
             bin/jfk.wav
             dist/Crimson-FFmpeg-sources.tar.gz
       - run: scripts/build-port-ffmpeg.sh && python3 scripts/build-speech.py
-        if: env.LOCAL != 'true' && steps.codecs.outputs.cache-hit != 'true'
+        if: steps.imported.outcome != 'success' && steps.codecs.outputs.cache-hit != 'true'
       - name: Build Linux Film host and verify the CLI and MCP
-        if: env.LOCAL != 'true'
+        if: steps.imported.outcome != 'success'
         run: |
           scripts/build-linux-bloodshot.sh
           bash ci/check-linux-film.sh
       - run: scripts/package-linux.sh
-        if: env.LOCAL != 'true'
+        if: steps.imported.outcome != 'success'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: matrix.arch == 'x86_64' && (inputs.release_candidate || inputs.sign || github.ref_type == 'tag')
         with: { name: Crimson-FFmpeg-sources, path: dist/Crimson-FFmpeg-sources.tar.gz, if-no-files-found: error }

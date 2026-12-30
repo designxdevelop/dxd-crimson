@@ -12,6 +12,8 @@ The release Mac can send an export of the current GitHub `main` commit to a Wind
 
 **If the worker is offline**, enter `offline` on the Mac. A missing transfer or an invalid ZIP selects a clean hosted build. **If a test fails**, enter `failed`. The launcher stops before dispatch. Resolve the failure and run again with a fresh export.
 
+**If delivery fails after the tests pass**, the worker prints a retained ZIP path and SHA-256. Check the Mac’s Downloads folder for that exact file and digest first. If it is missing, run `tailscale file cp "PATH-PRINTED-BY-WORKER" RELEASE-MAC:` on the PC using the same destination as the original command. Enter the original digest on the Mac when the file arrives. Delete the retained copy after the Mac verifies it. A failed build or test produces no transferable ZIP.
+
 For separate sessions, use `python3 ci/release.py --prepare-windows PC-NAME` to send the export without dispatching. After the Windows command succeeds, use `python3 ci/release.py --windows-zip PATH --windows-sha256 DIGEST` on the Mac. Use the digest from the trusted console. A noninteractive invocation without an explicit package uses the hosted Windows build. Use `--hosted` for an entirely hosted run.
 
 Public pull requests run on hosted infrastructure. Interactive tests that move the pointer, open dialogs, exercise the installer or replace an app stay on disposable Windows runners. Azure signing stays in the GitHub `windows-release` environment.

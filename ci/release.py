@@ -1,13 +1,11 @@
 """Launch a release candidate from a trusted Mac. Sign and publish separately."""
 import argparse
 import concurrent.futures
-import hashlib
 import json
 import os
 from pathlib import Path
 import platform
 import re
-import shlex
 import shutil
 import subprocess as sp
 import sys
@@ -15,11 +13,10 @@ import tempfile
 import time
 import zipfile
 
+import orbstack
 import windows_bundle
 
 REPO = "designxdevelop/dxd-crimson"
-SSH = ["ssh", "-oBatchMode=yes", "-oConnectTimeout=5", "-oServerAliveInterval=10",
-       "-oServerAliveCountMax=3", "omarchy"]
 
 
 def output(*cmd):
@@ -30,13 +27,6 @@ def gh(*args):
     return output("gh", *args, "--repo", REPO)
 
 
-def available(cmd):
-    try:
-        return sp.run(cmd, timeout=15, stdout=sp.DEVNULL, stderr=sp.DEVNULL).returncode == 0
-    except (OSError, sp.TimeoutExpired):
-        return False
-
-
 def routes(hosted):
     if hosted:
         return []
@@ -44,30 +34,28 @@ def routes(hosted):
     if (platform.system() == "Darwin" and platform.machine() == "arm64" and
             all(shutil.which(c) for c in ("blood", "cmake", "npm", "ffmpeg", "xcrun"))):
         selected.append("mac")
-    if available(SSH + ["test \"$(uname -m)\" = x86_64 && podman info >/dev/null"]):
-        selected.append("linux")
+    if platform.system() == "Darwin" and orbstack.available():
+        selected.extend(orbstack.TARGETS)
     return selected
 
 
 def run_local(target, root):
+    started = time.monotonic()
     try:
         if target == "mac":
             sp.run(["ci/local-mac.sh"], cwd=root, check=True, timeout=1800)
         else:
-            script = (root / "ci/local-linux.sh").read_text()
-            bundle = root.parent / "linux.tar"
-            with (root.parent / "linux-input.tar").open("rb") as src, bundle.open("wb") as dst:
-                sp.run(SSH + ["bash -c " + shlex.quote(script)], stdin=src, stdout=dst,
-                       check=True, timeout=3900)
-        print(f"{target} validation passed", flush=True)
+            orbstack.build(root, target)
+        elapsed = int(time.monotonic() - started)
+        print(f"{target} validation passed in {elapsed // 60}m {elapsed % 60:02d}s", flush=True)
         return target
     except sp.CalledProcessError as exc:
-        if exc.returncode == 75 or (target == "linux" and exc.returncode == 255):
-            print("Worker or image unavailable. Using Blacksmith.")
+        if exc.returncode == 75:
+            print(f"{target} worker unavailable.")
             return None
         raise  # Never turn a test failure into a pass.
-    except sp.TimeoutExpired:
-        print(f"{target} timed out. Repeating the whole job on Blacksmith.")
+    except (orbstack.Unavailable, sp.TimeoutExpired) as exc:
+        print(f"{target} unavailable ({exc}).")
         return None
 
 
@@ -187,6 +175,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hosted", action="store_true")
     parser.add_argument("--plan", action="store_true", help="show routing without dispatching")
+    parser.add_argument("--prepare-linux", type=Path, metavar="DIR", help="build both Linux packages in OrbStack without publishing")
     parser.add_argument("--prepare-windows", metavar="PC", help="send trusted main source via Taildrop and exit")
     parser.add_argument("--windows-zip", type=Path, help="unsigned package returned by the Windows worker")
     parser.add_argument("--windows-sha256", help="digest reported separately by that worker")
@@ -197,8 +186,8 @@ def main():
         parser.error("pass --windows-zip and --windows-sha256 together")
     if args.windows_sha256 is not None and not re.fullmatch("[0-9a-f]{64}", args.windows_sha256):
         parser.error("expected a lowercase Windows SHA-256 digest")
-    if sum([args.prepare_windows is not None, args.hosted, args.windows_zip is not None]) > 1:
-        parser.error("choose one of --hosted, --prepare-windows or --windows-zip")
+    if sum([args.prepare_linux is not None, args.prepare_windows is not None, args.hosted, args.windows_zip is not None]) > 1:
+        parser.error("choose one of --hosted, --prepare-linux, --prepare-windows or --windows-zip")
     if args.prepare_windows is not None:
         if args.plan:
             print(f"Prepare Windows on {args.prepare_windows} without dispatching Actions")
@@ -209,9 +198,17 @@ def main():
                             args.prepare_windows)
         return
     targets = routes(args.hosted)
-    pc = "" if args.hosted or args.windows_zip or platform.system() != "Darwin" else configured_pc()
-    for name in ("mac", "linux", "windows", "arm64"):
+    if args.prepare_linux:
+        if not set(orbstack.TARGETS).issubset(targets):
+            parser.error("Start OrbStack on the Mac to prepare Linux packages")
+        if args.prepare_linux.exists() or args.prepare_linux.is_symlink():
+            parser.error("--prepare-linux needs a new output directory")
+        targets = list(orbstack.TARGETS)
+    pc = "" if args.hosted or args.windows_zip or args.prepare_linux or platform.system() != "Darwin" else configured_pc()
+    for name in (targets if args.prepare_linux else ("mac", "linux", "windows", "arm64")):
         route = "local" if name in targets else "Blacksmith"
+        if name in targets and name in orbstack.TARGETS:
+            route = "local in OrbStack (linux/" + orbstack.TARGETS[name][0] + ")"
         if name == "windows" and pc:
             route = f"local on {pc} with a trusted console, otherwise Blacksmith"
         if name == "windows" and args.windows_zip:
@@ -229,9 +226,10 @@ def main():
             source = base / "source.tar"
             sp.run(["git", "archive", "-o", source, sha], check=True)
             sp.run(["tar", "xf", source, "-C", root], check=True)
-        if "linux" in targets or args.windows_zip or pc:
+        local_linux = set(targets).intersection(orbstack.TARGETS)
+        if local_linux or args.windows_zip or pc:
             key = gh("variable", "get", "CRIMSON_PUBLIC_KEY")
-        if "linux" in targets:
+        if local_linux:
             if not key:
                 raise RuntimeError("No updater verification key")
             linux = base / "linux"
@@ -245,20 +243,24 @@ def main():
             sp.run(["tar", "--no-xattrs", "-cf", base / "linux-input.tar", "-C", linux, "."],
                    env=dict(os.environ, COPYFILE_DISABLE="1"), check=True)
         requested = pc and request_windows(root, sha, key, pc)
-        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        with concurrent.futures.ThreadPoolExecutor(3) as pool:
             done = set(pool.map(lambda t: run_local(t, root), targets))
+        if args.prepare_linux:
+            if not local_linux.issubset(done):
+                raise RuntimeError("Linux build incomplete. No files were staged or uploaded.")
+            orbstack.prepare(root, done, key, args.prepare_linux)
+            print(f"Unsigned Linux test packages for {sha} in {args.prepare_linux}. No upload or dispatch.")
+            return
+        for missing in sorted(set(targets) - done):
+            print(f"Using Blacksmith for {missing}.")
         if requested:
             args.windows_zip, args.windows_sha256 = returned_windows(sha)
         if args.windows_zip:
             options += stage_windows(args.windows_zip, args.windows_sha256, sha, key, root)
         if "mac" in done:
             options += ["-f", f"mac_checked={sha}"]
-        if "linux" in done:
-            bundle = base / "linux.tar"
-            expected = {"dist/Crimson-Linux-x86_64.tar.gz", "dist/Crimson-FFmpeg-sources.tar.gz", "bin/jfk.wav"}
-            if set(output("tar", "tf", bundle).splitlines()) != expected:
-                raise RuntimeError("Unexpected Linux transfer contents")
-            digest = hashlib.sha256(bundle.read_bytes()).hexdigest()
+        if local_linux.intersection(done):
+            bundle, digest = orbstack.bundle(root, done, key)
             tag = f"stage-{sha}-{digest[:12]}"
             try:
                 gh("release", "create", tag, str(bundle), "--draft", "--target", sha,

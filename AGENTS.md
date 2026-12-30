@@ -8,6 +8,10 @@ Keep Mac, Windows and Linux at feature parity. A new editor capability needs the
 
 For Film changes, test the packaged renderer on all three systems with `python3 tests/test_film_gpu.py --hardware` and run the [desktop checks](docs/platform-parity.md#local-film-rendering). A software Vulkan run covers the pipeline but cannot confirm hardware acceleration.
 
+## Linux release builds
+
+Use the release Mac’s local OrbStack context for both Linux architectures. Keep physical Linux machines for GPU checks. The release launcher falls back to hosted builders when a local target is unavailable. See [Linux on the Mac](docs/native-port.md#build-linux-on-the-mac).
+
 ## Trusted Windows release worker
 
 Use an interactive terminal for the [release launcher](docs/windows-worker.md) when the release Mac has a local `crimson.windowsWorker` setting. Run its printed command on the matching trusted Windows machine and return the SHA-256 from that session after the transfer completes. Use `offline` when the worker is unavailable and `failed` when a build or test failed. Only the hosted signing workflow produces the Windows downloads. Never run a public pull request on a personal worker.
