@@ -49,12 +49,17 @@ class Routing(unittest.TestCase):
             with patch("sys.argv", ["release.py", "--plan", "--hosted"]):
                 release.main()
             local.assert_not_called()
-            self.assertEqual(output.getvalue().count("Blacksmith"), 4)
+            self.assertEqual(output.getvalue().count("Blacksmith"), 7)
             with patch("sys.argv", ["release.py", "--plan", "--prepare-linux", "/unused/crimson-test"]):
                 release.main()
             self.assertIn("linux/amd64", output.getvalue())
             self.assertIn("linux/arm64", output.getvalue())
-            for operation in (fetch, gh, pc, run):
+            pc.assert_not_called()
+            with patch("sys.argv", ["release.py", "--plan"]):
+                release.main()
+            for suite in ("player", "recorder-linux", "recorder-wayland"):
+                self.assertIn(suite + " local in OrbStack after Linux x64", output.getvalue())
+            for operation in (fetch, gh, run):
                 operation.assert_not_called()
 
     def test_mid_build_disconnect_and_failure(self, *_):
@@ -193,6 +198,29 @@ class LinuxBuild(unittest.TestCase):
                 expected = [n for t in targets if t in orbstack.TARGETS for n in orbstack.files(t)]
                 self.assertCountEqual(tar.getnames(), expected)
             shutil.rmtree(self.folder / "checked")
+
+    def test_only_verified_x64_can_add_media_to_the_draft(self):
+        self.make_archive("arm64")
+        self.make_archive("linux")
+        evidence = self.folder / "media.tar"
+        evidence.write_bytes(b"test evidence")
+        def check(package):
+            self.assertEqual(package.name, "Crimson-Linux-x86_64.tar.gz")
+            orbstack.verify(package, "linux", self.root, KEY)
+            return evidence
+        for target in ("arm64", "linux"):
+            path, digest = orbstack.bundle(self.root, [target], KEY, check_media=check)
+            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), digest)
+            with tarfile.open(path) as tar:
+                if target == "linux":
+                    self.assertEqual(tar.extractfile("media.tar").read(), evidence.read_bytes())
+                else:
+                    self.assertNotIn("media.tar", tar.getnames())
+            shutil.rmtree(self.folder / "checked")
+        self.make_archive("linux", key="wrong")
+        with patch("release.media.check") as checker, self.assertRaises(ValueError):
+            orbstack.bundle(self.root, ["linux"], KEY, check_media=checker)
+        checker.assert_not_called()
 
     def test_wrong_architecture_key_or_extra_member_is_rejected(self):
         for i, kw in enumerate(({"arch": 183}, {"key": "another key"}, {"extra": True})):

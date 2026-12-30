@@ -53,7 +53,11 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with: { persist-credentials: false, fetch-depth: 2 }
-      - run: python3 ci/test_plan.py && python3 ci/test_release.py && python3 ci/test_windows_worker.py
+      - run: |
+          python3 ci/test_plan.py
+          python3 ci/test_release.py
+          python3 ci/test_media.py
+          python3 ci/test_windows_worker.py
       - id: plan
         run: python3 ci/plan.py
         env:
@@ -157,20 +161,24 @@ jobs:
         with: { name: test-mac-window, path: out/*.png }
 
   player:
-    needs: plan
-    if: needs.plan.outputs.scope == 'all' || needs.plan.outputs.scope == 'player'
+    needs: [plan, transfer]
+    if: >-
+      !cancelled() && needs.plan.result == 'success' &&
+      (needs.plan.outputs.scope == 'all' || needs.plan.outputs.scope == 'player')
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 15
     steps:
+      - name: Confirm local player checks
+        if: needs.transfer.outputs.player == 'true'
+        run: echo "Player checks passed for $GITHUB_SHA in OrbStack"
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        if: needs.transfer.outputs.player != 'true'
         with: { persist-credentials: false }
-      - run: |
+      - if: needs.transfer.outputs.player != 'true'
+        run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang-19 ffmpeg python3-numpy libfreetype-dev libharfbuzz-dev libfontconfig-dev fonts-dejavu-core
-          echo /usr/lib/llvm-19/bin >> "$GITHUB_PATH"
-      - run: clang -std=c23 -O3 -march=x86-64-v3 -Wall -Wextra -Werror tests/test_curves.c -lm -o curves && ./curves
-      - run: tests/test_decoding.sh
-      - run: ci/player/run.sh
+          bash ci/media-check.sh player
 
   # A draft is visible only to writers. This isolated job never checks out
   # source or executes the unsigned binaries. On a miss the normal jobs run.
@@ -182,6 +190,9 @@ jobs:
     outputs:
       ready: ${{ steps.store.outcome == 'success' && steps.fetch.outputs.x64 == 'true' }}
       arm64: ${{ steps.store.outcome == 'success' && steps.fetch.outputs.arm64 == 'true' }}
+      player: ${{ steps.media.outcome == 'success' && steps.media.outputs.player == 'true' }}
+      recorder-linux: ${{ steps.recordings.outcome == 'success' && steps.media.outputs.recorder-linux == 'true' && steps.media.outputs.digest || '' }}
+      recorder-wayland: ${{ steps.recordings.outcome == 'success' && steps.media.outputs.recorder-wayland == 'true' && steps.media.outputs.digest || '' }}
     steps:
       - id: fetch
         continue-on-error: true
@@ -208,6 +219,27 @@ jobs:
         continue-on-error: true
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with: { name: staged-linux, path: linux.tar, retention-days: 1, if-no-files-found: error }
+      # Split out the small optional recording archive so neither recorder has to download both apps.
+      - id: media
+        if: github.repository == 'designxdevelop/dxd-crimson' && steps.store.outcome == 'success' && steps.fetch.outputs.x64 == 'true'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          if tar xOf linux.tar media.tar > media.tar 2>/dev/null; then
+            for suite in player recorder-linux recorder-wayland; do
+              if commit=$(tar xOf media.tar "$suite/commit" 2>/dev/null) && [[ $commit == "$GITHUB_SHA" ]]; then
+                echo "$suite=true" >> "$GITHUB_OUTPUT"
+              fi
+            done
+            echo "digest=$(sha256sum media.tar | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          fi
+      - id: recordings
+        if: >-
+          steps.media.outcome == 'success' &&
+          (steps.media.outputs.recorder-linux == 'true' || steps.media.outputs.recorder-wayland == 'true')
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with: { name: staged-recordings, path: media.tar, retention-days: 1, if-no-files-found: error }
 
   linux:
     needs: [plan, transfer]
@@ -457,28 +489,58 @@ jobs:
         if: always()
         with: { name: "test-linux-${{ matrix.display == 'x11' && 'window' || 'wayland' }}-${{ matrix.target.arch }}", path: out }
 
-  # Records a real screen: Xvfb with a window manager, and the desktop of a Windows runner.
+  # Compare the actual Linux artifact against the test package. Import may have fallen back to a rebuild.
   recorder-linux:
     if: >-
       !cancelled() && needs.linux.result == 'success' &&
       (inputs.release_candidate || inputs.sign || github.ref_type == 'tag')
-    needs: linux
+    needs: [linux, transfer]
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with: { persist-credentials: false }
-      - run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q clang ffmpeg xvfb openbox libxcb1-dev libxcb-randr0-dev libxcb-xtest0 libwayland-dev libpipewire-0.3-dev
-      # Keep ffplay for the moving window, but record and inspect with the distributed binaries.
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with: { name: "Crimson-Linux-x86_64" }
-      - run: |
-          tar xzf Crimson-Linux-x86_64.tar.gz
-          echo "$PWD/Crimson/share/bridges/ffmpeg" >> "$GITHUB_PATH"
-          echo "FFMPEG_BIN=$PWD/Crimson/share/bridges/ffmpeg/ffmpeg" >> "$GITHUB_ENV"
-      - run: python3 tests/test_capture.py out
+      - &download-recordings
+        id: recordings
+        if: needs.transfer.outputs[github.job] != ''
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with: { name: staged-recordings }
+      - &import-recordings
+        id: imported
+        if: steps.recordings.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        env:
+          DIGEST: ${{ needs.transfer.outputs[github.job] }}
+        run: |
+          set -euo pipefail
+          [[ $DIGEST =~ ^[0-9a-f]{64}$ ]]
+          echo "$DIGEST  media.tar" | sha256sum -c -
+          case "$GITHUB_JOB" in
+            recorder-linux)
+              hash=$(tar xOf media.tar recorder-linux/package)
+              [[ $hash =~ ^[0-9a-f]{64}$ ]]
+              echo "$hash  Crimson-Linux-x86_64.tar.gz" | sha256sum -c -
+              files=(display.mp4 small.mp4 window.mp4) ;;
+            recorder-wayland)
+              files=(wayland.mp4 sway.log pipewire.log wireplumber.log xdg-desktop-portal-wlr.log xdg-desktop-portal.log swaybg.log) ;;
+            *) exit 1 ;;
+          esac
+          # Copy only named files. Never mix a partial import with a fresh hosted run.
+          mkdir takes
+          for file in "${files[@]}"; do
+            tar xOf media.tar "$GITHUB_JOB/$file" > "takes/$file"
+            if [[ $file == *.mp4 ]]; then test -s "takes/$file"; fi
+          done
+          mv takes out
+      - if: steps.imported.outcome != 'success'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q clang ffmpeg xvfb openbox libxcb1-dev libxcb-randr0-dev libxcb-xtest0 libwayland-dev libpipewire-0.3-dev
+          bash ci/media-check.sh recorder-linux
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with: { name: "test-recorder-Linux", path: out/*.mp4 }
@@ -508,17 +570,24 @@ jobs:
 
   # Records a Sway display through its portal. Arch has the newest PipeWire and portals, as people with Hyprland and Sway do.
   recorder-wayland:
-    if: inputs.release_candidate || inputs.sign || github.ref_type == 'tag'
+    needs: transfer
+    if: "!cancelled() && (inputs.release_candidate || inputs.sign || github.ref_type == 'tag')"
     runs-on: blacksmith-4vcpu-ubuntu-2404
     container: archlinux:latest
     timeout-minutes: 10
     steps:
-      - run: pacman -Syu --noconfirm --needed clang dbus ffmpeg git glib2 libxcb pipewire python sway swaybg wayland wireplumber xdg-desktop-portal xdg-desktop-portal-wlr >/dev/null
-      # Its right to a higher priority, which a container cannot give, would keep it from starting.
-      - run: setcap -r /usr/bin/sway
+      - *download-recordings
+      - *import-recordings
+      - if: steps.imported.outcome != 'success'
+        run: |
+          pacman -Syu --noconfirm --needed clang dbus ffmpeg git glib2 libxcb pipewire python sway swaybg wayland wireplumber xdg-desktop-portal xdg-desktop-portal-wlr >/dev/null
+          # Containers cannot grant Sway real-time priority.
+          if [ -n "$(getcap /usr/bin/sway)" ]; then setcap -r /usr/bin/sway; fi
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        if: steps.imported.outcome != 'success'
         with: { persist-credentials: false }
-      - run: python tests/test_capture.py --wayland out
+      - run: bash ci/media-check.sh recorder-wayland
+        if: steps.imported.outcome != 'success'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with: { name: test-recorder-Wayland, path: "out/*.[lm][op][g4]" }

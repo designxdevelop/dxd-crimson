@@ -13,6 +13,7 @@ import tempfile
 import time
 import zipfile
 
+import media
 import orbstack
 import windows_bundle
 
@@ -214,6 +215,9 @@ def main():
         if name == "windows" and args.windows_zip:
             route = "local archive, pending verification" if args.windows_zip.is_file() else "Blacksmith (ZIP missing)"
         print(name, route, flush=True)
+    if not args.prepare_linux:
+        for suite in media.FILES:
+            print(suite, "local in OrbStack after Linux x64" if "linux" in targets else "Blacksmith", flush=True)
     if args.plan:
         return
     sha = fetch_main()
@@ -253,14 +257,16 @@ def main():
             return
         for missing in sorted(set(targets) - done):
             print(f"Using Blacksmith for {missing}.")
+        bundle = None
+        if local_linux.intersection(done):
+            bundle, digest = orbstack.bundle(root, done, key, check_media=lambda package: media.check(root, sha, package))
         if requested:
             args.windows_zip, args.windows_sha256 = returned_windows(sha)
         if args.windows_zip:
             options += stage_windows(args.windows_zip, args.windows_sha256, sha, key, root)
         if "mac" in done:
             options += ["-f", f"mac_checked={sha}"]
-        if local_linux.intersection(done):
-            bundle, digest = orbstack.bundle(root, done, key)
+        if bundle:
             tag = f"stage-{sha}-{digest[:12]}"
             try:
                 gh("release", "create", tag, str(bundle), "--draft", "--target", sha,
