@@ -105,6 +105,24 @@ def windows_sdk(script):
     return env
 
 
+def prepare_portable_pose(folder, pin):
+    # Bloodshot 0.1.2 validates multi-mesh deformations in Blood. Its
+    # portable sampled-mesh ABI accepts only a small, single final mesh.
+    # Use the ordinary scene ABI for the same fully posed geometry.
+    unit = folder / "src/host/ffi/history3d.blood"
+    if unit.resolve() != folder.resolve() / "src/host/ffi/history3d.blood":
+        raise ValueError("Prepare a regular copy of history3d.blood before compiling.")
+    original = unit.read_text(encoding="utf-8")
+    if hashlib.sha256(original.encode("utf-8")).hexdigest() != pin["history3d_sha256"]:
+        raise ValueError("The Film host differs from the pinned version. Check the prepared Bloodshot source.")
+    helper = (ROOT / "scripts/portable-bloodshot-pose.blood").read_text(encoding="utf-8")
+    header = "    let ok = if current.patch.state is .Ready {\n"
+    start = original.index(header) + len(header)
+    end = original.index("    } else {\n        // Ask the scene", start)
+    unit.write_text(original[:start] + "        crimson_portable_pose(scene.geometry, current)\n"
+                    + original[end:] + "\n" + helper, encoding="utf-8")
+
+
 def prepare_linux(folder):
     """Adapt a disposable, fully prepared tree for both packaged and custom films."""
     # glibc 2.34 and 2.35 lack arc4random, used for temporary output names.
@@ -185,6 +203,8 @@ def build_and_render(crimson, args, folder):
     if grip.exists():
         shutil.rmtree(grip)
     shutil.copytree(BRIDGE / "bloodgrip", grip)
+    if host in ("Linux", "Windows"):
+        prepare_portable_pose(folder, pin)
     if host == "Linux":
         prepare_linux(folder)
     if host == "Darwin" and pin["metal_header_sha256"]:

@@ -31,6 +31,7 @@ crimson --version
 test -s "$HOME/.agents/skills/crimson/SKILL.md" || { echo "The installed skill is missing"; exit 1; }
 share="$HOME/.local/share/Crimson/share"
 test -s "$share/scripts/crimson-film-code.py"
+test -s "$share/scripts/portable-bloodshot-pose.blood"
 test -s "$share/scripts/linux-bloodshot-compat.h"
 test -s "$share/scripts/linux-bloodshot-half.wgsl"
 test -s "$share/examples/custom-film/scene.blood"

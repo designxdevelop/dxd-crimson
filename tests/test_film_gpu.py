@@ -29,6 +29,8 @@ def verify(home, mode):
     definitions = json.loads(run(env, renderer, "--params", "--json"))
     assert "film" in {p["name"] for p in definitions["params"]}
     assert renderer.with_name("NOTICE.txt").stat().st_size > 1000
+    if sys.platform != "darwin":
+        assert (renderer.parents[2] / "scripts/portable-bloodshot-pose.blood").is_file()
     starter = home / "My scene.blood"
     run(env, BINARY, "film-code", "--starter", starter)
     assert "namespace bloodshot." in starter.read_text(encoding="utf-8")
@@ -47,6 +49,12 @@ def verify(home, mode):
     # Exercise the snow and fire branches as well, all in one second of film.
     for shot in sequence["shots"]:
         shot.update(samples=2, duration_ms=333)
+    # Multiple pools require separate full-resolution sampled meshes. A
+    # legacy single-mesh host can silently lose all but the last surface.
+    wet = next(shot["film"]["effects"] for shot in sequence["shots"]
+               if any(f["kind"] == "pool" for f in shot["film"]["effects"]))
+    pool = next(f for f in wet if f["kind"] == "pool")
+    wet.append(dict(pool, at=[-1.8, 0.2, 0.4], size=0.46, seed=103))
     for index, kind in ((0, "snow"), (2, "fire")):
         fx = deepcopy(sequence["shots"][2]["film"]["effects"][-1])
         fx.update(kind=kind, count=12, at=[0.8, 2.8 if kind == "snow" else 0.1, 0.0])

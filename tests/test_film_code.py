@@ -47,6 +47,15 @@ class FilmCode(unittest.TestCase):
         self.assertNotEqual(self.invoke("--starter", self.source).returncode, 0)
         self.assertEqual(self.source.read_text(), "My changes")
 
+    def test_portable_pose_rejects_unrecognized_host_without_writing(self):
+        history = self.home / "src/host/ffi/history3d.blood"
+        history.parent.mkdir(parents=True)
+        history.write_bytes(b"other version")
+        pin = json.loads((ROOT / "bridges/bloodshot/release.json").read_text())
+        with self.assertRaisesRegex(ValueError, "pinned version"):
+            film_code.prepare_portable_pose(self.home, pin)
+        self.assertEqual(history.read_bytes(), b"other version")
+
     def test_starter_does_not_follow_a_dangling_link(self):
         link = self.home / "link.blood"
         try:

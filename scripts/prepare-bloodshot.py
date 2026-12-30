@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
 import subprocess
 import tarfile
@@ -60,6 +61,8 @@ def stage(target, archive=None):
         compiler = (tree / "scripts/BLOOD_SHA").read_text().strip()
         if not version or f"blood-{version[1]}-{compiler[:9]}" != pin["compiler"]:
             raise SystemExit("Bloodshot compiler pin mismatch.")
+        helper = runpy.run_path(str(Path(__file__).with_name("crimson-film-code.py")))
+        helper["prepare_portable_pose"](tree, pin)
         examples = tree / "src/examples"
         shutil.copytree(BRIDGE / "bloodgrip", examples / "studies/bloodgrip")
         shutil.copyfile(BRIDGE / "crimson_studio.blood", examples / "flagship/crimson_studio.blood")
