@@ -1,0 +1,144 @@
+namespace dxd_crimson
+
+// Use the same typed settings for CLI and MCP. Only the CLI can supply a
+// destination for a preview. MCP previews stay in this workspace's tmp folder.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct SynthRequest {
+    action: str,
+    project_id: str = "",
+    clip_id: str = "",
+    preset: Option<str> = .None,
+    pitch: Option<u64> = .None,
+    force: Option<u64> = .None,
+    seed: Option<u64> = .None,
+    start_ms: Option<u64> = .None,
+    anchor: Option<str> = .None,
+    volume: Option<u64> = .None,
+    name: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct SynthPreview {
+    path: str,
+    duration_ms: u64,
+    bloodsynth: SynthSettings,
+}
+
+priv fn synth_settings(req: SynthRequest, base: SynthSettings) -> SynthSettings {
+    SynthSettings {
+        preset: (req.preset ?? base.preset).clone(), pitch: req.pitch ?? base.pitch,
+        force: req.force ?? base.force, seed: req.seed ?? base.seed,
+    }
+}
+
+priv fn synth_list() -> str {
+    let rows: Vec<SoundPreset> = []
+    for item in SOUND_PRESETS { rows.push(item.clone()) }
+    std.json.encode(rows)
+}
+
+priv fn synth_preview(root: str, fx: SynthSettings) -> str needs { std.sys.Fs } fails { CrimsonError } {
+    let preset = sound_preset(fx.preset)?
+    let tmp = std.path.join(root, "tmp")
+    let bad = crimson_err("write_sound", "Could not open the workspace preview folder.")
+    if (try std.sys.Fs.make_dir_all(tmp)).is_err() { fail bad }
+    let dir = real_path(tmp)
+    if !is_full_path(dir) || dir != std.path.join(real_path(root), "tmp") { fail bad }
+    let path = synth_file(fx, dir, "")?
+    std.json.encode(SynthPreview { path, duration_ms: preset.duration_ms, bloodsynth: fx.clone() })
+}
+
+priv fn synth_command(root: str, req: SynthRequest, cli: bool = false) -> str needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    let add = req.action == "add"
+    let update = req.action == "update"
+    if !add && (req.start_ms.is_some() || req.anchor.is_some() || req.volume.is_some() || req.name.is_some()) {
+        fail crimson_err("bad_sound", "Use placement, volume and name when adding the sound.")
+    }
+    if !update && !req.clip_id.is_empty() { fail crimson_err("bad_sound", "Only update uses a clip ID.") }
+    let fx = synth_settings(req, SynthSettings { preset: "" })
+    if req.action == "list" { return synth_list() }
+    if req.action == "preview" { return synth_preview(root, fx)? }
+    if !add && !update { fail crimson_err("bad_sound", "Choose list, preview, add or update.") }
+    if req.project_id.trim().is_empty() { fail crimson_err("bad_sound", "Give the project ID or choose open.") }
+    let p = load_project(root, req.project_id)?
+    let id = if add { next_audio_id(p) } else { req.clip_id.clone() }
+    if add {
+        if req.start_ms.is_some() && req.anchor.is_some() { fail crimson_err("bad_anchor", "Choose a time or a shot anchor.") }
+        let clip = AudioClip {
+            id: id.clone(), track: "effect", start_ms: req.start_ms ?? 0,
+            volume: req.volume ?? 100, name: (req.name ?? "").trim().clone(),
+        }
+        if clip.volume > 100 || clip.name.len() > 256 { fail crimson_err("bad_sound", "Use a volume from 0 to 100 and a name up to 256 bytes.") }
+        if req.anchor is .Some(text) {
+            let .Some(a) = parse_anchor(text) else { fail crimson_err("bad_anchor", "Use an anchor like shot-02@625.") }
+            let limit = STORY_LIMIT_MS.to_i64()
+            if a.at_ms < -limit || a.at_ms > limit || a.offset_ms < -limit || a.offset_ms > limit {
+                fail crimson_err("bad_anchor", "The contact or offset is outside the timeline range.")
+            }
+            let .Some(ms) = anchor_milliseconds(a, p) else { fail crimson_err("bad_anchor", "The anchor must name a shot in this project.") }
+            clip.anchor = .Some(a.clone())
+            clip.start_ms = ms
+        }
+        if clip.start_ms > STORY_LIMIT_MS { fail crimson_err("bad_sound", "Choose a time in the first hour.") }
+        let made = synth_take(root, p, clip, fx)?
+        p.audio_clips.push(move made)
+    } else {
+        let .Some(ix) = find_audio_index(p, req.clip_id) else { fail crimson_err("not_found", "Choose a sound clip to update.") }
+        let .Some(saved) = p.audio_clips[ix].bloodsynth else { fail crimson_err("bad_sound", "Only a Bloodsynth effect can be updated with a preset.") }
+        let made = synth_take(root, p, p.audio_clips[ix], synth_settings(req, saved))?
+        p.audio_clips[ix] = move made
+    }
+    let saved = save_project(root, move p)?
+    if cli {
+        if add { "Added Bloodsynth effect ‘$id’." } else { "Updated ‘$id’ with Bloodsynth." }
+    } else { envelope(root, saved) }
+}
+
+priv fn synth_number(args: [str], key: str) -> Option<u64> fails { CrimsonError } {
+    let .Some(raw) = flag_opt(args, key) else { return .None }
+    let .Some(n) = parse_u64_opt(raw) else { fail crimson_err("usage", "Give $key a nonnegative whole number.") }
+    .Some(n)
+}
+
+priv const SYNTH_FLAGS: str = "--preset --pitch --force --seed"
+
+priv fn synth_options(args: [str]) -> bool {
+    SYNTH_FLAGS.split(" ").any(|key| has_flag(args, key))
+}
+
+priv fn synth_cli(root: str, args: [str]) -> str needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    let sub = args[1]
+    if sub == "presets" {
+        if args.len() == 3 && args[2] == "--json" { return synth_list() }
+        if args.len() != 2 { fail crimson_err("usage", "Use crimson audio presets [--json].") }
+        let list = ""
+        for row in SOUND_PRESETS { list.push("${row.id}\t${row.group} · ${row.name}\t${row.duration_ms} ms\n") }
+        return list.trim().clone()
+    }
+    let preview = sub == "preview"
+    let add = sub == "effect"
+    let i = if preview { 2u64 } else if add { 3u64 } else { 4u64 }
+    if args.len() < i { fail crimson_err("usage", "Give the project and, for rerun, a clip ID.") }
+    while i < args.len() {
+        let key = args[i]
+        if !(SYNTH_FLAGS.split(" ").contains(key) || (preview && key == "--out") || (add && "--at --anchor --name --volume".split(" ").contains(key))) {
+            fail crimson_err("usage", "Unexpected option '$key'. Use --preset for a local effect or --prompt for a described sound.")
+        }
+        if i + 1 == args.len() || args[i+1].starts_with("--") || args[i+1].trim().is_empty() || has_flag(args[0..i], key) {
+            fail crimson_err("usage", "Give $key one value.")
+        }
+        i += 2
+    }
+    let out = flag_val(args, "--out", "")
+    if preview && !std.text.lower(out).ends_with(".wav") { fail crimson_err("usage", "Give --out a new .wav file.") }
+    let req = SynthRequest {
+        action: if preview { "preview" } else if add { "add" } else { "update" },
+        project_id: if preview { "" } else { args[2].clone() }, clip_id: if sub == "rerun" { args[3].clone() } else { "" },
+        preset: flag_opt(args, "--preset"), pitch: synth_number(args, "--pitch")?, force: synth_number(args, "--force")?,
+        seed: synth_number(args, "--seed")?, volume: synth_number(args, "--volume")?, start_ms: synth_number(args, "--at")?,
+        name: flag_opt(args, "--name"), anchor: flag_opt(args, "--anchor"),
+    }
+    if preview { return synth_file(synth_settings(req, SynthSettings { preset: "" }), "", out)? }
+    synth_command(root, req, true)?
+}

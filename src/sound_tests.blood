@@ -1,0 +1,121 @@
+namespace dxd_crimson
+
+test "Bloodsynth rejects unsupported voices, oversized mixes and invalid settings" {
+    assert bloodsynth.render(bloodsynth.Cue { sound: "unknown" }) is .None
+    assert bloodsynth.render(bloodsynth.Cue { sound: "Click", length: 127 }) is .None
+    assert bloodsynth.render(bloodsynth.Cue { sound: "Click", length: 1440001 }) is .None
+    assert bloodsynth.render(bloodsynth.Cue { sound: "Click", force: 1.1 }) is .None
+    assert bloodsynth.render(bloodsynth.Cue { sound: "Click", fade_out: 48001 }) is .None
+    let voices = [bloodsynth.Cue { sound: "Click" }]
+    assert bloodsynth.mix(voices, 0) is .None && bloodsynth.mix(voices, 1440001) is .None
+    for fx in [SynthSettings { preset: "../wood" }, SynthSettings { preset: "wood", pitch: 101 },
+        SynthSettings { preset: "wood", force: 101 }, SynthSettings { preset: "wood", seed: 2147483648 }] {
+        assert (try synth_buffer(fx)).is_err()
+    }
+}
+
+test "Bloodsynth clips a layer across time zero on the stereo sample clock" {
+    let c = bloodsynth.Cue { sound: "gesture.bolt-slide", at: -120, length: 4096, seed: 729, fade_out: 256 }
+    let .Some(solo) = bloodsynth.render(c) else { assert false; return }
+    let voices = [c]
+    let .Some(clipped) = bloodsynth.mix(voices, 4096) else { assert false; return }
+    let .Some(shifted) = bloodsynth.mix(voices, 4096, -120) else { assert false; return }
+    for i in 0..8192 {
+        assert shifted.samples[i] == solo.samples[i]
+        assert clipped.samples[i] == (if i + 240 < 8192 { solo.samples[i + 240] } else { 0.0f32 })
+    }
+}
+
+test "Bloodsynth presets make bounded audio at both extremes and preserve their authored waveforms" {
+    let seen = Set.new<str>()
+    for row in SOUND_PRESETS {
+        assert seen.insert(row.id.clone())
+        assert !row.name.is_empty() && !row.group.is_empty() && row.duration_ms <= 16000
+        let frames = row.duration_ms * 48
+        let buf = synth_buffer(SynthSettings { preset: row.id.clone() })?
+        let .Some(reference) = bloodsynth.mix(preset_layers(row.id), frames) else { assert false; return }
+        assert buf.sample_rate == 48000 && buf.frames() == frames && buf.all_finite()
+        let peak = 0.0f32
+        for sample in reference.samples { peak = std.f32.max(peak, sample.abs()) }
+        let scale = audio.db_to_lin(row.peak_db) / peak
+        for i in 0..buf.samples.len() { assert (buf.samples[i] - reference.samples[i] * scale).abs() < 0.00001f32 }
+        for n in [0u64, 100] {
+            let other = synth_buffer(SynthSettings { preset: row.id.clone(), pitch: n, force: n, seed: SYNTH_MAX_SEED })?
+            assert other.frames() == frames && other.all_finite()
+            let level = 0.0f32
+            for sample in other.samples { level = std.f32.max(level, sample.abs()) }
+            assert level > 0.01f32 && level < 0.8f32
+        }
+    }
+}
+
+test "Bloodsynth keeps legacy JSON unchanged and recognizes preview events without moving the transport" {
+    let old = std.json.decode<AudioClip>(r#"{"id":"audio-01","track":"effect","path":"bell.wav"}"#)?
+    assert old.bloodsynth.is_none() && !std.json.encode(old).contains("bloodsynth")
+    assert !audio_needs_render(old) && !crimson_sound(old)
+    let event = unpack_pull((3u64 << 43) + 321)
+    assert event.audition_ended && event.audition_failed && event.frame == 321 && !event.ended && !event.playing
+    let done = unpack_pull((1u64 << 43) + 44)
+    assert done.audition_ended && !done.audition_failed && done.frame == 44
+}
+
+test "Bloodsynth panel places pinned audio, edits only on Apply, preserves the mix and supports Undo" {
+    provide { std.sys.Host, Av } {
+        let tmp = std.r#test.TempDir.with_prefix("crimson-fx-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = real_path(tmp.path())
+        let p = save_project(root, Project { id: "sound", name: "Foley", prefer_local_3d: true, format: Format { fps: 24 },
+            shots: [Shot { id: "shot-01", name: "Tray", kind: "media", duration_ms: 2000 }] })?
+        let s = new_studio(root, ".", p.clone())
+        go(mut s, 15)
+        s.panel = .Sounds
+        let side = window_id().child("body").child("side")
+        let picker = side.child("sounds")
+        assert on_screen(s, [picker.child("presets").child("wood"), picker.child("Pitch").child("slider"),
+            side.child("sound_actions").child("apply"), side.child("head").child("describe")])
+        synth_action(mut s, .Group("wood"))?
+        synth_action(mut s, .Pitch(72))?
+        synth_action(mut s, .Force(31))?
+        synth_action(mut s, .Variation(4))?
+        assert s.p == p && s.hist.undo.is_empty()
+        assert std.sys.Fs.list(project_subdir(root, p.id, "assets")?)?.is_empty()
+        synth_action(mut s, .Apply)?
+        assert s.p.audio_clips.len() == 1 && s.panel is .Clip && s.hist.undo.len() == 1
+        assert on_screen(s, [clip_id().child("edit_effect"), clip_id().child("volume"), clip_id().child("anchor")])
+        let c = s.p.audio_clips[0].clone()
+        assert c.id == s.sel && c.name == "Wood" && c.start_ms == 625 && c.source_ms == 450
+        assert c.anchor == .Some(CueAnchor { kind: "contact", shot_id: "shot-01", at_ms: 625 })
+        assert c.bloodsynth == .Some(SynthSettings { preset: "wood", pitch: 72, force: 31, seed: 4 })
+        assert !crimson_sound(c) && audio_cents(c) == 0 && !audio_needs_render(c) && batch_audio(s.p, c)
+        assert fades_of(c, c.duration_ms) == (0u64, 0u64) && std.sys.Fs.exists(c.path)?
+        assert edit_list(s.p, s.tl).contains("bloodsynth-wood-")
+        s.p.audio_clips[0].volume = 64
+        s.p.audio_clips[0].trim_in_ms = 30
+        s.p.audio_clips[0].duration_ms = 320
+        s.p.audio_clips[0].fade_out_ms = .Some(40)
+        s.p.audio_clips[0].name = "Tray impact"
+        let before = s.p.clone()
+        synth_action(mut s, .Edit)?
+        synth_action(mut s, .Reset)?
+        assert s.synth.fx == SynthSettings { preset: "wood" }
+        synth_action(mut s, .Cancel)?
+        assert s.p == before && s.hist.undo.len() == 1
+        synth_action(mut s, .Edit)?
+        synth_action(mut s, .Group("glass"))?
+        synth_action(mut s, .Apply)?
+        let after = s.p.audio_clips[0].clone()
+        assert after.name == "Tray impact" && after.id == c.id && after.volume == 64 && after.anchor == c.anchor
+        assert after.trim_in_ms == 30 && after.duration_ms == 320 && after.fade_out_ms == .Some(40)
+        assert after.path != c.path && std.sys.Fs.exists(after.path)? && std.sys.Fs.exists(c.path)?
+        act(mut s, .Undo)
+        assert s.p == before
+        act(mut s, .Redo)
+        assert s.p.audio_clips[0] == after
+        let saved = save_project(root, s.p.clone())?
+        assert load_project(root, p.id)?.audio_clips[0] == after
+        let (again, _) = generate_audio_media(root, saved, after)?
+        assert again == after
+        apply_plan(mut s.p, Plan { shots: p.shots.clone() })
+        assert s.p.audio_clips.len() == 1 && s.p.audio_clips[0] == after
+    }
+}

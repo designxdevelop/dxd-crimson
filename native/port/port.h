@@ -240,6 +240,7 @@ void mix_drop(Mix *m);
 void mix_into(Mix *m, double seconds, double speed, float *stereo, int n); // adds; forwards only
 /// Keeps the sound card asking play_into (player.c) for more. Without a card a clock does it.
 void speakers(bool on);
+bool speakers_missing(void); // a clock can advance the timeline even without audio hardware
 void play_into(float *stereo, int n); // holds silence before
 /// The microphone, or what the computer plays, into a file of stereo samples with 16 bits. NULL and why when it cannot be.
 typedef struct Ear Ear;

@@ -1,0 +1,64 @@
+// Adapted from Bloodsynth. See NOTICE.md for source and license details.
+namespace dxd_crimson.bloodsynth
+
+// Adapted from Bloodshot via Bloodsynth pkg/cinema/foley.blood.
+/// Hit is mono-positioned only when panned. At centre the original stereo
+/// image is untouched. This also preserves a sound's own trajectory.
+priv fn position(mut data: [f32], pan: f64, gain: f64) {
+    let l = (gain * std.f64.sqrt(1.0 - std.num.max(pan, 0.0))).to_f32()
+    let r = (gain * std.f64.sqrt(1.0 + std.num.min(pan, 0.0))).to_f32()
+    for i in 0..(data.len / 2) {
+        data[2 * i] *= l
+        data[2 * i + 1] *= r
+    }
+}
+
+/// Calibrated effects with no native tuning input use the same bandlimited
+/// converter as recording import. For pickups the right edge stays fixed.
+priv fn tune_event(mut data: Vec<f32>, frames: u64, pitch: f64, pickup: bool) {
+    if pitch == 1.0 || frames == 0 || frames > data.len() / 2 ||
+        !pitch.is_finite() || pitch < 0.25 || pitch > 4.0 { return }
+    let rate = (48000.0 * pitch + 0.5).to_u32()
+    let converter = audio.PolyphaseResampler.new(rate, 48000)
+    let extent = audio.resampled_frames(frames, rate, 48000)
+    let count = std.num.min(frames, extent)
+    let dest = if pickup { frames - count } else { 0u64 }
+    let skip = if pickup { extent - count } else { 0u64 }
+    let result = Vec.filled<f32>(data.len(), 0.0)
+    for j in 0..count {
+        let (l, r) = converter.sample_stereo(data.view_of(), 0, frames, skip + j)
+        let edge = if pickup { j } else { count - 1 - j }
+        let gain = std.num.min(1.0, edge.to_f64() / 48.0).to_f32()
+        result[2 * (dest + j)] = l * gain
+        result[2 * (dest + j) + 1] = r * gain
+    }
+    data = move result
+}
+
+priv fn friction(c: Cue) -> Option<audio.Buffer> {
+    let frames = c.length
+    let low = 90.0 + 260.0 * c.pitch
+    let high = 1600.0 + 9600.0 * c.color
+    let side = (c.force * 2.0 - 1.0).to_f32()
+    let t = audio.sfx.Track.new(audio.frame_to_ns(frames, 48000), 48000)
+    if t.frames() != frames { return .None }
+    t.rng = std.rand.splitmix_word(c.seed, 8) | 1
+    t.friction(0, frames.to_f64() / 48.0, low, high, -side, side, 0.27)
+    let span = std.num.clamp(std.f64.sqrt(std.num.max(0.0, frames.to_f64() / 48.0 - 45.0) / 2955.0), 0.0, 1.0)
+    // Common damping and dynamic shape act even on fixed calibrated cues.
+    let left = 0.0
+    let right = 0.0
+    let cutoff = 0.025 + c.color * 0.965
+    let release = 1.0 - (1.0 - span) * 0.00008
+    let gain = 0.46 + 0.54 * c.force
+    for i in 0..frames {
+        left += cutoff * (t.samples[2 * i].to_f64() - left)
+        right += cutoff * (t.samples[2 * i + 1].to_f64() - right)
+        t.samples[2 * i] = (left * gain).to_f32()
+        t.samples[2 * i + 1] = (right * gain).to_f32()
+        gain *= release
+        if gain < 0.00000000001 { gain = 0.0 }
+    }
+    position(mut t.samples[0..(frames * 2)], c.pan, 1.0)
+    .Some(t.to_buffer())
+}

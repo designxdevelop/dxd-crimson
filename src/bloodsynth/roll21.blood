@@ -1,0 +1,137 @@
+// Adapted from Bloodsynth. See NOTICE.md for source and license details.
+/// Rolling excites the floor and moving body from the same spatial
+/// roughness profile. One large sphere or two lightly staggered wheel
+/// tracks. These controls describe physical families, not fitted objects.
+namespace dxd_crimson.bloodsynth
+
+// Track in metres from the start of the cue. Evaluate the closed-form
+// integral of the speed curve so seeking never restarts a wheel or seam.
+// Evolution moves from steady to accelerate/coast to a complete slowdown.
+priv fn roll21_track(t:f64,duration:f64,speed:f64,shape:f64)->(f64,f64) {
+    let u=t/duration
+    let rise=1.0-(2.0*shape-1.0).abs()
+    let fall=std.num.max(0.0,2.0*shape-1.0)
+    let run=speed*t*(1.0+rise*(0.86*u-0.55*u*u-0.24)-fall*u*u/3.0)
+    let rate=speed*(1.0+rise*(1.72*u-1.65*u*u-0.24)-fall*u*u)
+    (run,rate)
+}
+
+priv fn roll21_grain(seed:u64,z:f64)->f64 {
+    let k=z.to_u64()
+    let x=gesture_noise(seed,k)
+    x+(gesture_noise(seed,k+1)-x)*(z-k.to_f64())
+}
+
+// A wheel strikes the lip, bridges the gap, then loads again. Return
+// the short force pulse and associated broadband rattle of loose parts.
+priv fn roll21_join(s:u64,x:f64,pitch:f64,radius:f64)->(f64,f64) {
+    let tile=(x/pitch).to_u64()
+    let h=std.rand.splitmix_word(s,tile)
+    let at=(tile.to_f64()+0.48+0.073*gesture_noise(h,1))*pitch
+    let z=(x-at)/radius
+    if z<0.0 || z>=2.0 {return (0.0,0.0)}
+    let depth=0.88+0.43*gesture_noise(h,2)
+    let u=z*8.0
+    let first=std.f64.exp(-u*u)
+    let second=std.f64.exp(-0.38*(u-3.3)*(u-3.3))
+    (depth*(first-0.56*second),depth*std.f64.exp(-2.19*z))
+}
+
+// Damped resonators with finite phase memory. Use the same recurrence for
+// the broad deck and floor modes and the brighter wheel or casing modes.
+priv fn roll21_modes(c:Cue,heavy:bool,cart:bool,wood:bool)->[ContactMode;8] {
+    let body:[f64;8]=if heavy {[62.0,95.0,153.0,229.0,324.0,492.0,876.0,1423.0]}
+        else if cart {[86.0,149.0,267.0,386.0,585.0,818.0,1509.0,2673.0]}
+        else {[114.0,258.0,448.0,601.0,818.0,1130.0,1321.0,2031.0]}
+    let level:[f64;8]=if heavy {[0.23,0.42,0.47,0.41,0.36,0.31,0.31,0.17]}
+        else if cart {[0.09,0.22,0.34,0.51,0.69,0.59,0.51,0.37]}
+        else {[0.49,0.43,0.44,0.64,0.41,0.62,0.44,0.18]}
+    let modes=[ContactMode {};8]
+    let ratio=std.f64.pow(2.0,1.46*(c.pitch-0.5)+(if heavy {0.8} else if cart {0.5} else {0.23})-c.scale)
+    for j in 0..8 {
+        let floor=if j<3 && wood {0.83} else {1.0}
+        let freq=body[j]*floor*ratio*(1.0+0.056*gesture_noise(c.seed,j+33))
+        let omega=TAU*freq/48000.0
+        let rate=std.f64.exp(-std.f64.PI*freq/(48000.0*(3.2+0.45*j.to_f64())))
+        let drive=level[j]*std.f64.sqrt(1.0-rate*rate)*std.f64.sin(omega)
+        modes[j]=ContactMode {a:2.0*rate*std.f64.cos(omega),b:rate*rate,gain:drive}
+    }
+    modes
+}
+
+priv fn roll21(c:Cue,start:u64,total:u64)->audio.Buffer {
+    let heavy=c.scale>=0.67
+    let cart=!heavy && c.scale>=0.36
+    let wood=c.surface==1 || c.surface==15
+    let tile=c.surface==6 || c.surface==3
+    let soft=c.surface==5 || c.surface==9 || c.surface==11
+    let s=c.seed
+    let modes=roll21_modes(c,heavy,cart,wood)
+    let radius=(if heavy {0.108} else if cart {0.039} else {0.028})*(0.96+0.065*gesture_noise(s,96))
+    let speed=(if heavy {7.84} else if cart {1.82} else {5.15})*(0.18+1.02*c.force)
+    let seam=if tile {0.59} else if wood {1.87} else {2.46}
+    let joints=if tile {1.0} else if c.surface==15 {0.59} else if heavy {0.12} else {0.24}
+    let rough=std.num.min(1.0,c.roughness+(if c.surface==10 {0.29} else {0.0}))
+    let hard=if soft {0.17} else if wood {0.87} else {1.0}
+    let fine=(0.28+0.78*c.color)*hard*(1.0-0.49*c.wetness)
+    let out=Vec.filled<f32>(2*c.length,0.0)
+    let echoes=[0.0f64;512]
+    let last=0.0
+    let air=0.0
+    let high=0.0
+    let axle=0.0
+    let claw=0.0
+    let duration=total.to_f64()/48000.0
+    for i in start.saturating_sub(32768)..(start+c.length) {
+        let t=i.to_f64()/48000.0
+        let (x,rate)=roll21_track(t,duration,speed,c.evolution)
+        let turn=x/radius
+        let weight=1.0+0.31*std.f64.sin(turn)+0.141*std.f64.sin(turn*2.01+1.3)
+        let substrate=roll21_grain(s^117,x*7.3)
+        let stone=roll21_grain(s^804,x*62.0)
+        // Spatial noise sampled in metres. Larger contact patches bridge
+        // more of the short features, with less high-frequency radiation.
+        let track=roll21_grain(s^234,x*19.0/radius)
+        let other=if heavy {0.0} else {roll21_grain(s^557,x*24.0/radius)}
+        let pressure=std.num.max(0.0,0.58+0.67*stone+0.28*substrate)
+        let roughness=weight*(0.33+rough*pressure)*(1.0+0.31*substrate)
+        let (load,grain)=roll21_join(s,x,seam,radius)
+        let (offset,rattle)=if heavy {(0.0f64,0.0f64)} else {roll21_join(s,x+0.016+0.011*substrate,seam,radius)}
+        let mass=joints*(0.36+rough)*(load+0.78*offset)
+        let chips=joints*(grain+0.62*rattle)
+        let white=gesture_noise(s^902,i)
+        let slip=(track+other*0.63)*(0.76+rough*0.54)+0.51*stone
+        let buzz=0.34*roughness*slip+1.36*mass+0.64*chips*white
+        let alpha=std.num.min(0.88,(if cart {0.016} else {0.008})+0.00021*rate/radius)
+        axle+=alpha*(buzz-axle)
+        claw+=0.116*(mass-claw)
+        high+=(0.07+0.57*fine)*(white-high)
+        air+=0.045*(high-air)
+        let drive=buzz-axle
+        let vib=0.0
+        for j in 0..8 {
+            let m=modes[j]
+            let force=if j<3 {drive} else {
+                let spall=if cart {5.2} else if heavy {0.84} else {1.3}
+                fine*(drive+spall*(mass-claw)+(0.22*roughness+1.64*chips)*(high-air))
+            }
+            let y=m.a*m.x-m.b*m.y+m.gain*force
+            modes[j].y=m.x
+            modes[j].x=y
+            vib+=y
+        }
+        let hiss=(high-air)*fine*((if heavy {0.019} else {0.048})*roughness+0.39*chips)
+        let level=(0.25+0.69*c.force)*std.f64.sqrt(rate/speed)
+        let dry=level*((if heavy {0.44} else {0.35})*vib+hiss)
+        last+=0.0023*(dry-last)
+        echoes[i%512]=dry-last
+        if i<start {continue}
+        let gate=world_curve(i.to_f64()/1728.0)*world_curve((total-i-1).to_f64()/2736.0)
+        for ch in 0..2 {
+            let y=dry-last+0.204*echoes[(i+167+25*ch)%512]+0.086*echoes[(i+311-19*ch)%512]
+            out[2*(i-start)+ch]=(gate*y/std.f64.sqrt(1.0+y*y)).to_f32()
+        }
+    }
+    position(mut out[0..(2*c.length)],c.pan,1.0)
+    audio.Buffer {sample_rate:48000,samples:move out}
+}

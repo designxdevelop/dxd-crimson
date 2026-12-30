@@ -210,7 +210,8 @@ void mix_into(Mix *m, double at, double speed, float *out, int n) {
 
 // ---- The sound card -------------------------------------------------------------------------
 
-static struct { Lock *l; bool on, broken, ours; } card; // ours: it stops because we said so
+static struct { Lock *l; bool on, broken, ours; atomic_bool silent; } card; // ours: it stops because we said so
+bool speakers_missing(void) { return atomic_load(&card.silent); }
 static void want(ma_device *d, void *out, const void *in, ma_uint32 n) {
     (void)d; (void)in;
     play_into(out, (int)n);
@@ -248,13 +249,24 @@ static void keep_playing(void *unused) {
         card.ours = true;
         unlock(card.l);
         if (broken && open) { ma_device_uninit(&device); open = runs = false; sleep_ms(200); }
-        if (!on) { if (runs) ma_device_stop(&device); runs = false; }
-        else {
-            // The last of miniaudio's ways is a clock without a card.
+        if (!on) {
+            if (runs) ma_device_stop(&device);
+            runs = false;
+            if (open && card.silent) { // try real outputs again next time
+                ma_device_uninit(&device);
+                open = false;
+                card.silent = false;
+            }
+        } else {
+            // The null backend is a clock without a card. Its first callback
+            // can run inside ma_device_start, even for a one-buffer preview.
             if (!open) open = ma_device_init_ex(NULL, 0, &names, &c, &device) == MA_SUCCESS;
+            card.silent = open && device.pContext->backend == ma_backend_null;
             runs = open && ma_device_start(&device) == MA_SUCCESS;
+            if (!runs) card.silent = true;
+            if (card.silent) poke();
             if (open && !runs) { ma_device_uninit(&device); open = false; }
-            if (!runs) sleep_ms(500);
+            if (!runs) { sleep_ms(500); card.silent = false; }
         }
         lock(card.l);
         card.ours = false;
@@ -269,6 +281,7 @@ void speakers(bool on) {
     once(&state, card_ready);
     lock(card.l);
     card.on = on;
+    if (on && card.silent) poke();
     wake_all(card.l);
     unlock(card.l);
 }

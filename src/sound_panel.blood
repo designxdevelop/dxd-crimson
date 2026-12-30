@@ -1,0 +1,239 @@
+namespace dxd_crimson
+
+/// These are working settings. Clicking a row or moving a slider never
+/// changes a project, even when the user is editing an existing clip.
+pub struct SynthPanel {
+    pub fx: SynthSettings = SynthSettings { preset: "can-land" },
+    pub editing: str = "",
+    pub playing: bool = false,
+    pub pin: bool = true,
+}
+
+@derive(Eq)
+pub enum SynthAction {
+    Edit, Group(str), Listen(str), Pitch(u64), Force(u64), Variation(u64),
+    Reset, Pin, Apply, Cancel,
+}
+
+priv fn stop_audition(mut s: Studio) needs { Av } {
+    if s.synth.playing {
+        let _ = Av.audition([])
+        s.synth.playing = false
+    }
+}
+
+priv fn synth_pin(s: Studio) -> Option<CueAnchor> {
+    let .Some(ix) = s.showing() else { return .None }
+    let shot = s.tl.shots[ix]
+    let at = frames_to_ms(s.head, s.tl.fps).to_i64() - shot.start_ms.to_i64()
+    .Some(CueAnchor { kind: "contact", shot_id: shot.id.clone(), at_ms: at })
+}
+
+priv fn apply_synth(mut s: Studio) needs { std.sys.Fs } fails { CrimsonError } {
+    if s.locked() || s.recording { fail crimson_err("busy", "Finish recording or directing before changing the sound.") }
+    let add = s.synth.editing.is_empty()
+    let clip = if add {
+        AudioClip {
+            id: next_audio_id(s.p), track: "effect", start_ms: frames_to_ms(s.head, s.tl.fps),
+            anchor: if s.synth.pin { synth_pin(s) } else { .None },
+        }
+    } else {
+        let .Some(ix) = find_audio_index(s.p, s.synth.editing) else { fail crimson_err("not_found", "That sound is no longer on the timeline.") }
+        if s.p.audio_clips[ix].bloodsynth.is_none() { fail crimson_err("bad_sound", "Select a Bloodsynth clip to edit.") }
+        s.p.audio_clips[ix].clone()
+    }
+    let made = synth_take(s.root, s.p, clip, s.synth.fx)?
+    s.speed = 0
+    s.hist.mark(s.p, s.sel, "")
+    if add { s.p.audio_clips.push(move made) }
+    else if find_audio_index(s.p, clip.id) is .Some(ix) { s.p.audio_clips[ix] = move made }
+    touched(mut s)
+    select(mut s, clip.id)
+    s.aside = s.small()
+    s.synth.editing = ""
+}
+
+priv fn synth_action(mut s: Studio, action: SynthAction) needs { Av, std.sys.Fs } fails { CrimsonError } {
+    let playing = s.synth.playing
+    stop_audition(mut s)
+    match action {
+        .Edit => {
+            let .Some(ix) = s.sound() else { return }
+            let .Some(fx) = s.p.audio_clips[ix].bloodsynth else { return }
+            s.synth = SynthPanel { fx: fx.clone(), editing: s.sel.clone() }
+            s.panel = .Sounds
+            s.writing = .None
+            s.aside = s.small()
+        },
+        .Group(id) => { s.synth.fx.preset = id.clone() },
+        .Listen(id) => {
+            if playing && s.synth.fx.preset == id { return }
+            s.synth.fx.preset = id.clone()
+            s.speed = 0
+            sync_player(mut s)
+            let audio = synth_buffer(s.synth.fx)?
+            if Av.audition(audio.samples.view_of()) == 0 { fail crimson_err("play_sound", "Could not play the preview. Check the audio output device.") }
+            s.synth.playing = true
+        },
+        .Pitch(value) => { s.synth.fx.pitch = value },
+        .Force(value) => { s.synth.fx.force = value },
+        .Variation(value) => { s.synth.fx.seed = value },
+        .Reset => { s.synth.fx = SynthSettings { preset: s.synth.fx.preset.clone() } },
+        .Pin => { s.synth.pin = !s.synth.pin },
+        .Apply => apply_synth(mut s)?,
+        .Cancel => { s.synth.editing = ""; s.panel = .Clip },
+    }
+}
+
+priv fn synth_slider(mut v: ui.View<StudioMsg>, name: str, value: u64, pitch: bool) {
+    v.row(name, ui.Box { h: pt(26.0), gap: 9.0, align: .Center }) { mut v =>
+        label(mut v, "label", name)
+        v.space()
+        slide(mut v, "slider", name, value.to_f32() / 100.0, 174.0) { x =>
+            let n = std.f32.round(x * 100.0).to_u64()
+            StudioMsg.Synth(if pitch { .Pitch(n) } else { .Force(n) })
+        }
+        txt(mut v, "value", "$value", 12.5, ui.FACE_TABULAR_MONO, TEXT)
+    }
+}
+
+/// Thumbnail of each stock sound. Twenty-four equal spans, with peak
+/// heights on a square-root scale. Browsing never renders a bank of sounds.
+priv fn preset_shape(id: str) -> [u8; 24] {
+    match id {
+        "can-land" => [16, 13, 11, 8, 9, 7, 6, 5, 3, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+        "wood" => [16, 12, 10, 8, 6, 7, 6, 4, 3, 3, 3, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+        "rubber" => [16, 5, 6, 5, 7, 5, 4, 3, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+        "glass" => [16, 13, 11, 11, 11, 10, 10, 10, 9, 9, 8, 8, 7, 7, 7, 7, 6, 6, 5, 5, 4, 3, 1, 1],
+        "button-down" => [14, 16, 13, 10, 8, 6, 6, 4, 4, 3, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+        "button-up" => [7, 8, 16, 12, 10, 7, 6, 6, 6, 4, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1],
+        "relay" => [1, 16, 15, 8, 7, 5, 4, 4, 3, 3, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+        "bolt-stop" => [13, 7, 7, 4, 6, 3, 6, 6, 5, 4, 4, 5, 5, 5, 5, 6, 7, 16, 14, 12, 7, 5, 4, 1],
+        "coin-feed" => [16, 15, 13, 9, 12, 12, 8, 6, 5, 4, 3, 3, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+        "coin-tumble" => [16, 8, 16, 7, 14, 12, 11, 9, 8, 8, 7, 9, 9, 8, 7, 6, 7, 6, 13, 4, 1, 1, 1, 1],
+        "ding" => [16, 14, 13, 10, 9, 10, 9, 6, 7, 7, 5, 5, 5, 4, 4, 4, 3, 3, 2, 1, 1, 1, 1, 1],
+        "can-tab" => [8, 3, 16, 15, 11, 6, 13, 14, 8, 4, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+        "carbonation" => [16, 15, 12, 12, 12, 12, 11, 10, 10, 9, 8, 8, 8, 8, 7, 8, 7, 8, 7, 6, 6, 5, 3, 2],
+        "can-roll" => [7, 15, 11, 9, 9, 14, 11, 10, 12, 11, 16, 10, 11, 9, 8, 13, 8, 9, 8, 8, 6, 8, 4, 1],
+        "motor" => [10, 14, 15, 15, 15, 14, 15, 16, 16, 15, 14, 15, 15, 15, 15, 16, 15, 15, 14, 12, 10, 9, 8, 5],
+        "hum" => [16, 16, 16, 15, 15, 15, 15, 15, 14, 15, 15, 14, 14, 15, 14, 15, 14, 15, 14, 14, 15, 15, 14, 13],
+        _ => [0u8; 24],
+    }
+}
+
+priv fn preset_wave(mut v: ui.View<StudioMsg>, id: str, selected: bool) {
+    let ink = rgb(if selected { CRIMSON } else { FAINT })
+    let heights = preset_shape(id)
+    v.col("shape", ui.Box { w: pt(71.0), h: pt(18.0) }) { mut v =>
+        v.decorative()
+        for i in 0..24 {
+            let h = heights[i].to_f32()
+            let at = ui.Rect { x: i.to_f32() * 3.0, y: (18.0 - h) / 2.0, w: 2.0, h }
+            let _ = v.paint_rect(ui.PaintRect { at, fill: ink, radius: 0.7 })
+        }
+    }
+}
+
+priv fn synth_library(s: Studio, mut v: ui.View<StudioMsg>, height: f32) {
+    let fx = s.synth.fx
+    let group = if (try sound_preset(fx.preset)) is .Ok(preset) { preset.group.clone() } else { "Hits" }
+    v.row("groups", ui.Box { gap: 5.0 }) { mut v =>
+        let previous = ""
+        for item in SOUND_PRESETS {
+            if item.group != previous {
+                previous = item.group.clone()
+                chip(mut v, item.group, item.group, group == item.group, StudioMsg.Synth(.Group(if group == item.group { fx.preset.clone() } else { item.id.clone() })))
+            }
+        }
+    }
+    v.col("presets", ui.Box {}) { mut v =>
+        for row in SOUND_PRESETS {
+            if row.group != group { continue }
+            let selected = fx.preset == row.id
+            let playing = selected && s.synth.playing
+            let st = v.style(ui.Style {
+                bg: .Some(rgb(if selected { RAISED } else { PANEL })), hover_bg: .Some(rgb(HOVER)),
+                radius: 4.0, pad: ui.Insets.xy(9.0, 0.0),
+            })
+            v.row(row.id, ui.Box { h: pt(height), align: .Center, gap: 9.0, style: st }) { mut v =>
+                v.on_click(StudioMsg.Synth(.Listen(row.id.clone())))
+                v.describe(if selected { ui.SELECTED } else { 0u8 }, if playing { "Stop ${row.name}" } else { "Preview ${row.name}" })
+                symbol(mut v, "play", if playing { "stop.circle.fill" } else { "play.fill" }, 12.0, if selected { CRIMSON } else { MUTED })
+                txt(mut v, "name", row.name, 13.0, ui.FACE_MEDIUM, TEXT)
+                v.space()
+                preset_wave(mut v, row.id, selected)
+                let ms = row.duration_ms
+                txt(mut v, "duration", if ms < 1000 { "$ms ms" } else { "${seconds_text(ms)} s" }, 12.0, ui.FACE_TABULAR_MONO, MUTED)
+            }
+        }
+    }
+}
+
+priv fn synth_controls(s: Studio, mut v: ui.View<StudioMsg>) {
+    let fx = s.synth.fx
+    synth_slider(mut v, "Pitch", fx.pitch, true)
+    synth_slider(mut v, "Force", fx.force, false)
+    v.row("variation", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        label(mut v, "label", "Variation")
+        v.space()
+        icon_btn(mut v, "prev", "Previous variation", "minus", 28.0, 13.0, fx.seed == 0, StudioMsg.Synth(.Variation(if fx.seed > 0 { fx.seed - 1 } else { 0 })))
+        txt(mut v, "value", "${fx.seed}", 12.5, ui.FACE_TABULAR_MONO, TEXT)
+        icon_btn(mut v, "next", "Next variation", "plus", 28.0, 13.0, fx.seed >= SYNTH_MAX_SEED, StudioMsg.Synth(.Variation(std.num.min(fx.seed, SYNTH_MAX_SEED - 1) + 1)))
+        btn(mut v, "reset", "", "Reset", Face { tone: .Quiet, h: 26.0, off: fx.pitch == 50 && fx.force == 50 && fx.seed == 0 }, StudioMsg.Synth(.Reset))
+    }
+    if s.synth.editing.is_empty() && s.showing().is_some() {
+        v.row("placement", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            txt(mut v, "time", clock_text(s.head, s.tl.fps), 12.0, ui.FACE_TABULAR_MONO, MUTED)
+            v.space()
+            chip(mut v, "pin", if s.synth.pin { "Pinned to shot" } else { "Pin to shot" }, s.synth.pin, StudioMsg.Synth(.Pin))
+        }
+    }
+}
+
+/// Leave both columns the same width as the standard inspector. In a
+/// narrower window use up to half the gutter before falling back to one.
+priv fn synth_width(s: Studio) -> f32 {
+    let w = stage(s).0
+    if s.small() && w >= 2.0 * SIDE_W - 18.0 { std.f32.min(w, 2.0 * SIDE_W) } else { SIDE_W }
+}
+
+priv fn synth_panel(s: Studio, mut v: ui.View<StudioMsg>) {
+    let add = s.synth.editing.is_empty()
+    let fx = s.synth.fx
+    let width = synth_width(s)
+    let columns = width > SIDE_W
+    let room = if s.small() { stage(s).1 } else { s.h - TOP_H - timeline_h(s) - 2.0 }
+    let tight = !columns && room < 355.0
+    let action_h = if tight { 32.0 } else { 36.0 }
+    let compact = room < 380.0
+    let title = v.style(ui.Style { pad: ui.Insets { left: 18.0, top: if tight { 3.0 } else { 8.0 }, right: 10.0, bottom: if tight { 2.0 } else { 6.0 }, specified: true } })
+    v.row("head", ui.Box { align: .Center, style: title }) { mut v =>
+        txt(mut v, "title", "Bloodsynth", 18.0, ui.FACE_USER, TEXT)
+        v.space()
+        if add {
+            btn(mut v, "describe", "", "Describe with ChatGPT", Face { tone: .Quiet, h: 28.0, off: s.locked() }, StudioMsg.Add("effect"))
+        } else {
+            btn(mut v, "cancel", "", "Cancel", Face { tone: .Quiet, h: 28.0 }, StudioMsg.Synth(.Cancel))
+        }
+    }
+    let fields = v.style(ui.Style { pad: ui.Insets.xy(18.0, 0.0) })
+    let gap = if tight { 1.0 } else if compact { 3.0 } else if room < 455.0 { 5.0 } else { 8.0 }
+    v.scroll("sounds", ui.Box { h: .Fill, gap, style: fields }) { mut v =>
+        if columns {
+            v.row("pair", ui.Box { gap: 36.0 + width - 2.0 * SIDE_W }) { mut v =>
+                v.col("library", ui.Box { w: .Fill, gap: 6.0 }) { mut v => synth_library(s, mut v, if room < 300.0 { 30.0 } else { 36.0 }) }
+                v.col("mix", ui.Box { w: .Fill, gap: 10.0 }) { mut v => synth_controls(s, mut v) }
+            }
+        } else {
+            synth_library(s, mut v, if tight { 24.0 } else if compact { 26.0 } else if room < 455.0 { 30.0 } else { 36.0 })
+            synth_controls(s, mut v)
+        }
+    }
+    let st = v.style(ui.Style { pad: ui.Insets { left: 18.0, top: if compact { 4.0 } else { 8.0 }, right: 18.0, bottom: if compact { 6.0 } else { 12.0 }, specified: true } })
+    v.row("sound_actions", ui.Box { gap: 8.0, style: st }) { mut v =>
+        if columns { v.space() }
+        btn(mut v, "preview", if s.synth.playing { "stop.circle.fill" } else { "play.fill" }, if s.synth.playing { "Stop" } else { "Preview" }, Face { h: action_h }, StudioMsg.Synth(.Listen(fx.preset.clone())))
+        btn(mut v, "apply", if add { "plus" } else { "checkmark" }, if add { "Add at playhead" } else { "Update sound" },
+            Face { tone: .Main, wide: !columns, h: action_h, off: s.locked() || s.recording }, StudioMsg.Synth(.Apply))
+    }
+}

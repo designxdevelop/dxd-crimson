@@ -29,6 +29,7 @@ REQUIRED_FILES = tuple(dict.fromkeys(
         "package.blood",
         "LICENSE",
         "THIRD-PARTY-NOTICES.txt",
+        "src/bloodsynth/NOTICE.md",
         "macos/AppIcon.svg",
         "scripts/crimson.desktop",
         "scripts/crimson-film-code.py",

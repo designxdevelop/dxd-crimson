@@ -7,7 +7,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 SUITES = ("film_host", "character_film", "film_code", "mcp_direction", "directed_bloodshot",
           "color", "studio", "over", "motion_pixels", "words_port", "captions",
-          "providers", "transcribe", "zen_video", "films")
+          "providers", "transcribe", "zen_video", "films", "bloodsynth", "audition")
 
 
 def run(*args, env):

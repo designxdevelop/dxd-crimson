@@ -1,0 +1,92 @@
+namespace dxd_crimson
+
+/// 50 keeps each layer's authored settings. The seed offsets the original
+/// seeds together so changing the variation preserves the arrangement.
+@derive(std.Json, std.Eq)
+pub struct SynthSettings {
+    pub preset: str,
+    pub pitch: u64 = 50,
+    pub force: u64 = 50,
+    pub seed: u64 = 0,
+}
+
+priv const SYNTH_MAX_SEED: u64 = 2147483647
+
+priv fn sound_preset(id: str) -> SoundPreset fails { CrimsonError } {
+    for item in SOUND_PRESETS { if item.id == id { return item.clone() } }
+    fail crimson_err("bad_preset", "Choose a sound from crimson audio presets.")
+}
+
+priv fn synth_control(base: f64, value: u64) -> f64 {
+    // Keep the original voicing at the midpoint, and avoid flattening louder
+    // layers together at the top of the range.
+    if value < 50 { base * (0.2 + 0.016 * value.to_f64()) }
+    else { base + (1.0 - base) * (value - 50).to_f64() / 50.0 }
+}
+
+priv fn synth_buffer(fx: SynthSettings) -> audio.Buffer fails { CrimsonError } {
+    let preset = sound_preset(fx.preset)?
+    if fx.pitch > 100 || fx.force > 100 { fail crimson_err("bad_sound", "Pitch and force run from 0 to 100.") }
+    if fx.seed > SYNTH_MAX_SEED { fail crimson_err("bad_sound", "Use a seed from 0 to $SYNTH_MAX_SEED.") }
+    let cues = preset_layers(preset.id)
+    for cue in mut cues {
+        cue.pitch = synth_control(cue.pitch, fx.pitch)
+        cue.force = synth_control(cue.force, fx.force)
+        cue.seed += fx.seed
+    }
+    let frames = preset.duration_ms * 48
+    let solo = cues.len() == 1 && cues[0].at == 0 && cues[0].length == frames
+    let mix = if solo { bloodsynth.render(cues[0]) } else { bloodsynth.mix(cues, frames) }
+    let .Some(buf) = mix else {
+        fail crimson_err("bad_sound", "Could not synthesize ${preset.name}.")
+    }
+    // Match the reference mix at the midpoint. Keep a light touch quiet
+    // and leave at least 2 dB of headroom even on the hardest strike.
+    let peak = 0.0f32
+    for sample in buf.samples { peak = std.f32.max(peak, sample.abs()) }
+    if peak < 0.00001f32 { fail crimson_err("bad_sound", "The effect was silent.") }
+    let delta = fx.force.to_f32() - 50.0
+    let db = preset.peak_db + delta * (if delta < 0.0 { 0.24f32 } else { 0.02f32 })
+    let gain = audio.db_to_lin(db) / peak
+    for sample in mut buf.samples { sample *= gain }
+    move buf
+}
+
+priv fn synth_wav(fx: SynthSettings) -> Vec<u8> fails { CrimsonError } {
+    let buf = synth_buffer(fx)?
+    let .Ok(bytes) = try audio.encode_wav_i24(buf) else { fail crimson_err("bad_sound", "Could not encode the effect as a WAV.") }
+    move bytes
+}
+
+/// Content-addressed project assets survive Undo, copied timelines and
+/// document moves. A user-chosen output path must always be new.
+priv fn synth_file(fx: SynthSettings, dir: str, output: str) -> str needs { std.sys.Fs } fails { CrimsonError } {
+    let bytes = synth_wav(fx)?
+    let path = if output.is_empty() {
+        std.path.join(dir, "bloodsynth-${fx.preset}-${std.enc.hex_32(std.crypto.sha256(bytes.view_of()))}.wav")
+    } else { output.clone() }
+    let bad = crimson_err("write_sound", "Could not write $path. Choose a new WAV file in a writable folder.")
+    let _ = write_asset_bytes(path, bytes.view_of(), output.is_empty(), move bad)?
+    path
+}
+
+priv fn synth_take(root: str, p: Project, clip: AudioClip, fx: SynthSettings) -> AudioClip needs { std.sys.Fs } fails { CrimsonError } {
+    if clip.track != "effect" { fail crimson_err("bad_sound", "Choose an effect clip.") }
+    let preset = sound_preset(fx.preset)?
+    let done = clip.clone()
+    let dir = local_asset_dir(root, p, true)?
+    done.path = synth_file(fx, dir, "")?
+    if done.name.trim().is_empty() || (clip.bloodsynth is .Some(old) && SOUND_PRESETS.any(|row| row.id == old.preset && row.name == clip.name)) {
+        done.name = preset.name.clone()
+    }
+    done.bloodsynth = .Some(fx.clone())
+    done.source_ms = preset.duration_ms
+    // Preserve an existing edit window when it fits the new take.
+    if clip.trim_in_ms >= done.source_ms { done.trim_in_ms = 0 }
+    let available = done.source_ms - done.trim_in_ms
+    done.duration_ms = if clip.duration_ms == 0 || clip.duration_ms == clip.source_ms { available } else { std.num.min(clip.duration_ms, available) }
+    done.render_key = audio_render_key(done)
+    done.status = "ready"
+    done.last_error = ""
+    done
+}

@@ -78,13 +78,35 @@ crimson words interview --edit 4-6="the new wording" --relisten
 
 `--edit FROM-TO="new wording"` replaces a word passage, counted from zero as in the printed text, without cutting picture or sound. Captions made by Words update; a voiceover's prompt takes the new line so `crimson make` can speak it again. Repeat `--edit` for more passages. `--relisten` forgets hand-edited wording and cached transcription before listening again.
 
-Music and sound effects keep a genre and feedback for the next take. `crimson audio rerun` makes a new take from the prompt and any new feedback or genre; the same fields are available in `crimson audio music --genre` and through MCP `crimson_edit_clip` followed by `crimson_make_clip`:
+## Offline sound effects
+
+Bloodsynth runs inside Crimson on Mac, Windows and Linux. List the 16 presets or write a preview without opening a project. Choose a new filename for each preview. These commands work offline without a provider account.
+
+```sh
+crimson audio presets --json
+crimson audio preview --preset wood --pitch 60 --force 85 --seed 7 --out knock.wav
+crimson audio effect film --preset wood --pitch 60 --force 85 --seed 7 --anchor shot-02@625 --name Knock
+crimson show film --json
+crimson audio rerun film audio-01 --preset glass --pitch 40
+```
+
+Use the clip ID from `show` in place of `audio-01`. An anchor like `shot-02@625` follows the shot, 625 ms after it starts. Use `--at 2625` instead for a fixed time. Without either option the effect starts at zero. Add `--volume 0` through `--volume 100` to set the mix level.
+
+Pitch and force run from 0 to 100. Both default to 50. The variation seed runs from 0 to 2147483647 and defaults to 0. Rerunning keeps the clip ID, timing, compatible trims, mix settings and any controls you omit. The 48 kHz, 24-bit stereo WAV and its settings travel with the project.
+
+In MCP, call `crimson_bloodsynth` with `action` set to `list`, `preview`, `add` or `update`. Preview returns a local WAV path in the workspace. Add takes a `project_id`, `preset` and optional `anchor` or `start_ms`. Update takes a `project_id`, `clip_id` and the controls to change.
+
+## Music and described effects
+
+Use `crimson audio effect film --prompt "A door closing in a stone hall"` for an effect made through ChatGPT. Use `crimson audio rerun` with feedback to revise a prompted sound. Music also accepts a genre. In MCP, use `crimson_edit_clip` followed by `crimson_make_clip`.
 
 ```sh
 crimson audio music film --prompt "Warm strings and soft drums" --genre Cinematic
 crimson audio rerun film audio-01 --feedback "More low strings and a slower ending"
 crimson audio rerun film audio-02 --feedback "Closer and a longer tail"
 ```
+
+## Command access and workspace
 
 On macOS, the command links to the app. The link goes into the first of `/opt/homebrew/bin`, `/usr/local/bin` and `~/.local/bin` that the app can write to. A `crimson` of your own, such as a source build, stays as it is and does not follow the app. If Terminal cannot find the command, make the link yourself:
 

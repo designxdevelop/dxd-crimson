@@ -10,6 +10,8 @@ tests = {"color": ["python3", "tests/test_color.py"], "studio": ["python3", "tes
   "set_data": ["python3", "-m", "unittest", "tests.test_directed_blender.DirectedData", "tests.test_directed_baku.OfflineBaku", "tests.test_baku_models.ModelContract", "tests.test_baku_panorama.PanoramaPreflight", "tests.test_baku_finish.FinishContract", "tests.test_baku_projection.ProjectionPreflight", "tests.test_baku_optics.OfflineOptics"],
   "apple_director": ["python3", "-m", "unittest", "discover", "-s", "tests", "-p", "test_*director*.py"],
   "local_sound": ["python3", "tests/test_local_sound.py"],
+  "bloodsynth": ["python3", "tests/test_bloodsynth.py"],
+  "audition": ["python3", "tests/test_audition.py"],
   "local_story": ["python3", "tests/test_local_story.py"],
   "direction": ["python3", "tests/test_direction.py"],
   "film_permissions": ["python3", "tests/test_film_permissions.py"],

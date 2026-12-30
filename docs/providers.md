@@ -78,12 +78,14 @@ Crimson checks submitted video jobs for up to 30 minutes and accepts an MP4 up t
 
 ## Sound effects
 
-Sound effects come from Sound, the sound maker in ChatGPT. OpenAI offers it to people with a ChatGPT plan and not through an API key, so Crimson reaches it through Codex:
+**Offline effects.** Open **Effect** and choose a [Bloodsynth](https://github.com/LordEmonad/bloodsynth) preset. Preview, adjust and place the sound without an account, an API key or a network connection. [See the local controls](editing.md#sound-effects).
+
+**Described effects.** For a custom sound, Crimson can also use ChatGPT’s Sound through Codex.
 
 1. Install [Codex](https://github.com/openai/codex) and sign in with ChatGPT once.
-2. Add an **Effect** in Crimson, describe the sound, say how long it is and press **Make effect**. Or let your agent do it, or run `crimson audio effect PROJECT --prompt "A heavy door slams in a stone hall"`. Write **Feedback for the next take** and press **Rerun effect** to make a new take from it.
+2. Choose **Effect → Describe with ChatGPT**, describe the sound, say how long it is and press **Make effect**. Or run `crimson audio effect PROJECT --prompt "A heavy door slams in a stone hall"`. Write **Feedback for the next take** and press **Rerun effect** to make a new take from it.
 
-An effect takes about ten seconds and lasts up to thirty. It counts toward the limits of your plan and costs nothing extra. OpenAI gets the description and nothing else of your project. Without Codex you can still import sound files of your own.
+A described effect takes about ten seconds and lasts up to thirty. It counts toward your plan limits. Crimson sends the description to OpenAI. Without Codex you can still use Bloodsynth or import your own sound files.
 
 ## Timed captions
 
