@@ -1,9 +1,10 @@
 # Sits in front of Crimson's window on Windows, with the keyboard and the mouse: the menu, Windows' dialogs for projects and
 # files, Explorer, and a key in the Credential Manager. For a computer that may be changed, such as one of GitHub's:
-#   tests\test_window.ps1 [program] [folder for the pictures]
-param([string]$Program = 'bin\crimson.exe', [string]$Out = 'out')
+#   tests\test_window.ps1 [console program] [folder for the pictures] [-WindowProgram path\to\Crimson.exe]
+param([string]$Program = 'bin\crimson.exe', [string]$Out = 'out', [string]$WindowProgram = $Program)
 $ErrorActionPreference = 'Stop'
 $Program = (Resolve-Path $Program).Path
+$WindowProgram = (Resolve-Path -LiteralPath $WindowProgram).Path
 $results = (New-Item -ItemType Directory $Out -Force).FullName
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing, UIAutomationClient, UIAutomationTypes
 Add-Type -Namespace Native -Name User -MemberDefinition @'
@@ -54,9 +55,14 @@ function Write-Text($text) { Send ($text -replace '[+^%~(){}\[\]]', '{$0}') }
 # A dialog empties its field when it has read its folder, so perhaps in the middle of the name.
 function Write-Name($text) { Wait-For "it takes $text" { Send '^a'; Write-Text $text; Start-Sleep 1; (Get-Field) -eq $text } }
 function Start-Crimson {
-  $script:app = Start-Process $Program (@('app') + $args) -PassThru -NoNewWindow -RedirectStandardError "$results\app.log"
+  # In a package the console launcher opens the GUI and exits. Track the process that owns the window.
+  $script:app = Start-Process $WindowProgram (@('app') + $args) -PassThru -NoNewWindow -RedirectStandardError "$results\app.log"
   $null = $app.Handle # or nobody knows how it ended
-  Wait-For 'the window opens' { $app.Refresh(); $app.MainWindowHandle -ne 0 }
+  Wait-For 'the window opens' {
+    $app.Refresh()
+    if ($app.HasExited) { throw "$WindowProgram exited before opening a window (exit $($app.ExitCode)). $(Get-Content "$results\app.log")" }
+    $app.MainWindowHandle -ne 0
+  }
   $script:main = $app.MainWindowHandle
 }
 function Wait-End($what) {
