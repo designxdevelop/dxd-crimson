@@ -48,7 +48,7 @@ CI produces unsigned test builds. The release owner signs both Windows entry poi
 
 ## How it is tested
 
-`.github/workflows/build.yml` runs these tests and keeps the pictures and films that they make. All of it runs on Blacksmith. Pull requests run x64 Linux checks. Changes to Film or its packaging also build the Mac and Windows apps and verify the bundled renderer. A change confined to Blood source, packaged prompts and version metadata can skip the independent C and JavaScript player harness. A change confined to that harness runs just its checks. Shared and unknown paths run both. On main, CI can reuse a successful same-repository PR result only when the merged file tree matches the tested tree. Missing proof runs the Linux checks again.
+`.github/workflows/build.yml` runs these tests and keeps the pictures and films that they make. Public pull requests run on Blacksmith. Release builds can use the [trusted desktop workers](#release-builds-on-trusted-machines). Pull requests run x64 Linux checks. Changes to Film or its packaging also build the Mac and Windows apps and verify the bundled renderer. A change confined to Blood source, packaged prompts and version metadata can skip the independent C and JavaScript player harness. A change confined to that harness runs just its checks. Shared and unknown paths run both. On main, CI can reuse a successful same-repository PR result only when the merged file tree matches the tested tree. Missing proof runs the Linux checks again.
 
 For routine testing, **Run workflow** runs all x64 Linux checks. For Windows and Linux releases, select **Run all platforms and distributions** or push the release candidate with `git push -f origin HEAD:refs/tags/test-build`. Requesting Windows signing also runs the full suite. Use artifacts from the release commit. [Publish macOS independently](#release-builds-on-trusted-machines).
 
@@ -136,6 +136,7 @@ Run `python3 ci/release.py --plan` to check availability, then `python3 ci/relea
 
 - A Mac with Blood, CMake, npm, FFmpeg and Xcode runs the Mac checks. Installed Resolve is hidden from the offline export test.
 - An existing SSH alias named `omarchy` with rootless Podman builds Linux x64, runs the offline fixtures and transfers a digest-checked bundle via a temporary GitHub draft. Only the public updater key is sent. After importing the bundle, discard the unpublished `stage-…` draft. Never publish it.
-- Windows, ARM64, Linux distribution tests, window tests and signing remain on Blacksmith. Public PRs never contact a personal machine.
+- An optional [Windows worker](windows-worker.md) compiles the app and Film renderer, packages both and tests the ZIP on Vulkan and Direct3D 12. Its output goes to a temporary draft for signing. Discard that draft after the workflow imports the package.
+- Blacksmith still runs the Linux ARM64 build, distribution and window tests, Windows installer and desktop tests, Authenticode signing and publishing. Public pull requests never contact a personal machine.
 
-A missing machine, SSH disconnect, timeout or failed transfer routes the affected build back to Blacksmith. A failed test stops the launcher. If the release Mac itself is offline, use **Run workflow** with **Run all platforms and distributions** from any device. Leave both local receipt fields blank. The `--hosted` flag selects the same hosted path from the command line.
+A missing machine, SSH disconnect, timeout or failed transfer routes the affected build back to Blacksmith. A failed test stops the launcher. If the release Mac itself is offline, use **Run workflow** with **Run all platforms and distributions** from any device. Leave all local verification fields blank. The `--hosted` flag selects the same hosted path from the command line.

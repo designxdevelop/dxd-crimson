@@ -89,6 +89,12 @@ python3 tests/test_directed_bloodshot.py --sections
 
 The first check renders three shots with two water surfaces, a fountain, snow, sparks and fire. It decodes every frame, checks motion and contrast, and verifies the final 24-frame export. On Windows and Linux it requires a hardware adapter and GPU tracing for each shot. It also renders three fixed-camera stills, advancing each water surface separately to catch frozen or coupled ripples. Use `--pools` to run only those stills. Use `--wgpu` to test the movie pipeline on software Vulkan. The other tests cover a longer sequence, product scenes, lettering, display shots, camera framing and the timing of joined sections. [Custom Film code](film-code.md) has its own compiler setup and explicit trust step.
 
+### Hardware tested for 2.1.0
+
+The three-shot reel, independent water surfaces and a 4096×2160 frame passed on an M2 Max with Metal, a GeForce RTX 5070 Ti with both Vulkan and Direct3D 12, and Intel UHD Graphics (Ice Lake GT1) with Vulkan on Linux. On the Intel GPU, the automatic and explicitly selected wgpu renders matched byte for byte.
+
+Linux ARM64 was tested with software Vulkan. Debian 13 rendered the 24-frame reel. Debian 12 passed both water checks and a four-frame product shot, but its full character sequence timed out. Both software adapters reported a 128 MiB buffer limit. A physical ARM64 Linux GPU still needs testing.
+
 ## Where systems differ
 
 - **Linux coverage.** The x86-64 package is tested on Arch, Debian 12 and 13, Fedora, openSUSE Tumbleweed and Ubuntu 22.04 and 24.04. The desktop checks use X11 and Sway. The architecture and driver requirements above still apply. A terminal and MCP work without the Vulkan window.
@@ -107,6 +113,6 @@ The signed Mac build stages its own `dist/Crimson-macOS-FFmpeg-sources.tar.gz` a
 
 While Windows or Linux builds are pending, link to their last stable release and point the corresponding installer scripts at that version. Existing in-app updaters follow the shared Latest tag and may have to retry once their downloads are available. Never label an older binary as the new version.
 
-The Windows owner applies Authenticode to `Crimson.exe` and `bin/crimson.exe` after icon and version stamping, rebuilds the ZIP and the installer from those signed files, then signs `Crimson-Windows-x86_64-Setup.exe`. The release owner signs the final Windows ZIP and both Linux tarballs with [the update signer](../scripts/sign-release.blood) and distributes each matching `.sig`.
+The [Windows worker](windows-worker.md) produces an unsigned test ZIP. After the hosted desktop checks, Actions signs the launcher, CLI, Film renderer, FFmpeg, FFprobe and Whisper with Authenticode. It rebuilds the ZIP and installer from those signed files, signs `Crimson-Windows-x86_64-Setup.exe` and verifies every signature and timestamp. The release owner signs the final Windows ZIP and both Linux tarballs with [the update signer](../scripts/sign-release.blood) and distributes each matching `.sig`.
 
 Verify the signed packages and test upgrades. Add them to the same release with `Crimson-FFmpeg-sources.tar.gz`, restore the matching install scripts, update the release notes and regenerate `SHA256SUMS.txt` for all files. Run **Publish** again to refresh the CDN and verify the downloads. Leave the verified Mac ZIP in place. Keep signing material outside the repository.

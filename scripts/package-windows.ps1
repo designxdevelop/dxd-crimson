@@ -1,6 +1,7 @@
 # Makes dist\Crimson-Windows-x86_64.zip from bin\crimson.exe, with everything Crimson brings along.
 # scripts\install.ps1 puts it in its place.
 # The package is unsigned. The windows-installer job of .github/workflows/build.yml signs its programs.
+param([string]$StudioRoot, [string]$Downloads)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 Set-Location "$PSScriptRoot\.."
@@ -11,7 +12,11 @@ New-Item -ItemType Directory "$app\bin", "$app\share\python", dist -Force | Out-
 # A file from the web, but only the one that is meant.
 function Get-Exactly($url, $sha256) {
   $file = Join-Path $work (Split-Path $url -Leaf)
-  Invoke-WebRequest $url -OutFile $file -MaximumRetryCount 4 -RetryIntervalSec 15
+  if ($Downloads) {
+    $file = Join-Path $Downloads (Split-Path $url -Leaf)
+  } else {
+    Invoke-WebRequest $url -OutFile $file -MaximumRetryCount 4 -RetryIntervalSec 15
+  }
   if ((Get-FileHash $file).Hash -ne $sha256) { throw "$url is not the file it was." }
   $file
 }
@@ -19,7 +24,12 @@ function Invoke-Tool($program) {
   & $program @args
   if ($LASTEXITCODE) { throw "$(Split-Path $program -Leaf) failed." }
 }
-$studio = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+$studio = if ($StudioRoot) {
+  (Resolve-Path -LiteralPath $StudioRoot).Path
+} else {
+  & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+}
+if (!$studio) { throw 'Specify -StudioRoot with the Visual C++ tools and redistributable.' }
 
 try {
   $version = (Invoke-Tool bin\crimson.exe --version).Split(' ')[1]

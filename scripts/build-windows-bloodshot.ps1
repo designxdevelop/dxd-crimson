@@ -2,7 +2,7 @@
 # the private, replaceable libav DLLs from our media build; the renderer
 # launches the normal standalone FFmpeg for the final H.264 encode.
 [CmdletBinding()]
-param([string]$Archive, [string]$DxcArchive)
+param([string]$Archive, [string]$DxcArchive, [string]$Downloads)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $root = (Resolve-Path "$PSScriptRoot\..").Path
@@ -34,6 +34,13 @@ try {
 
     # Upstream verifies the pinned compiler, wgpu, zlib and pkg sources and
     # creates short import libraries from the .def files in our FFmpeg SDK.
+    if ($Downloads) {
+        # Seed only the archive cache. The pinned upstream setup still verifies each hash.
+        $cache = New-Item -ItemType Directory -Force -Path "$tree\target\win\downloads"
+        Get-ChildItem -LiteralPath $Downloads -File |
+            Where-Object Name -Match '^(blood-|wgpu-windows-|zlib-).+\.(zip|tar\.gz)$' |
+            Copy-Item -Destination $cache.FullName
+    }
     Push-Location $tree
     try {
         & "$tree\scripts\windows-setup.ps1" -FfmpegRoot $sdk
