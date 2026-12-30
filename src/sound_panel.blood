@@ -17,10 +17,18 @@ pub enum SynthAction {
 }
 
 priv fn stop_audition(mut s: Studio) needs { Av } {
+    s.music.listening = false
     if s.synth.playing {
         let _ = Av.audition([])
         s.synth.playing = false
     }
+}
+
+priv fn play_synth(mut s: Studio, buf: audio.Buffer) needs { Av } fails { CrimsonError } {
+    s.speed = 0
+    sync_player(mut s)
+    if Av.audition(buf.samples.view_of()) == 0 { fail crimson_err("play_sound", "Could not play the preview. Check the audio output device.") }
+    s.synth.playing = true
 }
 
 priv fn synth_pin(s: Studio) -> Option<CueAnchor> {
@@ -30,20 +38,21 @@ priv fn synth_pin(s: Studio) -> Option<CueAnchor> {
     .Some(CueAnchor { kind: "contact", shot_id: shot.id.clone(), at_ms: at })
 }
 
-priv fn apply_synth(mut s: Studio) needs { std.sys.Fs } fails { CrimsonError } {
+priv fn apply_synth(mut s: Studio, fx: SynthSettings) needs { std.sys.Fs } fails { CrimsonError } {
     if s.locked() || s.recording { fail crimson_err("busy", "Finish recording or directing before changing the sound.") }
     let add = s.synth.editing.is_empty()
     let clip = if add {
         AudioClip {
-            id: next_audio_id(s.p), track: "effect", start_ms: frames_to_ms(s.head, s.tl.fps),
-            anchor: if s.synth.pin { synth_pin(s) } else { .None },
+            id: next_audio_id(s.p), track: if fx.music.is_some() { "music" } else { "effect" },
+            start_ms: frames_to_ms(s.head, s.tl.fps), volume: if fx.music.is_some() { 70 } else { 100 },
+            anchor: if fx.music.is_none() && s.synth.pin { synth_pin(s) } else { .None },
         }
     } else {
         let .Some(ix) = find_audio_index(s.p, s.synth.editing) else { fail crimson_err("not_found", "That sound is no longer on the timeline.") }
         if s.p.audio_clips[ix].bloodsynth.is_none() { fail crimson_err("bad_sound", "Select a Bloodsynth clip to edit.") }
         s.p.audio_clips[ix].clone()
     }
-    let made = synth_take(s.root, s.p, clip, s.synth.fx)?
+    let made = synth_take(s.root, s.p, clip, fx)?
     s.speed = 0
     s.hist.mark(s.p, s.sel, "")
     if add { s.p.audio_clips.push(move made) }
@@ -68,8 +77,15 @@ priv fn synth_action(mut s: Studio, action: SynthAction) needs { Av, std.sys.Fs 
         .Edit => {
             let .Some(ix) = s.sound() else { return }
             let .Some(fx) = s.p.audio_clips[ix].bloodsynth else { return }
-            s.synth = SynthPanel { fx: fx.clone(), editing: s.sel.clone() }
-            s.panel = .Sounds
+            if fx.music.is_some() {
+                s.music = music_editor(fx)?
+                s.panel = .Music
+            } else {
+                s.synth.fx = fx.clone()
+                s.synth.choosing_group = false
+                s.panel = .Sounds
+            }
+            s.synth.editing = s.sel.clone()
             s.writing = .None
             s.aside = s.small()
         },
@@ -77,18 +93,18 @@ priv fn synth_action(mut s: Studio, action: SynthAction) needs { Av, std.sys.Fs 
         .Listen(id) => {
             if playing && s.synth.fx.preset == id { return }
             s.synth.fx.preset = id.clone()
-            s.speed = 0
-            sync_player(mut s)
-            let audio = synth_buffer(s.synth.fx)?
-            if Av.audition(audio.samples.view_of()) == 0 { fail crimson_err("play_sound", "Could not play the preview. Check the audio output device.") }
-            s.synth.playing = true
+            let buf = synth_buffer(s.synth.fx)?
+            play_synth(mut s, buf)?
         },
         .Pitch(value) => { s.synth.fx.pitch = value },
         .Force(value) => { s.synth.fx.force = value },
         .Variation(value) => { s.synth.fx.seed = value },
         .Reset => { s.synth.fx = SynthSettings { preset: s.synth.fx.preset.clone() } },
         .Pin => { s.synth.pin = !s.synth.pin },
-        .Apply => apply_synth(mut s)?,
+        .Apply => {
+            let fx = s.synth.fx.clone()
+            apply_synth(mut s, fx)?
+        },
         .Cancel => { s.synth.editing = ""; s.panel = .Clip },
     }
 }

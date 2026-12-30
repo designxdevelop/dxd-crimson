@@ -10,6 +10,11 @@ priv struct SynthRequest {
     clip_id: str = "",
     preset: Option<str> = .None,
     pitch: Option<u64> = .None,
+    instrument: Option<str> = .None,
+    notes: Option<str> = .None,
+    bpm: Option<u64> = .None,
+    division: Option<u64> = .None,
+    repeats: Option<u64> = .None,
     force: Option<u64> = .None,
     seed: Option<u64> = .None,
     start_ms: Option<u64> = .None,
@@ -25,7 +30,8 @@ priv struct SynthPreview {
     bloodsynth: SynthSettings,
 }
 
-priv fn synth_settings(req: SynthRequest, base: SynthSettings) -> SynthSettings {
+priv fn synth_settings(req: SynthRequest, base: SynthSettings, music: bool) -> SynthSettings fails { CrimsonError } {
+    if music { return music_settings(req, base)? }
     SynthSettings {
         preset: (req.preset ?? base.preset).clone(), pitch: req.pitch ?? base.pitch,
         force: req.force ?? base.force, seed: req.seed ?? base.seed,
@@ -39,35 +45,42 @@ priv fn synth_list() -> str {
 }
 
 priv fn synth_preview(root: str, fx: SynthSettings) -> str needs { std.sys.Fs } fails { CrimsonError } {
-    let preset = sound_preset(fx.preset)?
+    let duration_ms = synth_duration(fx)?
     let tmp = std.path.join(root, "tmp")
     let bad = crimson_err("write_sound", "Could not open the workspace preview folder.")
     if (try std.sys.Fs.make_dir_all(tmp)).is_err() { fail bad }
     let dir = real_path(tmp)
     if !is_full_path(dir) || dir != std.path.join(real_path(root), "tmp") { fail bad }
     let path = synth_file(fx, dir, "")?
-    std.json.encode(SynthPreview { path, duration_ms: preset.duration_ms, bloodsynth: fx.clone() })
+    std.json.encode(SynthPreview { path, duration_ms, bloodsynth: fx.clone() })
 }
 
-priv fn synth_command(root: str, req: SynthRequest, cli: bool = false) -> str needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+priv fn synth_command(root: str, req: SynthRequest, music: bool, cli: bool = false) -> str needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
     let add = req.action == "add"
     let update = req.action == "update"
+    if music && (req.preset.is_some() || req.pitch.is_some()) {
+        fail crimson_err("bad_field", "Use instrument and notes for music. Preset and pitch are for effects.")
+    }
+    if !music && (req.instrument.is_some() || req.notes.is_some() || req.bpm.is_some() || req.division.is_some() || req.repeats.is_some()) {
+        fail crimson_err("bad_field", "Use crimson_instrument for notes and loops.")
+    }
     if !add && (req.start_ms.is_some() || req.anchor.is_some() || req.volume.is_some() || req.name.is_some()) {
         fail crimson_err("bad_sound", "Use placement, volume and name when adding the sound.")
     }
     if !update && !req.clip_id.is_empty() { fail crimson_err("bad_sound", "Only update uses a clip ID.") }
-    let fx = synth_settings(req, SynthSettings { preset: "" })
-    if req.action == "list" { return synth_list() }
-    if req.action == "preview" { return synth_preview(root, fx)? }
+    if req.action == "list" { return if music { instrument_list(true) } else { synth_list() } }
+    if req.action == "preview" { return synth_preview(root, synth_settings(req, SynthSettings { preset: "" }, music)?)? }
     if !add && !update { fail crimson_err("bad_sound", "Choose list, preview, add or update.") }
     if req.project_id.trim().is_empty() { fail crimson_err("bad_sound", "Give the project ID or choose open.") }
     let p = load_project(root, req.project_id)?
     let id = if add { next_audio_id(p) } else { req.clip_id.clone() }
     if add {
+        let fx = synth_settings(req, SynthSettings { preset: "" }, music)?
         if req.start_ms.is_some() && req.anchor.is_some() { fail crimson_err("bad_anchor", "Choose a time or a shot anchor.") }
+        let track = if music { "music" } else { "effect" }
         let clip = AudioClip {
-            id: id.clone(), track: "effect", start_ms: req.start_ms ?? 0,
-            volume: req.volume ?? 100, name: (req.name ?? "").trim().clone(),
+            id: id.clone(), track: track.clone(), start_ms: req.start_ms ?? 0,
+            volume: req.volume ?? usual_volume(track), name: (req.name ?? "").trim().clone(),
         }
         if clip.volume > 100 || clip.name.len() > 256 { fail crimson_err("bad_sound", "Use a volume from 0 to 100 and a name up to 256 bytes.") }
         if req.anchor is .Some(text) {
@@ -85,13 +98,16 @@ priv fn synth_command(root: str, req: SynthRequest, cli: bool = false) -> str ne
         p.audio_clips.push(move made)
     } else {
         let .Some(ix) = find_audio_index(p, req.clip_id) else { fail crimson_err("not_found", "Choose a sound clip to update.") }
-        let .Some(saved) = p.audio_clips[ix].bloodsynth else { fail crimson_err("bad_sound", "Only a Bloodsynth effect can be updated with a preset.") }
-        let made = synth_take(root, p, p.audio_clips[ix], synth_settings(req, saved))?
+        let .Some(saved) = p.audio_clips[ix].bloodsynth else { fail crimson_err("bad_sound", "Only a Bloodsynth clip can be updated locally.") }
+        if saved.music.is_some() != music { fail crimson_err("bad_sound", "Use instrument controls for music and preset controls for effects.") }
+        let made = synth_take(root, p, p.audio_clips[ix], synth_settings(req, saved, music)?)?
         p.audio_clips[ix] = move made
     }
     let saved = save_project(root, move p)?
     if cli {
-        if add { "Added Bloodsynth effect ‘$id’." } else { "Updated ‘$id’ with Bloodsynth." }
+        if add && music { "Added Bloodsynth music ‘$id’." }
+        else if add { "Added Bloodsynth effect ‘$id’." }
+        else { "Updated ‘$id’ with Bloodsynth." }
     } else { envelope(root, saved) }
 }
 
@@ -101,14 +117,36 @@ priv fn synth_number(args: [str], key: str) -> Option<u64> fails { CrimsonError 
     .Some(n)
 }
 
-priv const SYNTH_FLAGS: str = "--preset --pitch --force --seed"
+priv const SYNTH_FLAGS: str = "--preset --pitch"
 
 priv fn synth_options(args: [str]) -> bool {
-    SYNTH_FLAGS.split(" ").any(|key| has_flag(args, key))
+    SYNTH_FLAGS.split(" ").any(|key| has_flag(args, key)) || has_flag(args, "--force") || has_flag(args, "--seed") || music_options(args)
 }
 
-priv fn synth_cli(root: str, args: [str]) -> str needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+// A misspelled instrument option must not start a provider job, even on
+// rerun where the saved prompt alone would otherwise be enough.
+priv fn check_generated_audio_flags(args: [str]) fails { CrimsonError } {
+    let options = match args[1] {
+        "rerun" => "--genre --feedback"
+        "music" => "--prompt --genre --feedback --at --volume --name"
+        _ => "--prompt --seconds --feedback --at --volume --name"
+    }
+    let flags = options.split(" ")
+    let i = if args[1] == "rerun" { 4u64 } else { 3u64 }
+    while i < args.len() {
+        if !flags.contains(args[i]) { fail crimson_err("usage", "Unexpected option '${args[i]}' for generated audio.") }
+        if i + 1 == args.len() || args[i+1].starts_with("--") { fail crimson_err("usage", "Give ${args[i]} a value.") }
+        i += 2
+    }
+}
+
+priv fn synth_cli(root: str, args: [str], music: bool) -> str needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
     let sub = args[1]
+    if sub == "instruments" {
+        if args.len() == 2 { return instrument_list(false) }
+        if args.len() == 3 && args[2] == "--json" { return instrument_list(true) }
+        fail crimson_err("usage", "Use crimson audio instruments [--json].")
+    }
     if sub == "presets" {
         if args.len() == 3 && args[2] == "--json" { return synth_list() }
         if args.len() != 2 { fail crimson_err("usage", "Use crimson audio presets [--json].") }
@@ -117,12 +155,15 @@ priv fn synth_cli(root: str, args: [str]) -> str needs { std.sys.Fs, std.sys.Clo
         return list.trim().clone()
     }
     let preview = sub == "preview"
-    let add = sub == "effect"
+    let add = sub == "effect" || sub == "music"
+    let flags = if music { MUSIC_FLAGS } else { SYNTH_FLAGS }
     let i = if preview { 2u64 } else if add { 3u64 } else { 4u64 }
     if args.len() < i { fail crimson_err("usage", "Give the project and, for rerun, a clip ID.") }
     while i < args.len() {
         let key = args[i]
-        if !(SYNTH_FLAGS.split(" ").contains(key) || (preview && key == "--out") || (add && "--at --anchor --name --volume".split(" ").contains(key))) {
+        if !(flags.split(" ").contains(key) || key == "--force" || key == "--seed" ||
+            (preview && key == "--out") || (add && "--at --anchor --name --volume".split(" ").contains(key))) {
+            if music { fail crimson_err("usage", "Unexpected option '$key'. Use --instrument and --notes for local music.") }
             fail crimson_err("usage", "Unexpected option '$key'. Use --preset for a local effect or --prompt for a described sound.")
         }
         if i + 1 == args.len() || args[i+1].starts_with("--") || args[i+1].trim().is_empty() || has_flag(args[0..i], key) {
@@ -136,9 +177,11 @@ priv fn synth_cli(root: str, args: [str]) -> str needs { std.sys.Fs, std.sys.Clo
         action: if preview { "preview" } else if add { "add" } else { "update" },
         project_id: if preview { "" } else { args[2].clone() }, clip_id: if sub == "rerun" { args[3].clone() } else { "" },
         preset: flag_opt(args, "--preset"), pitch: synth_number(args, "--pitch")?, force: synth_number(args, "--force")?,
+        instrument: flag_opt(args, "--instrument"), notes: flag_opt(args, "--notes"), bpm: synth_number(args, "--bpm")?,
+        division: synth_number(args, "--division")?, repeats: synth_number(args, "--repeats")?,
         seed: synth_number(args, "--seed")?, volume: synth_number(args, "--volume")?, start_ms: synth_number(args, "--at")?,
         name: flag_opt(args, "--name"), anchor: flag_opt(args, "--anchor"),
     }
-    if preview { return synth_file(synth_settings(req, SynthSettings { preset: "" }), "", out)? }
-    synth_command(root, req, true)?
+    if preview { return synth_file(synth_settings(req, SynthSettings { preset: "" }, music)?, "", out)? }
+    synth_command(root, req, music, true)?
 }

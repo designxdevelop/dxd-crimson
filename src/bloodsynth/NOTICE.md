@@ -1,4 +1,4 @@
-# Bloodsynth sound effects
+# Bloodsynth music and sound effects
 
 Crimson synthesizes its built-in effects with an adapted subset of
 [Bloodsynth](https://github.com/LordEmonad/bloodsynth/tree/dee673e5ee1f8ddbce69034b3a476ea050fd155a) by The Emonad Foundation.
@@ -8,6 +8,11 @@ The source revision is pinned to dee673e5ee1f8ddbce69034b3a476ea050fd155a.
 Crimson adds 32 original sounds in `transitions.blood`, `signals.blood`,
 `everyday.blood`, `ambience.blood` and `drums.blood`. These use Bloodsynth's
 cue renderer, gesture helpers, noise and resonators. They use no added recordings.
+
+Crimson's `instruments.blood` adds 12 original pitched voices using the
+Bloodsynth gesture helpers. Crimson's sequencer plays those voices or the
+eight percussion effects as a drum kit. The notes, chord voicings, starter
+patterns and sequencer are part of Crimson.
 
 Crimson limits the original cue API to its local effects, isolates the source under
 the Crimson namespace, and uses the Blood toolchain’s audio and audio.sfx packages.

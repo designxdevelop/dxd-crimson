@@ -37,6 +37,22 @@ Open **Media** to import footage, photos and sound without adding them to the ti
 
 Import audio files together or add them one by one from **Media** to place them in sequence. Moving the playhead or changing the selection starts a new sequence. A new voice looks for space between other voice lines and on-camera dialogue. As recordings finish, Crimson adjusts the lines it placed to fit their actual lengths. Drag or nudge a line to choose its position yourself. Music and effects can still play under speech.
 
+### Notes, chords and loops
+
+Open **Music** and choose **Note**. Pick **Bass**, **Keys** or **Synth**, choose an instrument, then click a piano key. Choose **Single** to play one pitch or a chord such as **Minor 7** to hear several notes together. **Octave** sets the register from 1 to 6. **Drums** lets you combine hits by tapping pads. These sounds work offline.
+
+To make a two-second loop that plays four times, try this sequence.
+
+1. Choose **Loop** and **Bass → Pluck**. Set **16 steps**, **1/16** and **120 BPM**. Choose **Clear all** to start with rests.
+2. Select step 1, set octave 2 and play C. Select step 2 and choose **Hold** to extend it. Try G on step 7 and B♭ (the A♯ key) on step 11. **Rest** removes a note and its held tail.
+3. Set **Plays** to 4 and choose **Preview**. Adjust **Force** and **Variation**. Choose **Add at playhead** to place the eight-second clip.
+4. Open **Music** again at the same time. Switch to **Drums** and try the starter beat. Click a step and tap pads to add or remove hits. Add the beat to hear both parts together.
+5. Select a clip and choose **Edit music**. **Update music** replaces it in place. **Cancel** leaves the clip alone. Use **Undo** to restore an earlier take.
+
+The tempo ranges from 60 to 240 BPM. Each step lasts a quarter, eighth or sixteenth note. A single note can also last a half or whole note. **Plays** counts the first pass and allows up to eight plays within 60 seconds. For long clips, **Preview** plays complete cycles up to 16 seconds. The timeline plays the entire clip.
+
+In a small window, scroll the panel for more controls and use **Timeline** to return to the tracks. **Music → Describe with ChatGPT** still opens the online music prompt. [Use these tools from a terminal or MCP](command-line.md#offline-instruments-and-loops).
+
 ### Sound effects
 
 1. Move the playhead to the action and open **Effect**. Click a sound in **Bloodsynth** to hear it. This leaves the timeline as it was.
@@ -44,7 +60,7 @@ Import audio files together or add them one by one from **Media** to place them 
 3. Press **Add at playhead**. With **Pinned to shot** on, the sound follows the shot when you trim earlier clips. Turn it off for a fixed time.
 4. Select the effect and choose **Edit sound** to try another take. **Update sound** replaces it in place. **Undo** restores the earlier take.
 
-Crimson 2.2.1 has 16 offline sounds under **Hits**, **Clicks**, **Objects** and **Textures**. The development build has 48. When the timeline leaves little space, click **All groups** to switch groups and scroll for the controls.
+Crimson 2.3 includes the 16 original sounds under **Hits**, **Clicks**, **Objects** and **Textures** and adds 32 more. When the timeline leaves little space, click **All groups** to switch groups and scroll for the controls.
 
 | For | Choose | Sounds |
 | --- | --- | --- |

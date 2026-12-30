@@ -1,0 +1,220 @@
+namespace dxd_crimson
+
+/// Editing is local to the panel until Apply. A new instrument can play
+/// the same notes. Keep the kit separately so switching back is lossless.
+pub struct MusicEditor {
+    pub instrument: str = "sub",
+    pub force: u64 = 50,
+    pub seed: u64 = 0,
+    pub looping: bool = false,
+    pub bpm: u64 = 120,
+    pub length: u64 = 16,
+    pub step: u64 = 0,
+    pub note_div: u64 = 4,
+    pub loop_div: u64 = 16,
+    pub note_plays: u64 = 1,
+    pub loop_plays: u64 = 1,
+    pub note: str = "C2",
+    pub hit: str = "kick",
+    pub pitches: [str; 16] = ["C2", "~", ".", "G2", ".", "C3", ".", ".", "A#1", "~", "C2", ".", ".", "G1", "A#1", "."],
+    pub beats: [str; 16] = ["kick+closed-hat", ".", "closed-hat", ".", "snare+closed-hat", ".", "closed-hat", "kick", "kick", ".", "open-hat", ".", "snare+clap", ".", "closed-hat", "."],
+    pub octave: u64 = 2,
+    pub chord: str = "",
+    pub listening: bool = false,
+    pub started: u64 = 0,
+}
+
+@derive(Eq)
+pub enum MusicAction {
+    Loop(bool), Instrument(str), Key(u64), Octave(u64), Chord(str), Drum(str),
+    Step(u64), Rest, Hold, Clear, Length(u64), Division(u64), Tempo(u64), Plays(u64),
+    Force(u64), Variation(u64), Preview, Apply,
+}
+
+priv fn music_example(mut ed: MusicEditor) {
+    ed.instrument = "electric"
+    ed.looping = true
+    ed.pitches = ["C3:min7", "~", "~", ".", ".", "D#3:maj7", "~", ".", "F3:min7", "~", ".", "G3:7", "~", ".", "G3", "."]
+    music_selection(mut ed)
+}
+
+priv fn music_token(ed: MusicEditor, step: u64) -> str {
+    if ed.instrument == "kit" { return if ed.looping { ed.beats[step].clone() } else { ed.hit.clone() } }
+    if ed.looping { ed.pitches[step].clone() } else { ed.note.clone() }
+}
+
+priv fn music_index(ed: MusicEditor) -> u64 { if ed.looping { ed.step } else { 0 } }
+
+priv fn music_active(ed: MusicEditor) -> str { music_token(ed, music_index(ed)) }
+
+priv fn music_selection(mut ed: MusicEditor) {
+    if ed.instrument == "kit" { return }
+    let value = music_active(ed)
+    if (try music_pitch(value)) is .Ok(pair) {
+        ed.octave = pair.0 / 12 - 1
+        ed.chord = pair.1.clone()
+    }
+}
+
+priv fn music_division(ed: MusicEditor) -> u64 { if ed.looping { ed.loop_div } else { ed.note_div } }
+
+priv fn music_plays(ed: MusicEditor) -> u64 { if ed.looping { ed.loop_plays } else { ed.note_plays } }
+
+priv fn music_max_plays(ed: MusicEditor) -> u64 {
+    let count = if ed.looping { ed.length } else { 1u64 }
+    std.num.min(8u64, ed.bpm * music_division(ed) / (4 * count))
+}
+
+priv fn music_fx(ed: MusicEditor) -> SynthSettings {
+    let part = MusicPart { bpm: ed.bpm, division: music_division(ed), repeats: music_plays(ed) }
+    for i in 0..(if ed.looping { ed.length } else { 1u64 }) {
+        part.steps.push(music_token(ed, i))
+    }
+    SynthSettings { preset: ed.instrument.clone(), force: ed.force, seed: ed.seed, music: .Some(move part) }
+}
+
+priv fn music_editor(fx: SynthSettings) -> MusicEditor fails { CrimsonError } {
+    let _ = music_ms(fx)?
+    let .Some(part) = fx.music else { fail crimson_err("bad_music", "Choose a music clip.") }
+    let ed = MusicEditor { instrument: fx.preset.clone(), force: fx.force, seed: fx.seed, bpm: part.bpm }
+    if part.steps.len() == 1 {
+        ed.note_div = part.division
+        ed.note_plays = part.repeats
+        if ed.instrument == "kit" { ed.hit = part.steps[0].clone() } else { ed.note = part.steps[0].clone() }
+    } else {
+        ed.looping = true
+        ed.loop_div = part.division
+        ed.loop_plays = part.repeats
+        ed.length = part.steps.len()
+        // Imported patterns can have any length. Extending one must
+        // reveal empty steps, never the tail of a starter pattern.
+        for i in 0..16 {
+            let token = if i < ed.length { part.steps[i].clone() } else { "." }
+            if ed.instrument == "kit" { ed.beats[i] = move token } else { ed.pitches[i] = move token }
+        }
+        while ed.step + 1 < ed.length && part.steps[ed.step] == "." { ed.step += 1 }
+    }
+    music_selection(mut ed)
+    ed
+}
+
+priv fn music_can_hold(ed: MusicEditor) -> bool {
+    ed.looping && ed.instrument != "kit" && ed.step > 0 && ed.pitches[ed.step - 1] != "."
+}
+
+priv fn music_put(mut ed: MusicEditor, token: str) {
+    if ed.instrument == "kit" {
+        if ed.looping { ed.beats[ed.step] = token.clone() } else { ed.hit = token.clone() }
+    } else if !ed.looping { ed.note = token.clone() }
+    else {
+        ed.pitches[ed.step] = token.clone()
+        // Dropping an onset also drops its held tail, including hidden
+        // steps that can reappear after expanding the pattern.
+        if token == "." {
+            let i = ed.step + 1
+            while i < 16 && ed.pitches[i] == "~" { ed.pitches[i] = "."; i += 1 }
+        }
+    }
+}
+
+priv fn music_key(mut ed: MusicEditor, key: u64) {
+    let note = music_note_name((ed.octave + 1) * 12 + key)
+    if !ed.chord.is_empty() { note.push(":${ed.chord}") }
+    music_put(mut ed, note)
+}
+
+priv fn music_toggle(value: str, drum: str) -> str {
+    let hits: Vec<str> = []
+    for id in MUSIC_DRUMS {
+        if value.split("+").any(|token| token == id) != (drum == id) { hits.push(id.clone()) }
+    }
+    if hits.is_empty() { "." } else { std.text.join(hits, "+") }
+}
+
+/// Return the sound to audition. Navigating a rest or a held step stays
+/// silent, and changing the chord on an empty step arms the next key.
+priv fn music_change(mut ed: MusicEditor, action: MusicAction) -> str {
+    let kit = ed.instrument == "kit"
+    match action {
+        .Instrument(id) => {
+            if !instrument_valid(id) { return "" }
+            ed.instrument = id.clone()
+            music_selection(mut ed)
+            let current = music_active(ed)
+            if current == "." || current == "~" { return if id == "kit" { "kick" } else { ed.note.clone() } }
+            return current
+        },
+        .Loop(on) => { ed.looping = on; music_selection(mut ed) },
+        .Step(i) => if ed.looping && i < ed.length {
+            ed.step = i
+            music_selection(mut ed)
+            return music_active(ed)
+        },
+        .Key(key) => if !kit && key < 12 {
+            music_key(mut ed, key)
+            return music_active(ed)
+        },
+        .Chord(_) | .Octave(_) => if !kit {
+            if action is .Chord(suffix) { ed.chord = suffix.clone() }
+            if action is .Octave(n) { ed.octave = std.num.clamp(n, 1u64, 6u64) }
+            let token = music_active(ed)
+            if (try music_pitch(token)) is .Ok(pair) {
+                music_key(mut ed, pair.0 % 12)
+                return music_active(ed)
+            }
+        },
+        .Drum(id) => if kit && MUSIC_DRUMS.any(|drum| drum == id) {
+            let value = music_toggle(music_active(ed), id)
+            music_put(mut ed, value)
+            return value
+        },
+        .Rest => if ed.looping { music_put(mut ed, ".") },
+        .Hold => if music_can_hold(ed) { music_put(mut ed, "~") },
+        .Clear => if ed.looping {
+            for i in 0..16 {
+                if kit { ed.beats[i] = "." } else { ed.pitches[i] = "." }
+            }
+            ed.step = 0
+        },
+        .Length(n) => {
+            ed.length = std.num.clamp(n, 2u64, 16u64)
+            ed.step = std.num.min(ed.step, ed.length - 1)
+            music_selection(mut ed)
+        },
+        .Tempo(n) => { ed.bpm = std.num.clamp(n, 60u64, 240u64) },
+        .Plays(n) => if ed.looping { ed.loop_plays = n } else { ed.note_plays = n },
+        .Division(n) => if n == 4 || n == 8 || n == 16 || (!ed.looping && (n == 1 || n == 2)) {
+            if ed.looping { ed.loop_div = n } else { ed.note_div = n }
+        },
+        .Force(n) => { ed.force = std.num.min(n, 100u64) },
+        .Variation(n) => { ed.seed = std.num.min(n, SYNTH_MAX_SEED) },
+        .Preview | .Apply => {},
+    }
+    let plays = std.num.clamp(music_plays(ed), 1u64, music_max_plays(ed))
+    if ed.looping { ed.loop_plays = plays } else { ed.note_plays = plays }
+    ""
+}
+
+priv fn compose_action(mut s: Studio, action: MusicAction) needs { Av, std.sys.Fs } fails { CrimsonError } {
+    let listening = s.synth.playing && s.music.listening
+    stop_audition(mut s)
+    if action is .Apply {
+        let fx = music_fx(s.music)
+        apply_synth(mut s, fx)?
+    } else if action is .Preview {
+        if listening { return }
+        let buf = music_buffer(music_fx(s.music), true)?
+        play_synth(mut s, buf)?
+        s.music.started = s.now
+        s.music.listening = true
+    } else {
+        let token = music_change(mut s.music, action)
+        if token.is_empty() || token == "." || token == "~" { return }
+        let fx = SynthSettings {
+            preset: s.music.instrument.clone(), seed: s.music.seed, force: s.music.force,
+            music: .Some(MusicPart { steps: [token.clone()] }),
+        }
+        let buf = music_buffer(fx, true)?
+        play_synth(mut s, buf)?
+    }
+}

@@ -1,4 +1,4 @@
-# Crimson 2.2
+# Crimson 2.3
 
 Crimson is a free, open-source video studio for Mac, Windows and Linux. Direct a 3D scene, cut footage and mix sound on one timeline. Work in the desktop editor or ask a coding agent to edit the same project.
 
@@ -8,11 +8,13 @@ Crimson is a free, open-source video studio for Mac, Windows and Linux. Direct a
 
 We made *The Trouble With One Drop* in Crimson. Pip sets out to paint the C and ends up painting an ocean. [At 1:02](https://designxdevelop.com/tools/crimson/one-drop.mp4#t=62), the film cuts to the editor so you can see how we made him wave.
 
-## New in 2.2
+## New in 2.3
 
-**Make sound effects offline.** Open **Effect** to hear [Bloodsynth](https://github.com/LordEmonad/bloodsynth) synthesize a sound. Adjust pitch, force and variation, then choose **Add at playhead**. Each take travels with your project as an editable sound and a stereo WAV. [Try it in the editor](docs/editing.md#sound-effects) or [from the command line](docs/command-line.md#offline-sound-effects).
+**Write music offline.** Open **Music** to play a bass line, try chords or build a drum beat. Choose from 12 instruments and an eight-piece kit. **Note** plays a single note or chord. **Loop** gives you up to 16 editable steps. Layer clips at the same playhead position, then choose **Edit music** to change any part. [Make your first loop](docs/editing.md#notes-chords-and-loops) or [use the CLI or MCP](docs/command-line.md#offline-instruments-and-loops).
 
-**In development.** The source build expands the 16 presets in 2.2.1 to 48. Try a whip pan for a cut, a soft confirmation tone, a camera shutter, ocean surf or a snare hit. Crimson generates each sound locally from its settings.
+**Try 32 new sound effects.** Open **Effect** to browse 48 sounds, including whip pans, confirmation tones, Foley, ambience and drums. Adjust pitch, force and variation, then choose **Add at playhead**. [Explore the effects](docs/editing.md#sound-effects).
+
+[Bloodsynth](https://github.com/LordEmonad/bloodsynth) powers both tools on Mac, Windows and Linux. Each clip saves its settings and a stereo WAV in the project.
 
 ## Film on all three desktops
 
@@ -116,7 +118,7 @@ We used AI for help with code, narration, music and sound effects. The film cont
 ## Projects behind Crimson
 
 - **Editor and Film.** Anomaly created [Blood](https://github.com/anomalyco/blood), the language and tools we use to build Crimson, and [Bloodshot](https://github.com/anomalyco/bloodshot), the renderer behind [Film](bridges/bloodshot/README.md). Pablo Thiermann’s [BloodGrip](https://github.com/IchoTolotos/bloodgrip) supplies camera motion.
-- **Sound effects.** Crimson adapts the offline renderer and synthesis tools from [Bloodsynth](https://github.com/LordEmonad/bloodsynth) by The Emonad Foundation. Crimson adds 32 original sounds built with those tools. The [source and model credits](src/bloodsynth/NOTICE.md) list the contributors, datasets and licenses.
+- **Music and sound effects.** Crimson adapts the offline renderer and synthesis tools from [Bloodsynth](https://github.com/LordEmonad/bloodsynth) by The Emonad Foundation. Crimson adds 32 effects, 12 pitched instruments and a sequencer. The drum kit uses eight of those effects. The [source and model credits](src/bloodsynth/NOTICE.md) list the contributors, datasets and licenses.
 - **Media and speech.** [FFmpeg and ffprobe](https://ffmpeg.org/) read and encode media. [whisper.cpp](https://github.com/ggml-org/whisper.cpp) transcribes speech on your device for **Words**. On Mac, Crimson uses Apple Speech when available.
 - **Sets and lighting.** [Baku](https://github.com/anomalyco/baku) renders 3D sets on demand. Crimson uses scans and lighting published by [Poly Haven](https://polyhaven.com/). See the [individual artist credits](bridges/baku/surfaces/NOTICE.md).
 

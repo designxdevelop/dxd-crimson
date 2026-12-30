@@ -39,7 +39,7 @@ Each cell names the strongest check completed for that feature. **App** means a 
 | Voiceover streaming, partial responses and service errors | Double | Double | Double |
 | One to four takes, keep old files, switch takes and retry | Double | Test | Double |
 | Sound effects through Codex | Double | Test | Double |
-| Local Bloodsynth WAVs, previews and editable effects | Media, layout | Synthesis under Wine, 2.2.1 CLI and MCP on Windows | Media, ARM64 and x86-64 |
+| Bloodsynth effects, notes, chords, drum patterns and editable loops | Media, layout | Synthesis under Wine, 2.2.1 effects on Windows | Media, layout on ARM64 and x86-64 |
 | Motion rows, graph, easing, keyframes, grouping and transforms | Test | Test | Test |
 | Editor and compositor numeric agreement | 42,242 checks | 42,242 checks | 42,242 checks |
 | Text by character, word and line, parents, four matte modes and shutter blur | Media | Media | Media |
@@ -65,7 +65,7 @@ The checks live in [the build workflow](../.github/workflows/build.yml), [the Ma
 
 ## Offline sound effects
 
-**Effect** uses the same Bloodsynth presets, project settings, CLI and MCP tool on all three desktops. Local previews use AVFoundation on Mac and the existing miniaudio player on Windows and Linux. Project audio is ordinary stereo WAV at 48 kHz.
+**Effect** and **Music** use the same Bloodsynth presets, scores, editor controls, CLI and MCP tools on all three desktops. Local previews use AVFoundation on Mac and the existing miniaudio player on Windows and Linux. Project audio is 24-bit stereo WAV at 48 kHz.
 
 The CLI, MCP, shot anchors, portable projects and preview mixer were exercised on an Apple M2 Max and in AlmaLinux 9 containers on that Mac, both ARM64 and emulated x86-64. The export check used a four-impact timeline. The Linux runs regenerated missing WAVs from a Mac project before export. The first emulated x86-64 video encode stalled. Two subsequent exports completed, and the hit times agreed with Mac and ARM64 to within one sample.
 
@@ -73,7 +73,9 @@ On 2.2.1, the 16 original presets were tested on Windows x64 and Linux x86-64 ha
 
 The expanded 48-preset library produced identical 24-bit WAVs at six settings per preset on the M2 Max, in both AlmaLinux containers and in a standalone Windows x64 build of the sound renderer under Wine 11.0. The Mac and Linux builds passed CLI, MCP, layout and offline mixer checks. The signed Mac 2.2.1 app opened and exported the 32 new WAVs in a portable project. Editing or regenerating the new sounds needs the expanded build. The expanded Windows editor and physical speaker playback remain untested.
 
-After building Crimson, run `python3 tests/test_bloodsynth.py` for the CLI and MCP checks and `python3 tests/test_audition.py` for the speaker-free mixer test.
+For 2.3, 80 additional renders covering all 12 instruments, drum hits, chords and loops matched byte for byte on the same four targets. The Mac and both Linux builds passed the music CLI, MCP and editor tests, including note and drum selection, clip updates and regeneration of a missing WAV. The Windows comparison used the standalone x64 synthesis code under Wine.
+
+After building Crimson, run `python3 tests/test_bloodsynth.py` and `python3 tests/test_bloodsynth_music.py` for the CLI and MCP checks and `python3 tests/test_audition.py` for the speaker-free mixer test.
 
 ## Local Film rendering
 
