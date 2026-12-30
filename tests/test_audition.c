@@ -9,7 +9,22 @@ bool answered(void) { return false; }
 Mix *mix_new(const J *edit) { return NULL; }
 void mix_drop(Mix *m) {}
 void mix_into(Mix *m, double at, double speed, float *out, int n) { abort(); }
+
+// The Windows linker resolves the video and window paths in player.c even
+// when the test never opens a viewer. Fail if an audition calls one of them.
+void desk_open(void) { abort(); }
+Reader *reader_new(int most) { abort(); }
+void reader_quits(Reader *r, const atomic_bool *quit) { abort(); }
+const Frame *reader_frame(Reader *r, const char *path, double seconds, int back) { abort(); }
+bool reader_near(const Reader *r, const char *path, double seconds) { abort(); }
+double reader_first(const Reader *r) { abort(); }
+const char *clip_path(const J *clip) { abort(); }
+double source_time(const J *clip, const J *motion, double local_ms, bool past) { abort(); }
+double past_end(const J *clip, double ms) { abort(); }
+void screen_picture(const Take takes[2], const J *layers, int w, int h, double local, double global, uint8_t *out) { abort(); }
+
 #ifdef _WIN32
+uint64_t blood_ui_clear_external_texture(uint64_t host, uint64_t slot) { abort(); }
 uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b) { return 1; }
 uint64_t blood_ui_upload_external_pixels(uint64_t host, uint64_t slot, const uint8_t *px, uint64_t length, uint64_t w, uint64_t h, uint64_t stride, uint64_t order) { abort(); }
 #else
