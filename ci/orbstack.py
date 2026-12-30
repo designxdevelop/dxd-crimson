@@ -88,11 +88,16 @@ def build(root, target):
                     raise Unavailable(f"OrbStack could not start the {platform} job or fetch packages") from exc
                 raise  # Never turn a failing build or test into a fallback.
             except (sp.TimeoutExpired, KeyboardInterrupt):
-                # Killing the Docker client alone can leave its container running.
-                if cid.is_file() and re.fullmatch("[0-9a-f]{64}", cid.read_text().strip()):
-                    with contextlib.suppress(OSError, sp.TimeoutExpired):
-                        sp.run([*DOCKER, "rm", "-f", cid.read_text().strip()], timeout=30, check=False)
+                stop_container(cid)
                 raise
+
+
+def stop_container(cid):
+    # Killing the Docker client alone can leave its container running.
+    with contextlib.suppress(OSError, sp.TimeoutExpired):
+        container = cid.read_text().strip()
+        if re.fullmatch("[0-9a-f]{64}", container):
+            sp.run([*DOCKER, "rm", "-f", container], timeout=30, check=False)
 
 
 def package(target):
@@ -158,15 +163,24 @@ def prepare(root, targets, key, destination):
         checked.rename(destination)
 
 
-def bundle(root, targets, key):
+def bundle(root, targets, key, *, check_media=None):
     out = root.parent / "checked"
     names = collect(root, targets, key, out)
+    evidence = None
+    if check_media and package("linux") in names:
+        evidence = check_media(out / Path(package("linux")).name)
     path = root.parent / "linux.tar"
     with tarfile.open(path, "w", format=tarfile.USTAR_FORMAT) as tar:
         for name in names:
             tar.add(out / Path(name).name, arcname=name)
+        if evidence:
+            tar.add(evidence, arcname="media.tar")
+    return path, sha256(path)
+
+
+def sha256(path):
     digest = hashlib.sha256()
     with path.open("rb") as src:
         for block in iter(lambda: src.read(1 << 20), b""):
             digest.update(block)
-    return path, digest.hexdigest()
+    return digest.hexdigest()
