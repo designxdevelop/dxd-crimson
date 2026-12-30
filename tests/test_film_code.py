@@ -1,7 +1,8 @@
-"""Run python3 tests/test_film_code.py. Set CRIMSON_TEST_FILM_BUILD=1 on an
-Apple silicon Mac with the pinned toolchain to compile, render and import too.
-The ordinary guards only exercise argument validation and the starter copy.
+"""Run python3 tests/test_film_code.py. Set CRIMSON_TEST_FILM_BUILD=1 with
+the pinned host toolchain to compile, render and import a real custom scene.
+On Windows or Linux, CRIMSON_TEST_FILM_GPU=1 also requires a hardware trace.
 """
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -10,11 +11,16 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 BRIDGE = ROOT / "scripts/crimson-film-code.py"
 EXAMPLE = ROOT / "examples/custom-film/scene.blood"
-BINARY = Path(os.environ.get("CRIMSON_BIN", ROOT / "bin/crimson")).resolve()
+BINARY = Path(os.environ.get("CRIMSON_BIN", ROOT / "bin" / ("crimson.exe" if os.name == "nt" else "crimson"))).resolve()
+spec = importlib.util.spec_from_file_location("film_code", BRIDGE)
+film_code = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(film_code)
+REQUIRE_GPU = os.environ.get("CRIMSON_TEST_FILM_GPU") == "1"
 
 
 class FilmCode(unittest.TestCase):
@@ -26,6 +32,8 @@ class FilmCode(unittest.TestCase):
         self.movie = self.home / "My planet.mp4"
         self.env = dict(os.environ, HOME=str(self.home), CRIMSON_HOME=str(self.home / "workspace"),
                         CRIMSON_ROOT=str(self.home / "untrusted"))
+        if os.name == "nt":
+            self.env["CRIMSON_FILM_PYTHON"] = sys.executable
 
     def invoke(self, *flags):
         return subprocess.run([sys.executable, "-I", BRIDGE, "--crimson", BINARY, *flags],
@@ -38,8 +46,15 @@ class FilmCode(unittest.TestCase):
         self.source.write_text("My changes")
         self.assertNotEqual(self.invoke("--starter", self.source).returncode, 0)
         self.assertEqual(self.source.read_text(), "My changes")
+
+    def test_starter_does_not_follow_a_dangling_link(self):
         link = self.home / "link.blood"
-        link.symlink_to(self.home / "missing.blood")
+        try:
+            link.symlink_to(self.home / "missing.blood")
+        except OSError as error:
+            if getattr(error, "winerror", None) == 1314:
+                self.skipTest("This Windows user cannot create symlinks.")
+            raise
         self.assertNotEqual(self.invoke("--starter", link).returncode, 0)
         self.assertFalse(link.exists())
 
@@ -62,7 +77,93 @@ class FilmCode(unittest.TestCase):
         self.assertIn("already exists", result.stderr)
         self.assertEqual(self.movie.read_bytes(), b"prior movie")
 
-    @unittest.skipUnless(platform.system() == "Darwin" and BINARY.is_file(), "built Mac CLI")
+    def test_windows_setup_paths_are_data(self):
+        script = (r"$env:CC = 'C:\Program Files\LLVM\bin\clang.exe'" "\n"
+                  r"$env:INCLUDE = 'D:\Tools\Win\include;C:\SDK''s\include'" "\n"
+                  r"$env:LIB = 'D:\Tools\Win\lib;C:\SDK''s\lib'" "\n"
+                  r"$env:PATH = 'C:\unrelated'")
+        self.assertEqual(film_code.windows_sdk(script), {
+            "CC": r"C:\Program Files\LLVM\bin\clang.exe",
+            "INCLUDE": r"D:\Tools\Win\include;C:\SDK's\include",
+            "LIB": r"D:\Tools\Win\lib;C:\SDK's\lib",
+        })
+        for invalid in (script.replace("clang.exe", "clang.cmd"), script.replace("D:\\", ".\\"),
+                        script.replace("$env:CC", "$env:CONDITIONAL")):
+            with self.assertRaisesRegex(ValueError, "windows-setup"):
+                film_code.windows_sdk(invalid)
+
+    def test_linux_preparation_patches_the_disposable_host_and_ui_shaders(self):
+        native = self.home / "src/linux"
+        native.mkdir(parents=True)
+        for name in ("linear_writer.c", "exr.c"):
+            (native / name).write_text("#define _GNU_SOURCE\n#include <stdlib.h>\n")
+        shaders = [self.home / "pkg/ui/linux/shaders.wgsl.inc", native / "geometry.wgsl.inc",
+                   native / "shutter.wgsl.inc", native / "stamp/mips.wgsl.inc"]
+        for unit in shaders:
+            unit.parent.mkdir(exist_ok=True, parents=True)
+            unit.write_text("let v = pack2x16float(unpack2x16float(a));\n")
+        film_code.prepare_linux(self.home)
+        expected = '#define _GNU_SOURCE\n#include "linux-bloodshot-compat.h"\n#include <stdlib.h>\n'
+        for name in ("linear_writer.c", "exr.c"):
+            self.assertEqual((native / name).read_text(), expected)
+        self.assertTrue((native / "linux-bloodshot-compat.h").is_file())
+        for unit in shaders:
+            text = unit.read_text(encoding="utf-8")
+            self.assertIn("crimsonNarrow(crimsonExpand(a))", text)
+            self.assertNotIn("pack2x16float(", text)
+            self.assertEqual(text.count("fn crimsonExpand("), 1)
+            self.assertEqual(text.count("fn crimsonNarrow("), 1)
+
+    def test_non_mac_hosts_use_their_prepared_compiler_and_runtime(self):
+        pin = json.loads((ROOT / "bridges/bloodshot/release.json").read_text())
+        compiler_version, revision = pin["compiler"].split("-")[1:]
+        for system, machine in (("Windows", "AMD64"), ("Linux", "x86_64"), ("Linux", "aarch64")):
+            with self.subTest(host=system, machine=machine):
+                source = self.home / ("engine " + machine)
+                for path in ("src/examples/flagship", "pkg/ui", "scripts/lib", "tools"):
+                    (source / path).mkdir(parents=True)
+                (source / "scripts/BLOOD_SHA").write_text(revision.ljust(40, "0"))
+                (source / "workspace.blood").write_text(f'toolchain: "{compiler_version}"')
+                if system == "Windows":
+                    base = source / "target/win"
+                    for path in ("include", "lib", "bin", "std-store"):
+                        (base / path).mkdir(parents=True)
+                    (base / "env.ps1").write_text(r"$env:CC = 'C:\LLVM\bin\clang.exe'" "\n"
+                                                 r"$env:INCLUDE = 'C:\SDK\include'" "\n"
+                                                 r"$env:LIB = 'C:\SDK\lib'")
+                    compiler = base / "bin/blood.exe"
+                    store = base / "std-store"
+                else:
+                    (source / "scripts/lib/wgpu.sh").touch()
+                    (source / "scripts/fonts-linux.conf").touch()
+                    compiler = source / ".toolchain" / pin["compiler"] / "bin/blood"
+                    store = compiler.parent / "std-store"
+                    store.mkdir(parents=True)
+                compiler.touch()
+                (store / "sysroot.k2").touch()
+                with patch.dict(os.environ, {"CRIMSON_BLOODSHOT_SOURCE": str(source),
+                                             "PATH": str(self.home / "untrusted"), "SystemRoot": str(self.home),
+                                             "BLOODSHOT_TRACE": "wgpu"}, clear=True), \
+                        patch.object(platform, "machine", return_value=machine):
+                    checkout, program, std, _ = film_code.prepared_source(system)
+                    self.assertEqual(checkout / program, compiler)
+                    self.assertEqual(checkout / std, store)
+                    stage = self.home / "stage"
+                    env = film_code.build_environment(system, checkout, stage, std, self.home / "tools/ffprobe")
+                    self.assertNotIn("untrusted", env["PATH"])
+                    self.assertEqual(env["BLOOD_TOOLCHAIN"], "local")
+                    self.assertEqual(env["BLOOD_STD_STORE"], str(stage / std))
+                    self.assertEqual(env["BLOODSHOT_TRACE"], "wgpu")
+                    if system == "Windows":
+                        self.assertIn(str(base / "bin"), env["PATH"])
+                        self.assertEqual(env["BLOOD_CC"], r"C:\LLVM\bin\clang.exe")
+                    else:
+                        self.assertEqual(env["FONTCONFIG_FILE"], str(source / "scripts/fonts-linux.conf"))
+                    (source / "scripts/BLOOD_SHA").write_text("0" * 40)
+                    with self.assertRaisesRegex(ValueError, "prepared source needs"):
+                        film_code.prepared_source(system)
+
+    @unittest.skipUnless(BINARY.is_file(), "built Crimson CLI")
     def test_cli_requires_explicit_source_and_toolchain(self):
         untrusted = Path(self.env["CRIMSON_ROOT"]) / "scripts"
         untrusted.mkdir(parents=True)
@@ -83,20 +184,29 @@ class FilmCode(unittest.TestCase):
         flags = ["--source", self.source, "--out", self.movie]
         self.assertIn("--trust-source", check(*flags))
         self.assertIn("selected automatically", check("--crimson", "/bin/echo", *flags))
-        if platform.machine() == "arm64":
-            self.assertIn("Prepare Bloodshot", check(*flags, "--trust-source"))
+        self.assertIn("Prepare Bloodshot", check(*flags, "--trust-source"))
 
-    @unittest.skipUnless(platform.system() == "Darwin" and platform.machine() == "arm64"
-                         and os.environ.get("CRIMSON_TEST_FILM_BUILD") == "1", "opt-in Metal integration")
+    @unittest.skipUnless(REQUIRE_GPU or os.environ.get("CRIMSON_TEST_FILM_BUILD") == "1", "opt-in native integration")
     def test_render_and_import(self):
         version = json.loads((ROOT / "bridges/bloodshot/release.json").read_text())["version"]
         self.env["CRIMSON_BLOODSHOT_SOURCE"] = (os.environ.get("CRIMSON_BLOODSHOT_SOURCE")
                                                or str(Path.home() / ".local/share/bloodshot" / version))
+        if platform.system() == "Linux" and not (os.environ.get("WGPU_HOME") or os.environ.get("WGPU_NATIVE_DIR")):
+            self.env["WGPU_HOME"] = str(Path.home() / ".local/opt/wgpu-29")
+        if REQUIRE_GPU:
+            self.assertIn(platform.system(), ("Windows", "Linux"), "Use CRIMSON_TEST_FILM_BUILD=1 for Metal")
+            self.env.update(BLOODSHOT_TRACE="wgpu", BLOODSHOT_GPU_INFO="1")
 
         def cli(*args, ok=True):
             p = subprocess.run([BINARY, *args, "--workspace", self.home / "project files"], cwd=self.home,
-                               env=self.env, text=True, capture_output=True, timeout=360)
+                               env=self.env, text=True, encoding="utf-8", capture_output=True, timeout=900)
             self.assertEqual(p.returncode == 0, ok, (args, p.stdout[-500:], p.stderr[-1000:]))
+            if ok and REQUIRE_GPU and "--trust-source" in args:
+                # wgpu-native 29 reports discrete and integrated GPUs as 1 and 2.
+                self.assertRegex(p.stderr, r"compute: .*type=[12]\b")
+                self.assertIn("trace: wgpu ", p.stderr)
+                self.assertNotRegex(p.stderr.lower(), r"trace: (?:falling back to )?cpu|llvmpipe|swiftshader|warp adapter")
+                print(next(line for line in p.stderr.splitlines() if "compute: " in line), file=sys.stderr)
             return p.stdout
 
         cli("init", "My scene", "--id", "sky", "--empty", "--size", "640x360", "--fps", "24")

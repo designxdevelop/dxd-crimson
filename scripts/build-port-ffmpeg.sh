@@ -40,6 +40,34 @@ mkdir -p "$prefix/include" "$prefix/lib"
 cp "$work/zlib/zlib.h" "$work/zlib-build/zconf.h" "$prefix/include/"
 cp "$work/zlib-build/libz"*.a "$prefix/lib/libz.a"
 
+# Bloodshot reads MOV/MP4 plates and writes ProRes via libav. Only the two
+# separate GPL programs below link x264 and x265. Ship these LGPL libraries
+# as replaceable shared objects, with the exact recipe in the source bundle.
+mkdir "$work/film"
+(
+  cd "$work/film"
+  extra=()
+  if [[ "$ext" == .exe ]]; then
+    # Use native threads and static zlib/libgcc so MSYS2 is not needed at run time.
+    extra=(--disable-pthreads --enable-w32threads --extra-cflags="-I$prefix/include" --extra-ldflags="-L$prefix/lib -static-libgcc")
+  fi
+  "$work/ffmpeg/configure" --prefix="$work/film-sdk" --disable-autodetect --enable-zlib \
+    --disable-static --enable-shared --disable-programs --disable-doc --disable-debug \
+    --disable-network --disable-avdevice --disable-avfilter --disable-swresample \
+    --disable-protocols --enable-protocol=file --disable-demuxers --enable-demuxer=mov \
+    --disable-encoders --enable-encoder=prores_ks --disable-muxers --enable-muxer=mov "${extra[@]}"
+  make -j"$jobs" install-libs install-headers
+  if [[ "$ext" == .exe ]]; then
+    for lib in avcodec avformat avutil swscale; do
+      cp "$work/film-sdk/lib/$lib"-*.def "$work/film-sdk/lib/$lib.def"
+      test -s "$work/film-sdk/bin/$lib"-*.dll
+    done
+  fi
+)
+cp "$work/ffmpeg/COPYING.LGPLv2.1" "$work/film-sdk/"
+rm -rf "$root/dist/film-sdk"
+mv "$work/film-sdk" "$root/dist/film-sdk"
+
 (cd "$work/x264" && ./configure --prefix="$prefix" --enable-static --disable-cli --disable-opencl --disable-avs && make -j"$jobs" install)
 # All HEVC exports are Main 10. Use a static library so the host's HEVC package is immaterial.
 # CMake 4 retired the compatibility modes used by the upstream build.

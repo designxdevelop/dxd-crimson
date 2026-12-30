@@ -1,16 +1,17 @@
-"""Local Film CLI + MCP round trip. Add --metal to decode real Bloodshot footage."""
+"""Local Film CLI + MCP round trip. Add --render to decode the full demo on any desktop."""
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
 
-from test_bloodshot import check
+from test_bloodshot import check, tool
 from test_story_length import cli, environment, manifest
 from test_studio import BINARY, run
 
 
-def verify(home, metal):
+def verify(home, render):
     env = environment(home)
     env.pop("CRIMSON_ROOT")
     cli(env, "init", "Courtyard", "--id", "reel", "--empty", "--size", "640x360", "--fps", "24")
@@ -50,10 +51,10 @@ def verify(home, metal):
     spec.write_text(json.dumps(demo))
     assert json.loads(cli(env, "film", "reel", "--apply", spec)) == demo
     assert json.loads(cli(env, "film", "reel")) == demo
-    if metal:
+    if render:
         tools = json.loads(cli(env, "doctor", "--json"))["tools"]
         assert tools["bloodshot"]["available"], tools["bloodshot"]
-        env["PATH"] = str(Path(tools["ffmpeg"]["path"]).parent) + ":" + env["PATH"]
+        env["PATH"] = str(Path(tools["ffmpeg"]["path"]).parent) + os.pathsep + env["PATH"]
         cli(env, "render", "reel", "--budget", "0")
         clips = json.loads(path.read_text())["shots"]
         assert len(clips) == 3
@@ -61,7 +62,7 @@ def verify(home, metal):
             video = path.parent / shot["video_path"]
             assert "character film" in shot["render_notes"]
             check(env, video, 640, 360, n)
-            pixels = run(env, "ffmpeg", "-v", "error", "-i", video, "-vf", "scale=96:54,format=gray",
+            pixels = run(env, tool(env, "ffmpeg"), "-v", "error", "-i", video, "-vf", "scale=96:54,format=gray",
                          "-f", "rawvideo", "-")
             frame = 96 * 54
             assert len(pixels) == frame * n
@@ -73,9 +74,9 @@ def verify(home, metal):
     assert continuation["camera"][0]["t"] == 0 and continuation["offset"] > 6
     assert len(continuation["effects"]) == 3 and all(e["age"] > 0 for e in continuation["effects"])
     print("Character film passed. Shared definitions, camera and actor continuity, strict CLI and MCP edits"
-          + (", full Metal render and decoded export." if metal else "."))
+          + (", full Film render and decoded export." if render else "."))
 
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="Crimson film ") as folder:
-        verify(Path(folder).resolve(), "--metal" in sys.argv)
+        verify(Path(folder).resolve(), "--render" in sys.argv or "--metal" in sys.argv)

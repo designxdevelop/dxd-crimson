@@ -42,6 +42,17 @@ def affected(paths):
     return "all"
 
 
+def film_inputs(paths):
+    # Changes to the host, media ABI or runtime lookup must exercise all
+    # desktop packages, including a normal pull request before release.
+    return any(path.startswith(("bridges/bloodshot/", "examples/custom-film/", "src/film", "src/bloodshot",
+                                "src/studio_host.", "tests/test_film_", "tests/test_character_film.",
+                                "tests/test_bloodshot.", "scripts/crimson-film-code.", "scripts/package-"))
+               or (path.startswith("scripts/") and "bloodshot" in path)
+               or path in {"scripts/build-port-ffmpeg.sh", "scripts/build-macos-app.sh"}
+               for path in paths)
+
+
 def api(path):
     return json.loads(subprocess.check_output(
         ["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/{path}"], timeout=10))
@@ -75,13 +86,16 @@ def main(root=ROOT):
     event = os.environ["GITHUB_EVENT_NAME"]
     tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip()
     scope = "all"
+    film = False
     try:
         if event == "pull_request":
             # GitHub checks out the merge commit. Compare with its first parent,
             # including both sides of renames, without the changed-files API limit.
             paths = subprocess.check_output(
                 ["git", "diff", "--no-renames", "--name-only", "-z", "HEAD^1", "HEAD"])
-            scope = affected([os.fsdecode(p) for p in paths.split(b"\0") if p])
+            files = [os.fsdecode(p) for p in paths.split(b"\0") if p]
+            film = film_inputs(files)
+            scope = affected(files)
         elif event == "push" and os.environ["GITHUB_REF"] == "refs/heads/main":
             run = verified_run(os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_SHA"], tree)
             if run:
@@ -93,6 +107,8 @@ def main(root=ROOT):
     with Path(os.environ["GITHUB_OUTPUT"]).open("a") as out:
         print(f"scope={scope}", file=out)
         print(f"tree={tree}", file=out)
+        if film:
+            print("film=true", file=out)
 
 
 if __name__ == "__main__":

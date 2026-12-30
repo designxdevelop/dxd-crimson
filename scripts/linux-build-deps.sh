@@ -6,7 +6,8 @@ dnf -y -q install dnf-plugins-core epel-release
 dnf config-manager --set-enabled crb
 dnf -y -q install --allowerasing clang lld glibc-devel git curl unzip xz which findutils procps-ng python3 patchelf \
   wayland-devel freetype-devel harfbuzz-devel fontconfig-devel libxkbcommon-devel libxcb-devel dbus-devel \
-  pipewire-devel gcc-c++ cmake make nasm libva-devel pkgconf-pkg-config diffutils perl-core nodejs
+  pipewire-devel gcc-c++ cmake make nasm libva-devel pkgconf-pkg-config diffutils perl-core nodejs \
+  mesa-libGLU-devel fribidi-devel cairo-devel libexif-devel libicu-devel libpng-devel zlib-devel glslc
 
 # Storyboard imports and continuity tests run the bundled Baku scene validator.
 node --version

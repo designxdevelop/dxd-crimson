@@ -8,10 +8,10 @@ ARCHIVE="$(realpath "$1")"; OUT="${2:-out}"; mkdir -p "$OUT"; OUT="$(realpath "$
 trap 'chmod -R a+rX "$OUT"' EXIT
 
 # What install.sh tells people to get, plus a driver that draws without a graphics card.
-if command -v pacman; then pacman -Syu --noconfirm --needed libva zstd unzip curl python chromium wayland libxkbcommon libxcb harfbuzz fontconfig freetype2 vulkan-icd-loader vulkan-swrast ttf-dejavu >/dev/null
+if command -v pacman; then pacman -Syu --noconfirm --needed libva zstd unzip curl python chromium wayland libxkbcommon libxcb harfbuzz fontconfig freetype2 vulkan-icd-loader vulkan-swrast ttf-dejavu glu fribidi libexif cairo >/dev/null
 elif command -v apt-get; then
   apt-get update -qq; export DEBIAN_FRONTEND=noninteractive
-  apt-get install -y -qq libdrm2 zstd unzip xz-utils curl python3 libwayland-client0 libxkbcommon0 libxcb1 libxcb-randr0 libharfbuzz0b libfontconfig1 libfreetype6 libvulkan1 mesa-vulkan-drivers fonts-dejavu-core >/dev/null
+  apt-get install -y -qq libdrm2 zstd unzip xz-utils curl python3 libwayland-client0 libxkbcommon0 libxcb1 libxcb-randr0 libharfbuzz0b libfontconfig1 libfreetype6 libvulkan1 mesa-vulkan-drivers fonts-dejavu-core libglu1-mesa libfribidi0 libexif12 libcairo2 >/dev/null
   # Ubuntu's own chromium is a snap, which needs a running system.
   if grep -qi ubuntu /etc/os-release; then
     sound=libasound2
@@ -19,9 +19,9 @@ elif command -v apt-get; then
     apt-get install -y -qq libgtk-3-0 libnss3 libgbm1 libxss1 libsm6 libgl1 libxi6 "$sound" >/dev/null
   else apt-get install -y -qq chromium >/dev/null; fi
 elif command -v dnf; then
-  dnf -y -q install --allowerasing libva unzip zstd xz curl python3 chromium libwayland-client libxkbcommon libxcb harfbuzz fontconfig freetype vulkan-loader mesa-vulkan-drivers dejavu-sans-fonts >/dev/null
+  dnf -y -q install --allowerasing libva unzip zstd xz curl python3 chromium libwayland-client libxkbcommon libxcb harfbuzz fontconfig freetype vulkan-loader mesa-vulkan-drivers dejavu-sans-fonts mesa-libGLU fribidi libexif cairo >/dev/null
 elif command -v zypper; then
-  zypper -q -n install curl python3 chromium libwayland-client0 libxkbcommon0 libxcb1 libxcb-randr0 libharfbuzz0 fontconfig libfreetype6 libvulkan1 libvulkan_lvp dejavu-fonts libva2 libva-drm2 libxcb-shm0 libxcb-xfixes0 libxcb-shape0 unzip zstd xz gawk findutils >/dev/null
+  zypper -q -n install curl python3 chromium libwayland-client0 libxkbcommon0 libxcb1 libxcb-randr0 libharfbuzz0 fontconfig libfreetype6 libvulkan1 libvulkan_lvp dejavu-fonts libva2 libva-drm2 libxcb-shm0 libxcb-xfixes0 libxcb-shape0 unzip zstd xz gawk findutils libGLU1 libfribidi0 libexif12 libcairo2 >/dev/null
 fi
 
 export HOME="${HOME:-/root}" PATH="$HOME/.local/bin:$PATH"
@@ -29,6 +29,13 @@ CRIMSON_ARCHIVE="$ARCHIVE" sh "$HERE/scripts/install.sh"
 cd /
 crimson --version
 test -s "$HOME/.agents/skills/crimson/SKILL.md" || { echo "The installed skill is missing"; exit 1; }
+share="$HOME/.local/share/Crimson/share"
+test -s "$share/scripts/crimson-film-code.py"
+test -s "$share/scripts/linux-bloodshot-compat.h"
+test -s "$share/scripts/linux-bloodshot-half.wgsl"
+test -s "$share/examples/custom-film/scene.blood"
+film="$share/bridges/bloodshot/crimson_studio"
+env -i "$film" --params --json | python3 -c 'import json, sys; assert any(p["name"] == "film" for p in json.load(sys.stdin)["params"])'
 export PATH="$HOME/.local/share/Crimson/share/bridges/ffmpeg:$PATH"
 ffmpeg -version
 crimson doctor

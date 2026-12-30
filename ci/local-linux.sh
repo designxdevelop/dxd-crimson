@@ -29,9 +29,10 @@ podman run --rm -v "$work:/build" -v "$media:/media-cache" -w /build \
   else
     scripts/build-port-ffmpeg.sh
     python3 scripts/build-speech.py
-    tar cf /media-cache/new.tar bridges/ffmpeg/{ffmpeg,ffprobe,COPYING.txt} bridges/speech/whisper-* bin/jfk.wav dist/Crimson-FFmpeg-sources.tar.gz
+    tar cf /media-cache/new.tar bridges/ffmpeg/{ffmpeg,ffprobe,COPYING.txt} bridges/speech/whisper-* bin/jfk.wav dist/Crimson-FFmpeg-sources.tar.gz dist/film-sdk
     mv /media-cache/{new,tools}.tar
   fi
+  scripts/build-linux-bloodshot.sh
   scripts/package-linux.sh
   # Keep concurrent 4K encoders from exhausting the workstation memory.
   CRIMSON_SERIAL_FILMS=1 PYTHONUNBUFFERED=1 ci/linux-fixtures.sh

@@ -1,0 +1,121 @@
+namespace dxd_crimson
+
+/// The headless Bloodshot hosts start FFmpeg by name. Supply the folder of
+/// Crimson's selected encoder to this child only, retaining the driver's env.
+/// Windows spells Path case-insensitively and uses semicolons between entries.
+priv fn studio_path(folder: str, inherited: str, windows: bool) -> str fails { CrimsonError } {
+    let separator = if windows { ";" } else { ":" }
+    if folder.is_empty() || folder.contains(separator) {
+        fail crimson_err("bad_ffmpeg_path", "Choose an FFmpeg folder without ‘$separator’ to render this shot.")
+    }
+    let path = if windows { folder.replace("/", "\\") } else { folder.clone() }
+    if inherited.is_empty() { path } else { "$path$separator$inherited" }
+}
+
+priv fn studio_launch(bin: str, args: [str], ffmpeg: str) -> std.sys.Output
+    needs { std.sys.Env, std.sys.Process } fails { CrimsonError } {
+    let cmd = command_of(bin, args, "", 3600)
+    if !(std.os.target() is .MacOs) {
+        let windows = std.os.target() is .Windows
+        let folder = std.path.parent(ffmpeg) ?? ""
+        let env: Vec<str> = []
+        let inherited = ""
+        for (name, value) in std.sys.Env.vars() {
+            if name == "PATH" || (windows && std.text.lower(name) == "path") { inherited = value.clone() }
+            else { env.push("$name=$value") }
+        }
+        let path = studio_path(folder, inherited, windows)?
+        env.push("PATH=$path")
+        cmd.env = .Some(env)
+        // Windows can search the working directory ahead of PATH. Keep it
+        // outside the opened project when spawning the nested encoder.
+        if windows && is_full_path(args[1]) { std.sys.in_dir(mut cmd, folder) }
+    }
+    try { std.sys.Process.run_status(cmd)? } catch {
+        e => fail crimson_err("exec_failed", "Could not run the Film renderer '$bin': $e"),
+    }
+}
+
+/// A resolved Film can be 48 KiB. Quoting JSON for CreateProcessW can push a
+/// smaller shot past 32,767 characters. Hand large recipes to the same text
+/// parameter through the host's file interface. All other overrides stay put.
+priv fn stage_film_recipe(mut args: Vec<str>, data: str, params: str) -> bool needs { std.sys.Fs } fails { CrimsonError } {
+    if data.len() <= 8192 {
+        args.append_cloned(["--set", "film=$data"])
+        return false
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("film", data)
+    w.end_object()
+    let contents = w.finish()
+    try { std.sys.Fs.write_atomic(params, std.bytes.of_str(contents))? } catch {
+        e => fail crimson_err("film_parameters", "Could not save the Film settings for the renderer: $e"),
+    }
+    args.append_cloned(["--params-json", params.clone()])
+    true
+}
+
+/// A successful encode alone says nothing about which tracer ran. Keep one
+/// compact, observed result even when there are many frames or sections.
+priv struct StudioTrace {
+    compute: str = "",
+    wgpu: bool = false,
+    fallback: bool = false,
+}
+
+priv fn observe_studio_trace(mut trace: StudioTrace, stderr: str) {
+    for line in stderr.lines() {
+        if line.starts_with("trace: falling back to CPU") || line.starts_with("trace: CPU (") { trace.fallback = true }
+        if line.starts_with("trace: wgpu ") { trace.wgpu = true }
+        if line.starts_with("compute: ") && line.len() < 256 { trace.compute = line[9..line.len()].trim() }
+    }
+}
+
+priv fn studio_trace_summary(trace: StudioTrace) -> str {
+    let note = ""
+    if trace.wgpu {
+        note.push(" · wgpu")
+        if !trace.compute.is_empty() { note.push(" (${trace.compute})") }
+    }
+    if trace.fallback { note.push(" · CPU fallback") }
+    note
+}
+
+test "Film hosts keep the bundled encoder first without adding the current folder to PATH" {
+    assert studio_path("C:/Studio App/ffmpeg", "C:\\Windows", true)? == "C:\\Studio App\\ffmpeg;C:\\Windows"
+    assert studio_path("/opt/Crimson/ffmpeg", "/usr/local/bin:/usr/bin", false)? == "/opt/Crimson/ffmpeg:/usr/local/bin:/usr/bin"
+    assert studio_path("/opt/Crimson/ffmpeg", "", false)? == "/opt/Crimson/ffmpeg"
+    assert (try studio_path("/opt/foo:bar", "", false)).is_err()
+    assert (try studio_path("C:/foo;bar", "", true)).is_err()
+}
+
+test "Film tracer notes distinguish actual dispatch from selection, fallback and encoding" {
+    let trace = StudioTrace {}
+    observe_studio_trace(mut trace, "compute: Vulkan adapter\nencoded 24 frames")
+    assert studio_trace_summary(trace).is_empty()
+    observe_studio_trace(mut trace, "trace: wgpu 640x360, 2 spp\ntrace: wgpu 640x360, 2 spp")
+    assert studio_trace_summary(trace) == " · wgpu (Vulkan adapter)"
+    observe_studio_trace(mut trace, "trace: falling back to CPU (unavailable)")
+    assert studio_trace_summary(trace) == " · wgpu (Vulkan adapter) · CPU fallback"
+    let cpu = StudioTrace {}
+    observe_studio_trace(mut cpu, "trace: CPU (software adapter)")
+    assert studio_trace_summary(cpu) == " · CPU fallback"
+}
+
+test "Film parameter files preserve the complete recipe through JSON quoting" {
+    provide { std.sys.Host } {
+        let path = "${temp_dir()}/crimson film-${std.sys.Process.pid()}-${now_ms()}.json"
+        defer remove_if_exists(path)
+        let args: Vec<str> = []
+        assert !stage_film_recipe(mut args, "{}", path)?
+        assert args == ["--set", "film={}"] && !std.sys.Fs.exists(path)?
+        let data = ""
+        while data.len() < 40000 { data.push("{\"name\":\"lights in the rain\"}") }
+        args = []
+        assert stage_film_recipe(mut args, data, path)?
+        assert args == ["--params-json", path.clone()]
+        let file = std.json.Value.parse(std.sys.Fs.read_text(path)?)?
+        assert json_text(file, "film") == data
+    }
+}

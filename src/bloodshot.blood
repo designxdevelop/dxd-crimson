@@ -227,20 +227,23 @@ pub fn check_bloodshot(s: Shot) fails { CrimsonError } {
     }
 }
 
+priv const NO_FILM_RENDERER: str = "This copy of Crimson is missing the Film renderer. Run crimson doctor to check the installation."
+
 pub fn bloodshot_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let chosen = std.sys.Env.var("CRIMSON_BLOODSHOT_BIN") ?? ""
+    let chosen = slashes(std.sys.Env.var("CRIMSON_BLOODSHOT_BIN") ?? "")
     if !chosen.is_empty() { return if is_full_path(chosen) { find_binary([chosen]) } else { .None } }
     // Ignore the working directory, which could be inside a project we just opened.
-    let root = std.sys.Env.var("CRIMSON_ROOT") ?? ""
+    let root = slashes(std.sys.Env.var("CRIMSON_ROOT") ?? "")
     if !is_full_path(root) {
         if app_bundle() is .Some(app) { root = app_files(app) }
         else {
-            root = std.path.parent(std.sys.Process.self_path() ?? "") ?? ""
+            root = std.path.parent(slashes(std.sys.Process.self_path() ?? "")) ?? ""
             if (std.path.file_name(root) ?? "") == "bin" { root = std.path.parent(root) ?? "" }
         }
     }
     if !is_full_path(root) { return .None }
-    find_binary([std.path.join(root, "bridges/bloodshot/crimson_studio")])
+    let film = if std.os.target() is .Windows { "crimson_studio.exe" } else { "crimson_studio" }
+    find_binary([std.path.join(root, "bridges/bloodshot/$film")])
 }
 
 priv fn unit_percent(value: u64) -> str { "${value / 100}.${pad2(value % 100)}" }
@@ -332,16 +335,19 @@ priv fn studio_span(cfg: BloodshotSettings, frames: u64, w: u64, h: u64, spp: u6
     std.num.clamp<u64>(100_000_000u64 / (w * h * spp), (frames + 127) / 128, frames)
 }
 
-priv fn expose_studio(bin: str, args: Vec<str>, say: |str| -> ()) -> u64
-    needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CrimsonError } {
+priv fn expose_studio(bin: str, args: Vec<str>, ffmpeg: str, mut trace: StudioTrace, say: |str| -> ()) -> u64
+    needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CrimsonError } {
     let retries = 0u64
     loop {
         // A failed encoder can leave a partial MP4 at its output path.
         if retries > 0 { remove_if_exists(args[1]) }
-        let result = run_cmd(bin, args, "", 3600)?
-        if exit_code_of(result.status) == 0 { return retries }
+        let result = studio_launch(bin, args, ffmpeg)?
+        if exit_code_of(result.status) == 0 {
+            if !(std.os.target() is .MacOs) { observe_studio_trace(mut trace, result.stderr) }
+            return retries
+        }
         let message = "${result.stderr.trim()} ${result.stdout.trim()}"
-        if !message.contains("Impacting Interactivity") {
+        if !(std.os.target() is .MacOs) || !message.contains("Impacting Interactivity") {
             fail crimson_err("bloodshot_failed", "Bloodshot could not render this shot. $message")
         }
         if retries >= 2 {
@@ -373,7 +379,8 @@ priv fn studio_recipe(bin: str, args: Vec<str>, take: StudioTake) -> str needs {
     // sampling, glossy filtering or denoising must never mix into a partial take.
     // Preserve existing checkpoint keys when no overrides were supplied.
     for name in ["SPP", "BOUNCES", "ADAPTIVE_ERROR", "FILTER_GLOSSY", "NO_QUARTET",
-        "DENOISE", "DENOISE_AUX", "DENOISE_F32", "DENOISE_QUALITY", "OIDN_LIB"] {
+        "DENOISE", "DENOISE_AUX", "DENOISE_F32", "DENOISE_QUALITY", "OIDN_LIB",
+        "TRACE", "WGPU_BACKEND", "LIGHT_TREE"] {
         if std.sys.Env.var("BLOODSHOT_$name") is .Some(value) { recipe.push("$name=$value") }
     }
     let hash = std.crypto.Sha256.new()
@@ -448,11 +455,14 @@ priv fn studio_step(start: u64, frames: u64, resumed: u64, spent: u64) -> str {
     let frame = "Frame ${start + 1} of $frames"
     let left = if start > resumed && start < frames { (spent / (start - resumed)) * (frames - start) } else { 0u64 }
     let estimate = if left >= 1000 { ", ${about(left)} left" } else { "" }
-    "$frame$estimate · Bloodshot · Metal"
+    // In auto mode the host may choose CPU for this scene. Wait for its report.
+    let device = if std.os.target() is .MacOs { " · Metal" } else { "" }
+    "$frame$estimate · Bloodshot$device"
 }
 
-test "Metal estimates only time spent rendering actual sections" {
-    assert studio_step(0, 96, 0, 0) == "Frame 1 of 96 · Bloodshot · Metal"
+test "Bloodshot estimates only time spent rendering actual sections" {
+    let device = if std.os.target() is .MacOs { " · Metal" } else { "" }
+    assert studio_step(0, 96, 0, 0) == "Frame 1 of 96 · Bloodshot$device"
     assert !studio_step(8, 12, 8, 0).contains("left")
     let line = studio_step(9, 12, 8, 20_000)
     assert line.contains("60 seconds left") && frames_said(line) == .Some(0.75)
@@ -466,13 +476,15 @@ priv fn studio_frames(bin: str, args: Vec<str>, take: StudioTake, cache: str, sa
     errdefer remove_if_exists(path)
     let retries = 0u64
     let log = ""
+    let trace = StudioTrace {}
+    let ffmpeg = if span < frames || !(std.os.target() is .MacOs) { need_ffmpeg()? } else { "" }
     if span >= frames {
         say(studio_step(0, frames, 0, 0))
-        retries = expose_studio(bin, args, |t| say(t))?
+        retries = expose_studio(bin, args, ffmpeg, mut trace, |t| say(t))?
     } else {
         // Section names are generated here. Paths and user text never enter
         // FFmpeg's concat language. Copy the H.264 packets without re-encoding.
-        let probe = ffprobe_beside(need_ffmpeg()?)
+        let probe = ffprobe_beside(ffmpeg)
         let count = (frames + span - 1) / span
         let limit = 134_217_728u64 / count
         // A worker can outlive the editor. Even after a hard stop its private
@@ -510,7 +522,7 @@ priv fn studio_frames(bin: str, args: Vec<str>, take: StudioTake, cache: str, sa
                 }
                 say(studio_step(start, frames, resumed, spent))
                 let began = now_ms()
-                retries += try { expose_studio(bin, section, |t| say(t))? } catch {
+                retries += try { expose_studio(bin, section, ffmpeg, mut trace, |t| say(t))? } catch {
                     e => {
                         if !cache.is_empty() && start > 0 {
                             fail crimson_err(e.code, "${e.message} Retry the same shot to resume any verified sections.")
@@ -551,13 +563,14 @@ priv fn studio_frames(bin: str, args: Vec<str>, take: StudioTake, cache: str, sa
         if skipped > 0 { log.push(" · $skipped sections outside recovery cache") }
     }
     if retries > 0 { log.push(" · $retries Metal retries") }
+    log.push(studio_trace_summary(trace))
     log
 }
 
 pub fn bloodshot_render_shot(repo_root: str, p: Project, s: Shot, preview: bool, base: str, say: |str| -> (), picture: |str, u64, u64| -> ()) -> str
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
     let .Some(bin) = bloodshot_bin() else {
-        fail crimson_err("missing_bloodshot", "This copy of Crimson lacks the Bloodshot renderer. Choose Baku under Renderer, or build it with scripts/build-bloodshot.sh.")
+        fail crimson_err("missing_bloodshot", NO_FILM_RENDERER)
     }
     let (w, h, fps, samples) = directed_size(p, s, preview)
     let sized = p.clone()
@@ -603,10 +616,13 @@ pub fn bloodshot_render_shot(repo_root: str, p: Project, s: Shot, preview: bool,
     defer remove_if_exists(plain)
     let video = if overlay { plain.clone() } else { out.clone() }
     let args = bloodshot_args(p, s, preview, video)
+    let params = "$base.film.json"
+    let staged = false
+    defer { if staged { remove_if_exists(params) } }
     if is_film_scene(s) && s.bloodshot is .Some(settings) && settings.film is .Some(f) {
         check_film_project(p)?
         let data = film_recipe(p, f)?
-        args.append_cloned(["--set", "film=$data"])
+        staged = stage_film_recipe(mut args, data, params)?
         say("Film · ${f.set} · ${f.actors.len()} actors · ${f.effects.len()} effects")
     } else if scene != "product" || !label.is_empty() { args.append_cloned(["--set", "scene=$scene", "--set", "artwork=${real_path(art)}"]) }
     let review = if s.bloodshot is .Some(cfg) && cfg.design is .Some(design) {

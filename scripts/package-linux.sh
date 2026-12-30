@@ -8,7 +8,8 @@ WGPU="${WGPU_LIB:-/usr/local/lib/libwgpu_native.so}"
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 APP="$STAGE/Crimson"
-for file in bridges/ffmpeg/{ffmpeg,ffprobe,COPYING.txt} bridges/speech/{whisper-cli,whisper-LICENSE.txt}; do
+for file in bridges/ffmpeg/{ffmpeg,ffprobe,COPYING.txt} bridges/speech/{whisper-cli,whisper-LICENSE.txt} \
+  bridges/bloodshot/{crimson_studio,NOTICE.txt,lib/COPYING.LGPLv2.1}; do
   test -s "$file" || { echo "Build $file before packaging." >&2; exit 1; }
 done
 mkdir -p "$APP/bin" "$APP/lib" "$APP/share" dist
@@ -22,6 +23,21 @@ cp LICENSE "$APP/share/LICENSE.txt"
 cp THIRD-PARTY-NOTICES.txt "$APP/share/"
 mapfile -t SHARE_INPUTS < <(python3 ci/package_inputs.py --linux-share)
 cp -R "${SHARE_INPUTS[@]}" "$APP/share/"
+install -Dm644 scripts/crimson-film-code.py "$APP/share/scripts/crimson-film-code.py"
+install -Dm644 scripts/linux-bloodshot-compat.h "$APP/share/scripts/linux-bloodshot-compat.h"
+install -Dm644 scripts/linux-bloodshot-half.wgsl "$APP/share/scripts/linux-bloodshot-half.wgsl"
+install -Dm644 examples/custom-film/scene.blood "$APP/share/examples/custom-film/scene.blood"
+
+# Use Crimson's own wgpu and the renderer's private FFmpeg ABI. Do not
+# accept an accidental link against the build machine's media libraries.
+film="$APP/share/bridges/bloodshot"
+patchelf --set-rpath '$ORIGIN/lib:$ORIGIN/../../../lib' "$film/crimson_studio"
+env -i ldd "$film/crimson_studio" > "$STAGE/film-linked"
+for lib in "$film"/lib/*.so.* "$APP/lib/libwgpu_native.so"; do
+  resolved="$(awk -v lib="${lib##*/}" '$1 == lib {sub(/^.*=> /,""); sub(/ \(0x[0-9a-f]+\)$/, ""); print}' "$STAGE/film-linked")"
+  [[ "$lib" -ef "$resolved" ]] || { echo "Missing or mislinked $lib ($resolved)" >&2; exit 1; }
+done
+env -i "$film/crimson_studio" --params --json | python3 -m json.tool >/dev/null
 
 # A minimal desktop can run the editor and still lack the X11 capture or VA-API
 # libraries. Prefer the system's driver stack and use these copies as a fallback.
