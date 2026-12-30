@@ -18,6 +18,9 @@ on:
       linux_bundle:
         description: Staged Linux bundle digest (set by ci/release.py only)
         type: string
+      windows_bundle:
+        description: Trusted Windows package digest (set by ci/release.py only)
+        type: string
       release_candidate:
         description: Run all platforms and distributions. Main signs Windows. Publish a verified Mac build independently.
         type: boolean
@@ -50,7 +53,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with: { persist-credentials: false, fetch-depth: 2 }
-      - run: python3 ci/test_plan.py && python3 ci/test_release.py
+      - run: python3 ci/test_plan.py && python3 ci/test_release.py && python3 ci/test_windows_worker.py
       - id: plan
         run: python3 ci/plan.py
         env:
@@ -455,7 +458,9 @@ jobs:
         with: { name: "test-recorder-Linux", path: out/*.mp4 }
 
   recorder-windows:
-    if: inputs.release_candidate || inputs.sign || github.ref_type == 'tag'
+    if: >-
+      !cancelled() && needs.windows-installer.result == 'success' &&
+      (inputs.release_candidate || inputs.sign || github.ref_type == 'tag')
     needs: windows-installer
     runs-on: blacksmith-4vcpu-windows-2025
     timeout-minutes: 10
@@ -492,14 +497,68 @@ jobs:
         if: always()
         with: { name: test-recorder-Wayland, path: "out/*.[lm][op][g4]" }
 
+  # Only a deliberate release dispatch from main may import an unsigned Windows build.
+  # A missing or unverifiable upload falls back to the full hosted build.
+  windows-transfer:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.release_candidate && inputs.windows_bundle != ''
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    permissions: { contents: write }
+    timeout-minutes: 6
+    outputs:
+      ready: ${{ steps.store.outcome == 'success' }}
+    steps:
+      - id: source
+        continue-on-error: true
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { persist-credentials: false }
+      - id: fetch
+        if: steps.source.outcome == 'success'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ inputs.windows_bundle }}
+          CRIMSON_PUBLIC_KEY: ${{ vars.CRIMSON_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          tag="stage-windows-$GITHUB_SHA-${DIGEST:0:12}"
+          gh release view "$tag" -R "$GITHUB_REPOSITORY" --json isDraft,targetCommitish \
+            | jq -e --arg sha "$GITHUB_SHA" '.isDraft and .targetCommitish == $sha'
+          gh release download "$tag" -R "$GITHUB_REPOSITORY" -p Crimson-Windows-x86_64.zip
+          python3 ci/windows_bundle.py
+      - id: store
+        if: steps.fetch.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with: { name: staged-windows, path: Crimson-Windows-x86_64.zip, retention-days: 1, if-no-files-found: error }
+
   windows:
-    needs: plan
-    if: needs.plan.outputs.film == 'true' || inputs.release_candidate || inputs.sign || github.ref_type == 'tag'
+    needs: [plan, windows-transfer]
+    if: >-
+      !cancelled() && needs.plan.result == 'success' &&
+      (needs.plan.outputs.film == 'true' || inputs.release_candidate || inputs.sign || github.ref_type == 'tag')
     runs-on: blacksmith-4vcpu-windows-2025
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with: { persist-credentials: false }
+      - id: download
+        if: needs.windows-transfer.outputs.ready == 'true'
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with: { name: staged-windows, path: incoming }
+      - id: imported
+        if: steps.download.outcome == 'success'
+        continue-on-error: true
+        env:
+          DIGEST: ${{ inputs.windows_bundle }}
+        run: |
+          $path = 'incoming/Crimson-Windows-x86_64.zip'
+          if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $env:DIGEST) { throw 'Transfer digest mismatch.' }
+          New-Item -Type Directory -Path dist -Force | Out-Null
+          Move-Item -LiteralPath $path -Destination dist
+      # The updater fixture builds a separate program with a temporary key. It and
+      # the interactive window test must stay on a disposable Windows desktop.
       - name: Blood
         run: |
           $version = (Select-String -Path package.blood -Pattern 'toolchain: "(.*)"').Matches[0].Groups[1].Value
@@ -525,11 +584,20 @@ jobs:
         shell: bash
         env: { KEY: "${{ vars.CRIMSON_PUBLIC_KEY }}" }
       - run: blood pkg fetch
-      - run: blood check
-      - run: mkdir bin, out; blood build --release dxd_crimson.main -o bin/crimson.exe; bin/crimson.exe --version
-      - run: bin/crimson.exe app --headless-render out/home.png
+      - run: |
+          mkdir out
+          blood check
+          if ($LASTEXITCODE) { throw 'Blood check failed.' }
+      - name: Compile Crimson on the hosted worker
+        if: steps.imported.outcome != 'success'
+        run: |
+          mkdir bin
+          blood build --release dxd_crimson.main -o bin/crimson.exe
+          if ($LASTEXITCODE) { throw 'Crimson failed to build.' }
+          bin/crimson.exe --version
       - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         id: codecs
+        if: steps.imported.outcome != 'success'
         with:
           key: "media-windows-x64-${{ hashFiles('scripts/build-port-ffmpeg.sh', 'scripts/build-speech.py') }}"
           path: |
@@ -539,7 +607,7 @@ jobs:
             bridges/speech/whisper-*
             bin/jfk.wav
       - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2
-        if: steps.codecs.outputs.cache-hit != 'true'
+        if: steps.imported.outcome != 'success' && steps.codecs.outputs.cache-hit != 'true'
         with:
           msystem: UCRT64
           update: true
@@ -548,12 +616,12 @@ jobs:
             mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-pkgconf
       - run: scripts/build-port-ffmpeg.sh
-        if: steps.codecs.outputs.cache-hit != 'true'
+        if: steps.imported.outcome != 'success' && steps.codecs.outputs.cache-hit != 'true'
         shell: msys2 {0}
       - run: python scripts/build-speech.py
-        if: steps.codecs.outputs.cache-hit != 'true'
+        if: steps.imported.outcome != 'success' && steps.codecs.outputs.cache-hit != 'true'
       - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        if: steps.codecs.outputs.cache-hit != 'true'
+        if: steps.imported.outcome != 'success' && steps.codecs.outputs.cache-hit != 'true'
         with:
           key: ${{ steps.codecs.outputs.cache-primary-key }}
           path: |
@@ -562,39 +630,26 @@ jobs:
             bridges/ffmpeg/COPYING.txt
             bridges/speech/whisper-*
             bin/jfk.wav
-      - run: '"$pwd\bridges\ffmpeg" | Out-File -Append $env:GITHUB_PATH'
-      - name: Build Windows Film host and verify the CLI and MCP
-        env: { CRIMSON_BIN: bin/crimson.exe }
+      - name: Build the Windows Film renderer on the hosted worker
+        if: steps.imported.outcome != 'success'
+        run: ./scripts/build-windows-bloodshot.ps1
+      - name: Run the headless checks whenever a hosted program was built
+        if: ${{ !cancelled() && steps.imported.outcome != 'success' && hashFiles('bin/crimson.exe') != '' }}
+        run: python -X utf8 ci/windows_checks.py
+      - run: ./scripts/package-windows.ps1
+        if: steps.imported.outcome != 'success'
+      - name: Check dialogs and the editor on a disposable desktop
         run: |
-          ./scripts/build-windows-bloodshot.ps1
-          foreach ($test in 'film_host', 'character_film', 'film_code', 'mcp_direction', 'directed_bloodshot') {
-            python -X utf8 "tests/test_$test.py"
-            if ($LASTEXITCODE) { throw "Film test failed ($test)" }
-          }
-      - run: python -X utf8 ci/editor.py bin/crimson.exe out
-      - run: tests/test_window.ps1 bin/crimson.exe out
-      - run: python tests/test_color.py && python tests/test_studio.py && python tests/test_over.py && python tests/test_motion_pixels.py
-        env: { CRIMSON_BIN: bin/crimson.exe }
-      - run: blood test
+          Expand-Archive dist/Crimson-Windows-x86_64.zip "$env:RUNNER_TEMP\Window test"
+          ./tests/test_window.ps1 "$env:RUNNER_TEMP\Window test\Crimson\bin\crimson.exe" out
       - run: python tests/test_update.py
-      - run: python tests/test_words_port.py
-      - run: python -X utf8 tests/test_captions.py
-        env: { CRIMSON_BIN: bin/crimson.exe }
-      - run: python -X utf8 tests/test_providers.py && python -X utf8 tests/test_transcribe.py
-        if: ${{ !cancelled() && hashFiles('bin/crimson.exe') != '' }}
-        env: { CRIMSON_BIN: bin/crimson.exe }
-      - run: python -X utf8 tests/test_zen_video.py
-        if: ${{ !cancelled() && hashFiles('bin/crimson.exe') != '' }}
-      - run: python -X utf8 tests/test_films.py
-        if: ${{ !cancelled() && hashFiles('bin/crimson.exe') != '' }}
-      - run: scripts/package-windows.ps1
       - name: Check the Windows package without compiler or SDK paths
         run: |
           Expand-Archive dist/Crimson-Windows-x86_64.zip "$env:RUNNER_TEMP\Film test"
           $env:CRIMSON_BIN = "$env:RUNNER_TEMP\Film test\Crimson\bin\crimson.exe"
           python -X utf8 tests/test_film_gpu.py
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with: { name: windows-unsigned, path: dist/*.zip, if-no-files-found: error }
+        with: { name: windows-unsigned, path: dist/Crimson-Windows-x86_64.zip, if-no-files-found: error }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with: { name: test-window, path: out }
@@ -602,7 +657,9 @@ jobs:
   # The installer, and the certificate of Design X Develop on it and on every program that is ours. By itself, so that
   # nothing a build downloads can sign. Python and the C runtime come signed by their makers.
   windows-installer:
-    if: inputs.release_candidate || inputs.sign || github.ref_type == 'tag'
+    if: >-
+      !cancelled() && needs.windows.result == 'success' &&
+      (inputs.release_candidate || inputs.sign || github.ref_type == 'tag')
     needs: windows
     runs-on: blacksmith-2vcpu-windows-2025
     timeout-minutes: 15
@@ -676,7 +733,9 @@ jobs:
         with: { name: Crimson-Windows-x86_64, path: dist/*.zip, if-no-files-found: error }
 
   windows-app:
-    if: inputs.release_candidate || inputs.sign || github.ref_type == 'tag'
+    if: >-
+      !cancelled() && needs.windows-installer.result == 'success' &&
+      (inputs.release_candidate || inputs.sign || github.ref_type == 'tag')
     needs: windows-installer
     runs-on: blacksmith-4vcpu-windows-2025
     timeout-minutes: 40

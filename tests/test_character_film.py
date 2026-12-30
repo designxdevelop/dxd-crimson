@@ -2,6 +2,7 @@
 from copy import deepcopy
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 
@@ -52,7 +53,9 @@ def verify(home, render):
     assert json.loads(cli(env, "film", "reel")) == demo
     if render:
         studio_tools(env)
-        cli(env, "render", "reel", "--budget", "0")
+        # A cold Vulkan pipeline can take longer than the ordinary 120-second CLI timeout.
+        subprocess.run([BINARY, "render", "reel", "--budget", "0", "--workspace", env["CRIMSON_HOME"]],
+                       cwd=env["HOME"], env=env, check=True, timeout=900)
         clips = json.loads(path.read_text())["shots"]
         assert len(clips) == 3
         for shot, n in zip(clips, [58, 43, 58]):

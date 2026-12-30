@@ -8,6 +8,10 @@ Keep Mac, Windows and Linux at feature parity. A new editor capability needs the
 
 For Film changes, test the packaged renderer on all three systems with `python3 tests/test_film_gpu.py --hardware` and run the [desktop checks](docs/platform-parity.md#local-film-rendering). A software Vulkan run covers the pipeline but cannot confirm hardware acceleration.
 
+## Trusted Windows release worker
+
+Use an interactive terminal for the [release launcher](docs/windows-worker.md) when the release Mac has a local `crimson.windowsWorker` setting. Run its printed command on the matching trusted Windows machine and return the SHA-256 from that session after the transfer completes. Use `offline` when the worker is unavailable and `failed` when a build or test failed. Only the hosted signing workflow produces the Windows downloads. Never run a public pull request on a personal worker.
+
 ## Ship macOS first
 
 When a release is authorized, publish the Mac build as soon as its own checks, Developer ID signing, Apple notarization and final ZIP verification pass. **Never wait for Windows, Linux or their CI jobs to ship a ready Mac build.** Publish the Mac download, matching sources and checksums, then verify the public download, CDN and in-app update.
