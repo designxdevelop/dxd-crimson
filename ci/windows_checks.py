@@ -41,7 +41,8 @@ def check_gpu(binary):
     for backend in ("vulkan", "d3d12"):
         env = dict(os.environ, CRIMSON_BIN=str(binary.resolve()), BLOODSHOT_WGPU_BACKEND=backend)
         env["PATH"] = str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32")
-        for key in ("BLOOD_CC", "BLOOD_BIN", "BLOOD_STD_STORE", "BLOOD_CACHE_DIR", "LIB", "INCLUDE", "VULKAN_SDK"):
+        for key in ("BLOOD_CC", "BLOOD_BIN", "BLOOD_STD_STORE", "BLOOD_CACHE_DIR", "BLOOD_PKG_CACHE",
+                    "LIB", "INCLUDE", "VULKAN_SDK"):
             env.pop(key, None)
         print("Testing the packaged app on", backend, flush=True)
         for mode in ("--hardware", "--dci"):

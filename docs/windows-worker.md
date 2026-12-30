@@ -29,7 +29,8 @@ Copy-Item ci/start-windows-worker.ps1 $cache
 New-Item -ItemType Directory "$cache\downloads"
 ```
 
-- Set up `Enter-CrimsonBuild.ps1` inside that folder. It should set `$env:CRIMSON_WINDOWS_INPUTS = $PSScriptRoot` and configure the compiler paths for the current process. For portable MSVC tools set `CRIMSON_VS_ROOT` to the directory containing `VC`. The pinned Blood standard store must support `blood pkg fetch --offline`.
+- Set up `Enter-CrimsonBuild.ps1` inside that folder. It should set `$env:CRIMSON_WINDOWS_INPUTS = $PSScriptRoot` and configure the compiler paths for the current process. For portable MSVC tools set `CRIMSON_VS_ROOT` to the directory containing `VC`. Point `BLOOD_STD_STORE` and `BLOOD_PKG_CACHE` at the pinned standard library and package cache. Verify `blood pkg fetch --offline` from a clean export. Set `CRIMSON_TEST_MODEL` to a local copy of the verified Whisper `ggml-base.bin` for the transcription tests.
+- The return transfer uses `C:\Program Files\Tailscale\tailscale.exe` even when the compiler has its own `PATH`. For a different installation, set `CRIMSON_TAILSCALE_BIN` to the absolute executable path in the same environment script.
 - Place the pinned Bloodshot source archive (`bloodshot.tar.gz`), DirectX shader compiler (`dxc.zip`), `rcedit-x64.exe` and embedded Python ZIP in `downloads`. Use the filenames, source URLs and hashes in [the release pin](../bridges/bloodshot/release.json), [Film build](../scripts/build-windows-bloodshot.ps1) and [packager](../scripts/package-windows.ps1). The upstream Blood, wgpu and zlib archives can be cached there under their original names. The original hash checks still apply.
 - The inventory covers the FFmpeg SDK, FFmpeg, speech and text dependencies, the audio fixture and their build recipes. When a recipe changes, rebuild the affected dependencies and record a fresh cache in a new directory. Preserve the previous cache until the replacement passes.
 

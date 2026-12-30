@@ -1,6 +1,7 @@
 """Build an unsigned Windows release in a freshly extracted, trusted release export."""
 import argparse
 import base64
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,34 @@ RECIPES = ("scripts/build-port-ffmpeg.sh", "scripts/build-speech.py", "scripts/w
 MEDIA = ("bridges/ffmpeg/ffmpeg.exe", "bridges/ffmpeg/ffprobe.exe", "bridges/ffmpeg/COPYING.txt",
          "bridges/speech/whisper-cli.exe", "bridges/speech/whisper-LICENSE.txt", "bin/jfk.wav")
 TREES = ("native/port/windows", "dist/film-sdk")
+
+
+def cleanup_root(name):
+    # Python must be able to remove Blood cache entries longer than MAX_PATH.
+    if name.startswith("\\\\?\\"):
+        return name
+    if name.startswith("\\\\"):
+        name = "UNC\\" + name[2:]
+    return "\\\\?\\" + name
+
+
+@contextmanager
+def worker_home():
+    # Give native tools ordinary paths. Only the directory manager uses extended paths.
+    base = Path(tempfile.gettempdir()).absolute()
+    root = cleanup_root(str(base)) if os.name == "nt" else str(base)
+    with tempfile.TemporaryDirectory(prefix="cw-", dir=root) as folder:
+        yield base / Path(folder).name
+
+
+def transfer_program():
+    # The compiler shell has its own PATH. Resolve the trusted executable before building.
+    custom = os.environ.get("CRIMSON_TAILSCALE_BIN")
+    default = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Tailscale/tailscale.exe"
+    exe = Path(custom) if custom else default
+    if not exe.is_absolute() or not exe.is_file():
+        raise FileNotFoundError("Set CRIMSON_TAILSCALE_BIN to the full path of tailscale.exe")
+    return exe
 
 
 def dependencies(inputs):
@@ -117,16 +146,21 @@ def main():
     bundle.receipt(sha)  # validate before building
     if data.get("verification_only") and args.return_to:
         parser.error("A local rehearsal cannot be submitted for signing.")
+    if args.return_to:
+        program = transfer_program()
+        # The temporary build home no longer exists when the ZIP is returned.
+        transfer_env = dict(os.environ)
+        for name in ("CRIMSON_RELEASE_KEY", "GH_TOKEN", "GITHUB_TOKEN"):
+            transfer_env.pop(name, None)
     inputs = Path(os.environ["CRIMSON_WINDOWS_INPUTS"]).resolve()
     os.chdir(ROOT)
     # Keep settings, caches, the test workspace and the machine's installed app separate.
-    with tempfile.TemporaryDirectory(prefix="cw-") as folder:
-        home = Path(folder)
+    with worker_home() as home:
         for name in ("APPDATA", "LOCALAPPDATA", "BLOOD_HOME", "BLOOD_CACHE_DIR", "XDG_CACHE_HOME",
                      "XDG_CONFIG_HOME", "CRIMSON_HOME", "TEMP", "TMP", "TMPDIR"):
             (home / name).mkdir()
             os.environ[name] = str(home / name)
-        os.environ.update(HOME=folder, USERPROFILE=folder, CRIMSON_MCP_AUTO_SETUP="0",
+        os.environ.update(HOME=str(home), USERPROFILE=str(home), CRIMSON_MCP_AUTO_SETUP="0",
                           GIT_CONFIG_GLOBAL=str(home / ".gitconfig"), CRIMSON_NO_UPDATE_CHECK="1")
         for name in ("CRIMSON_BIN", "CRIMSON_ROOT", "CRIMSON_BLOODSHOT_BIN", "CRIMSON_BLOODSHOT_SOURCE",
                      "FFMPEG_BIN", "BLOODSHOT_TRACE", "BLOODSHOT_WGPU_BACKEND", "CRIMSON_RELEASE_KEY",
@@ -140,8 +174,8 @@ def main():
     digest = bundle.verify(archive, sha, key, ROOT)
     name = "Crimson-Windows-" + sha[:12] + "-" + digest[:12] + ".zip"
     if args.return_to:
-        subprocess.run(["tailscale", "file", "cp", "--name", name, archive, args.return_to + ":"],
-                       check=True, timeout=600)
+        subprocess.run([program, "file", "cp", "--name", name, archive, args.return_to + ":"],
+                       env=transfer_env, check=True, timeout=600)
         print("Transferred", name, flush=True)
     else:
         print(archive)

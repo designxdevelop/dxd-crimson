@@ -221,7 +221,7 @@ def main():
         return
     sha = fetch_main()
     options = ["-f", "release_candidate=true"]
-    with tempfile.TemporaryDirectory(prefix="crimson-candidate-", dir="/tmp") as folder:
+    with tempfile.TemporaryDirectory(prefix="crimson-candidate-", dir=None if os.name == "nt" else "/tmp") as folder:
         base = Path(folder)
         root = base / "src"
         root.mkdir()

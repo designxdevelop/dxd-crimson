@@ -2,6 +2,7 @@
 from pathlib import Path
 import io
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -215,6 +216,32 @@ class Handoff(unittest.TestCase):
                     "compute: wgpu unknown, type=2", "D3D12 type=1, compiler=dxc"):
             with self.assertRaises(AssertionError):
                 hardware_adapter(bad, "d3d12")
+
+    def test_long_cache_cleanup_with_a_normal_build_home(self):
+        for path, expected in ((r"C:\Temp", r"\\?\C:\Temp"), (r"\\server\tmp", r"\\?\UNC\server\tmp")):
+            self.assertEqual(local_windows.cleanup_root(path), expected)
+            self.assertEqual(local_windows.cleanup_root(expected), expected)
+        with local_windows.worker_home() as home:
+            self.assertFalse(str(home).startswith("\\\\?\\"))
+            root = Path(local_windows.cleanup_root(str(home))) if os.name == "nt" else home
+            deep = root / ("a" * 110) / ("b" * 110) / ("c" * 110) / "file"
+            deep.parent.mkdir(parents=True)
+            deep.write_bytes(b"cached")
+            self.assertTrue(home.samefile(root))
+        self.assertFalse(root.exists())
+
+    def test_transfer_does_not_depend_on_the_build_path(self):
+        program = self.path.parent / "Tailscale/tailscale.exe"
+        program.parent.mkdir()
+        program.touch()
+        with patch.dict(os.environ, {"PATH": "", "ProgramFiles": str(self.path.parent), "CRIMSON_TAILSCALE_BIN": ""}):
+            self.assertEqual(local_windows.transfer_program(), program)
+            os.environ["CRIMSON_TAILSCALE_BIN"] = "tailscale.exe"
+            with self.assertRaises(FileNotFoundError):
+                local_windows.transfer_program()
+            custom = program.rename(self.path.parent / "tailscale.exe")
+            os.environ["CRIMSON_TAILSCALE_BIN"] = str(custom)
+            self.assertEqual(local_windows.transfer_program(), custom)
 
     def test_required_gpu_runs(self):
         with patch.object(windows_checks, "run") as runner:
