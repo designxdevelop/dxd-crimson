@@ -39,7 +39,7 @@ case "${1:-}" in
   *) usage >&2; exit 2 ;;
 esac
 [[ $# -eq 0 ]] || { usage >&2; exit 2; }
-[[ "$(uname -sm)" == "Darwin arm64" ]] || die "The packaged renderer currently targets Apple silicon."
+[[ "$(uname -sm)" == "Darwin arm64" ]] || die "This script builds the Mac renderer. For Linux or Windows use the matching build script in docs/native-port.md."
 
 version="$(pinned version)"
 revision="$(pinned revision)"

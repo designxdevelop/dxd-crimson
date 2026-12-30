@@ -37,6 +37,7 @@ test -s "$share/scripts/linux-bloodshot-half.wgsl"
 test -s "$share/examples/custom-film/scene.blood"
 film="$share/bridges/bloodshot/crimson_studio"
 env -i "$film" --params --json | python3 -c 'import json, sys; assert any(p["name"] == "film" for p in json.load(sys.stdin)["params"])'
+CRIMSON_BIN="$(command -v crimson)" python3 "$HERE/tests/test_film_gpu.py"
 export PATH="$HOME/.local/share/Crimson/share/bridges/ffmpeg:$PATH"
 ffmpeg -version
 crimson doctor

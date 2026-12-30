@@ -62,9 +62,30 @@ Each cell names the strongest check completed for that feature. **App** means a 
 
 The checks live in [the build workflow](../.github/workflows/build.yml), [the Mac suite](../ci/mac.py), [the player harness](../ci/player/run.sh) and [tests](../tests). `blood test` covers shared editor state and platform-specific branches. Frame tests decode the exported files. Service tests use local stand-ins and synthetic credentials. No live generation is required.
 
+## Local Film rendering
+
+Open a project, choose **Try the 3-shot Bloodshot demo**, then **Preview shot**. The same [Film sequence](character-film.md) works in the editor, the CLI and MCP. The desktop builds from this source include the renderer. The published 2.0.0 downloads included it only on Mac. You can open a project and play its finished clips on a machine without the renderer.
+
+| Desktop | Local rendering |
+| --- | --- |
+| Mac with Apple silicon | Metal |
+| Windows x64 | wgpu with Vulkan or Direct3D 12 |
+| Linux x86-64 and ARM64 | wgpu with Vulkan |
+
+Run `crimson doctor --json` and check `tools.bloodshot` to confirm the program can load its controls. That check works without a display. On Linux, the installer reports missing runtime libraries. On Debian or Ubuntu, the additional packages are `libglu1-mesa libfribidi0 libexif12 libcairo2`.
+
+On Windows and Linux the renderer can use the CPU for unsupported operations. A software Vulkan adapter can also render a complete movie. To check a physical GPU, set `CRIMSON_BIN` to the absolute path of the packaged CLI and run these from the source directory with Python 3.
+
+```sh
+python3 tests/test_film_gpu.py --hardware
+python3 tests/test_character_film.py --render
+python3 tests/test_bloodshot.py
+```
+
+The first check renders three shots with two water surfaces, a fountain, snow, sparks and fire. It decodes every frame, checks motion and contrast, and verifies the final 24-frame export. On Windows and Linux it requires a hardware adapter and GPU tracing for each shot. Use `--wgpu` to exercise the same pipeline on software Vulkan. The next two tests cover a longer sequence and product, lettering and display shots. [Custom Film code](film-code.md) has its own compiler setup and explicit trust step.
+
 ## Where systems differ
 
-- **Film shots.** Crimson 2.0 bundles its [Bloodshot renderer](../bridges/bloodshot/README.md) with the Mac app. It uses Metal on Apple silicon for new Film previews and renders. On Windows and Linux, you can edit the sequence, play the finished clips and export the timeline. For other local 3D scenes, use [Baku](baku-scenes.md) on Windows or Linux x86-64, or use Blender.
 - **Linux coverage.** The x86-64 package is tested on Arch, Debian 12 and 13, Fedora, openSUSE Tumbleweed and Ubuntu 22.04 and 24.04. The desktop checks use X11 and Sway. The architecture and driver requirements above still apply. A terminal and MCP work without the Vulkan window.
 - **Intel laptop.** The x86-64 package sustained 29.95 fps for 1080p30 HEVC Main 10 PQ with VA-API on Iris Plus under Omarchy and Hyprland. All 122 consecutive frames appeared. The software fallback sustained 29.9 fps. The same footage in reverse at 2x shows 43 to 45 pictures a second, with one gap of up to half a second near the start. A jump to a distant place takes 0.26 to 0.49 seconds. Rotated phone clips do not use this faster decoding. The native 557 × 722 window showed the clocks and all 14 tools, including Words and Style. Measuring display calibration or physical audio needs separate testing.
 - **Linux ARM64.** The pinned Baku release has no native Linux ARM64 download. Install your distribution's Blender or point `BLENDER_BIN` at it. For a Baku world or film title, render on a supported machine and import the movie. Setup explains this limit. It still gets Chrome, Python and Words where needed.

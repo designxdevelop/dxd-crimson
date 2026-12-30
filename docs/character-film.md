@@ -1,6 +1,6 @@
 # Direct a character film
 
-On an Apple silicon Mac, start an empty project and choose **Try the 3-shot Bloodshot demo**. Select **First splash**, then **Preview shot**. The scout jumps when the fountain starts. Choose **Acting**, move to the second key, change **Jump** to **Bow** and preview again.
+Start an empty project and choose **Try the 3-shot Bloodshot demo**. Select **First splash**, then **Preview shot**. The scout jumps when the fountain starts. Choose **Acting**, move to the second key, change **Jump** to **Bow** and preview again.
 
 Use **Film** on the left to add a shot. The first one comes with a character, set and camera. Subsequent shots start from the previous Film shot at the cut, even after a cutaway. The new keys belong to the new shot. Editing the earlier action later leaves those keys alone.
 
@@ -9,7 +9,7 @@ Use **Film** on the left to add a shot. The first one comes with a character, se
 - **Effects** places water, sparks, fire and snow in the set. Give a splash a delayed start or a different seed. Active effects carry their elapsed time into the next shot.
 - **Set** changes the light, floor, sky and props wherever the set appears. Use **Copy set for this shot** to make a local variation.
 
-Previewing and rendering Film shots use the bundled Bloodshot engine and Metal. No account, download or compiler is needed for those shots. Other platforms can edit the sequence data and play rendered media. To author geometry and motion in Blood, see [custom film source](film-code.md).
+The bundled renderer runs locally. You can preview and render these shots without a provider account, model download or compiler. Run `crimson doctor` and look for Bloodshot if the preview is unavailable. See [desktop support and drivers](platform-parity.md#local-film-rendering) for differences between builds. To author geometry and motion in Blood, see [custom film source](film-code.md).
 
 ## From a terminal
 

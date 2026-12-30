@@ -108,7 +108,7 @@ Music normally drops in level under recorded speech. If your stem already has th
 
 | Engine | What it can photograph | Editable source |
 | --- | --- | --- |
-| [Bloodshot](../bridges/bloodshot/README.md) | The planner’s first choice for compatible product, glass, lettering and studio shots on Apple silicon | Product geometry, materials, camera and lights |
+| [Bloodshot](../bridges/bloodshot/README.md) | The planner’s first choice for compatible product, glass, lettering and studio shots when the Film renderer is available | Product geometry, materials, camera and lights |
 | [Baku](baku-scenes.md) | Shared locations, custom geometry and materials, characters built from parts, weather, moving lights, landscapes and camera choreography | Named scene components, curves, clock and saved `.blend` |
 
 Baku includes a headless Blender runtime. Normal setup downloads Baku once and needs no separate Blender application. On supported systems you can start planning a scene while Baku downloads. The first render needs the local runtime. If setup failed, finish setup and retry the same scene. You can keep the approved writing pass. Existing [standalone scenes](blender-scenes.md) keep their original adapter and need the matching installation to render again. Convert a legacy clip if you want it redesigned for the current workflow. A conversion preserves the old setup separately. It cannot translate arbitrary Python or a full scene graph between engines.

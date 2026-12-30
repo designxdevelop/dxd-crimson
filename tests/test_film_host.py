@@ -43,7 +43,12 @@ def check(home):
     def doctor(**changes):
         return json.loads(cli({**env, **changes}, "doctor", "--json"))["tools"]["bloodshot"]
 
-    assert Path(doctor()["path"]).samefile(film)
+    ready = doctor()
+    assert ready["available"] and Path(ready["path"]).samefile(film), ready
+    assert not doctor(CRIMSON_BLOODSHOT_BIN=str(ffmpeg))["available"]
+    broken = stand_in(home, "unloadable", __file__, "--missing-library")
+    report = doctor(CRIMSON_BLOODSHOT_BIN=str(broken))
+    assert not report["available"] and "missing renderer library" in report["detail"], report
     override = home / ("other film" + EXE)
     shutil.copy2(film, override)
     assert Path(doctor(CRIMSON_BLOODSHOT_BIN=str(override))["path"]).samefile(override)
@@ -73,7 +78,10 @@ def check(home):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["--record"]:
+    if sys.argv[1:2] == ["--missing-library"]:
+        print("missing renderer library", file=sys.stderr)
+        sys.exit(127)
+    elif sys.argv[1:2] == ["--record"]:
         record(Path(sys.argv[2]), sys.argv[3:])
     elif sys.argv[1:2] == ["--encoders"]:
         print(" V..... libx264 H.264")

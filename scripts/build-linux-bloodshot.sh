@@ -57,7 +57,7 @@ film="$stage/film/target/crimson_studio"
 strip --strip-unneeded "$film"
 patchelf --set-rpath '$ORIGIN/lib:'"$(dirname "$wgpu")" "$film"
 out=bridges/bloodshot
-rm -rf "$out/lib"
+rm -rf "${out:?}/lib"
 mv "$stage/lib" "$out/lib"
 install -m 644 "$stage/film/NOTICE.txt" "$out/NOTICE.txt"
 install -m 755 "$film" "$out/crimson_studio"

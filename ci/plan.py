@@ -49,7 +49,8 @@ def film_inputs(paths):
                                 "src/studio_host.", "tests/test_film_", "tests/test_character_film.",
                                 "tests/test_bloodshot.", "scripts/crimson-film-code.", "scripts/package-"))
                or (path.startswith("scripts/") and "bloodshot" in path)
-               or path in {"scripts/build-port-ffmpeg.sh", "scripts/build-macos-app.sh"}
+               or path in {"scripts/build-port-ffmpeg.sh", "scripts/build-macos-app.sh", "src/doctor.blood",
+                           "src/mcp.blood", "src/board_planner.blood", "src/storyboard.blood"}
                for path in paths)
 
 
@@ -86,7 +87,7 @@ def main(root=ROOT):
     event = os.environ["GITHUB_EVENT_NAME"]
     tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip()
     scope = "all"
-    film = False
+    film = event == "pull_request"  # default to all desktops if the diff is unavailable
     try:
         if event == "pull_request":
             # GitHub checks out the merge commit. Compare with its first parent,

@@ -78,7 +78,7 @@ The packaged Windows app includes Python. For a source build without Crimson’s
 
 ### Check the renderer
 
-For a different prepared folder, set `CRIMSON_BLOODSHOT_SOURCE` to its absolute path. Crimson checks the compiler pin and version, the Metal host header on Mac and the revision of a Git checkout. It does not authenticate a modified source tree. It copies the engine, compiler and your source into a temporary directory. The Mac build applies the same Metal scheduling patch as Crimson Studio. The bridge performs no automatic installation.
+For a different prepared folder, set `CRIMSON_BLOODSHOT_SOURCE` to its absolute path. Crimson checks the compiler pin and version, the revision of a Git checkout and the host file it adapts for your platform. This cannot authenticate a modified source tree. Crimson copies the engine, compiler and your source into a temporary directory. It uses the same Metal scheduling patch on Mac, full-resolution pose handling on Windows and Linux, and shader conversions on Linux as the packaged studio. The bridge performs no automatic installation.
 
 On Linux and Windows, set `BLOODSHOT_GPU_INFO=1` to see the selected adapter. Windows selects Vulkan or Direct3D 12 automatically. Set `BLOODSHOT_WGPU_BACKEND` to `vulkan` or `d3d12` to choose one. Some materials and volumes require Bloodshot’s CPU tracer. Set `BLOODSHOT_TRACE=wgpu` to fail on those scenes instead of falling back, then check the adapter log to distinguish hardware from a software Vulkan driver.
 

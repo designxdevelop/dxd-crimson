@@ -55,7 +55,8 @@ class Planning(unittest.TestCase):
                 with patch.dict(os.environ, env), patch.object(plan, "api", side_effect=OSError) as api, \
                         patch.object(plan.subprocess, "check_output", side_effect=["abc", OSError()]):
                     plan.main()
-                    self.assertEqual(output.read_text(), "scope=all\ntree=abc\n")
+                    film = "film=true\n" if event == "pull_request" else ""
+                    self.assertEqual(output.read_text(), "scope=all\ntree=abc\n" + film)
                     self.assertEqual(api.called, event == "push" and ref == "refs/heads/main")
 
     def setUp(self):
