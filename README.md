@@ -1,4 +1,4 @@
-# Crimson 2.0
+# Crimson 2.1
 
 Crimson is a free, open-source video studio for Mac, Windows and Linux. Direct a 3D scene, cut footage and mix sound on one timeline. Work in the desktop editor or ask a coding agent to edit the same project.
 
@@ -8,9 +8,11 @@ Crimson is a free, open-source video studio for Mac, Windows and Linux. Direct a
 
 We made *The Trouble With One Drop* in Crimson. Pip sets out to paint the C and ends up painting an ocean. [At 1:02](https://designxdevelop.com/tools/crimson/one-drop.mp4#t=62), the film cuts to the editor so you can see how we made him wave.
 
-## New in 2.0
+## New in 2.1
 
-Keep a cast and set across shots. Change a gesture on one key, have the camera follow an actor, or time a splash to the moment a hand reaches the water. The new **Film** controls are also available through [the CLI and MCP](docs/character-film.md#from-a-terminal).
+**Render Film shots locally on Mac, Windows and Linux.** Open the three-shot demo, change an expression and choose **Preview shot**. Crimson uses Metal on Mac, Vulkan or Direct3D 12 on Windows, and Vulkan on Linux.
+
+Keep a cast and set across shots. Change a gesture on one key, have the camera follow an actor, or time a splash to the moment a hand reaches the water. The **Film** controls are also available through [the CLI and MCP](docs/character-film.md#from-a-terminal).
 
 [![Crimson’s editor showing Pip beside the fountain, the Acting controls set to Wave and Happy, and the three shots on the timeline.](docs/images/film-editor.png)](https://designxdevelop.com/tools/crimson/docs/#first-edit)
 
@@ -32,7 +34,7 @@ curl -fsSL https://github.com/designxdevelop/dxd-crimson/releases/latest/downloa
 2. [Compare Pip’s wave and bow](https://designxdevelop.com/tools/crimson/docs/#first-edit). To try it in Crimson, select **A little hello**, open **Acting**, change **Wave** to **Bow** and choose **Preview shot**.
 3. On any platform, try [trimming 12 frames](https://designxdevelop.com/tools/crimson/docs/#edit-footage) from the original shot. Choose **Export** and select H.264 MP4 to save a copy.
 
-This source tree builds local Film previews and renders for Mac, Windows and Linux. The **2.0.0 downloads** included the renderer on Mac only. Check [platform support](docs/platform-parity.md#local-film-rendering) or run `crimson doctor` to see what your copy can render.
+On Windows and Linux, use **2.1.0 or later** to render new Film shots. Run `crimson doctor` to check the local renderer. See [GPU requirements and driver checks](docs/platform-parity.md#local-film-rendering).
 
 ## What you can make
 

@@ -64,7 +64,7 @@ The checks live in [the build workflow](../.github/workflows/build.yml), [the Ma
 
 ## Local Film rendering
 
-Open a project, choose **Try the 3-shot Bloodshot demo**, then **Preview shot**. The same [Film sequence](character-film.md) works in the editor, the CLI and MCP. The desktop builds from this source include the renderer. The published 2.0.0 downloads included it only on Mac. You can open a project and play its finished clips on a machine without the renderer.
+Open a project, choose **Try the 3-shot Bloodshot demo**, then **Preview shot**. The same [Film sequence](character-film.md) works in the editor, the CLI and MCP. Local Film rendering requires Crimson 2.1.0 or later on Windows and Linux. Mac users can also render Film in 2.0.0. You can open a project and play its finished clips on a machine without the renderer.
 
 | Desktop | Local rendering |
 | --- | --- |
