@@ -40,6 +40,9 @@ REQUIRED_FILES = tuple(dict.fromkeys(
         "bridges/bloodshot/crimson_studio.blood",
         "bridges/bloodshot/release.json",
         "examples/custom-film/scene.blood",
+        "assets/demo/shot-01-intro.mp4",
+        "assets/demo/shot-02-pip.mp4",
+        "assets/demo/shot-03-finish.mp4",
     )
 ))
 

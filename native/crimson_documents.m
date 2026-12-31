@@ -198,6 +198,7 @@ static CrimsonDocuments *documents(void) {
     heading.submenu = file;
     [self add:file title:@"New Project…" action:@"new" key:@"n"];
     [self add:file title:@"Open Project…" action:@"open" key:@"o"];
+    [self add:file title:@"Explore Demo Project" action:@"demo" key:@""];
     self.recentMenu = [[NSMenu alloc] initWithTitle:@"Open Recent"];
     self.recentMenu.delegate = self;
     [self.recentMenu addItemWithTitle:@"No Recent Projects" action:nil keyEquivalent:@""].enabled = NO;
@@ -234,7 +235,7 @@ static CrimsonDocuments *documents(void) {
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
     if (!self.handler || self.busy) return NO;
     id command = item.representedObject;
-    if ([command isKindOfClass:NSURL.class] || [command isEqual:@"new"] || [command isEqual:@"open"]) return YES;
+    if ([command isKindOfClass:NSURL.class] || [command isEqual:@"new"] || [command isEqual:@"open"] || [command isEqual:@"demo"]) return YES;
     if ([command isEqual:@"clear"]) return self.recents.count > 0;
     return self.current != nil;
 }

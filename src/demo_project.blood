@@ -1,0 +1,309 @@
+namespace dxd_crimson
+
+// Bundled interactive demo project and lightweight Getting Started walkthrough.
+// Plays immediately on Mac, Windows and Linux with zero API keys or GPU wait,
+// and can be retriggered anytime from Home, the menu bar, the CLI or MCP.
+
+@derive(Eq, Copy)
+pub enum TourAction {
+    Toggle,
+    Dismiss,
+    Step(u64),
+    Next,
+    Prev,
+    TryStep,
+}
+
+pub struct TourStep {
+    pub title: str,
+    pub detail: str,
+    pub cta: str,
+}
+
+pub struct TourState {
+    pub active: bool = false,
+    pub minimized: bool = false,
+    pub step: u64 = 0,
+    pub done: [bool; 5] = [false, false, false, false, false],
+}
+
+pub const DEMO_CLIPS: [str; 3] = [
+    "shot-01-intro.mp4",
+    "shot-02-pip.mp4",
+    "shot-03-finish.mp4",
+]
+
+pub fn tour_steps() -> [TourStep; 5] {
+    let mod_key = if std.os.target() is .MacOs { "Cmd" } else { "Ctrl" }
+    [
+        TourStep {
+            title: "Play the timeline",
+            detail: "Press Space or click Play to watch the 3-shot demo with offline Bloodsynth audio.",
+            cta: "Play",
+        },
+        TourStep {
+            title: "Trim or split a clip",
+            detail: "Drag a clip edge on the timeline, or press S to split a shot at the playhead.",
+            cta: "Jump to cut",
+        },
+        TourStep {
+            title: "Inspect a shot",
+            detail: "Select a clip to edit its title, Pip’s acting, color grade or effects in the right panel.",
+            cta: "Inspect Pip",
+        },
+        TourStep {
+            title: "Tweak music or sound",
+            detail: "Open Music or Effect in the left rail to edit steps or layer 48 offline Bloodsynth sounds.",
+            cta: "Open Music",
+        },
+        TourStep {
+            title: "Preview export options",
+            detail: "Open Export ($mod_key+E) to see delivery formats, or return Home to start your own project.",
+            cta: "Open Export",
+        },
+    ]
+}
+
+pub fn tour_done_count(t: TourState) -> u64 {
+    let n = 0u64
+    for d in t.done { if d { n += 1 } }
+    n
+}
+
+pub fn tour_complete(t: TourState) -> bool { tour_done_count(t) >= 5 }
+
+priv fn tour_mark(mut t: TourState, ix: u64) {
+    if !t.active || ix >= 5 || t.done[ix] { return }
+    t.done[ix] = true
+    if t.step == ix {
+        for next in 0..5u64 {
+            let candidate = (ix + 1 + next) % 5
+            if !t.done[candidate] {
+                t.step = candidate
+                return
+            }
+        }
+    }
+}
+
+pub fn tour_observe(mut s: Studio, is_split: bool, is_drop: bool, is_inspect: bool, is_audio: bool, prev_shots: u64, prev_undo: u64, prev_sel: str) {
+    if !s.tour.active { return }
+    if s.speed != 0 { tour_mark(mut s.tour, 0) }
+    if is_split || s.p.shots.len() != prev_shots || (is_drop && s.hist.undo.len() > prev_undo) {
+        tour_mark(mut s.tour, 1)
+    }
+    if (!s.sel.is_empty() && s.sel != prev_sel && find_shot_index(s.p, s.sel).is_some()) || is_inspect {
+        tour_mark(mut s.tour, 2)
+    }
+    if s.panel is .Music | .Sounds || is_audio {
+        tour_mark(mut s.tour, 3)
+    }
+    if s.sheet is .Tool && s.tool == "output" {
+        tour_mark(mut s.tour, 4)
+    }
+}
+
+pub fn tour_action(mut s: Studio, action: TourAction) needs { Av, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !s.tour.active { return }
+    match action {
+        .Toggle => { s.tour.minimized = !s.tour.minimized },
+        .Dismiss => { s.tour.active = false },
+        .Step(ix) => {
+            if ix < 5 {
+                s.tour.step = ix
+                s.tour.minimized = false
+            }
+        },
+        .Next => {
+            s.tour.step = (s.tour.step + 1) % 5
+            s.tour.minimized = false
+        },
+        .Prev => {
+            s.tour.step = (s.tour.step + 4) % 5
+            s.tour.minimized = false
+        },
+        .TryStep => {
+            match s.tour.step {
+                0 => {
+                    act(mut s, .Play)
+                    if s.speed != 0 { tour_mark(mut s.tour, 0) }
+                },
+                1 => {
+                    if find_shot_index(s.p, "shot-02") is .Some(ix) && ix < s.tl.shots.len() {
+                        let span = s.tl.shots[ix]
+                        select(mut s, "shot-02")
+                        go(mut s, span.start_frame + span.frames / 2)
+                        follow(mut s)
+                        say(mut s, "Playhead is on Pip’s shot. Press S to split or drag an edge on the timeline.", false)
+                    } else if !s.tl.shots.is_empty() {
+                        let span = s.tl.shots[0]
+                        go(mut s, span.start_frame + span.frames / 2)
+                        follow(mut s)
+                    }
+                },
+                2 => {
+                    let target = if find_shot_index(s.p, "shot-02").is_some() { "shot-02" }
+                        else if !s.p.shots.is_empty() { s.p.shots[0].id.clone() }
+                        else { "" }
+                    if !target.is_empty() {
+                        select(mut s, target)
+                        s.panel = .Clip
+                        s.aside = s.small()
+                        tour_mark(mut s.tour, 2)
+                    }
+                },
+                3 => {
+                    if find_audio_index(s.p, "audio-01") is .Some(ix) {
+                        select(mut s, "audio-01")
+                        if s.p.audio_clips[ix].bloodsynth is .Some(fx) {
+                            if (try music_editor(fx)) is .Ok(ed) {
+                                s.music = ed
+                                s.synth.editing = "audio-01"
+                            }
+                        }
+                    }
+                    s.panel = .Music
+                    s.aside = s.small()
+                    tour_mark(mut s.tour, 3)
+                },
+                4 => {
+                    s.writing = .None
+                    tool_open(mut s, "output")
+                    tour_mark(mut s.tour, 4)
+                },
+                _ => {},
+            }
+        },
+    }
+}
+
+priv fn demo_media_source(repo_root: str, file: str) -> str needs { std.sys.Fs } fails { CrimsonError } {
+    let path = std.path.join(std.path.join(repo_root, "assets/demo"), file)
+    if !(std.sys.Fs.exists(path) ?? false) {
+        fail crimson_err("missing_demo", "The bundled demo clip ‘$file’ was not found. Reinstall Crimson or run from a full source checkout.")
+    }
+    path
+}
+
+priv fn demo_music_fx() -> SynthSettings {
+    SynthSettings {
+        preset: "electric",
+        force: 48,
+        seed: 0,
+        music: .Some(MusicPart {
+            bpm: 120,
+            division: 16,
+            repeats: 3,
+            steps: [
+                "C3:min7", "~", "~", ".", ".", "D#3:maj7", "~", ".",
+                "F3:min7", "~", ".", "G3:7", "~", ".", "G3", ".",
+            ],
+        }),
+    }
+}
+
+priv fn demo_effect_fx() -> SynthSettings {
+    SynthSettings { preset: "whip-pan", pitch: 52, force: 65, seed: 1 }
+}
+
+/// Creates a self-contained, immediately playable demo `.crimson` package in `workspace`
+/// using the bundled demo video clips and offline Bloodsynth audio.
+pub fn create_demo_project(workspace: str, repo_root: str, requested_name: str = "") -> (str, Project)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let _ = try std.sys.Fs.make_dir_all(workspace)
+    let base_name = if requested_name.trim().is_empty() { "Crimson Demo" } else { requested_name.trim().clone() }
+    let file = unused_name(workspace, base_name, false)
+    let dest = std.path.join(workspace, file)
+    let name = reserve_document(dest)?
+    errdefer { let _ = try std.sys.Fs.remove_tree(dest) }
+
+    let id = slugify(name)
+    let pid = if is_safe_segment(id) { id } else { "crimson-demo" }
+    let p = Project {
+        id: pid.clone(),
+        name: name.clone(),
+        brief: "A quick hands-on tour of Crimson: play the timeline, trim or split a cut, tweak Pip’s acting, edit offline synth music, and preview export.",
+        style: "cinematic",
+        format: Format { width: 1280, height: 720, fps: 24, aspect: "16:9" },
+        provider: model_defaults(workspace),
+    }
+    editor_defaults(mut p)
+    ensure_project_dirs(dest, pid)?
+    let assets_dir = project_subdir(dest, pid, "assets")?
+
+    let copied: Vec<str> = []
+    for clip in DEMO_CLIPS {
+        let src = demo_media_source(repo_root, clip)?
+        let target = std.path.join(assets_dir, clip)
+        try { let _ = std.sys.Fs.copy_file(src, target)? } catch {
+            std.sys.IoError { .. } => fail crimson_err("fs_error", "Could not copy the demo clip ‘$clip’ into the project."),
+        }
+        copied.push(target)
+    }
+
+    let pip_film = opening_film(mut p)
+
+    let s1 = Shot {
+        id: "shot-01",
+        name: "Welcome to Crimson",
+        kind: "title_card",
+        duration_ms: 2250,
+        source_ms: 2250,
+        headline: "Welcome to Crimson",
+        subheadline: "Cut, score & direct on one timeline",
+        template: "title_card",
+        video_path: copied[0].clone(),
+        status: "ready",
+    }
+    s1.render_key = shot_render_key(p, s1)
+
+    let s2 = Shot {
+        id: "shot-02",
+        name: "Pip in the courtyard",
+        kind: "bloodshot_3d",
+        duration_ms: 2625,
+        source_ms: 2625,
+        template: "character_film",
+        independent: true,
+        camera_motion: "static",
+        bloodshot: .Some(BloodshotSettings { samples: 16, orbit: 0, film: .Some(pip_film) }),
+        video_path: copied[1].clone(),
+        status: "ready",
+    }
+    s2.render_key = shot_render_key(p, s2)
+
+    let s3 = Shot {
+        id: "shot-03",
+        name: "Make it yours",
+        kind: "media",
+        duration_ms: 2125,
+        source_ms: 2125,
+        transition: "dissolve",
+        transition_ms: 400,
+        video_path: copied[2].clone(),
+        status: "ready",
+    }
+
+    p.shots = [move s1, move s2, move s3]
+
+    let groove = synth_take(dest, p, AudioClip {
+        id: "audio-01",
+        track: "music",
+        name: "Studio groove",
+        start_ms: 0,
+        volume: 65,
+    }, demo_music_fx())?
+
+    let whoosh = synth_take(dest, p, AudioClip {
+        id: "audio-02",
+        track: "effect",
+        name: "Cut whip",
+        start_ms: 2250,
+        volume: 80,
+        anchor: .Some(CueAnchor { kind: "contact", shot_id: "shot-02", at_ms: 0 }),
+    }, demo_effect_fx())?
+
+    p.audio_clips = [move groove, move whoosh]
+    let saved = save_project(dest, move p)?
+    (dest, saved)
+}
