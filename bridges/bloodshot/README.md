@@ -80,7 +80,7 @@ On an M2 Max, a prepared v0.1.0 rebuild matched the working film's SHA-256 and a
 bin/crimson init "Product study" --id study --size 1280x720 --fps 24
 bin/crimson shot add study --id bottle --name Bottle --kind bloodshot_3d \
   --template product_turntable --shape perfume --orbit -48 --light 125 \
-  --roughness 18 --samples 8 --duration-ms 3000
+  --roughness 18 --samples 16 --duration-ms 3000
 bin/crimson render study --shot bottle --preview --budget 0
 bin/crimson render study --shot bottle --budget 0
 ```
