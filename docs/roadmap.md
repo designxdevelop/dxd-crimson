@@ -1,5 +1,27 @@
 # Crimson roadmap
 
+## 2.4 & 2.5 · Creative video editing, motion & finishing (local build)
+
+All 2.4 and 2.5 capabilities are implemented locally on `t3/crimson-2-4-creative-editing` (nothing published). Every feature shares one cohesive model, one undo contract (`save_edit_group`), the native 4-tab shot inspector (**Clip | Timing | Look | Frame**), the timeline **Mixer** sheet, and unified **Workshop → Graphics** templates — with CLI and MCP parity and 2.3.0 backwards compatibility (`omit_empty` optional fields).
+
+### 2.4 · Creative video editing
+
+- **[Cut video on beats](editing.md#cut-video-on-beats).** Offline onset detection and Bloodsynth score beats, phase-aware musical stride across missed hits and breakdowns, `0.5× / 1× / 2×` tempo multipliers, negative-offset Beat-1 retention, skipped-cut ghost ticks, safe `playback_runs` coalescing for rendered non-footage shots, optional beat snapping (off by default), and one-step undo.
+- **Speed ramps & slow motion.** Multi-point speed curves with 9 presets (`normal`, `slow_50`, `slow_25`, `fast_200`, `ramp_in`, `ramp_out`, `speed_bump`, `hero_slow`, `freeze_end`), reverse playback, duration fit, and exact integral timing in both macOS and C port renderers.
+- **Real transitions & copy-on-apply effect presets.** Native compositor transitions (`fade`, `dip`, `wipe`/`mask_wipe`, `slide`, `zoom`, `blur`, `custom` with easing) while keeping legacy `"fade"` strictly linear, cut-loop playback preview, and reusable `.effect-presets.json` presets copied onto shots without affecting framing or speed ramps.
+- **Smart reframing.** Offline saliency and skin-prior analysis with internal scene-cut snapping and edge-safe `overrides[aspect]` keyframes (`9:16`, `1:1`, `4:5`, `16:9`).
+- **Music arrangement & linked loops.** Named song sections on the timeline ruler and linked audio loop groups (`repeat`, `link`, `detach`, `sync`) that propagate edits across repetitions while leaving deliberately off-grid effects untouched.
+
+### 2.5 · Motion & finishing
+
+- **Object tracking & attached callouts.** Offline 2D NCC tracker (with thin-edge-safe small-window search and occlusion coasting) emitting `null` track rig layers plus `attach` and `callout` actions using Crimson's existing `parent` rigging.
+- **Background removal & masking.** Chroma key (with despill), luma key, linear, polygon, and `alpha_file` masks; macOS Vision matte bridge (`bridges/matte/matte`) with FFmpeg fallback; and **Title behind subject** sandwich compositing.
+- **Color grading, 3D `.cube` LUTs & shot matching.** Primary grade controls (`exposure`, `contrast`, `saturation`, `temperature`, `tint`, `shadows`, `highlights`, CDL `lift`/`gamma`/`gain`), 6 procedural starter LUTs plus `.cube` import (relocated portably inside `.crimson` bundles), and 3-frame statistical shot color matching.
+- **Animated title & motion-graphics templates.** Expanded `graphics.blood` library (18 built-in templates including 9 new 2.5 titles/callouts/social/behind-subject templates) plus `save-selection` to turn any project layer selection into a reusable template.
+- **Audio mixer, FX, sidechain & stems.** 5-bus mixer (`video`, `voice`, `music`, `effects`, `master`) with equal-power pan, mute/solo, HPF, 3-band EQ, compressor, reverb, Voice→Music sidechain ducking, LUFS loudness normalization/measurement, and frame-exact sample-aligned WAV/FLAC stem exports. Legacy projects without `mixer` or `pan` keep the exact 2.3.0 `mix_args` path.
+
+Remaining open choices before any public release: whether to add an explicit **"Save beat grid"** bundle sidecar (preview stays strictly read-only) and whether to build a separate Montage / Auto-Arrange tool for alternate footage. Windows x64 linking and runtime verification remain pending (see [platform parity](platform-parity.md#creative-editing-and-finishing-in-24-and-25)).
+
 ## 1.5 · Implemented
 
 Read the [1.5 scope](1.5.md) for the AI-native storytelling, video, editing and motion-graphics studio and the [story workspace](1.5-story.md). The native Workshop brings story, edit plans and jobs, graphics, checkpoints, shorts and delivery together in the desktop app, with the same commands and MCP tools.

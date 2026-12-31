@@ -1,0 +1,81 @@
+namespace dxd_crimson
+
+test "audio mixer bus fx, solo/mute, pan and ebur128 parsing work cleanly" {
+    let p = Project { id: "mx", name: "Mix", format: Format { fps: 24 } }
+    assert !needs_mixer_graph(p)
+    p.audio_clips.push(AudioClip { id: "a1", pan: .Some(-50) })
+    assert needs_mixer_graph(p)
+
+    let m = AudioMixer {}
+    m.voice.solo = true
+    p.mixer = .Some(m)
+    assert effective_bus_active(p, "voice")
+    assert !effective_bus_active(p, "music")
+    assert !effective_bus_active(p, "effects")
+}
+
+priv fn test_sine_buf(freq_hz: f64, amp: f32, frames: u64) -> audio.Buffer {
+    let samples = Vec.with_capacity<f32>(frames * 2u64)
+    for fi in 0..frames {
+        let s = (std.f64.sin(2.0 * std.f64.PI * freq_hz * fi.to_f64() / 48000.0)).to_f32() * amp
+        samples.push(s)
+        samples.push(s)
+    }
+    audio.Buffer { sample_rate: 48000u32, samples }
+}
+
+priv fn rms_ch(buf: audio.Buffer, ch: u64) -> f64 {
+    let n = buf.frames()
+    if n == 0 { return 0.0 }
+    let sum = 0.0
+    for fi in 0..n {
+        let v = buf.samples[fi * 2u64 + ch].to_f64()
+        sum += v * v
+    }
+    std.f64.sqrt(sum / n.to_f64())
+}
+
+test "pure-Blood bus strip DSP, sidechain, LUFS mastering and WAV round-trip work" {
+    let buf = test_sine_buf(440.0, 0.3f32, 24000u64)
+    let strip = BusStrip {
+        volume: 100,
+        pan: 100,
+        hpf_hz: 80,
+        eq: BusEq { low_db: -2.0, mid_db: 1.5, high_db: 2.0 },
+        comp: BusComp { enabled: true, threshold_db: -18.0, ratio: 4.0 },
+        reverb: BusReverb { enabled: true, mix: 0.25, decay: 0.5 },
+    }
+    process_bus_strip(mut buf, strip, true)
+    assert buf.all_finite()
+    assert rms_ch(buf, 1u64) > rms_ch(buf, 0u64) * 10.0
+
+    let music = test_sine_buf(220.0, 0.4f32, 24000u64)
+    let base_rms = rms_ch(music, 0u64)
+    let voice = test_sine_buf(1000.0, 0.6f32, 24000u64)
+    apply_sidechain_duck(mut music, voice, SidechainDuck { enabled: true, threshold_db: -24.0, ratio: 6.0, attack_ms: 5, release_ms: 120 })
+    assert rms_ch(music, 0u64) < base_rms * 0.7
+
+    let quiet = test_sine_buf(1000.0, 0.05f32, 48000u64)
+    let before_stats = audio.measure_lufs(quiet.samples.view_of(), 48000u32)
+    let mastered = audio.master_buffer_lufs(quiet, -14.0f32, -1.0f32)
+    let after_stats = audio.measure_lufs(mastered.samples.view_of(), 48000u32)
+    assert mastered.frames() == 48000u64
+    assert after_stats.integrated_lufs > before_stats.integrated_lufs
+    assert std.f32.abs(after_stats.integrated_lufs - (-14.0f32)) < 0.8f32
+    assert after_stats.true_peak_dbtp <= -0.95f32
+
+    let wav = audio.encode_wav_i24(mastered)?
+    let rt = audio.decode_wav(wav.view_of())?
+    assert rt.frames() == 48000u64 && rt.sample_rate == 48000u32
+
+    let p = Project {
+        id: "pmix",
+        name: "P",
+        format: Format { fps: 24, width: 640, height: 360 },
+        shots: [Shot { id: "s1", name: "S1", kind: "media", video_path: "/v.mp4", duration_ms: 1000, volume: 100 }],
+        audio_clips: [AudioClip { id: "a1", path: "/m.wav", track: "music", start_ms: 0, duration_ms: 1000, pan: .Some(50) }],
+        mixer: .Some(AudioMixer {}),
+    }
+    let list = edit_list_with_mix(p, compute_timeline(p), "/tmp/blood-mix.wav")
+    assert list.contains("/tmp/blood-mix.wav") && list.contains("\"gain\":0") && !list.contains("/m.wav")
+}

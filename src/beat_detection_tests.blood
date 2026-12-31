@@ -1,0 +1,180 @@
+namespace dxd_crimson
+
+/// Diagnostic clicks at known times, optionally over a sustained test tone.
+priv fn beat_test_pcm(ms: u64, times: [u64], tone: f64) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.with_capacity(ms * BEAT_BYTES_PER_MS)
+    let next = 0u64
+    for i in 0..ms * 8 {
+        let x = tone * std.f64.sin(i.to_f64() * 0.34557519)
+        if next < times.len() && i >= times[next] * 8 {
+            let sample = i - times[next] * 8
+            x += (1.0 - sample.to_f64() / 160.0) * 20000.0 * std.f64.sin(sample.to_f64() * 0.08168)
+            if sample == 159 { next += 1 }
+        }
+        bytes.push_u16_le(x.to_i64().to_u16())
+    }
+    bytes.into_vec()
+}
+
+test "beat detection measures the phase and tempo without accumulating frame error" {
+    for tempo in [60u64, 77, 95, 120, 128, 149, 183, 200] {
+        let times = [(n * 60_000 + tempo / 2) / tempo + 137 for n in 0..24]
+        let ms = times[23] + 150
+        let found = analyse_beats(beat_test_pcm(ms, times, 1600.0))?
+        assert found.duration_ms == ms
+        assert found.beats_ms.len() == times.len()
+        assert std.f64.abs(found.bpm_tenths.to_f64() - tempo.to_f64() * 10.0) <= 2.0
+        for i in 0..times.len() { assert std.f64.abs(found.beats_ms[i].to_f64() - times[i].to_f64()) <= 5.0 }
+    }
+}
+
+test "beat detection tolerates a missed hit without putting markers in the gap" {
+    let times: Vec<u64> = [0, 500, 1000, 1510, 2500, 3000, 3500, 4000]
+    let found = analyse_beats(beat_test_pcm(4100, times, 0.0))?
+    assert found.beats_ms == times && found.bpm_tenths == 1200
+}
+
+test "beat detection follows the stronger pulse over quieter subdivisions" {
+    let pcm = beat_test_pcm(8000, [n * 250 for n in 0..32], 0.0)
+    for n in 0..16 {
+        for j in 0..160 {
+            let at = (n * 500 + 250) * BEAT_BYTES_PER_MS + 2 * j
+            let value = std.bytes.load_u16_le(pcm, at).to_i16()
+            pcm.put_u16_le(at, (value / 4).to_u16())
+        }
+    }
+    let found = analyse_beats(pcm)?
+    assert found.beats_ms == [n * 500 for n in 0..16] && found.bpm_tenths == 1200
+}
+
+test "beat detection resumes after a breakdown and a long rest" {
+    let times: Vec<u64> = [200, 700, 1200, 1700, 2200, 2700, 7700, 9700, 11700, 12200, 12700, 13200,
+        27125, 27625, 28125, 28625, 29125, 29625, 30125]
+    let found = analyse_beats(beat_test_pcm(31000, times, 0.0))?
+    assert found.beats_ms == times && found.bpm_tenths == 1200
+}
+
+test "beat detection declines silence, steady sound, brief noise and stray attacks" {
+    for tone in [0.0f64, 8000.0] {
+        assert (try analyse_beats(beat_test_pcm(5900, [], tone))).is_err()
+        assert (try analyse_beats(beat_test_pcm(5900, [0, 125, 625], tone))).is_err()
+        assert (try analyse_beats(beat_test_pcm(5900, [0, 217, 1765, 2045, 4710], tone))).is_err()
+    }
+    // Some nearly matching pairs in a noisy passage don't make a steady beat.
+    let scattered: Vec<u64> = [65, 315, 405, 720, 1155, 1565, 1710, 1870, 2135, 2950, 3725, 3930, 4075, 4660,
+        5365, 6010, 6770, 7420, 8010, 8435, 8685, 8920, 9535, 9765, 10355, 11060, 11240, 11735]
+    assert (try analyse_beats(beat_test_pcm(12000, scattered, 0.0))).is_err()
+}
+
+test "beat detection reads just the trimmed audio and reports the actual end of a short source" {
+    provide { std.sys.Host } {
+        let clip = AudioClip { id: "test", start_ms: 913, trim_in_ms: 650, duration_ms: 3000 }
+        assert (try detect_beats(clip)).is_err()
+        let .Some(ffmpeg) = resolve_ffmpeg_bin() else { return }
+        let tmp = std.r#test.TempDir.with_prefix("crimson-beats-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        clip.path = tmp.join("Test clicks.wav")?
+        let pcm = beat_test_pcm(5300, [100, 600, 1100, 1600, 2100, 2600, 3100, 3600, 4100, 4600, 5100], 0.0)
+        let wav = std.bytes.Bytes.new()
+        wav.push_str("RIFF")
+        wav.push_u32_le((36 + pcm.len()).to_u32())
+        wav.push_str("WAVEfmt ")
+        wav.push_u32_le(16)
+        for n in [1u16, 1] { wav.push_u16_le(n) }
+        for n in [8000u32, 16000] { wav.push_u32_le(n) }
+        for n in [2u16, 16] { wav.push_u16_le(n) }
+        wav.push_str("data")
+        wav.push_u32_le(pcm.len().to_u32())
+        wav.push_bytes(pcm)
+        std.sys.Fs.write(clip.path, wav.into_vec())?
+        let found = detect_beats(clip)?
+        assert found.beats_ms == [450, 950, 1450, 1950, 2450, 2950] && found.duration_ms == 3000
+        for length in [0u64, 9000] {
+            clip.duration_ms = length
+            let entire = detect_beats(clip)?
+            assert entire.duration_ms == 4650 && entire.beats_ms.len() == 9
+        }
+        clip.duration_ms = BEAT_LIMIT_MS + 1
+        assert (try detect_beats(clip)).is_err()
+        assert std.sys.Fs.list(tmp.path())?.len() == 1
+
+        // A second, silent stream starts earlier. Analyse the first track on
+        // the container clock and preserve its 1.5 s lead-in through the trim.
+        let container = tmp.join("Delayed.mka")?
+        let mux = run_cmd(ffmpeg, ["-v", "error", "-nostdin", "-itsoffset", "1.5", "-i", clip.path.clone(),
+            "-f", "lavfi", "-i", "anullsrc=r=8000:cl=mono:d=7", "-map", "0:a:0", "-map", "1:a:0", "-c:a", "pcm_s16le", container.clone()], "", 30)?
+        assert exit_code_of(mux.status) == 0
+        clip.path = container
+        clip.duration_ms = 3000
+        let delayed = detect_beats(clip)?
+        assert delayed.beats_ms == [950, 1450, 1950, 2450, 2950] && delayed.duration_ms == 3000
+    }
+}
+
+test "beat detection records musical beat steps across a missed hit and breakdown" {
+    let times: Vec<u64> = [200, 700, 1200, 1700, 2700, 3200, 3700, 4200, 9200, 9700, 10200, 10700]
+    let found = analyse_beats(beat_test_pcm(11000, times, 0.0))?
+    assert found.beats_ms == times
+    assert found.beat_steps.len() == times.len()
+    assert found.beat_steps[0] == 0
+    // Gap between 1700 and 2700 is 2 beats.
+    assert found.beat_steps[4] == 2
+    // Gap between 4200 and 9200 exceeds 3 beats -> reset phase to 0.
+    assert found.beat_steps[8] == 0
+}
+
+test "pure-Blood WAV beat detection resamples 44.1 kHz stereo without FFmpeg" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("crimson-beats-44k-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sr = 44100u64
+        let frames = sr * 6u64
+        let samples = Vec.with_capacity<f32>(frames * 2u64)
+        for i in 0..frames {
+            let phase = i % (sr / 2u64)
+            let v = if phase < 882u64 {
+                let env = 1.0 - phase.to_f64() / 882.0
+                (env * 0.75 * std.f64.sin(phase.to_f64() * 0.015)).to_f32()
+            } else { 0.0f32 }
+            samples.push(v)
+            samples.push(v)
+        }
+        let wav = audio.encode_wav_i16(audio.Buffer { sample_rate: 44100u32, samples })?
+        let path = tmp.join("pulse-44k.wav")?
+        std.sys.Fs.write(path.clone(), wav)?
+        let clip = AudioClip { id: "w44", path, start_ms: 0, trim_in_ms: 500, duration_ms: 4000 }
+        let found = detect_beats(clip)?
+        assert found.duration_ms == 4000
+        assert std.f64.abs(found.bpm_tenths.to_f64() - 1200.0) <= 10.0
+        assert found.beats_ms.len() >= 7
+    }
+}
+
+test "pure-Blood WAV probe and bass envelope lock onto 120 BPM without FFmpeg" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("crimson-wav-probe-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sr = 48000u64
+        let frames = sr * 10u64
+        let samples = Vec.with_capacity<f32>(frames * 2u64)
+        for i in 0..frames {
+            let v = if i >= sr / 10u64 {
+                let phase = (i - sr / 10u64) % (sr / 2u64)
+                if phase < 2400u64 {
+                    let env = 1.0 - phase.to_f64() / 2400.0
+                    (env * 0.8 * std.f64.sin(phase.to_f64() * 0.0105)).to_f32()
+                } else { 0.0f32 }
+            } else { 0.0f32 }
+            samples.push(v)
+            samples.push(v)
+        }
+        let wav = audio.encode_wav_i16(audio.Buffer { sample_rate: 48000u32, samples })?
+        let path = tmp.join("kick-120.wav")?
+        std.sys.Fs.write(path.clone(), wav)?
+        let info = probe_media(path)
+        assert info == .Some(MediaInfo { ms: 10000, audio: true })
+        let low = bass_of(path, tmp.join("unused.low")?)
+        assert low.len() == 2000u64
+        assert grid_of(low, 120.0) is .Some(g) && g.step == 100.0 && g.first >= 16.0 && g.first <= 22.0
+    }
+}

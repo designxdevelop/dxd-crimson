@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # These are inputs only to the standalone player job, never to the packaged app.
 PLAYER_ONLY = {
     "ci/player/make.py", "ci/player/play.c", "ci/player/run.sh",
-    "tests/test_curves.c", "tests/test_decoding.c", "tests/test_decoding.sh",
+    "tests/test_curves.c", "tests/blood_harness_stub.c", "tests/test_decoding.c", "tests/test_decoding.sh",
 }
 
 

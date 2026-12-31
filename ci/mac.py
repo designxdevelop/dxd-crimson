@@ -12,6 +12,9 @@ tests = {"color": ["python3", "tests/test_color.py"], "studio": ["python3", "tes
   "local_sound": ["python3", "tests/test_local_sound.py"],
   "bloodsynth": ["python3", "tests/test_bloodsynth.py"],
   "bloodsynth-music": ["python3", "tests/test_bloodsynth_music.py"],
+  "beats": ["python3", "tests/test_beats.py", "--render"],
+  "creative_24": ["python3", "tests/test_24_creative.py", "--render"],
+  "finishing_25": ["python3", "tests/test_25_finishing.py", "--render"],
   "audition": ["python3", "tests/test_audition.py"],
   "local_story": ["python3", "tests/test_local_story.py"],
   "direction": ["python3", "tests/test_direction.py"],
@@ -40,7 +43,7 @@ def one(name):
     said = open(f"{work}/{name}.txt", errors="replace").read().strip().splitlines()
     print(f"{'ok  ' if code == 0 else 'FAIL'} {name:11} {time.time() - t:5.1f} s  {said[-1][:120] if said else ''}", flush=True)
     return code, name, said
-serial = ["color", "films"]
+serial = ["color", "films", "beats", "creative_24", "finishing_25"]
 if "CRIMSON_TEST_TMP" in os.environ:
     # Exercise the offline export path without switching a real Resolve project.
     tests["e2e"] = ["sandbox-exec", "-p", '(version 1)(allow default)(deny file-read* (subpath "/Applications/DaVinci Resolve"))', *tests["e2e"]]

@@ -1,6 +1,7 @@
 // Reading of videos and pictures. The ffmpeg program decodes; what comes through the pipe are the numbers as stored in
 // the file, so colors are only touched in color.c. The clock of a clip is the one of native/crimson_render.m.
 #include "port.h"
+#include "../crimson_blood.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -824,7 +825,33 @@ const Frame *reader_frame(Reader *r, const char *path, double seconds, int back)
 
 static double speed(const J *v, double fallback) { return v && v->type == J_NUM ? limit(v->num / 100, 0, 16) : fallback; }
 static bool reversed(const J *motion) { const J *v = get(motion, "reverse"); return v && (v->type == J_TRUE || (v->type == J_NUM && v->num == 1)); }
-bool retimed(const J *motion) { return speed(get(motion, "speed"), 1) != 1 || speed(get(motion, "endSpeed"), 1) != 1 || reversed(motion); }
+static const J *speed_points(const J *motion) {
+    const J *v = get(motion, "speedPoints");
+    return v && v->type == J_LIST && v->count > 0 ? v : NULL;
+}
+bool retimed(const J *motion) {
+    if (speed(get(motion, "speed"), 1) != 1 || speed(get(motion, "endSpeed"), 1) != 1 || reversed(motion)) return true;
+    const J *pts = speed_points(motion);
+    if (pts) {
+        for (const J *it = pts->child; it; it = it->next) {
+            if (it->type == J_DICT && fabs(speed(get(it, "speed"), 1) - 1.0) > 1e-4) return true;
+        }
+    }
+    return false;
+}
+
+static double integrate_speed_points(const J *pts, double len, double t, bool past) {
+    double flat[48];
+    int n = 0;
+    for (const J *it = pts->child; it && n < 24; it = it->next) {
+        if (it->type != J_DICT) continue;
+        flat[n * 2] = limit(num(get(it, "t"), 0), 0, 1);
+        flat[n * 2 + 1] = speed(get(it, "speed"), 1) * 100.0;
+        n++;
+    }
+    if (!n) return fmax(0, t);
+    return crimson_blood_speed_source_ms(flat, (size_t)(n * 2), (uint64_t)n, len, t, past ? 1 : 0);
+}
 
 // Durations are stored in whole milliseconds, rounded down, and trims rounded up: this finds the frames again.
 static double whole_frames(const J *clip, double ms) {
@@ -846,6 +873,10 @@ double source_time(const J *clip, const J *motion, double local_ms, bool past) {
     double t = local_ms + round(offset / frame) * frame;
     if (!past) t = limit(t, 0, len);
     if (reversed(motion)) t = len - t - frame;
+    const J *pts = speed_points(motion);
+    if (pts && pts->count >= 2) {
+        return fmax(0, fmax(0, in - offset) + integrate_speed_points(pts, len, t, past)) / 1000;
+    }
     double on = limit(t, 0, len), beyond = past ? (t - on) * (t > len ? b : a) : 0;
     return fmax(0, fmax(0, in - offset) + on * (a + (b - a) * on / (2 * len)) + beyond) / 1000;
 }

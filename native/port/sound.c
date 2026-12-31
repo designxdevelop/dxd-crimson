@@ -106,7 +106,7 @@ static void read_sound(Sound *s) {
 // ---- The mix --------------------------------------------------------------------------------
 
 typedef struct { double at; float gain; } Knob;
-typedef struct { const char *path; double at, len, in; Knob *knobs; int count; Sound *_Atomic sound; } Track; // seconds
+typedef struct { const char *path; double at, len, in; float pan_l, pan_r; Knob *knobs; int count; Sound *_Atomic sound; } Track; // seconds
 struct Mix { atomic_int refs; int n; Track track[]; };
 typedef struct { Mix *m; Track *t; } Fetch;
 
@@ -139,10 +139,14 @@ static void fetch(void *arg) {
     unlock(shelf);
 }
 
-static void track(Mix *m, const char *path, double at, double len, double in, const J *env, float gain) {
+static void track(Mix *m, const char *path, double at, double len, double in, const J *env, float gain, double pan) {
     if (!*path || len <= 0) return;
+    double norm = fmin(1.0, fmax(0.0, (pan + 1.0) * 0.5));
+    double angle = norm * 1.57079632679;
+    float pl = pan == 0.0 ? 1.0f : (float)(cos(angle) * 1.41421356);
+    float pr = pan == 0.0 ? 1.0f : (float)(sin(angle) * 1.41421356);
     Track *t = &m->track[m->n++];
-    *t = (Track){ .path = copy_str(path), .at = at, .len = len, .in = in, .count = env ? (int)env->count : 1 };
+    *t = (Track){ .path = copy_str(path), .at = at, .len = len, .in = in, .pan_l = pl, .pan_r = pr, .count = env ? (int)env->count : 1 };
     t->knobs = zalloc((size_t)t->count * sizeof *t->knobs);
     t->knobs[0].gain = gain;
     int i = 0;
@@ -155,12 +159,12 @@ Mix *mix_new(const J *edit) {
     Mix *m = zalloc(sizeof *m + (size_t)((video ? video->count : 0) + (audio ? audio->count : 0)) * sizeof(Track));
     for (const J *c = video ? video->child : NULL; c; c = c->next) {
         float gain = (float)num(get(c, "gain"), 0);
-        if (gain > 0) track(m, str(get(c, "path")), num(get(c, "at"), 0) / fps, num(get(c, "len"), 0) / fps, num(get(c, "in_ms"), 0) / 1000, NULL, gain);
+        if (gain > 0) track(m, str(get(c, "path")), num(get(c, "at"), 0) / fps, num(get(c, "len"), 0) / fps, num(get(c, "in_ms"), 0) / 1000, NULL, gain, 0.0);
     }
     for (const J *c = audio ? audio->child : NULL; c; c = c->next) {
         double at = num(get(c, "at_ms"), 0) / 1000;
         const J *env = get(c, "env");
-        if (env && env->child) track(m, str(get(c, "path")), at, fmin(num(get(c, "len_ms"), 0) / 1000, end - at), num(get(c, "in_ms"), 0) / 1000, env, 0);
+        if (env && env->child) track(m, str(get(c, "path")), at, fmin(num(get(c, "len_ms"), 0) / 1000, end - at), num(get(c, "in_ms"), 0) / 1000, env, 0, num(get(c, "pan"), 0));
     }
     atomic_store(&m->refs, 1 + m->n);
     for (int i = 0, n = m->n; i < n; i++) {
@@ -201,7 +205,7 @@ void mix_into(Mix *m, double at, double speed, float *out, int n) {
                 for (int side = 0; side < 2; side++) {
                     float v = sample(s, whole, have, side);
                     if (part > 0) v += (sample(s, whole + 1, have, side) - v) * part;
-                    out[i * 2 + side] += v * g;
+                    out[i * 2 + side] += v * g * (side == 0 ? t->pan_l : t->pan_r);
                 }
             }
         }

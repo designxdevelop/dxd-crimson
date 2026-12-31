@@ -187,6 +187,15 @@ pub fn project_revision(p: Project) -> str {
     direction_hash(std.json.encode(clean))
 }
 
+/// Compare the file references as stored. A portable document can be
+/// renamed or copied between applying the cuts and undoing them.
+priv fn stored_revision(root: str, p: Project) -> str needs { std.sys.Fs } fails { CrimsonError } {
+    if !is_document(root) { return project_revision(p) }
+    let copy = p.clone()
+    relocate_project(mut copy, project_dir(root, p.id)?, "")?
+    project_revision(copy)
+}
+
 priv fn ep_str(v: std.json.Value, key: str, fallback: str) -> str {
     if v.get_view(key) is .Some(x) {
         if x.as_str() is .Some(s) { return s.clone() }
@@ -1623,26 +1632,32 @@ pub fn apply_edit_plan(root: str, p: Project, plan: EditPlan, key_arg: str, dry_
     if !enriched.checks.ok {
         fail crimson_err("plan_conflict", "Plan has blocking conflicts: ${std.text.join(enriched.checks.conflicts.clone(), " ")}")
     }
-    // Snapshot before the single save; if saving fails, remove only this new snapshot.
-    if !key.is_empty() {
+    let stored_receipt = receipt.clone()
+    stored_receipt.result_json = std.json.encode(result)
+    save_edit_group(root, p, move work, move stored_receipt)?
+    result
+}
+
+/// Commit a validated edit as one reversible operation. Beat cuts share
+/// the same receipt, snapshot and stale-undo check as typed edit plans.
+priv fn save_edit_group(root: str, p: Project, move next: Project, move receipt: PlanReceipt) needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    let home = project_dir(root, p.id)?
+    let snapshot_path = ep_snapshot_file(home, receipt.key)
+    if !snapshot_path.is_empty() {
         let dir = std.path.join(home, "versions/plans")
         try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail crimson_err("fs_error", "Could not create plan snapshot folder: $e") }
-        let snap = PlanSnapshot { schema: 1, key: key.clone(), project_id: p.id.clone(), revision: before_rev.clone(), created_ms: now, project: p.clone() }
+        let snap = PlanSnapshot { key: receipt.key.clone(), project_id: p.id.clone(), revision: receipt.revision.clone(), created_ms: receipt.applied_ms, project: p.clone() }
+        if is_document(root) { relocate_project(mut snap.project, home, "")? }
         let raw = std.json.encode(snap)
         let pretty = ep_pretty(raw)
-        try { std.sys.Fs.write_atomic(snapshot_path.clone(), std.bytes.of_str(pretty))? } catch { e => fail crimson_err("fs_error", "Could not write plan snapshot: $e") }
+        try { std.sys.Fs.write_atomic(snapshot_path, std.bytes.of_str(pretty))? } catch { e => fail crimson_err("fs_error", "Could not write plan snapshot: $e") }
     }
-    let out = result.clone()
-    let stored_receipt = receipt.clone()
-    stored_receipt.result_json = std.json.encode(out.clone())
-    let next = work.clone()
-    next.applied_plans.push(stored_receipt)
+    next.applied_plans.push(move receipt)
     let saved: Result<Project, CrimsonError> = try { save_project(root, move next)? }
     if saved is .Err(e) {
         if !snapshot_path.is_empty() { remove_if_exists(snapshot_path) }
         fail e
     }
-    out
 }
 
 /// Restore the snapshot made by a plan key and remove its receipt and snapshot.
@@ -1661,12 +1676,13 @@ pub fn undo_edit_plan(root: str, p: Project, key_arg: str) -> PlanUndoResult nee
     let before_rev = project_revision(p)
     // Refuse to erase later edits made after the plan being undone.
     for r in p.applied_plans {
-        if r.key == key && !r.after_revision.is_empty() && r.after_revision != before_rev {
+        if r.key == key && !r.after_revision.is_empty() && r.after_revision != before_rev && r.after_revision != stored_revision(root, p)? {
             fail crimson_err("stale_undo", "Plan '$key' is not the latest change (expected revision ${r.after_revision}, current $before_rev). Undo later plans first.")
         }
     }
     let removed = p.applied_plans.any(|r| r.key == key)
     let restored = snap.project.clone()
+    if is_document(root) { relocate_project(mut restored, "", home)? }
     restored.id = p.id.clone()
     // Preserve append-only spending history across undo.
     restored.ledger = p.ledger.clone()

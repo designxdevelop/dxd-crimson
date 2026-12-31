@@ -1,0 +1,390 @@
+namespace dxd_crimson
+
+@derive(std.Json, std.Eq, Copy)
+pub struct SpeedPoint {
+    pub t: f64,
+    pub speed: f64,
+}
+
+@derive(std.Json, std.Eq)
+pub struct SpeedRampSpec {
+    pub points: Vec<SpeedPoint> = [],
+    pub reverse: bool = false,
+    pub preset: str = "",
+}
+
+pub const SPEED_PRESETS: [(str, str); 9] = [
+    ("normal", "Normal"),
+    ("slow_50", "Half"),
+    ("slow_25", "Quarter"),
+    ("fast_200", "2× fast"),
+    ("ramp_in", "Ramp in"),
+    ("ramp_out", "Ramp out"),
+    ("speed_bump", "Slow middle"),
+    ("hero_slow", "Hero slow"),
+    ("freeze_end", "Freeze end"),
+]
+
+pub fn speed_preset_points(preset: str) -> Vec<SpeedPoint> fails { CrimsonError } {
+    match preset {
+        "normal" => [SpeedPoint { t: 0.0, speed: 100.0 }, SpeedPoint { t: 1.0, speed: 100.0 }],
+        "slow_50" => [SpeedPoint { t: 0.0, speed: 50.0 }, SpeedPoint { t: 1.0, speed: 50.0 }],
+        "slow_25" => [SpeedPoint { t: 0.0, speed: 25.0 }, SpeedPoint { t: 1.0, speed: 25.0 }],
+        "fast_200" => [SpeedPoint { t: 0.0, speed: 200.0 }, SpeedPoint { t: 1.0, speed: 200.0 }],
+        "ramp_in" => [
+            SpeedPoint { t: 0.0, speed: 200.0 },
+            SpeedPoint { t: 0.35, speed: 50.0 },
+            SpeedPoint { t: 1.0, speed: 100.0 },
+        ],
+        "ramp_out" => [
+            SpeedPoint { t: 0.0, speed: 100.0 },
+            SpeedPoint { t: 0.65, speed: 50.0 },
+            SpeedPoint { t: 1.0, speed: 200.0 },
+        ],
+        "speed_bump" => [
+            SpeedPoint { t: 0.0, speed: 100.0 },
+            SpeedPoint { t: 0.3, speed: 30.0 },
+            SpeedPoint { t: 0.7, speed: 30.0 },
+            SpeedPoint { t: 1.0, speed: 100.0 },
+        ],
+        "hero_slow" => [
+            SpeedPoint { t: 0.0, speed: 250.0 },
+            SpeedPoint { t: 0.25, speed: 25.0 },
+            SpeedPoint { t: 0.75, speed: 25.0 },
+            SpeedPoint { t: 1.0, speed: 250.0 },
+        ],
+        "freeze_end" => [
+            SpeedPoint { t: 0.0, speed: 100.0 },
+            SpeedPoint { t: 0.65, speed: 100.0 },
+            SpeedPoint { t: 0.75, speed: 0.0 },
+            SpeedPoint { t: 1.0, speed: 0.0 },
+        ],
+        _ => fail crimson_err("bad_speed", "Unknown speed preset '$preset'. Choose normal, slow_50, slow_25, fast_200, ramp_in, ramp_out, speed_bump, hero_slow or freeze_end."),
+    }
+}
+
+pub fn normalize_speed_points(raw: [SpeedPoint]) -> Vec<SpeedPoint> fails { CrimsonError } {
+    if raw.is_empty() { return [SpeedPoint { t: 0.0, speed: 100.0 }, SpeedPoint { t: 1.0, speed: 100.0 }] }
+    if raw.len() > 24 { fail crimson_err("bad_speed", "Use at most 24 speed ramp points.") }
+    let pts = raw.to_vec()
+    for i in 0..pts.len() {
+        if !std.f64.is_finite(pts[i].t) || !std.f64.is_finite(pts[i].speed) {
+            fail crimson_err("bad_speed", "Speed ramp times and speeds must be finite numbers.")
+        }
+        pts[i].t = std.f64.clamp(pts[i].t, 0.0, 1.0)
+        pts[i].speed = std.f64.clamp(pts[i].speed, 0.0, 1600.0)
+    }
+    pts.sort_by(|a, b| a.t.cmp(b.t))
+    let clean: Vec<SpeedPoint> = []
+    for pt in pts {
+        if !clean.is_empty() && std.f64.abs(pt.t - clean[clean.len() - 1].t) < 0.0001 {
+            let last = clean.len() - 1
+            clean[last] = pt
+        } else {
+            clean.push(pt)
+        }
+    }
+    if clean.len() == 1 {
+        let s = clean[0].speed
+        return [SpeedPoint { t: 0.0, speed: s }, SpeedPoint { t: 1.0, speed: s }]
+    }
+    if clean[0].t > 0.0 {
+        let first = SpeedPoint { t: 0.0, speed: clean[0].speed }
+        let _ = try clean.insert(0, first)
+    }
+    if clean[clean.len() - 1].t < 1.0 {
+        clean.push(SpeedPoint { t: 1.0, speed: clean[clean.len() - 1].speed })
+    }
+    clean
+}
+
+/// Evaluates speed (as rate multiplier, 1.0 = 100%) at normalized `u` in [0, 1].
+pub fn speed_rate_at(points: [SpeedPoint], u: f64) -> f64 {
+    if points.is_empty() { return 1.0 }
+    let x = std.f64.clamp(u, 0.0, 1.0)
+    if x <= points[0].t { return std.f64.clamp(points[0].speed, 0.0, 1600.0) / 100.0 }
+    for i in 1..points.len() {
+        let a = points[i - 1]
+        let b = points[i]
+        if x <= b.t {
+            let span = b.t - a.t
+            let frac = if span > 1e-9 { (x - a.t) / span } else { 0.0 }
+            let s = a.speed + (b.speed - a.speed) * frac
+            return std.f64.clamp(s, 0.0, 1600.0) / 100.0
+        }
+    }
+    std.f64.clamp(points[points.len() - 1].speed, 0.0, 1600.0) / 100.0
+}
+
+/// Exact piecewise-linear integral of a speed curve over `on_ms` in `[0, len_ms]`.
+/// Mirrors `sourceTime` in `native/crimson_render.m` and `source_time` in `native/port/media.c`.
+pub fn integrate_speed_points(points: [SpeedPoint], len_ms: f64, local_ms: f64, past: bool) -> f64 {
+    if len_ms <= 0.0 || points.is_empty() { return std.num.max(0.0, local_ms) }
+    let r_first = std.f64.clamp(points[0].speed, 0.0, 1600.0) / 100.0
+    let r_last = std.f64.clamp(points[points.len() - 1].speed, 0.0, 1600.0) / 100.0
+    let t = if past { local_ms } else { std.f64.clamp(local_ms, 0.0, len_ms) }
+    let on = std.f64.clamp(t, 0.0, len_ms)
+    let area = 0.0
+    let prev_t = 0.0
+    let prev_r = r_first
+    for i in 0..points.len() {
+        let pt_t = std.f64.clamp(points[i].t, 0.0, 1.0) * len_ms
+        let pt_r = std.f64.clamp(points[i].speed, 0.0, 1600.0) / 100.0
+        if pt_t > prev_t {
+            if on <= prev_t { break }
+            let seg_end = std.num.min(on, pt_t)
+            let span = pt_t - prev_t
+            let r_end = prev_r + (pt_r - prev_r) * ((seg_end - prev_t) / span)
+            area += (seg_end - prev_t) * 0.5 * (prev_r + r_end)
+            prev_t = seg_end
+            prev_r = r_end
+            if seg_end < pt_t { break }
+        }
+        prev_t = pt_t
+        prev_r = pt_r
+    }
+    if on > prev_t {
+        area += (on - prev_t) * r_last
+    }
+    let beyond = if !past { 0.0 } else if t > len_ms { (t - len_ms) * r_last } else if t < 0.0 { t * r_first } else { 0.0 }
+    area + beyond
+}
+
+/// Average playback rate across `[0, 1]` of the normalized curve.
+pub fn speed_curve_avg_rate(points: [SpeedPoint]) -> f64 {
+    integrate_speed_points(points, 1000.0, 1000.0, false) / 1000.0
+}
+
+pub fn speed_curve_source_ms(points: [SpeedPoint], timeline_ms: u64) -> u64 {
+    std.f64.round(integrate_speed_points(points, timeline_ms.to_f64(), timeline_ms.to_f64(), false)).to_u64()
+}
+
+/// Timeline duration needed so the normalized curve consumes `source_ms`.
+pub fn fit_duration_for_source_ms(points: [SpeedPoint], source_ms: u64, fps: u64) -> u64 fails { CrimsonError } {
+    let avg = speed_curve_avg_rate(points)
+    if avg <= 0.01 {
+        fail crimson_err("bad_speed", "Cannot fit duration for a completely frozen speed curve.")
+    }
+    let min_ms = std.num.max(frames_to_ms(MIN_CLIP_FRAMES, fps), 100u64)
+    let raw = std.f64.round(source_ms.to_f64() / avg).to_u64()
+    std.num.clamp(raw, min_ms, 3_600_000u64)
+}
+
+pub fn motion_speed_points(motion: std.json.Value) -> Vec<SpeedPoint> {
+    if motion.get_view("speedPoints") is .Some(raw) && raw is .List { items } && items.len() > 0 {
+        let out: Vec<SpeedPoint> = []
+        for i in 0..items.len() {
+            let item = items[i].clone()
+            if item.get_view("t") is .Some(tv) && item.get_view("speed") is .Some(sv) {
+                if tv.as_f64() is .Some(t) && sv.as_f64() is .Some(sp) {
+                    out.push(SpeedPoint { t: std.f64.clamp(t, 0.0, 1.0), speed: std.f64.clamp(sp, 0.0, 1600.0) })
+                }
+            }
+        }
+        if !out.is_empty() {
+            if (try normalize_speed_points(out)) is .Ok(norm) { return norm }
+        }
+    }
+    let a = if motion.get_view("speed") is .Some(v) { v.as_f64() ?? 100.0 } else { 100.0 }
+    let b = if motion.get_view("endSpeed") is .Some(v) { v.as_f64() ?? a } else { a }
+    [SpeedPoint { t: 0.0, speed: std.f64.clamp(a, 0.0, 1600.0) }, SpeedPoint { t: 1.0, speed: std.f64.clamp(b, 0.0, 1600.0) }]
+}
+
+pub fn motion_speed_spec(motion: std.json.Value) -> SpeedRampSpec {
+    let rev = motion.get_view("reverse") is .Some(r) && r.as_bool() == .Some(true)
+    let preset = json_text(motion, "speedPreset")
+    SpeedRampSpec { points: motion_speed_points(motion), reverse: rev, preset }
+}
+
+pub fn is_identity_speed(spec: SpeedRampSpec) -> bool {
+    if spec.reverse { return false }
+    for pt in spec.points {
+        if std.f64.abs(pt.speed - 100.0) > 0.01 { return false }
+    }
+    true
+}
+
+pub fn speed_points_retimed(motion: std.json.Value) -> bool {
+    let .Some(raw) = motion.get_view("speedPoints") else { return false }
+    let .List { items } = raw else { return false }
+    for i in 0..items.len() {
+        let item = items[i].clone()
+        if item.get_view("speed") is .Some(sv) {
+            if sv.as_f64() is .Some(sp) {
+                if std.f64.abs(sp - 100.0) > 0.01 { return true }
+            }
+        }
+    }
+    false
+}
+
+pub fn parse_speed_points_arg(raw: str) -> Vec<SpeedPoint> fails { CrimsonError } {
+    let out: Vec<SpeedPoint> = []
+    for part in raw.split(",") {
+        let pair = part.trim().split(":")
+        if pair.len() != 2 { fail crimson_err("bad_speed", "Use t:speed pairs like '0:200,0.4:25,0.7:25,1:100'.") }
+        let .Ok(t) = (try std.num.parse_f64(pair[0].trim())) else { fail crimson_err("bad_speed", "Invalid time '${pair[0]}'.") }
+        let .Ok(sp) = (try std.num.parse_f64(pair[1].trim())) else { fail crimson_err("bad_speed", "Invalid speed '${pair[1]}'.") }
+        out.push(SpeedPoint { t, speed: sp })
+    }
+    normalize_speed_points(out)?
+}
+
+pub fn set_shot_speed_ramp(mut s: Shot, spec: SpeedRampSpec, fit_duration: bool, fps: u64) fails { CrimsonError } {
+    let points = normalize_speed_points(spec.points)?
+    let obj = if s.motion is .Object { .. } { s.motion.clone() } else { std.json.Value.parse("{}") ?? .Null }
+    if is_identity_speed(SpeedRampSpec { points: points.clone(), reverse: spec.reverse, preset: "" }) {
+        remove_json_key(mut obj, "speed")
+        remove_json_key(mut obj, "endSpeed")
+        remove_json_key(mut obj, "speedPoints")
+        remove_json_key(mut obj, "speedPreset")
+        remove_json_key(mut obj, "reverse")
+        s.motion_span_ms = 0
+        s.motion_offset_ms = 0
+        s.motion = if obj.len() == 0 { .Null } else { move obj }
+        return
+    }
+    let first_speed = points[0].speed
+    let last_speed = points[points.len() - 1].speed
+    set_json_f64(mut obj, "speed", first_speed)
+    if points.len() == 2 && std.f64.abs(first_speed - last_speed) < 0.01 {
+        remove_json_key(mut obj, "endSpeed")
+        remove_json_key(mut obj, "speedPoints")
+    } else if points.len() == 2 {
+        set_json_f64(mut obj, "endSpeed", last_speed)
+        remove_json_key(mut obj, "speedPoints")
+    } else {
+        set_json_f64(mut obj, "endSpeed", last_speed)
+        let encoded = std.json.encode(points)
+        set_json(mut obj, "speedPoints", std.json.Value.parse(encoded) ?? .Null)
+    }
+    if spec.reverse { set_json(mut obj, "reverse", .Bool { value: true }) }
+    else { remove_json_key(mut obj, "reverse") }
+    if !spec.preset.is_empty() { set_json(mut obj, "speedPreset", .Str { value: spec.preset.clone() }) }
+    else { remove_json_key(mut obj, "speedPreset") }
+    s.motion = move obj
+    if fit_duration && s.source_ms > s.trim_in_ms {
+        let avail = s.source_ms - s.trim_in_ms
+        s.duration_ms = fit_duration_for_source_ms(points, avail, fps)?
+    }
+    s.motion_span_ms = s.duration_ms
+    s.motion_offset_ms = 0
+}
+
+pub fn remove_json_key(mut obj: std.json.Value, key: str) {
+    let new_keys: Vec<str> = []
+    let new_vals: Vec<std.json.Value> = []
+    let found = false
+    if obj is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == key { found = true }
+            else {
+                new_keys.push(keys[i].clone())
+                new_vals.push(values[i].clone())
+            }
+        }
+    }
+    if found {
+        let out = "{"
+        for i in 0..new_keys.len() {
+            if i > 0 { out.push(",") }
+            out.push("${std.json.encode(new_keys[i])}:${new_vals[i].encode()}")
+        }
+        out.push("}")
+        obj = std.json.Value.parse(out) ?? .Null
+    }
+}
+
+pub fn json_f64(value: f64) -> std.json.Value {
+    let n = if std.f64.is_finite(value) { value } else { 0.0 }
+    if std.f64.floor(n) == n && std.f64.abs(n) <= 1.0e15 {
+        .Number { value: std.json.Number { text: "${n.to_i64()}" } }
+    } else {
+        .Number { value: std.json.Number { text: "$n" } }
+    }
+}
+
+pub fn set_json_f64(mut obj: std.json.Value, key: str, value: f64) {
+    set_json(mut obj, key, json_f64(value))
+}
+
+pub fn speed_label_for(s: Shot) -> str {
+    if !retimed(s.motion) { return "" }
+    let spec = motion_speed_spec(s.motion)
+    if spec.reverse && spec.points.len() == 2 && std.f64.abs(spec.points[0].speed - 100.0) < 0.01 && std.f64.abs(spec.points[1].speed - 100.0) < 0.01 {
+        return "Reverse"
+    }
+    if !spec.preset.is_empty() {
+        for (id, name) in SPEED_PRESETS { if id == spec.preset { return name.clone() } }
+    }
+    if spec.points.len() > 2 { return "Speed ramp" }
+    let sp = spec.points[0].speed.to_i64()
+    if std.f64.abs(spec.points[0].speed - spec.points[1].speed) < 0.01 { return "${sp}%" }
+    "${sp}→${spec.points[1].speed.to_i64()}%"
+}
+
+pub fn transition_display_name(sp: TransitionSpec) -> str {
+    let kind = sp.kind
+    let dir = sp.direction
+    let color = std.text.lower(sp.color)
+    match kind {
+        "fade" | "dissolve" => "Fade",
+        "dip" => if color.contains("fff") || color.contains("white") { "Dip white" } else { "Dip black" },
+        "wipe" | "mask_wipe" => match dir {
+            "right" => "Wipe right",
+            "up" => "Wipe up",
+            "down" => "Wipe down",
+            "in" => "Wipe in",
+            "out" => "Wipe out",
+            _ => "Wipe left",
+        },
+        "slide" => match dir {
+            "right" => "Slide right",
+            "up" => "Slide up",
+            "down" => "Slide down",
+            _ => "Slide left",
+        },
+        "zoom" | "custom" => "Zoom blur",
+        "blur" => "Blur",
+        "cut" | "" => "Cut",
+        _ => kind.clone(),
+    }
+}
+
+/// Evaluates transition easing using Blood's first-party `motion` package.
+/// Empty or `"linear"` easing stays strictly linear to preserve exact fade curves.
+pub fn eval_transition_ease(t: f64, easing: str) -> f64 {
+    let u = std.f64.clamp(t, 0.0, 1.0).to_f32()
+    match easing {
+        "" | "linear" => u.to_f64(),
+        "ease_in" | "easeIn" | "cubic_in" => motion.ease_at(motion.Ease.CubicIn, u).to_f64(),
+        "ease_out" | "easeOut" | "quad_out" => motion.ease_at(motion.Ease.QuadOut, u).to_f64(),
+        "cubic_out" => motion.ease_at(motion.Ease.CubicOut, u).to_f64(),
+        "ease_in_out" | "easeInOut" | "smooth" => motion.ease_at(motion.Ease.Smoothstep, u).to_f64(),
+        "quad_in_out" => motion.ease_at(motion.Ease.QuadInOut, u).to_f64(),
+        "cubic_in_out" => motion.ease_at(motion.Ease.CubicInOut, u).to_f64(),
+        "expo_out" => motion.ease_at(motion.Ease.ExpoOut, u).to_f64(),
+        "expo_in_out" => motion.ease_at(motion.Ease.ExpoInOut, u).to_f64(),
+        "snap" => motion.ease_at(motion.Ease.snap(), u).to_f64(),
+        "whip" => motion.ease_at(motion.Ease.whip(), u).to_f64(),
+        "glide" => motion.ease_at(motion.Ease.glide(), u).to_f64(),
+        "back_out" => motion.ease_at(motion.Ease.BackOut, u).to_f64(),
+        _ => u.to_f64(),
+    }
+}
+
+/// Trapezoid speed-curve integrator over flattened `[t0, speed0, t1, speed1, ...]` pairs.
+/// Shared by both Blood and native C/Obj-C compositors via `crimson_blood_speed_source_ms`.
+pub fn eval_speed_points_raw(pts: [f64], count: u64, len_ms: f64, t_in: f64, past: bool) -> f64 {
+    let n = std.num.min(count, std.num.min(24u64, pts.len() / 2u64))
+    if n == 0 || len_ms <= 0.0 { return std.num.max(0.0, t_in) }
+    let items: Vec<SpeedPoint> = []
+    for i in 0..n {
+        items.push(SpeedPoint {
+            t: std.f64.clamp(pts[i * 2], 0.0, 1.0),
+            speed: std.f64.clamp(pts[i * 2 + 1], 0.0, 1600.0),
+        })
+    }
+    items.sort_by(|a, b| a.t.cmp(b.t))
+    integrate_speed_points(items, len_ms, t_in, past)
+}

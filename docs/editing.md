@@ -25,6 +25,35 @@ Use Ctrl for Command (⌘) and Alt for Option on Windows and Linux. Right-click 
 | S, Q, W | Split, trim the start, trim the end |
 | N, F, + − | Snapping, fit, zoom |
 
+## Cut video on beats
+
+In the 2.4 development build, choose the sound with the clearest pulse. A drum track works well. Beat detection runs locally on just the trimmed part of the clip.
+
+1. Select the audio clip and click **Detect beats** in its inspector or above the timeline. For a rendered Bloodsynth music clip, Crimson uses the score's quarter notes, including rests and repeats.
+2. Play or scrub the timeline. The small ticks under the ruler mark beats. Lines on the video track show the proposed splits. Click the timecode to go to the displayed cut, or use the arrows to review the others.
+3. Set **Cut every** to 1, 2, 4 or 8 beats. **First beat** chooses where to start counting in that interval. **Cut offset** moves all proposed cuts up to one second earlier or later, one frame at a time. **Skip** omits one beat and **Restore** brings it back.
+4. Click **Apply** to split the main video track into separately editable pieces. Their order and playback timing stay the same. Sounds, overlays and existing markers stay in place. One **Undo** removes all the splits.
+
+**Snap to beats** starts off. Turn it on to line up the playhead and clip drags with the original beat ticks while **Snap** is enabled. Moving an existing sound is always a separate edit. The cut offset only moves the lines.
+
+While reviewing other clips, use **Beat cuts** above the timeline to return to the sound. Close the preview with **×** to clear the ticks, cut lines and snap targets. Moving, trimming or replacing the source also clears the preview. Nothing from the preview is saved.
+
+For recordings, choose up to 30 minutes with at least four clear beats. The detector looks for a pulse around 60–200 BPM and marks measured hits, leaving gaps in quiet passages. Use **0.5× / 1× / 2×** to resolve half-time or double-time tempo ambiguity. Existing cuts, pieces shorter than two frames and cuts that would shorten a fade are excluded. Skipped beats remain visible as faint shortened ticks so they are easy to restore. If more than 1,024 cuts fit, increase the interval or shorten the selection.
+
+## Timing, Look, Frame and Audio Mixer (2.4 & 2.5)
+
+Selecting a shot opens four cohesive inspector tabs — **Clip**, **Timing**, **Look** and **Frame** — keeping the default **Clip** tab clean while showing clickable badges only for active edits.
+
+- **Timing** — Apply multi-point speed-ramp presets (`Normal`, `Slow 50%`, `Slow 25%`, `Fast 2×`, `Ramp in`, `Ramp out`, `Speed bump`, `Hero slow`, `Freeze end`), step and edit individual curve points, toggle **Reverse**, **Fit length** to source frames, or **Reset**.
+- **Look → Transition** — Apply real compositor transitions (`Cut`, `Fade`, `Dip black`, `Dip white`, `Wipe left`, `Wipe right`, `Wipe up`, `Slide left`, `Slide right`, `Zoom blur`), adjust duration and easing, and use **Loop cut** to audition the cut continuously.
+- **Look → Color** — Adjust exposure, contrast, saturation, temperature, tint, shadows and highlights; pick starter 3D `.cube` LUTs with intensity (`50%`, `75%`, `100%`); or **Match color** to another shot.
+- **Look → Effects** — Apply copy-on-apply effect presets (preserving speed ramps and framing), save the current shot as a reusable preset, or clear effects.
+- **Frame → Reframe** — Run offline saliency **Auto-reframe** for `9:16`, `1:1`, `4:5` or `16:9` with internal scene-cut snapping and edge-safe framing keyframes.
+- **Frame → Track** — Track a moving subject into a `null` rig layer and add a tracked callout; layers also offer **Follow track** shortcuts in the layer inspector.
+- **Frame → Mask** — Run offline **Remove background** (Vision on macOS with FFmpeg fallback), add **Title behind subject**, or apply chroma green/blue, luma, and linear wipe masks with invert and clear.
+- **Audio, Sections & Mixer** — Adjust per-clip **Pan** (`L50 | C | R50`, `−10 / +10`), **Repeat ×2** linked loops (Bloodsynth edits sync across linked copies while preserving placements and off-grid SFX), and add colored song **Sections** shown along the ruler. Click **Mixer** beside **Snap** above the timeline to open the 5-bus **Audio mixer** (volume, pan, mute/solo, HPF, 3-band EQ, compressor, reverb, Voice → Music sidechain ducking, loudness target, and synchronized WAV **Export stems**).
+- **Templates** — Open **Templates** from the layer inspector or Motion sheet to jump straight to **Workshop → Graphics** (18 built-in templates plus saved selections).
+
 ## Several timelines
 
 A project can hold more than one timeline: the full film and a teaser, or two storyboards to compare. Click the name of the timeline beside the project's name to add, copy, rename, open or delete one. Each has its own storyboard, clips and sound. All of them share the project's media, so a copy takes no extra room. Crimson opens the one you worked on last.

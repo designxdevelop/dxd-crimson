@@ -1,0 +1,168 @@
+namespace dxd_crimson
+
+// Song arrangement sections and linked audio loops.
+// Editing one loop propagates score/render data to every instance in its `loop_group`
+// while preserving each clip's placement, trims, fades, anchors and section tags —
+// and never touching unrelated or deliberately off-grid sound effects.
+
+pub const SECTION_COLORS: [str; 6] = ["#c29248", "#4d90c8", "#c85c6b", "#59a87a", "#9370c4", "#b87a4e"]
+
+priv fn next_section_id(p: Project) -> str {
+    let n = p.sections.len() + 1
+    loop {
+        let id = "sec-${pad2(n)}"
+        if !p.sections.any(|s| s.id == id) { return id }
+        n += 1
+    }
+}
+
+pub fn add_section(mut p: Project, name: str, start_ms: u64, duration_ms: u64, color: str) -> MusicSection fails { CrimsonError } {
+    let clean = name.trim().clone()
+    if clean.is_empty() { fail crimson_err("bad_section", "Give the section a name (e.g. Intro, Verse, Chorus, Drop).") }
+    let sec = MusicSection {
+        id: next_section_id(p),
+        name: clean,
+        start_ms,
+        duration_ms: if duration_ms == 0 { 8000 } else { duration_ms },
+        color: if color.trim().is_empty() { SECTION_COLORS[p.sections.len() % SECTION_COLORS.len()].clone() } else { color.trim().clone() },
+    }
+    p.sections.push(sec.clone())
+    p.sections.sort_by(|a, b| a.start_ms.cmp(b.start_ms))
+    sec
+}
+
+pub fn remove_section(mut p: Project, id_or_name: str) -> bool {
+    let low = std.text.lower(id_or_name.trim())
+    let found: Option<u64> = .None
+    for i in 0..p.sections.len() {
+        if p.sections[i].id == id_or_name || std.text.lower(p.sections[i].name.clone()) == low {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(ix) = found else { return false }
+    let removed_id = p.sections[ix].id.clone()
+    let _ = p.sections.try_remove(ix)
+    for c in mut p.audio_clips {
+        if c.section == removed_id { c.section = "" }
+    }
+    true
+}
+
+pub fn move_section(mut p: Project, id_or_name: str, new_start_ms: u64, move_clips: bool) -> bool {
+    let low = std.text.lower(id_or_name.trim())
+    let found: Option<u64> = .None
+    for i in 0..p.sections.len() {
+        if p.sections[i].id == id_or_name || std.text.lower(p.sections[i].name.clone()) == low {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(ix) = found else { return false }
+    let old_start = p.sections[ix].start_ms
+    let sec_id = p.sections[ix].id.clone()
+    p.sections[ix].start_ms = new_start_ms
+    if move_clips {
+        let delta = new_start_ms.to_i64() - old_start.to_i64()
+        for c in mut p.audio_clips {
+            if c.section == sec_id {
+                let target = c.start_ms.to_i64() + delta
+                c.start_ms = if target < 0 { 0 } else { target.to_u64() }
+            }
+        }
+    }
+    p.sections.sort_by(|a, b| a.start_ms.cmp(b.start_ms))
+    true
+}
+
+pub fn linked_loop_count(p: Project, group: str) -> u64 {
+    if group.is_empty() { return 0 }
+    let n = 0u64
+    for c in p.audio_clips { if c.loop_group == group { n += 1 } }
+    n
+}
+
+priv fn new_loop_group_id(p: Project, base: str) -> str {
+    let stem = slugify(base)
+    let id = "loop-${if stem.is_empty() { "part" } else { stem }}"
+    if !p.audio_clips.any(|c| c.loop_group == id) { return id }
+    let n = 2u64
+    while p.audio_clips.any(|c| c.loop_group == "$id-$n") { n += 1 }
+    "$id-$n"
+}
+
+/// Repeats `clip_id` `count` additional times as linked copies sharing one `loop_group`.
+/// Returns the IDs of all newly created copies.
+pub fn repeat_linked_loop(mut p: Project, clip_id: str, count: u64, gap_ms: u64) -> Vec<str> fails { CrimsonError } {
+    if count == 0 || count > 64 { fail crimson_err("bad_loop", "Repeat between 1 and 64 linked copies.") }
+    let .Some(ix) = find_audio_index(p, clip_id) else { fail crimson_err("not_found", "Audio clip '$clip_id' not found.") }
+    let group = if p.audio_clips[ix].loop_group.is_empty() {
+        let g = new_loop_group_id(p, p.audio_clips[ix].name)
+        p.audio_clips[ix].loop_group = g.clone()
+        g
+    } else {
+        p.audio_clips[ix].loop_group.clone()
+    }
+    let src = p.audio_clips[ix].clone()
+    let step = if src.duration_ms > 0 { src.duration_ms } else if src.source_ms > 0 { src.source_ms } else { 4000 }
+    let cursor = src.start_ms + step + gap_ms
+    let created: Vec<str> = []
+    for _ in 0..count {
+        let copy = src.clone()
+        copy.id = next_audio_id(p)
+        copy.start_ms = cursor
+        copy.anchor = .None
+        copy.takes = []
+        copy.loop_group = group.clone()
+        created.push(copy.id.clone())
+        p.audio_clips.push(move copy)
+        cursor += step + gap_ms
+    }
+    created
+}
+
+/// Links existing audio clips into one shared `loop_group`.
+pub fn link_audio_clips(mut p: Project, clip_ids: [str]) -> str fails { CrimsonError } {
+    if clip_ids.len() < 2 { fail crimson_err("bad_loop", "Choose at least two clips to link.") }
+    let first_ix = find_audio_index(p, clip_ids[0]) ?? fail crimson_err("not_found", "Audio clip '${clip_ids[0]}' not found.")
+    let group = if !p.audio_clips[first_ix].loop_group.is_empty() {
+        p.audio_clips[first_ix].loop_group.clone()
+    } else {
+        new_loop_group_id(p, p.audio_clips[first_ix].name)
+    }
+    for id in clip_ids {
+        let .Some(ix) = find_audio_index(p, id) else { fail crimson_err("not_found", "Audio clip '$id' not found.") }
+        p.audio_clips[ix].loop_group = group.clone()
+    }
+    group
+}
+
+/// Detaches one clip from its `loop_group` so future edits affect only this clip.
+pub fn detach_linked_loop(mut p: Project, clip_id: str) -> bool {
+    let .Some(ix) = find_audio_index(p, clip_id) else { return false }
+    if p.audio_clips[ix].loop_group.is_empty() { return false }
+    p.audio_clips[ix].loop_group = ""
+    true
+}
+
+/// Propagates editable source/score properties from `source_clip_id` to every other clip
+/// sharing its `loop_group`. Strictly preserves each instance's `id`, `start_ms`, `trim_in_ms`,
+/// `duration_ms`, fades, `anchor`, `section` and `pan`. Never touches unlinked SFX.
+pub fn propagate_linked_loop(mut p: Project, source_clip_id: str) -> u64 {
+    let .Some(ix) = find_audio_index(p, source_clip_id) else { return 0 }
+    let group = p.audio_clips[ix].loop_group.clone()
+    if group.is_empty() { return 0 }
+    let src = p.audio_clips[ix].clone()
+    let updated = 0u64
+    for j in 0..p.audio_clips.len() {
+        if j == ix || p.audio_clips[j].loop_group != group { continue }
+        p.audio_clips[j].bloodsynth = src.bloodsynth.clone()
+        p.audio_clips[j].path = src.path.clone()
+        p.audio_clips[j].render_key = src.render_key.clone()
+        p.audio_clips[j].source_ms = src.source_ms
+        p.audio_clips[j].name = src.name.clone()
+        p.audio_clips[j].status = src.status.clone()
+        updated += 1
+    }
+    updated
+}

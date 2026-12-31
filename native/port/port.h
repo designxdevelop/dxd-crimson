@@ -117,7 +117,7 @@ typedef struct { int x, y, w, h; float *px; } Pic;
 typedef struct { double x, y, w, h; } Box;
 void pic_free(Pic *p);
 /// What a clip comes in over, on its own clock, and how much of the clip is there already (0-1).
-typedef struct { const Frame *source; const J *motion; double ms, amount; } Under;
+typedef struct { const Frame *source; const J *motion, *spec; double ms, amount; } Under;
 typedef struct Reader Reader;
 typedef struct { Reader *reader; double step; bool draft; } Exposure;
 /// `source` and `under` may be NULL. All distances are relative to the canvas; time is in milliseconds. See docs/motion.md.

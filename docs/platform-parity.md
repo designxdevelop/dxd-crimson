@@ -77,6 +77,42 @@ For 2.3, 80 additional renders covering all 12 instruments, drum hits, chords an
 
 After building Crimson, run `python3 tests/test_bloodsynth.py` and `python3 tests/test_bloodsynth_music.py` for the CLI and MCP checks and `python3 tests/test_audition.py` for the speaker-free mixer test.
 
+## Beat cuts in development for 2.4
+
+All three desktops share the same editor controls, CLI and MCP implementation. Imported audio uses the bundled FFmpeg decoder. Rendered Bloodsynth parts use the saved score. The preview lives in the editor window. Applied cuts use regular shots and the existing take ID, so older projects need no conversion.
+
+Run `python3 tests/test_beats.py --render` after building. It checks CLI, MCP, the editor's background job, portable undo and the picture and sound of 60 fps camera footage on a 24 fps timeline. Run `python3 ci/editor.py bin/crimson out` for the desktop layouts and `blood test` for the controls and edit history.
+
+The CLI, MCP and export checks passed on an Apple M2 Max and in local AlmaLinux 9 containers on that Mac, using native ARM64 and emulated x86-64. The inspector rendered at 1440 × 900, 720 × 760 and 480 × 520 on Mac, Ubuntu ARM64 and AlmaLinux x86-64. Both Linux layout checks used Mesa software Vulkan.
+
+An edit made on Mac could be undone after moving the project to either Linux build. Linux edits also reopened and could be undone on Mac. Crimson 2.3.0 read the resulting projects before and after undo.
+
+On a disposable copy of a 96-second project, 25 cuts preserved all 5,760 frames of the 640 × 360 lossless export and every decoded stereo sample at 48 kHz. A second timeline kept all 347 music clips and 36 effects in place, including 28 effects intentionally placed between sixteenth notes.
+
+The shared Blood code compiled to Windows x64 object files. Linking the Windows desktop application and running the editor, decoder and export on Windows hardware remain untested.
+
+## Creative editing and finishing in 2.4 and 2.5
+
+All 2.4 and 2.5 features share the same project model, undo history (`save_edit_group`), inspector tabs (**Clip | Timing | Look | Frame**), timeline **Mixer** sheet, focused **Templates** sheet (with **More in Workshop**), CLI and MCP implementations across macOS, Linux and Windows.
+
+| Capability | macOS | Linux / Windows C port |
+| --- | --- | --- |
+| Beat detection, probing & loudness normalization | Pure-Blood RIFF/WAVE `probe_wav_blood` in `probe_media`, `audio.decode_wav` + `PolyphaseResampler` beats, `bass_of_wav_blood` / `fit_music_wav_blood`, and `measure_lufs`/`encode_wav_i16` loudness boost for WAV stems (<= 128 MB); FFmpeg fallback for compressed audio | Same pure-Blood WAV path and FFmpeg fallback |
+| Speed ramps, transitions, easing | Blood `motion` package via unconditional `@export("crimson_blood_ease")`, `crimson_blood_keyframe_ease` and `crimson_blood_speed_source_ms` called by `native/crimson_motion.m` & `native/crimson_render.m`, plus `crimson_blood_parse_hex` | Same Blood `@export` functions plus multi-threaded `crimson_blood_transition_rows` (`dip`, `wipe`, `slide`, `zoom`, `custom`) via `parallel()` in `native/port/media.c` & `native/port/motion.c` |
+| Color grading, `.cube` 3D LUTs, shot matching, masks, `behindSubject` | Blood `color` package (`parse_hex`, SWAR `.cube` loader `crimson_blood_cube_size`/`crimson_blood_cube_load`, linear `from_srgb_u8`/`relative_luminance` shot matching) + Blood `image` still decode/resize + Core Image kernels (`CIColorCubeWithColorSpace`) | Blood `color` package loader + hoisted scalar Rec.2020 <-> sRGB multi-threaded `crimson_blood_grade_rgba` (tetrahedral 3D LUT), `crimson_blood_luma_key`, `crimson_blood_chroma_key` (with despill) and `crimson_blood_parse_hex` via `parallel()` in `native/port/motion.c` |
+| Smart reframing (`reframe`) | Pure-Blood `image.decode`/`resize` for still images; FFmpeg frame decode for video clips | Same pure-Blood still path and FFmpeg video decode |
+| Background removal (`remove-bg`) | Vision matte bridge (`bridges/matte/matte`) with pure-Blood multi-cue segmentation fallback (`engine: "blood"`, still PNGs via `image.png_encode`) | Pure-Blood multi-cue segmentation (`engine: "blood"`, zero FFmpeg for still PNGs; FFmpeg raw decode/H.264 mux for video) |
+| Multi-bus mixer, EQ, comp, reverb, sidechain, LUFS & stems | Pure-Blood `audio` package DSP (`CytomicSvf`, `GlueCompressor`, `HouseholderFdnReverb`, `equal_power_pan`, `measure_lufs`, `master_buffer_lufs`, `decode_wav`/`encode_wav_i24`) shared across export, stems and live preview | Same pure-Blood `audio` DSP engine shared across export, stems and live preview (FFmpeg used only to decode compressed audio containers and encode FLAC) |
+
+All 10 `@export("crimson_blood_*")` primitives are linked unconditionally across macOS, Linux and Windows (`CRIMSON_BLOOD_LINKED` and legacy C/Obj-C `#else` fallbacks were removed). Standalone C harnesses (`tests/test_motion.sh`, `tests/test_decoding.sh`, `ci/player/run.sh`) link `blood build --emit cdylib` when `blood` is installed, with `tests/blood_harness_stub.c` used only in bloodless offline player containers where `motion=None`.
+
+**Verified locally (Crimson `2.5.0`, unpublished):**
+- **Apple M2 Max (macOS):** `./scripts/build.sh` (`ok: check`, 650/650 Blood tests, 0 non-advice lint warnings/errors, `crimson 2.5.0`), `bash tests/test_motion.sh` (linking real `libcrimson_blood.dylib`, `Crimson compositor tests passed`), `bash tests/test_decoding.sh` (real `cdylib` and stub fallback), all 9 Python E2E suites (`test_color.py` with exact SDR `[454, 708, 872, 940]`, PQ `[771, 876, 923, 940]` and HLG `[692, 847, 916, 940]` fades and pure-Blood mono WAV loudness boost, `test_beats.py --render`, `test_motion_pixels.py`, `test_bloodsynth_music.py`, `test_over.py`, `test_studio.py`, `test_15_workflow.py`, `test_24_creative.py --render` and `test_25_finishing.py --render`), and all 30 `ci/editor.py` UI layout renders (`1440×900`, `720×760`, `480×520`).
+- **Linux ARM64 (`crimson-release-linux:arm64` via OrbStack):** `blood check`, `blood build --release` (0 clang warnings), **650/650** Blood tests, `test_beats.py --render`, `test_24_creative.py --render`, and `test_25_finishing.py --render`.
+- **Linux AMD64 (`crimson-release-linux:amd64` via OrbStack):** `blood check`, `blood build --release` (0 clang warnings), **650/650** Blood tests (including 64-pixel Rec.2020 blue grade and chroma blue regression checks), `bash tests/test_decoding.sh` (real `cdylib` and stub fallback), `test_beats.py --render`, `test_24_creative.py --render`, `test_25_finishing.py --render`, and `test_color.py` (SDR `[454, 708, 871, 940]`, PQ `[771, 876, 923, 940]`, HLG `[692, 848, 917, 940]`).
+- **Windows x64 LLVM IR:** `blood build --release --emit ir --target x86_64-pc-windows-msvc` emitted all 274 shards cleanly.
+- **Remaining gaps before publication:** Linking and running the Windows x64 desktop application (editor, FFmpeg fallback, Vision fallback and exports on real Windows hardware) and physical Linux GPU / desktop runs remain untested.
+
 ## Local Film rendering
 
 Open a project, choose **Try the 3-shot Bloodshot demo**, then **Preview shot**. The same [Film sequence](character-film.md) works in the editor, the CLI and MCP. Local Film rendering requires Crimson 2.1.0 or later on Windows and Linux. Mac users can also render Film in 2.0.0. You can open a project and play its finished clips on a machine without the renderer.

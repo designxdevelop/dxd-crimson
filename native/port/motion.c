@@ -1,6 +1,7 @@
 // Clips, layers and effects put together into one picture, the way native/crimson_motion.m does it with Core Image.
 // The filters follow measurements of the Mac's.
 #include "port.h"
+#include "../crimson_blood.h"
 #include <limits.h>
 #include <math.h>
 #include <stdlib.h>
@@ -13,35 +14,28 @@ static double percent(double x) { return limit(x, -100000, 100000) / 100; }
 
 // ---- Time -----------------------------------------------------------------------------------
 
-static double cubic(double a, double b, double t) {
-    double u = 1 - t;
-    return 3 * u * t * (u * a + t * b) + t * t * t;
-}
-
 static double ease(const J *key, double t) {
     const char *mode = str(get(key, "easing"));
-    if (!strcmp(mode, "hold")) return 0;
-    if (!strcmp(mode, "easeIn")) return t * t;
-    if (!strcmp(mode, "easeOut")) return 1 - (1 - t) * (1 - t);
-    if (!strcmp(mode, "easeInOut")) return t * t * (3 - 2 * t);
-    if (!strcmp(mode, "spring")) return 1 - exp(-7 * t) * cos(12 * t);
-    if (!strcmp(mode, "bounce")) {
-        double from = t < 1 / 2.75 ? 0 : t < 2 / 2.75 ? 1.5 : t < 2.5 / 2.75 ? 2.25 : 2.625;
-        double height = t < 1 / 2.75 ? 0 : t < 2 / 2.75 ? .75 : t < 2.5 / 2.75 ? .9375 : .984375;
-        return 7.5625 * pow(t - from / 2.75, 2) + height;
-    }
-    const J *curve = get(key, "curve");
-    if (!strcmp(mode, "bezier") && curve && curve->type == J_LIST && curve->count == 4) {
-        // The input is elapsed time (x), not the curve parameter.
-        const J *a = curve->child, *b = a->next, *c = b->next;
-        double x1 = limit(num(a, .25), 0, 1), x2 = limit(num(c, .25), 0, 1), lo = 0, hi = 1;
-        for (int i = 0; i < 20; i++) {
-            double mid = (lo + hi) / 2;
-            if (cubic(x1, x2, mid) < t) lo = mid; else hi = mid;
+    int32_t code = 0;
+    double x1 = 0.25, y1 = 0.1, x2 = 0.25, y2 = 1.0;
+    if (!strcmp(mode, "hold")) code = 1;
+    else if (!strcmp(mode, "easeIn")) code = 2;
+    else if (!strcmp(mode, "easeOut")) code = 3;
+    else if (!strcmp(mode, "easeInOut")) code = 4;
+    else if (!strcmp(mode, "spring")) code = 5;
+    else if (!strcmp(mode, "bounce")) code = 6;
+    else if (!strcmp(mode, "bezier")) {
+        const J *curve = get(key, "curve");
+        if (curve && curve->type == J_LIST && curve->count == 4) {
+            const J *a = curve->child, *b = a->next, *c = b->next;
+            code = 7;
+            x1 = num(a, .25);
+            y1 = num(b, .1);
+            x2 = num(c, .25);
+            y2 = num(c->next, 1);
         }
-        return cubic(num(b, .1), num(c->next, 1), (lo + hi) / 2);
     }
-    return t;
+    return crimson_blood_keyframe_ease(t, code, x1, y1, x2, y2);
 }
 
 /// The settings of a clip or layer at a moment: its own, changed for the shape of the canvas and moved by keyframes.
@@ -351,9 +345,39 @@ static void blur(Pic *p, double sigma, bool clamp) {
 
 // ---- Masks ----------------------------------------------------------------------------------
 
-typedef struct { bool on, none, ellipse, invert; double x, y, w, h, r; Pic soft; double k; } Mask;
+typedef struct {
+    bool on, none, ellipse, invert;
+    double x, y, w, h, r;
+    int adv; // 0 = legacy rect/ellipse, 1 = polygon, 2 = linear
+    Point poly[64];
+    int poly_n;
+    double lin_angle, lin_pos, lin_feather;
+    Pic soft;
+    double k;
+} Mask;
+
+static bool point_in_poly(const Point *p, int n, double x, double y) {
+    bool inside = false;
+    for (int i = 0, j = n - 1; i < n; j = i++) {
+        if (((p[i].y > y) != (p[j].y > y)) &&
+            (x < (p[j].x - p[i].x) * (y - p[i].y) / (p[j].y - p[i].y + 1e-12) + p[i].x))
+            inside = !inside;
+    }
+    return inside;
+}
 
 static float mask_shape(const Mask *m, double x, double y, double scale) { // the edge is 1 / scale units wide
+    if (m->adv == 1) {
+        return point_in_poly(m->poly, m->poly_n, x, y) ? 1.0f : 0.0f;
+    }
+    if (m->adv == 2) {
+        double a = m->lin_angle * 3.14159265358979 / 180.0;
+        double dx = cos(a), dy = sin(a);
+        double span = fmax(1.0, hypot(m->w, m->h));
+        double proj = ((x - m->x) * dx + (y - m->y) * dy) / span;
+        double f = fmax(0.005, m->lin_feather);
+        return unit(0.5 - proj / f);
+    }
     double rx = m->w / 2, ry = m->h / 2, dx = fabs(x - m->x), dy = fabs(y - m->y), d;
     if (m->ellipse) {
         d = (hypot(dx / rx, dy / ry) - 1) * fmax(rx, ry); // the Mac stretches a circle
@@ -387,6 +411,53 @@ static void soft_rows(void *ctx, int from, int to) {
     }
 }
 static Mask mask_new(const Spec *d, Box box) {
+    const J *md = raw(d, "mask");
+    if (md && md->type == J_DICT) {
+        const char *mtype = str(get(md, "type"));
+        Mask m = { .invert = num(get(md, "invert"), 0) != 0, .w = box.w, .h = box.h, .x = box.x + box.w * 0.5, .y = box.y + box.h * 0.5 };
+        if (!strcmp(mtype, "polygon")) {
+            const J *pts = get(md, "points");
+            for (const J *it = pts && pts->type == J_LIST ? pts->child : NULL; it && m.poly_n < 64; it = it->next) {
+                if (it->type == J_LIST && it->count >= 2) {
+                    m.poly[m.poly_n++] = (Point){ box.x + num(it->child, 0) * box.w, box.y + num(it->child->next, 0) * box.h };
+                }
+            }
+            if (m.poly_n >= 3) {
+                m.on = true;
+                m.adv = 1;
+                double sigma = limit(num(get(md, "feather"), 0.0) * box.h, 0, 200);
+                if (sigma > 0.2) {
+                    m.k = fmin(1, fmax(4 / sigma, 64 / fmax(box.w, box.h)));
+                    m.soft = pic_new((int)floor(box.x * m.k), (int)floor(box.y * m.k), (int)ceil(box.w * m.k), (int)ceil(box.h * m.k), false);
+                    parallel(m.soft.h, 8, soft_rows, &m);
+                    blur(&m.soft, sigma * m.k, true);
+                }
+            }
+            return m;
+        }
+        if (!strcmp(mtype, "linear")) {
+            m.on = true;
+            m.adv = 2;
+            m.lin_angle = num(get(md, "angle"), 0);
+            m.lin_pos = limit(num(get(md, "position"), 0.5), 0, 1);
+            m.lin_feather = limit(num(get(md, "feather"), 0.15), 0.005, 0.5);
+            m.x = box.x + m.lin_pos * box.w;
+            m.y = box.y + m.lin_pos * box.h;
+            return m;
+        }
+        if (!strcmp(mtype, "rect") || !strcmp(mtype, "ellipse")) {
+            m.ellipse = !strcmp(mtype, "ellipse");
+            m.on = true;
+            m.w = limit(num(get(md, "w"), 1.0), 0, 10) * box.w;
+            m.h = limit(num(get(md, "h"), 1.0), 0, 10) * box.h;
+            m.none = m.w < .01 || m.h < .01;
+            m.x = box.x + num(get(md, "x"), 0.5) * box.w;
+            m.y = box.y + num(get(md, "y"), 0.5) * box.h;
+            m.r = m.ellipse ? 0 : fmin(m.w, m.h) * limit(num(get(md, "radius"), 0), 0, .5);
+            return m;
+        }
+        return (Mask){ 0 };
+    }
     const char *kind = word(d, "mask");
     Mask m = { .ellipse = !strcmp(kind, "ellipse") };
     m.on = m.ellipse || !strcmp(kind, "rect");
@@ -692,13 +763,185 @@ static Box cropped(Box r, const Spec *d) {
 
 // ---- Effects --------------------------------------------------------------------------------
 
-typedef struct { double exposure, brightness, saturation, contrast, sigma, glow, vignette, grain; bool any; } Fx;
+typedef struct {
+    double exposure, brightness, saturation, contrast, sigma, glow, vignette, grain;
+    double temperature, tint, shadows, highlights;
+    double lift[3], gamma[3], gain[3];
+    const char *lut_path;
+    double lut_intensity;
+    bool has_grade, any;
+} Fx;
+
+static void read_vec3(const J *v, double out[3], double def) {
+    out[0] = out[1] = out[2] = def;
+    if (!v || v->type != J_LIST || v->count < 3) return;
+    int i = 0;
+    for (const J *it = v->child; it && i < 3; it = it->next, i++) out[i] = num(it, def);
+}
+
 static Fx fx_for(const Spec *d, double height) {
     Fx f = { limit(val(d, "exposure", 0), -10, 10), limit(pct(d, "brightness", 0), -1, 1), limit(pct(d, "saturation", 100), 0, 4),
         limit(pct(d, "contrast", 100), 0, 4), limit(val(d, "blur", 0) * height / 1000, 0, 300), limit(pct(d, "glow", 0), 0, 1),
-        limit(pct(d, "vignette", 0), 0, 1), limit(pct(d, "grain", 0), 0, 1), false };
-    f.any = f.exposure != 0 || f.brightness != 0 || f.saturation != 1 || f.contrast != 1 || f.sigma > 0 || f.glow > 0 || f.vignette > 0 || f.grain > 0;
+        limit(pct(d, "vignette", 0), 0, 1), limit(pct(d, "grain", 0), 0, 1),
+        limit(val(d, "temperature", 0), -100, 100) / 100.0, limit(val(d, "tint", 0), -100, 100) / 100.0,
+        limit(val(d, "shadows", 0), -100, 100) / 100.0, limit(val(d, "highlights", 0), -100, 100) / 100.0,
+        {0,0,0}, {1,1,1}, {1,1,1}, word(d, "lutPath"), limit(val(d, "lutIntensity", 1), 0, 1), false, false };
+    read_vec3(raw(d, "lift"), f.lift, 0.0);
+    read_vec3(raw(d, "gamma"), f.gamma, 1.0);
+    read_vec3(raw(d, "gain"), f.gain, 1.0);
+    for (int i = 0; i < 3; i++) { f.gamma[i] = fmax(0.2, f.gamma[i]); f.gain[i] = fmax(0.0, f.gain[i]); }
+    f.has_grade = fabs(f.temperature) > 0.001 || fabs(f.tint) > 0.001 || fabs(f.shadows) > 0.001 || fabs(f.highlights) > 0.001 ||
+        fabs(f.lift[0]) > 0.001 || fabs(f.lift[1]) > 0.001 || fabs(f.lift[2]) > 0.001 ||
+        fabs(f.gamma[0] - 1) > 0.001 || fabs(f.gamma[1] - 1) > 0.001 || fabs(f.gamma[2] - 1) > 0.001 ||
+        fabs(f.gain[0] - 1) > 0.001 || fabs(f.gain[1] - 1) > 0.001 || fabs(f.gain[2] - 1) > 0.001 ||
+        (f.lut_path && *f.lut_path && f.lut_intensity > 0.001);
+    f.any = f.exposure != 0 || f.brightness != 0 || f.saturation != 1 || f.contrast != 1 || f.sigma > 0 || f.glow > 0 || f.vignette > 0 || f.grain > 0 || f.has_grade;
     return f;
+}
+
+typedef struct { char *path; int64_t mtime, size; int n; float *data; float dom[6]; } CubeCache;
+static CubeCache cube_cache[4];
+static Lock *cube_lock;
+static void cube_lock_init(void) { cube_lock = lock_new(); }
+
+static const CubeCache *get_cube_lut(const char *path) {
+    if (!path || !*path) return NULL;
+    FileInfo fi;
+    if (!file_info(path, &fi) || fi.dir) return NULL;
+    static atomic_int st;
+    once(&st, cube_lock_init);
+    lock(cube_lock);
+    for (int i = 0; i < 4; i++) {
+        if (cube_cache[i].path && !strcmp(cube_cache[i].path, path) && cube_cache[i].mtime == fi.mtime_ms && cube_cache[i].size == fi.size) {
+            unlock(cube_lock);
+            return &cube_cache[i];
+        }
+    }
+    unlock(cube_lock);
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return NULL;
+    fseek(fp, 0, SEEK_END);
+    long sz = ftell(fp);
+    if (sz <= 0 || sz > 64L * 1024L * 1024L) { fclose(fp); return NULL; }
+    fseek(fp, 0, SEEK_SET);
+    size_t raw_len = (size_t)sz;
+    uint8_t *raw = malloc(raw_len);
+    if (!raw || fread(raw, 1, raw_len, fp) != raw_len) { free(raw); fclose(fp); return NULL; }
+    fclose(fp);
+    int32_t side = crimson_blood_cube_size(raw, raw_len, 65u);
+    if (side < 2 || side > 65) { free(raw); return NULL; }
+    int size = (int)side;
+    size_t cap = (size_t)size * (size_t)size * (size_t)size;
+    float *data = zalloc(cap * 3 * sizeof(float));
+    float dom[6] = { 0, 0, 0, 1, 1, 1 };
+    int32_t loaded = crimson_blood_cube_load(raw, raw_len, 65u, 0, data, cap * 3, dom, 6);
+    free(raw);
+    if (loaded != side) { free(data); return NULL; }
+    lock(cube_lock);
+    int slot = 0;
+    for (int i = 0; i < 4; i++) if (!cube_cache[i].path) { slot = i; break; }
+    free(cube_cache[slot].path);
+    free(cube_cache[slot].data);
+    cube_cache[slot] = (CubeCache){ copy_str(path), fi.mtime_ms, fi.size, size, data, { dom[0], dom[1], dom[2], dom[3], dom[4], dom[5] } };
+    unlock(cube_lock);
+    return &cube_cache[slot];
+}
+
+static inline float lin_to_srgb_c(float c) {
+    if (c <= 0.0f) return 0.0f;
+    return c <= 0.0031308f ? c * 12.92f : 1.055f * powf(c, 1.0f / 2.4f) - 0.055f;
+}
+
+typedef struct {
+    Pic *p;
+    float params[14];
+    uint32_t side;
+    const float *rgb;
+    size_t rgb_len;
+    const float *dom;
+    size_t dom_len;
+} GradeJob;
+
+static void grade_rows(void *ctx, int from, int to) {
+    const GradeJob *j = ctx;
+    uint64_t count = (uint64_t)(to - from) * (uint64_t)j->p->w;
+    crimson_blood_grade_rgba((float *)px(j->p, 0, from), (size_t)count * 4, count,
+                             j->params, 14, j->side, j->rgb, j->rgb_len, j->dom, j->dom_len);
+}
+
+static void apply_grade_c(Pic *p, const Fx *f) {
+    const CubeCache *lut = (f->lut_path && *f->lut_path && f->lut_intensity > 0.001) ? get_cube_lut(f->lut_path) : NULL;
+    GradeJob job = {
+        .p = p,
+        .params = {
+            (float)f->temperature, (float)f->tint, (float)f->shadows, (float)f->highlights,
+            (float)f->lift[0], (float)f->lift[1], (float)f->lift[2],
+            (float)f->gamma[0], (float)f->gamma[1], (float)f->gamma[2],
+            (float)f->gain[0], (float)f->gain[1], (float)f->gain[2],
+            (float)f->lut_intensity,
+        },
+        .side = lut ? (uint32_t)lut->n : 0u,
+        .rgb = lut ? lut->data : NULL,
+        .rgb_len = lut ? (size_t)lut->n * (size_t)lut->n * (size_t)lut->n * 3 : 0,
+        .dom = lut ? lut->dom : NULL,
+        .dom_len = lut ? 6 : 0,
+    };
+    parallel(p->h, 16, grade_rows, &job);
+}
+
+typedef struct { Pic *p; float lo, hi, soft; int32_t invert; } LumaJob;
+static void luma_rows(void *ctx, int from, int to) {
+    const LumaJob *j = ctx;
+    uint64_t count = (uint64_t)(to - from) * (uint64_t)j->p->w;
+    crimson_blood_luma_key((float *)px(j->p, 0, from), (size_t)count * 4, count, j->lo, j->hi, j->soft, j->invert);
+}
+
+typedef struct { Pic *p; uint32_t key; float tol, soft, spill; int32_t invert; } ChromaJob;
+static void chroma_rows(void *ctx, int from, int to) {
+    const ChromaJob *j = ctx;
+    uint64_t count = (uint64_t)(to - from) * (uint64_t)j->p->w;
+    crimson_blood_chroma_key((float *)px(j->p, 0, from), (size_t)count * 4, count, j->key, j->tol, j->soft, j->spill, j->invert);
+}
+
+static void color_of(const char *hex, uint32_t fallback, uint8_t out[4]);
+static void apply_pixel_mask_c(Pic *p, const J *md, Reader *reader, double local_ms) {
+    if (!md || md->type != J_DICT) return;
+    const char *mtype = str(get(md, "type"));
+    bool invert = num(get(md, "invert"), 0) != 0;
+    if (!strcmp(mtype, "luma")) {
+        double lo = limit(num(get(md, "min"), 0.15), 0, 1), hi = limit(num(get(md, "max"), 1.0), 0, 1);
+        double soft = limit(num(get(md, "softness"), 0.08), 0.005, 0.5);
+        LumaJob job = { p, (float)lo, (float)hi, (float)soft, invert ? 1 : 0 };
+        parallel(p->h, 16, luma_rows, &job);
+    } else if (!strcmp(mtype, "chroma")) {
+        uint8_t rgba[4]; color_of(str(get(md, "color")), 0x00ff00ff, rgba);
+        double tol = limit(num(get(md, "tolerance"), 0.28), 0.02, 0.9);
+        double soft = limit(num(get(md, "softness"), 0.12), 0.01, 0.5);
+        float spill = (float)limit(num(get(md, "spill"), 0.6), 0, 1);
+        uint32_t key_u32 = ((uint32_t)rgba[0] << 24) | ((uint32_t)rgba[1] << 16) | ((uint32_t)rgba[2] << 8) | (uint32_t)rgba[3];
+        ChromaJob job = { p, key_u32, (float)tol, (float)soft, spill, invert ? 1 : 0 };
+        parallel(p->h, 16, chroma_rows, &job);
+    } else if (!strcmp(mtype, "alpha_file") && reader) {
+        const char *mpath = str(get(md, "maskPath"));
+        if (*mpath) {
+            const Frame *mf = reader_layer(reader, md, mpath, local_ms / 1000.0);
+            if (mf && mf->w > 0 && mf->h > 0) {
+                for (int y = 0; y < p->h; y++) {
+                    int my = (int)limit((double)y * mf->h / p->h, 0, mf->h - 1);
+                    V4 *row = px(p, 0, y);
+                    for (int x = 0; x < p->w; x++) {
+                        int mx = (int)limit((double)x * mf->w / p->w, 0, mf->w - 1);
+                        float u = (float)mx, v = (float)my, c0[3], line[4], out_rgba[4], al = 1.0f;
+                        float *cp[3] = { &c0[0], &c0[1], &c0[2] };
+                        sample(mf, (Range){ false, false }, &u, &v, 1, false, cp, &al, line, out_rgba);
+                        float a = limit(0.2126f * lin_to_srgb_c(out_rgba[0]) + 0.7152f * lin_to_srgb_c(out_rgba[1]) + 0.0722f * lin_to_srgb_c(out_rgba[2]), 0, 1);
+                        if (invert) a = 1 - a;
+                        row[x] *= a;
+                    }
+                }
+            }
+        }
+    }
 }
 static double reach(const Fx *f, double height) { return ceil(3.2 * f->sigma + (f->glow > 0 ? 3.2 * height * .02 : 0)); }
 
@@ -779,6 +1022,7 @@ static void film_rows(void *ctx, int from, int to) { // vignette, then grain
 static void effects(Pic *p, Box ext, const Fx *f, const Canvas *canvas, bool clamp, double ms) {
     Color c = { p, NULL, f, ext, canvas->h, ms, canvas->out };
     if (f->exposure != 0 || f->brightness != 0 || f->saturation != 1 || f->contrast != 1) parallel(p->h, 16, tune_rows, &c);
+    if (f->has_grade) apply_grade_c(p, f);
     if (f->sigma > 0) blur(p, f->sigma * canvas->zoom, clamp);
     if (f->glow > 0) {
         Pic b = pic_new(p->x, p->y, p->w, p->h, false);
@@ -800,15 +1044,7 @@ static void effects(Pic *p, Box ext, const Fx *f, const Canvas *canvas, bool cla
 // ---- Artwork --------------------------------------------------------------------------------
 
 static void color_of(const char *hex, uint32_t fallback, uint8_t out[4]) {
-    if (*hex == '#') hex++;
-    size_t n = strlen(hex);
-    char *end;
-    unsigned long long v = strtoull(hex, &end, 16);
-    if (*end || strspn(hex, "0123456789abcdefABCDEF") != n || (n != 3 && n != 4 && n != 6 && n != 8)) v = fallback;
-    else if (n <= 4) {
-        if (n == 3) v = v << 4 | 15;
-        v = ((v & 0xf000) << 12 | (v & 0xf00) << 8 | (v & 0xf0) << 4 | (v & 15)) * 17;
-    } else if (n == 6) v = v << 8 | 255;
+    uint32_t v = crimson_blood_parse_hex((const uint8_t *)(hex ? hex : ""), hex ? strlen(hex) : 0, fallback);
     for (int i = 0; i < 4; i++) out[i] = (uint8_t)(v >> (24 - i * 8));
 }
 
@@ -1167,6 +1403,7 @@ struct Scene {
     bool opaque;
     V4 behind;
     const Scene *below, *over; // instead of a clip: one comes in over another, and `amount` of it is there
+    const J *transition_spec;
     float amount;
 };
 static bool in_time(const Scene *s, const J *layer, Spec *d) {
@@ -1233,6 +1470,99 @@ static void fade_rows(void *ctx, int from, int to) {
     }
 }
 
+static double ease_tr(double t, const char *easing) {
+    int32_t kind = 3;
+    if (!strcmp(easing, "linear")) kind = 0;
+    else if (!strcmp(easing, "ease_in") || !strcmp(easing, "easeIn") || !strcmp(easing, "cubic_in")) kind = 1;
+    else if (!strcmp(easing, "ease_out") || !strcmp(easing, "easeOut") || !strcmp(easing, "cubic_out")) kind = 2;
+    else if (!strcmp(easing, "snap")) kind = 4;
+    else if (!strcmp(easing, "whip")) kind = 5;
+    else if (!strcmp(easing, "expo_out")) kind = 6;
+    else if (!strcmp(easing, "cubic_in_out")) kind = 7;
+    else if (!strcmp(easing, "back_out")) kind = 8;
+    return crimson_blood_ease(t, kind);
+}
+
+typedef struct {
+    Pic *dst;
+    const Pic *over;
+    const float *src_a;
+    size_t src_a_len;
+    size_t total;
+    int32_t kind;
+    int32_t dir;
+    float u;
+    float feather;
+    float color[4];
+} BloodTransJob;
+
+static void blood_trans_rows(void *ctx, int from, int to) {
+    const BloodTransJob *j = ctx;
+    crimson_blood_transition_rows((float *)j->dst->px, j->total, j->src_a, j->src_a_len,
+                                  (const float *)j->over->px, j->total, j->dst->w, j->dst->h,
+                                  from, to, j->kind, j->dir, j->u, j->feather, j->color, 4);
+}
+
+static void apply_transition_c(Pic *dst, Pic *over, const J *spec, float raw_u) {
+    if (!spec || spec->type != J_DICT) {
+        parallel(dst->h, 64, fade_rows, &(Fade){ dst, over, raw_u });
+        return;
+    }
+    const char *kind = str(get(spec, "kind"));
+    const char *dir = str(get(spec, "direction"));
+    if (!*dir) dir = "left";
+    float u = (float)ease_tr(raw_u, str(get(spec, "easing")));
+    if (!*kind || !strcmp(kind, "fade") || !strcmp(kind, "dissolve")) {
+        parallel(dst->h, 64, fade_rows, &(Fade){ dst, over, u });
+        return;
+    }
+    if (!strcmp(kind, "blur") || !strcmp(kind, "custom")) {
+        double sigma = fmax(2.0, fmin(dst->w, dst->h) * (!strcmp(kind, "custom") ? 0.016 : 0.025)) * sin(3.14159265358979 * u);
+        if (sigma > 0.4) {
+            blur(dst, sigma, true);
+            blur(over, sigma, true);
+        }
+    }
+    int32_t kind_code = 0;
+    if (!strcmp(kind, "dip")) kind_code = 1;
+    else if (!strcmp(kind, "wipe") || !strcmp(kind, "mask_wipe")) kind_code = 2;
+    else if (!strcmp(kind, "slide")) kind_code = 3;
+    else if (!strcmp(kind, "zoom")) kind_code = 4;
+    else if (!strcmp(kind, "custom")) kind_code = 5;
+    int32_t dir_code = 0;
+    if (!strcmp(dir, "right")) dir_code = 1;
+    else if (!strcmp(dir, "up")) dir_code = 2;
+    else if (!strcmp(dir, "down")) dir_code = 3;
+    else if (!strcmp(dir, "in")) dir_code = 4;
+    else if (!strcmp(dir, "out")) dir_code = 5;
+    uint8_t rgba[4]; float light[4];
+    color_of(str(get(spec, "color")), 0x000000ff, rgba);
+    srgb_light(rgba, light);
+    size_t total = (size_t)dst->w * (size_t)dst->h * 4;
+    BloodTransJob job = {
+        .dst = dst,
+        .over = over,
+        .src_a = NULL,
+        .src_a_len = 0,
+        .total = total,
+        .kind = kind_code,
+        .dir = dir_code,
+        .u = u,
+        .feather = (float)num(get(spec, "feather"), 0.08),
+        .color = { light[0], light[1], light[2], 1.0f },
+    };
+    if (kind_code >= 3) {
+        Pic copy = pic_new(dst->x, dst->y, dst->w, dst->h, false);
+        memcpy(copy.px, dst->px, total * sizeof(float));
+        job.src_a = (const float *)copy.px;
+        job.src_a_len = total;
+        parallel(dst->h, 64, blood_trans_rows, &job);
+        pic_free(&copy);
+    } else {
+        parallel(dst->h, 64, blood_trans_rows, &job);
+    }
+}
+
 typedef struct { Source src; Affine m; double opacity; } Part; // m leads to the layer's own box
 
 static Affine position(const Scene *s, const Spec *d, Box box, const char *fit, double ms) {
@@ -1289,7 +1619,9 @@ static void add(const Scene *s, Pic *scene, const Canvas *c, Part *parts, int n,
     }
     if (count == 1) {
         if (!at->a && !at->b) return;
-        if (!matte && !f.any && mode == OVER && n == 1) {
+        const J *md = raw(d, "mask");
+        bool px_mask = md && md->type == J_DICT && (!strcmp(str(get(md, "type")), "chroma") || !strcmp(str(get(md, "type")), "luma") || !strcmp(str(get(md, "type")), "alpha_file"));
+        if (!matte && !f.any && !px_mask && mode == OVER && n == 1) {
             draw(scene, parts->src, then(parts->m, then(*at, c->view)), mask, then(c->out, back(*at)), opacity * parts->opacity, false, c, c->range);
             return;
         }
@@ -1344,6 +1676,7 @@ static void add(const Scene *s, Pic *scene, const Canvas *c, Part *parts, int n,
     pic_free(&sample);
     pic_free(&still);
     effects(&top, ext, &f, c, clamp, d->ms);
+    apply_pixel_mask_c(&top, raw(d, "mask"), s->exposure.reader, d->ms);
     parallel(scene->h, 16, blend_rows, &(Blend){ scene, &top, (float)opacity, mode, matte });
     pic_free(&top);
 }
@@ -1488,10 +1821,36 @@ static void render(const Scene *s, Pic *dst, Affine view) {
         Pic over = pic_new(dst->x, dst->y, dst->w, dst->h, !s->opaque);
         render(s->below, dst, view);
         render(s->over, &over, view);
-        parallel(dst->h, 64, fade_rows, &(Fade){ dst, &over, s->amount });
+        apply_transition_c(dst, &over, s->transition_spec, s->amount);
         pic_free(&over);
     } else {
         if (s->opaque) parallel(dst->h, 64, fill_rows, &(Fill){ dst, s->behind });
+        const J *md = s->motion ? raw(s->motion, "mask") : NULL;
+        bool has_behind = false;
+        for (const J *l = first_layer(s); l; l = l->next) if (num(get(l, "behindSubject"), 0) != 0) has_behind = true;
+        if (s->clip && has_behind && md && md->type == J_DICT && num(get(md, "keepBackground"), 0) != 0) {
+            // Sandwich: unmasked background -> behindSubject layers -> masked foreground -> normal layers.
+            Pic bg = pic_new(dst->x, dst->y, dst->w, dst->h, !s->opaque);
+            if (s->opaque) parallel(bg.h, 64, fill_rows, &(Fill){ &bg, s->behind });
+            Source src = { .frame = s->clip, .box = { 0, 0, s->clip->w * (s->clip->aspect > 0 ? s->clip->aspect : 1), s->clip->h } };
+            Box box = whole(cropped(src.box, s->motion));
+            if (box.w > 0 && box.h > 0) {
+                Affine m = place(box, s->w, s->h, s->motion, word(s->motion, "fit"), false);
+                draw(&bg, src, then(m, c.view), NULL, c.out, 1.0, false, &c, c.range);
+            }
+            memcpy(dst->px, bg.px, (size_t)dst->w * (size_t)dst->h * 16);
+            pic_free(&bg);
+            int bi = 0;
+            for (const J *l = first_layer(s); l && bi < s->count; l = l->next, bi++)
+                if (num(get(l, "behindSubject"), 0) != 0 && active(s, l, &d) && !(mattes && cuts_out(s, l)))
+                    layer_with_matte(s, dst, &c, &d);
+            frame(s, dst, &c, src, s->motion);
+            i = 0;
+            for (const J *l = first_layer(s); l && i < s->count; l = l->next, i++)
+                if (i > at && num(get(l, "behindSubject"), 0) == 0 && active(s, l, &d) && !(mattes && cuts_out(s, l)))
+                    layer_with_matte(s, dst, &c, &d);
+            return;
+        }
         if (s->clip) frame(s, dst, &c, (Source){ .frame = s->clip, .box = { 0, 0, s->clip->w * (s->clip->aspect > 0 ? s->clip->aspect : 1), s->clip->h } }, s->motion);
     }
     i = 0;
@@ -1524,6 +1883,7 @@ Pic composite(const Frame *source, int w, int h, const J *motion, const J *layer
         s.clip = NULL;
         s.below = &below;
         s.over = &over;
+        s.transition_spec = under->spec;
         s.amount = (float)under->amount;
     }
     Pic scene = pic_new(0, 0, w, h, transparent || layers);

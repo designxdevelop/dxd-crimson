@@ -1,0 +1,228 @@
+namespace dxd_crimson
+
+// Native Audio Mixer sheet (TOOL_MIXER = 7000).
+// Edits a draft AudioMixer until Apply commits a single undo step to Studio.p.mixer.
+
+pub struct MixerUi {
+    pub draft: AudioMixer = AudioMixer {},
+    pub bus: str = "master",
+    pub status: str = "",
+    pub error: str = "",
+}
+
+pub fn mixer_open(mut s: Studio) {
+    s.mixer_ui.draft = mixer_of(s.p)
+    s.mixer_ui.bus = "master"
+    s.mixer_ui.status = ""
+    s.mixer_ui.error = ""
+}
+
+priv fn mixer_eq_nudge(v: f64, delta: f64) -> f64 {
+    std.f64.clamp(std.f64.round((v + delta) * 10.0) / 10.0, -18.0, 18.0)
+}
+
+priv fn mixer_fmt_db(v: f64) -> str {
+    let r = std.f64.round(v * 10.0) / 10.0
+    let sign = if r > 0.0 { "+" } else { "" }
+    let whole = std.f64.round(r).to_i64()
+    if std.f64.abs(r - whole.to_f64()) < 0.05 { "$sign${whole} dB" } else { "$sign${r} dB" }
+}
+
+priv fn receive_stems(mut s: Studio, j: Job, e: JobEvent) {
+    if !e.done || s.home || j.project != s.p.id { return }
+    if !e.error.is_empty() {
+        let msg = first_line(e.error)
+        s.mixer_ui.error = msg.clone()
+        return say(mut s, msg, true)
+    }
+    let .Some(m) = e.stems else { return say(mut s, "No stems were written.", true) }
+    let msg = "Exported ${m.stems.len()} ${std.text.upper(m.format)} stems to ${m.output_dir}"
+    s.mixer_ui.status = msg.clone()
+    s.mixer_ui.error = ""
+    say_file(mut s, msg, false, m.output_dir)
+}
+
+pub fn mixer_action(mut s: Studio, rest: str, mut pool: Vec<std.sys.IoChild>, mut cmds: ui.Cmds<StudioMsg>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let _ = cmds
+    if rest == "cancel" { s.sheet = .None; return }
+    if rest == "apply" {
+        if s.locked() { return }
+        s.hist.mark(s.p, s.sel, "")
+        let next_m = s.mixer_ui.draft.clone()
+        for (bus_id, lane) in [("video", "video"), ("voice", "voice"), ("music", "music"), ("effects", "effect")] {
+            let muted = bus_strip_of(next_m, bus_id).mute
+            if muted && !s.p.muted.contains(lane) { s.p.muted.push(lane.clone()) }
+            else if !muted && s.p.muted.contains(lane) { s.p.muted = s.p.muted.filter(|x| x != lane) }
+        }
+        s.p.mixer = .Some(next_m)
+        touched(mut s)
+        refresh_mixer_preview(mut s)
+        s.sheet = .None
+        say(mut s, "Audio mixer updated. Undo restores the previous mix.", false)
+        return
+    }
+    if rest == "reset" {
+        if s.locked() { return }
+        s.hist.mark(s.p, s.sel, "")
+        s.p.mixer = .None
+        s.p.muted = []
+        s.mixer_ui.draft = AudioMixer {}
+        s.mixer_ui.status = "Mixer reset to defaults."
+        s.mixer_ui.error = ""
+        touched(mut s)
+        refresh_mixer_preview(mut s)
+        say(mut s, "Audio mixer reset.", false)
+        return
+    }
+    if rest == "stems" {
+        if s.locked() || s.jobs.any(|j| j.kind == "stems") { return }
+        let out_dir = match (try project_subdir(s.root, s.p.id, "exports")) {
+            .Ok(dir) => std.path.join(dir, "stems"),
+            .Err(e) => { s.mixer_ui.error = e.message.clone(); return say(mut s, e.message, true) },
+        }
+        s.mixer_ui.status = "Exporting WAV stems…"
+        s.mixer_ui.error = ""
+        let spec = JobSpec {
+            kind: "stems",
+            root: s.root.clone(),
+            repo_root: s.repo_root.clone(),
+            project: s.p.clone(),
+            target: out_dir,
+            text: "wav",
+        }
+        start(mut s, mut pool, move spec, "Exporting stems", 0)
+        return
+    }
+    if rest.starts_with("bus:") {
+        s.mixer_ui.bus = rest[4..rest.len()].clone()
+        return
+    }
+    let bus = s.mixer_ui.bus.clone()
+    let strip = bus_strip_of(s.mixer_ui.draft, bus)
+    match rest {
+        "vol:down" => { strip.volume = if strip.volume >= 10 { strip.volume - 10 } else { 0 } },
+        "vol:up" => { strip.volume = std.num.min(150u64, strip.volume + 10) },
+        "vol:100" => { strip.volume = 100 },
+        "pan:left" => { strip.pan = -50 },
+        "pan:center" => { strip.pan = 0 },
+        "pan:right" => { strip.pan = 50 },
+        "pan:-10" => { strip.pan = std.num.clamp(strip.pan - 10, -100i64, 100i64) },
+        "pan:+10" => { strip.pan = std.num.clamp(strip.pan + 10, -100i64, 100i64) },
+        "mute" => {
+            strip.mute = !strip.mute
+            if ["video", "voice", "music", "effects"].any(|b| b == bus) {
+                let lane = if bus == "effects" { "effect" } else { bus.clone() }
+                if strip.mute && !s.p.muted.contains(lane) { s.p.muted.push(lane.clone()) }
+                else if !strip.mute && s.p.muted.contains(lane) { s.p.muted = s.p.muted.filter(|x| x != lane) }
+            }
+        },
+        "solo" => { strip.solo = !strip.solo },
+        "hpf" => { strip.hpf_hz = if strip.hpf_hz >= 20 { 0 } else { 80 } },
+        "comp" => { strip.comp.enabled = !strip.comp.enabled },
+        "reverb" => { strip.reverb.enabled = !strip.reverb.enabled },
+        "eq:low:down" => { strip.eq.low_db = mixer_eq_nudge(strip.eq.low_db, -1.5) },
+        "eq:low:up" => { strip.eq.low_db = mixer_eq_nudge(strip.eq.low_db, 1.5) },
+        "eq:mid:down" => { strip.eq.mid_db = mixer_eq_nudge(strip.eq.mid_db, -1.5) },
+        "eq:mid:up" => { strip.eq.mid_db = mixer_eq_nudge(strip.eq.mid_db, 1.5) },
+        "eq:high:down" => { strip.eq.high_db = mixer_eq_nudge(strip.eq.high_db, -1.5) },
+        "eq:high:up" => { strip.eq.high_db = mixer_eq_nudge(strip.eq.high_db, 1.5) },
+        "sidechain:toggle" => { s.mixer_ui.draft.sidechain.enabled = !s.mixer_ui.draft.sidechain.enabled; return },
+        "sidechain:th:down" => { s.mixer_ui.draft.sidechain.threshold_db = std.f64.clamp(s.mixer_ui.draft.sidechain.threshold_db - 3.0, -48.0, -6.0); return },
+        "sidechain:th:up" => { s.mixer_ui.draft.sidechain.threshold_db = std.f64.clamp(s.mixer_ui.draft.sidechain.threshold_db + 3.0, -48.0, -6.0); return },
+        "sidechain:ratio:2" => { s.mixer_ui.draft.sidechain.ratio = 2.0; return },
+        "sidechain:ratio:4" => { s.mixer_ui.draft.sidechain.ratio = 4.0; return },
+        "sidechain:ratio:8" => { s.mixer_ui.draft.sidechain.ratio = 8.0; return },
+        "lufs:off" => { s.mixer_ui.draft.loudness_lufs = 0.0; return },
+        "lufs:-14" => { s.mixer_ui.draft.loudness_lufs = -14.0; return },
+        "lufs:-16" => { s.mixer_ui.draft.loudness_lufs = -16.0; return },
+        "lufs:-23" => { s.mixer_ui.draft.loudness_lufs = -23.0; return },
+        _ => return,
+    }
+    set_bus_strip(mut s.mixer_ui.draft, bus, move strip)
+}
+
+priv fn mixer_eq_row(mut v: ui.View<StudioMsg>, key: str, name: str, val: f64) {
+    v.row("eq_$key", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        txt(mut v, "name", name, 12.0, ui.FACE_MEDIUM, MUTED)
+        v.space()
+        txt(mut v, "val", mixer_fmt_db(val), 12.0, ui.FACE_TABULAR_MONO, TEXT)
+        chip(mut v, "down", "−", false, StudioMsg.ToolAct("mixer:eq:$key:down"), true)
+        chip(mut v, "up", "+", false, StudioMsg.ToolAct("mixer:eq:$key:up"), true)
+    }
+}
+
+pub fn mixer_sheet(s: Studio, mut v: ui.View<StudioMsg>) {
+    let m = s.mixer_ui.draft
+    let bus = s.mixer_ui.bus.clone()
+    let strip = bus_strip_of(m, bus)
+    let compact = s.h < 600.0
+    v.col("mixer_sheet", ui.Box { gap: if compact { 6.0 } else { 10.0 } }) { mut v =>
+        v.grid("buses", ui.Box { gap: 4.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+            for (id, name) in [("video", "Video"), ("voice", "Voice"), ("music", "Music"), ("effects", "Effects"), ("master", "Master")] {
+                let on = bus == id
+                let b = bus_strip_of(m, id)
+                let mark = if b.mute { " · M" } else if b.solo { " · S" } else { "" }
+                chip(mut v, id, "$name$mark", on, StudioMsg.ToolAct("mixer:bus:$id"), compact)
+            }
+        }
+        v.scroll("mixer_body", ui.Box { h: pt(std.f32.min(460.0, s.h - 210.0)), gap: 10.0 }) { mut v =>
+            v.row("vol_row", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                label(mut v, "vl", "Volume")
+                v.space()
+                txt(mut v, "vv", "${strip.volume}%", 12.5, ui.FACE_TABULAR_MONO, TEXT)
+                chip(mut v, "vd", "−10", false, StudioMsg.ToolAct("mixer:vol:down"), true)
+                chip(mut v, "v1", "100%", strip.volume == 100, StudioMsg.ToolAct("mixer:vol:100"), true)
+                chip(mut v, "vu", "+10", false, StudioMsg.ToolAct("mixer:vol:up"), true)
+            }
+            v.row("pan_row", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                label(mut v, "pl", "Balance")
+                v.space()
+                let pan_txt = if strip.pan == 0 { "Center" } else if strip.pan < 0 { "L${-strip.pan}" } else { "R${strip.pan}" }
+                txt(mut v, "pv", pan_txt, 12.5, ui.FACE_TABULAR_MONO, TEXT)
+                chip(mut v, "pl50", "L50", strip.pan == -50, StudioMsg.ToolAct("mixer:pan:left"), true)
+                chip(mut v, "pc", "C", strip.pan == 0, StudioMsg.ToolAct("mixer:pan:center"), true)
+                chip(mut v, "pr50", "R50", strip.pan == 50, StudioMsg.ToolAct("mixer:pan:right"), true)
+            }
+            v.row("fx_row", ui.Box { gap: 5.0, align: .Center }) { mut v =>
+                chip(mut v, "mute", "Mute", strip.mute, StudioMsg.ToolAct("mixer:mute"), true)
+                chip(mut v, "solo", "Solo", strip.solo, StudioMsg.ToolAct("mixer:solo"), true)
+                chip(mut v, "hpf", "Low cut", strip.hpf_hz >= 20, StudioMsg.ToolAct("mixer:hpf"), true)
+                chip(mut v, "comp", "Compress", strip.comp.enabled, StudioMsg.ToolAct("mixer:comp"), true)
+                chip(mut v, "rev", "Reverb", strip.reverb.enabled, StudioMsg.ToolAct("mixer:reverb"), true)
+            }
+            label(mut v, "eq_lbl", "Tone")
+            mixer_eq_row(mut v, "low", "Low", strip.eq.low_db)
+            mixer_eq_row(mut v, "mid", "Mid", strip.eq.mid_db)
+            mixer_eq_row(mut v, "high", "High", strip.eq.high_db)
+            air(mut v, "mix_a1")
+            label(mut v, "sc_lbl", "Lower music under voice")
+            v.row("sc_row", ui.Box { gap: 5.0, align: .Center }) { mut v =>
+                chip(mut v, "sc_on", if m.sidechain.enabled { "On" } else { "Off" }, m.sidechain.enabled, StudioMsg.ToolAct("mixer:sidechain:toggle"), true)
+                v.space()
+                txt(mut v, "sc_th", "${m.sidechain.threshold_db} dB", 12.0, ui.FACE_TABULAR_MONO, MUTED)
+                chip(mut v, "scd", "−3", false, StudioMsg.ToolAct("mixer:sidechain:th:down"), true)
+                chip(mut v, "scu", "+3", false, StudioMsg.ToolAct("mixer:sidechain:th:up"), true)
+                chip(mut v, "r2", "2:1", std.f64.abs(m.sidechain.ratio - 2.0) < 0.2, StudioMsg.ToolAct("mixer:sidechain:ratio:2"), true)
+                chip(mut v, "r4", "4:1", std.f64.abs(m.sidechain.ratio - 4.0) < 0.2, StudioMsg.ToolAct("mixer:sidechain:ratio:4"), true)
+                chip(mut v, "r8", "8:1", std.f64.abs(m.sidechain.ratio - 8.0) < 0.2, StudioMsg.ToolAct("mixer:sidechain:ratio:8"), true)
+            }
+            label(mut v, "lufs_lbl", "Loudness")
+            v.grid("lufs_row", ui.Box { gap: 4.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+                chip(mut v, "l_off", "Off", m.loudness_lufs >= -0.1, StudioMsg.ToolAct("mixer:lufs:off"), true)
+                chip(mut v, "l_14", "Web −14", std.f64.abs(m.loudness_lufs - (-14.0)) < 0.2, StudioMsg.ToolAct("mixer:lufs:-14"), true)
+                chip(mut v, "l_16", "Mobile −16", std.f64.abs(m.loudness_lufs - (-16.0)) < 0.2, StudioMsg.ToolAct("mixer:lufs:-16"), true)
+                chip(mut v, "l_23", "Broadcast −23", std.f64.abs(m.loudness_lufs - (-23.0)) < 0.2, StudioMsg.ToolAct("mixer:lufs:-23"), true)
+            }
+            if !s.mixer_ui.status.is_empty() { para(mut v, "mix_status", s.mixer_ui.status, 12.0, ui.FACE_REGULAR, MUTED, false) }
+            if !s.mixer_ui.error.is_empty() { para(mut v, "mix_err", s.mixer_ui.error, 12.0, ui.FACE_MEDIUM, WARN, false) }
+        }
+        v.row("mixer_footer", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            let exporting = s.jobs.any(|j| j.kind == "stems")
+            btn(mut v, "stems", "waveform", if exporting { "Exporting…" } else { "Export stems" }, Face { tone: .Plain, h: 32.0, off: exporting || s.locked() }, StudioMsg.ToolAct("mixer:stems"))
+            btn(mut v, "reset", "", "Reset", Face { tone: .Quiet, h: 32.0, off: s.locked() }, StudioMsg.ToolAct("mixer:reset"))
+            v.space()
+            btn(mut v, "cancel", "", "Cancel", Face { tone: .Quiet, h: 32.0 }, StudioMsg.ToolAct("mixer:cancel"))
+            btn(mut v, "apply", "checkmark", "Apply", Face { tone: .Main, h: 32.0, off: s.locked() }, StudioMsg.ToolAct("mixer:apply"))
+        }
+    }
+}

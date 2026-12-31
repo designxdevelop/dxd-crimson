@@ -1,0 +1,287 @@
+namespace dxd_crimson
+
+// Listening, choosing beat positions and changing the picture are separate.
+// A draft belongs to the editor, never to a Project or its saved markers.
+@derive(std.Json)
+priv struct BeatScan {
+    clip_id: str,
+    source: str,
+    file: str,
+    start_ms: u64,
+    from_score: bool,
+    analysis: BeatAnalysis,
+}
+
+priv fn beat_source(c: AudioClip) -> str {
+    direction_hash("${c.id}|${c.path}|${c.start_ms}|${c.trim_in_ms}|${c.duration_ms}|${c.render_key}|${std.json.encode(c.bloodsynth)}")
+}
+
+priv fn beat_file(c: AudioClip) -> str needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(c.path)) is .Ok(info) && info.kind == .File && info.len > 0 {
+        return "${info.len}-${info.modified.ns}"
+    }
+    ""
+}
+
+priv fn stale_beats() -> CrimsonError {
+    crimson_err("stale_beats", "The sound, video or cut settings changed. Preview the beats again.")
+}
+
+// A rendered Bloodsynth phrase knows its tempo, even through rests. Use
+// absolute quarter-note positions, so rounding never accumulates across repeats.
+priv fn score_beats(c: AudioClip) -> Option<BeatAnalysis> {
+    let .Some(fx) = c.bloodsynth else { return .None }
+    let .Some(part) = fx.music else { return .None }
+    if c.render_key != audio_render_key(c) { return .None }
+    let .Ok(length) = try music_ms(fx) else { return .None }
+    if length <= c.trim_in_ms { return .None }
+    let left = length - c.trim_in_ms
+    let duration_ms = if c.duration_ms == 0 { left } else { std.num.min(left, c.duration_ms) }
+    let beats_ms: Vec<u64> = []
+    let n = 0u64
+    loop {
+        let at = (n * 60000 + part.bpm / 2) / part.bpm
+        if at >= c.trim_in_ms + duration_ms { break }
+        if at >= c.trim_in_ms { beats_ms.push(at - c.trim_in_ms) }
+        n += 1
+    }
+    if beats_ms.is_empty() { return .None }
+    let beat_steps = Vec.filled<u64>(beats_ms.len(), 1u64)
+    beat_steps[0] = 0
+    .Some(BeatAnalysis { bpm_tenths: part.bpm * 10, beats_ms, duration_ms, beat_steps })
+}
+
+priv fn scan_beats(c: AudioClip) -> BeatScan needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { CrimsonError } {
+    let file = beat_file(c)
+    if file.is_empty() { fail crimson_err("missing_audio", "Choose a sound with a local audio file, or relink it in Media.") }
+    let score = score_beats(c)
+    let analysis = if score is .Some(known) { known.clone() } else { detect_beats(c)? }
+    if beat_file(c) != file { fail stale_beats() }
+    BeatScan { clip_id: c.id.clone(), source: beat_source(c), file, start_ms: c.start_ms, from_score: score.is_some(), analysis }
+}
+
+@derive(std.Json, std.Eq)
+priv struct BeatChoices {
+    every: u64 = 4,
+    first: u64 = 1,
+    offset_frames: i64 = 0,
+    skip: Vec<u64> = [],
+    @std.Json(omit_empty: true)
+    tempo_mult: str = "",
+}
+
+@derive(std.Json, std.Eq)
+priv struct BeatCut { beat: u64, frame: u64, shot_id: str }
+
+@derive(std.Eq)
+priv struct BeatPlan {
+    beat_frames: Vec<u64> = [],
+    /// Includes manually skipped cuts so they can be reviewed and restored.
+    eligible: Vec<BeatCut> = [],
+    cuts: Vec<BeatCut> = [],
+}
+
+priv const BEAT_INTERVALS: [u64; 4] = [1, 2, 4, 8]
+priv const MAX_BEAT_CUTS: u64 = 1024
+
+priv fn check_beat_choices(choice: BeatChoices, fps: u64) fails { CrimsonError } {
+    if !BEAT_INTERVALS.any(|n| n == choice.every) || choice.first == 0 || choice.first > choice.every {
+        fail crimson_err("bad_beats", "Choose every 1, 2, 4 or 8 beats and a first beat from 1 to that interval.")
+    }
+    if choice.offset_frames < -fps.to_i64() || choice.offset_frames > fps.to_i64() {
+        fail crimson_err("bad_beats", "Shift the cuts by at most one second ($fps frames) either way.")
+    }
+    if !choice.tempo_mult.is_empty() && choice.tempo_mult != "1x" && choice.tempo_mult != "0.5x" && choice.tempo_mult != "2x" {
+        fail crimson_err("bad_beats", "Choose a tempo multiplier of 0.5x, 1x or 2x.")
+    }
+}
+
+priv fn effective_beats(analysis: BeatAnalysis, tempo_mult: str) -> (Vec<u64>, Vec<u64>) {
+    let raw = analysis.beats_ms
+    let steps = analysis.beat_steps
+    if tempo_mult != "2x" || raw.len() < 2 {
+        return (raw.clone(), steps.clone())
+    }
+    let out_ms: Vec<u64> = []
+    let out_steps: Vec<u64> = []
+    for i in 0..raw.len() {
+        if i > 0 {
+            let st = if i < steps.len() { steps[i] } else { 1 }
+            if st == 1 {
+                let mid = (raw[i - 1] + raw[i]) / 2
+                out_ms.push(mid)
+                out_steps.push(1)
+                out_ms.push(raw[i])
+                out_steps.push(1)
+            } else {
+                out_ms.push(raw[i])
+                out_steps.push(if st == 0 { 0 } else { st * 2 })
+            }
+        } else {
+            out_ms.push(raw[i])
+            out_steps.push(0)
+        }
+    }
+    (out_ms, out_steps)
+}
+
+/// Round each absolute time only once. The offset shifts the proposed cuts,
+/// while the ruler and optional snap targets stay on the actual beats.
+/// Bar phase follows `beat_steps` so a missed kick never shifts `every: 4`
+/// onto the wrong beat; breakdowns (step == 0) restart the phase at 0.
+priv fn plan_beats(p: Project, tl: TimelineSummary, scan: BeatScan, choice: BeatChoices) -> BeatPlan fails { CrimsonError } {
+    check_beat_choices(choice, tl.fps)?
+    let .Some(ix) = find_audio_index(p, scan.clip_id) else { fail stale_beats() }
+    if scan.source != beat_source(p.audio_clips[ix]) { fail stale_beats() }
+    let (beats_ms, beat_steps) = effective_beats(scan.analysis, choice.tempo_mult)
+    let skip = Set.new<u64>()
+    for n in choice.skip {
+        if n == 0 || n > beats_ms.len() || !skip.insert(n) {
+            fail crimson_err("bad_beats", "List each skipped beat once, counting from 1.")
+        }
+    }
+    let plan = BeatPlan {}
+    let start = ms_to_nearest_frame(scan.start_ms, tl.fps)
+    let end = ms_to_nearest_frame(scan.start_ms + scan.analysis.duration_ms, tl.fps)
+    let min_f = if choice.offset_frames < 0 {
+        let back = (-choice.offset_frames).to_u64()
+        if start > back { start - back } else { 0 }
+    } else { start }
+    let max_f = if choice.offset_frames > 0 {
+        std.num.min(tl.total_frames, end + choice.offset_frames.to_u64())
+    } else { end }
+    let half = choice.tempo_mult == "0.5x"
+    let shot = 0u64
+    let next = 0u64
+    let phase = 0u64
+    for i in 0..beats_ms.len() {
+        let beat = ms_to_nearest_frame(scan.start_ms + beats_ms[i], tl.fps)
+        plan.beat_frames.push(beat)
+        if i > 0 {
+            let step = if i < beat_steps.len() { beat_steps[i] } else { 1 }
+            if step == 0 { phase = 0 } else { phase += step }
+        }
+        if half && phase % 2 != 0 { continue }
+        let logical = if half { phase / 2 } else { phase }
+        if logical % choice.every + 1 != choice.first { continue }
+        let at = beat.to_i64() + choice.offset_frames
+        if at < 0 { continue }
+        let frame = at.to_u64()
+        if frame < min_f || frame >= max_f || frame < next || frame >= tl.total_frames { continue }
+        while shot < tl.shots.len() && frame >= tl.shots[shot].end_frame { shot += 1 }
+        if shot >= tl.shots.len() { continue }
+        let t = tl.shots[shot]
+        if !beat_fits(p.shots[shot], frame, t.start_frame, t.end_frame, tl.fps) { continue }
+        let cut = BeatCut { beat: i + 1, frame, shot_id: t.id.clone() }
+        plan.eligible.push(cut.clone())
+        if skip.contains(i + 1) { continue }
+        plan.cuts.push(move cut)
+        next = frame + MIN_CLIP_FRAMES
+    }
+    move plan
+}
+
+priv fn beat_fits(shot: Shot, frame: u64, start: u64, end: u64, fps: u64) -> bool {
+    if frame < start || frame >= end || frame - start < MIN_CLIP_FRAMES || end - frame < MIN_CLIP_FRAMES { return false }
+    // fade_ms is limited to half the length of the incoming shot.
+    frames_to_ms(frame - start, fps) >= 2 * fade_ms(shot)
+}
+
+priv fn beat_limit(n: u64) -> str {
+    if n == 0 { "No new cuts fit. Try a different interval or offset." }
+    else if n > MAX_BEAT_CUTS { "Over $MAX_BEAT_CUTS cuts. Increase the interval or trim the sound." }
+    else { "" }
+}
+
+// A shot end stays with the last piece. A contact follows the piece
+// containing its event, independently of its signed playback offset.
+priv fn carry_beat_anchor(mut anchor: Option<CueAnchor>, head: str, tail: str, elapsed_ms: u64) {
+    let .Some(a) = anchor else { return }
+    if a.shot_id != head { return }
+    let contact = a.kind == "contact" && a.at_ms >= elapsed_ms.to_i64()
+    if a.kind == "shot_end" || a.kind == "cut" || contact {
+        anchor = .Some(CueAnchor { shot_id: tail.clone(),
+            at_ms: if contact { a.at_ms - elapsed_ms.to_i64() } else { a.at_ms }, ..a.clone() })
+    }
+}
+
+priv fn carry_beat_links(mut p: Project, head: str, tail: str, elapsed_ms: u64) fails { CrimsonError } {
+    for c in mut p.audio_clips { carry_beat_anchor(mut c.anchor, head, tail, elapsed_ms) }
+    for j in 0..p.story.beats.len() {
+        for line in mut p.story.beats[j].lines { carry_beat_anchor(mut line.anchor, head, tail, elapsed_ms) }
+        if p.story.beats[j].shot_ids.find_index(|id| id == head) is .Some(i) {
+            if (try p.story.beats[j].shot_ids.insert(i + 1, tail.clone())).is_err() { fail stale_beats() }
+        }
+    }
+}
+
+/// Work backwards on one copy. Each split is measured from the original
+/// shot's in point, including its motion and speed ramp, never from a rounded
+/// previous cut. Resolve the final timeline and validate it before commit.
+priv fn cut_on_beats(p: Project, cuts: [BeatCut]) -> Project fails { CrimsonError } {
+    let why = beat_limit(cuts.len())
+    if !why.is_empty() { fail crimson_err("bad_beats", why) }
+    let tl = compute_timeline(p)
+    let out = p.clone()
+    let used = Set.new<str>()
+    for s in p.shots { let _ = used.insert(s.id.clone()) }
+    for c in p.audio_clips { let _ = used.insert(c.id.clone()) }
+    for l in p.layers { let _ = used.insert(json_text(l, "id")) }
+    let sequence = p.shots.len()
+    let refresh = Set.new<str>()
+    let runs = playback_runs(p, tl)
+    let run = runs.len()
+    let n = cuts.len()
+    for j in 0..tl.shots.len() {
+        if n == 0 { break }
+        let ix = tl.shots.len() - j - 1
+        let t = tl.shots[ix]
+        if cuts[n - 1].frame < t.start_frame { continue }
+        // A second pass may split a slice with an already rounded trim.
+        // Measure from the first continuous piece, even across earlier cuts.
+        while run > 1 && runs[run - 1].ix > ix { run -= 1 }
+        let origin = runs[run - 1].ix
+        let fresh = !p.shots[ix].render_key.is_empty() && !shot_needs_render(p, p.shots[ix])
+        if fresh { let _ = refresh.insert(t.id.clone()) }
+        // Use the existing split-take identity. Unchanged pieces can share
+        // one decoder clock without hiding any cuts from the editor.
+        if rendered_clip(p.shots[ix]) && out.shots[ix].scene_take.is_empty() {
+            out.shots[ix].scene_take = direction_hash("footage|${p.id}|${p.updated_at_ms}|${t.id}|${p.shots.len()}")
+        }
+        let end = t.end_frame
+        while n > 0 && cuts[n - 1].frame >= t.start_frame {
+            n -= 1
+            let at = cuts[n].frame
+            if cuts[n].shot_id != t.id || !beat_fits(p.shots[ix], at, t.start_frame, end, tl.fps) { fail stale_beats() }
+            let id = ""
+            loop {
+                sequence += 1
+                id = "shot-${pad2(sequence)}"
+                if used.insert(id.clone()) { break }
+            }
+            let cut = at - t.start_frame
+            split_picture(mut out, ix, id, cut, end - t.start_frame, tl.fps)?
+            if rendered_clip(p.shots[ix]) || retimed(p.shots[ix].motion) {
+                let elapsed = at - tl.shots[origin].start_frame
+                out.shots[ix + 1].trim_in_ms = split_in_point(p.shots[origin], elapsed, tl.fps)
+                if origin != ix && p.shots[origin].motion.len() > 0 {
+                    out.shots[ix + 1].motion_offset_ms = p.shots[origin].motion_offset_ms + frame_to_trim_ms(elapsed, tl.fps)
+                }
+            }
+            carry_beat_links(mut out, t.id, id, frames_to_ms(at, tl.fps) - t.start_ms)?
+            if fresh { let _ = refresh.insert(id.clone()) }
+            end = at
+        }
+    }
+    if n != 0 || compute_timeline(out).total_frames != tl.total_frames || retime_anchored_cues(mut out) != 0 {
+        fail crimson_err("beat_timing", "These cuts would change the timing of the picture or an audio cue. No cuts were made.")
+    }
+    for i in 0..out.shots.len() {
+        if refresh.contains(out.shots[i].id) {
+            out.shots[i].render_key = media_key(out, out.shots[i], shot_is_draft(out.shots[i]))
+        }
+    }
+    validate_project(out, p.id)?
+    validate_setup_change(p, out)?
+    move out
+}

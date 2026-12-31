@@ -1,0 +1,387 @@
+namespace dxd_crimson
+
+// Primary color grading, 3D `.cube` LUT validation/generation, and offline
+// automatic shot matching. `.cube` LUTs live in `assets/luts/` and travel
+// portably with `.crimson` bundles via `is_file_field` (`lutPath`).
+
+@derive(std.Json, std.Eq)
+pub struct CubeLut {
+    pub title: str = "",
+    pub size: u64 = 0,
+    pub domain_min: Vec<f64> = [0.0, 0.0, 0.0],
+    pub domain_max: Vec<f64> = [1.0, 1.0, 1.0],
+    pub entries: Vec<f64> = [],
+}
+
+@derive(std.Json, std.Eq)
+pub struct GradeSpec {
+    pub exposure: f64 = 0.0,
+    pub contrast: f64 = 100.0,
+    pub saturation: f64 = 100.0,
+    pub temperature: f64 = 0.0,
+    pub tint: f64 = 0.0,
+    pub shadows: f64 = 0.0,
+    pub highlights: f64 = 0.0,
+    pub lift: Vec<f64> = [0.0, 0.0, 0.0],
+    pub gamma: Vec<f64> = [1.0, 1.0, 1.0],
+    pub gain: Vec<f64> = [1.0, 1.0, 1.0],
+}
+
+@derive(std.Json, std.Eq)
+pub struct ShotColorStats {
+    pub mean_r: f64,
+    pub mean_g: f64,
+    pub mean_b: f64,
+    pub luma_p5: f64,
+    pub luma_p50: f64,
+    pub luma_p95: f64,
+    pub sat_mean: f64,
+}
+
+@derive(std.Json, std.Eq)
+pub struct ShotMatchResult {
+    pub target_shot_id: str,
+    pub ref_shot_id: str,
+    pub before: ShotColorStats,
+    pub reference: ShotColorStats,
+    pub grade: GradeSpec,
+}
+
+pub const STARTER_LUTS: [(str, str); 6] = [
+    ("cinematic-teal-orange", "Teal & Orange"),
+    ("film-warm", "Film Warm"),
+    ("crisp-rec709", "Crisp 709"),
+    ("bleach-bypass", "Bleach Bypass"),
+    ("noir-mono", "Noir Mono"),
+    ("vintage-fade", "Vintage Fade"),
+]
+
+priv fn extract_cube_title(text: str) -> str {
+    for raw_line in text.split("\n") {
+        let line = raw_line.trim()
+        if line.starts_with("TITLE") {
+            return line[5..line.len()].trim().replace("\"", "")
+        }
+        if !line.is_empty() && !line.starts_with("#") && !line.starts_with("LUT_") && !line.starts_with("DOMAIN_") {
+            break
+        }
+    }
+    ""
+}
+
+pub fn parse_cube_lut(text: str) -> CubeLut fails { CrimsonError } {
+    if text.contains("LUT_1D_SIZE") {
+        fail crimson_err("bad_lut", "Only 3D .cube LUTs (LUT_3D_SIZE) are supported.")
+    }
+    let parsed = try { color.CubeLut.parse_3d(text, 65u64)? } catch {
+        err => fail crimson_err("bad_lut", "Invalid .cube LUT at line ${err.line}: ${err.kind}")
+    }
+    let (side, dom_min, dom_max, data) = move parsed
+    let entries = Vec.with_capacity<f64>(data.len() * 3)
+    for px in data {
+        entries.push(px.r.to_f64())
+        entries.push(px.g.to_f64())
+        entries.push(px.b.to_f64())
+    }
+    CubeLut {
+        title: extract_cube_title(text),
+        size: side,
+        domain_min: [dom_min.r.to_f64(), dom_min.g.to_f64(), dom_min.b.to_f64()],
+        domain_max: [dom_max.r.to_f64(), dom_max.g.to_f64(), dom_max.b.to_f64()],
+        entries,
+    }
+}
+
+priv fn fmt4(x: f64) -> str {
+    let v = std.f64.round(std.f64.clamp(x, 0.0, 1.0) * 10000.0) / 10000.0
+    "$v"
+}
+
+priv fn starter_lut_pixel(name: str, r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    match name {
+        "cinematic-teal-orange" => {
+            let sh = 1.0 - luma
+            let hi = luma
+            let nr = std.f64.clamp(r + hi * 0.11 - sh * 0.06, 0.0, 1.0)
+            let ng = std.f64.clamp(g + hi * 0.02 + sh * 0.02, 0.0, 1.0)
+            let nb = std.f64.clamp(b + sh * 0.12 - hi * 0.09, 0.0, 1.0)
+            (nr, ng, nb)
+        },
+        "film-warm" => (
+            std.f64.clamp(0.02 + r * 1.04 + 0.03 * luma, 0.0, 1.0),
+            std.f64.clamp(0.015 + g * 1.00 + 0.01 * luma, 0.0, 1.0),
+            std.f64.clamp(0.02 + b * 0.90, 0.0, 1.0),
+        ),
+        "crisp-rec709" => {
+            let cr = r * r * (3.0 - 2.0 * r)
+            let cg = g * g * (3.0 - 2.0 * g)
+            let cb = b * b * (3.0 - 2.0 * b)
+            (r * 0.65 + cr * 0.35, g * 0.65 + cg * 0.35, b * 0.65 + cb * 0.35)
+        },
+        "bleach-bypass" => {
+            let dr = r * 0.45 + luma * 0.55
+            let dg = g * 0.45 + luma * 0.55
+            let db = b * 0.45 + luma * 0.55
+            (dr * dr * (3.0 - 2.0 * dr), dg * dg * (3.0 - 2.0 * dg), db * db * (3.0 - 2.0 * db))
+        },
+        "noir-mono" => {
+            let m = std.f64.clamp(luma * luma * (3.0 - 2.0 * luma) * 1.06 - 0.03, 0.0, 1.0)
+            (m, m, m)
+        },
+        "vintage-fade" => (
+            std.f64.clamp(0.08 + r * 0.86, 0.0, 1.0),
+            std.f64.clamp(0.07 + g * 0.84, 0.0, 1.0),
+            std.f64.clamp(0.10 + b * 0.78, 0.0, 1.0),
+        ),
+        _ => (r, g, b),
+    }
+}
+
+/// Generates a clean 17^3 `.cube` LUT file on demand inside `assets/luts/`.
+pub fn ensure_starter_lut(root: str, project_id: str, name: str) -> str needs { std.sys.Fs } fails { CrimsonError } {
+    if !STARTER_LUTS.any(|row| row.0 == name) {
+        fail crimson_err("bad_lut", "Unknown starter LUT '$name'.")
+    }
+    let assets = project_subdir(root, project_id, "assets")?
+    let dir = std.path.join(assets, "luts")
+    try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail crimson_err("fs_error", "Could not create luts folder: $e") }
+    let out = std.path.join(dir, "$name.cube")
+    if std.sys.Fs.exists(out) ?? false { return out }
+    let n = 17u64
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("TITLE \"$name\"\nLUT_3D_SIZE $n\nDOMAIN_MIN 0.0 0.0 0.0\nDOMAIN_MAX 1.0 1.0 1.0\n")
+    let denom = (n - 1).to_f64()
+    for bi in 0..n {
+        let b = bi.to_f64() / denom
+        for gi in 0..n {
+            let g = gi.to_f64() / denom
+            for ri in 0..n {
+                let r = ri.to_f64() / denom
+                let (nr, ng, nb) = starter_lut_pixel(name, r, g, b)
+                buf.push_str("${fmt4(nr)} ${fmt4(ng)} ${fmt4(nb)}\n")
+            }
+        }
+    }
+    try { std.sys.write_text(out, buf.to_str() ?? "")? } catch { e => fail crimson_err("fs_error", "Could not write LUT: $e") }
+    out
+}
+
+pub fn import_cube_lut(root: str, project_id: str, src_path: str) -> str needs { std.sys.Fs } fails { CrimsonError } {
+    let text = try { std.sys.Fs.read_text(src_path)? } catch { _ => fail crimson_err("not_found", "Cannot read LUT file '$src_path'.") }
+    let _ = parse_cube_lut(text)?
+    let assets = project_subdir(root, project_id, "assets")?
+    let dir = std.path.join(assets, "luts")
+    try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail crimson_err("fs_error", "Could not create luts folder: $e") }
+    let fname = std.path.file_name(src_path) ?? "look.cube"
+    let base = if fname.ends_with(".cube") { fname[0..fname.len() - 5].clone() } else { fname }
+    let stem = slugify(base)
+    let dest = std.path.join(dir, "${if stem.is_empty() { "look" } else { stem }}.cube")
+    try { std.sys.write_text(dest, text)? } catch { e => fail crimson_err("fs_error", "Could not copy LUT: $e") }
+    dest
+}
+
+pub fn apply_grade_spec(mut shot: Shot, grade: GradeSpec) {
+    let obj = if shot.motion is .Object { .. } { shot.motion.clone() } else { std.json.Value.parse("{}") ?? .Null }
+    set_json_f64(mut obj, "exposure", std.f64.clamp(grade.exposure, -4.0, 4.0))
+    set_json_f64(mut obj, "contrast", std.f64.clamp(grade.contrast, 0.0, 300.0))
+    set_json_f64(mut obj, "saturation", std.f64.clamp(grade.saturation, 0.0, 300.0))
+    set_json_f64(mut obj, "temperature", std.f64.clamp(grade.temperature, -100.0, 100.0))
+    set_json_f64(mut obj, "tint", std.f64.clamp(grade.tint, -100.0, 100.0))
+    set_json_f64(mut obj, "shadows", std.f64.clamp(grade.shadows, -100.0, 100.0))
+    set_json_f64(mut obj, "highlights", std.f64.clamp(grade.highlights, -100.0, 100.0))
+    set_json(mut obj, "lift", std.json.Value.parse("[${grade.lift[0]},${grade.lift[1]},${grade.lift[2]}]") ?? .Null)
+    set_json(mut obj, "gamma", std.json.Value.parse("[${grade.gamma[0]},${grade.gamma[1]},${grade.gamma[2]}]") ?? .Null)
+    set_json(mut obj, "gain", std.json.Value.parse("[${grade.gain[0]},${grade.gain[1]},${grade.gain[2]}]") ?? .Null)
+    shot.motion = move obj
+}
+
+pub fn set_shot_lut(mut shot: Shot, lut_path: str, intensity: f64) {
+    let obj = if shot.motion is .Object { .. } { shot.motion.clone() } else { std.json.Value.parse("{}") ?? .Null }
+    if lut_path.trim().is_empty() {
+        remove_json_key(mut obj, "lutPath")
+        remove_json_key(mut obj, "lutIntensity")
+    } else {
+        set_json(mut obj, "lutPath", .Str { value: lut_path.clone() })
+        set_json_f64(mut obj, "lutIntensity", std.f64.clamp(intensity, 0.0, 1.0))
+    }
+    shot.motion = if obj.len() == 0 { .Null } else { move obj }
+}
+
+pub fn reset_shot_grade(mut shot: Shot) {
+    if !(shot.motion is .Object { .. }) { return }
+    let obj = shot.motion.clone()
+    for key in ["exposure", "brightness", "contrast", "saturation", "temperature", "tint", "shadows", "highlights", "lift", "gamma", "gain", "lutPath", "lutIntensity"] {
+        remove_json_key(mut obj, key)
+    }
+    shot.motion = if obj.len() == 0 { .Null } else { move obj }
+}
+
+pub fn decode_still_rgb24(source: str, out_w: u32, out_h: u32) -> Option<(u64, u64, Vec<u8>)> needs { std.sys.Fs } {
+    if out_w == 0u32 || out_h == 0u32 { return .None }
+    let .Ok(bytes) = (try std.sys.Fs.read(source)) else { return .None }
+    let .Ok(img) = (try image.decode(bytes.view_of(), image.Caps {})) else { return .None }
+    let nat_w = img.w.to_u64()
+    let nat_h = img.h.to_u64()
+    let px_count = out_w.to_u64() * out_h.to_u64()
+    let rgb = Vec.with_capacity<u8>(px_count * 3u64)
+    if img.w == out_w && img.h == out_h {
+        let pixels = img.pixels.view_of()
+        for i in 0..px_count {
+            let base = i * 4u64
+            let a = pixels[base + 3u64].to_u32()
+            if a >= 255u32 {
+                rgb.push(pixels[base])
+                rgb.push(pixels[base + 1u64])
+                rgb.push(pixels[base + 2u64])
+            } else {
+                rgb.push(((pixels[base].to_u32() * a) / 255u32).to_u8())
+                rgb.push(((pixels[base + 1u64].to_u32() * a) / 255u32).to_u8())
+                rgb.push(((pixels[base + 2u64].to_u32() * a) / 255u32).to_u8())
+            }
+        }
+        return .Some((nat_w, nat_h, rgb))
+    }
+    let .Ok(resized) = (try image.resize(img, out_w, out_h)) else { return .None }
+    let pixels = resized.pixels.view_of()
+    for i in 0..px_count {
+        let base = i * 4u64
+        let a = pixels[base + 3u64].to_u32()
+        if a >= 255u32 {
+            rgb.push(pixels[base])
+            rgb.push(pixels[base + 1u64])
+            rgb.push(pixels[base + 2u64])
+        } else {
+            rgb.push(((pixels[base].to_u32() * a) / 255u32).to_u8())
+            rgb.push(((pixels[base + 1u64].to_u32() * a) / 255u32).to_u8())
+            rgb.push(((pixels[base + 2u64].to_u32() * a) / 255u32).to_u8())
+        }
+    }
+    .Some((nat_w, nat_h, rgb))
+}
+
+pub fn color_stats_from_rgb(raw: [u8]) -> ShotColorStats {
+    let pixels = raw.len() / 3
+    if pixels == 0 {
+        return ShotColorStats { mean_r: 0.5, mean_g: 0.5, mean_b: 0.5, luma_p5: 0.05, luma_p50: 0.5, luma_p95: 0.95, sat_mean: 0.5 }
+    }
+    let sr = 0.0
+    let sg = 0.0
+    let sb = 0.0
+    let ss = 0.0
+    let hist = Vec.filled<u64>(256, 0u64)
+    for i in 0..pixels {
+        let ru = raw[i * 3]
+        let gu = raw[i * 3 + 1]
+        let bu = raw[i * 3 + 2]
+        let lin = color.Rgb.from_srgb_u8(ru, gu, bu)
+        sr += lin.r.to_f64()
+        sg += lin.g.to_f64()
+        sb += lin.b.to_f64()
+        let r = ru.to_f64() / 255.0
+        let g = gu.to_f64() / 255.0
+        let b = bu.to_f64() / 255.0
+        let mx = std.num.max(r, std.num.max(g, b))
+        let mn = std.num.min(r, std.num.min(g, b))
+        if mx > 0.01 { ss += (mx - mn) / mx }
+        let l_srgb = color.Transfer.Srgb.encode(lin.relative_luminance())
+        let l = std.num.clamp(std.f64.round(l_srgb * 255.0).to_u64(), 0u64, 255u64)
+        hist[l] += 1
+    }
+    let p5: f64 = 0.0
+    let p50: f64 = 0.0
+    let p95: f64 = 0.0
+    let seen = 0u64
+    for v in 0..256u64 {
+        seen += hist[v]
+        let frac = seen.to_f64() / pixels.to_f64()
+        if p5 == 0.0 && frac >= 0.05 { p5 = v.to_f64() / 255.0 }
+        if p50 == 0.0 && frac >= 0.50 { p50 = v.to_f64() / 255.0 }
+        if p95 == 0.0 && frac >= 0.95 { p95 = v.to_f64() / 255.0 }
+    }
+    let inv = 1.0 / pixels.to_f64()
+    ShotColorStats {
+        mean_r: sr * inv, mean_g: sg * inv, mean_b: sb * inv,
+        luma_p5: p5, luma_p50: p50, luma_p95: p95, sat_mean: ss * inv,
+    }
+}
+
+pub fn solve_match_grade(target: ShotColorStats, reference: ShotColorStats) -> GradeSpec {
+    let t_l = std.num.max(0.01, color.Transfer.Srgb.decode(std.f64.clamp(target.luma_p50, 0.0, 1.0)))
+    let r_l = std.num.max(0.01, color.Transfer.Srgb.decode(std.f64.clamp(reference.luma_p50, 0.0, 1.0)))
+    let exposure = std.f64.clamp(std.f64.ln(r_l / t_l) / std.f64.ln(2.0), -2.5, 2.5)
+    let t_span = std.num.max(0.08, target.luma_p95 - target.luma_p5)
+    let r_span = std.num.max(0.08, reference.luma_p95 - reference.luma_p5)
+    let contrast = std.f64.clamp((r_span / t_span) * 100.0, 50.0, 180.0)
+    let sat = if target.sat_mean > 0.03 {
+        std.f64.clamp((reference.sat_mean / target.sat_mean) * 100.0, 40.0, 180.0)
+    } else { 100.0 }
+    // Linear-light chromaticity balance (R-B -> temperature, G vs avg(R,B) -> tint).
+    let t_wb = target.mean_r - target.mean_b
+    let r_wb = reference.mean_r - reference.mean_b
+    let temp = std.f64.clamp((r_wb - t_wb) * 180.0, -80.0, 80.0)
+    let t_tint = target.mean_g - 0.5 * (target.mean_r + target.mean_b)
+    let r_tint = reference.mean_g - 0.5 * (reference.mean_r + reference.mean_b)
+    let tint = std.f64.clamp((t_tint - r_tint) * 180.0, -60.0, 60.0)
+    let exp_mult = std.f64.pow(2.0, exposure)
+    let gain_r = std.f64.clamp(reference.mean_r / std.num.max(0.02, target.mean_r * exp_mult), 0.7, 1.4)
+    let gain_g = std.f64.clamp(reference.mean_g / std.num.max(0.02, target.mean_g * exp_mult), 0.7, 1.4)
+    let gain_b = std.f64.clamp(reference.mean_b / std.num.max(0.02, target.mean_b * exp_mult), 0.7, 1.4)
+    GradeSpec {
+        exposure: std.f64.round(exposure * 100.0) / 100.0,
+        contrast: std.f64.round(contrast * 10.0) / 10.0,
+        saturation: std.f64.round(sat * 10.0) / 10.0,
+        temperature: std.f64.round(temp * 10.0) / 10.0,
+        tint: std.f64.round(tint * 10.0) / 10.0,
+        gain: [std.f64.round(gain_r * 100.0) / 100.0, std.f64.round(gain_g * 100.0) / 100.0, std.f64.round(gain_b * 100.0) / 100.0],
+    }
+}
+
+priv fn sample_shot_rgb(shot: Shot) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    let path = if !shot.video_path.is_empty() { shot.video_path.clone() } else { shot.image_path.clone() }
+    if path.is_empty() { fail crimson_err("missing_media", "Shot '${shot.name}' has no media to analyze.") }
+    let source = real_path(path)
+    if source.is_empty() { fail crimson_err("missing_media", "Cannot find media for '${shot.name}'.") }
+    if shot.video_path.is_empty() && !shot.image_path.is_empty() {
+        if decode_still_rgb24(source.clone(), 96u32, 54u32) is .Some((_, _, rgb)) {
+            return rgb
+        }
+    }
+    let .Some(ffmpeg) = resolve_ffmpeg_bin() else { fail crimson_err("missing_ffmpeg", NO_FFMPEG) }
+    let dur = if shot.duration_ms > 0 { shot.duration_ms } else { 1000 }
+    let all: Vec<u8> = []
+    for pct in [20u64, 50, 80] {
+        let at = shot.trim_in_ms + dur * pct / 100
+        let cmd = command_of(ffmpeg, [
+            "-v", "error", "-nostdin", "-protocol_whitelist", "file",
+            "-ss", secs(at), "-i", source.clone(), "-frames:v", "1",
+            "-vf", "scale=96:54:flags=fast_bilinear", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+        ], "", 30)
+        if (try std.sys.run_bytes(cmd, 96 * 54 * 3 + 64)) is .Ok(out) && exit_code_of(out.status) == 0 && out.stdout.len() >= 96 * 54 * 3 {
+            all.append_copy(out.stdout[0..96 * 54 * 3].to_vec())
+        }
+    }
+    if all.is_empty() { fail crimson_err("match_failed", "Could not sample frames from '${shot.name}'.") }
+    all
+}
+
+pub fn match_shot_grade(target: Shot, reference: Shot) -> ShotMatchResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    let t_stats = color_stats_from_rgb(sample_shot_rgb(target)?)
+    let r_stats = color_stats_from_rgb(sample_shot_rgb(reference)?)
+    let grade = solve_match_grade(t_stats.clone(), r_stats.clone())
+    ShotMatchResult {
+        target_shot_id: target.id.clone(),
+        ref_shot_id: reference.id.clone(),
+        before: t_stats,
+        reference: r_stats,
+        grade,
+    }
+}
+
+pub fn has_color_grade(shot: Shot) -> bool {
+    if !(shot.motion is .Object { .. }) { return false }
+    for k in ["temperature", "tint", "shadows", "highlights", "lutPath", "lift", "gamma", "gain", "exposure"] {
+        if shot.motion.get_view(k).is_some() { return true }
+    }
+    false
+}

@@ -3,6 +3,7 @@
 // with the resulting video without a second picture encode.
 #import "crimson_render.h"
 #import "crimson_motion.h"
+#import "crimson_blood.h"
 #import <VideoToolbox/VideoToolbox.h>
 #import <CoreImage/CIFilterBuiltins.h>
 #import <ImageIO/ImageIO.h>
@@ -45,9 +46,19 @@ static double speed(id value, double fallback) {
     return MIN(16, MAX(0, [value doubleValue] / 100.0));
 }
 
+static NSArray *speedPoints(NSDictionary *motion) {
+    id raw = motion[@"speedPoints"];
+    return [raw isKindOfClass:NSArray.class] && [raw count] ? raw : nil;
+}
+
 BOOL CrimsonRetimed(NSDictionary *motion) {
     motion = object(motion);
-    return speed(motion[@"speed"], 1) != 1 || speed(motion[@"endSpeed"], 1) != 1 || [motion[@"reverse"] isEqual:@YES];
+    if (speed(motion[@"speed"], 1) != 1 || speed(motion[@"endSpeed"], 1) != 1 || [motion[@"reverse"] isEqual:@YES]) return YES;
+    NSArray *pts = speedPoints(motion);
+    for (id item in pts) {
+        if ([item isKindOfClass:NSDictionary.class] && fabs(speed(item[@"speed"], 1) - 1.0) > 1e-4) return YES;
+    }
+    return NO;
 }
 
 // Project durations are stored in whole milliseconds (rounded down) and trim
@@ -56,6 +67,19 @@ BOOL CrimsonRetimed(NSDictionary *motion) {
 static double wholeFrames(NSDictionary *clip, double ms) {
     double frameMS = 1000.0 / MAX(1, [clip[@"fps"] doubleValue]);
     return MAX(1, ceil(ms / frameMS - 1e-8)) * frameMS;
+}
+
+static double integrateSpeedPoints(NSArray *pts, double len, double t, BOOL past) {
+    double flat[48];
+    int n = 0;
+    for (id item in pts) {
+        if (![item isKindOfClass:NSDictionary.class] || n >= 24) continue;
+        flat[n * 2] = MIN(1, MAX(0, [item[@"t"] doubleValue]));
+        flat[n * 2 + 1] = speed(item[@"speed"], 1) * 100.0;
+        n++;
+    }
+    if (!n) return MAX(0, t);
+    return crimson_blood_speed_source_ms(flat, (size_t)(n * 2), (uint64_t)n, len, t, past ? 1 : 0);
 }
 
 // The area below the speed curve is the distance into the source. Holding the final source
@@ -71,6 +95,10 @@ static double sourceTime(NSDictionary *clip, NSDictionary *m, double localMS, BO
     double t = localMS + round(offset / frameMS) * frameMS;
     if (!past) t = MIN(len, MAX(0, t));
     if ([m[@"reverse"] isEqual:@YES]) t = len - t - frameMS;
+    NSArray *pts = speedPoints(m);
+    if (pts.count >= 2) {
+        return MAX(0, MAX(0, [clip[@"in_ms"] doubleValue] - offset) + integrateSpeedPoints(pts, len, t, past)) / 1000.0;
+    }
     double on = MIN(len, MAX(0, t)), beyond = past ? (t - on) * (t > len ? b : a) : 0;
     return MAX(0, MAX(0, [clip[@"in_ms"] doubleValue] - offset) + on * (a + (b - a) * on / (2 * len)) + beyond) / 1000.0;
 }
@@ -85,11 +113,14 @@ NSDictionary *CrimsonClip(NSDictionary *shot) {
     BOOL photo = still.length && ([shot[@"kind"] isEqual:@"media"] || [shot[@"kind"] isEqual:@"gemini_image"]) &&
         !string(shot[@"headline"]).length && !string(shot[@"subheadline"]).length;
     // Match motion_source in player.blood. Keep both choices for a live first edit or reset.
-    return @{@"path":photo && m.count ? still : video.length ? video : still, @"still":still,
+    NSMutableDictionary *d = [@{@"path":photo && m.count ? still : video.length ? video : still, @"still":still,
              @"original":photo ? still : @"", @"rendered":video,
              @"motion_offset_ms":shot[@"motion_offset_ms"] ?: @0, @"motion_span_ms":shot[@"motion_span_ms"] ?: @0,
              @"in_ms":shot[@"trim_in_ms"] ?: @0, @"len_ms":shot[@"duration_ms"] ?: @0,
-             @"fps":shot[@"fps"] ?: @30, @"motion":m};
+             @"fps":shot[@"fps"] ?: @30, @"motion":m} mutableCopy];
+    NSDictionary *ts = object(shot[@"transition_spec"]);
+    if (ts.count) d[@"transition_spec"] = ts;
+    return d;
 }
 
 // Core Image uses 203 nits for normalized HDR reference white. Prefer the measured maximum
@@ -151,6 +182,8 @@ static const double early = .001;
     CrimsonFrames *_other;
     // The films over the video that are on now, by their place among the layers.
     NSMutableDictionary<NSString *, CrimsonFrames *> *_films;
+    // Synced alpha_file matte reader for background removal / custom matte masks.
+    CrimsonFrames *_matte;
 }
 
 - (void)reset {
@@ -319,8 +352,24 @@ static const double early = .001;
     if (![path isKindOfClass:NSString.class] || !path.length) path = clip[@"still"];
     if (![path isKindOfClass:NSString.class] || graphicsOnly) path = @"";
     [self open:path hdr:hdr];
-    CIImage *source = [self frame:sourceTime(clip, m, localMS, past) reverse:[m[@"reverse"] isEqual:@YES]];
-    return CrimsonCompositeFrame(source, size, graphicsOnly ? @{} : m, layers, localMS + [clip[@"motion_offset_ms"] doubleValue], globalMS, alpha || graphicsOnly,
+    double srcTime = sourceTime(clip, m, localMS, past);
+    CIImage *source = [self frame:srcTime reverse:[m[@"reverse"] isEqual:@YES]];
+    NSDictionary *useMotion = graphicsOnly ? @{} : m;
+    NSDictionary *mdict = [m[@"mask"] isKindOfClass:NSDictionary.class] ? m[@"mask"] : nil;
+    if (!graphicsOnly && mdict && [string(mdict[@"type"]) isEqual:@"alpha_file"]) {
+        NSString *mpath = string(mdict[@"maskPath"]);
+        if (mpath.length) {
+            if (!_matte) { _matte = [CrimsonFrames new]; _matte.outputHLG = _outputHLG; }
+            [_matte open:mpath hdr:NO];
+            CIImage *mt = [_matte frame:srcTime reverse:[m[@"reverse"] isEqual:@YES]];
+            if (mt) {
+                NSMutableDictionary *copy = [m mutableCopy];
+                copy[@"_maskPicture"] = mt;
+                useMotion = copy;
+            }
+        }
+    }
+    return CrimsonCompositeFrame(source, size, useMotion, layers, localMS + [clip[@"motion_offset_ms"] doubleValue], globalMS, alpha || graphicsOnly,
                                  1000 / MAX(1, [clip[@"fps"] doubleValue]), _draft);
 }
 
@@ -353,6 +402,132 @@ static const double early = .001;
     return out ?: layers;
 }
 
+static double easeTransition(double t, NSString *easing) {
+    int32_t kind = 3;
+    if ([easing isEqual:@"linear"]) kind = 0;
+    else if ([easing isEqual:@"ease_in"] || [easing isEqual:@"easeIn"] || [easing isEqual:@"cubic_in"]) kind = 1;
+    else if ([easing isEqual:@"ease_out"] || [easing isEqual:@"easeOut"] || [easing isEqual:@"cubic_out"]) kind = 2;
+    else if ([easing isEqual:@"snap"]) kind = 4;
+    else if ([easing isEqual:@"whip"]) kind = 5;
+    else if ([easing isEqual:@"expo_out"]) kind = 6;
+    else if ([easing isEqual:@"cubic_in_out"]) kind = 7;
+    else if ([easing isEqual:@"back_out"]) kind = 8;
+    return crimson_blood_ease(t, kind);
+}
+
+static CIColor *parseHexColor(NSString *hex) {
+    const char *utf8 = hex ? hex.UTF8String : "";
+    uint32_t v = crimson_blood_parse_hex((const uint8_t *)utf8, utf8 ? strlen(utf8) : 0, 0x000000ffu);
+    return [CIColor colorWithRed:((v >> 24) & 0xff) / 255.0
+                           green:((v >> 16) & 0xff) / 255.0
+                            blue:((v >> 8) & 0xff) / 255.0
+                           alpha:(v & 0xff) / 255.0];
+}
+
+static CIImage *zoomImage(CIImage *img, CGSize size, double scale) {
+    if (!img || fabs(scale - 1.0) < 1e-4) return img;
+    double cx = size.width * 0.5, cy = size.height * 0.5;
+    CGAffineTransform t = CGAffineTransformIdentity;
+    t = CGAffineTransformTranslate(t, cx, cy);
+    t = CGAffineTransformScale(t, scale, scale);
+    t = CGAffineTransformTranslate(t, -cx, -cy);
+    return [[img imageByClampingToExtent] imageByApplyingTransform:t];
+}
+
+static CIImage *applyTransition(CIImage *under, CIImage *over, NSDictionary *spec, double rawU, CGSize size) {
+    CGRect box = (CGRect){CGPointZero, size};
+    if (!spec.count) {
+        return [[under imageByApplyingFilter:@"CIDissolveTransition" withInputParameters:@{
+            kCIInputTargetImageKey:over, kCIInputTimeKey:@(rawU)}] imageByCroppingToRect:box];
+    }
+    NSString *kind = string(spec[@"kind"]);
+    if (!kind.length || [kind isEqual:@"fade"] || [kind isEqual:@"dissolve"]) {
+        NSString *easing = string(spec[@"easing"]);
+        double u = easing.length ? easeTransition(rawU, easing) : rawU;
+        return [[under imageByApplyingFilter:@"CIDissolveTransition" withInputParameters:@{
+            kCIInputTargetImageKey:over, kCIInputTimeKey:@(u)}] imageByCroppingToRect:box];
+    }
+    double u = easeTransition(rawU, string(spec[@"easing"]));
+    NSString *dir = string(spec[@"direction"]);
+    if (!dir.length) dir = @"left";
+    if ([kind isEqual:@"dip"]) {
+        CIImage *solid = [[CIImage imageWithColor:parseHexColor(string(spec[@"color"]))] imageByCroppingToRect:box];
+        if (u < 0.5) {
+            return [[under imageByApplyingFilter:@"CIDissolveTransition" withInputParameters:@{
+                kCIInputTargetImageKey:solid, kCIInputTimeKey:@(u * 2.0)}] imageByCroppingToRect:box];
+        }
+        return [[solid imageByApplyingFilter:@"CIDissolveTransition" withInputParameters:@{
+            kCIInputTargetImageKey:over, kCIInputTimeKey:@((u - 0.5) * 2.0)}] imageByCroppingToRect:box];
+    }
+    if ([kind isEqual:@"wipe"] || [kind isEqual:@"mask_wipe"]) {
+        double feather = MIN(0.5, MAX(0.005, spec[@"feather"] ? [spec[@"feather"] doubleValue] : 0.08));
+        double w = size.width, h = size.height;
+        CIImage *mask = nil;
+        if ([dir isEqual:@"in"] || [dir isEqual:@"out"]) {
+            double maxR = hypot(w * 0.5, h * 0.5);
+            double r = ([dir isEqual:@"in"] ? u : (1.0 - u)) * (maxR + feather * maxR);
+            double r0 = MAX(0, r - feather * maxR);
+            double r1 = r + 1.0;
+            CIColor *c0 = [dir isEqual:@"in"] ? CIColor.whiteColor : CIColor.blackColor;
+            CIColor *c1 = [dir isEqual:@"in"] ? CIColor.blackColor : CIColor.whiteColor;
+            mask = [[CIFilter filterWithName:@"CIRadialGradient" withInputParameters:@{
+                @"inputCenter":[CIVector vectorWithX:w * 0.5 Y:h * 0.5],
+                @"inputRadius0":@(r0), @"inputRadius1":@(r1),
+                @"inputColor0":c0, @"inputColor1":c1
+            }].outputImage imageByCroppingToRect:box];
+        } else {
+            double f = feather * ([dir isEqual:@"up"] || [dir isEqual:@"down"] ? h : w);
+            double span = ([dir isEqual:@"up"] || [dir isEqual:@"down"] ? h : w);
+            double edge = u * (span + f) - f * 0.5;
+            CIVector *p0, *p1;
+            if ([dir isEqual:@"right"]) { p0 = [CIVector vectorWithX:edge - f * 0.5 Y:0]; p1 = [CIVector vectorWithX:edge + f * 0.5 Y:0]; }
+            else if ([dir isEqual:@"down"]) { p0 = [CIVector vectorWithX:0 Y:h - (edge - f * 0.5)]; p1 = [CIVector vectorWithX:0 Y:h - (edge + f * 0.5)]; }
+            else if ([dir isEqual:@"up"]) { p0 = [CIVector vectorWithX:0 Y:edge - f * 0.5]; p1 = [CIVector vectorWithX:0 Y:edge + f * 0.5]; }
+            else { p0 = [CIVector vectorWithX:w - (edge - f * 0.5) Y:0]; p1 = [CIVector vectorWithX:w - (edge + f * 0.5) Y:0]; }
+            mask = [[CIFilter filterWithName:@"CILinearGradient" withInputParameters:@{
+                @"inputPoint0":p0, @"inputPoint1":p1,
+                @"inputColor0":CIColor.whiteColor, @"inputColor1":CIColor.blackColor
+            }].outputImage imageByCroppingToRect:box];
+        }
+        return [[over imageByApplyingFilter:@"CIBlendWithMask" withInputParameters:@{
+            kCIInputBackgroundImageKey:under, kCIInputMaskImageKey:mask}] imageByCroppingToRect:box];
+    }
+    if ([kind isEqual:@"slide"]) {
+        double dxA = 0, dyA = 0, dxB = 0, dyB = 0;
+        if ([dir isEqual:@"right"]) { dxA = u * size.width; dxB = -(1 - u) * size.width; }
+        else if ([dir isEqual:@"up"]) { dyA = u * size.height; dyB = -(1 - u) * size.height; }
+        else if ([dir isEqual:@"down"]) { dyA = -u * size.height; dyB = (1 - u) * size.height; }
+        else { dxA = -u * size.width; dxB = (1 - u) * size.width; }
+        CIImage *a = [[under imageByApplyingTransform:CGAffineTransformMakeTranslation(dxA, dyA)] imageByCroppingToRect:box];
+        CIImage *b = [[over imageByApplyingTransform:CGAffineTransformMakeTranslation(dxB, dyB)] imageByCroppingToRect:box];
+        return [[b imageByCompositingOverImage:a] imageByCroppingToRect:box];
+    }
+    if ([kind isEqual:@"zoom"]) {
+        double sA = [dir isEqual:@"out"] ? (1.0 - 0.25 * u) : (1.0 + 0.35 * u);
+        double sB = [dir isEqual:@"out"] ? (1.25 - 0.25 * u) : (0.75 + 0.25 * u);
+        CIImage *a = [zoomImage(under, size, sA) imageByCroppingToRect:box];
+        CIImage *b = [zoomImage(over, size, sB) imageByCroppingToRect:box];
+        return [[a imageByApplyingFilter:@"CIDissolveTransition" withInputParameters:@{
+            kCIInputTargetImageKey:b, kCIInputTimeKey:@(u)}] imageByCroppingToRect:box];
+    }
+    if ([kind isEqual:@"blur"] || [kind isEqual:@"custom"]) {
+        double sigma = MAX(2.0, MIN(size.width, size.height) * ([kind isEqual:@"custom"] ? 0.016 : 0.025)) * sin(M_PI * u);
+        CIImage *a = under, *b = over;
+        if ([kind isEqual:@"custom"]) {
+            a = zoomImage(a, size, 1.0 + 0.16 * u);
+            b = zoomImage(b, size, 0.86 + 0.14 * u);
+        }
+        if (sigma > 0.2) {
+            a = [[a imageByClampingToExtent] imageByApplyingFilter:@"CIGaussianBlur" withInputParameters:@{kCIInputRadiusKey:@(sigma)}];
+            b = [[b imageByClampingToExtent] imageByApplyingFilter:@"CIGaussianBlur" withInputParameters:@{kCIInputRadiusKey:@(sigma)}];
+        }
+        return [[[a imageByCroppingToRect:box] imageByApplyingFilter:@"CIDissolveTransition" withInputParameters:@{
+            kCIInputTargetImageKey:[b imageByCroppingToRect:box], kCIInputTimeKey:@(u)}] imageByCroppingToRect:box];
+    }
+    return [[under imageByApplyingFilter:@"CIDissolveTransition" withInputParameters:@{
+        kCIInputTargetImageKey:over, kCIInputTimeKey:@(u)}] imageByCroppingToRect:box];
+}
+
 - (CIImage *)picture:(NSArray<NSDictionary *> *)clips at:(NSUInteger)index layers:(NSArray *)layers size:(CGSize)size
                local:(double)localMS global:(double)globalMS hdr:(BOOL)hdr
                alpha:(BOOL)alpha graphicsOnly:(BOOL)graphicsOnly {
@@ -378,8 +553,7 @@ static const double early = .001;
             : CrimsonComposite(nil, size, object(clip[@"motion"]), nil, localMS, globalMS, alpha);
         // Counted from the middle of a frame: the first one shows a little of this clip, the last a little of the one before.
         double amount = MIN(1, (localMS + 500 / MAX(1, [clip[@"fps"] doubleValue])) / fade);
-        scene = [under imageByApplyingFilter:@"CIDissolveTransition" withInputParameters:@{
-            kCIInputTargetImageKey:scene, kCIInputTimeKey:@(amount)}];
+        scene = applyTransition(under, scene, object(clip[@"transition_spec"]), amount, size);
         scene = CrimsonCompositeFrame(scene, size, @{}, layers, localMS, globalMS, alpha, 1000 / MAX(1, [clip[@"fps"] doubleValue]), _draft);
     }
     if (turn || fading) _error = _error ?: _other.error;

@@ -1,0 +1,406 @@
+namespace dxd_crimson
+
+// Advanced masking (polygon, linear gradient, chroma key with despill, luma key,
+// alpha_file mattes) and offline background removal with a macOS Vision helper
+// (`bridges/matte/matte.swift`) and deterministic cross-platform pure-Blood
+// multi-cue foreground segmentation (`segment_frame_matte_blood`).
+// Also supports one-click "Text behind subject" sandwich compositing.
+
+@derive(std.Json, std.Eq)
+pub struct MatteResult {
+    pub shot_id: str,
+    pub mask_path: str,
+    pub engine: str,
+    pub mode: str,
+}
+
+pub fn set_shot_mask(mut shot: Shot, mask_spec: std.json.Value) {
+    let obj = if shot.motion is .Object { .. } { shot.motion.clone() } else { std.json.Value.parse("{}") ?? .Null }
+    if mask_spec is .Null {
+        remove_json_key(mut obj, "mask")
+    } else {
+        set_json(mut obj, "mask", mask_spec.clone())
+    }
+    shot.motion = if obj.len() == 0 { .Null } else { move obj }
+}
+
+pub fn clear_shot_mask(mut shot: Shot) {
+    set_shot_mask(mut shot, .Null)
+}
+
+pub fn has_mask(shot: Shot) -> bool {
+    shot.motion.get_view("mask") is .Some(m) && !(m is .Null)
+}
+
+pub fn make_chroma_mask(color_hex: str, tolerance: f64, softness: f64, spill: f64, invert: bool, keep_bg: bool) -> std.json.Value {
+    let m = std.json.Value.parse("{}") ?? .Null
+    set_json(mut m, "type", .Str { value: "chroma" })
+    set_json(mut m, "color", .Str { value: if color_hex.trim().is_empty() { "#00ff00" } else { color_hex.trim().clone() } })
+    set_json_f64(mut m, "tolerance", std.f64.clamp(tolerance, 0.02, 0.9))
+    set_json_f64(mut m, "softness", std.f64.clamp(softness, 0.01, 0.5))
+    set_json_f64(mut m, "spill", std.f64.clamp(spill, 0.0, 1.0))
+    if invert { set_json(mut m, "invert", .Bool { value: true }) }
+    if keep_bg { set_json(mut m, "keepBackground", .Bool { value: true }) }
+    m
+}
+
+pub fn make_luma_mask(min_l: f64, max_l: f64, softness: f64, invert: bool) -> std.json.Value {
+    let m = std.json.Value.parse("{}") ?? .Null
+    set_json(mut m, "type", .Str { value: "luma" })
+    set_json_f64(mut m, "min", std.f64.clamp(min_l, 0.0, 1.0))
+    set_json_f64(mut m, "max", std.f64.clamp(max_l, 0.0, 1.0))
+    set_json_f64(mut m, "softness", std.f64.clamp(softness, 0.01, 0.5))
+    if invert { set_json(mut m, "invert", .Bool { value: true }) }
+    m
+}
+
+pub fn make_linear_mask(angle_deg: f64, position: f64, feather: f64, invert: bool) -> std.json.Value {
+    let m = std.json.Value.parse("{}") ?? .Null
+    set_json(mut m, "type", .Str { value: "linear" })
+    set_json_f64(mut m, "angle", angle_deg)
+    set_json_f64(mut m, "position", std.f64.clamp(position, 0.0, 1.0))
+    set_json_f64(mut m, "feather", std.f64.clamp(feather, 0.005, 0.5))
+    if invert { set_json(mut m, "invert", .Bool { value: true }) }
+    m
+}
+
+pub fn make_polygon_mask(points_str: str, feather: f64, invert: bool) -> std.json.Value fails { CrimsonError } {
+    let pairs: Vec<str> = []
+    for raw in points_str.split(";") {
+        let p = raw.trim().split(",")
+        if p.len() != 2 { fail crimson_err("bad_mask", "Use 'x,y;x,y;x,y' polygon points in 0..1 coordinates.") }
+        let .Ok(x) = (try std.num.parse_f64(p[0].trim())) else { fail crimson_err("bad_mask", "Invalid polygon X '${p[0]}'.") }
+        let .Ok(y) = (try std.num.parse_f64(p[1].trim())) else { fail crimson_err("bad_mask", "Invalid polygon Y '${p[1]}'.") }
+        pairs.push("[${std.f64.clamp(x, 0.0, 1.0)},${std.f64.clamp(y, 0.0, 1.0)}]")
+    }
+    if pairs.len() < 3 { fail crimson_err("bad_mask", "A polygon mask needs at least 3 vertices.") }
+    let m = std.json.Value.parse("{}") ?? .Null
+    set_json(mut m, "type", .Str { value: "polygon" })
+    set_json(mut m, "points", std.json.Value.parse("[${std.text.join(pairs, ",")}]") ?? .Null)
+    set_json_f64(mut m, "feather", std.f64.clamp(feather, 0.0, 0.2))
+    if invert { set_json(mut m, "invert", .Bool { value: true }) }
+    m
+}
+
+pub fn make_alpha_file_mask(mask_path: str, feather: f64, invert: bool, keep_bg: bool) -> std.json.Value {
+    let m = std.json.Value.parse("{}") ?? .Null
+    set_json(mut m, "type", .Str { value: "alpha_file" })
+    set_json(mut m, "maskPath", .Str { value: mask_path.clone() })
+    set_json_f64(mut m, "feather", std.f64.clamp(feather, 0.0, 0.1))
+    if invert { set_json(mut m, "invert", .Bool { value: true }) }
+    if keep_bg { set_json(mut m, "keepBackground", .Bool { value: true }) }
+    m
+}
+
+priv fn resolve_matte_bin(repo_root: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let env = std.sys.Env.var("CRIMSON_MATTE_BIN") ?? ""
+    if !env.is_empty() && (std.sys.Fs.exists(env) ?? false) { return .Some(env) }
+    for rel in ["bridges/matte/matte", "bin/crimson-matte"] {
+        let cand = std.path.join(repo_root, rel)
+        if std.sys.Fs.exists(cand) ?? false { return .Some(cand) }
+    }
+    .None
+}
+
+priv fn rgba_to_rgb24(pixels: [u8], count: u64) -> Vec<u8> {
+    let rgb = Vec.with_capacity<u8>(count * 3u64)
+    for i in 0..count {
+        let base = i * 4u64
+        let a = pixels[base + 3u64].to_u32()
+        if a >= 255u32 {
+            rgb.push(pixels[base])
+            rgb.push(pixels[base + 1u64])
+            rgb.push(pixels[base + 2u64])
+        } else {
+            rgb.push(((pixels[base].to_u32() * a) / 255u32).to_u8())
+            rgb.push(((pixels[base + 1u64].to_u32() * a) / 255u32).to_u8())
+            rgb.push(((pixels[base + 2u64].to_u32() * a) / 255u32).to_u8())
+        }
+    }
+    rgb
+}
+
+priv fn fit_even_dims(sw: u64, sh: u64, max_w: u64, max_h: u64) -> (u64, u64) {
+    let w = if sw == 0 { max_w } else { sw }
+    let h = if sh == 0 { max_h } else { sh }
+    if w > max_w {
+        h = std.num.max(2u64, (h * max_w) / w)
+        w = max_w
+    }
+    if h > max_h {
+        w = std.num.max(2u64, (w * max_h) / h)
+        h = max_h
+    }
+    let ew = std.num.max(2u64, (w / 2u64) * 2u64)
+    let eh = std.num.max(2u64, (h / 2u64) * 2u64)
+    (ew, eh)
+}
+
+/// Pure-Blood multi-cue foreground segmentation on RGB24 frames `(w x h)`.
+/// Estimates a border background model in both linear and sRGB space via `color`,
+/// combines adaptive color distance with edge contrast and an elliptical center prior,
+/// and smooths edges with a 2-pass separable 3-tap box blur.
+pub fn segment_frame_matte_blood(rgb: [u8], w: u64, h: u64) -> Vec<u8> {
+    let count = w * h
+    if w == 0 || h == 0 || rgb.len() < count * 3u64 { return [] }
+    let sum_sr: f64 = 0.0; let sum_sg: f64 = 0.0; let sum_sb: f64 = 0.0
+    let sum_lr: f64 = 0.0; let sum_lg: f64 = 0.0; let sum_lb: f64 = 0.0
+    let border_n: f64 = 0.0
+    for y in 0..h {
+        let on_y = y < 2u64 || y + 2u64 >= h
+        for x in 0..w {
+            if !on_y && x >= 2u64 && x + 2u64 < w { continue }
+            let i = (y * w + x) * 3u64
+            let ru = rgb[i]; let gu = rgb[i + 1u64]; let bu = rgb[i + 2u64]
+            sum_sr += ru.to_f64() / 255.0
+            sum_sg += gu.to_f64() / 255.0
+            sum_sb += bu.to_f64() / 255.0
+            let lin = color.Rgb.from_srgb_u8(ru, gu, bu)
+            sum_lr += lin.r.to_f64()
+            sum_lg += lin.g.to_f64()
+            sum_lb += lin.b.to_f64()
+            border_n += 1.0
+        }
+    }
+    let inv_b = if border_n > 0.0 { 1.0 / border_n } else { 1.0 }
+    let bg_sr = sum_sr * inv_b; let bg_sg = sum_sg * inv_b; let bg_sb = sum_sb * inv_b
+    let bg_lr = sum_lr * inv_b; let bg_lg = sum_lg * inv_b; let bg_lb = sum_lb * inv_b
+
+    let var_sum = 0.0
+    for y in 0..h {
+        let on_y = y < 2u64 || y + 2u64 >= h
+        for x in 0..w {
+            if !on_y && x >= 2u64 && x + 2u64 < w { continue }
+            let i = (y * w + x) * 3u64
+            let ru = rgb[i]; let gu = rgb[i + 1u64]; let bu = rgb[i + 2u64]
+            let ds_r = ru.to_f64() / 255.0 - bg_sr
+            let ds_g = gu.to_f64() / 255.0 - bg_sg
+            let ds_b = bu.to_f64() / 255.0 - bg_sb
+            let dist_s = std.f64.sqrt(ds_r * ds_r + ds_g * ds_g + ds_b * ds_b)
+            let lin = color.Rgb.from_srgb_u8(ru, gu, bu)
+            let dl_r = lin.r.to_f64() - bg_lr
+            let dl_g = lin.g.to_f64() - bg_lg
+            let dl_b = lin.b.to_f64() - bg_lb
+            let dist_l = std.f64.sqrt(dl_r * dl_r + dl_g * dl_g + dl_b * dl_b)
+            let d = 0.65 * dist_s + 0.35 * dist_l
+            var_sum += d * d
+        }
+    }
+    let bg_std = std.f64.sqrt(var_sum * inv_b)
+    let thresh = std.f64.clamp(0.14 + bg_std * 1.4, 0.14, 0.42)
+    let soft = 0.12
+
+    let lum = Vec.with_capacity<f64>(count)
+    for i in 0..count {
+        let base = i * 3u64
+        lum.push((0.2126 * rgb[base].to_f64() + 0.7152 * rgb[base + 1u64].to_f64() + 0.0722 * rgb[base + 2u64].to_f64()) / 255.0)
+    }
+
+    let raw = Vec.with_capacity<f64>(count)
+    let half_w = std.num.max(1.0, w.to_f64() * 0.5)
+    let half_h = std.num.max(1.0, h.to_f64() * 0.5)
+    for y in 0..h {
+        let ym = if y > 0 { y - 1u64 } else { y }
+        let yp = if y + 1u64 < h { y + 1u64 } else { y }
+        let ny = (y.to_f64() + 0.5 - half_h) / half_h
+        for x in 0..w {
+            let xm = if x > 0 { x - 1u64 } else { x }
+            let xp = if x + 1u64 < w { x + 1u64 } else { x }
+            let nx = (x.to_f64() + 0.5 - half_w) / half_w
+            let px_i = y * w + x
+            let base = px_i * 3u64
+            let ru = rgb[base]; let gu = rgb[base + 1u64]; let bu = rgb[base + 2u64]
+            let ds_r = ru.to_f64() / 255.0 - bg_sr
+            let ds_g = gu.to_f64() / 255.0 - bg_sg
+            let ds_b = bu.to_f64() / 255.0 - bg_sb
+            let dist_s = std.f64.sqrt(ds_r * ds_r + ds_g * ds_g + ds_b * ds_b)
+            let lin = color.Rgb.from_srgb_u8(ru, gu, bu)
+            let dl_r = lin.r.to_f64() - bg_lr
+            let dl_g = lin.g.to_f64() - bg_lg
+            let dl_b = lin.b.to_f64() - bg_lb
+            let dist_l = std.f64.sqrt(dl_r * dl_r + dl_g * dl_g + dl_b * dl_b)
+            let dist = 0.65 * dist_s + 0.35 * dist_l
+            let t = std.f64.clamp((dist - thresh) / soft, 0.0, 1.0)
+            let fg = t * t * (3.0 - 2.0 * t)
+            if dist > thresh * 0.55 {
+                let gx = std.f64.abs(lum[y * w + xp] - lum[y * w + xm])
+                let gy = std.f64.abs(lum[yp * w + x] - lum[ym * w + x])
+                let edge = std.num.min(1.0, (gx + gy) * 0.5)
+                let prior = std.f64.clamp(1.0 - (nx * nx + ny * ny) * 0.65, 0.0, 1.0)
+                fg = std.f64.clamp(fg + edge * 0.35 + prior * 0.12, 0.0, 1.0)
+            }
+            raw.push(fg)
+        }
+    }
+
+    let tmp = Vec.with_capacity<f64>(count)
+    for y in 0..h {
+        let row = y * w
+        for x in 0..w {
+            let xm = if x > 0 { x - 1u64 } else { x }
+            let xp = if x + 1u64 < w { x + 1u64 } else { x }
+            tmp.push((raw[row + xm] + raw[row + x] + raw[row + xp]) / 3.0)
+        }
+    }
+    let out = Vec.with_capacity<u8>(count)
+    for y in 0..h {
+        let ym = (if y > 0 { y - 1u64 } else { y }) * w
+        let y0 = y * w
+        let yp = (if y + 1u64 < h { y + 1u64 } else { y }) * w
+        for x in 0..w {
+            let v = (tmp[ym + x] + tmp[y0 + x] + tmp[yp + x]) / 3.0
+            out.push(std.f64.clamp(std.f64.floor(v * 255.0 + 0.5), 0.0, 255.0).to_u8())
+        }
+    }
+    out
+}
+
+/// Generates a deterministic offline grayscale matte video via pure-Blood multi-cue
+/// foreground segmentation, using FFmpeg strictly to decode/encode compressed video.
+priv fn generate_fallback_matte(source: str, out_mp4: str, shot: Shot) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    let .Some(ffmpeg) = resolve_ffmpeg_bin() else { fail crimson_err("missing_ffmpeg", NO_FFMPEG) }
+    let info = probe_media(source) ?? fail crimson_err("missing_media", "Cannot probe media for '${shot.name}'.")
+    let (w, h) = fit_even_dims(info.w, info.h, 320u64, 180u64)
+    let fps = if info.fps > 0.0 { std.num.clamp(std.f64.round(info.fps).to_u64(), 1u64, 60u64) } else { 24u64 }
+    let dur = if shot.duration_ms > 0 { std.num.min(shot.duration_ms, 120_000u64) } else { 3000u64 }
+    let frame_rgb = w * h * 3u64
+    let max_bytes = (dur * fps / 1000u64 + 4u64) * frame_rgb
+    let dec_cmd = command_of(ffmpeg, [
+        "-v", "error", "-nostdin", "-protocol_whitelist", "file",
+        "-ss", secs(shot.trim_in_ms), "-i", source.clone(), "-t", secs(dur),
+        "-vf", "scale=${w}:${h}:flags=fast_bilinear", "-r", "$fps",
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+    ], "", 180)
+    let .Ok(dec) = try std.sys.run_bytes(dec_cmd, max_bytes) else {
+        fail crimson_err("matte_failed", "Failed to decode frames for background matte on '${shot.name}'.")
+    }
+    if exit_code_of(dec.status) != 0 || dec.stdout.len() < frame_rgb {
+        fail crimson_err("matte_failed", "FFmpeg failed while decoding frames for background matte.")
+    }
+    let frames = dec.stdout.len() / frame_rgb
+    let gray_all = Vec.with_capacity<u8>(frames * w * h)
+    for fi in 0..frames {
+        let base = fi * frame_rgb
+        let mask = segment_frame_matte_blood(dec.stdout[base..base + frame_rgb], w, h)
+        gray_all.append_copy(mask)
+    }
+    let tmp_gray = "${out_mp4}.gray"
+    try { std.sys.Fs.write_atomic(tmp_gray.clone(), gray_all.view_of())? } catch {
+        e => fail crimson_err("fs_error", "Could not write temporary matte buffer: $e")
+    }
+    let enc_cmd = command_of(ffmpeg, [
+        "-v", "error", "-y", "-nostdin",
+        "-f", "rawvideo", "-pix_fmt", "gray", "-s", "${w}x${h}", "-r", "$fps",
+        "-i", tmp_gray.clone(), "-vf", "format=yuv420p",
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18", "-an", out_mp4.clone(),
+    ], "", 180)
+    let enc = try std.sys.run_bytes(enc_cmd, 65536)
+    remove_if_exists(tmp_gray)
+    let .Ok(out) = enc else {
+        fail crimson_err("matte_failed", "Failed to encode background matte for '${shot.name}'.")
+    }
+    if exit_code_of(out.status) != 0 {
+        fail crimson_err("matte_failed", "FFmpeg failed while encoding background matte.")
+    }
+}
+
+/// Generates a grayscale background-removal matte (`.png` for stills with zero FFmpeg,
+/// `.mp4` for videos). Uses Apple Vision (`bridges/matte/matte`) on macOS when present,
+/// else deterministic cross-platform pure-Blood multi-cue segmentation.
+pub fn remove_shot_background(root: str, repo_root: str, project_id: str, shot: Shot, mode: str) -> MatteResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    let path = if !shot.video_path.is_empty() { shot.video_path.clone() } else { shot.image_path.clone() }
+    if path.is_empty() { fail crimson_err("missing_media", "Render or import media for '${shot.name}' before removing its background.") }
+    let source = real_path(path)
+    if source.is_empty() { fail crimson_err("missing_media", "Cannot find media for '${shot.name}'.") }
+    let assets = project_subdir(root, project_id, "assets")?
+    let clean_mode = if mode.trim().is_empty() { "person" } else { mode.trim().clone() }
+    let out_mp4 = std.path.join(assets, "matte-${slugify(shot.id)}.mp4")
+    if clean_mode != "fallback" {
+        if resolve_matte_bin(repo_root) is .Some(bin) {
+            let cmd = command_of(bin, [source.clone(), out_mp4.clone(), clean_mode.clone()], "", 240)
+            if (try std.sys.run_bytes(cmd, 65536)) is .Ok(res) && exit_code_of(res.status) == 0 && (std.sys.Fs.exists(out_mp4) ?? false) {
+                return MatteResult { shot_id: shot.id.clone(), mask_path: out_mp4, engine: "vision", mode: clean_mode }
+            }
+        }
+    }
+    if shot.video_path.is_empty() && !shot.image_path.is_empty() {
+        if (try std.sys.Fs.read(source.clone())) is .Ok(bytes) {
+            if (try image.decode(bytes.view_of(), image.Caps {})) is .Ok(img) {
+                let (tw, th) = fit_even_dims(img.w.to_u64(), img.h.to_u64(), 640u64, 360u64)
+                let tw32 = tw.to_u32(); let th32 = th.to_u32()
+                let rgb = if img.w == tw32 && img.h == th32 {
+                    rgba_to_rgb24(img.pixels.view_of(), tw * th)
+                } else if (try image.resize(img, tw32, th32)) is .Ok(resized) {
+                    rgba_to_rgb24(resized.pixels.view_of(), tw * th)
+                } else { [] }
+                if rgb.len() == tw * th * 3u64 {
+                    let gray = segment_frame_matte_blood(rgb, tw, th)
+                    let rgba = Vec.with_capacity<u8>(tw * th * 4u64)
+                    for m in gray {
+                        rgba.push(m); rgba.push(m); rgba.push(m); rgba.push(255u8)
+                    }
+                    let png_bytes = try { image.png_encode(image.Image { w: tw32, h: th32, pixels: rgba })? } catch {
+                        _ => fail crimson_err("matte_failed", "Could not encode background matte PNG for '${shot.name}'.")
+                    }
+                    let out_png = std.path.join(assets, "matte-${slugify(shot.id)}.png")
+                    try { std.sys.Fs.write_atomic(out_png.clone(), png_bytes.view_of())? } catch {
+                        e => fail crimson_err("fs_error", "Could not write background matte PNG: $e")
+                    }
+                    return MatteResult { shot_id: shot.id.clone(), mask_path: out_png, engine: "blood", mode: clean_mode }
+                }
+            }
+        }
+    }
+    generate_fallback_matte(source, out_mp4, shot)?
+    MatteResult { shot_id: shot.id.clone(), mask_path: out_mp4, engine: "blood", mode: clean_mode }
+}
+
+/// Inserts a bold display title sandwich-composited behind the foreground subject.
+/// Enables `keepBackground: true` on the active shot mask so the original background stays visible.
+pub fn create_behind_subject_title(mut p: Project, shot_id: str, headline: str, subheadline: str) -> str fails { CrimsonError } {
+    let tl = compute_timeline(p)
+    let .Some(ix) = find_shot_index(p, shot_id) else { fail crimson_err("not_found", "Shot '$shot_id' not found.") }
+    if p.shots[ix].motion.get_view("mask") is .Some(mv) && mv is .Object { .. } {
+        let m = std.json.Value.parse(mv.encode()) ?? .Null
+        set_json(mut m, "keepBackground", .Bool { value: true })
+        set_shot_mask(mut p.shots[ix], m)
+    }
+    let id = next_layer_id(p)
+    let title = std.json.Value.parse("{}") ?? .Null
+    set_json(mut title, "id", .Str { value: id.clone() })
+    set_json(mut title, "type", .Str { value: "text" })
+    set_json(mut title, "name", .Str { value: "Behind: ${headline.trim()}" })
+    set_json(mut title, "text", .Str { value: if headline.trim().is_empty() { p.brand.name.clone() } else { headline.trim().clone() } })
+    set_json(mut title, "behindSubject", .Bool { value: true })
+    set_json(mut title, "behindShot", .Str { value: shot_id.clone() })
+    set_json_f64(mut title, "x", 50.0)
+    set_json_f64(mut title, "y", 42.0)
+    set_json_f64(mut title, "width", 88.0)
+    set_json_f64(mut title, "height", 28.0)
+    set_json_f64(mut title, "fontSize", 14.0)
+    set_json_f64(mut title, "weight", 900.0)
+    set_json(mut title, "color", .Str { value: p.brand.accent_color.clone() })
+    set_json(mut title, "align", .Str { value: "center" })
+    set_json_ms(mut title, "start_ms", tl.shots[ix].start_ms)
+    set_json_ms(mut title, "duration_ms", p.shots[ix].duration_ms)
+    p.layers.push(move title)
+    if !subheadline.trim().is_empty() {
+        let sub_id = next_layer_id(p)
+        let sub = std.json.Value.parse("{}") ?? .Null
+        set_json(mut sub, "id", .Str { value: sub_id })
+        set_json(mut sub, "type", .Str { value: "text" })
+        set_json(mut sub, "text", .Str { value: subheadline.trim().clone() })
+        set_json(mut sub, "behindSubject", .Bool { value: true })
+        set_json(mut sub, "behindShot", .Str { value: shot_id.clone() })
+        set_json_f64(mut sub, "x", 50.0)
+        set_json_f64(mut sub, "y", 58.0)
+        set_json_f64(mut sub, "fontSize", 4.0)
+        set_json(mut sub, "color", .Str { value: p.brand.primary_color.clone() })
+        set_json(mut sub, "align", .Str { value: "center" })
+        set_json_ms(mut sub, "start_ms", tl.shots[ix].start_ms)
+        set_json_ms(mut sub, "duration_ms", p.shots[ix].duration_ms)
+        p.layers.push(move sub)
+    }
+    id
+}

@@ -226,6 +226,42 @@ crimson audio take film audio-02 1
 ```
 
 
+## Preview and apply beat cuts
+
+In the 2.4 development build, `crimson beats` reads one local sound and prints a JSON preview. Use a project and audio clip ID, a project path, or `open selected` for the sound selected in the editor.
+
+```sh
+crimson beats film audio-01 --every 4 --first 2 --offset-frames -1 --skip 6,14
+```
+
+Review the `cuts` array. Each entry names the one-based beat, zero-based timeline frame and original shot. `beats_ms` and `beat_frames` are absolute timeline positions before the offset. `source` is `audio` for measured hits or `score` for an editable Bloodsynth part. An empty list of cuts can still have useful beat positions.
+
+Repeat the same command with the returned `preview_id` to apply. Use the returned `undo_key` to reverse that batch. Replace the placeholders below with those values.
+
+```sh
+crimson beats film audio-01 --every 4 --first 2 --offset-frames -1 --skip 6,14 --apply PREVIEW_ID
+crimson edit film undo UNDO_KEY
+```
+
+The default is every fourth beat starting with beat 1. `--every` accepts 1, 2, 4 or 8. `--first` ranges from 1 through that interval. `--offset-frames` allows a shift of up to one second in either direction (keeping Beat 1 when video precedes the audio start). `--tempo` accepts `0.5x`, `1x`, or `2x`. `--skip` takes unique beat numbers from the preview. If the project, file or choices change, preview again. Undo refuses to overwrite later edits. See [Cut video on beats](editing.md#cut-video-on-beats) for detection limits.
+
+## Creative editing and finishing (2.4 & 2.5)
+
+All mutating commands below commit via `save_edit_group` and return an `undo_key` reversible with `crimson edit <project_id> undo <undo_key>`.
+
+```sh
+crimson speed film shot-01 --preset ramp_in [--reverse on|off] [--fit] [--reset] [--preview]
+crimson effects list | apply film shot-01 film-punch | save film shot-01 "My Look" | clear film shot-01 | delete ID
+crimson reframe film shot-01|all --aspect 9:16 --smooth 0.6 [--preview] [--clear]
+crimson arrange film section add Intro --start-ms 0 --duration-ms 8000 | move ID --start-ms 1000 | remove ID | list
+crimson arrange film loop repeat audio-01 --count 2 | link audio-01,audio-02 | detach audio-02 | sync audio-01
+crimson track film shot-01 --x 0.5 --y 0.5 --w 0.14 --h 0.14 | attach LAYER TRACK | callout TRACK "LABEL"
+crimson mask film shot-01 set --type chroma --color "#00ff00" --tolerance 0.35 | remove-bg | behind-subject --headline "HERO" | clear
+crimson color list-luts | film shot-01 grade --exposure 0.2 --contrast 115 | lut import look.cube | match shot-02 | reset
+crimson mixer film show | bus voice --eq 0,2,1 --comp on --hpf 80 | sidechain --enabled on --threshold -24 --ratio 4 | loudness --target -14 | measure | stems --out DIR --format wav
+crimson graphics save-selection film "My Title" --layers l1,l2 --category Custom
+```
+
 ## Edit the timeline from the command line
 
 Timeline edits use the same typed operations as the desktop editor and MCP. Anchored cues follow cuts, manual sound moves detach, captions and overlays are cut with `cut`, and unanchored music keeps its own start clock.

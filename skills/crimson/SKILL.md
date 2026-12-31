@@ -57,7 +57,7 @@ Ask what's next: preview it, change the direction or shots, start making, or lea
 2. `crimson_create_project`, or `crimson_list_projects` then `crimson_get_project`.
 3. For a new video, check `crimson_direction`. Use `crimson_generate_storyboard` with the agreed medium and `site_use`. Use site content to tell a story by default, even for a website ad. Only `show` permits a requested page tour. Keep the original brief and explicit exclusions.
 4. For an existing edit, [direct the shots together](#worlds-and-film). Preview the moving cut with `crimson_preview_film`. Inspect the action and cuts with `crimson_look`. Make only requested clips within the agreed budget.
-5. Use `crimson_canvas` and `crimson_motion` for sizing, framing, animation and graphics. For delivery, call `crimson_assemble_video` with the requested formats.
+5. Use `crimson_canvas` and `crimson_motion` for sizing, framing, animation and graphics. Use `crimson_beats`, `crimson_speed`, `crimson_effects`, `crimson_reframe`, `crimson_arrange`, `crimson_track`, `crimson_mask`, `crimson_color` and `crimson_mixer` for 2.4/2.5 creative editing and finishing (every edit returns an `undo_key` for `crimson_edit_plan` undo; `crimson_graphics` also supports `save-selection`). For delivery, call `crimson_assemble_video` with the requested formats.
 6. `crimson_resolve_export`: FCPXML and EDL, with an optional live sync.
 
 ## Decide, don't ask
@@ -94,6 +94,7 @@ OpenCode adds the server name in front of each tool, so `crimson_doctor` is list
 | `crimson_generate_video` | **project_id**, **prompt**, filename, image_path, model, aspect, duration_ms | 3 to 15 seconds of AI video. `image_path` becomes its first frame |
 | `crimson_add_voiceover` | **project_id**, **text**, voice, style, start_ms, volume | A spoken line on the voice track |
 | `crimson_add_music` | **project_id**, **prompt**, genre, start_ms, volume | An instrumental from a description |
+| `crimson_beats` | **project_id**, **clip_id**, action, every, first, offset_frames, skip, preview_id | Preview and apply reversible video splits on the beats of a local sound |
 | `crimson_instrument` | **action**, project_id, clip_id, instrument, notes, bpm, division, repeats, force, seed, start_ms or anchor, name, volume | List, preview, add or update editable notes, chords and drum loops offline |
 | `crimson_bloodsynth` | **action**, project_id, clip_id, preset, pitch, force, seed, start_ms or anchor, name, volume | List, preview, add or update built-in effects offline |
 | `crimson_add_sound` | **project_id**, prompt, feedback, seconds or path, track (`effect`, `music`, `voice`), name, start_ms, volume | A sound effect made from words, or a sound file copied into the project, on the timeline. One that is much too quiet is made louder |
@@ -193,6 +194,10 @@ Use Crimson tools to update projects. Do not write `project.json` directly while
 - For offline effects, call `crimson_bloodsynth` with `action: "list"`. Use `preview` with a preset for a WAV, or `add` with a project and preset. Set `anchor` to `shot-02@625` to follow the shot or use `start_ms` for a fixed time. Use `update` with project and clip IDs to change the preset, pitch or force (0–100, default 50), or seed (0–2147483647, default 0). Omitted controls carry forward.
 - For custom prompts through Codex, describe one effect per `crimson_add_sound` call. Use `start_ms` for its position and `seconds` for its length, from 1 to 30.
 - Prompted music can take a `genre` (suggestions include Cinematic, Lo-fi, Synthwave, Jazz and Rock). For a prompted track or effect, write `feedback` for the next take and rerun it with `crimson_make_clip` or `crimson audio rerun`.
+
+### Cut video on beats
+
+When `crimson_beats` is available, start with a preview on the chosen audio clip. Review `cuts` and adjust the interval (1, 2, 4 or 8 beats), the first beat in that interval, the signed frame offset or the list of one-based beats to skip. Apply the approved settings with the returned `preview_id`. This splits existing footage in place. Keep the `undo_key` for `crimson_edit_plan` with action `undo`. Preserve intentional off-grid timing.
 
 ### Offline instruments and loops
 

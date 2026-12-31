@@ -1,0 +1,155 @@
+namespace dxd_crimson
+
+test "3D cube LUT parser validates entries and generates portable starter LUTs" {
+    provide { std.sys.Host } {
+        let root = "${temp_dir()}/crimson-lut-test-${std.sys.Process.pid()}-${now_ms()}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let p = create_project(root, "lutproj", "Lut", "", "16:9", 30, "", "", false)?
+        let path = ensure_starter_lut(root, p.id, "cinematic-teal-orange")?
+        let raw = std.sys.Fs.read_text(path)?
+        let parsed = parse_cube_lut(raw)?
+        assert parsed.size == 17 && parsed.entries.len() == 17 * 17 * 17 * 3
+        assert (try parse_cube_lut("LUT_3D_SIZE 2\n0 0 0\n")).is_err()
+        assert (try parse_cube_lut("LUT_1D_SIZE 2\n0 0 0\n")).is_err()
+    }
+}
+
+test "shot color match solves exposure and warmth toward reference clip" {
+    // Dark cool clip -> bright warm reference.
+    let dark_cool = Vec.filled<u8>(64 * 36 * 3, 0u8)
+    let bright_warm = Vec.filled<u8>(64 * 36 * 3, 0u8)
+    for i in 0..(64 * 36) {
+        dark_cool[i * 3] = 40u8; dark_cool[i * 3 + 1] = 60u8; dark_cool[i * 3 + 2] = 90u8
+        bright_warm[i * 3] = 200u8; bright_warm[i * 3 + 1] = 160u8; bright_warm[i * 3 + 2] = 110u8
+    }
+    let s1 = color_stats_from_rgb(dark_cool)
+    let s2 = color_stats_from_rgb(bright_warm)
+    let g = solve_match_grade(s1, s2)
+    assert g.exposure > 1.0
+    assert g.temperature > 20.0
+    assert g.gain[0] > g.gain[2]
+}
+
+test "Blood color package tetrahedral LUT and @export grade ABI work cleanly" {
+    let cube_txt = "TITLE \"Test\"\nLUT_3D_SIZE 2\nDOMAIN_MIN 0.0 0.0 0.0\nDOMAIN_MAX 1.0 1.0 1.0\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n"
+    let lut = color.CubeLut.parse(cube_txt)?
+    let mid = lut.sample(color.Rgb.new(0.25f32, 0.5f32, 0.75f32), color.Interpolation.Tetrahedral)
+    assert std.f32.abs(mid.r - 0.25f32) < 0.001f32 && std.f32.abs(mid.g - 0.5f32) < 0.001f32 && std.f32.abs(mid.b - 0.75f32) < 0.001f32
+
+    let raw = std.bytes.of_str(cube_txt)
+    assert crimson_blood_cube_size(raw, 65u32) == 2i32
+    let out_rgba = Vec.filled<f32>(8u64 * 4u64, 0.0f32)
+    let dom = Vec.filled<f32>(6u64, 0.0f32)
+    assert crimson_blood_cube_load(raw, 65u32, 1i32, mut out_rgba, mut dom) == 2i32
+    assert out_rgba[3] == 1.0f32 && dom[3] == 1.0f32
+
+    let out_rgb = Vec.filled<f32>(8u64 * 3u64, 0.0f32)
+    assert crimson_blood_cube_load(raw, 65u32, 0i32, mut out_rgb, mut dom) == 2i32
+
+    // Identity params leave linear RGBA intact across all three channels; warm temp raises red over blue and preserves alpha.
+    let rgba: [f32] = [0.2f32, 0.2f32, 0.2f32, 0.8f32]
+    let id_params: [f32] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 0.0f32]
+    let px_id = rgba.to_vec()
+    crimson_blood_grade_rgba(mut px_id, 1u64, id_params, 0u32, [], [])
+    assert std.f32.abs(px_id[0] - 0.2f32) < 0.002f32 && std.f32.abs(px_id[1] - 0.2f32) < 0.002f32 && std.f32.abs(px_id[2] - 0.2f32) < 0.002f32 && std.f32.abs(px_id[3] - 0.8f32) < 0.0001f32
+
+    let warm_params: [f32] = [0.8f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let px_warm = rgba.to_vec()
+    crimson_blood_grade_rgba(mut px_warm, 1u64, warm_params, 2u32, out_rgb.view_of(), dom.view_of())
+    assert px_warm[0] > px_warm[2] && std.f32.abs(px_warm[3] - 0.8f32) < 0.0001f32
+
+    // Multi-pixel Rec.2020 blue grade regression check (guards against blue-channel loss on x86-64).
+    let blue_buf = Vec.with_capacity<f32>(64u64 * 4u64)
+    for _ in 0u64..64u64 {
+        blue_buf.push(0.043313067f32); blue_buf.push(0.011362315f32); blue_buf.push(0.89559525f32); blue_buf.push(1.0f32)
+    }
+    let temp8_params: [f32] = [0.08f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 0.0f32]
+    crimson_blood_grade_rgba(mut blue_buf, 64u64, temp8_params, 0u32, [], [])
+    assert blue_buf[2] > 0.7f32 && blue_buf[3] == 1.0f32
+    assert blue_buf[32u64 * 4u64 + 2] > 0.7f32 && blue_buf[32u64 * 4u64 + 3] == 1.0f32
+}
+
+test "pure-Blood @export hex parser, luma key, chroma key and transitions work cleanly" {
+    assert crimson_blood_parse_hex(std.bytes.of_str("#f0a"), 0u32) == 0xff00aaffu32
+    assert crimson_blood_parse_hex(std.bytes.of_str("#f0a8"), 0u32) == 0xff00aa88u32
+    assert crimson_blood_parse_hex(std.bytes.of_str(" #123456 "), 0u32) == 0x123456ffu32
+    assert crimson_blood_parse_hex(std.bytes.of_str("12345678"), 0u32) == 0x12345678u32
+    assert crimson_blood_parse_hex(std.bytes.of_str("nope"), 0x00ff00ffu32) == 0x00ff00ffu32
+
+    let luma_px: Vec<f32> = [0.01f32, 0.01f32, 0.01f32, 1.0f32, 0.45f32, 0.45f32, 0.45f32, 1.0f32]
+    crimson_blood_luma_key(mut luma_px, 2u64, 0.4f32, 1.0f32, 0.1f32, 0i32)
+    assert luma_px[3] < 0.05f32 && luma_px[7] > 0.95f32
+    let luma_inv: Vec<f32> = [0.01f32, 0.01f32, 0.01f32, 1.0f32, 0.45f32, 0.45f32, 0.45f32, 1.0f32]
+    crimson_blood_luma_key(mut luma_inv, 2u64, 0.4f32, 1.0f32, 0.1f32, 1i32)
+    assert luma_inv[3] > 0.95f32 && luma_inv[7] < 0.05f32
+
+    let to_2020 = color.Primaries.Srgb.conversion(color.Primaries.Rec2020)
+    let to_srgb = color.Primaries.Rec2020.conversion(color.Primaries.Srgb)
+    let g2020 = to_2020.apply(color.Rgb.new(0.0f32, 0.9f32, 0.0f32))
+    let r2020 = to_2020.apply(color.Rgb.new(0.8f32, 0.5f32, 0.1f32))
+    let b2020 = to_2020.apply(color.Rgb.new(0.0f32, 0.0f32, 1.0f32))
+    let chroma_px: Vec<f32> = [g2020.r, g2020.g, g2020.b, 1.0f32, r2020.r, r2020.g, r2020.b, 1.0f32, b2020.r, b2020.g, b2020.b, 1.0f32]
+    crimson_blood_chroma_key(mut chroma_px, 3u64, 0x00ff00ffu32, 0.35f32, 0.12f32, 0.8f32, 0i32)
+    assert chroma_px[3] < 0.05f32
+    let r_out = to_srgb.apply(color.Rgb.new(chroma_px[4], chroma_px[5], chroma_px[6]))
+    assert chroma_px[7] > 0.95f32 && r_out.g < 0.5f32
+    assert chroma_px[11] > 0.95f32 && chroma_px[10] > 0.7f32
+
+    let n = 16u64 * 4u64
+    let a = Vec.with_capacity<f32>(n)
+    let b = Vec.with_capacity<f32>(n)
+    for _ in 0u64..16u64 {
+        a.push(1.0f32); a.push(0.0f32); a.push(0.0f32); a.push(1.0f32)
+        b.push(0.0f32); b.push(0.0f32); b.push(1.0f32); b.push(1.0f32)
+    }
+    let dip_color: [f32] = [0.2f32, 0.4f32, 0.6f32, 1.0f32]
+    let dip_dst = a.clone()
+    crimson_blood_transition_rows(mut dip_dst, [], b.view_of(), 4i32, 4i32, 0i32, 4i32, 1i32, 0i32, 0.5f32, 0.08f32, dip_color)
+    assert std.f32.abs(dip_dst[0] - 0.2f32) < 0.001f32 && std.f32.abs(dip_dst[2] - 0.6f32) < 0.001f32
+
+    let wipe_dst = a.clone()
+    crimson_blood_transition_rows(mut wipe_dst, [], b.view_of(), 4i32, 4i32, 0i32, 4i32, 2i32, 1i32, 0.5f32, 0.08f32, dip_color)
+    assert wipe_dst[2] > 0.95f32 && wipe_dst[12] > 0.95f32
+
+    let slide_dst = a.clone()
+    crimson_blood_transition_rows(mut slide_dst, a.view_of(), b.view_of(), 4i32, 4i32, 0i32, 4i32, 3i32, 0i32, 0.5f32, 0.08f32, dip_color)
+    assert slide_dst[0] > 0.95f32 && slide_dst[14] > 0.95f32
+
+    let zoom_dst = a.clone()
+    crimson_blood_transition_rows(mut zoom_dst, a.view_of(), b.view_of(), 4i32, 4i32, 0i32, 4i32, 4i32, 0i32, 0.5f32, 0.08f32, dip_color)
+    assert std.f32.abs(zoom_dst[0] - 0.5f32) < 0.001f32 && std.f32.abs(zoom_dst[2] - 0.5f32) < 0.001f32
+}
+
+test "still PNG shot matching runs in pure Blood without FFmpeg" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("crimson-match-png-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dark_px = Vec.with_capacity<u8>(16u64 * 16u64 * 4u64)
+        let warm_px = Vec.with_capacity<u8>(16u64 * 16u64 * 4u64)
+        for _ in 0u64..(16u64 * 16u64) {
+            dark_px.push(40u8); dark_px.push(60u8); dark_px.push(90u8); dark_px.push(255u8)
+            warm_px.push(200u8); warm_px.push(160u8); warm_px.push(110u8); warm_px.push(255u8)
+        }
+        let p_dark = tmp.join("dark.png")?
+        let p_warm = tmp.join("warm.png")?
+        std.sys.Fs.write(p_dark.clone(), image.png_encode(image.Image { w: 16u32, h: 16u32, pixels: dark_px })?)?
+        std.sys.Fs.write(p_warm.clone(), image.png_encode(image.Image { w: 16u32, h: 16u32, pixels: warm_px })?)?
+        let t = Shot { id: "t", name: "Dark", kind: "gemini_image", image_path: p_dark }
+        let r = Shot { id: "r", name: "Warm", kind: "gemini_image", image_path: p_warm }
+        let res = match_shot_grade(t, r)?
+        assert res.grade.exposure > 1.0 && res.grade.temperature > 20.0
+    }
+}
+
+test "pure-Blood @export keyframe easing covers all 8 modes accurately" {
+    assert std.f64.abs(crimson_blood_keyframe_ease(0.3, 0i32, 0.0, 0.0, 0.0, 0.0) - 0.3) < 1e-9
+    assert crimson_blood_keyframe_ease(0.7, 1i32, 0.0, 0.0, 0.0, 0.0) == 0.0
+    assert std.f64.abs(crimson_blood_keyframe_ease(0.5, 2i32, 0.0, 0.0, 0.0, 0.0) - 0.25) < 1e-9
+    assert std.f64.abs(crimson_blood_keyframe_ease(0.5, 3i32, 0.0, 0.0, 0.0, 0.0) - 0.75) < 1e-9
+    assert std.f64.abs(crimson_blood_keyframe_ease(0.5, 4i32, 0.0, 0.0, 0.0, 0.0) - 0.5) < 1e-9
+    assert crimson_blood_keyframe_ease(0.0, 5i32, 0.0, 0.0, 0.0, 0.0) == 0.0
+    assert crimson_blood_keyframe_ease(1.0, 5i32, 0.0, 0.0, 0.0, 0.0) > 0.99
+    assert std.f64.abs(crimson_blood_keyframe_ease(1.0, 6i32, 0.0, 0.0, 0.0, 0.0) - 1.0) < 0.01
+    assert std.f64.abs(crimson_blood_keyframe_ease(0.5, 7i32, 0.42, 0.0, 0.58, 1.0) - 0.5) < 0.002
+}

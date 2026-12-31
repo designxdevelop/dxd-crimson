@@ -1,0 +1,246 @@
+namespace dxd_crimson
+
+priv fn beat_fixture(path: str) -> Project {
+    Project { id: "sample", name: "Sample", format: Format { fps: 24 },
+        shots: [Shot { id: "left", name: "Left", kind: "media", video_path: "video.mp4",
+            trim_in_ms: 191, source_ms: 12000, duration_ms: 10000 }],
+        audio_clips: [
+            AudioClip { id: "song", track: "music", name: "Clicks", path: path.clone(), start_ms: 225, trim_in_ms: 250, duration_ms: 8000 },
+            AudioClip { id: "shot-02", track: "effect", start_ms: 1813, duration_ms: 318 },
+        ],
+        layers: [std.json.Value.parse(r#"{"type":"text","id":"shot-03","text":"Title","start_ms":52,"duration_ms":900}"#) ?? .Null],
+    }
+}
+
+priv fn beat_example(p: Project, file: str) -> BeatScan {
+    let c = p.audio_clips[0]
+    BeatScan { clip_id: c.id.clone(), source: beat_source(c), file: file.clone(), from_score: false, start_ms: c.start_ms,
+        analysis: BeatAnalysis { bpm_tenths: 1200, beats_ms: [350 + i * 500 for i in 0..16], duration_ms: 8000 } }
+}
+
+test "beat cuts round absolute positions once and keep the same footage at every frame" {
+    for fps in [24u64, 25, 30, 50, 60, 120] {
+        let p = beat_fixture("click.wav")
+        p.format.fps = fps
+        let tl = compute_timeline(p)
+        let scan = beat_example(p, "")
+        let plan = plan_beats(p, tl, scan, BeatChoices { every: 2, first: 2, offset_frames: -2, skip: [4, 12] })?
+        assert plan.beat_frames == [ms_to_nearest_frame(575 + i * 500, fps) for i in 0..16]
+        assert plan.eligible.len() == 8 && plan.cuts.map(|c| c.beat) == [2, 6, 8, 10, 14, 16]
+        for c in plan.cuts { assert c.frame + 2 == plan.beat_frames[c.beat - 1] }
+        let out = cut_on_beats(p, plan.cuts)?
+        assert out.shots.len() == 7 && out.audio_clips == p.audio_clips && out.layers == p.layers
+        let after = compute_timeline(out)
+        assert after.total_frames == tl.total_frames
+        let original = trim_ms_to_frame(p.shots[0].trim_in_ms, fps)
+        for i in 0..out.shots.len() {
+            let s = out.shots[i]
+            assert s.id != "shot-02" && s.id != "shot-03" && s.video_path == p.shots[0].video_path
+            assert trim_ms_to_frame(s.trim_in_ms, fps) == original + after.shots[i].start_frame
+            if i > 0 { assert after.shots[i].start_frame == plan.cuts[i - 1].frame }
+        }
+    }
+}
+
+test "beat cuts preserve the whole motion span, speed origin and fade" {
+    let p = beat_fixture("click.wav")
+    p.shots[0].motion = std.json.Value.parse(r#"{"speed":50,"endSpeed":140,"reverse":true}"#) ?? .Null
+    p.shots[0].motion_offset_ms = 117
+    p.shots[0].transition = "fade"
+    p.shots[0].transition_ms = 420
+    let plan = plan_beats(p, compute_timeline(p), beat_example(p, ""), BeatChoices { every: 1 })?
+    assert plan.cuts[0].beat == 2
+    let out = cut_on_beats(p, plan.cuts)?
+    assert fade_ms(out.shots[0]) == 420
+    let tl = compute_timeline(out)
+    for i in 0..out.shots.len() {
+        let s = out.shots[i]
+        if i > 0 { assert s.transition == "cut" }
+        assert s.motion == p.shots[0].motion && s.motion_span_ms == 10000
+        assert s.motion_offset_ms == 117 + frame_to_trim_ms(tl.shots[i].start_frame, 24)
+        assert s.trim_in_ms - s.motion_offset_ms == 74
+    }
+}
+
+test "beat splits stay gapless in player and export until a piece is edited" {
+    let p = beat_fixture("click.wav")
+    let source = edit_list_with_mix(p, compute_timeline(p), "")
+    let parts = plan_beats(p, compute_timeline(p), beat_example(p, ""), BeatChoices { every: 2 })?
+    let cut = cut_on_beats(p, parts.cuts)?
+    let tl = compute_timeline(cut)
+    let runs = playback_runs(cut, tl)
+    assert cut.shots.len() == 9 && runs.len() == 1 && runs[0].frames == 240
+    assert edit_list_with_mix(cut, tl, "") == source
+    // The first in point is 191 ms, well inside a 24 fps frame.
+    // Snapping that trim down to a whole frame would lose camera samples.
+    for i in 1..cut.shots.len() {
+        let ideal = 191.0 + tl.shots[i].start_frame.to_f64() * 1000.0 / 24.0
+        assert std.f64.abs(cut.shots[i].trim_in_ms.to_f64() - ideal) <= 1.0
+    }
+    for change in ["gain", "fade", "take", "slip", "motion", "file"] {
+        let edited = cut.clone()
+        match change {
+            "gain" => { edited.shots[2].volume = 20 },
+            "fade" => { edited.shots[2].transition = "fade" },
+            "take" => { edited.shots[2].scene_take = "" },
+            "slip" => { edited.shots[2].trim_in_ms += 1 },
+            "motion" => { edited.shots[2].motion = std.json.Value.parse(r#"{"reverse":true}"#) ?? .Null },
+            _ => { edited.shots[2].video_path = "replacement.mp4" },
+        }
+        let spans = playback_runs(edited, tl)
+        assert spans.len() >= 2 && spans[0].frames == tl.shots[2].start_frame && spans[1].ix == 2
+        assert edit_list_with_mix(edited, tl, "") != source
+    }
+    // Do not coalesce an existing edit just because two trims line up.
+    for shot in mut cut.shots { shot.scene_take = "" }
+    assert playback_runs(cut, tl).len() == cut.shots.len()
+}
+
+test "beat cuts added on another pass keep the original decoder clock" {
+    for fps in [24u64, 30, 60] {
+        for ramp in [false, true] {
+            let p = beat_fixture("click.wav")
+            p.format.fps = fps
+            if ramp {
+                p.shots[0].motion = std.json.Value.parse(r#"{"speed":50,"endSpeed":140}"#) ?? .Null
+                p.shots[0].motion_span_ms = p.shots[0].duration_ms
+            }
+            let before = edit_list_with_mix(p, compute_timeline(p), "")
+            let scan = beat_example(p, "")
+            for offset in [0i64, 2, 7] {
+                let plan = plan_beats(p, compute_timeline(p), scan, BeatChoices { offset_frames: offset })?
+                assert plan.cuts.len() == 4
+                p = cut_on_beats(p, plan.cuts)?
+                let tl = compute_timeline(p)
+                assert playback_runs(p, tl).len() == 1
+                assert edit_list_with_mix(p, tl, "") == before
+            }
+            assert p.shots.len() == 13
+        }
+    }
+}
+
+test "plan_beats keeps bar phase across missed hits and resets on breakdowns" {
+    let p = beat_fixture("click.wav")
+    p.format.fps = 24
+    p.shots[0].duration_ms = 20000
+    p.audio_clips[0].start_ms = 0
+    p.audio_clips[0].duration_ms = 18000
+    let c = p.audio_clips[0]
+    // Beats: 1(0), 2(500), 3(1000), [miss 4(1500)], 5(2000 step=2), 6(2500), 7(3000), 8(3500), 9(4000)
+    // Breakdown reset -> 10(8000 step=0), 11(8500), 12(9000), 13(9500), 14(10000)
+    let scan = BeatScan {
+        clip_id: c.id.clone(), source: beat_source(c), file: "", from_score: false, start_ms: 0,
+        analysis: BeatAnalysis {
+            bpm_tenths: 1200,
+            beats_ms: [500, 1000, 1500, 2500, 3000, 3500, 4000, 4500, 8000, 8500, 9000, 9500, 10000],
+            beat_steps: [0, 1, 1, 2, 1, 1, 1, 1, 0, 1, 1, 1, 1],
+            duration_ms: 18000,
+        },
+    }
+    let plan = plan_beats(p, compute_timeline(p), scan, BeatChoices { every: 4, first: 1 })?
+    // Expected phase-locked hits: index 0 (phase 0 -> 500ms), index 3 (phase 4 -> 2500ms),
+    // index 7 (phase 8 -> 4500ms), index 8 (reset phase 0 -> 8000ms), index 12 (phase 4 -> 10000ms).
+    assert plan.cuts.map(|x| x.beat) == [1, 4, 8, 9, 13]
+}
+
+test "negative offset_frames keeps beat 1 on mid-timeline audio clips" {
+    let p = beat_fixture("click.wav")
+    p.format.fps = 24
+    p.shots[0].duration_ms = 10000
+    p.audio_clips[0].start_ms = 2000
+    p.audio_clips[0].duration_ms = 4000
+    let c = p.audio_clips[0]
+    let scan = BeatScan {
+        clip_id: c.id.clone(), source: beat_source(c), file: "", from_score: false, start_ms: 2000,
+        analysis: BeatAnalysis {
+            bpm_tenths: 1200,
+            beats_ms: [0, 500, 1000, 1500, 2000, 2500, 3000, 3500],
+            beat_steps: [0, 1, 1, 1, 1, 1, 1, 1],
+            duration_ms: 4000,
+        },
+    }
+    let plan = plan_beats(p, compute_timeline(p), scan, BeatChoices { every: 4, first: 1, offset_frames: -2 })?
+    assert plan.cuts.len() >= 1 && plan.cuts[0].beat == 1 && plan.cuts[0].frame == ms_to_nearest_frame(2000, 24) - 2
+}
+
+test "playback_runs_for coalesces rendered non-footage only when not redrawing" {
+    let p = Project {
+        id: "titles", name: "Titles", format: Format { fps: 24 },
+        shots: [Shot { id: "t1", name: "Card", kind: "title_card", video_path: "card.mp4", duration_ms: 6000, source_ms: 6000 }],
+        audio_clips: [AudioClip { id: "song", track: "music", path: "a.wav", start_ms: 0, duration_ms: 6000 }],
+    }
+    let scan = beat_example(p, "")
+    let plan = plan_beats(p, compute_timeline(p), scan, BeatChoices { every: 2 })?
+    let cut = cut_on_beats(p, plan.cuts)?
+    let tl = compute_timeline(cut)
+    assert cut.shots.len() > 2
+    assert playback_runs_for(cut, tl, false).len() == 1
+    assert playback_runs_for(cut, tl, true).len() == cut.shots.len()
+    // Second pass on rendered non-footage keeps exact origin clock without drift.
+    let plan2 = plan_beats(cut, tl, scan, BeatChoices { every: 2, offset_frames: 3 })?
+    let cut2 = cut_on_beats(cut, plan2.cuts)?
+    assert playback_runs_for(cut2, compute_timeline(cut2), false).len() == 1
+}
+
+test "beat cuts keep dialogue and signed source anchors at their original milliseconds" {
+    let p = beat_fixture("click.wav")
+    let _ = try p.shots.insert(0, Shot { id: "intro", name: "Intro", duration_ms: 291 })
+    let tl = compute_timeline(p)
+    let at = tl.shots[1].start_ms
+    let contact = frames_to_ms(41, 24) - at
+    let anchors = [
+        CueAnchor { kind: "shot_start", shot_id: "left", offset_ms: 192 },
+        CueAnchor { kind: "shot_end", shot_id: "left", offset_ms: -283 },
+        CueAnchor { kind: "cut", shot_id: "left", offset_ms: 127 },
+        CueAnchor { kind: "contact", shot_id: "left", at_ms: contact.to_i64(), offset_ms: -17 },
+        CueAnchor { kind: "contact", shot_id: "left", at_ms: contact.to_i64() - 1, offset_ms: 48 },
+    ]
+    p.story.beats = [Beat { id: "story", shot_ids: ["intro", "left"], lines: [
+        DialogueLine { id: "line", anchor: .Some(anchors[3].clone()) },
+    ] }]
+    for i in 0..anchors.len() {
+        let a = anchors[i]
+        let when = anchor_milliseconds(a, p) ?? 0
+        p.audio_clips.push(AudioClip { id: "cue-$i", start_ms: when, duration_ms: 200, anchor: .Some(a.clone()) })
+    }
+    let out = cut_on_beats(p, [BeatCut { beat: 1, frame: 41, shot_id: "left" }, BeatCut { beat: 2, frame: 59, shot_id: "left" }])?
+    assert out.audio_clips.map(|c| c.start_ms) == p.audio_clips.map(|c| c.start_ms)
+    assert out.story.beats[0].shot_ids == out.shots.map(|s| s.id.clone())
+    assert out.story.beats[0].lines[0].anchor == out.audio_clips[5].anchor
+    assert out.audio_clips[2].anchor == p.audio_clips[2].anchor
+    assert out.audio_clips[3].anchor is .Some(a) && a.shot_id == out.shots[3].id && a.offset_ms == -283
+    assert out.audio_clips[4].anchor is .Some(a) && a.shot_id == out.shots[3].id && a.offset_ms == 127
+    assert out.audio_clips[5].anchor is .Some(a) && a.shot_id == out.shots[2].id && a.at_ms == 0 && a.offset_ms == -17
+    assert out.audio_clips[6].anchor == p.audio_clips[6].anchor
+}
+
+test "beat cuts reject stale and invalid requests and skip edges instead of shifting them" {
+    let p = beat_fixture("click.wav")
+    let tl = compute_timeline(p)
+    let scan = beat_example(p, "")
+    for bad in [BeatChoices { every: 3 }, BeatChoices { first: 0 }, BeatChoices { first: 5 }, BeatChoices { offset_frames: -25 },
+        BeatChoices { offset_frames: 25 }, BeatChoices { skip: [1, 1] }, BeatChoices { skip: [17] }] {
+        assert (try plan_beats(p, tl, scan, bad)).is_err()
+    }
+    let early = plan_beats(p, tl, scan, BeatChoices { every: 1, offset_frames: -24 })?
+    let late = plan_beats(p, tl, scan, BeatChoices { every: 1, offset_frames: 24 })?
+    // With offsets allowed beyond scan edges (clamped to [0, total_frames)), beat 2 and beat 16 fit inside the 240-frame shot.
+    assert early.cuts[0].beat == 2 && late.cuts[late.cuts.len() - 1].beat == 16
+    let half = plan_beats(p, tl, scan, BeatChoices { every: 2, first: 2, tempo_mult: "0.5x" })?
+    assert half.cuts[0].beat == 3 && half.cuts[1].beat == 7
+    let dbl = plan_beats(p, tl, scan, BeatChoices { every: 1, tempo_mult: "2x" })?
+    assert dbl.beat_frames.len() == 31
+    assert (try cut_on_beats(p, [])).is_err()
+    for at in [0u64, 1, 239, 240, 248] {
+        assert (try cut_on_beats(p, [BeatCut { beat: 1, frame: at, shot_id: "left" }])).is_err()
+    }
+    assert (try cut_on_beats(p, [BeatCut { beat: 1, frame: 100, shot_id: "gone" }])).is_err()
+    assert (try cut_on_beats(p, [late.cuts[1].clone(), late.cuts[0].clone()])).is_err()
+    assert !beat_limit(MAX_BEAT_CUTS + 1).is_empty()
+    p.audio_clips[0].trim_in_ms += 1
+    assert (try plan_beats(p, tl, scan, BeatChoices {})).is_err()
+    p.shots = []
+    let empty = plan_beats(p, compute_timeline(p), beat_example(p, ""), BeatChoices {})?
+    assert empty.beat_frames.len() == 16 && empty.cuts.is_empty()
+}

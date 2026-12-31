@@ -13,6 +13,13 @@ One [Blood](https://blood-lang.org/) 0.0.28 program runs the native desktop edit
 | `src/jobs.blood` | Slow work. `crimson job` is a second copy of the program that gets a project on stdin, makes files and reports on stdout. Only the editor saves the project |
 | `src/player.blood`, `native/crimson_av.m` | Playback, film strips and wave forms through AVFoundation, and the text view for prompts |
 | `src/edit.blood` | Trim, split, reorder, undo, and the fields an agent may change |
+| `src/beat_detection.blood`, `src/beat_cuts.blood`, `src/beat_commands.blood` | Offline onset detection (pure-Blood `audio.decode_wav` + `PolyphaseResampler` for WAV stems, FFmpeg fallback for compressed formats), score timing and the shared frame plan for the editor, CLI and MCP |
+| `src/beat_panel.blood`, `src/beat_view.blood` | Temporary beat guides, cut review, optional snapping and one undoable edit |
+| `src/speed_ramp.blood`, `src/effect_presets.blood`, `src/reframe.blood`, `src/music_arrange.blood` | 2.4 multi-point speed ramps (using Blood's `motion` package), copy-on-apply effect presets, saliency smart reframing (pure-Blood `image` decode/resize for stills), song sections and linked loops |
+| `src/tracking.blood`, `src/masking.blood`, `src/color_grade.blood`, `src/graphics_v25.blood`, `src/audio_mixer.blood` | 2.5 2D NCC tracking, masks and Vision/pure-Blood multi-cue background segmentation (`image` PNG mattes for stills), linear-light color grading, shot matching and `.cube` LUTs (`color` + `image`), expanded templates, and pure-Blood 5-bus mixer/stems (`audio`) |
+| `src/compositor_blood.blood`, `native/crimson_blood.h` | Shared pure-Blood `@export("crimson_blood_*")` C-ABI engine (transition easing, keyframe easing, speed-curve integration, SWAR `.cube` LUT loading, Rec.2020 <-> sRGB primary grade + tetrahedral 3D LUT, hex parsing, Rec.2020-aware luma key, chroma key with despill, and transition row compositing) called unconditionally by macOS (`native/*.m`) and Linux/Windows (`native/port/*.c`, multi-threaded via `parallel()`). |
+| `src/creative_commands.blood`, `src/shot_tabs_view.blood`, `src/mixer_ui.blood`, `bridges/matte/` | Unified CLI/MCP dispatch for 2.4/2.5 (`save_edit_group`), cohesive `Clip \| Timing \| Look \| Frame` inspector tabs, `Mixer` sheet, focused `Templates` sheet and macOS Vision matte bridge |
+| `src/playback_runs.blood` | The player and exporter decode unchanged, consecutive pieces of a take together to preserve camera timing |
 | `src/timeline.blood` | Where everything lies on the timeline, and what a hand does to it there |
 | `src/takes.blood` | Every version of a clip that was made. A take is the clip as it was then |
 | `src/words.blood`, `src/words_panel.blood`, `bridges/speech/` | Local transcription and text-based edits. Apple Speech on macOS 26 or later, with a local Whisper listener for other systems and missing speech assets |
@@ -28,9 +35,9 @@ One [Blood](https://blood-lang.org/) 0.0.28 program runs the native desktop edit
 | `src/cast.blood` | The cast of a film: its pictures, first frames, what a film model is told, and which clips a change touches |
 | `src/style.blood` | What the planner is told about calm, upbeat, cinematic and hype videos, and the check that keeps a calm one calm |
 | `src/website.blood`, `bridges/web/` | Films pages and moving type in Chrome |
-| `src/audio.blood` | Voices, music and sound files: ducking, cue points, cutting a track so its drop lands on the cut, and making a file that is much too quiet louder |
+| `src/audio.blood` | Voices, music and sound files: ducking, cue points, pure-Blood WAV `bass_of` / `fit_music` / loudness normalization (`audio` package, FFmpeg fallback for compressed audio) |
 | `src/effects.blood` | Sound effects from the Sound tool of a ChatGPT plan. It starts `codex app-server` and calls the tool there, without a model in between |
-| `src/ffmpeg.blood` | Stills with camera moves, punch and flash, the export, contact sheets |
+| `src/ffmpeg.blood` | Pure-Blood RIFF/WAVE probing (`probe_wav_blood`) in `probe_media`; FFmpeg fallback for compressed codecs, stills with camera moves, export and contact sheets |
 | `src/providers.blood`, `src/catalog.blood`, `src/provider_settings.blood` | Provider selection, model discovery, direct writing and Director routes |
 | `src/gemini.blood`, `src/openai.blood`, `src/zen_video.blood`, `src/zen_voice.blood` | Generated media |
 | `src/documents.blood`, `native/crimson_documents.m` | Home, recent projects, menus, Finder and package access |

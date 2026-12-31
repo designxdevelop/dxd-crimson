@@ -1,0 +1,810 @@
+namespace dxd_crimson
+
+// Cohesive 4-tab Shot Inspector (`Clip | Timing | Look | Frame`) surfacing all
+// Crimson 2.4 & 2.5 video-editing controls without cluttering the base Clip view.
+
+@derive(Eq, Copy)
+pub enum ShotTab { Clip, Timing, Look, Frame }
+
+@derive(Eq, Copy)
+pub enum LookPane { Transition, Color, Effects }
+
+@derive(Eq, Copy)
+pub enum FramePane { Reframe, Track, Mask }
+
+pub struct CreativeUi {
+    pub tab: ShotTab = .Clip,
+    pub look: LookPane = .Transition,
+    pub frame: FramePane = .Reframe,
+    pub speed_point: u64 = 0,
+    pub loop_range: Option<(u64, u64)> = .None,
+    pub reframe_aspect: str = "9:16",
+    pub reframe_smooth: f64 = 0.6,
+    pub track_x: f64 = 0.5,
+    pub track_y: f64 = 0.5,
+    pub lut_intensity: f64 = 1.0,
+    pub effect_presets: Vec<EffectPreset> = [],
+    pub error: str = "",
+}
+
+@derive(Eq)
+pub enum CreativeAction {
+    Tab(ShotTab),
+    Look(LookPane),
+    Frame(FramePane),
+    JumpPane { tab: ShotTab, sub: u64 },
+    // Timing (2.4 #2)
+    SpeedPreset(str),
+    SpeedSelectPoint(i64),
+    SpeedPointTime(i64),
+    SpeedPointValue(i64),
+    SpeedAddPoint,
+    SpeedRemovePoint,
+    SpeedReverse,
+    SpeedFit,
+    SpeedReset,
+    // Look -> Transition (2.4 #3)
+    TransitionPreset(str),
+    TransitionMs(u64),
+    TransitionEase(str),
+    LoopCut,
+    // Look -> Color (2.5 #3)
+    GradeStep { key: str, delta: f64 },
+    LutStarter(str),
+    LutIntensity(f64),
+    LutClear,
+    MatchShot(str),
+    ColorReset,
+    // Look -> Effects (2.4 #3)
+    EffectApply(str),
+    EffectSaveShot,
+    EffectClear,
+    // Frame -> Reframe (2.4 #4)
+    ReframeAspect(str),
+    ReframeSmooth(f64),
+    ReframeRun,
+    ReframeClear,
+    // Frame -> Track (2.5 #1)
+    TrackSpot { x: f64, y: f64 },
+    TrackRun,
+    TrackCallout(str),
+    // Frame -> Mask (2.5 #2)
+    MaskRemoveBg,
+    MaskBehindTitle,
+    MaskQuick(str),
+    MaskInvert,
+    MaskClear,
+    // Audio & Arrangement shortcuts (2.4 #5 / 2.5 #5)
+    AudioPan(i64),
+    AudioPanDelta(i64),
+    LoopRepeat,
+    LoopDetach,
+    AddSection,
+    LayerFollowTrack(str),
+}
+
+priv fn c_ui_f64(m: std.json.Value, key: str, fallback: f64) -> f64 {
+    if m.get_view(key) is .Some(v) { v.as_f64() ?? fallback } else { fallback }
+}
+
+priv fn c_ui_grade(m: std.json.Value) -> GradeSpec {
+    let g = GradeSpec {}
+    if m.is_null() { return g }
+    g.exposure = c_ui_f64(m, "exposure", 0.0)
+    g.contrast = c_ui_f64(m, "contrast", 100.0)
+    g.saturation = c_ui_f64(m, "saturation", 100.0)
+    g.temperature = c_ui_f64(m, "temperature", 0.0)
+    g.tint = c_ui_f64(m, "tint", 0.0)
+    g.shadows = c_ui_f64(m, "shadows", 0.0)
+    g.highlights = c_ui_f64(m, "highlights", 0.0)
+    g
+}
+
+priv fn load_creative_presets(mut s: Studio) needs { std.sys.Fs } {
+    s.creative.effect_presets = match (try list_effect_presets(s.workspace)) {
+        .Ok(list) => list,
+        .Err(_) => builtin_effect_presets(),
+    }
+}
+
+priv fn receive_reframe(mut s: Studio, j: Job, e: JobEvent) {
+    if !e.done || s.home || j.project != s.p.id { return }
+    if !e.error.is_empty() { return say(mut s, first_line(e.error), true) }
+    let .Some(res) = e.reframe else { return say(mut s, "No reframe data returned.", true) }
+    let .Some(ix) = find_shot_index(s.p, res.shot_id) else { return }
+    s.hist.mark(s.p, s.sel, "")
+    apply_reframe_result(mut s.p.shots[ix], res.clone())
+    touched(mut s)
+    say(mut s, "Reframed ${s.p.shots[ix].name} for ${res.aspect} (${res.keyframes.len()} keyframes).", false)
+}
+
+priv fn receive_track(mut s: Studio, j: Job, e: JobEvent) {
+    if !e.done || s.home || j.project != s.p.id { return }
+    if !e.error.is_empty() { return say(mut s, first_line(e.error), true) }
+    let .Some(res) = e.track else { return say(mut s, "No track data returned.", true) }
+    let next = s.p.clone()
+    match (try add_track_layer(mut next, res.clone())) {
+        .Ok(_) => {
+            s.hist.mark(s.p, s.sel, "")
+            s.p = move next
+            touched(mut s)
+            say(mut s, "Tracked ${res.frames_tracked} frames (${std.f64.round(res.avg_confidence * 100.0).to_i64()}% confidence).", false)
+        },
+        .Err(err) => say(mut s, err.message, true),
+    }
+}
+
+priv fn receive_matte(mut s: Studio, j: Job, e: JobEvent) {
+    if !e.done || s.home || j.project != s.p.id { return }
+    if !e.error.is_empty() { return say(mut s, first_line(e.error), true) }
+    let .Some(res) = e.matte else { return say(mut s, "No matte was generated.", true) }
+    let .Some(ix) = find_shot_index(s.p, res.shot_id) else { return }
+    s.hist.mark(s.p, s.sel, "")
+    set_shot_mask(mut s.p.shots[ix], make_alpha_file_mask(res.mask_path.clone(), 0.005, false, false))
+    touched(mut s)
+    say(mut s, "Removed background using ${res.engine}.", false)
+}
+
+priv fn creative_action(mut s: Studio, mut pool: Vec<std.sys.IoChild>, action: CreativeAction) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    s.creative.error = ""
+    match action {
+        .Tab(tab) => {
+            s.creative.tab = tab
+            if tab is .Look && s.creative.look is .Effects { load_creative_presets(mut s) }
+            return
+        },
+        .Look(pane) => {
+            s.creative.look = pane
+            if pane is .Effects { load_creative_presets(mut s) }
+            return
+        },
+        .Frame(pane) => { s.creative.frame = pane; return },
+        .JumpPane { tab, sub } => {
+            s.creative.tab = tab
+            if tab is .Look {
+                s.creative.look = if sub == 1 { .Color } else if sub == 2 { .Effects } else { .Transition }
+                if s.creative.look is .Effects { load_creative_presets(mut s) }
+            } else if tab is .Frame {
+                s.creative.frame = if sub == 1 { .Track } else if sub == 2 { .Mask } else { .Reframe }
+            }
+            return
+        },
+        .ReframeAspect(a) => { s.creative.reframe_aspect = a.clone(); return },
+        .ReframeSmooth(v) => { s.creative.reframe_smooth = v; return },
+        .LutIntensity(v) => {
+            s.creative.lut_intensity = v
+            if s.shot() is .Some(ix) && !s.locked() {
+                let pth = json_text(s.p.shots[ix].motion, "lutPath")
+                if !pth.is_empty() {
+                    s.hist.mark(s.p, s.sel, "")
+                    set_shot_lut(mut s.p.shots[ix], pth, v)
+                    touched(mut s)
+                }
+            }
+            return
+        },
+        .TrackSpot { x, y } => { s.creative.track_x = x; s.creative.track_y = y; return },
+        .AudioPan(pan) => {
+            let .Some(ix) = s.sound() else { return }
+            if s.locked() { return }
+            s.hist.mark(s.p, s.sel, "")
+            let clamped = std.num.clamp(pan, -100i64, 100i64)
+            s.p.audio_clips[ix].pan = if clamped == 0 { .None } else { .Some(clamped) }
+            touched(mut s)
+            return
+        },
+        .AudioPanDelta(delta) => {
+            let .Some(ix) = s.sound() else { return }
+            if s.locked() { return }
+            s.hist.mark(s.p, s.sel, "")
+            let clamped = std.num.clamp(clip_pan(s.p.audio_clips[ix]) + delta, -100i64, 100i64)
+            s.p.audio_clips[ix].pan = if clamped == 0 { .None } else { .Some(clamped) }
+            touched(mut s)
+            return
+        },
+        .LoopRepeat => {
+            let .Some(ix) = s.sound() else { return }
+            if s.locked() { return }
+            let cid = s.p.audio_clips[ix].id.clone()
+            let next = s.p.clone()
+            let created = repeat_linked_loop(mut next, cid, 1, 0)?
+            s.hist.mark(s.p, s.sel, "")
+            s.p = move next
+            touched(mut s)
+            say(mut s, "Added linked loop copy (${created.len()}).", false)
+            return
+        },
+        .LoopDetach => {
+            let .Some(ix) = s.sound() else { return }
+            if s.locked() { return }
+            let cid = s.p.audio_clips[ix].id.clone()
+            s.hist.mark(s.p, s.sel, "")
+            if detach_linked_loop(mut s.p, cid) { touched(mut s); say(mut s, "Loop detached.", false) }
+            return
+        },
+        .AddSection => {
+            let .Some(ix) = s.sound() else { return }
+            if s.locked() { return }
+            let c = s.p.audio_clips[ix]
+            let n = s.p.sections.len() + 1
+            s.hist.mark(s.p, s.sel, "")
+            let sec = add_section(mut s.p, "Section $n", c.start_ms, std.num.max(2000u64, c.duration_ms), "")?
+            touched(mut s)
+            say(mut s, "Added section '${sec.name}'.", false)
+            return
+        },
+        .LayerFollowTrack(tid) => {
+            let .Some(ix) = s.layer() else { return }
+            if s.locked() { return }
+            let lid = json_text(s.p.layers[ix], "id")
+            let next = s.p.clone()
+            attach_layer_to_track(mut next, lid, tid, 0.0, -8.0)?
+            s.hist.mark(s.p, s.sel, "")
+            s.p = move next
+            touched(mut s)
+            say(mut s, "Layer attached to track.", false)
+            return
+        },
+        _ => {},
+    }
+    let .Some(ix) = s.shot() else { return }
+    let sid = s.p.shots[ix].id.clone()
+    if s.locked() { return }
+    match action {
+        .SpeedPreset(preset) => {
+            let pts = speed_preset_points(preset)?
+            let cur = motion_speed_spec(s.p.shots[ix].motion)
+            s.hist.mark(s.p, s.sel, "")
+            set_shot_speed_ramp(mut s.p.shots[ix], SpeedRampSpec { points: pts, reverse: cur.reverse, preset: preset.clone() }, false, s.p.format.fps)?
+            s.creative.speed_point = 0
+            touched(mut s)
+        },
+        .SpeedSelectPoint(delta) => {
+            let cur = motion_speed_spec(s.p.shots[ix].motion)
+            if cur.points.is_empty() { return }
+            let n = cur.points.len().to_i64()
+            let next = std.num.clamp(s.creative.speed_point.to_i64() + delta, 0i64, n - 1)
+            s.creative.speed_point = next.to_u64()
+        },
+        .SpeedPointTime(delta) => {
+            let cur = motion_speed_spec(s.p.shots[ix].motion)
+            let pi = std.num.min(s.creative.speed_point, if cur.points.is_empty() { 0 } else { cur.points.len() - 1 })
+            if pi == 0 || pi + 1 >= cur.points.len() { return }
+            cur.points[pi].t = std.f64.clamp(cur.points[pi].t + delta.to_f64() / 100.0, 0.05, 0.95)
+            cur.preset = ""
+            s.hist.mark(s.p, s.sel, "")
+            set_shot_speed_ramp(mut s.p.shots[ix], cur, false, s.p.format.fps)?
+            touched(mut s)
+        },
+        .SpeedPointValue(delta) => {
+            let cur = motion_speed_spec(s.p.shots[ix].motion)
+            if cur.points.is_empty() { return }
+            let pi = std.num.min(s.creative.speed_point, cur.points.len() - 1)
+            cur.points[pi].speed = std.f64.clamp(cur.points[pi].speed + delta.to_f64(), 0.0, 800.0)
+            cur.preset = ""
+            s.hist.mark(s.p, s.sel, "")
+            set_shot_speed_ramp(mut s.p.shots[ix], cur, false, s.p.format.fps)?
+            touched(mut s)
+        },
+        .SpeedAddPoint => {
+            let cur = motion_speed_spec(s.p.shots[ix].motion)
+            if cur.points.len() >= 12 { return }
+            let mid = SpeedPoint { t: 0.5, speed: 50.0 }
+            cur.points.push(mid)
+            cur.preset = ""
+            s.hist.mark(s.p, s.sel, "")
+            set_shot_speed_ramp(mut s.p.shots[ix], cur, false, s.p.format.fps)?
+            touched(mut s)
+        },
+        .SpeedRemovePoint => {
+            let cur = motion_speed_spec(s.p.shots[ix].motion)
+            if cur.points.len() <= 2 { return }
+            let pi = std.num.min(s.creative.speed_point, cur.points.len() - 1)
+            if pi == 0 || pi + 1 >= cur.points.len() { return }
+            let _ = cur.points.try_remove(pi)
+            cur.preset = ""
+            s.creative.speed_point = if pi > 0 { pi - 1 } else { 0 }
+            s.hist.mark(s.p, s.sel, "")
+            set_shot_speed_ramp(mut s.p.shots[ix], cur, false, s.p.format.fps)?
+            touched(mut s)
+        },
+        .SpeedReverse => {
+            let cur = motion_speed_spec(s.p.shots[ix].motion)
+            cur.reverse = !cur.reverse
+            s.hist.mark(s.p, s.sel, "")
+            set_shot_speed_ramp(mut s.p.shots[ix], cur, false, s.p.format.fps)?
+            touched(mut s)
+        },
+        .SpeedFit => {
+            let cur = motion_speed_spec(s.p.shots[ix].motion)
+            s.hist.mark(s.p, s.sel, "")
+            set_shot_speed_ramp(mut s.p.shots[ix], cur, true, s.p.format.fps)?
+            touched(mut s)
+        },
+        .SpeedReset => {
+            let pts = speed_preset_points("normal")?
+            s.hist.mark(s.p, s.sel, "")
+            set_shot_speed_ramp(mut s.p.shots[ix], SpeedRampSpec { points: pts, reverse: false, preset: "" }, false, s.p.format.fps)?
+            s.creative.speed_point = 0
+            touched(mut s)
+        },
+        .TransitionPreset(preset_id) => {
+            let cur_ms = if s.p.shots[ix].transition_spec is .Some(sp) { sp.duration_ms } else if s.p.shots[ix].transition_ms > 0 { s.p.shots[ix].transition_ms } else { 500u64 }
+            if preset_id == "cut" {
+                s.hist.mark(s.p, s.sel, "")
+                s.p.shots[ix].transition = "cut"
+                s.p.shots[ix].transition_ms = 0
+                s.p.shots[ix].transition_spec = .None
+                touched(mut s)
+            } else {
+                let .Some(preset) = find_transition_preset(s.workspace, preset_id)? else { fail crimson_err("not_found", "Transition preset '$preset_id' not found.") }
+                preset.duration_ms = cur_ms
+                let next = s.p.clone()
+                let _ = apply_transition_preset_opts(mut next, sid, preset, true, true)
+                s.hist.mark(s.p, s.sel, "")
+                s.p = move next
+                touched(mut s)
+            }
+        },
+        .TransitionMs(ms) => {
+            s.hist.mark(s.p, s.sel, "")
+            s.p.shots[ix].transition_ms = ms
+            if s.p.shots[ix].transition_spec is .Some(sp) {
+                let copy = sp.clone()
+                copy.duration_ms = ms
+                s.p.shots[ix].transition_spec = .Some(move copy)
+            }
+            touched(mut s)
+        },
+        .TransitionEase(ease) => {
+            let sp = if s.p.shots[ix].transition_spec is .Some(cur) { cur.clone() } else { TransitionSpec { kind: s.p.shots[ix].transition.clone(), duration_ms: std.num.max(250u64, s.p.shots[ix].transition_ms) } }
+            sp.easing = ease.clone()
+            s.hist.mark(s.p, s.sel, "")
+            s.p.shots[ix].transition_spec = .Some(move sp)
+            touched(mut s)
+        },
+        .LoopCut => {
+            if s.creative.loop_range.is_some() {
+                s.creative.loop_range = .None
+                s.speed = 0
+                return
+            }
+            if ix >= s.tl.shots.len() { return }
+            let cut_f = s.tl.shots[ix].start_frame
+            let lo = if cut_f > s.tl.fps { cut_f - s.tl.fps } else { 0 }
+            let hi = std.num.min(s.tl.total_frames, cut_f + s.tl.fps)
+            if hi > lo {
+                s.creative.loop_range = .Some((lo, hi))
+                go(mut s, lo)
+                s.speed = 100
+            }
+        },
+        .GradeStep { key, delta } => {
+            let g = c_ui_grade(s.p.shots[ix].motion)
+            match key {
+                "exposure" => { g.exposure = std.f64.clamp(std.f64.round((g.exposure + delta) * 100.0) / 100.0, -3.0, 3.0) },
+                "contrast" => { g.contrast = std.f64.clamp(g.contrast + delta, 50.0, 200.0) },
+                "saturation" => { g.saturation = std.f64.clamp(g.saturation + delta, 0.0, 200.0) },
+                "temperature" => { g.temperature = std.f64.clamp(g.temperature + delta, -100.0, 100.0) },
+                "tint" => { g.tint = std.f64.clamp(g.tint + delta, -100.0, 100.0) },
+                "shadows" => { g.shadows = std.f64.clamp(g.shadows + delta, -100.0, 100.0) },
+                "highlights" => { g.highlights = std.f64.clamp(g.highlights + delta, -100.0, 100.0) },
+                _ => return,
+            }
+            s.hist.mark(s.p, s.sel, "")
+            apply_grade_spec(mut s.p.shots[ix], g)
+            touched(mut s)
+        },
+        .LutStarter(name) => {
+            let path = ensure_starter_lut(s.root, s.p.id, name)?
+            s.hist.mark(s.p, s.sel, "")
+            set_shot_lut(mut s.p.shots[ix], path, s.creative.lut_intensity)
+            touched(mut s)
+        },
+        .LutClear => {
+            s.hist.mark(s.p, s.sel, "")
+            set_shot_lut(mut s.p.shots[ix], "", 1.0)
+            touched(mut s)
+        },
+        .MatchShot(ref_id) => {
+            let .Some(rix) = find_shot_index(s.p, ref_id) else { return }
+            let res = match_shot_grade(s.p.shots[ix], s.p.shots[rix])?
+            s.hist.mark(s.p, s.sel, "")
+            apply_grade_spec(mut s.p.shots[ix], res.grade)
+            touched(mut s)
+            say(mut s, "Matched color to ${s.p.shots[rix].name}.", false)
+        },
+        .ColorReset => {
+            s.hist.mark(s.p, s.sel, "")
+            reset_shot_grade(mut s.p.shots[ix])
+            touched(mut s)
+        },
+        .EffectApply(preset_id) => {
+            let .Some(preset) = find_effect_preset(s.workspace, preset_id)? else { return }
+            s.hist.mark(s.p, s.sel, "")
+            apply_effect_preset(mut s.p.shots[ix], preset.clone())
+            touched(mut s)
+            say(mut s, "Applied '${preset.name}' to clip.", false)
+        },
+        .EffectSaveShot => {
+            let count = s.creative.effect_presets.len() + 1
+            let saved = save_effect_preset_from_shot(s.workspace, s.p.shots[ix], "Custom Look $count", "custom", "Saved from ${s.p.shots[ix].name}")?
+            load_creative_presets(mut s)
+            say(mut s, "Saved preset '${saved.name}'.", false)
+        },
+        .EffectClear => {
+            s.hist.mark(s.p, s.sel, "")
+            clear_shot_effects(mut s.p.shots[ix])
+            touched(mut s)
+        },
+        .ReframeRun => {
+            if s.jobs.any(|j| j.kind == "reframe") { return }
+            let spec = JobSpec {
+                kind: "reframe",
+                root: s.root.clone(),
+                repo_root: s.repo_root.clone(),
+                project: s.p.clone(),
+                target: sid,
+                aspect: s.creative.reframe_aspect.clone(),
+                text: "${s.creative.reframe_smooth}",
+            }
+            start(mut s, mut pool, move spec, "Reframing ${s.p.shots[ix].name}", 0)
+        },
+        .ReframeClear => {
+            s.hist.mark(s.p, s.sel, "")
+            clear_reframe(mut s.p.shots[ix], s.creative.reframe_aspect)
+            touched(mut s)
+        },
+        .TrackRun => {
+            if s.jobs.any(|j| j.kind == "track") { return }
+            let cfg = "{\"x\":${s.creative.track_x},\"y\":${s.creative.track_y},\"w\":0.14,\"h\":0.14,\"at_ms\":0,\"name\":\"Track\"}"
+            let spec = JobSpec {
+                kind: "track",
+                root: s.root.clone(),
+                repo_root: s.repo_root.clone(),
+                project: s.p.clone(),
+                target: sid,
+                text: cfg,
+            }
+            start(mut s, mut pool, move spec, "Tracking object", 0)
+        },
+        .TrackCallout(tid) => {
+            let next = s.p.clone()
+            let _ = create_tracked_callout(mut next, tid, "SUBJECT")?
+            s.hist.mark(s.p, s.sel, "")
+            s.p = move next
+            touched(mut s)
+            say(mut s, "Added tracked callout layer.", false)
+        },
+        .MaskRemoveBg => {
+            if s.jobs.any(|j| j.kind == "matte") { return }
+            let spec = JobSpec {
+                kind: "matte",
+                root: s.root.clone(),
+                repo_root: s.repo_root.clone(),
+                project: s.p.clone(),
+                target: sid,
+                text: "person",
+            }
+            start(mut s, mut pool, move spec, "Removing background", 0)
+        },
+        .MaskBehindTitle => {
+            let next = s.p.clone()
+            let _ = create_behind_subject_title(mut next, sid, s.p.brand.name.clone(), "")?
+            s.hist.mark(s.p, s.sel, "")
+            s.p = move next
+            touched(mut s)
+            say(mut s, "Added title behind subject.", false)
+        },
+        .MaskQuick(kind) => {
+            let mask = match kind {
+                "chroma_green" => make_chroma_mask("#00ff00", 0.28, 0.12, 0.6, false, false),
+                "chroma_blue" => make_chroma_mask("#0044ff", 0.28, 0.12, 0.6, false, false),
+                "luma" => make_luma_mask(0.2, 1.0, 0.1, false),
+                _ => make_linear_mask(0.0, 0.5, 0.15, false),
+            }
+            s.hist.mark(s.p, s.sel, "")
+            set_shot_mask(mut s.p.shots[ix], mask)
+            touched(mut s)
+        },
+        .MaskInvert => {
+            if s.p.shots[ix].motion.get_view("mask") is .Some(ms) && ms.is_object() {
+                let copy = ms.to_owned()
+                let inv = if copy.get_view("invert") is .Some(b) { !(b.as_bool() ?? false) } else { true }
+                set_json(mut copy, "invert", .Bool { value: inv })
+                s.hist.mark(s.p, s.sel, "")
+                set_shot_mask(mut s.p.shots[ix], copy)
+                touched(mut s)
+            }
+        },
+        .MaskClear => {
+            s.hist.mark(s.p, s.sel, "")
+            clear_shot_mask(mut s.p.shots[ix])
+            touched(mut s)
+        },
+        _ => {},
+    }
+}
+
+// ---- Inspector Views -----------------------------------------------------------------------
+
+priv fn shot_tab_bar(s: Studio, mut v: ui.View<StudioMsg>) {
+    v.grid("shot_tabs", ui.Box { gap: 4.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+        for (tab, name) in [(ShotTab.Clip, "Clip"), (ShotTab.Timing, "Timing"), (ShotTab.Look, "Look"), (ShotTab.Frame, "Frame")] {
+            chip(mut v, name, name, s.creative.tab == tab, StudioMsg.ShotTab(tab), true)
+        }
+    }
+    air(mut v, "stab_air")
+}
+
+priv fn shot_active_badges(s: Studio, mut v: ui.View<StudioMsg>, sh: Shot) {
+    let any = speed_points_retimed(sh.motion) || sh.transition_spec.is_some() || has_color_grade(sh) || has_reframe(sh) || has_mask(sh)
+    if !any { return }
+    v.row("active_badges", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+        if speed_points_retimed(sh.motion) {
+            chip(mut v, "b_spd", speed_label_for(sh), true, StudioMsg.ShotTab(.Timing), true)
+        }
+        if sh.transition_spec is .Some(sp) {
+            chip(mut v, "b_trn", transition_display_name(sp), true, StudioMsg.Creative(.JumpPane { tab: .Look, sub: 0 }), true)
+        }
+        if has_color_grade(sh) {
+            chip(mut v, "b_col", "Color", true, StudioMsg.Creative(.JumpPane { tab: .Look, sub: 1 }), true)
+        }
+        if has_reframe(sh) {
+            chip(mut v, "b_ref", "Reframed", true, StudioMsg.Creative(.JumpPane { tab: .Frame, sub: 0 }), true)
+        }
+        if has_mask(sh) {
+            chip(mut v, "b_msk", "Masked", true, StudioMsg.Creative(.JumpPane { tab: .Frame, sub: 2 }), true)
+        }
+    }
+    air(mut v, "badge_air")
+}
+
+priv fn timing_tab_view(s: Studio, mut v: ui.View<StudioMsg>, sh: Shot) {
+    let spec = motion_speed_spec(sh.motion)
+    let compact = stage(s).1 < 340.0
+    let lbl = speed_label_for(sh)
+    label(mut v, "spd_lbl", if lbl.is_empty() { "Speed · 100%" } else { "Speed · $lbl" })
+    v.grid("spd_presets", ui.Box { gap: 4.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+        for (id, name) in SPEED_PRESETS {
+            chip(mut v, id, name, spec.preset == id, StudioMsg.Creative(.SpeedPreset(id.clone())), compact)
+        }
+    }
+    air(mut v, "t_a1")
+    let pi = if spec.points.is_empty() { 0 } else { std.num.min(s.creative.speed_point, spec.points.len() - 1) }
+    if !spec.points.is_empty() {
+        let pt_cur = spec.points[pi]
+        label(mut v, "pt_lbl", "Point ${pi + 1} of ${spec.points.len()} · ${std.f64.round(pt_cur.t * 100.0).to_i64()}% in · ${std.f64.round(pt_cur.speed).to_i64()}%")
+        v.row("pt_sel", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+            chip(mut v, "pp", "Prev", false, StudioMsg.Creative(.SpeedSelectPoint(-1)), true)
+            chip(mut v, "pn", "Next", false, StudioMsg.Creative(.SpeedSelectPoint(1)), true)
+            chip(mut v, "padd", "Add", false, StudioMsg.Creative(.SpeedAddPoint), true)
+            chip(mut v, "prem", "Remove", false, StudioMsg.Creative(.SpeedRemovePoint), true)
+        }
+        v.row("pt_nudge", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+            chip(mut v, "tm", "Earlier", false, StudioMsg.Creative(.SpeedPointTime(-5)), true)
+            chip(mut v, "tp", "Later", false, StudioMsg.Creative(.SpeedPointTime(5)), true)
+            chip(mut v, "sm", "Slower", false, StudioMsg.Creative(.SpeedPointValue(-25)), true)
+            chip(mut v, "sp", "Faster", false, StudioMsg.Creative(.SpeedPointValue(25)), true)
+        }
+    }
+    air(mut v, "t_a2")
+    v.grid("spd_ops", ui.Box { gap: 4.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+        chip(mut v, "rev", "Reverse", spec.reverse, StudioMsg.Creative(.SpeedReverse), true)
+        chip(mut v, "fit", "Fit length", false, StudioMsg.Creative(.SpeedFit), true)
+        chip(mut v, "rst", "Reset", false, StudioMsg.Creative(.SpeedReset), true)
+    }
+    if retimed(sh.motion) {
+        para(mut v, "spd_note", "Changing speed mutes this clip's camera sound.", 12.0, ui.FACE_REGULAR, FAINT, false)
+    }
+}
+
+priv fn fmt_grade_val(key: str, val: f64) -> str {
+    let r = std.f64.round(val * 10.0) / 10.0
+    let whole = std.f64.round(r).to_i64()
+    let num = if std.f64.abs(r - whole.to_f64()) < 0.05 { "$whole" } else { "$r" }
+    if key == "exposure" { "${if r > 0.0 { "+" } else { "" }}$num EV" }
+    else if key == "contrast" || key == "saturation" { "$num%" }
+    else { "${if r > 0.0 { "+" } else { "" }}$num" }
+}
+
+priv fn grade_row(mut v: ui.View<StudioMsg>, key: str, name: str, val: f64, delta: f64) {
+    v.row("gr_$key", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        txt(mut v, "n", name, 12.0, ui.FACE_MEDIUM, MUTED)
+        v.space()
+        txt(mut v, "v", fmt_grade_val(key, val), 12.0, ui.FACE_TABULAR_MONO, TEXT)
+        chip(mut v, "m", "−", false, StudioMsg.Creative(.GradeStep { key: key.clone(), delta: -delta }), true)
+        chip(mut v, "p", "+", false, StudioMsg.Creative(.GradeStep { key: key.clone(), delta }), true)
+    }
+}
+
+priv fn tr_chip_active(sh: Shot, id: str) -> bool {
+    if sh.transition_spec is .Some(sp) {
+        let label = transition_display_name(sp)
+        return match id {
+            "fade" => label == "Fade",
+            "dip-to-black" => label == "Dip black",
+            "dip-to-white" => label == "Dip white",
+            "wipe-left" => label == "Wipe left",
+            "wipe-right" => label == "Wipe right",
+            "wipe-up" => label == "Wipe up",
+            "slide-left" => label == "Slide left",
+            "slide-right" => label == "Slide right",
+            "zoom-blur" => label == "Zoom blur",
+            "cut" => label == "Cut",
+            _ => false,
+        }
+    }
+    if id == "fade" { return sh.transition == "fade" }
+    if id == "cut" { return sh.transition.is_empty() || sh.transition == "cut" }
+    false
+}
+
+priv fn look_tab_view(s: Studio, mut v: ui.View<StudioMsg>, sh: Shot) {
+    v.grid("look_tabs", ui.Box { gap: 4.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+        for (p, name) in [(LookPane.Transition, "Transition"), (LookPane.Color, "Color"), (LookPane.Effects, "Presets")] {
+            chip(mut v, name, name, s.creative.look == p, StudioMsg.Creative(.Look(p)), true)
+        }
+    }
+    air(mut v, "l_a0")
+    match s.creative.look {
+        .Transition => {
+            let cur_ms = if sh.transition_spec is .Some(sp) { sp.duration_ms } else { sh.transition_ms }
+            let cur_ease = if sh.transition_spec is .Some(sp) { sp.easing.clone() } else { "ease_in_out" }
+            label(mut v, "tr_lbl", "Comes in")
+            v.grid("tr_presets", ui.Box { gap: 4.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+                for (id, name) in [("cut", "Cut"), ("fade", "Fade"), ("dip-to-black", "Dip black"), ("dip-to-white", "Dip white"), ("wipe-left", "Wipe left"), ("wipe-right", "Wipe right"), ("wipe-up", "Wipe up"), ("slide-left", "Slide left"), ("slide-right", "Slide right"), ("zoom-blur", "Zoom blur")] {
+                    chip(mut v, id, name, tr_chip_active(sh, id), StudioMsg.Creative(.TransitionPreset(id.clone())), true)
+                }
+            }
+            label(mut v, "tr_ms_lbl", "Duration")
+            v.grid("tr_ms", ui.Box { gap: 4.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+                for (ms, lbl) in [(250u64, "0.25s"), (500u64, "0.5s"), (750u64, "0.75s"), (1000u64, "1s")] {
+                    chip(mut v, "ms$ms", lbl, cur_ms == ms, StudioMsg.Creative(.TransitionMs(ms)), true)
+                }
+            }
+            label(mut v, "tr_ease_lbl", "Easing")
+            v.grid("tr_ease", ui.Box { gap: 4.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+                for (id, name) in [("linear", "Linear"), ("ease_in_out", "Smooth"), ("ease_out", "Ease out")] {
+                    chip(mut v, id, name, cur_ease == id, StudioMsg.Creative(.TransitionEase(id.clone())), true)
+                }
+            }
+            let looping = s.creative.loop_range.is_some()
+            btn(mut v, "loop_cut", if looping { "stop.fill" } else { "repeat" }, if looping { "Stop preview" } else { "Preview cut" }, Face { wide: true, h: 30.0 }, StudioMsg.Creative(.LoopCut))
+        },
+        .Color => {
+            let g = c_ui_grade(sh.motion)
+            grade_row(mut v, "exposure", "Exposure", g.exposure, 0.1)
+            grade_row(mut v, "contrast", "Contrast", g.contrast, 5.0)
+            grade_row(mut v, "saturation", "Saturation", g.saturation, 5.0)
+            grade_row(mut v, "temperature", "Warmth", g.temperature, 5.0)
+            grade_row(mut v, "tint", "Tint", g.tint, 5.0)
+            grade_row(mut v, "shadows", "Shadows", g.shadows, 5.0)
+            grade_row(mut v, "highlights", "Highlights", g.highlights, 5.0)
+            air(mut v, "c_a1")
+            label(mut v, "lut_lbl", "Color look")
+            v.grid("luts", ui.Box { gap: 4.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+                for (id, name) in STARTER_LUTS {
+                    chip(mut v, id, name, json_text(sh.motion, "lutPath").contains(id), StudioMsg.Creative(.LutStarter(id.clone())), true)
+                }
+            }
+            v.row("lut_int", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+                chip(mut v, "i50", "50%", std.f64.abs(s.creative.lut_intensity - 0.5) < 0.05, StudioMsg.Creative(.LutIntensity(0.5)), true)
+                chip(mut v, "i75", "75%", std.f64.abs(s.creative.lut_intensity - 0.75) < 0.05, StudioMsg.Creative(.LutIntensity(0.75)), true)
+                chip(mut v, "i100", "100%", std.f64.abs(s.creative.lut_intensity - 1.0) < 0.05, StudioMsg.Creative(.LutIntensity(1.0)), true)
+                chip(mut v, "lc", "Clear", false, StudioMsg.Creative(.LutClear), true)
+            }
+            let others: Vec<Shot> = s.p.shots.filter(|other| other.id != sh.id && !other.video_path.is_empty())
+            if !others.is_empty() {
+                air(mut v, "c_a2")
+                label(mut v, "match_lbl", "Match another clip")
+                v.grid("match_shots", ui.Box { gap: 4.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+                    for i in 0..std.num.min(4u64, others.len()) {
+                        chip(mut v, "m_${others[i].id}", clipped_name(others[i].name, 14), false, StudioMsg.Creative(.MatchShot(others[i].id.clone())), true)
+                    }
+                }
+            }
+            air(mut v, "c_a3")
+            btn(mut v, "color_rst", "", "Reset", Face { wide: true, h: 28.0 }, StudioMsg.Creative(.ColorReset))
+        },
+        .Effects => {
+            let list = if s.creative.effect_presets.is_empty() { builtin_effect_presets() } else { s.creative.effect_presets.clone() }
+            label(mut v, "fx_lbl", "Saved looks")
+            para(mut v, "fx_note", "Applying copies the look to this clip, so editing the preset later won't change it.", 12.0, ui.FACE_REGULAR, FAINT, false)
+            v.grid("fx_list", ui.Box { gap: 4.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+                for p in list {
+                    chip(mut v, p.id.clone(), clipped_name(p.name, 16), false, StudioMsg.Creative(.EffectApply(p.id.clone())), true)
+                }
+            }
+            air(mut v, "e_a1")
+            btn(mut v, "fx_save", "plus", "Save this look", Face { wide: true, h: 30.0 }, StudioMsg.Creative(.EffectSaveShot))
+            btn(mut v, "fx_clear", "", "Clear look", Face { tone: .Quiet, wide: true, h: 28.0 }, StudioMsg.Creative(.EffectClear))
+        },
+    }
+}
+
+priv fn frame_tab_view(s: Studio, mut v: ui.View<StudioMsg>, sh: Shot) {
+    v.grid("frame_tabs", ui.Box { gap: 4.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+        for (p, name) in [(FramePane.Reframe, "Reframe"), (FramePane.Track, "Track"), (FramePane.Mask, "Mask")] {
+            chip(mut v, name, name, s.creative.frame == p, StudioMsg.Creative(.Frame(p)), true)
+        }
+    }
+    air(mut v, "f_a0")
+    match s.creative.frame {
+        .Reframe => {
+            label(mut v, "rf_aspect", "Shape")
+            v.grid("rf_aspects", ui.Box { gap: 4.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+                for a in ["9:16", "1:1", "4:5", "16:9"] {
+                    chip(mut v, a, a, s.creative.reframe_aspect == a, StudioMsg.Creative(.ReframeAspect(a.clone())), true)
+                }
+            }
+            label(mut v, "rf_smooth", "Camera motion")
+            v.grid("rf_sm", ui.Box { gap: 4.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+                for (val, name) in [(0.3f64, "Quick"), (0.6f64, "Balanced"), (0.85f64, "Steady")] {
+                    chip(mut v, name, name, std.f64.abs(s.creative.reframe_smooth - val) < 0.05, StudioMsg.Creative(.ReframeSmooth(val)), true)
+                }
+            }
+            air(mut v, "f_a1")
+            let busy = s.jobs.any(|j| j.kind == "reframe")
+            btn(mut v, "rf_run", "crop", if busy { "Reframing…" } else { "Reframe clip" }, Face { tone: .Main, wide: true, h: 32.0, off: busy || sh.video_path.is_empty() }, StudioMsg.Creative(.ReframeRun))
+            if has_reframe(sh) { btn(mut v, "rf_clr", "", "Clear reframe", Face { tone: .Quiet, wide: true, h: 28.0 }, StudioMsg.Creative(.ReframeClear)) }
+        },
+        .Track => {
+            label(mut v, "tk_lbl", "Start on")
+            v.grid("tk_spots", ui.Box { gap: 4.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+                for (name, tx, ty) in [("Left", 0.25f64, 0.5f64), ("Center", 0.5f64, 0.5f64), ("Right", 0.75f64, 0.5f64), ("Upper", 0.5f64, 0.3f64), ("Lower", 0.5f64, 0.7f64), ("Top left", 0.25f64, 0.3f64)] {
+                    let on = std.f64.abs(s.creative.track_x - tx) < 0.05 && std.f64.abs(s.creative.track_y - ty) < 0.05
+                    chip(mut v, name, name, on, StudioMsg.Creative(.TrackSpot { x: tx, y: ty }), true)
+                }
+            }
+            air(mut v, "tk_a1")
+            let busy = s.jobs.any(|j| j.kind == "track")
+            btn(mut v, "tk_run", "viewfinder", if busy { "Tracking…" } else { "Track motion" }, Face { tone: .Main, wide: true, h: 32.0, off: busy || sh.video_path.is_empty() }, StudioMsg.Creative(.TrackRun))
+            let tracks = shot_tracks(s.p, sh.id)
+            if !tracks.is_empty() {
+                air(mut v, "tk_a2")
+                label(mut v, "tk_list", "Tracked points")
+                for (tid, tname) in tracks {
+                    v.row("tk_$tid", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                        txt(mut v, "n", clipped_name(tname, 16), 12.0, ui.FACE_MEDIUM, TEXT)
+                        v.space()
+                        chip(mut v, "c_$tid", "Add callout", false, StudioMsg.Creative(.TrackCallout(tid.clone())), true)
+                    }
+                }
+            }
+        },
+        .Mask => {
+            let busy = s.jobs.any(|j| j.kind == "matte")
+            let mask_type = if sh.motion.get_view("mask") is .Some(mv) { json_text(mv, "type") } else { "" }
+            let mask_color = if sh.motion.get_view("mask") is .Some(mv) { std.text.lower(json_text(mv, "color")) } else { "" }
+            let mask_inv = if sh.motion.get_view("mask") is .Some(mv) && mv.get_view("invert") is .Some(bv) { bv.as_bool() ?? false } else { false }
+            btn(mut v, "bg_rm", "person.crop.rectangle", if busy { "Removing…" } else { "Remove background" }, Face { tone: .Main, wide: true, h: 32.0, off: busy || sh.video_path.is_empty() }, StudioMsg.Creative(.MaskRemoveBg))
+            btn(mut v, "behind", "textformat", "Put title behind subject", Face { wide: true, h: 30.0 }, StudioMsg.Creative(.MaskBehindTitle))
+            air(mut v, "mk_a1")
+            label(mut v, "mk_quick", "Key & mask")
+            v.grid("mk_grid", ui.Box { gap: 4.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+                chip(mut v, "cg", "Green screen", mask_type == "chroma" && mask_color.contains("ff00"), StudioMsg.Creative(.MaskQuick("chroma_green")), true)
+                chip(mut v, "cb", "Blue screen", mask_type == "chroma" && mask_color.contains("44ff"), StudioMsg.Creative(.MaskQuick("chroma_blue")), true)
+                chip(mut v, "lu", "Brightness key", mask_type == "luma", StudioMsg.Creative(.MaskQuick("luma")), true)
+                chip(mut v, "ln", "Split edge", mask_type == "linear", StudioMsg.Creative(.MaskQuick("linear")), true)
+            }
+            if has_mask(sh) {
+                air(mut v, "mk_a2")
+                v.grid("mk_ops", ui.Box { gap: 4.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+                    chip(mut v, "inv", "Invert", mask_inv, StudioMsg.Creative(.MaskInvert), true)
+                    chip(mut v, "clr", "Clear mask", false, StudioMsg.Creative(.MaskClear), true)
+                }
+            }
+        },
+    }
+}
+
+priv fn shot_creative_tab(s: Studio, mut v: ui.View<StudioMsg>, sh: Shot) {
+    match s.creative.tab {
+        .Timing => timing_tab_view(s, mut v, sh),
+        .Look => look_tab_view(s, mut v, sh),
+        .Frame => frame_tab_view(s, mut v, sh),
+        .Clip => {},
+    }
+    if !s.creative.error.is_empty() { para(mut v, "cr_err", s.creative.error, 12.0, ui.FACE_MEDIUM, WARN, false) }
+}

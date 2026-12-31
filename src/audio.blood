@@ -164,8 +164,40 @@ priv fn composer_brief(brief: str, length_ms: u64) -> (str, u64, u64) {
     (out, lead, secs)
 }
 
+/// Pure-Blood WAV bass envelope at 200 Hz via cascaded `CytomicSvf.new_at_sr(130, 0.707)`.
+/// Avoids FFmpeg and scratch files for WAV tracks `<= 128 MB`.
+priv fn bass_of_wav_blood(path: str) -> Option<Vec<f64>> needs { std.sys.Fs } {
+    if !std.text.lower(path).ends_with(".wav") { return .None }
+    let .Ok(st) = (try std.sys.Fs.stat(path)) else { return .None }
+    if st.kind != .File || st.len == 0u64 || st.len > 128_000_000u64 { return .None }
+    let .Ok(raw) = (try std.sys.Fs.read(path)) else { return .None }
+    let .Ok(buf) = (try audio.decode_wav(raw.view_of())) else { return .None }
+    let frames = buf.frames()
+    let sr = buf.sample_rate.to_u64()
+    if frames == 0u64 || sr == 0u64 { return .None }
+    let lp1 = audio.CytomicSvf.new_at_sr(130.0f32, 0.707f32, buf.sample_rate.to_f32())
+    let lp2 = audio.CytomicSvf.new_at_sr(130.0f32, 0.707f32, buf.sample_rate.to_f32())
+    let slots = (frames * RATE + sr - 1u64) / sr
+    let low = Vec.filled<f64>(slots, 0.0)
+    let counts = Vec.filled<u64>(slots, 0u64)
+    let src = buf.samples.view_of()
+    for fi in 0..frames {
+        let mono = (src[fi * 2u64] + src[fi * 2u64 + 1u64]) * 0.5f32
+        let y1 = lp1.step(audio.SvfMode.LowPass, mono)
+        let y2 = lp2.step(audio.SvfMode.LowPass, y1)
+        let slot_i = std.num.min(slots - 1u64, (fi * RATE) / sr)
+        low[slot_i] += std.f64.abs(y2.to_f64()) * 32768.0
+        counts[slot_i] += 1u64
+    }
+    for s in 0..slots {
+        if counts[s] > 0u64 { low[s] /= counts[s].to_f64() }
+    }
+    .Some(low)
+}
+
 /// How loud the bass of a track is, 200 times a second. Empty when it cannot be read.
 priv fn bass_of(path: str, scratch: str) -> Vec<f64> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if bass_of_wav_blood(path) is .Some(low) { return low }
     let .Some(ffmpeg) = resolve_ffmpeg_bin() else { return [] }
     defer remove_if_exists(scratch)
     let raw = try {
@@ -281,6 +313,48 @@ priv fn pieces_of(low: Vec<f64>, g: Grid, cues: Vec<Cue>, lead: u64) -> Vec<Piec
     out
 }
 
+/// Cuts and concatenates WAV music pieces directly in pure Blood (with 3 ms fade-in
+/// and 6 ms fade-out across joins). Returns `true` when written without FFmpeg.
+priv fn fit_music_wav_blood(path: str, pieces: [Piece], out: str) -> bool needs { std.sys.Fs } {
+    if !std.text.lower(path).ends_with(".wav") { return false }
+    let .Ok(st) = (try std.sys.Fs.stat(path)) else { return false }
+    if st.kind != .File || st.len == 0u64 || st.len > 128_000_000u64 { return false }
+    let .Ok(raw) = (try std.sys.Fs.read(path)) else { return false }
+    let .Ok(buf) = (try audio.decode_wav(raw.view_of())) else { return false }
+    let sr = buf.sample_rate.to_u64()
+    let total = buf.frames()
+    if sr == 0u64 || total == 0u64 { return false }
+    let fade_in = std.num.max(1u64, (3u64 * sr) / 1000u64)
+    let fade_out = std.num.max(1u64, (6u64 * sr) / 1000u64)
+    let src = buf.samples.view_of()
+    let out_samples: Vec<f32> = []
+    let n = pieces.len()
+    for i in 0..n {
+        let from_f = std.num.min(total, (std.f64.max(0.0, pieces[i].from).to_u64() * sr) / 1000u64)
+        let end_f = if i + 1u64 < n {
+            let span_ms = std.f64.max(0.0, pieces[i + 1u64].at - pieces[i].at).to_u64()
+            std.num.min(total, from_f + (span_ms * sr) / 1000u64)
+        } else { total }
+        if end_f <= from_f { continue }
+        let len = end_f - from_f
+        for j in 0..len {
+            let gain = 1.0f32
+            if i > 0u64 && j < fade_in {
+                gain = std.f32.min(gain, j.to_f32() / fade_in.to_f32())
+            }
+            if i + 1u64 < n && len - j <= fade_out {
+                gain = std.f32.min(gain, (len - 1u64 - j).to_f32() / fade_out.to_f32())
+            }
+            let si = (from_f + j) * 2u64
+            out_samples.push(src[si] * gain)
+            out_samples.push(src[si + 1u64] * gain)
+        }
+    }
+    if out_samples.is_empty() { return false }
+    let .Ok(wav) = (try audio.encode_wav_i16(audio.Buffer { sample_rate: buf.sample_rate, samples: out_samples })) else { return false }
+    (try std.sys.Fs.write_atomic(out, wav.view_of())).is_ok()
+}
+
 /// Cuts a new track into the video: its first beat on the start of the clip or, when the brief has them, its
 /// drops and its last hit on theirs.
 priv fn fit_music(mut c: AudioClip, base: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
@@ -294,8 +368,13 @@ priv fn fit_music(mut c: AudioClip, base: str) needs { std.sys.Env, std.sys.Fs, 
     c.trim_in_ms = pieces[0].from.to_u64()
     let n = pieces.len()
     if n == 1 { return }
-    let .Some(ffmpeg) = resolve_ffmpeg_bin() else { return }
     let out = "$base-cut.wav"
+    if fit_music_wav_blood(c.path, pieces.view_of(), out) {
+        c.path = out
+        c.trim_in_ms = 0
+        return
+    }
+    let .Some(ffmpeg) = resolve_ffmpeg_bin() else { return }
     let graph = "[0:a]aresample=48000,asplit=$n"
     for i in 0..n { graph.push("[x$i]") }
     for i in 0..n {
@@ -401,17 +480,75 @@ priv fn too_quiet(report: str) -> f64 {
     if up < 6.0 || !(peak > -70.0) { 0.0 } else { std.f64.round(up * 10.0) / 10.0 }
 }
 
+priv fn wav_is_mono(raw: [u8]) -> bool {
+    if raw.len() < 24u64 { return false }
+    let off = 12u64
+    while off + 8u64 <= raw.len() {
+        let is_fmt = raw[off] == 'f' && raw[off + 1u64] == 'm' && raw[off + 2u64] == 't' && raw[off + 3u64] == ' '
+        let size = std.bytes.load_u32_le(raw, off + 4u64).to_u64()
+        if is_fmt && off + 12u64 <= raw.len() {
+            return std.bytes.load_u16_le(raw, off + 10u64) == 1u16
+        }
+        let step = 8u64 + size + (size & 1u64)
+        if step == 0u64 || off + step <= off { break }
+        off += step
+    }
+    false
+}
+
 /// The file a sound plays from: a copy in the project, because whoever made it may tidy up after themselves.
 priv fn own_sound(root: str, id: str, clip: AudioClip) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
     ensure_project_dirs(root, id)?
     let dir = project_subdir(root, id, "assets")?
     let base = std.path.join(dir, "${clip.id}-a${now_ms()}-${std.sys.Process.pid()}")
-    if resolve_ffmpeg_bin() is .Some(ffmpeg) {
-        let heard = run_cmd(ffmpeg, ["-nostdin", "-hide_banner", "-i", clip.path.clone(), "-map", "0:a:0", "-af", "ebur128=peak=true:framelog=verbose", "-f", "null", "-"], "", 120)?
-        let up = too_quiet(heard.stderr)
-        if up > 0.0 {
-            let r = run_cmd(ffmpeg, ["-nostdin", "-v", "error", "-y", "-i", clip.path.clone(), "-map", "0:a:0", "-af", "volume=${up}dB", "-c:a", "pcm_s16le", "$base.wav"], "", 120)?
-            if exit_code_of(r.status) == 0 { return "$base.wav" }
+    let checked_wav = false
+    if std.text.lower(clip.path).ends_with(".wav") {
+        if (try std.sys.Fs.stat(clip.path)) is .Ok(info) && info.kind == .File && info.len <= 128_000_000u64 {
+            if (try std.sys.Fs.read(clip.path)) is .Ok(raw) {
+                let mono = wav_is_mono(raw.view_of())
+                if (try audio.decode_wav(raw.view_of())) is .Ok(buf) {
+                    checked_wav = true
+                    let stats = audio.measure_lufs(buf.samples.view_of(), buf.sample_rate)
+                    // audio.decode_wav upmixes mono to dual-mono stereo (+3.01 dB power in BS.1770).
+                    let loud = stats.integrated_lufs.to_f64() - (if mono { 3.0103 } else { 0.0 })
+                    let peak = stats.true_peak_dbtp.to_f64()
+                    let up_raw = std.f64.min(-18.0 - loud, -3.0 - peak)
+                    if up_raw >= 6.0 && peak > -70.0 {
+                        let up = std.f64.round(up_raw * 10.0) / 10.0
+                        let gain = std.f64.pow(10.0, up / 20.0).to_f32()
+                        let encoded = if mono {
+                            let frames = buf.frames()
+                            let scaled = Vec.with_capacity<f32>(frames)
+                            for i in 0..frames {
+                                scaled.push(std.f32.clamp(buf.samples[i * 2u64] * gain, -1.0f32, 1.0f32))
+                            }
+                            try audio.encode_wav_mono_i16(scaled.view_of(), buf.sample_rate)
+                        } else {
+                            let scaled = Vec.with_capacity<f32>(buf.samples.len())
+                            for i in 0..buf.samples.len() {
+                                scaled.push(std.f32.clamp(buf.samples[i] * gain, -1.0f32, 1.0f32))
+                            }
+                            let boosted = audio.Buffer { sample_rate: buf.sample_rate, samples: scaled }
+                            try audio.encode_wav_i16(boosted)
+                        }
+                        if encoded is .Ok(wav) {
+                            if (try std.sys.Fs.write_atomic("$base.wav", wav.view_of())).is_ok() {
+                                return "$base.wav"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !checked_wav {
+        if resolve_ffmpeg_bin() is .Some(ffmpeg) {
+            let heard = run_cmd(ffmpeg, ["-nostdin", "-hide_banner", "-i", clip.path.clone(), "-map", "0:a:0", "-af", "ebur128=peak=true:framelog=verbose", "-f", "null", "-"], "", 120)?
+            let up = too_quiet(heard.stderr)
+            if up > 0.0 {
+                let r = run_cmd(ffmpeg, ["-nostdin", "-v", "error", "-y", "-i", clip.path.clone(), "-map", "0:a:0", "-af", "volume=${up}dB", "-c:a", "pcm_s16le", "$base.wav"], "", 120)?
+                if exit_code_of(r.status) == 0 { return "$base.wav" }
+            }
         }
     }
     if is_within_dir(clip.path, dir) { return clip.path.clone() }

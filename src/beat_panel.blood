@@ -1,0 +1,138 @@
+namespace dxd_crimson
+
+/// Markers and choices are window state. Only Apply changes the project.
+pub struct BeatDraft {
+    scan: BeatScan,
+    choice: BeatChoices = BeatChoices {},
+    plan: BeatPlan,
+    snap: bool = false,
+}
+
+@derive(Eq, Copy)
+pub enum BeatAction {
+    Detect, Show, Every(u64), First(u64), Offset(i64), TempoHalf, TempoNormal, TempoDouble, Seek(u64),
+    Skip(u64), Snap, Clear, Apply,
+}
+
+priv fn start_beats(mut s: Studio, mut pool: Vec<std.sys.IoChild>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if s.locked() || s.jobs.any(|j| j.kind == "beats") { return }
+    let .Some(ix) = s.sound() else { return }
+    let c = s.p.audio_clips[ix].clone()
+    select(mut s, c.id)
+    s.aside = s.small()
+    // Only send the selected clip. Long scores can have hundreds of others.
+    let spec = JobSpec { kind: "beats", target: "beats:${c.id}",
+        project: Project { id: s.p.id.clone(), name: s.p.name.clone(), audio_clips: [move c] } }
+    start(mut s, mut pool, move spec, "Finding beats", 0)
+}
+
+priv fn beat_draft(s: Studio, scan: BeatScan) -> BeatDraft needs { std.sys.Fs } fails { CrimsonError } {
+    let .Some(i) = find_audio_index(s.p, scan.clip_id) else { fail stale_beats() }
+    if scan.file.is_empty() || scan.file != beat_file(s.p.audio_clips[i]) { fail stale_beats() }
+    let plan = plan_beats(s.p, s.tl, scan, BeatChoices {})?
+    BeatDraft { scan: scan.clone(), plan }
+}
+
+priv fn receive_beats(mut s: Studio, j: Job, e: JobEvent) needs { std.sys.Fs } {
+    if !e.done || s.home || j.project != s.p.id { return }
+    if !e.error.is_empty() { return say(mut s, first_line(e.error), true) }
+    let .Some(scan) = e.beats else { return say(mut s, "No beats returned. Try another sound.", true) }
+    if j.target != "beats:${scan.clip_id}" { return }
+    match (try beat_draft(s, scan)) {
+        .Ok(draft) => {
+            s.beats = .Some(move draft)
+            if s.sel != scan.clip_id { say(mut s, "Beats ready. Select the waveform above the timeline to review the cuts.", false) }
+        },
+        .Err(err) => say(mut s, err.message, true),
+    }
+}
+
+/// Other video edits may add or remove legal split points. A source change
+/// invalidates the analysis entirely, including its snap targets.
+priv fn refresh_beats(mut s: Studio) {
+    let .Some(d) = std.mem.take(mut s.beats) else { return }
+    if (try plan_beats(s.p, s.tl, d.scan, d.choice)) is .Ok(plan) {
+        d.plan = move plan
+        s.beats = .Some(move d)
+    }
+}
+
+priv fn beat_action(mut s: Studio, action: BeatAction) needs { std.sys.Fs } fails { CrimsonError } {
+    if action is .Clear { s.beats = .None; return }
+    let .Some(d) = s.beats else { return }
+    if action is .Show {
+        select(mut s, d.scan.clip_id.clone())
+        s.aside = s.small()
+        return
+    }
+    if d.scan.clip_id != s.sel || s.gesture.is_some() { return }
+    if action is .Apply {
+        if s.locked() { return }
+        let .Some(i) = s.sound() else { fail stale_beats() }
+        if beat_file(s.p.audio_clips[i]) != d.scan.file || (s.saved.is_some() && disk_time(s.root, s.p.id) != s.disk_ns) {
+            s.beats = .None
+            fail stale_beats()
+        }
+        let plan = plan_beats(s.p, s.tl, d.scan, d.choice)?
+        if plan != d.plan { fail stale_beats() }
+        let next = cut_on_beats(s.p, plan.cuts)?
+        s.hist.mark_selection(s.p, s.sel, s.also, "")
+        s.p = move next
+        s.beats = .None
+        s.speed = 0
+        touched(mut s)
+        go(mut s, s.head)
+        say(mut s, "Added ${plan.cuts.len()} video ${if plan.cuts.len() == 1 { "cut" } else { "cuts" }}. Undo restores the whole edit.", false)
+        return
+    }
+    if action is .Seek(frame) {
+        s.speed = 0
+        go(mut s, frame)
+        follow(mut s)
+        return
+    }
+    let choice = d.choice.clone()
+    match action {
+        .Every(n) => { choice.every = n; choice.first = std.num.min(choice.first, n) },
+        .First(n) => { choice.first = n },
+        .Offset(n) => { choice.offset_frames = n },
+        .TempoHalf => { choice.tempo_mult = "0.5x"; choice.skip = [] },
+        .TempoNormal => { choice.tempo_mult = ""; choice.skip = [] },
+        .TempoDouble => { choice.tempo_mult = "2x"; choice.skip = [] },
+        .Skip(n) => {
+            if !d.plan.eligible.any(|c| c.beat == n) { return }
+            if choice.skip.contains(n) { choice.skip = choice.skip.filter(|b| b != n) } else { choice.skip.push(n) }
+        },
+        .Snap => {
+            if !s.snapping { return }
+            let .Some(draft) = std.mem.take(mut s.beats) else { return }
+            draft.snap = !draft.snap
+            s.beats = .Some(move draft)
+            return
+        },
+        _ => return,
+    }
+    let plan = plan_beats(s.p, s.tl, d.scan, choice)?
+    let .Some(draft) = std.mem.take(mut s.beats) else { return }
+    draft.choice = move choice
+    draft.plan = move plan
+    s.beats = .Some(move draft)
+}
+
+/// Ruler scrubbing is free by default, even when normal clip snapping is on.
+priv fn ruler_frame(s: Studio, x: f32) -> u64 {
+    let frame = s.frame_at(x)
+    if s.snapping && s.beats is .Some(d) && d.snap {
+        let reach = std.f32.round(9.0 / s.px()).to_u64()
+        return nearest_snap(d.plan.beat_frames, frame, reach) ?? frame
+    }
+    frame
+}
+
+priv fn drag_points(s: Studio, g: Gesture, ids: Vec<str>, cuts: bool) -> Vec<u64> {
+    let out = snap_points(g.base, g.base_tl, ids, s.head, cuts)
+    if s.snapping && s.beats is .Some(d) && d.snap && !ids.contains(d.scan.clip_id) {
+        for f in d.plan.beat_frames { out.push(f) }
+    }
+    move out
+}

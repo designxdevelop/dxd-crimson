@@ -23,6 +23,9 @@ def check_source():
         "Blood": ("blood", "test"),
         "Home": (binary, "app", "--headless-render", "out/home.png"),
         "editor": (sys.executable, "-X", "utf8", "ci/editor.py", binary, "out"),
+        "beats": (sys.executable, "-X", "utf8", "tests/test_beats.py", "--render"),
+        "creative_24": (sys.executable, "-X", "utf8", "tests/test_24_creative.py", "--render"),
+        "finishing_25": (sys.executable, "-X", "utf8", "tests/test_25_finishing.py", "--render"),
     }
     commands.update({name: (sys.executable, "-X", "utf8", "tests/test_" + name + ".py") for name in SUITES})
     failures = []

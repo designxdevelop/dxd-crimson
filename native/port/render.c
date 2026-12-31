@@ -25,7 +25,7 @@ static Pic picture(const Take takes[2], const char *path, const J *motion, const
     if (!*path) path = str(get(clip, "still"));
     const Frame *f = reader_frame(takes[0].r, look.graphics_only ? "" : path, source_time(clip, motion, local, false), takes[0].back);
     double fade = look.graphics_only ? 0 : num(get(clip, "fade_ms"), 0);
-    Under under = { .motion = motion, .ms = local };
+    Under under = { .motion = motion, .spec = dict(get(clip, "transition_spec")), .ms = local };
     if (local < fade) {
         // Counted from the middle of a frame: the first one shows a little of this clip, the last a little of the one before.
         under.amount = fmin(1, (local + 500 / fmax(1, num(get(clip, "fps"), 0))) / fade);

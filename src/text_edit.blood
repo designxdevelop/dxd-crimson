@@ -1536,6 +1536,8 @@ pub struct TransitionApplyResult {
     pub shot_frames: u64 = 0,
     pub timeline: TimelineSummary,
     pub note: str = "",
+    @std.Json(omit_empty: true)
+    pub undo_key: str = "",
 }
 
 priv fn te_preset(data: (str, str, str, u64, u64, str, str, str)) -> TransitionPreset {
@@ -1547,14 +1549,20 @@ priv fn te_preset(data: (str, str, str, u64, u64, str, str, str)) -> TransitionP
 
 pub fn builtin_transition_presets() -> Vec<TransitionPreset> {
     [
+        te_preset(("cut", "Cut", "cut", 0, 0, "linear", "", "")),
         te_preset(("fade", "Fade", "fade", 500, 0, "easeInOut", "", "")),
         te_preset(("dissolve", "Dissolve", "dissolve", 600, 0, "easeInOut", "", "")),
         te_preset(("dip-to-black", "Dip to black", "dip", 800, 0, "easeInOut", "", "#000000")),
+        te_preset(("dip-to-white", "Dip to white", "dip", 650, 0, "easeInOut", "", "#ffffff")),
         te_preset(("wipe-left", "Wipe left", "wipe", 600, 0, "easeInOut", "left", "")),
         te_preset(("wipe-right", "Wipe right", "wipe", 600, 0, "easeInOut", "right", "")),
+        te_preset(("wipe-up", "Wipe up", "wipe", 600, 0, "easeInOut", "up", "")),
+        te_preset(("slide-left", "Slide left", "slide", 500, 0, "easeOut", "left", "")),
+        te_preset(("slide-right", "Slide right", "slide", 500, 0, "easeOut", "right", "")),
         te_preset(("slide-up", "Slide up", "slide", 500, 0, "easeOut", "up", "")),
         te_preset(("slide-down", "Slide down", "slide", 500, 0, "easeOut", "down", "")),
         te_preset(("zoom", "Zoom", "zoom", 450, 0, "easeOut", "in", "")),
+        te_preset(("zoom-blur", "Zoom blur", "custom", 520, 0, "easeInOut", "in", "")),
         te_preset(("blur", "Blur", "blur", 500, 0, "easeInOut", "", "")),
         te_preset(("audio-crossfade", "Audio crossfade", "audio_crossfade", 0, 300, "", "", "")),
         te_preset(("mask-wipe", "Mask wipe", "mask_wipe", 700, 0, "easeInOut", "left", "")),
@@ -1876,6 +1884,40 @@ pub fn apply_transition_preset_opts(mut p: Project, shot_id: str, preset: Transi
     if !mapped.is_empty() {
         p.shots[ix].transition = mapped.clone()
         p.shots[ix].transition_ms = preset.duration_ms
+    }
+    // Upgrade 1.5 presets to drive the real compositor transition directly while
+    // keeping legacy transition/transition_ms and the immutable layer snapshot.
+    let real_kind = if preset.kind.trim().is_empty() { "cut" } else { preset.kind.trim().clone() }
+    if real_kind == "audio_crossfade" || real_kind == "audio" {
+        if preset.duration_ms > 0 {
+            p.shots[ix].transition_spec = .Some(TransitionSpec {
+                kind: "fade", duration_ms: preset.duration_ms, easing: "ease_in_out",
+                preset_id: preset.id.clone(), audio_crossfade_ms: preset.audio_crossfade_ms, data: preset.data.clone(),
+            })
+        }
+    } else if real_kind == "cut" {
+        p.shots[ix].transition_spec = .None
+    } else if "fade dissolve dip wipe slide zoom blur mask_wipe custom".split(" ").contains(real_kind) {
+        let dir = if preset.direction.trim().is_empty() { "left" } else { preset.direction.trim().clone() }
+        let color = if preset.color.trim().is_empty() { "#000000" } else { preset.color.trim().clone() }
+        let easing = match preset.easing.trim() {
+            "linear" => "linear",
+            "easeIn" | "ease_in" => "ease_in",
+            "easeOut" | "ease_out" => "ease_out",
+            _ => "ease_in_out",
+        }
+        let feather = if preset.data.get_view("feather") is .Some(fv) { fv.as_f64() ?? 0.08 } else { 0.08 }
+        p.shots[ix].transition_spec = .Some(TransitionSpec {
+            kind: real_kind.clone(),
+            duration_ms: if preset.duration_ms == 0 { 500 } else { preset.duration_ms },
+            easing: easing.clone(),
+            direction: dir,
+            color,
+            feather: std.f64.clamp(feather, 0.0, 0.5),
+            preset_id: preset.id.clone(),
+            audio_crossfade_ms: preset.audio_crossfade_ms,
+            data: preset.data.clone(),
+        })
     }
     let after_transition = p.shots[ix].transition.clone()
     let after_ms = p.shots[ix].transition_ms
@@ -2580,12 +2622,13 @@ pub fn transitions_cli(root: str, repo_root: str, args: [str]) -> Result<str, Cr
         }
         let apply_audio = !te_has(args, "--no-audio")
         let apply_layers = !te_has(args, "--no-layers") && !te_has(args, "--no-layer")
+        let before = p.clone()
         let res = if apply_audio && apply_layers {
             apply_transition_preset(mut p, shot_id, preset)
         } else {
             apply_transition_preset_opts(mut p, shot_id, preset, apply_audio, apply_layers)
         }
-        let _ = save_project(at.clone(), move p)?
+        res.undo_key = commit_creative_edit(at.clone(), before, move p, "transition", "Apply transition '${preset.name}'")?
         return .Ok(std.json.encode(res))
     }
     fail crimson_err("usage", "Transition actions are list, show, save, edit, delete, apply, preview, export and import.")
@@ -2711,10 +2754,9 @@ priv fn te_mcp_transitions_run(root: str, args: std.json.Value, action: str) -> 
         }
         let apply_audio = te_json_bool(args, "apply_audio", true)
         let apply_layers = te_json_bool(args, "apply_layers", true)
+        let before = p.clone()
         let res = apply_transition_preset_opts(mut p, shot_id, preset, apply_audio, apply_layers)
-        let saved = save_project(at.clone(), move p)?
-        let _ = res
-        let _ = saved
+        res.undo_key = commit_creative_edit(at.clone(), before, move p, "transition", "Apply transition '${preset.name}'")?
         return std.json.encode(res)
     }
     fail crimson_err("bad_field", "Unknown transition action '$action'.")

@@ -1,0 +1,633 @@
+namespace dxd_crimson
+
+// Unified CLI & MCP surface for Crimson 2.4 & 2.5 creative editing and finishing.
+// Every mutating edit commits via `save_edit_group` so `crimson edit <project> undo <undo_key>`
+// (and MCP `crimson_edit_plan` action `undo`) reverses the entire operation in one step.
+
+pub fn commit_creative_edit(root: str, p: Project, move next: Project, tag: str, summary: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    let revision = project_revision(p)
+    let stamp = now_ms()
+    let key = "$tag-${direction_hash("$revision|$stamp|$summary")}"
+    let home = project_dir(root, p.id)?
+    let path = ep_snapshot_file(home, key)
+    let receipt = PlanReceipt {
+        key: key.clone(),
+        revision,
+        project_id: p.id.clone(),
+        timeline: timeline_name(p),
+        applied_ms: stamp,
+        checkpoint: "plan-$key",
+        steps: 1,
+        summary: summary.clone(),
+        after_revision: stored_revision(root, next)?,
+        snapshot: if is_document(root) { "versions/plans/$key.json" } else { path },
+    }
+    save_edit_group(root, p, move next, move receipt)?
+    key
+}
+
+priv fn c_parse_f64(raw: str, fallback: f64) -> f64 {
+    let parsed: Result<f64, std.Malformed> = try { std.num.parse_f64(raw.trim())? }
+    match parsed {
+        .Ok(v) => if std.f64.is_finite(v) { v } else { fallback },
+        .Err(_) => fallback,
+    }
+}
+
+priv fn c_json_str(v: std.json.Value, key: str, fallback: str) -> str {
+    let s = json_text(v, key)
+    if s.is_empty() { fallback.clone() } else { s }
+}
+
+priv fn c_json_f64(v: std.json.Value, key: str, fallback: f64) -> f64 {
+    if v.get_view(key) is .Some(n) { n.as_f64() ?? fallback } else { fallback }
+}
+
+priv fn c_json_u64(v: std.json.Value, key: str, fallback: u64) -> u64 {
+    if v.get_view(key) is .Some(n) { n.as_u64() ?? fallback } else { fallback }
+}
+
+priv fn c_json_bool(v: std.json.Value, key: str, fallback: bool) -> bool {
+    if v.get_view(key) is .Some(b) { b.as_bool() ?? fallback } else { fallback }
+}
+
+priv fn parse_vec3_arg(raw: str, fallback: f64) -> Vec<f64> fails { CrimsonError } {
+    let out: Vec<f64> = []
+    for part in raw.split(",") {
+        let .Ok(v) = (try std.num.parse_f64(part.trim())) else { fail crimson_err("usage", "Use 'r,g,b' numbers.") }
+        out.push(v)
+    }
+    if out.len() != 3 { fail crimson_err("usage", "Expected exactly 3 comma-separated numbers (r,g,b).") }
+    let _ = fallback
+    out
+}
+
+// ---- Speed Ramps (2.4 #2) ------------------------------------------------------------------
+
+pub fn speed_command(root: str, args: std.json.Value) -> str needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    let pid = c_json_str(args, "project_id", "")
+    let sid = c_json_str(args, "shot_id", c_json_str(args, "clip_id", ""))
+    let p = load_project(root, pid)?
+    let .Some(ix) = find_shot_index(p, sid) else { fail crimson_err("not_found", "Shot '$sid' not found.") }
+    let next = p.clone()
+    let reset = c_json_bool(args, "reset", false)
+    let preview = c_json_bool(args, "preview", false)
+    let fit = c_json_bool(args, "fit", false)
+    let preset = c_json_str(args, "preset", "")
+    let points_raw = c_json_str(args, "points", "")
+    let rev = c_json_bool(args, "reverse", false)
+    let spec = if reset {
+        SpeedRampSpec { points: speed_preset_points("normal")?, reverse: false, preset: "" }
+    } else if !preset.is_empty() {
+        SpeedRampSpec { points: speed_preset_points(preset)?, reverse: rev, preset: preset.clone() }
+    } else if !points_raw.is_empty() {
+        SpeedRampSpec { points: parse_speed_points_arg(points_raw)?, reverse: rev, preset: "" }
+    } else if args.get_view("speed_points") is .Some(spv) {
+        let pts = try { std.json.decode<Vec<SpeedPoint>>(spv.encode())? } catch { _ => fail crimson_err("bad_speed", "Invalid speed_points array.") }
+        SpeedRampSpec { points: normalize_speed_points(pts)?, reverse: rev, preset: "" }
+    } else {
+        let cur = motion_speed_spec(p.shots[ix].motion)
+        SpeedRampSpec { points: cur.points, reverse: if args.get_view("reverse").is_some() { rev } else { cur.reverse }, preset: cur.preset }
+    }
+    set_shot_speed_ramp(mut next.shots[ix], spec.clone(), fit, p.format.fps)?
+    let undo_key = if preview { "" } else { commit_creative_edit(root, p, move next.clone(), "speed", "Speed ramp on $sid")? }
+    let shot = next.shots[ix].clone()
+    let src_used = speed_curve_source_ms(spec.points, shot.duration_ms)
+    "{\"project_id\":${std.json.encode(pid)},\"shot_id\":${std.json.encode(sid)},\"preview\":$preview,\"undo_key\":${std.json.encode(undo_key)},\"duration_ms\":${shot.duration_ms},\"source_used_ms\":$src_used,\"label\":${std.json.encode(speed_label_for(shot))},\"reverse\":${spec.reverse},\"points\":${std.json.encode(spec.points)}}"
+}
+
+// ---- Effect Presets (2.4 #3) ---------------------------------------------------------------
+
+pub fn effects_command(workspace: str, root: str, args: std.json.Value) -> str needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    let action = c_json_str(args, "action", "list")
+    match action {
+        "list" => std.json.encode(list_effect_presets(workspace)?),
+        "apply" => {
+            let pid = c_json_str(args, "project_id", "")
+            let sid = c_json_str(args, "shot_id", c_json_str(args, "clip_id", ""))
+            let key = c_json_str(args, "preset", c_json_str(args, "id", ""))
+            let .Some(preset) = find_effect_preset(workspace, key)? else { fail crimson_err("not_found", "Effect preset '$key' not found.") }
+            let p = load_project(root, pid)?
+            let .Some(ix) = find_shot_index(p, sid) else { fail crimson_err("not_found", "Shot '$sid' not found.") }
+            let next = p.clone()
+            apply_effect_preset(mut next.shots[ix], preset.clone())
+            let undo_key = commit_creative_edit(root, p, move next, "fx", "Apply effect '${preset.name}' to $sid")?
+            "{\"applied\":true,\"preset_id\":${std.json.encode(preset.id)},\"shot_id\":${std.json.encode(sid)},\"undo_key\":${std.json.encode(undo_key)}}"
+        },
+        "save" => {
+            let pid = c_json_str(args, "project_id", "")
+            let sid = c_json_str(args, "shot_id", c_json_str(args, "clip_id", ""))
+            let name = c_json_str(args, "name", "")
+            let p = load_project(root, pid)?
+            let .Some(ix) = find_shot_index(p, sid) else { fail crimson_err("not_found", "Shot '$sid' not found.") }
+            std.json.encode(save_effect_preset_from_shot(workspace, p.shots[ix], name, c_json_str(args, "category", "custom"), c_json_str(args, "description", ""))?)
+        },
+        "clear" => {
+            let pid = c_json_str(args, "project_id", "")
+            let sid = c_json_str(args, "shot_id", c_json_str(args, "clip_id", ""))
+            let p = load_project(root, pid)?
+            let .Some(ix) = find_shot_index(p, sid) else { fail crimson_err("not_found", "Shot '$sid' not found.") }
+            let next = p.clone()
+            clear_shot_effects(mut next.shots[ix])
+            let undo_key = commit_creative_edit(root, p, move next, "fx", "Clear effects on $sid")?
+            "{\"cleared\":true,\"shot_id\":${std.json.encode(sid)},\"undo_key\":${std.json.encode(undo_key)}}"
+        },
+        "delete" => {
+            let key = c_json_str(args, "preset", c_json_str(args, "id", ""))
+            let ok = delete_effect_preset(workspace, key)?
+            "{\"deleted\":$ok}"
+        },
+        "export" => {
+            let file = export_effect_presets(workspace, c_json_str(args, "file", ""))?
+            "{\"file\":${std.json.encode(file)}}"
+        },
+        "import" => std.json.encode(import_effect_presets(workspace, c_json_str(args, "file", ""))?),
+        _ => fail crimson_err("usage", "Choose effect action: list, apply, save, clear, delete, export or import."),
+    }
+}
+
+// ---- Smart Reframing (2.4 #4) --------------------------------------------------------------
+
+pub fn reframe_command(root: str, args: std.json.Value) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let pid = c_json_str(args, "project_id", "")
+    let sid = c_json_str(args, "shot_id", c_json_str(args, "clip_id", ""))
+    let p = load_project(root, pid)?
+    let aspect = c_json_str(args, "aspect", p.format.aspect.clone())
+    let smooth = c_json_f64(args, "smooth", 0.6)
+    let preview = c_json_bool(args, "preview", false)
+    let clear = c_json_bool(args, "clear", false)
+    let all = c_json_bool(args, "all", sid == "--all" || sid == "all")
+    let next = p.clone()
+    let results: Vec<ReframeResult> = []
+    if clear {
+        if all {
+            for i in 0..next.shots.len() { clear_reframe(mut next.shots[i], aspect) }
+        } else {
+            let .Some(ix) = find_shot_index(p, sid) else { fail crimson_err("not_found", "Shot '$sid' not found.") }
+            clear_reframe(mut next.shots[ix], aspect)
+        }
+        let undo_key = commit_creative_edit(root, p, move next, "reframe", "Clear reframe for $aspect")?
+        return "{\"cleared\":true,\"aspect\":${std.json.encode(aspect)},\"undo_key\":${std.json.encode(undo_key)}}"
+    }
+    if all {
+        for i in 0..next.shots.len() {
+            let r = reframe_shot(next.shots[i], aspect, smooth)?
+            apply_reframe_result(mut next.shots[i], r.clone())
+            results.push(r)
+        }
+    } else {
+        let .Some(ix) = find_shot_index(p, sid) else { fail crimson_err("not_found", "Shot '$sid' not found.") }
+        let r = reframe_shot(next.shots[ix], aspect, smooth)?
+        apply_reframe_result(mut next.shots[ix], r.clone())
+        results.push(r)
+    }
+    let undo_key = if preview { "" } else { commit_creative_edit(root, p, move next, "reframe", "Smart reframe (${results.len()} shot) for $aspect")? }
+    "{\"preview\":$preview,\"undo_key\":${std.json.encode(undo_key)},\"results\":${std.json.encode(results)}}"
+}
+
+// ---- Music Arrangement & Linked Loops (2.4 #5) ---------------------------------------------
+
+pub fn arrange_command(root: str, args: std.json.Value) -> str needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    let pid = c_json_str(args, "project_id", "")
+    let kind = c_json_str(args, "kind", "")
+    let action = c_json_str(args, "action", "list")
+    let p = load_project(root, pid)?
+    let next = p.clone()
+    if kind == "section" {
+        match action {
+            "list" => return std.json.encode(p.sections),
+            "add" => {
+                let sec = add_section(mut next, c_json_str(args, "name", "Section"), c_json_u64(args, "start_ms", 0), c_json_u64(args, "duration_ms", 8000), c_json_str(args, "color", ""))?
+                let undo_key = commit_creative_edit(root, p, move next, "arrange", "Add section ${sec.name}")?
+                return "{\"section\":${std.json.encode(sec)},\"undo_key\":${std.json.encode(undo_key)}}"
+            },
+            "remove" => {
+                let target = c_json_str(args, "id", c_json_str(args, "name", ""))
+                let ok = remove_section(mut next, target)
+                let undo_key = if ok { commit_creative_edit(root, p, move next, "arrange", "Remove section $target")? } else { "" }
+                return "{\"removed\":$ok,\"undo_key\":${std.json.encode(undo_key)}}"
+            },
+            "move" => {
+                let target = c_json_str(args, "id", c_json_str(args, "name", ""))
+                let ok = move_section(mut next, target, c_json_u64(args, "start_ms", 0), c_json_bool(args, "move_clips", true))
+                let undo_key = if ok { commit_creative_edit(root, p, move next, "arrange", "Move section $target")? } else { "" }
+                return "{\"moved\":$ok,\"undo_key\":${std.json.encode(undo_key)}}"
+            },
+            _ => fail crimson_err("usage", "Choose section action: list, add, remove or move."),
+        }
+    }
+    if kind == "loop" {
+        match action {
+            "repeat" => {
+                let cid = c_json_str(args, "clip_id", "")
+                let created = repeat_linked_loop(mut next, cid, c_json_u64(args, "count", 1), c_json_u64(args, "gap_ms", 0))?
+                let undo_key = commit_creative_edit(root, p, move next, "loop", "Repeat linked loop $cid")?
+                return "{\"created\":${std.json.encode(created)},\"undo_key\":${std.json.encode(undo_key)}}"
+            },
+            "link" => {
+                let raw_ids = c_json_str(args, "clip_ids", "")
+                let ids: Vec<str> = raw_ids.split(",").map(|s| s.trim().clone()).filter(|s| !s.is_empty())
+                let group = link_audio_clips(mut next, ids)?
+                let undo_key = commit_creative_edit(root, p, move next, "loop", "Link audio clips into $group")?
+                return "{\"loop_group\":${std.json.encode(group)},\"undo_key\":${std.json.encode(undo_key)}}"
+            },
+            "detach" => {
+                let cid = c_json_str(args, "clip_id", "")
+                let ok = detach_linked_loop(mut next, cid)
+                let undo_key = if ok { commit_creative_edit(root, p, move next, "loop", "Detach linked loop $cid")? } else { "" }
+                return "{\"detached\":$ok,\"undo_key\":${std.json.encode(undo_key)}}"
+            },
+            "sync" => {
+                let cid = c_json_str(args, "clip_id", "")
+                let n = propagate_linked_loop(mut next, cid)
+                let undo_key = if n > 0 { commit_creative_edit(root, p, move next, "loop", "Sync linked loop $cid")? } else { "" }
+                return "{\"updated\":$n,\"undo_key\":${std.json.encode(undo_key)}}"
+            },
+            _ => fail crimson_err("usage", "Choose loop action: repeat, link, detach or sync."),
+        }
+    }
+    fail crimson_err("usage", "Choose arrange kind: section or loop.")
+}
+
+// ---- Object Tracking (2.5 #1) --------------------------------------------------------------
+
+pub fn track_command(root: str, args: std.json.Value) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let pid = c_json_str(args, "project_id", "")
+    let action = c_json_str(args, "action", "track")
+    let p = load_project(root, pid)?
+    let next = p.clone()
+    if action == "attach" {
+        let lid = c_json_str(args, "layer_id", "")
+        let tid = c_json_str(args, "track_id", "")
+        attach_layer_to_track(mut next, lid, tid, c_json_f64(args, "dx", 0.0), c_json_f64(args, "dy", -8.0))?
+        let undo_key = commit_creative_edit(root, p, move next, "track", "Attach $lid to $tid")?
+        return "{\"attached\":true,\"layer_id\":${std.json.encode(lid)},\"track_id\":${std.json.encode(tid)},\"undo_key\":${std.json.encode(undo_key)}}"
+    }
+    if action == "callout" {
+        let tid = c_json_str(args, "track_id", "")
+        let lid = create_tracked_callout(mut next, tid, c_json_str(args, "text", "SUBJECT"))?
+        let undo_key = commit_creative_edit(root, p, move next, "track", "Create tracked callout on $tid")?
+        return "{\"layer_id\":${std.json.encode(lid)},\"track_id\":${std.json.encode(tid)},\"undo_key\":${std.json.encode(undo_key)}}"
+    }
+    let sid = c_json_str(args, "shot_id", c_json_str(args, "clip_id", ""))
+    let .Some(ix) = find_shot_index(p, sid) else { fail crimson_err("not_found", "Shot '$sid' not found.") }
+    let roi = TrackRoi {
+        x: c_json_f64(args, "x", 0.5),
+        y: c_json_f64(args, "y", 0.5),
+        w: c_json_f64(args, "w", 0.14),
+        h: c_json_f64(args, "h", 0.14),
+    }
+    let res = track_shot(p.shots[ix], roi, c_json_u64(args, "at_ms", 0), c_json_str(args, "name", ""))?
+    let preview = c_json_bool(args, "preview", false)
+    if preview { return std.json.encode(res) }
+    let tid = add_track_layer(mut next, res.clone())?
+    res.layer_id = tid.clone()
+    let undo_key = commit_creative_edit(root, p, move next, "track", "Track object on $sid")?
+    "{\"layer_id\":${std.json.encode(tid)},\"undo_key\":${std.json.encode(undo_key)},\"track\":${std.json.encode(res)}}"
+}
+
+// ---- Masking & Background Removal (2.5 #2) -------------------------------------------------
+
+pub fn mask_command(root: str, repo_root: str, args: std.json.Value) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let pid = c_json_str(args, "project_id", "")
+    let sid = c_json_str(args, "shot_id", c_json_str(args, "clip_id", ""))
+    let action = c_json_str(args, "action", "set")
+    let p = load_project(root, pid)?
+    let .Some(ix) = find_shot_index(p, sid) else { fail crimson_err("not_found", "Shot '$sid' not found.") }
+    let next = p.clone()
+    match action {
+        "clear" => {
+            clear_shot_mask(mut next.shots[ix])
+            let undo_key = commit_creative_edit(root, p, move next, "mask", "Clear mask on $sid")?
+            "{\"cleared\":true,\"shot_id\":${std.json.encode(sid)},\"undo_key\":${std.json.encode(undo_key)}}"
+        },
+        "remove-bg" => {
+            let res = remove_shot_background(root, repo_root, p.id, p.shots[ix], c_json_str(args, "mode", "person"))?
+            let mask = make_alpha_file_mask(res.mask_path.clone(), c_json_f64(args, "feather", 0.005), c_json_bool(args, "invert", false), c_json_bool(args, "keep_bg", false))
+            set_shot_mask(mut next.shots[ix], mask)
+            let undo_key = commit_creative_edit(root, p, move next, "matte", "Remove background on $sid")?
+            "{\"matte\":${std.json.encode(res)},\"undo_key\":${std.json.encode(undo_key)}}"
+        },
+        "behind-subject" => {
+            let lid = create_behind_subject_title(mut next, sid, c_json_str(args, "headline", p.brand.name), c_json_str(args, "subheadline", ""))?
+            let undo_key = commit_creative_edit(root, p, move next, "mask", "Add behind-subject title on $sid")?
+            "{\"layer_id\":${std.json.encode(lid)},\"undo_key\":${std.json.encode(undo_key)}}"
+        },
+        "set" => {
+            let kind = c_json_str(args, "type", "chroma")
+            let mask = match kind {
+                "chroma" => make_chroma_mask(c_json_str(args, "color", "#00ff00"), c_json_f64(args, "tolerance", 0.28), c_json_f64(args, "softness", 0.12), c_json_f64(args, "spill", 0.6), c_json_bool(args, "invert", false), c_json_bool(args, "keep_bg", false)),
+                "luma" => make_luma_mask(c_json_f64(args, "min", 0.15), c_json_f64(args, "max", 1.0), c_json_f64(args, "softness", 0.08), c_json_bool(args, "invert", false)),
+                "linear" => make_linear_mask(c_json_f64(args, "angle", 0.0), c_json_f64(args, "position", 0.5), c_json_f64(args, "feather", 0.15), c_json_bool(args, "invert", false)),
+                "polygon" => make_polygon_mask(c_json_str(args, "points", ""), c_json_f64(args, "feather", 0.01), c_json_bool(args, "invert", false))?,
+                "alpha_file" => make_alpha_file_mask(c_json_str(args, "mask_path", ""), c_json_f64(args, "feather", 0.005), c_json_bool(args, "invert", false), c_json_bool(args, "keep_bg", false)),
+                _ => fail crimson_err("bad_mask", "Unsupported mask type '$kind'. Use chroma, luma, linear, polygon or alpha_file."),
+            }
+            set_shot_mask(mut next.shots[ix], mask)
+            let undo_key = commit_creative_edit(root, p, move next, "mask", "Apply $kind mask to $sid")?
+            "{\"applied\":true,\"type\":${std.json.encode(kind)},\"shot_id\":${std.json.encode(sid)},\"undo_key\":${std.json.encode(undo_key)}}"
+        },
+        _ => fail crimson_err("usage", "Choose mask action: set, remove-bg, behind-subject or clear."),
+    }
+}
+
+// ---- Color Grading, 3D LUTs & Shot Matching (2.5 #3) ---------------------------------------
+
+pub fn color_command(root: str, args: std.json.Value) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let action = c_json_str(args, "action", "grade")
+    if action == "list-luts" {
+        let names: Vec<str> = []
+        for row in STARTER_LUTS { names.push(row.0.clone()) }
+        return std.json.encode(names)
+    }
+    let pid = c_json_str(args, "project_id", "")
+    let sid = c_json_str(args, "shot_id", c_json_str(args, "clip_id", ""))
+    let p = load_project(root, pid)?
+    let .Some(ix) = find_shot_index(p, sid) else { fail crimson_err("not_found", "Shot '$sid' not found.") }
+    let next = p.clone()
+    match action {
+        "grade" => {
+            let grade = GradeSpec {
+                exposure: c_json_f64(args, "exposure", 0.0),
+                contrast: c_json_f64(args, "contrast", 100.0),
+                saturation: c_json_f64(args, "saturation", 100.0),
+                temperature: c_json_f64(args, "temperature", 0.0),
+                tint: c_json_f64(args, "tint", 0.0),
+                shadows: c_json_f64(args, "shadows", 0.0),
+                highlights: c_json_f64(args, "highlights", 0.0),
+                lift: if args.get_view("lift").is_some() { parse_vec3_arg(c_json_str(args, "lift", "0,0,0"), 0.0)? } else { [0.0, 0.0, 0.0] },
+                gamma: if args.get_view("gamma").is_some() { parse_vec3_arg(c_json_str(args, "gamma", "1,1,1"), 1.0)? } else { [1.0, 1.0, 1.0] },
+                gain: if args.get_view("gain").is_some() { parse_vec3_arg(c_json_str(args, "gain", "1,1,1"), 1.0)? } else { [1.0, 1.0, 1.0] },
+            }
+            apply_grade_spec(mut next.shots[ix], grade.clone())
+            let undo_key = commit_creative_edit(root, p, move next, "color", "Color grade on $sid")?
+            "{\"grade\":${std.json.encode(grade)},\"undo_key\":${std.json.encode(undo_key)}}"
+        },
+        "lut" => {
+            let sub = c_json_str(args, "sub", "set")
+            if sub == "clear" {
+                set_shot_lut(mut next.shots[ix], "", 1.0)
+                let undo_key = commit_creative_edit(root, p, move next, "lut", "Clear LUT on $sid")?
+                return "{\"cleared\":true,\"undo_key\":${std.json.encode(undo_key)}}"
+            }
+            let target = c_json_str(args, "lut", "")
+            let path = if sub == "import" || target.ends_with(".cube") {
+                import_cube_lut(root, p.id, target)?
+            } else {
+                ensure_starter_lut(root, p.id, target)?
+            }
+            let intensity = c_json_f64(args, "intensity", 1.0)
+            set_shot_lut(mut next.shots[ix], path.clone(), intensity)
+            let undo_key = commit_creative_edit(root, p, move next, "lut", "Apply LUT to $sid")?
+            "{\"lut_path\":${std.json.encode(path)},\"intensity\":$intensity,\"undo_key\":${std.json.encode(undo_key)}}"
+        },
+        "match" => {
+            let ref_id = c_json_str(args, "ref_shot_id", "")
+            let .Some(rix) = find_shot_index(p, ref_id) else { fail crimson_err("not_found", "Reference shot '$ref_id' not found.") }
+            let res = match_shot_grade(p.shots[ix], p.shots[rix])?
+            let preview = c_json_bool(args, "preview", false)
+            if preview { return std.json.encode(res) }
+            apply_grade_spec(mut next.shots[ix], res.grade.clone())
+            let undo_key = commit_creative_edit(root, p, move next, "match", "Match color of $sid to $ref_id")?
+            "{\"match\":${std.json.encode(res)},\"undo_key\":${std.json.encode(undo_key)}}"
+        },
+        "reset" => {
+            reset_shot_grade(mut next.shots[ix])
+            let undo_key = commit_creative_edit(root, p, move next, "color", "Reset color on $sid")?
+            "{\"reset\":true,\"undo_key\":${std.json.encode(undo_key)}}"
+        },
+        _ => fail crimson_err("usage", "Choose color action: grade, lut, match, list-luts or reset."),
+    }
+}
+
+// ---- Audio Mixer & Stem Exports (2.5 #5) ---------------------------------------------------
+
+pub fn mixer_command(root: str, args: std.json.Value) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let pid = c_json_str(args, "project_id", "")
+    let action = c_json_str(args, "action", "show")
+    let p = load_project(root, pid)?
+    if action == "show" { return std.json.encode(mixer_of(p)) }
+    if action == "stems" {
+        let out_dir = c_json_str(args, "out", "")
+        let fmt = c_json_str(args, "format", "wav")
+        return std.json.encode(export_stems(root, p, out_dir, fmt)?)
+    }
+    if action == "measure" {
+        let file = c_json_str(args, "file", p.exports.master_mp4.clone())
+        return std.json.encode(measure_loudness(file)?)
+    }
+    let next = p.clone()
+    let m = mixer_of(p)
+    match action {
+        "bus" => {
+            let bus = c_json_str(args, "bus", "master")
+            let strip = bus_strip_of(m, bus)
+            if args.get_view("volume").is_some() { strip.volume = c_json_u64(args, "volume", strip.volume) }
+            if args.get_view("pan") is .Some(pv) { strip.pan = pv.as_i64() ?? strip.pan }
+            if args.get_view("mute").is_some() { strip.mute = c_json_bool(args, "mute", strip.mute) }
+            if args.get_view("solo").is_some() { strip.solo = c_json_bool(args, "solo", strip.solo) }
+            if args.get_view("hpf").is_some() { strip.hpf_hz = c_json_u64(args, "hpf", strip.hpf_hz) }
+            if args.get_view("eq").is_some() {
+                let eq = parse_vec3_arg(c_json_str(args, "eq", "0,0,0"), 0.0)?
+                strip.eq = BusEq { low_db: eq[0], mid_db: eq[1], high_db: eq[2] }
+            }
+            if args.get_view("comp").is_some() { strip.comp.enabled = c_json_bool(args, "comp", strip.comp.enabled) }
+            if args.get_view("reverb").is_some() { strip.reverb.enabled = c_json_bool(args, "reverb", strip.reverb.enabled) }
+            set_bus_strip(mut m, bus, move strip)
+            next.mixer = .Some(move m)
+            let undo_key = commit_creative_edit(root, p, move next, "mixer", "Update $bus mixer bus")?
+            "{\"mixer\":${std.json.encode(mixer_of(load_project(root, pid)?))},\"undo_key\":${std.json.encode(undo_key)}}"
+        },
+        "sidechain" => {
+            if args.get_view("enabled").is_some() { m.sidechain.enabled = c_json_bool(args, "enabled", m.sidechain.enabled) }
+            if args.get_view("threshold").is_some() { m.sidechain.threshold_db = c_json_f64(args, "threshold", m.sidechain.threshold_db) }
+            if args.get_view("ratio").is_some() { m.sidechain.ratio = c_json_f64(args, "ratio", m.sidechain.ratio) }
+            if args.get_view("attack").is_some() { m.sidechain.attack_ms = c_json_u64(args, "attack", m.sidechain.attack_ms) }
+            if args.get_view("release").is_some() { m.sidechain.release_ms = c_json_u64(args, "release", m.sidechain.release_ms) }
+            next.mixer = .Some(move m)
+            let undo_key = commit_creative_edit(root, p, move next, "mixer", "Update sidechain ducking")?
+            "{\"sidechain\":${std.json.encode(mixer_of(load_project(root, pid)?).sidechain)},\"undo_key\":${std.json.encode(undo_key)}}"
+        },
+        "loudness" => {
+            let target = c_json_str(args, "target", "")
+            m.loudness_lufs = if target == "off" || target == "0" { 0.0 } else { c_parse_f64(target, c_json_f64(args, "lufs", -14.0)) }
+            next.mixer = .Some(move m)
+            let undo_key = commit_creative_edit(root, p, move next, "mixer", "Set loudness target")?
+            "{\"loudness_lufs\":${mixer_of(load_project(root, pid)?).loudness_lufs},\"undo_key\":${std.json.encode(undo_key)}}"
+        },
+        _ => fail crimson_err("usage", "Choose mixer action: show, bus, sidechain, loudness, measure or stems."),
+    }
+}
+
+// ---- CLI Parser Helpers --------------------------------------------------------------------
+
+priv fn parse_bool_flag(s: str) -> bool {
+    let l = std.text.lower(s.trim())
+    l == "on" || l == "true" || l == "1" || l == "yes"
+}
+
+pub fn creative_cli(workspace: str, root: str, repo_root: str, cmd: str, args: [str]) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let j = std.json.Value.parse("{}") ?? .Null
+    if cmd == "speed" {
+        if args.len() < 3 { fail crimson_err("usage", "Use crimson speed PROJECT SHOT [--preset NAME | --points T:S,...] [--reverse on|off] [--fit] [--reset] [--preview].") }
+        set_json(mut j, "project_id", .Str { value: args[1].clone() })
+        set_json(mut j, "shot_id", .Str { value: args[2].clone() })
+        if has_flag(args, "--preset") { set_json(mut j, "preset", .Str { value: flag_val(args, "--preset", "") }) }
+        if has_flag(args, "--points") { set_json(mut j, "points", .Str { value: flag_val(args, "--points", "") }) }
+        if has_flag(args, "--reverse") { set_json(mut j, "reverse", .Bool { value: parse_bool_flag(flag_val(args, "--reverse", "on")) }) }
+        if has_flag(args, "--fit") { set_json(mut j, "fit", .Bool { value: true }) }
+        if has_flag(args, "--reset") { set_json(mut j, "reset", .Bool { value: true }) }
+        if has_flag(args, "--preview") { set_json(mut j, "preview", .Bool { value: true }) }
+        return speed_command(root, j)?
+    }
+    if cmd == "effects" {
+        let action = if args.len() > 1 && !args[1].starts_with("--") { args[1].clone() } else { "list" }
+        set_json(mut j, "action", .Str { value: action.clone() })
+        if action == "apply" || action == "save" || action == "clear" {
+            if args.len() < 4 { fail crimson_err("usage", "Use crimson effects $action PROJECT SHOT [NAME_OR_PRESET].") }
+            set_json(mut j, "project_id", .Str { value: args[2].clone() })
+            set_json(mut j, "shot_id", .Str { value: args[3].clone() })
+            if args.len() > 4 && !args[4].starts_with("--") {
+                set_json(mut j, if action == "save" { "name" } else { "preset" }, .Str { value: args[4].clone() })
+            }
+        } else if action == "delete" && args.len() > 2 {
+            set_json(mut j, "preset", .Str { value: args[2].clone() })
+        } else if (action == "export" || action == "import") && args.len() > 2 {
+            set_json(mut j, "file", .Str { value: args[2].clone() })
+        }
+        return effects_command(workspace, root, j)?
+    }
+    if cmd == "reframe" {
+        if args.len() < 3 { fail crimson_err("usage", "Use crimson reframe PROJECT SHOT|--all [--aspect 9:16] [--smooth 0.6] [--preview] [--clear].") }
+        set_json(mut j, "project_id", .Str { value: args[1].clone() })
+        set_json(mut j, "shot_id", .Str { value: args[2].clone() })
+        if args[2] == "--all" || has_flag(args, "--all") { set_json(mut j, "all", .Bool { value: true }) }
+        if has_flag(args, "--aspect") { set_json(mut j, "aspect", .Str { value: flag_val(args, "--aspect", "9:16") }) }
+        if has_flag(args, "--smooth") { set_json_f64(mut j, "smooth", c_parse_f64(flag_val(args, "--smooth", "0.6"), 0.6)) }
+        if has_flag(args, "--preview") { set_json(mut j, "preview", .Bool { value: true }) }
+        if has_flag(args, "--clear") { set_json(mut j, "clear", .Bool { value: true }) }
+        return reframe_command(root, j)?
+    }
+    if cmd == "arrange" {
+        if args.len() < 4 { fail crimson_err("usage", "Use crimson arrange PROJECT section|loop ACTION ...") }
+        set_json(mut j, "project_id", .Str { value: args[1].clone() })
+        set_json(mut j, "kind", .Str { value: args[2].clone() })
+        set_json(mut j, "action", .Str { value: args[3].clone() })
+        if args[2] == "section" {
+            if args.len() > 4 && !args[4].starts_with("--") {
+                set_json(mut j, if args[3] == "add" { "name" } else { "id" }, .Str { value: args[4].clone() })
+            }
+            if has_flag(args, "--start-ms") { set_json_ms(mut j, "start_ms", parse_u64_opt(flag_val(args, "--start-ms", "0")) ?? 0) }
+            if has_flag(args, "--duration-ms") { set_json_ms(mut j, "duration_ms", parse_u64_opt(flag_val(args, "--duration-ms", "8000")) ?? 8000) }
+            if has_flag(args, "--color") { set_json(mut j, "color", .Str { value: flag_val(args, "--color", "") }) }
+            if has_flag(args, "--no-clips") { set_json(mut j, "move_clips", .Bool { value: false }) }
+        } else {
+            if args.len() > 4 && !args[4].starts_with("--") {
+                set_json(mut j, if args[3] == "link" { "clip_ids" } else { "clip_id" }, .Str { value: args[4].clone() })
+            }
+            if has_flag(args, "--count") { set_json_ms(mut j, "count", parse_u64_opt(flag_val(args, "--count", "1")) ?? 1) }
+            if has_flag(args, "--gap-ms") { set_json_ms(mut j, "gap_ms", parse_u64_opt(flag_val(args, "--gap-ms", "0")) ?? 0) }
+        }
+        return arrange_command(root, j)?
+    }
+    if cmd == "track" {
+        if args.len() < 3 { fail crimson_err("usage", "Use crimson track PROJECT SHOT [--x 0.5 --y 0.5 --w 0.14 --h 0.14] | crimson track PROJECT attach LAYER TRACK | callout TRACK TEXT.") }
+        set_json(mut j, "project_id", .Str { value: args[1].clone() })
+        if args[2] == "attach" && args.len() >= 5 {
+            set_json(mut j, "action", .Str { value: "attach" })
+            set_json(mut j, "layer_id", .Str { value: args[3].clone() })
+            set_json(mut j, "track_id", .Str { value: args[4].clone() })
+            if has_flag(args, "--dx") { set_json_f64(mut j, "dx", c_parse_f64(flag_val(args, "--dx", "0"), 0.0)) }
+            if has_flag(args, "--dy") { set_json_f64(mut j, "dy", c_parse_f64(flag_val(args, "--dy", "-8"), -8.0)) }
+        } else if args[2] == "callout" && args.len() >= 5 {
+            set_json(mut j, "action", .Str { value: "callout" })
+            set_json(mut j, "track_id", .Str { value: args[3].clone() })
+            set_json(mut j, "text", .Str { value: args[4].clone() })
+        } else {
+            set_json(mut j, "shot_id", .Str { value: args[2].clone() })
+            if has_flag(args, "--x") { set_json_f64(mut j, "x", c_parse_f64(flag_val(args, "--x", "0.5"), 0.5)) }
+            if has_flag(args, "--y") { set_json_f64(mut j, "y", c_parse_f64(flag_val(args, "--y", "0.5"), 0.5)) }
+            if has_flag(args, "--w") { set_json_f64(mut j, "w", c_parse_f64(flag_val(args, "--w", "0.14"), 0.14)) }
+            if has_flag(args, "--h") { set_json_f64(mut j, "h", c_parse_f64(flag_val(args, "--h", "0.14"), 0.14)) }
+            if has_flag(args, "--at-ms") { set_json_ms(mut j, "at_ms", parse_u64_opt(flag_val(args, "--at-ms", "0")) ?? 0) }
+            if has_flag(args, "--name") { set_json(mut j, "name", .Str { value: flag_val(args, "--name", "") }) }
+            if has_flag(args, "--preview") { set_json(mut j, "preview", .Bool { value: true }) }
+        }
+        return track_command(root, j)?
+    }
+    if cmd == "mask" {
+        if args.len() < 4 { fail crimson_err("usage", "Use crimson mask PROJECT SHOT set|remove-bg|behind-subject|clear ...") }
+        set_json(mut j, "project_id", .Str { value: args[1].clone() })
+        set_json(mut j, "shot_id", .Str { value: args[2].clone() })
+        set_json(mut j, "action", .Str { value: args[3].clone() })
+        for (fl, key) in [("--type", "type"), ("--color", "color"), ("--points", "points"), ("--mask-path", "mask_path"), ("--mode", "mode"), ("--headline", "headline"), ("--subheadline", "subheadline")] {
+            if has_flag(args, fl) { set_json(mut j, key, .Str { value: flag_val(args, fl, "") }) }
+        }
+        for (fl, key) in [("--tolerance", "tolerance"), ("--softness", "softness"), ("--spill", "spill"), ("--min", "min"), ("--max", "max"), ("--angle", "angle"), ("--position", "position"), ("--feather", "feather")] {
+            if has_flag(args, fl) { set_json_f64(mut j, key, c_parse_f64(flag_val(args, fl, "0"), 0.0)) }
+        }
+        if has_flag(args, "--invert") { set_json(mut j, "invert", .Bool { value: true }) }
+        if has_flag(args, "--keep-bg") { set_json(mut j, "keep_bg", .Bool { value: true }) }
+        return mask_command(root, repo_root, j)?
+    }
+    if cmd == "color" {
+        if args.len() >= 2 && args[1] == "list-luts" {
+            set_json(mut j, "action", .Str { value: "list-luts" })
+            return color_command(root, j)?
+        }
+        if args.len() < 4 { fail crimson_err("usage", "Use crimson color PROJECT SHOT grade|lut|match|reset ...") }
+        set_json(mut j, "project_id", .Str { value: args[1].clone() })
+        set_json(mut j, "shot_id", .Str { value: args[2].clone() })
+        set_json(mut j, "action", .Str { value: args[3].clone() })
+        for (fl, key) in [("--exposure", "exposure"), ("--contrast", "contrast"), ("--saturation", "saturation"), ("--temp", "temperature"), ("--tint", "tint"), ("--shadows", "shadows"), ("--highlights", "highlights"), ("--intensity", "intensity")] {
+            if has_flag(args, fl) { set_json_f64(mut j, key, c_parse_f64(flag_val(args, fl, "0"), 0.0)) }
+        }
+        for (fl, key) in [("--lift", "lift"), ("--gamma", "gamma"), ("--gain", "gain")] {
+            if has_flag(args, fl) { set_json(mut j, key, .Str { value: flag_val(args, fl, "") }) }
+        }
+        if args[3] == "lut" && args.len() > 4 {
+            let sub = args[4].clone()
+            set_json(mut j, "sub", .Str { value: sub })
+            if args.len() > 5 && !args[5].starts_with("--") { set_json(mut j, "lut", .Str { value: args[5].clone() }) }
+        }
+        if args[3] == "match" && args.len() > 4 {
+            set_json(mut j, "ref_shot_id", .Str { value: args[4].clone() })
+            if has_flag(args, "--preview") { set_json(mut j, "preview", .Bool { value: true }) }
+        }
+        return color_command(root, j)?
+    }
+    if cmd == "mixer" {
+        if args.len() < 3 { fail crimson_err("usage", "Use crimson mixer PROJECT show|bus|sidechain|loudness|measure|stems ...") }
+        set_json(mut j, "project_id", .Str { value: args[1].clone() })
+        set_json(mut j, "action", .Str { value: args[2].clone() })
+        if args[2] == "bus" && args.len() > 3 { set_json(mut j, "bus", .Str { value: args[3].clone() }) }
+        if has_flag(args, "--volume") { set_json_ms(mut j, "volume", parse_u64_opt(flag_val(args, "--volume", "100")) ?? 100) }
+        if has_flag(args, "--pan") { set_json(mut j, "pan", .Number { value: std.json.Number { text: "${signed_i64(flag_val(args, "--pan", "0")) ?? 0}" } }) }
+        for (fl, key) in [("--mute", "mute"), ("--solo", "solo"), ("--comp", "comp"), ("--reverb", "reverb"), ("--enabled", "enabled")] {
+            if has_flag(args, fl) { set_json(mut j, key, .Bool { value: parse_bool_flag(flag_val(args, fl, "on")) }) }
+        }
+        if has_flag(args, "--hpf") { set_json_ms(mut j, "hpf", parse_u64_opt(flag_val(args, "--hpf", "0")) ?? 0) }
+        if has_flag(args, "--eq") { set_json(mut j, "eq", .Str { value: flag_val(args, "--eq", "0,0,0") }) }
+        if has_flag(args, "--threshold") { set_json_f64(mut j, "threshold", c_parse_f64(flag_val(args, "--threshold", "-24"), -24.0)) }
+        if has_flag(args, "--ratio") { set_json_f64(mut j, "ratio", c_parse_f64(flag_val(args, "--ratio", "4"), 4.0)) }
+        if has_flag(args, "--attack") { set_json_ms(mut j, "attack", parse_u64_opt(flag_val(args, "--attack", "15")) ?? 15) }
+        if has_flag(args, "--release") { set_json_ms(mut j, "release", parse_u64_opt(flag_val(args, "--release", "250")) ?? 250) }
+        if has_flag(args, "--target") { set_json(mut j, "target", .Str { value: flag_val(args, "--target", "off") }) }
+        if has_flag(args, "--out") { set_json(mut j, "out", .Str { value: flag_val(args, "--out", "") }) }
+        if has_flag(args, "--format") { set_json(mut j, "format", .Str { value: flag_val(args, "--format", "wav") }) }
+        if has_flag(args, "--file") { set_json(mut j, "file", .Str { value: flag_val(args, "--file", "") }) }
+        return mixer_command(root, j)?
+    }
+    fail crimson_err("usage", "Unknown creative command '$cmd'.")
+}
+
+// ---- MCP Schemas ---------------------------------------------------------------------------
+
+pub const SPEED_SCHEMA: str = r#"{"name":"crimson_speed","description":"Apply multi-point speed ramps, slow motion, reverse or freeze frames to a shot. Supports presets (normal, slow_50, slow_25, fast_200, ramp_in, ramp_out, speed_bump, hero_slow, freeze_end) or explicit points 't:speed,...'. Reversible via crimson_edit_plan undo.","inputSchema":{"type":"object","properties":{"project_id":{"type":"string"},"shot_id":{"type":"string"},"preset":{"type":"string"},"points":{"type":"string"},"reverse":{"type":"boolean"},"fit":{"type":"boolean"},"reset":{"type":"boolean"},"preview":{"type":"boolean"}},"required":["project_id","shot_id"]}}"#
+pub const EFFECTS_SCHEMA: str = r#"{"name":"crimson_effects","description":"Manage and apply reusable copy-on-apply visual effect presets (list, apply, save, clear, delete, export, import). Preserves speed ramps and spatial framing.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["list","apply","save","clear","delete","export","import"]},"project_id":{"type":"string"},"shot_id":{"type":"string"},"preset":{"type":"string"},"name":{"type":"string"},"category":{"type":"string"},"description":{"type":"string"},"file":{"type":"string"}},"required":["action"]}}"#
+pub const REFRAME_SCHEMA: str = r#"{"name":"crimson_reframe","description":"Offline saliency-based smart reframing for 9:16, 1:1, 4:5 or 16:9 with internal scene-cut snapping. Writes editable Motion overrides[aspect] keyframes.","inputSchema":{"type":"object","properties":{"project_id":{"type":"string"},"shot_id":{"type":"string"},"all":{"type":"boolean"},"aspect":{"type":"string"},"smooth":{"type":"number"},"preview":{"type":"boolean"},"clear":{"type":"boolean"}},"required":["project_id"]}}"#
+pub const ARRANGE_SCHEMA: str = r#"{"name":"crimson_arrange","description":"Manage song sections (list, add, remove, move) and linked audio loops (repeat, link, detach, sync) without disturbing deliberately off-grid effects.","inputSchema":{"type":"object","properties":{"project_id":{"type":"string"},"kind":{"type":"string","enum":["section","loop"]},"action":{"type":"string"},"name":{"type":"string"},"id":{"type":"string"},"clip_id":{"type":"string"},"clip_ids":{"type":"string"},"start_ms":{"type":"integer"},"duration_ms":{"type":"integer"},"count":{"type":"integer"},"gap_ms":{"type":"integer"},"move_clips":{"type":"boolean"}},"required":["project_id","kind","action"]}}"#
+pub const TRACK_SCHEMA: str = r#"{"name":"crimson_track","description":"Offline 2D object tracking emitting a null rig layer in Project.layers, plus attach/callout actions to lock text or graphics to moving subjects.","inputSchema":{"type":"object","properties":{"project_id":{"type":"string"},"action":{"type":"string","enum":["track","attach","callout"]},"shot_id":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"w":{"type":"number"},"h":{"type":"number"},"at_ms":{"type":"integer"},"name":{"type":"string"},"preview":{"type":"boolean"},"layer_id":{"type":"string"},"track_id":{"type":"string"},"text":{"type":"string"},"dx":{"type":"number"},"dy":{"type":"number"}},"required":["project_id"]}}"#
+pub const MASK_SCHEMA: str = r#"{"name":"crimson_mask","description":"Apply polygon, linear, chroma key (with despill), luma, or alpha_file masks; run offline background removal (remove-bg); or add a behind-subject sandwich title.","inputSchema":{"type":"object","properties":{"project_id":{"type":"string"},"shot_id":{"type":"string"},"action":{"type":"string","enum":["set","remove-bg","behind-subject","clear"]},"type":{"type":"string"},"color":{"type":"string"},"tolerance":{"type":"number"},"softness":{"type":"number"},"spill":{"type":"number"},"min":{"type":"number"},"max":{"type":"number"},"angle":{"type":"number"},"position":{"type":"number"},"feather":{"type":"number"},"points":{"type":"string"},"mask_path":{"type":"string"},"mode":{"type":"string"},"headline":{"type":"string"},"subheadline":{"type":"string"},"invert":{"type":"boolean"},"keep_bg":{"type":"boolean"}},"required":["project_id","shot_id"]}}"#
+pub const COLOR_SCHEMA: str = r#"{"name":"crimson_color","description":"Primary color grading (exposure, contrast, saturation, temperature, tint, shadows, highlights, lift/gamma/gain), 3D .cube LUTs (starter or import), and automatic shot color matching.","inputSchema":{"type":"object","properties":{"project_id":{"type":"string"},"shot_id":{"type":"string"},"action":{"type":"string","enum":["grade","lut","match","list-luts","reset"]},"sub":{"type":"string"},"lut":{"type":"string"},"intensity":{"type":"number"},"ref_shot_id":{"type":"string"},"preview":{"type":"boolean"},"exposure":{"type":"number"},"contrast":{"type":"number"},"saturation":{"type":"number"},"temperature":{"type":"number"},"tint":{"type":"number"},"shadows":{"type":"number"},"highlights":{"type":"number"},"lift":{"type":"string"},"gamma":{"type":"string"},"gain":{"type":"string"}},"required":["action"]}}"#
+pub const MIXER_SCHEMA: str = r#"{"name":"crimson_mixer","description":"Multi-bus audio mixer (video, voice, music, effects, master) with HPF, 3-band EQ, compressor, reverb, Voice->Music sidechain ducking, LUFS loudness measurement/target, and synchronized stem exports.","inputSchema":{"type":"object","properties":{"project_id":{"type":"string"},"action":{"type":"string","enum":["show","bus","sidechain","loudness","measure","stems"]},"bus":{"type":"string"},"volume":{"type":"integer"},"pan":{"type":"integer"},"mute":{"type":"boolean"},"solo":{"type":"boolean"},"hpf":{"type":"integer"},"eq":{"type":"string"},"comp":{"type":"boolean"},"reverb":{"type":"boolean"},"enabled":{"type":"boolean"},"threshold":{"type":"number"},"ratio":{"type":"number"},"attack":{"type":"integer"},"release":{"type":"integer"},"target":{"type":"string"},"out":{"type":"string"},"format":{"type":"string"},"file":{"type":"string"}},"required":["project_id","action"]}}"#

@@ -1,9 +1,12 @@
 // Keep footage in Core Image, in the caller's working space. Only the graphic elements
 // themselves are rasterized as sRGB. A preview and a 4K export can share the same instructions.
 #import "crimson_motion.h"
+#import "crimson_blood.h"
 #import <AppKit/AppKit.h>
 #import <CoreText/CoreText.h>
 #import <ImageIO/ImageIO.h>
+
+#pragma clang diagnostic ignored "-Wdeprecated-declarations" // Core Image Kernel Language for local masks & primary grade
 
 static double limit(double x, double lo, double hi) { return fmin(fmax(x, lo), hi); }
 static BOOL numeric(id x) { return [x isKindOfClass:NSNumber.class] && isfinite([x doubleValue]); }
@@ -17,37 +20,27 @@ static CIImage *empty(CGSize size) { return [CIImage.clearImage imageByCroppingT
 
 // ---- Time ---------------------------------------------------------------------------------
 
-static double cubic(double a, double b, double t) {
-    double u = 1 - t;
-    return 3 * u * t * (u * a + t * b) + t * t * t;
-}
-
 static double ease(NSDictionary *key, double t) {
     NSString *mode = str(key[@"easing"]);
-    if ([mode isEqual:@"hold"]) return 0;
-    if ([mode isEqual:@"easeIn"]) return t * t;
-    if ([mode isEqual:@"easeOut"]) return 1 - (1 - t) * (1 - t);
-    if ([mode isEqual:@"easeInOut"]) return t * t * (3 - 2 * t);
-    if ([mode isEqual:@"spring"]) return 1 - exp(-7 * t) * cos(12 * t);
-    if ([mode isEqual:@"bounce"]) {
-        // A ball that falls and comes back up three times, each time lower.
-        double from = t < 1 / 2.75 ? 0 : t < 2 / 2.75 ? 1.5 : t < 2.5 / 2.75 ? 2.25 : 2.625;
-        double height = t < 1 / 2.75 ? 0 : t < 2 / 2.75 ? .75 : t < 2.5 / 2.75 ? .9375 : .984375;
-        return 7.5625 * pow(t - from / 2.75, 2) + height;
-    }
-    NSArray *curve = list(key[@"curve"]);
-    if ([mode isEqual:@"bezier"] && curve.count == 4) {
-        // The input is elapsed time (x), not the curve parameter. Subdivision also handles
-        // vertical tangents and allows the y handles to overshoot.
-        double x1 = limit(num(curve[0], .25), 0, 1), x2 = limit(num(curve[2], .25), 0, 1);
-        double lo = 0, hi = 1;
-        for (int i = 0; i < 20; i++) {
-            double mid = (lo + hi) / 2;
-            if (cubic(x1, x2, mid) < t) lo = mid; else hi = mid;
+    int32_t code = 0;
+    double x1 = 0.25, y1 = 0.1, x2 = 0.25, y2 = 1.0;
+    if ([mode isEqual:@"hold"]) code = 1;
+    else if ([mode isEqual:@"easeIn"]) code = 2;
+    else if ([mode isEqual:@"easeOut"]) code = 3;
+    else if ([mode isEqual:@"easeInOut"]) code = 4;
+    else if ([mode isEqual:@"spring"]) code = 5;
+    else if ([mode isEqual:@"bounce"]) code = 6;
+    else if ([mode isEqual:@"bezier"]) {
+        NSArray *curve = list(key[@"curve"]);
+        if (curve.count == 4) {
+            code = 7;
+            x1 = num(curve[0], .25);
+            y1 = num(curve[1], .1);
+            x2 = num(curve[2], .25);
+            y2 = num(curve[3], 1);
         }
-        return cubic(num(curve[1], .1), num(curve[3], 1), (lo + hi) / 2);
     }
-    return t;
+    return crimson_blood_keyframe_ease(t, code, x1, y1, x2, y2);
 }
 
 // Random numbers that come out the same in the editor (the native Motion editor), in every export and on every Mac.
@@ -839,7 +832,173 @@ static CIImage *exposed(NSDictionary *spec, CGRect box, CGSize canvas, double ms
     return sum;
 }
 
+static BOOL hasMaskSpec(NSDictionary *d);
+static CIImage *masked(CIImage *image, CIImage *outside, CGRect box, NSDictionary *d);
+
+static NSData *loadCubeLut(NSString *path, NSUInteger *outSize) {
+    if (!path.length) return nil;
+    NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil];
+    if (![attrs.fileType isEqual:NSFileTypeRegular]) return nil;
+    static NSCache *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ cache = [NSCache new]; cache.countLimit = 16; });
+    NSArray *key = @[path, attrs.fileModificationDate ?: @0, @(attrs.fileSize)];
+    NSDictionary *hit = [cache objectForKey:key];
+    if (hit) {
+        if (outSize) *outSize = [hit[@"size"] unsignedIntegerValue];
+        return hit[@"data"];
+    }
+    NSData *raw = [NSData dataWithContentsOfFile:path];
+    if (!raw.length) return nil;
+    int32_t side = crimson_blood_cube_size((const uint8_t *)raw.bytes, raw.length, 65u);
+    if (side < 2 || side > 65) return nil;
+    NSUInteger size = (NSUInteger)side;
+    NSUInteger count = size * size * size;
+    NSMutableData *data = [NSMutableData dataWithLength:count * 4 * sizeof(float)];
+    float dom[6] = {0, 0, 0, 1, 1, 1};
+    int32_t loaded = crimson_blood_cube_load((const uint8_t *)raw.bytes, raw.length, 65u, 1,
+                                             data.mutableBytes, count * 4, dom, 6);
+    if (loaded != side) return nil;
+    [cache setObject:@{@"size":@(size), @"data":data} forKey:key];
+    if (outSize) *outSize = size;
+    return data;
+}
+
+static CIImage *workingToSRGB(CIImage *img) {
+    return [img imageByColorMatchingWorkingSpaceToColorSpace:sRGB()];
+}
+
+static CIImage *srgbToWorking(CIImage *img) {
+    return [img imageByColorMatchingColorSpaceToWorkingSpace:sRGB()];
+}
+
+static CIColor *colorFromHex(NSString *hex) {
+    const char *utf8 = hex ? hex.UTF8String : "";
+    uint32_t v = crimson_blood_parse_hex((const uint8_t *)utf8, utf8 ? strlen(utf8) : 0, 0x00ff00ffu);
+    return [CIColor colorWithRed:((v >> 24) & 0xff) / 255.0
+                           green:((v >> 16) & 0xff) / 255.0
+                            blue:((v >> 8) & 0xff) / 255.0
+                           alpha:(v & 0xff) / 255.0];
+}
+
+static CIImage *advancedMask(CIImage *image, CIImage *outside, CGRect box, NSDictionary *m, id mattePic) {
+    NSString *type = str(m[@"type"]);
+    BOOL invert = num(m[@"invert"], 0) != 0;
+    double w = box.size.width, h = box.size.height;
+    CIImage *mask = nil;
+    if ([type isEqual:@"rect"] || [type isEqual:@"ellipse"]) {
+        NSMutableDictionary *flat = [NSMutableDictionary dictionary];
+        flat[@"mask"] = type;
+        if (m[@"x"]) flat[@"maskX"] = @([m[@"x"] doubleValue] * 100.0);
+        if (m[@"y"]) flat[@"maskY"] = @([m[@"y"] doubleValue] * 100.0);
+        if (m[@"w"]) flat[@"maskWidth"] = @([m[@"w"] doubleValue] * 100.0);
+        if (m[@"h"]) flat[@"maskHeight"] = @([m[@"h"] doubleValue] * 100.0);
+        if (m[@"radius"]) flat[@"maskRadius"] = @([m[@"radius"] doubleValue] * 100.0);
+        if (m[@"feather"]) flat[@"maskFeather"] = @([m[@"feather"] doubleValue] * 1000.0);
+        if (invert) flat[@"maskInvert"] = @YES;
+        return masked(image, outside, box, flat);
+    }
+    if ([type isEqual:@"polygon"]) {
+        NSArray *pts = list(m[@"points"]);
+        if (pts.count < 3) return image;
+        mask = bitmap(box.size, 0, 1, ^(CGContextRef ctx) {
+            CGContextSetFillColorWithColor(ctx, CGColorGetConstantColor(kCGColorWhite));
+            CGContextBeginPath(ctx);
+            for (NSUInteger i = 0; i < pts.count; i++) {
+                NSArray *pt = list(pts[i]);
+                if (pt.count < 2) continue;
+                CGFloat px = [pt[0] doubleValue] * w;
+                CGFloat py = (1.0 - [pt[1] doubleValue]) * h;
+                if (i == 0) CGContextMoveToPoint(ctx, px, py);
+                else CGContextAddLineToPoint(ctx, px, py);
+            }
+            CGContextClosePath(ctx);
+            CGContextFillPath(ctx);
+        });
+        if (!mask) return image;
+        mask = [mask imageByApplyingTransform:CGAffineTransformMakeTranslation(box.origin.x, box.origin.y)];
+        double sigma = limit(num(m[@"feather"], 0.0) * h, 0, 200);
+        if (sigma > 0.2) mask = [[mask imageByClampingToExtent] imageByApplyingGaussianBlurWithSigma:sigma];
+        mask = [mask imageByCroppingToRect:box];
+    } else if ([type isEqual:@"linear"]) {
+        double angle = num(m[@"angle"], 0.0) * M_PI / 180.0;
+        double pos = limit(num(m[@"position"], 0.5), 0, 1);
+        double f = limit(num(m[@"feather"], 0.15), 0.005, 0.5) * hypot(w, h);
+        double dx = cos(angle), dy = -sin(angle);
+        double cx = box.origin.x + pos * w, cy = box.origin.y + (1.0 - pos) * h;
+        mask = [[CIFilter filterWithName:@"CILinearGradient" withInputParameters:@{
+            @"inputPoint0":[CIVector vectorWithX:cx - dx * f * 0.5 Y:cy - dy * f * 0.5],
+            @"inputPoint1":[CIVector vectorWithX:cx + dx * f * 0.5 Y:cy + dy * f * 0.5],
+            @"inputColor0":CIColor.whiteColor, @"inputColor1":CIColor.blackColor
+        }].outputImage imageByCroppingToRect:box];
+    } else if ([type isEqual:@"alpha_file"]) {
+        if (![mattePic isKindOfClass:CIImage.class]) return image;
+        CIImage *mt = (CIImage *)mattePic;
+        double sx = w / MAX(1.0, mt.extent.size.width), sy = h / MAX(1.0, mt.extent.size.height);
+        mt = [[mt imageByApplyingTransform:CGAffineTransformTranslate(CGAffineTransformMakeScale(sx, sy), -mt.extent.origin.x, -mt.extent.origin.y)]
+              imageByApplyingTransform:CGAffineTransformMakeTranslation(box.origin.x, box.origin.y)];
+        double sigma = limit(num(m[@"feather"], 0.0) * h, 0, 100);
+        if (sigma > 0.2) mt = [[mt imageByClampingToExtent] imageByApplyingGaussianBlurWithSigma:sigma];
+        mask = [mt imageByCroppingToRect:box];
+        // Convert grayscale luminance to alpha mask in sRGB space.
+        mask = [workingToSRGB(mask) imageByApplyingFilter:@"CIColorMatrix"
+            withInputParameters:@{ @"inputAVector":[CIVector vectorWithX:0.2126 Y:0.7152 Z:0.0722 W:0] }];
+    } else if ([type isEqual:@"luma"]) {
+        double lo = limit(num(m[@"min"], 0.15), 0, 1), hi = limit(num(m[@"max"], 1.0), 0, 1);
+        double soft = limit(num(m[@"softness"], 0.08), 0.005, 0.5);
+        static CIColorKernel *lumaKernel;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            NSString *src = @"kernel vec4 lumaMask(__sample s, float lo, float hi, float soft, float inv) {"
+                "float y = dot(s.rgb, vec3(0.2126, 0.7152, 0.0722));"
+                "float a1 = smoothstep(lo - soft, lo + soft, y);"
+                "float a2 = 1.0 - smoothstep(hi - soft, hi + soft, y);"
+                "float a = clamp(min(a1, a2), 0.0, 1.0);"
+                "if (inv > 0.5) a = 1.0 - a;"
+                "return vec4(s.rgb * a, s.a * a); }";
+            lumaKernel = [CIColorKernel kernelWithString:src];
+        });
+        if (!lumaKernel) return image;
+        CIImage *srgb = workingToSRGB(image);
+        CIImage *out = [lumaKernel applyWithExtent:box arguments:@[srgb, @(lo), @(hi), @(soft), @(invert ? 1.0 : 0.0)]];
+        return [srgbToWorking(out) imageByCroppingToRect:box];
+    } else if ([type isEqual:@"chroma"]) {
+        CIColor *key = colorFromHex(str(m[@"color"]));
+        double tol = limit(num(m[@"tolerance"], 0.28), 0.02, 0.9);
+        double soft = limit(num(m[@"softness"], 0.12), 0.01, 0.5);
+        double spill = limit(num(m[@"spill"], 0.6), 0, 1);
+        static CIColorKernel *chromaKernel;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            NSString *src = @"kernel vec4 chromaKey(__sample s, vec3 key, float tol, float soft, float spill, float inv) {"
+                "vec3 c = s.a > 0.0001 ? s.rgb / s.a : vec3(0.0);"
+                "float d = distance(c, key);"
+                "float a = smoothstep(tol, tol + soft, d);"
+                "if (inv > 0.5) a = 1.0 - a;"
+                "if (spill > 0.0 && key.g > max(key.r, key.b)) {"
+                "  float lim = 0.5 * (c.r + c.b);"
+                "  if (c.g > lim) c.g = mix(c.g, lim, spill);"
+                "} else if (spill > 0.0 && key.b > max(key.r, key.g)) {"
+                "  float lim = 0.5 * (c.r + c.g);"
+                "  if (c.b > lim) c.b = mix(c.b, lim, spill);"
+                "}"
+                "return vec4(c * a * s.a, s.a * a); }";
+            chromaKernel = [CIColorKernel kernelWithString:src];
+        });
+        if (!chromaKernel) return image;
+        CIImage *srgb = workingToSRGB(image);
+        CIImage *out = [chromaKernel applyWithExtent:box arguments:@[srgb, [CIVector vectorWithX:key.red Y:key.green Z:key.blue], @(tol), @(soft), @(spill), @(invert ? 1.0 : 0.0)]];
+        return [srgbToWorking(out) imageByCroppingToRect:box];
+    }
+    if (!mask) return image;
+    return [[(invert ? outside : image) imageByApplyingFilter:@"CIBlendWithAlphaMask" withInputParameters:@{
+        kCIInputMaskImageKey:mask, kCIInputBackgroundImageKey:(invert ? image : outside)
+    }] imageByCroppingToRect:box];
+}
+
 static CIImage *masked(CIImage *image, CIImage *outside, CGRect box, NSDictionary *d) {
+    NSDictionary *mdict = dict(d[@"mask"]);
+    if (mdict.count) return advancedMask(image, outside, box, mdict, d[@"_maskPicture"]);
     NSString *kind = str(d[@"mask"]);
     BOOL ellipse = [kind isEqual:@"ellipse"];
     if (!ellipse && ![kind isEqual:@"rect"]) return image;
@@ -904,6 +1063,66 @@ static CIImage *effects(CIImage *image, NSDictionary *d, double height, BOOL cla
             kCIInputBrightnessKey:@(brightness), kCIInputSaturationKey:@(saturation), kCIInputContrastKey:@(contrast)
         }];
     }
+    double temp = limit(num(d[@"temperature"], 0), -100, 100) / 100.0;
+    double tint = limit(num(d[@"tint"], 0), -100, 100) / 100.0;
+    if (fabs(temp) > 0.001 || fabs(tint) > 0.001) {
+        double rm = MAX(0.2, 1.0 + temp * 0.35 + tint * 0.08);
+        double gm = MAX(0.2, 1.0 - tint * 0.25);
+        double bm = MAX(0.2, 1.0 - temp * 0.35 + tint * 0.08);
+        image = [image imageByApplyingFilter:@"CIColorMatrix" withInputParameters:@{
+            @"inputRVector":[CIVector vectorWithX:rm Y:0 Z:0 W:0],
+            @"inputGVector":[CIVector vectorWithX:0 Y:gm Z:0 W:0],
+            @"inputBVector":[CIVector vectorWithX:0 Y:0 Z:bm W:0],
+            @"inputAVector":[CIVector vectorWithX:0 Y:0 Z:0 W:1],
+        }];
+    }
+    double shadows = limit(num(d[@"shadows"], 0), -100, 100) / 100.0;
+    double highlights = limit(num(d[@"highlights"], 0), -100, 100) / 100.0;
+    NSArray *lift = list(d[@"lift"]), *gamma = list(d[@"gamma"]), *gain = list(d[@"gain"]);
+    BOOL hasCDL = (lift.count == 3 || gamma.count == 3 || gain.count == 3);
+    if (fabs(shadows) > 0.001 || fabs(highlights) > 0.001 || hasCDL) {
+        double lr = lift.count == 3 ? [lift[0] doubleValue] : 0, lg = lift.count == 3 ? [lift[1] doubleValue] : 0, lb = lift.count == 3 ? [lift[2] doubleValue] : 0;
+        double gr = gamma.count == 3 ? MAX(0.2, [gamma[0] doubleValue]) : 1, gg = gamma.count == 3 ? MAX(0.2, [gamma[1] doubleValue]) : 1, gb = gamma.count == 3 ? MAX(0.2, [gamma[2] doubleValue]) : 1;
+        double kr = gain.count == 3 ? MAX(0, [gain[0] doubleValue]) : 1, kg = gain.count == 3 ? MAX(0, [gain[1] doubleValue]) : 1, kb = gain.count == 3 ? MAX(0, [gain[2] doubleValue]) : 1;
+        static CIColorKernel *gradeKernel;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            NSString *src = @"kernel vec4 primaryGrade(__sample s, float sh, float hi, vec3 lift, vec3 invGam, vec3 gain) {"
+                "vec3 c = s.a > 0.0001 ? max(vec3(0.0), s.rgb / s.a) : vec3(0.0);"
+                "c = max(vec3(0.0), c * gain + lift);"
+                "c = pow(c, invGam);"
+                "float y = dot(c, vec3(0.2126, 0.7152, 0.0722));"
+                "float shW = (1.0 - smoothstep(0.0, 0.55, y));"
+                "float hiW = smoothstep(0.45, 1.0, y);"
+                "c = clamp(c + vec3(sh * 0.25 * shW + hi * 0.25 * hiW), 0.0, 1.0);"
+                "return vec4(c * s.a, s.a); }";
+            gradeKernel = [CIColorKernel kernelWithString:src];
+        });
+        if (gradeKernel) {
+            CIImage *srgb = workingToSRGB(image);
+            CIImage *graded = [gradeKernel applyWithExtent:box arguments:@[srgb, @(shadows), @(highlights),
+                [CIVector vectorWithX:lr Y:lg Z:lb], [CIVector vectorWithX:1.0/gr Y:1.0/gg Z:1.0/gb], [CIVector vectorWithX:kr Y:kg Z:kb]]];
+            image = [srgbToWorking(graded) imageByCroppingToRect:box];
+        }
+    }
+    NSString *lutPath = str(d[@"lutPath"]);
+    if (lutPath.length) {
+        NSUInteger lutSize = 0;
+        NSData *lutData = loadCubeLut(lutPath, &lutSize);
+        if (lutData && lutSize >= 2) {
+            double intensity = limit(d[@"lutIntensity"] ? num(d[@"lutIntensity"], 1.0) : 1.0, 0, 1);
+            if (intensity > 0.001) {
+                CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+                CIImage *lutImg = [image imageByApplyingFilter:@"CIColorCubeWithColorSpace" withInputParameters:@{
+                    @"inputCubeDimension":@(lutSize), @"inputCubeData":lutData, @"inputColorSpace":(__bridge id)srgb
+                }];
+                CGColorSpaceRelease(srgb);
+                if (intensity >= 0.999) image = lutImg;
+                else image = [[image imageByApplyingFilter:@"CIDissolveTransition" withInputParameters:@{
+                    kCIInputTargetImageKey:lutImg, kCIInputTimeKey:@(intensity)}] imageByCroppingToRect:box];
+            }
+        }
+    }
     double sigma = limit(num(d[@"blur"], 0) * height / 1000, 0, 300);
     double glow = limit(percent(d[@"glow"], 0), 0, 1);
     if (sigma > 0 || glow > 0) {
@@ -944,7 +1163,7 @@ static CIImage *frame(CIImage *source, CGSize canvas, NSDictionary *spec, NSDict
         CGAffineTransform t = placement(box, canvas, at == ms ? d : atTime(spec, at), str(d[@"fit"]));
         return link ? CGAffineTransformConcat(t, link(at)) : t;
     }, ^(double at __unused) { return whole; });
-    image = effects(image, d, canvas.height, !str(d[@"mask"]).length && CGRectContainsRect(image.extent, bounds(canvas)), ms);
+    image = effects(image, d, canvas.height, !hasMaskSpec(d) && CGRectContainsRect(image.extent, bounds(canvas)), ms);
     return [opacity(image, percent(d[@"opacity"], 100)) imageByCroppingToRect:bounds(canvas)];
 }
 
@@ -1101,6 +1320,15 @@ CIImage *CrimsonComposite(CIImage *source, CGSize size, NSDictionary *motion, NS
     return CrimsonCompositeFrame(source, size, motion, layers, localMS, globalMS, transparent, 1000. / 30, NO);
 }
 
+static BOOL hasMaskSpec(NSDictionary *d) {
+    return dict(d[@"mask"]).count > 0 || str(d[@"mask"]).length > 0;
+}
+
+static BOOL keepBackgroundMask(NSDictionary *d) {
+    NSDictionary *m = dict(d[@"mask"]);
+    return m.count > 0 && num(m[@"keepBackground"], 0) != 0;
+}
+
 CIImage *CrimsonCompositeFrame(CIImage *source, CGSize size, NSDictionary *motion, NSArray *layers,
                                double localMS, double globalMS, BOOL transparent, double frameMS, BOOL draft) {
     if (!isfinite(size.width) || !isfinite(size.height) || size.width <= 0 || size.height <= 0) return CIImage.emptyImage;
@@ -1109,9 +1337,33 @@ CIImage *CrimsonCompositeFrame(CIImage *source, CGSize size, NSDictionary *motio
     CIImage *back = transparent ? empty(size) : [CIImage.blackImage imageByCroppingToRect:bounds(size)];
     if (!transparent && str(d[@"background"]).length)
         back = [solid(size, d[@"background"], @"000000ff") imageByCompositingOverImage:back];
+    NSArray *allLayers = list(layers);
+    NSMutableArray *behindLayers = [NSMutableArray array];
+    NSMutableArray *frontLayers = [NSMutableArray array];
+    for (id raw in allLayers) {
+        if (num(dict(raw)[@"behindSubject"], 0) != 0) [behindLayers addObject:raw];
+        else [frontLayers addObject:raw];
+    }
     CIImage *scene = back;
-    if (source && !num(d[@"hidden"], 0)) scene = [frame(source, size, spec, d, localMS, shutter, nil) imageByCompositingOverImage:back];
-    scene = stack(scene, size, size, list(layers), globalMS, 0, shutter, nil);
+    if (source && !num(d[@"hidden"], 0)) {
+        if (behindLayers.count && keepBackgroundMask(d)) {
+            // Sandwich: unmasked background -> behindSubject layers -> masked foreground -> normal layers.
+            NSMutableDictionary *bgSpec = [spec mutableCopy];
+            [bgSpec removeObjectForKey:@"mask"];
+            NSMutableDictionary *bgD = [d mutableCopy];
+            [bgD removeObjectForKey:@"mask"];
+            scene = [frame(source, size, bgSpec, bgD, localMS, shutter, nil) imageByCompositingOverImage:back];
+            scene = stack(scene, size, size, behindLayers, globalMS, 0, shutter, nil);
+            CIImage *fg = frame(source, size, spec, d, localMS, shutter, nil);
+            scene = [fg imageByCompositingOverImage:scene];
+            scene = stack(scene, size, size, frontLayers, globalMS, 0, shutter, nil);
+        } else {
+            scene = [frame(source, size, spec, d, localMS, shutter, nil) imageByCompositingOverImage:back];
+            scene = stack(scene, size, size, allLayers, globalMS, 0, shutter, nil);
+        }
+    } else {
+        scene = stack(scene, size, size, allLayers, globalMS, 0, shutter, nil);
+    }
     if (!transparent) scene = [scene imageByCompositingOverImage:back];
     return [scene imageByCroppingToRect:bounds(size)];
 }

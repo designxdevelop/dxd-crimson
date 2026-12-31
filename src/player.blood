@@ -124,34 +124,64 @@ pub fn read_text_box() -> str needs { Av } {
 @derive(std.Json)
 priv struct EditVideo {
     path: str, at: u64, len: u64, in_ms: u64, gain: f64, len_ms: u64, fps: u64, fade_ms: u64,
+    @std.Json(omit_empty: true)
+    transition_spec: Option<TransitionSpec> = .None,
     motion: std.json.Value, motion_offset_ms: u64, motion_span_ms: u64,
 }
 
 @derive(std.Json)
-priv struct EditAudio { path: str, at_ms: u64, len_ms: u64, in_ms: u64, env: Vec<GainPoint> }
+priv struct EditAudio {
+    path: str, at_ms: u64, len_ms: u64, in_ms: u64, env: Vec<GainPoint>,
+    @std.Json(omit_empty: true)
+    pan: Option<f64> = .None,
+}
 
 @derive(std.Json)
 priv struct EditList { w: u64, h: u64, fps: u64, frames: u64, video: Vec<EditVideo>, audio: Vec<EditAudio>, layers: Vec<std.json.Value> }
 
 /// The project as the player reads it. Clips that are not made yet keep their place and stay black.
-pub fn edit_list(project: Project, tl: TimelineSummary) -> str {
+/// When `mix_wav` is non-empty and the mixer graph is active, the player plays that single
+/// pure-Blood mastered WAV so live preview matches exported DSP on every desktop.
+pub fn edit_list_with_mix(project: Project, tl: TimelineSummary, mix_wav: str) -> str {
     let p = with_layer_sounds(project)
+    let use_mix = !mix_wav.is_empty() && needs_mixer_graph(p)
     let video: Vec<EditVideo> = []
-    for ix in 0..p.shots.len() {
+    for run in playback_runs(p, tl) {
+        let ix = run.ix
         let s = p.shots[ix]
-        let t = tl.shots[ix]
+        let v_mult = if effective_bus_active(p, "video") { mixer_of(p).video.volume.to_f64() / 100.0 * mixer_of(p).master.volume.to_f64() / 100.0 } else { 0.0 }
         video.push(EditVideo {
-            path: motion_source(s), at: t.start_frame, len: t.frames, in_ms: s.trim_in_ms,
-            gain: if retimed(s.motion) || p.muted.contains("video") { 0.0 } else { s.volume.to_f64() / 100.0 }, len_ms: frames_to_ms(t.frames, tl.fps), fps: tl.fps, fade_ms: fade_ms(s),
+            path: motion_source(s), at: tl.shots[ix].start_frame, len: run.frames, in_ms: s.trim_in_ms,
+            gain: if use_mix || retimed(s.motion) || p.muted.contains("video") { 0.0 } else { s.volume.to_f64() / 100.0 * v_mult }, len_ms: frames_to_ms(run.frames, tl.fps), fps: tl.fps, fade_ms: fade_ms(s),
+            transition_spec: s.transition_spec.clone(),
             motion: s.motion.clone(), motion_offset_ms: s.motion_offset_ms, motion_span_ms: s.motion_span_ms,
         })
     }
     let audio: Vec<EditAudio> = []
-    for ix in 0..p.audio_clips.len() {
-        let env = audio_envelope(p, ix, tl.total_ms)
-        if env.is_empty() { continue }
-        let c = p.audio_clips[ix]
-        audio.push(EditAudio { path: c.path.clone(), at_ms: c.start_ms, len_ms: c.duration_ms, in_ms: c.trim_in_ms, env })
+    if use_mix {
+        audio.push(EditAudio {
+            path: mix_wav.clone(),
+            at_ms: 0,
+            len_ms: tl.total_ms,
+            in_ms: 0,
+            env: [GainPoint { ms: 0, gain: 1.0 }, GainPoint { ms: tl.total_ms, gain: 1.0 }],
+            pan: .None,
+        })
+    } else {
+        let mx = mixer_of(p)
+        let master_g = if mx.master.mute { 0.0 } else { mx.master.volume.to_f64() / 100.0 }
+        for ix in 0..p.audio_clips.len() {
+            let env = audio_envelope(p, ix, tl.total_ms)
+            if env.is_empty() { continue }
+            let c = p.audio_clips[ix]
+            let bus = if c.track == "voice" { "voice" } else if c.track == "effect" { "effects" } else { "music" }
+            let bus_g = if effective_bus_active(p, bus) { bus_strip_of(mx, bus).volume.to_f64() / 100.0 * master_g } else { 0.0 }
+            let scaled_env = if p.mixer.is_some() {
+                env.map(|pt| GainPoint { ms: pt.ms, gain: pt.gain * bus_g })
+            } else { env }
+            let pan = std.f64.clamp((clip_pan(c) + bus_strip_of(mx, bus).pan).to_f64() / 100.0, -1.0, 1.0)
+            audio.push(EditAudio { path: c.path.clone(), at_ms: c.start_ms, len_ms: c.duration_ms, in_ms: c.trim_in_ms, env: scaled_env, pan: if std.f64.abs(pan) > 0.001 { .Some(pan) } else { .None } })
+        }
     }
     std.json.encode(EditList { w: p.format.width, h: p.format.height, fps: tl.fps, frames: tl.total_frames, video, audio, layers: p.layers.clone() })
 }
@@ -200,7 +230,7 @@ test "the player gets every clip in its place" {
             AudioClip { id: "audio-02", track: "voice", prompt: "not made yet" },
         ],
     }
-    let e = std.json.decode<EditList>(edit_list(p, compute_timeline(p)))?
+    let e = std.json.decode<EditList>(edit_list_with_mix(p, compute_timeline(p), ""))?
     assert e.frames == 90 && e.video.len() == 2 && e.audio.len() == 1
     assert e.video[0].in_ms == 1000 && e.video[0].gain == 0.5 && e.video[1].at == 60 && e.video[1].path.is_empty()
     assert e.video.map(|v| v.fade_ms) == [0u64, 500]

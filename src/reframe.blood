@@ -1,0 +1,340 @@
+namespace dxd_crimson
+
+// Smart reframing analyzes a video clip offline with bundled FFmpeg and writes
+// editable aspect-specific keyframes into `Shot.motion.overrides[aspect]`.
+// Saliency combines motion energy, luminance edges, and an upper-center face prior,
+// and resets temporal smoothing across internal scene cuts so crops snap crisply.
+@derive(std.Json, std.Eq)
+pub struct ReframeFrame {
+    pub at_ms: u64,
+    pub cx: f64,
+    pub cy: f64,
+    pub confidence: f64,
+    pub is_cut: bool = false,
+}
+
+@derive(std.Json, std.Eq)
+pub struct ReframeKeyframe {
+    pub at_ms: u64,
+    pub x: f64,
+    pub y: f64,
+}
+
+@derive(std.Json, std.Eq)
+pub struct ReframeResult {
+    pub shot_id: str,
+    pub aspect: str,
+    pub source_w: u64,
+    pub source_h: u64,
+    pub scale_pct: f64,
+    pub cuts_detected: u64,
+    pub frames_analyzed: u64,
+    pub keyframes: Vec<ReframeKeyframe> = [],
+    pub note: str = "",
+}
+
+pub fn aspect_ratio_value(aspect: str) -> f64 fails { CrimsonError } {
+    let parts = aspect.trim().split(":")
+    if parts.len() != 2 { fail crimson_err("bad_aspect", "Use an aspect like 9:16, 1:1, 4:5 or 16:9.") }
+    let .Ok(w) = (try std.num.parse_f64(parts[0].trim())) else { fail crimson_err("bad_aspect", "Invalid aspect '$aspect'.") }
+    let .Ok(h) = (try std.num.parse_f64(parts[1].trim())) else { fail crimson_err("bad_aspect", "Invalid aspect '$aspect'.") }
+    if w <= 0.0 || h <= 0.0 { fail crimson_err("bad_aspect", "Aspect dimensions must be positive.") }
+    w / h
+}
+
+/// Computes cover-fit center clamp range `(half_span_x, half_span_y)` in normalized `[0, 1]`
+/// source coords so shifting crop center `(cx, cy)` inside `[half_x, 1-half_x]` never exposes black edges.
+pub fn reframe_crop_window(src_aspect: f64, dst_aspect: f64) -> (f64, f64, f64) {
+    if src_aspect <= 0.0 || dst_aspect <= 0.0 { return (0.5, 0.5, 100.0) }
+    if src_aspect > dst_aspect {
+        // Source is wider than destination (e.g. 16:9 -> 9:16): pan horizontally.
+        let half_x = std.f64.clamp((dst_aspect / src_aspect) * 0.5, 0.05, 0.5)
+        let scale = (src_aspect / dst_aspect) * 100.0
+        return (half_x, 0.5, scale)
+    }
+    if dst_aspect > src_aspect {
+        // Source is taller than destination (e.g. 9:16 -> 16:9): pan vertically.
+        let half_y = std.f64.clamp((src_aspect / dst_aspect) * 0.5, 0.05, 0.5)
+        let scale = (dst_aspect / src_aspect) * 100.0
+        return (0.5, half_y, scale)
+    }
+    (0.5, 0.5, 100.0)
+}
+
+/// Converts a desired subject center `(cx, cy)` in `[0, 1]` source coords into
+/// Motion's `(x, y)` center percent (`50` = centered) clamped to avoid black edges.
+pub fn reframe_center_to_motion(cx: f64, cy: f64, src_aspect: f64, dst_aspect: f64) -> (f64, f64) {
+    let (half_x, half_y, _) = reframe_crop_window(src_aspect, dst_aspect)
+    let safe_cx = std.f64.clamp(cx, half_x, 1.0 - half_x)
+    let safe_cy = std.f64.clamp(cy, half_y, 1.0 - half_y)
+    let scale = if src_aspect > dst_aspect { src_aspect / dst_aspect } else if dst_aspect > src_aspect { dst_aspect / src_aspect } else { 1.0 }
+    let x_pct = 50.0 + (0.5 - safe_cx) * scale * 100.0
+    let y_pct = 50.0 + (0.5 - safe_cy) * scale * 100.0
+    (x_pct, y_pct)
+}
+
+priv fn luma_at(frame: [u8], w: u64, x: u64, y: u64) -> f64 {
+    let i = (y * w + x) * 3
+    if i + 2 >= frame.len() { return 0.0 }
+    0.299 * frame[i].to_f64() + 0.587 * frame[i + 1].to_f64() + 0.114 * frame[i + 2].to_f64()
+}
+
+/// Detects skin-like chromaticity (soft prior for keeping speakers framed even when still).
+priv fn skin_score(frame: [u8], w: u64, x: u64, y: u64) -> f64 {
+    let i = (y * w + x) * 3
+    if i + 2 >= frame.len() { return 0.0 }
+    let r = frame[i].to_f64()
+    let g = frame[i + 1].to_f64()
+    let b = frame[i + 2].to_f64()
+    if r > 95.0 && g > 40.0 && b > 20.0 && r > g && r > b && (r - b) > 15.0 && (r - g) > 10.0 {
+        return 1.0
+    }
+    0.0
+}
+
+/// Analyzes raw RGB24 frames `(w x h)` into raw saliency centers + cut flags.
+pub fn analyze_reframe_frames(raw: [u8], w: u64, h: u64, sample_fps: u64) -> Vec<ReframeFrame> {
+    let frame_bytes = w * h * 3
+    if frame_bytes == 0 || raw.len() < frame_bytes || w < 4 || h < 4 { return [] }
+    let count = raw.len() / frame_bytes
+    let out: Vec<ReframeFrame> = []
+    let prev_mad_init = false
+    for idx in 0..count {
+        let base = idx * frame_bytes
+        let cur = raw[base..base + frame_bytes]
+        let mad = 0.0
+        let samples: f64 = 0.0
+        if idx > 0 {
+            let pbase = (idx - 1) * frame_bytes
+            let prev = raw[pbase..pbase + frame_bytes]
+            for y in 1..(h - 1) {
+                for x in 1..(w - 1) {
+                    mad += std.f64.abs(luma_at(cur, w, x, y) - luma_at(prev, w, x, y))
+                    samples += 1.0
+                }
+            }
+        }
+        let is_cut = idx > 0 && samples > 0.0 && (mad / samples) > 36.0
+        let sum_w = 0.0
+        let sum_x = 0.0
+        let sum_y = 0.0
+        for y in 1..(h - 1) {
+            let yn = y.to_f64() / h.to_f64()
+            // Gentle upper-center prior favors subjects/faces over empty floor/corners.
+            let prior = 0.25 + 0.35 * std.f64.exp(-((yn - 0.38) * (yn - 0.38)) / 0.14)
+            for x in 1..(w - 1) {
+                let l = luma_at(cur, w, x, y)
+                let gx = std.f64.abs(luma_at(cur, w, x + 1, y) - luma_at(cur, w, x - 1, y))
+                let gy = std.f64.abs(luma_at(cur, w, x, y + 1) - luma_at(cur, w, x, y - 1))
+                let edge = std.num.min(255.0, gx + gy) / 255.0
+                let motion = 0.0
+                if idx > 0 && !is_cut {
+                    let pbase = (idx - 1) * frame_bytes
+                    let prev = raw[pbase..pbase + frame_bytes]
+                    motion = std.f64.abs(l - luma_at(prev, w, x, y)) / 255.0
+                }
+                let skin = skin_score(cur, w, x, y) * prior
+                let weight = edge * 0.65 + motion * 1.85 + skin * 0.35
+                if weight > 0.04 {
+                    sum_w += weight
+                    sum_x += weight * ((x.to_f64() + 0.5) / w.to_f64())
+                    sum_y += weight * ((y.to_f64() + 0.5) / h.to_f64())
+                }
+            }
+        }
+        let _ = prev_mad_init
+        prev_mad_init = true
+        let cx = if sum_w > 0.5 { sum_x / sum_w } else { 0.5 }
+        let cy = if sum_w > 0.5 { sum_y / sum_w } else { 0.45 }
+        let conf = std.f64.clamp(sum_w / ((w * h).to_f64() * 0.08), 0.1, 1.0)
+        let at_ms = if sample_fps > 0 { idx * 1000 / sample_fps } else { idx * 250 }
+        out.push(ReframeFrame { at_ms, cx: std.f64.clamp(cx, 0.0, 1.0), cy: std.f64.clamp(cy, 0.0, 1.0), confidence: conf, is_cut })
+    }
+    out
+}
+
+/// Temporally smooths saliency centers, resetting cleanly at every detected internal cut.
+pub fn smooth_reframe_frames(frames: [ReframeFrame], smooth: f64) -> Vec<ReframeFrame> {
+    if frames.is_empty() { return [] }
+    let alpha = 1.0 - std.f64.clamp(smooth, 0.0, 0.95) * 0.85
+    let out: Vec<ReframeFrame> = []
+    let cx = frames[0].cx
+    let cy = frames[0].cy
+    for i in 0..frames.len() {
+        let f = frames[i]
+        if i == 0 || f.is_cut {
+            cx = f.cx
+            cy = f.cy
+        } else {
+            cx = cx + (f.cx - cx) * alpha
+            cy = cy + (f.cy - cy) * alpha
+        }
+        out.push(ReframeFrame { at_ms: f.at_ms, cx, cy, confidence: f.confidence, is_cut: f.is_cut })
+    }
+    out
+}
+
+/// Thins redundant keyframes while keeping cut transitions and meaningful moves.
+pub fn thin_reframe_keyframes(frames: [ReframeFrame], src_aspect: f64, dst_aspect: f64, tolerance: f64) -> Vec<ReframeKeyframe> {
+    if frames.is_empty() { return [] }
+    let pts: Vec<ReframeKeyframe> = []
+    for f in frames {
+        let (x, y) = reframe_center_to_motion(f.cx, f.cy, src_aspect, dst_aspect)
+        pts.push(ReframeKeyframe { at_ms: f.at_ms, x, y })
+    }
+    if pts.len() <= 2 { return pts }
+    let kept: Vec<ReframeKeyframe> = [pts[0].clone()]
+    for i in 1..(pts.len() - 1) {
+        let prev = kept[kept.len() - 1]
+        let cur = pts[i]
+        let is_cut = frames[i].is_cut
+        let moved = std.f64.abs(cur.x - prev.x) > tolerance || std.f64.abs(cur.y - prev.y) > tolerance
+        if is_cut || moved {
+            kept.push(cur)
+        }
+    }
+    kept.push(pts[pts.len() - 1].clone())
+    kept
+}
+
+pub fn reframe_shot(shot: Shot, aspect: str, smooth: f64) -> ReframeResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    let dst_aspect = aspect_ratio_value(aspect)?
+    let path = if !shot.video_path.is_empty() { shot.video_path.clone() } else { shot.image_path.clone() }
+    if path.is_empty() { fail crimson_err("missing_media", "Render or import media for '${shot.name}' before reframing.") }
+    let source = real_path(path)
+    if source.is_empty() { fail crimson_err("missing_media", "Cannot find media for '${shot.name}'.") }
+    let aw = 160u64
+    let ah = 90u64
+    let sample_fps = 5u64
+    if shot.video_path.is_empty() && !shot.image_path.is_empty() {
+        if decode_still_rgb24(source.clone(), aw.to_u32(), ah.to_u32()) is .Some((sw, sh, rgb)) {
+            let src_aspect = if sh > 0 { sw.to_f64() / sh.to_f64() } else { 16.0 / 9.0 }
+            let (_, _, scale_pct) = reframe_crop_window(src_aspect, dst_aspect)
+            let raw_frames = analyze_reframe_frames(rgb, aw, ah, sample_fps)
+            let smoothed = smooth_reframe_frames(raw_frames, smooth)
+            let keyframes = thin_reframe_keyframes(smoothed, src_aspect, dst_aspect, 0.8)
+            return ReframeResult {
+                shot_id: shot.id.clone(),
+                aspect: aspect.clone(),
+                source_w: sw,
+                source_h: sh,
+                scale_pct: std.f64.round(scale_pct * 10.0) / 10.0,
+                cuts_detected: 0u64,
+                frames_analyzed: raw_frames.len(),
+                keyframes,
+                note: "Analyzed still image in pure Blood for $aspect.",
+            }
+        }
+    }
+    let info = probe_media(source) ?? fail crimson_err("missing_media", "Cannot probe media for '${shot.name}'.")
+    let sw = if info.w > 0 { info.w } else { 1920 }
+    let sh = if info.h > 0 { info.h } else { 1080 }
+    let src_aspect = sw.to_f64() / sh.to_f64()
+    let (_, _, scale_pct) = reframe_crop_window(src_aspect, dst_aspect)
+    let .Some(ffmpeg) = resolve_ffmpeg_bin() else { fail crimson_err("missing_ffmpeg", NO_FFMPEG) }
+    let dur_ms = if shot.duration_ms > 0 { std.num.min(shot.duration_ms, 600_000u64) } else { 5000u64 }
+    let cmd = command_of(ffmpeg, [
+        "-v", "error", "-nostdin", "-protocol_whitelist", "file",
+        "-ss", secs(shot.trim_in_ms), "-i", source, "-t", secs(dur_ms),
+        "-vf", "fps=$sample_fps,scale=${aw}:${ah}:flags=fast_bilinear",
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+    ], "", 120)
+    let max_bytes = (dur_ms * sample_fps / 1000 + 4) * aw * ah * 3
+    let .Ok(out) = try std.sys.run_bytes(cmd, max_bytes) else {
+        fail crimson_err("reframe_failed", "Could not analyze frames for '${shot.name}'.")
+    }
+    if exit_code_of(out.status) != 0 { fail crimson_err("reframe_failed", "FFmpeg failed while analyzing '${shot.name}'.") }
+    let raw_frames = analyze_reframe_frames(out.stdout, aw, ah, sample_fps)
+    let cuts = 0u64
+    for f in raw_frames { if f.is_cut { cuts += 1 } }
+    let smoothed = smooth_reframe_frames(raw_frames, smooth)
+    let keyframes = thin_reframe_keyframes(smoothed, src_aspect, dst_aspect, 0.8)
+    ReframeResult {
+        shot_id: shot.id.clone(),
+        aspect: aspect.clone(),
+        source_w: sw,
+        source_h: sh,
+        scale_pct: std.f64.round(scale_pct * 10.0) / 10.0,
+        cuts_detected: cuts,
+        frames_analyzed: raw_frames.len(),
+        keyframes,
+        note: "Analyzed ${raw_frames.len()} frames for $aspect ($cuts cut${if cuts == 1 { "" } else { "s" }} detected).",
+    }
+}
+
+/// Writes `ReframeResult` into `Shot.motion.overrides[aspect]` using standard Motion keyframes.
+pub fn apply_reframe_result(mut shot: Shot, res: ReframeResult) {
+    let root = if shot.motion is .Object { .. } { shot.motion.clone() } else { std.json.Value.parse("{}") ?? .Null }
+    let ov_text = if root.get_view("overrides") is .Some(ov) && ov is .Object { .. } {
+        ov.encode()
+    } else { "{}" }
+    let ov_obj = std.json.Value.parse(ov_text) ?? (std.json.Value.parse("{}") ?? .Null)
+    let patch = std.json.Value.parse("{}") ?? .Null
+    // Motion's default fit ("fill") already cover-scales the source to fill the target aspect.
+    set_json_f64(mut patch, "scale", 100.0)
+    let keys_json = "["
+    let first = true
+    for kf in res.keyframes {
+        if !first { keys_json.push(",") }
+        first = false
+        keys_json.push(r#"{"property":"x","time":"#)
+        keys_json.push("${kf.at_ms},\"value\":${kf.x},\"easing\":\"linear\"},")
+        keys_json.push(r#"{"property":"y","time":"#)
+        keys_json.push("${kf.at_ms},\"value\":${kf.y},\"easing\":\"linear\"}")
+    }
+    keys_json.push("]")
+    set_json(mut patch, "keyframes", std.json.Value.parse(keys_json) ?? .Null)
+    set_json(mut ov_obj, res.aspect.clone(), move patch)
+    set_json(mut root, "overrides", move ov_obj)
+    shot.motion = move root
+}
+
+pub fn override_reframe_at(mut shot: Shot, aspect: str, at_ms: u64, x_pct: f64, y_pct: f64) {
+    let root = if shot.motion is .Object { .. } { shot.motion.clone() } else { std.json.Value.parse("{}") ?? .Null }
+    let ov_text = if root.get_view("overrides") is .Some(ov) && ov is .Object { .. } {
+        ov.encode()
+    } else { "{}" }
+    let ov_obj = std.json.Value.parse(ov_text) ?? (std.json.Value.parse("{}") ?? .Null)
+    let patch_text = if ov_obj.get_view(aspect) is .Some(pv) && pv is .Object { .. } {
+        pv.encode()
+    } else { "{}" }
+    let patch = std.json.Value.parse(patch_text) ?? (std.json.Value.parse("{}") ?? .Null)
+    let kept: Vec<str> = []
+    if patch.get_view("keyframes") is .Some(kv) && kv is .List { items } {
+        for i in 0..items.len() {
+            let item = items[i].clone()
+            let t = if item.get_view("time") is .Some(tv) { tv.as_u64() ?? 0 } else { 0 }
+            if t != at_ms { kept.push(item.encode()) }
+        }
+    }
+    let cx = std.f64.clamp(x_pct, 0.0, 100.0)
+    let cy = std.f64.clamp(y_pct, 0.0, 100.0)
+    kept.push("{\"property\":\"x\",\"time\":${at_ms},\"value\":${cx},\"easing\":\"linear\"}")
+    kept.push("{\"property\":\"y\",\"time\":${at_ms},\"value\":${cy},\"easing\":\"linear\"}")
+    set_json(mut patch, "keyframes", std.json.Value.parse("[${std.text.join(kept, ",")}]") ?? .Null)
+    set_json(mut ov_obj, aspect.clone(), move patch)
+    set_json(mut root, "overrides", move ov_obj)
+    shot.motion = move root
+}
+
+pub fn clear_reframe(mut shot: Shot, aspect: str) {
+    if !(shot.motion is .Object { .. }) { return }
+    let root = shot.motion.clone()
+    let ov_text = if root.get_view("overrides") is .Some(ov) && ov is .Object { .. } { ov.encode() } else { return }
+    let ov_obj = std.json.Value.parse(ov_text) ?? return
+    if aspect.is_empty() {
+        remove_json_key(mut root, "overrides")
+    } else {
+        remove_json_key(mut ov_obj, aspect)
+        if ov_obj.len() == 0 { remove_json_key(mut root, "overrides") }
+        else { set_json(mut root, "overrides", move ov_obj) }
+    }
+    shot.motion = if root.len() == 0 { .Null } else { move root }
+}
+
+pub fn has_reframe(shot: Shot) -> bool {
+    if shot.motion.get_view("overrides") is .Some(ov) && ov is .Object { .. } {
+        return ov.len() > 0
+    }
+    false
+}

@@ -24,7 +24,7 @@ with tempfile.TemporaryDirectory(prefix="crimson-editor-") as workspace:
     browser = stand_in(Path(workspace), "browser", __file__, "--unexpected-browser", opened)
     env = dict(os.environ, CRIMSON_HOME=workspace, CRIMSON_CHROME=str(browser), CRIMSON_NO_UPDATE_CHECK="1")
     subprocess.run([sys.executable, "examples/motion-study/create.py", workspace], env=env, check=True)
-    panels = ("editor", "timelines", "motion", "export", "canvas", "providers", "models", "compare", "workshop")
+    panels = ("editor", "timelines", "motion", "export", "canvas", "providers", "models", "compare", "workshop", "mixer", "templates")
     rendered = {}
 
     def render(panel, size):
@@ -41,7 +41,9 @@ with tempfile.TemporaryDirectory(prefix="crimson-editor-") as workspace:
         rendered[png] = panel
 
     for panel, size in [(name, "1440x900") for name in panels] + [
-        ("editor", "720x760"), ("editor", "480x520"), ("providers", "480x520"), ("models", "480x520")
+        ("editor", "720x760"), ("editor", "480x520"), ("providers", "480x520"), ("models", "480x520"),
+        ("mixer", "480x520"), ("templates", "480x520"), ("timing", "1440x900"), ("timing", "480x520"),
+        ("look", "1440x900"), ("look", "480x520"), ("frame", "1440x900"), ("frame", "480x520"),
     ]:
         render(panel, size)
 
@@ -52,3 +54,9 @@ with tempfile.TemporaryDirectory(prefix="crimson-editor-") as workspace:
     for size in ("1440x900", "480x520"):
         render("ideas", size)
         render("plan", size)
+
+    subprocess.run([binary, "audio", "music", "motion-study", "--instrument", "kit",
+                    "--notes", "kick . . .", "--bpm", "120", "--division", "4", "--repeats", "4", "--at", "250"],
+                   env=env, check=True, stdout=subprocess.DEVNULL)
+    for size in ("1440x900", "720x760", "480x520"):
+        render("beats", size)

@@ -1,0 +1,117 @@
+namespace dxd_crimson
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct BeatRequest {
+    project_id: str,
+    clip_id: str,
+    action: str = "preview",
+    every: u64 = 4,
+    first: u64 = 1,
+    offset_frames: i64 = 0,
+    tempo_mult: str = "",
+    skip: Vec<u64> = [],
+    preview_id: str = "",
+}
+
+@derive(std.Json)
+priv struct BeatResult {
+    project_id: str,
+    clip_id: str,
+    fps: u64,
+    bpm: f64,
+    source: str,
+    start_ms: u64,
+    duration_ms: u64,
+    beats_ms: Vec<u64>,
+    beat_frames: Vec<u64>,
+    choices: BeatChoices,
+    cuts: Vec<BeatCut>,
+    preview_id: str,
+    applied: bool,
+    undo_key: str = "",
+    note: str = "",
+}
+
+priv fn beat_command(root: str, req: BeatRequest) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let apply = req.action == "apply"
+    if !apply && req.action != "preview" { fail crimson_err("bad_beats", "Choose preview or apply.") }
+    if apply == req.preview_id.trim().is_empty() {
+        fail crimson_err("bad_beats", "Preview first. Pass its preview_id only when applying the same settings.")
+    }
+    let p = load_project(root, req.project_id)?
+    let .Some(ix) = find_audio_index(p, req.clip_id) else { fail crimson_err("bad_audio", "Select an audio clip to find beats.") }
+    let tl = compute_timeline(p)
+    let choice = BeatChoices { every: req.every, first: req.first, offset_frames: req.offset_frames, skip: req.skip.clone(), tempo_mult: req.tempo_mult.clone() }
+    check_beat_choices(choice, tl.fps)?
+    let scan = scan_beats(p.audio_clips[ix])?
+    let plan = plan_beats(p, tl, scan, choice)?
+    // Recompute from local audio on apply. A caller can approve a preview,
+    // never inject a list of unchecked frames or a file to open.
+    let revision = project_revision(p)
+    let preview_id = direction_hash("$revision|${p.updated_at_ms}|${std.json.encode(scan)}|${std.json.encode(choice)}|${std.json.encode(plan.cuts)}")
+    let n = plan.cuts.len()
+    let key = ""
+    if apply {
+        if req.preview_id != preview_id { fail stale_beats() }
+        let next = cut_on_beats(p, plan.cuts)?
+        key = "beats-$preview_id"
+        let path = ep_snapshot_file(project_dir(root, p.id)?, key)
+        if p.applied_plans.any(|r| r.key == key) || (std.sys.Fs.exists(path) ?? true) { fail stale_beats() }
+        let receipt = PlanReceipt {
+            key: key.clone(), revision, project_id: p.id.clone(), timeline: timeline_name(p), applied_ms: now_ms(),
+            checkpoint: "plan-$key", steps: n, summary: "Split the video at $n beats of ${req.clip_id}.",
+            after_revision: stored_revision(root, next)?, snapshot: if is_document(root) { "versions/plans/$key.json" } else { path },
+        }
+        // The window can save while the decoder runs. Never replace those edits.
+        if beat_file(p.audio_clips[ix]) != scan.file || load_project(root, p.id)? != p { fail stale_beats() }
+        save_edit_group(root, p, move next, move receipt)?
+    }
+    let (beats_ms, _) = effective_beats(scan.analysis, choice.tempo_mult)
+    std.json.encode(BeatResult {
+        project_id: video_id(root, p.id), clip_id: req.clip_id.clone(), fps: tl.fps, bpm: scan.analysis.bpm_tenths.to_f64() / 10.0,
+        source: if scan.from_score { "score" } else { "audio" }, start_ms: scan.start_ms, duration_ms: scan.analysis.duration_ms,
+        beats_ms: beats_ms.map(|ms| scan.start_ms + ms), beat_frames: plan.beat_frames,
+        choices: choice, cuts: plan.cuts, preview_id, applied: apply, undo_key: key, note: beat_limit(n),
+    })
+}
+
+priv fn beats_cli(root: str, args: [str]) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    if args.len() < 3 || args[1].trim().is_empty() || args[2].trim().is_empty() || args[1].starts_with("--") || args[2].starts_with("--") {
+        fail crimson_err("usage", "Use crimson beats PROJECT AUDIO [--every 4] [--first 1] [--offset-frames 0] [--skip 5,9] [--apply PREVIEW_ID].")
+    }
+    let request = BeatRequest { project_id: args[1].clone(), clip_id: args[2].clone() }
+    let seen = Set.new<str>()
+    let i = 3u64
+    while i < args.len() {
+        let flag = args[i]
+        if !seen.insert(flag.clone()) || i + 1 == args.len() || args[i + 1].starts_with("--") || args[i + 1].trim().is_empty() {
+            fail crimson_err("usage", "Give $flag one value.")
+        }
+        let value = args[i + 1]
+        let bad = crimson_err("usage", "Use whole beat numbers and a signed frame offset.")
+        match flag {
+            "--every" => { let .Some(n) = parse_u64_opt(value) else { fail bad }; request.every = n },
+            "--first" => { let .Some(n) = parse_u64_opt(value) else { fail bad }; request.first = n },
+            "--offset-frames" => { let .Some(n) = signed_i64(value) else { fail bad }; request.offset_frames = n },
+            "--tempo" => { request.tempo_mult = value.clone() },
+            "--skip" => {
+                for part in value.split(",") {
+                    let .Some(n) = parse_u64_opt(part.trim()) else { fail bad }
+                    request.skip.push(n)
+                }
+            },
+            "--apply" => { request.action = "apply"; request.preview_id = value.clone() },
+            _ => fail crimson_err("usage", "Unknown option '$flag'. See crimson beats --help."),
+        }
+        i += 2
+    }
+    beat_command(root, request)?
+}
+
+priv const BEAT_SCHEMA: str = r#"{"name":"crimson_beats","description":"Find beats offline in one audio clip and preview frame-accurate splits on the main video track. Returns beat times on the timeline and proposed cuts. By default use beat 1 and every fourth beat after it. first is 1 through every, skip lists one-based beat numbers, offset_frames shifts cuts by up to one second. Only apply with the same options and preview_id after reviewing. Keeps audio and picture timing. Undo via crimson_edit_plan action undo with the returned undo_key.","inputSchema":{"type":"object","additionalProperties":false,"required":["project_id","clip_id"],"properties":{
+    "project_id":{"type":"string"},"clip_id":{"type":"string"},"action":{"type":"string","enum":["preview","apply"]},
+    "every":{"type":"integer","enum":[1,2,4,8]},"first":{"type":"integer","minimum":1,"maximum":8},
+    "offset_frames":{"type":"integer","minimum":-240,"maximum":240},"tempo_mult":{"type":"string","enum":["","1x","0.5x","2x"]},"skip":{"type":"array","uniqueItems":true,"items":{"type":"integer","minimum":1}},
+    "preview_id":{"type":"string"}
+}}}"#

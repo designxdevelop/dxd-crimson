@@ -1,0 +1,73 @@
+namespace dxd_crimson
+
+priv fn synth_box_frame(w: u64, h: u64, bx: u64, by: u64, size: u64) -> Vec<u8> {
+    let out = Vec.filled<u8>(w * h * 3, 20u8)
+    for y in by..std.num.min(h, by + size) {
+        for x in bx..std.num.min(w, bx + size) {
+            let i = (y * w + x) * 3
+            out[i] = 240u8
+            out[i + 1] = 220u8
+            out[i + 2] = 200u8
+        }
+    }
+    out
+}
+
+test "smart reframe tracks moving subject, detects scene cut, and clamps edges" {
+    let (w, h) = (64u64, 36u64)
+    let raw: Vec<u8> = []
+    // Subject moves left -> right across frames 0..4, then cuts sharply back to left.
+    let xs: [u64; 6] = [8, 20, 32, 44, 6, 8]
+    for i in 0..xs.len() {
+        let f = synth_box_frame(w, h, xs[i], 10, 12)
+        if i == 4 {
+            // Bright background flash ensures internal scene cut triggers cleanly.
+            for j in 0..f.len() { if f[j] == 20u8 { f[j] = 100u8 } }
+        }
+        raw.append_copy(f)
+    }
+    let frames = analyze_reframe_frames(raw, w, h, 5)
+    assert frames.len() == 6
+    assert frames[0].cx < 0.35 && frames[3].cx > 0.65
+    assert frames[4].is_cut
+
+    let smoothed = smooth_reframe_frames(frames, 0.7)
+    // Cut resets smoother instead of drifting slowly from right to left.
+    assert smoothed[4].cx < 0.45
+
+    let kfs = thin_reframe_keyframes(smoothed, 16.0 / 9.0, 9.0 / 16.0, 0.5)
+    assert kfs.len() >= 2
+    let (_, _, fill_scale) = reframe_crop_window(16.0 / 9.0, 9.0 / 16.0)
+    let half_w = fill_scale * 0.5
+    for k in kfs { assert k.x - half_w <= 0.1 && k.x + half_w >= 99.9 && std.f64.abs(k.y - 50.0) < 0.1 }
+
+    let s = Shot { id: "s1", name: "Wide", kind: "media", video_path: "w.mp4", duration_ms: 2000 }
+    apply_reframe_result(mut s, ReframeResult { shot_id: "s1", aspect: "9:16", source_w: 1920, source_h: 1080, scale_pct: 316.0, cuts_detected: 1, frames_analyzed: 6, keyframes: kfs })
+    assert has_reframe(s)
+    clear_reframe(mut s, "9:16")
+    assert !has_reframe(s)
+}
+
+test "still PNG smart reframe tracks off-center subject in pure Blood without FFmpeg" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("crimson-reframe-png-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let w = 320u64; let h = 180u64
+        let rgba = Vec.with_capacity<u8>(w * h * 4u64)
+        for y in 0..h {
+            for x in 0..w {
+                let fg = x >= 240u64 && x < 280u64 && y >= 50u64 && y < 110u64
+                rgba.push(if fg { 240u8 } else { 20u8 })
+                rgba.push(if fg { 220u8 } else { 20u8 })
+                rgba.push(if fg { 200u8 } else { 20u8 })
+                rgba.push(255u8)
+            }
+        }
+        let img_path = tmp.join("wide.png")?
+        std.sys.Fs.write(img_path.clone(), image.png_encode(image.Image { w: w.to_u32(), h: h.to_u32(), pixels: rgba })?)?
+        let s = Shot { id: "st", name: "Wide Still", kind: "gemini_image", image_path: img_path }
+        let res = reframe_shot(s, "9:16", 0.5)?
+        assert res.source_w == 320u64 && res.source_h == 180u64 && res.frames_analyzed == 1u64
+        assert !res.keyframes.is_empty() && res.keyframes[0].x < 45.0
+    }
+}

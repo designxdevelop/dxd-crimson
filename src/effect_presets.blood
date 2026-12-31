@@ -1,0 +1,235 @@
+namespace dxd_crimson
+
+// Reusable, copy-on-apply visual effect presets stored in `.effect-presets.json`.
+// Applying a preset copies its `effects` (and optional `mask`) snapshot into `Shot.motion`
+// without overwriting pan/scale/speed ramp keyframes, so editing or deleting the preset
+// never retroactively alters shots it was already applied to.
+@derive(std.Json, std.Eq)
+pub struct EffectPreset {
+    pub id: str,
+    pub name: str,
+    pub category: str = "look",
+    pub description: str = "",
+    pub motion_patch: std.json.Value = .Null,
+    pub built_in: bool = false,
+}
+
+@derive(std.Json)
+priv struct EffectPresetLibrary {
+    pub version: u64 = 1,
+    pub presets: Vec<EffectPreset> = [],
+}
+
+priv fn make_effect_preset(id: str, name: str, category: str, desc: str, patch_json: str) -> EffectPreset {
+    EffectPreset {
+        id: id.clone(),
+        name: name.clone(),
+        category: category.clone(),
+        description: desc.clone(),
+        motion_patch: std.json.Value.parse(patch_json) ?? .Null,
+        built_in: true,
+    }
+}
+
+pub fn builtin_effect_presets() -> Vec<EffectPreset> {
+    [
+        make_effect_preset("film-punch", "Film Punch", "grade", "Crisp contrast with subtle warmth and light film grain.",
+            r#"{"contrast":118,"saturation":108,"temperature":8,"grain":14,"vignette":18}"#),
+        make_effect_preset("warm-glow", "Warm Glow", "stylize", "Golden warmth with soft highlight bloom.",
+            r#"{"temperature":22,"exposure":0.15,"glow":28,"saturation":110,"highlights":-12}"#),
+        make_effect_preset("dream-bloom", "Dream Bloom", "stylize", "Airy diffusion, lifted shadows and gentle glow.",
+            r#"{"blur":6,"glow":42,"contrast":92,"shadows":18,"saturation":96}"#),
+        make_effect_preset("vignette-drama", "Vignette Drama", "focus", "Deep edge falloff and sculpted contrast.",
+            r#"{"vignette":48,"contrast":122,"shadows":-14,"saturation":94}"#),
+        make_effect_preset("crisp-pop", "Crisp Pop", "grade", "Clean commercial saturation and punchy midtones.",
+            r#"{"contrast":114,"saturation":124,"brightness":4,"highlights":8}"#),
+        make_effect_preset("noir-hc", "Noir High-Contrast", "monochrome", "Rich monochrome look with crushed blacks and grain.",
+            r#"{"saturation":0,"contrast":145,"shadows":-24,"highlights":16,"grain":22,"vignette":32}"#),
+        make_effect_preset("analog-grain", "Analog Grain", "texture", "Soft 16mm-style fade with tactile grain.",
+            r#"{"grain":36,"contrast":96,"saturation":88,"shadows":16,"highlights":-10}"#),
+        make_effect_preset("soft-matte", "Soft Matte", "grade", "Editorial lifted-black matte finish.",
+            r#"{"contrast":88,"shadows":24,"highlights":-14,"saturation":90,"temperature":-4}"#),
+    ]
+}
+
+pub fn effect_presets_path(root: str) -> str {
+    let base = if is_document(root) { std.path.parent(root) ?? root.clone() } else { root.clone() }
+    std.path.join(base, ".effect-presets.json")
+}
+
+priv fn load_stored_effect_presets(root: str) -> Vec<EffectPreset> needs { std.sys.Fs } fails { CrimsonError } {
+    let path = effect_presets_path(root)
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return [],
+        std.Malformed { .. } => fail crimson_err("bad_effects", "The effect presets library is not valid UTF-8."),
+    }
+    if raw.trim().is_empty() { return [] }
+    let .Ok(v) = (try std.json.Value.parse(raw)) else { fail crimson_err("bad_effects", "The effect presets library is not valid JSON.") }
+    try {
+        if v is .List { items: _ } { std.json.decode<Vec<EffectPreset>>(v.encode())? }
+        else if v.get_view("presets") is .Some(rows) { std.json.decode<Vec<EffectPreset>>(rows.encode())? }
+        else { std.json.decode<Vec<EffectPreset>>("[${v.encode()}]")? }
+    } catch {
+        std.json.Bad { .. } => fail crimson_err("bad_effects", "The effect presets library contains an invalid preset."),
+    }
+}
+
+priv fn save_stored_effect_presets(root: str, presets: Vec<EffectPreset>) needs { std.sys.Fs } fails { CrimsonError } {
+    let path = effect_presets_path(root)
+    let base = if is_document(root) { std.path.parent(root) ?? root.clone() } else { root.clone() }
+    try { std.sys.Fs.make_dir_all(base)? } catch { e => fail crimson_err("fs_error", "Could not create effect preset directory: $e") }
+    let raw = std.json.encode(EffectPresetLibrary { version: 1, presets: presets.clone() })
+    let pretty = te_pretty(raw)
+    try { std.sys.Fs.write_atomic(path, std.bytes.of_str(pretty))? } catch { e => fail crimson_err("fs_error", "Could not save effect presets: $e") }
+}
+
+pub fn list_effect_presets(root: str) -> Vec<EffectPreset> needs { std.sys.Fs } fails { CrimsonError } {
+    let stored = load_stored_effect_presets(root)?
+    let out: Vec<EffectPreset> = []
+    for b in builtin_effect_presets() {
+        let override_p: Option<EffectPreset> = .None
+        for s in stored { if s.id == b.id { override_p = .Some(s.clone()) } }
+        if override_p is .Some(s) { out.push(s) } else { out.push(b.clone()) }
+    }
+    for s in stored {
+        if !builtin_effect_presets().any(|b| b.id == s.id) { out.push(s.clone()) }
+    }
+    out
+}
+
+pub fn find_effect_preset(root: str, key: str) -> Option<EffectPreset> needs { std.sys.Fs } fails { CrimsonError } {
+    let k = key.trim()
+    if k.is_empty() { return .None }
+    let all = list_effect_presets(root)?
+    for p in all { if p.id == k { return .Some(p.clone()) } }
+    let low = std.text.lower(k)
+    for p in all { if std.text.lower(p.name.clone()) == low { return .Some(p.clone()) } }
+    .None
+}
+
+/// Keys belonging to visual effects/color finishing (kept separate from spatial framing & speed ramps).
+priv const EFFECT_KEYS: [str; 18] = [
+    "exposure", "brightness", "contrast", "saturation", "blur", "glow", "vignette", "grain",
+    "temperature", "tint", "shadows", "highlights", "lift", "gamma", "gain", "lutPath", "lutIntensity", "mask",
+]
+
+pub fn extract_effect_patch(motion: std.json.Value) -> std.json.Value {
+    let out = std.json.Value.parse("{}") ?? .Null
+    if motion is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if EFFECT_KEYS.any(|k| k == keys[i]) {
+                set_json(mut out, keys[i].clone(), values[i].clone())
+            }
+        }
+    }
+    out
+}
+
+pub fn save_effect_preset_from_shot(root: str, shot: Shot, name: str, category: str, desc: str) -> EffectPreset needs { std.sys.Fs } fails { CrimsonError } {
+    let clean_name = name.trim().clone()
+    if clean_name.is_empty() { fail crimson_err("bad_effects", "Give the effect preset a name.") }
+    let patch = extract_effect_patch(shot.motion)
+    if patch.len() == 0 { fail crimson_err("bad_effects", "This shot has no visual effects or color grade to save.") }
+    let stored = load_stored_effect_presets(root)?
+    let stem = slugify(clean_name)
+    let id = if stem.is_empty() { "effect" } else { stem }
+    let existing = list_effect_presets(root)?
+    if existing.any(|p| p.id == id) {
+        let n = 2u64
+        while existing.any(|p| p.id == "$id-$n") { n += 1 }
+        id = "$id-$n"
+    }
+    let preset = EffectPreset {
+        id: id.clone(),
+        name: clean_name,
+        category: if category.trim().is_empty() { "custom" } else { category.trim().clone() },
+        description: desc.trim().clone(),
+        motion_patch: patch,
+        built_in: false,
+    }
+    stored.push(preset.clone())
+    save_stored_effect_presets(root, stored)?
+    preset
+}
+
+pub fn save_effect_preset(root: str, preset: EffectPreset) -> EffectPreset needs { std.sys.Fs } fails { CrimsonError } {
+    let clean_name = preset.name.trim().clone()
+    if clean_name.is_empty() { fail crimson_err("bad_effects", "Give the effect preset a name.") }
+    let id = if preset.id.trim().is_empty() { slugify(clean_name) } else { slugify(preset.id.trim()) }
+    if id.is_empty() { fail crimson_err("bad_effects", "Give the effect preset a safe id.") }
+    let stored = load_stored_effect_presets(root)?
+    let clean = EffectPreset { id: id.clone(), name: clean_name, built_in: false, ..preset.clone() }
+    let replaced = false
+    for i in 0..stored.len() {
+        if stored[i].id == id { stored[i] = clean.clone(); replaced = true }
+    }
+    if !replaced { stored.push(clean.clone()) }
+    save_stored_effect_presets(root, stored)?
+    clean
+}
+
+/// Applies an immutable snapshot of `preset.motion_patch` onto `shot.motion` while preserving
+/// framing keyframes, speed ramps, and aspect overrides.
+pub fn apply_effect_preset(mut shot: Shot, preset: EffectPreset) {
+    let obj = if shot.motion is .Object { .. } { shot.motion.clone() } else { std.json.Value.parse("{}") ?? .Null }
+    if preset.motion_patch is .Object { keys, values } {
+        for i in 0..keys.len() {
+            set_json(mut obj, keys[i].clone(), values[i].clone())
+        }
+    }
+    set_json(mut obj, "effectPreset", .Str { value: preset.name.clone() })
+    shot.motion = move obj
+}
+
+pub fn clear_shot_effects(mut shot: Shot) {
+    if !(shot.motion is .Object { .. }) { return }
+    let obj = shot.motion.clone()
+    for key in EFFECT_KEYS {
+        if key != "mask" { remove_json_key(mut obj, key) }
+    }
+    remove_json_key(mut obj, "effectPreset")
+    shot.motion = if obj.len() == 0 { .Null } else { move obj }
+}
+
+pub fn delete_effect_preset(root: str, key: str) -> bool needs { std.sys.Fs } fails { CrimsonError } {
+    let k = key.trim()
+    let stored = load_stored_effect_presets(root)?
+    let found: Option<u64> = .None
+    let low = std.text.lower(k)
+    for i in 0..stored.len() {
+        if stored[i].id == k || std.text.lower(stored[i].name.clone()) == low { found = .Some(i) }
+    }
+    if found is .Some(ix) {
+        let _ = stored.try_remove(ix)
+        save_stored_effect_presets(root, stored)?
+        return true
+    }
+    if builtin_effect_presets().any(|b| b.id == k) {
+        fail crimson_err("builtin_effect", "Built-in effect preset '$k' cannot be deleted.")
+    }
+    false
+}
+
+pub fn export_effect_presets(root: str, file: str) -> str needs { std.sys.Fs } fails { CrimsonError } {
+    let all = list_effect_presets(root)?
+    let raw = te_pretty(std.json.encode(EffectPresetLibrary { version: 1, presets: all }))
+    let parent = std.path.parent(file) ?? ""
+    if !parent.is_empty() { try { std.sys.Fs.make_dir_all(parent)? } catch { e => fail crimson_err("fs_error", "Could not create export folder: $e") } }
+    try { std.sys.Fs.write_atomic(file.clone(), std.bytes.of_str(raw))? } catch { e => fail crimson_err("fs_error", "Could not write $file: $e") }
+    file.clone()
+}
+
+pub fn import_effect_presets(root: str, file: str) -> Vec<EffectPreset> needs { std.sys.Fs } fails { CrimsonError } {
+    let raw = try { std.sys.Fs.read_text(file)? } catch { _ => fail crimson_err("not_found", "Could not read '$file'.") }
+    let .Ok(v) = (try std.json.Value.parse(raw)) else { fail crimson_err("bad_effects", "File is not valid JSON.") }
+    let incoming: Vec<EffectPreset> = try {
+        if v is .List { items: _ } { std.json.decode<Vec<EffectPreset>>(v.encode())? }
+        else if v.get_view("presets") is .Some(rows) { std.json.decode<Vec<EffectPreset>>(rows.encode())? }
+        else { std.json.decode<Vec<EffectPreset>>("[${v.encode()}]")? }
+    } catch { _ => fail crimson_err("bad_effects", "File contains invalid effect presets.") }
+    let saved: Vec<EffectPreset> = []
+    for item in incoming {
+        saved.push(save_effect_preset(root, item)?)
+    }
+    saved
+}

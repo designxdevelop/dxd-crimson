@@ -1,0 +1,152 @@
+namespace dxd_crimson
+
+priv fn beat_test_input(mut s: Studio, move msg: StudioMsg, move cmds: ui.Cmds<StudioMsg>) -> ui.Cmds<StudioMsg> needs { std.sys.Fs } {
+    if msg is .Beats(action) { assert (try beat_action(mut s, action)).is_ok() }
+    cmds
+}
+
+priv fn beat_click(mut scene: ui.Scene<StudioMsg>, mut s: Studio, id: ui.Id) needs { std.sys.Fs } {
+    let .Some(box) = scene.rect_of(id) else { assert false; return }
+    let (x, y) = (box.x + box.w * 0.5, box.y + box.h * 0.5)
+    assert x >= 0.0 && x < s.w && y >= TOP_H && y < s.h - timeline_h(s)
+    scene.input_with(mut s, ui.Input.Down { x, y }, draw_studio, beat_test_input)
+    scene.input_with(mut s, ui.Input.Up { x, y }, draw_studio, beat_test_input)
+    let _ = scene.step_outline_with(s, mut ui.FakeShell {}, ui.OutlineText {}, draw_studio)
+}
+
+priv fn beat_job(s: Studio) -> Job {
+    Job { kind: "beats", project: s.p.id.clone(), target: "beats:song", label: "Finding beats", frames: 0 }
+}
+
+priv fn beat_test_editor(file: str) -> Studio needs { std.sys.Fs, std.sys.Clock } {
+    let p = beat_fixture(file)
+    let s = new_studio("/nowhere", "/nowhere", move p)
+    select(mut s, "song")
+    let event = JobEvent { done: true, beats: .Some(beat_example(s.p, beat_file(s.p.audio_clips[0]))) }
+    let j = beat_job(s)
+    on_event(mut s, j, event)
+    s
+}
+
+test "beat inspector clicks preview, seek, skip, restore and commit one reversible edit at all window sizes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("crimson-beat-panel-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let file = tmp.join("source")?
+        std.sys.Fs.write(file, [1u8])?
+        for (w, h) in [(1440.0f32, 900.0f32), (1280.0f32, 720.0f32), (720.0f32, 760.0f32), (480.0f32, 520.0f32)] {
+            let s = beat_test_editor(file)
+            s.w = w
+            s.h = h
+            s.aside = s.small()
+            let original = s.p.clone()
+            let revision = s.rev
+            let panel = clip_id().child("beats")
+            let scene = ui.Scene.open<StudioMsg>(2048u64, w, h)
+            scene.prefer(.Instant)
+            let _ = scene.step_outline_with(s, mut ui.FakeShell {}, ui.OutlineText {}, draw_studio)
+            assert s.beats is .Some(d) && !d.snap && d.plan.cuts.len() == 4
+            beat_click(mut scene, mut s, panel.child("stride").child("every").child("n2"))
+            assert s.beats is .Some(d) && d.choice.every == 2 && d.plan.cuts.len() == 8
+            let compact = stage(s).1 < 340.0
+            let settings = if compact { panel.child("timing") } else { panel }
+            beat_click(mut scene, mut s, settings.child("first").child("more").child("press"))
+            beat_click(mut scene, mut s, settings.child("offset").child("less").child("press"))
+            assert s.beats is .Some(d) && d.choice.first == 2 && d.choice.offset_frames == -1 && d.plan.cuts[0].frame == 25
+            let review = panel.child("review")
+            beat_click(mut scene, mut s, review.child("seek"))
+            assert s.head == 25
+            beat_click(mut scene, mut s, review.child("next").child("press"))
+            assert s.head == 49
+            beat_click(mut scene, mut s, review.child("skip"))
+            assert s.beats is .Some(d) && d.choice.skip == [4] && d.plan.cuts.len() == 7
+            beat_click(mut scene, mut s, review.child("skip"))
+            assert s.beats is .Some(d) && d.choice.skip.is_empty() && d.plan.cuts.len() == 8
+            beat_click(mut scene, mut s, review.child("prev").child("press"))
+            assert s.head == 25
+            beat_click(mut scene, mut s, panel.child("snap").child("toggle"))
+            assert s.beats is .Some(d) && d.snap
+            assert s.p == original && s.hist.undo.is_empty() && s.save_at == 0 && s.rev == revision
+            let apply = if compact { panel.child("snap").child("apply") } else { panel.child("apply") }
+            beat_click(mut scene, mut s, apply)
+            assert s.beats.is_none() && s.hist.undo.len() == 1 && s.p.shots.len() == 9 && s.save_at != 0
+            assert s.head == 25 && s.sel == "song" && s.p.audio_clips == original.audio_clips
+            let after = s.p.clone()
+            assert scene.rect_of(clip_id().child("detect_beats")).is_some()
+            act(mut s, .Undo)
+            assert s.p == original && s.hist.undo.is_empty() && s.sel == "song"
+            act(mut s, .Redo)
+            assert s.p == after && s.sel == "song"
+        }
+    }
+}
+
+test "beat snapping is opt in, respects Snap, and never attracts a drag of its own sound" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("crimson-beat-snap-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let file = tmp.join("source")?
+        std.sys.Fs.write(file, [2u8])?
+        let s = beat_test_editor(file)
+        let p = s.p.clone()
+        pull(mut s, 13, 0.0, 15, 10.0)
+        assert s.head == 15
+        beat_action(mut s, .Snap)?
+        beat_action(mut s, .Offset(-2))?
+        press(mut s, s.x_of(13), 10.0, ui.Mods {})
+        assert s.head == 14
+        drag(mut s, s.x_of(27), 10.0)
+        assert s.head == 26
+        drop_drag(mut s, true)
+        let g = Gesture { grip: .Body, x0: 0.0, x: 0.0, base: p.clone(), base_tl: s.tl.clone() }
+        assert drag_points(s, g, ["shot-02"], true).contains(14)
+        assert !drag_points(s, g, ["song"], true).contains(14)
+        act(mut s, .Snap)
+        assert !s.snapping && !drag_points(s, g, ["shot-02"], true).contains(14)
+        pull(mut s, 13, 0.0, 15, 10.0)
+        assert s.head == 15
+        select(mut s, "left")
+        beat_action(mut s, .Apply)?
+        assert s.beats.is_some() && s.sel == "left"
+        beat_action(mut s, .Show)?
+        assert s.sel == "song" && s.panel is .Clip
+        beat_action(mut s, .Clear)?
+        assert s.beats.is_none() && s.p == p && s.hist.undo.is_empty() && s.save_at == 0
+    }
+}
+
+test "beat jobs discard stale or failed results and never write preview data into a sound" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("crimson-beat-stale-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let file = tmp.join("source")?
+        std.sys.Fs.write(file, [3u8])?
+        let s = beat_test_editor(file)
+        let before = s.p.clone()
+        let .Some(d) = std.mem.take(mut s.beats) else { assert false; return }
+        let j = beat_job(s)
+        let e = JobEvent { done: true, beats: .Some(d.scan.clone()) }
+        on_event(mut s, Job { project: "other", ..j.clone() }, e)
+        assert s.beats.is_none()
+        on_event(mut s, j, JobEvent { done: true, error: "No steady beat found." })
+        assert s.note is .Some(n) && n.bad && s.beats.is_none() && s.p == before
+        s.p.audio_clips[0].start_ms += 1
+        on_event(mut s, j, e)
+        assert s.beats.is_none()
+        s.p = before.clone()
+        on_event(mut s, j, e)
+        assert s.beats.is_some()
+        std.sys.Fs.write(file, [3u8, 4u8])?
+        assert (try beat_action(mut s, .Apply)).is_err()
+        assert s.beats.is_none() && s.hist.undo.is_empty() && s.p == before && s.save_at == 0
+        on_event(mut s, j, e)
+        assert s.beats.is_none()
+        let t = beat_test_editor(file)
+        t.p.shots[0].duration_ms = 1800
+        touched(mut t)
+        assert t.beats is .Some(shorter) && shorter.plan.cuts.len() == 1
+        t.p.audio_clips[0].trim_in_ms += 1
+        touched(mut t)
+        assert t.beats.is_none()
+    }
+}

@@ -155,6 +155,27 @@ Sound clips can carry a structured `anchor` (`shot_start`, `shot_end`, `cut`, or
 
 The 1.5 proposal for a full AI-native storytelling, video, motion-graphics and editing studio is in [docs/1.5.md](1.5.md).
 
+### Beat cuts
+
+In the 2.4 development build, call `crimson_beats` to preview splits on the main video track. The source audio stays fixed. Use a local clip ID or choose `open` and `selected` explicitly.
+
+```json
+{"project_id":"film","clip_id":"audio-01","action":"preview","every":4,"first":2,"offset_frames":-1,"skip":[6,14]}
+```
+
+Review the proposed `cuts` against the absolute `beats_ms` and `beat_frames`. The [CLI reference](command-line.md#preview-and-apply-beat-cuts) covers counting, offsets, `tempo_mult` (`0.5x`, `1x`, `2x`) and defaults. To apply, repeat the options with `"action":"apply"` and add the returned `preview_id`. A changed preview requires a fresh review. To undo, call `crimson_edit_plan` with the same `project_id`, `"action":"undo"` and `key` set to the returned `undo_key`.
+
+### Creative editing and finishing (2.4 & 2.5)
+
+- `crimson_speed` — multi-point speed ramps, presets, reverse, duration fit and reset.
+- `crimson_effects` — reusable copy-on-apply visual effect presets (`list`, `apply`, `save`, `clear`, `delete`, `export`, `import`).
+- `crimson_reframe` — offline saliency smart reframing for `9:16`, `1:1`, `4:5` and `16:9` with internal scene-cut snapping.
+- `crimson_arrange` — song sections (`list`, `add`, `remove`, `move`) and linked loops (`repeat`, `link`, `detach`, `sync`).
+- `crimson_track` — offline 2D object tracking emitting `null` rig layers, plus `attach` and `callout`.
+- `crimson_mask` — polygon, linear, chroma key (with despill), luma and `alpha_file` masks, `remove-bg`, and `behind-subject`.
+- `crimson_color` — primary color grading, starter and imported `.cube` 3D LUTs, and automatic shot matching (`match`).
+- `crimson_mixer` — 5-bus audio mixer, FX chains, Voice→Music sidechain ducking, LUFS loudness measurement/target, and synchronized stem exports.
+- `crimson_graphics` also supports `action: "save-selection"` with `project_id`, `name`, `layer_ids` and `category` to save selected layers into `.graphics.json`.
 
 ## Story, plans, graphics and delivery
 

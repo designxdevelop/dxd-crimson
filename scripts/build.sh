@@ -38,6 +38,10 @@ if [[ "$(uname)" == Darwin ]]; then
       fi
     done
   done
+  if [[ ! -x bridges/matte/matte || bridges/matte/matte.swift -nt bridges/matte/matte ]]; then
+    echo "==> Building bridges/matte/matte..."
+    swiftc -O -target arm64-apple-macos15.0 bridges/matte/matte.swift -o bridges/matte/matte
+  fi
 fi
 
 if [[ "$(uname)" == Darwin && ! bridges/speech/whisper-cli -nt scripts/build-speech.py ]]; then

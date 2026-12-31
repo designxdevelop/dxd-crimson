@@ -117,6 +117,7 @@ else
   # Sign main executable and bundle with hardened runtime + secure timestamp
   tools=(speech/listen speech/whisper-cli director/director local-sound/score ffmpeg/ffmpeg ffmpeg/ffprobe)
   if [[ -x bridges/bloodshot/crimson_studio ]]; then tools+=(bloodshot/crimson_studio); fi
+  if [[ -x bridges/matte/matte ]]; then tools+=(matte/matte); fi
   for tool in "${tools[@]}"; do
     codesign --force --options runtime --timestamp --sign "${IDENTITY}" "${APP}/Contents/Resources/bridges/${tool}"
   done

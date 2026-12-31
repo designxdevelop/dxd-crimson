@@ -1,0 +1,320 @@
+namespace dxd_crimson
+
+// Offline 2D object tracker using normalized cross-correlation (NCC) on
+// grayscale FFmpeg frames. Emits a standard `type: "null", role: "track"` layer
+// in `Project.layers` with 0..100 percent `x`/`y` keyframes matching `linkOf`
+// in `native/crimson_motion.m` and `linked` in `native/port/motion.c`.
+// Any text, callout, shape, image or template layer attaches via `"parent"`.
+@derive(std.Json, std.Eq, Copy)
+pub struct TrackRoi {
+    /// Center X/Y and box W/H in normalized [0, 1] top-down source coordinates.
+    pub x: f64 = 0.5,
+    pub y: f64 = 0.5,
+    pub w: f64 = 0.14,
+    pub h: f64 = 0.14,
+}
+
+@derive(std.Json, std.Eq)
+pub struct TrackPoint {
+    pub at_ms: u64,
+    /// Center in Motion percent coordinates (50, 50 = canvas center).
+    pub x_pct: f64,
+    pub y_pct: f64,
+    pub confidence: f64,
+}
+
+@derive(std.Json, std.Eq)
+pub struct TrackResult {
+    pub layer_id: str,
+    pub shot_id: str,
+    pub name: str,
+    pub frames_tracked: u64,
+    pub avg_confidence: f64,
+    pub points: Vec<TrackPoint> = [],
+}
+
+priv fn ncc_score(
+    img: [u8], iw: u64, ih: u64,
+    tmpl: [u8], tw: u64, th: u64,
+    x0: i64, y0: i64, t_mean: f64, t_norm: f64,
+) -> f64 {
+    if t_norm < 1e-4 { return 0.0 }
+    if x0 < 0 || y0 < 0 || (x0 + tw.to_i64()) > iw.to_i64() || (y0 + th.to_i64()) > ih.to_i64() { return -1.0 }
+    let n = (tw * th).to_f64()
+    let sum = 0.0
+    for ty in 0..th {
+        let row = ((y0.to_u64() + ty) * iw + x0.to_u64())
+        for tx in 0..tw {
+            sum += img[row + tx].to_f64()
+        }
+    }
+    let i_mean = sum / n
+    let dot = 0.0
+    let i_sq = 0.0
+    for ty in 0..th {
+        let row = ((y0.to_u64() + ty) * iw + x0.to_u64())
+        let trow = ty * tw
+        for tx in 0..tw {
+            let a = img[row + tx].to_f64() - i_mean
+            let b = tmpl[trow + tx].to_f64() - t_mean
+            dot += a * b
+            i_sq += a * a
+        }
+    }
+    let denom = std.f64.sqrt(i_sq) * t_norm
+    if denom < 1e-4 { return 0.0 }
+    dot / denom
+}
+
+/// Tracks `roi` through raw grayscale frames (`w x h`, 1 byte per pixel).
+/// Holds last good velocity when confidence drops below 0.45 (occlusion recovery).
+pub fn track_gray_frames(raw: [u8], w: u64, h: u64, sample_fps: u64, roi: TrackRoi, start_idx: u64) -> Vec<TrackPoint> {
+    let fbytes = w * h
+    if fbytes == 0 || raw.len() < fbytes || w < 16 || h < 16 { return [] }
+    let count = raw.len() / fbytes
+    let sidx = std.num.min(start_idx, count - 1)
+    let tw = std.num.clamp(std.f64.round(roi.w * w.to_f64()).to_u64(), 6u64, w / 2)
+    let th = std.num.clamp(std.f64.round(roi.h * h.to_f64()).to_u64(), 6u64, h / 2)
+    let cx = std.f64.clamp(roi.x, 0.05, 0.95) * w.to_f64()
+    let cy = std.f64.clamp(roi.y, 0.05, 0.95) * h.to_f64()
+    let tx0 = std.num.clamp(std.f64.round(cx - tw.to_f64() * 0.5).to_i64(), 0i64, (w - tw).to_i64())
+    let ty0 = std.num.clamp(std.f64.round(cy - th.to_f64() * 0.5).to_i64(), 0i64, (h - th).to_i64())
+
+    // Extract initial template.
+    let sbase = sidx * fbytes
+    let tmpl = Vec.with_capacity<u8>(tw * th)
+    let t_sum = 0.0
+    for ty in 0..th {
+        for tx in 0..tw {
+            let v = raw[sbase + (ty0.to_u64() + ty) * w + (tx0.to_u64() + tx)]
+            tmpl.push(v)
+            t_sum += v.to_f64()
+        }
+    }
+    let t_mean = t_sum / (tw * th).to_f64()
+    let t_sq = 0.0
+    for v in tmpl {
+        let d = v.to_f64() - t_mean
+        t_sq += d * d
+    }
+    let t_norm = std.f64.sqrt(t_sq)
+
+    let xs = Vec.filled<f64>(count, tx0.to_f64())
+    let ys = Vec.filled<f64>(count, ty0.to_f64())
+    let confs = Vec.filled<f64>(count, 1.0)
+
+    // Track forward from sidx, then backward if sidx > 0.
+    for dir in [1i64, -1i64] {
+        let cur_x = tx0.to_f64()
+        let cur_y = ty0.to_f64()
+        let vx = 0.0
+        let vy = 0.0
+        let idx = sidx.to_i64() + dir
+        while idx >= 0 && idx < count.to_i64() {
+            let frame = raw[idx.to_u64() * fbytes..(idx.to_u64() + 1) * fbytes]
+            let pred_x = std.f64.clamp(cur_x + vx, 0.0, (w - tw).to_f64())
+            let pred_y = std.f64.clamp(cur_y + vy, 0.0, (h - th).to_f64())
+            let search = std.num.max(12i64, std.num.max(tw.to_i64(), th.to_i64()))
+            // Coarse step (2px for large search windows, 1px when small to avoid aliasing thin edges), then fine refinement.
+            let step = if search <= 20i64 && tw * th <= 600u64 { 1i64 } else { 2i64 }
+            let best_s = -2.0
+            let best_x = pred_x.to_i64()
+            let best_y = pred_y.to_i64()
+            let sy = std.num.max(0i64, pred_y.to_i64() - search)
+            let sy_end = std.num.min((h - th).to_i64(), pred_y.to_i64() + search)
+            let sx_start = std.num.max(0i64, pred_x.to_i64() - search)
+            let sx_end = std.num.min((w - tw).to_i64(), pred_x.to_i64() + search)
+            let y = sy
+            while y <= sy_end {
+                let x = sx_start
+                while x <= sx_end {
+                    let sc = ncc_score(frame, w, h, tmpl, tw, th, x, y, t_mean, t_norm)
+                    if sc > best_s { best_s = sc; best_x = x; best_y = y }
+                    x += step
+                }
+                y += step
+            }
+            if step > 1i64 {
+                let rx0 = best_x
+                let ry0 = best_y
+                for dy in -2i64..3 {
+                    for dx in -2i64..3 {
+                        let sc = ncc_score(frame, w, h, tmpl, tw, th, rx0 + dx, ry0 + dy, t_mean, t_norm)
+                        if sc > best_s { best_s = sc; best_x = rx0 + dx; best_y = ry0 + dy }
+                    }
+                }
+            }
+            if best_s >= 0.45 {
+                let nx = best_x.to_f64()
+                let ny = best_y.to_f64()
+                vx = vx * 0.4 + (nx - cur_x) * 0.6
+                vy = vy * 0.4 + (ny - cur_y) * 0.6
+                cur_x = nx
+                cur_y = ny
+                confs[idx.to_u64()] = std.f64.clamp(best_s, 0.0, 1.0)
+            } else {
+                // Temporary occlusion: coast on damped velocity.
+                cur_x = pred_x
+                cur_y = pred_y
+                vx *= 0.7
+                vy *= 0.7
+                confs[idx.to_u64()] = std.num.max(0.0, best_s)
+            }
+            xs[idx.to_u64()] = cur_x
+            ys[idx.to_u64()] = cur_y
+            idx += dir
+        }
+    }
+
+    let pts: Vec<TrackPoint> = []
+    for i in 0..count {
+        let px_pct = ((xs[i] + tw.to_f64() * 0.5) / w.to_f64()) * 100.0
+        let py_pct = ((ys[i] + th.to_f64() * 0.5) / h.to_f64()) * 100.0
+        let at_ms = if sample_fps > 0 { i * 1000 / sample_fps } else { i * 67 }
+        pts.push(TrackPoint {
+            at_ms,
+            x_pct: std.f64.clamp(px_pct, 0.0, 100.0),
+            y_pct: std.f64.clamp(py_pct, 0.0, 100.0),
+            confidence: confs[i],
+        })
+    }
+    pts
+}
+
+pub fn track_shot(shot: Shot, roi: TrackRoi, at_ms: u64, name: str) -> TrackResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    let path = if !shot.video_path.is_empty() { shot.video_path.clone() } else { shot.image_path.clone() }
+    if path.is_empty() { fail crimson_err("missing_media", "Render or import media for '${shot.name}' before tracking.") }
+    let source = real_path(path)
+    if source.is_empty() { fail crimson_err("missing_media", "Cannot find media for '${shot.name}'.") }
+    let .Some(ffmpeg) = resolve_ffmpeg_bin() else { fail crimson_err("missing_ffmpeg", NO_FFMPEG) }
+    let info = probe_media(source) ?? fail crimson_err("missing_media", "Cannot probe media for '${shot.name}'.")
+    let aw = 240u64
+    let ah = std.num.max(90u64, (aw * (if info.h > 0 { info.h } else { 9 }) / (if info.w > 0 { info.w } else { 16 })) / 2 * 2)
+    let sample_fps = 15u64
+    let dur_ms = if shot.duration_ms > 0 { std.num.min(shot.duration_ms, 180_000u64) } else { 4000u64 }
+    let cmd = command_of(ffmpeg, [
+        "-v", "error", "-nostdin", "-protocol_whitelist", "file",
+        "-ss", secs(shot.trim_in_ms), "-i", source, "-t", secs(dur_ms),
+        "-vf", "fps=$sample_fps,scale=${aw}:${ah}:flags=bilinear,format=gray",
+        "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1",
+    ], "", 120)
+    let max_bytes = (dur_ms * sample_fps / 1000 + 4) * aw * ah
+    let .Ok(out) = try std.sys.run_bytes(cmd, max_bytes) else {
+        fail crimson_err("track_failed", "Could not decode frames for tracking.")
+    }
+    if exit_code_of(out.status) != 0 { fail crimson_err("track_failed", "FFmpeg failed while tracking '${shot.name}'.") }
+    let start_idx = at_ms * sample_fps / 1000
+    let pts = track_gray_frames(out.stdout, aw, ah, sample_fps, roi, start_idx)
+    if pts.is_empty() { fail crimson_err("track_failed", "No frames available to track.") }
+    let sum_c = 0.0
+    for pt in pts { sum_c += pt.confidence }
+    let avg = sum_c / pts.len().to_f64()
+    TrackResult {
+        layer_id: "",
+        shot_id: shot.id.clone(),
+        name: if name.trim().is_empty() { "Track ${shot.name}" } else { name.trim().clone() },
+        frames_tracked: pts.len(),
+        avg_confidence: std.f64.round(avg * 1000.0) / 1000.0,
+        points: pts,
+    }
+}
+
+priv fn next_track_layer_id(p: Project, shot_id: str) -> str {
+    let n = 1u64
+    loop {
+        let id = "track-$shot_id-$n"
+        if find_layer_index(p, id).is_none() { return id }
+        n += 1
+    }
+}
+
+/// Commits a `TrackResult` as a standard `type: "null", role: "track"` layer aligned
+/// with the shot on the timeline. Returns the created layer ID.
+pub fn add_track_layer(mut p: Project, res: TrackResult) -> str fails { CrimsonError } {
+    let tl = compute_timeline(p)
+    let .Some(six) = find_shot_index(p, res.shot_id) else { fail crimson_err("not_found", "Shot '${res.shot_id}' not found.") }
+    let start_ms = tl.shots[six].start_ms
+    let dur_ms = p.shots[six].duration_ms
+    let id = next_track_layer_id(p, res.shot_id)
+    let keys = "["
+    let first = true
+    for pt in res.points {
+        if !first { keys.push(",") }
+        first = false
+        keys.push(r#"{"property":"x","time":"#)
+        keys.push("${pt.at_ms},\"value\":${pt.x_pct},\"easing\":\"linear\"},")
+        keys.push(r#"{"property":"y","time":"#)
+        keys.push("${pt.at_ms},\"value\":${pt.y_pct},\"easing\":\"linear\"}")
+    }
+    keys.push("]")
+    let layer = std.json.Value.parse("{}") ?? .Null
+    set_json(mut layer, "id", .Str { value: id.clone() })
+    set_json(mut layer, "type", .Str { value: "null" })
+    set_json(mut layer, "role", .Str { value: "track" })
+    set_json(mut layer, "name", .Str { value: res.name.clone() })
+    set_json(mut layer, "trackShot", .Str { value: res.shot_id.clone() })
+    set_json_f64(mut layer, "confidence", res.avg_confidence)
+    set_json_ms(mut layer, "start_ms", start_ms)
+    set_json_ms(mut layer, "duration_ms", dur_ms)
+    set_json(mut layer, "keyframes", std.json.Value.parse(keys) ?? .Null)
+    p.layers.push(move layer)
+    id
+}
+
+pub fn attach_layer_to_track(mut p: Project, layer_id: str, track_id: str, dx_pct: f64, dy_pct: f64) fails { CrimsonError } {
+    let .Some(lix) = find_layer_index(p, layer_id) else { fail crimson_err("not_found", "Layer '$layer_id' not found.") }
+    if track_id.is_empty() {
+        let l = p.layers[lix].clone()
+        remove_json_key(mut l, "parent")
+        p.layers[lix] = move l
+        return
+    }
+    let .Some(tix) = find_layer_index(p, track_id) else { fail crimson_err("not_found", "Track layer '$track_id' not found.") }
+    let t_start = json_u64(p.layers[tix], "start_ms", 0)
+    let t_dur = json_u64(p.layers[tix], "duration_ms", 3000)
+    let l = p.layers[lix].clone()
+    set_json(mut l, "parent", .Str { value: track_id.clone() })
+    set_json_f64(mut l, "x", std.f64.clamp(50.0 + dx_pct, 0.0, 100.0))
+    set_json_f64(mut l, "y", std.f64.clamp(50.0 + dy_pct, 0.0, 100.0))
+    set_json_ms(mut l, "start_ms", t_start)
+    set_json_ms(mut l, "duration_ms", t_dur)
+    p.layers[lix] = move l
+}
+
+pub fn create_tracked_callout(mut p: Project, track_id: str, text: str) -> str fails { CrimsonError } {
+    let .Some(tix) = find_layer_index(p, track_id) else { fail crimson_err("not_found", "Track layer '$track_id' not found.") }
+    let id = next_layer_id(p)
+    let t_start = json_u64(p.layers[tix], "start_ms", 0)
+    let t_dur = json_u64(p.layers[tix], "duration_ms", 3000)
+    let layer = std.json.Value.parse("{}") ?? .Null
+    set_json(mut layer, "id", .Str { value: id.clone() })
+    set_json(mut layer, "type", .Str { value: "callout" })
+    set_json(mut layer, "name", .Str { value: "Callout: ${text.trim()}" })
+    set_json(mut layer, "text", .Str { value: text.trim().clone() })
+    set_json(mut layer, "parent", .Str { value: track_id.clone() })
+    set_json_f64(mut layer, "x", 50.0)
+    set_json_f64(mut layer, "y", 42.0)
+    set_json_f64(mut layer, "width", 28.0)
+    set_json_f64(mut layer, "height", 8.0)
+    set_json_f64(mut layer, "fontSize", 3.6)
+    set_json(mut layer, "color", .Str { value: p.brand.accent_color.clone() })
+    set_json(mut layer, "background", .Str { value: p.brand.primary_color.clone() })
+    set_json_ms(mut layer, "start_ms", t_start)
+    set_json_ms(mut layer, "duration_ms", t_dur)
+    p.layers.push(move layer)
+    id
+}
+
+pub fn shot_tracks(p: Project, shot_id: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for l in p.layers {
+        if json_text(l, "role") == "track" && (shot_id.is_empty() || json_text(l, "trackShot") == shot_id) {
+            out.push((json_text(l, "id"), json_text(l, "name")))
+        }
+    }
+    out
+}
+
+priv fn json_u64(v: std.json.Value, key: str, fallback: u64) -> u64 {
+    if v.get_view(key) is .Some(n) { n.as_u64() ?? fallback } else { fallback }
+}

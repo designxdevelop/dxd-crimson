@@ -1,0 +1,255 @@
+namespace dxd_crimson
+
+/// Times are relative to the first audible sample of the trimmed clip. A move
+/// on the timeline doesn't change the analysis or require another decode.
+@derive(std.Json, std.Eq)
+pub struct BeatAnalysis {
+    pub bpm_tenths: u64,
+    pub beats_ms: Vec<u64>,
+    pub duration_ms: u64,
+    /// Musical beat delta from the previous detected beat (0 resets bar phase
+    /// after a long breakdown). Empty in legacy/score scans means 1 per beat.
+    @std.Json(omit_empty: true)
+    pub beat_steps: Vec<u64> = [],
+}
+
+priv const BEAT_LIMIT_MS: u64 = 1_800_000
+priv const BEAT_HOP_MS: u64 = 5
+priv const BEAT_BYTES_PER_MS: u64 = 16 // mono, 8 kHz, signed 16-bit
+
+/// Decodes a WAV file straight to mono 8 kHz s16le bytes in pure Blood via
+/// `audio.decode_wav` + `audio.PolyphaseResampler` (zero FFmpeg subprocesses).
+/// Returns `.None` for non-WAV files, unreadable WAVs, or files > 128 MB.
+priv fn decode_wav_for_beats(source: str, file_len: u64, trim_in_ms: u64, duration_ms: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if file_len > 128_000_000u64 || !std.text.lower(source).ends_with(".wav") { return .None }
+    let .Ok(bytes) = (try std.sys.Fs.read(source)) else { return .None }
+    let .Ok(decoded) = (try audio.decode_wav(bytes.view_of())) else { return .None }
+    if decoded.sample_rate == 0u32 { return .None }
+    let in_frames = decoded.frames()
+    let out_total = if decoded.sample_rate == 8000u32 {
+        in_frames
+    } else {
+        audio.resampled_frames(in_frames, decoded.sample_rate, 8000u32)
+    }
+    let start_frame = trim_in_ms * 8u64
+    if start_frame >= out_total { return .Some([]) }
+    let avail_frames = out_total - start_frame
+    let limit_frames = if duration_ms == 0 { (BEAT_LIMIT_MS + 1) * 8u64 } else { duration_ms * 8u64 }
+    let take_frames = std.num.min(avail_frames, limit_frames)
+    let out = std.bytes.Bytes.with_capacity(take_frames * 2u64)
+    let src = decoded.samples.view_of()
+    if decoded.sample_rate == 8000u32 {
+        for i in start_frame..(start_frame + take_frames) {
+            let idx = i * 2u64
+            let mono = (src[idx] + src[idx + 1u64]) * 0.5f32
+            let s16 = std.f64.clamp(std.f64.round(mono.to_f64() * 32768.0), -32768.0, 32767.0).to_i64().to_u16()
+            out.push_u16_le(s16)
+        }
+    } else {
+        let rs = audio.PolyphaseResampler.new(decoded.sample_rate, 8000u32)
+        for i in start_frame..(start_frame + take_frames) {
+            let (l, r) = rs.sample_stereo(src, 0u64, in_frames, i)
+            let mono = (l + r) * 0.5f32
+            let s16 = std.f64.clamp(std.f64.round(mono.to_f64() * 32768.0), -32768.0, 32767.0).to_i64().to_u16()
+            out.push_u16_le(s16)
+        }
+    }
+    .Some(out.into_vec())
+}
+
+/// Decode just this cut. Older projects can leave duration at zero for "to
+/// the end of the file". Read one extra millisecond there to detect overflow.
+pub fn detect_beats(clip: AudioClip) -> BeatAnalysis needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    let too_long = crimson_err("beat_length", "Trim the sound to 30 minutes or less before finding beats.")
+    if clip.duration_ms > BEAT_LIMIT_MS { fail too_long }
+    let missing = crimson_err("missing_audio", "Choose a sound with a local audio file, or relink it in Media.")
+    let .Ok(file) = try std.sys.Fs.stat(clip.path) else { fail missing }
+    if file.kind != .File || file.len == 0 { fail missing }
+    let source = real_path(clip.path)
+    if source.is_empty() { fail missing }
+    if decode_wav_for_beats(source.clone(), file.len, clip.trim_in_ms, clip.duration_ms) is .Some(raw) {
+        if raw.len() > BEAT_LIMIT_MS * BEAT_BYTES_PER_MS { fail too_long }
+        return analyse_beats(raw)?
+    }
+    let .Some(ffmpeg) = resolve_ffmpeg_bin() else { fail crimson_err("missing_ffmpeg", NO_FFMPEG) }
+    let length = if clip.duration_ms == 0 { BEAT_LIMIT_MS + 1 } else { clip.duration_ms }
+    // Keep a delayed soundtrack aligned with its container, including after a
+    // seek. A raw pipe alone would start at the first packet and lose the gap.
+    let cmd = command_of(ffmpeg, [
+        "-v", "error", "-nostdin", "-xerror", "-protocol_whitelist", "file",
+        "-ss", secs(clip.trim_in_ms), "-i", source, "-t", secs(length), "-map", "0:a:0",
+        "-ac", "1", "-af", "aresample=8000:async=1:first_pts=0", "-c:a", "pcm_s16le", "-f", "s16le", "pipe:1",
+    ], "", 120)
+    let failed = crimson_err("beat_audio", "Could not read this sound. Choose a local file with a playable audio track.")
+    let .Ok(out) = try std.sys.run_bytes(cmd, (BEAT_LIMIT_MS + 1) * BEAT_BYTES_PER_MS) else { fail failed }
+    if out.timed_out { fail crimson_err("beat_timeout", "Reading this sound timed out. Try a shorter clip.") }
+    if out.truncated || out.stdout.len() > BEAT_LIMIT_MS * BEAT_BYTES_PER_MS { fail too_long }
+    if exit_code_of(out.status) != 0 { fail failed }
+    analyse_beats(out.stdout)?
+}
+
+@derive(Copy)
+priv struct BeatPulse { at: u64, strength: f64 }
+
+/// Compare the energy in the 25 ms on either side of each 5 ms hop. Measure
+/// bass and brighter attacks separately so a drum can stand out over a pad.
+priv fn beat_attacks(raw: [u8]) -> Vec<BeatPulse> {
+    let hop = BEAT_BYTES_PER_MS * BEAT_HOP_MS
+    let count = (raw.len() + hop - 1) / hop
+    let bass = Vec.with_capacity<f64>(count + 1)
+    let treble = Vec.with_capacity<f64>(count + 1)
+    bass.push(0.0)
+    treble.push(0.0)
+    let low = 0.0f64
+    for i in 0..count {
+        let (b, t) = (bass[i], treble[i])
+        for j in i * hop / 2..std.num.min(raw.len(), (i + 1) * hop) / 2 {
+            let x = std.bytes.load_u16_le(raw, j * 2).to_i16().to_f64()
+            low += 0.11 * (x - low)
+            b += low * low
+            t += (x - low) * (x - low)
+        }
+        bass.push(b)
+        treble.push(t)
+    }
+    // For this low-pass, a residual below 1.6% of the bass power indicates
+    // subsonic rumble. Its slow zero crossings can mimic repeated attacks.
+    if treble[count] <= 0.016 * bass[count] { return [] }
+    let rises = Vec.with_capacity<f64>(count)
+    let peak = 0.0f64
+    for i in 0..count {
+        let a = i - std.num.min(i, 5u64)
+        let b = std.num.min(count, i + 5)
+        let prev_scale = if i > a { ((b - i).to_f64() / (i - a).to_f64()) } else { 0.0 }
+        let bass_rise = std.f64.sqrt(bass[b] - bass[i]) - 1.3 * std.f64.sqrt((bass[i] - bass[a]) * prev_scale)
+        let high_rise = std.f64.sqrt(treble[b] - treble[i]) - 1.3 * std.f64.sqrt((treble[i] - treble[a]) * prev_scale)
+        let rise = 1.8 * std.num.max(0.0, bass_rise) + std.num.max(0.0, high_rise)
+        // Avoid an artificial boundary spike at 0 ms for steady audio trimmed mid-phrase,
+        // while keeping genuine transient attacks that start right at 0 ms and decay.
+        if i == 0 && b >= 4 {
+            let e0 = (bass[1] - bass[0]) + (treble[1] - treble[0])
+            let e3 = (bass[4] - bass[3]) + (treble[4] - treble[3])
+            if e3 >= e0 * 0.75 { rise = 0.0 }
+        }
+        peak = std.num.max(peak, rise)
+        rises.push(rise)
+    }
+    // Collapse a flurry of peaks within 75 ms to a single attack. Prefer the
+    // later edge of an equal-height plateau for a very short click.
+    let pulses: Vec<BeatPulse> = []
+    let floor = std.num.max(150.0, peak * 0.05)
+    for i in 0..count {
+        if rises[i] < floor || (i > 0 && rises[i - 1] > rises[i]) || (i + 1 < count && rises[i + 1] >= rises[i]) { continue }
+        let pulse = BeatPulse { at: i, strength: rises[i] / peak }
+        if !pulses.is_empty() && i - pulses[pulses.len() - 1].at < 15 {
+            let last = pulses.len() - 1
+            if pulse.strength > pulses[last].strength { pulses[last] = pulse }
+        } else { pulses.push(pulse) }
+    }
+    pulses
+}
+
+/// Match attacks up to three beats apart at 60–200 BPM. Adjacent, strong
+/// pairs give the most support, reducing half-tempo mistakes on regular hits.
+priv fn beat_period(pulses: [BeatPulse]) -> u64 {
+    let shortest = 300 / BEAT_HOP_MS
+    let longest = 1000 / BEAT_HOP_MS
+    let slop = 20 / BEAT_HOP_MS
+    let votes = Vec.filled<f64>(longest + 1, 0.0)
+    for i in 0..pulses.len() {
+        for j in i + 1..pulses.len() {
+            let gap = pulses[j].at - pulses[i].at
+            if gap > 3 * longest + slop { break }
+            let weight = std.num.min(pulses[i].strength, pulses[j].strength) / std.f64.sqrt((j - i).to_f64())
+            for n in 1u64..4 {
+                let step = (gap + n / 2) / n
+                if step < shortest - slop || step > longest + slop { continue }
+                for k in std.num.max(shortest, step - slop)..std.num.min(longest + 1, step + slop + 1) {
+                    let error = std.f64.abs(k.to_f64() - step.to_f64())
+                    votes[k] += weight * ((slop + 1).to_f64() - error) / n.to_f64()
+                }
+            }
+        }
+    }
+    let best = shortest
+    for i in shortest + 1..longest + 1 { if votes[i] > votes[best] { best = i } }
+    best
+}
+
+/// Follow a single phase through subdivisions and small tempo variations.
+/// Missing hits may bridge a gap, but only measured attacks become markers.
+priv fn analyse_beats(raw: [u8]) -> BeatAnalysis fails { CrimsonError } {
+    let duration_ms = raw.len() / BEAT_BYTES_PER_MS
+    let unclear = crimson_err("no_beats", "No steady beat found. Choose a longer passage with at least four clear beats.")
+    if duration_ms < 900 { fail unclear }
+    let pulses = beat_attacks(raw[..duration_ms * BEAT_BYTES_PER_MS])
+    if pulses.len() < 4 { fail unclear }
+    let step = beat_period(pulses)
+    let tolerance = std.num.clamp(step / 12, 4u64, 10u64)
+    let scores: Vec<f64> = []
+    let previous: Vec<u64> = []
+    let best = 0u64
+    let total = 0.0f64
+    for i in 0..pulses.len() {
+        let pulse = pulses[i]
+        total += pulse.strength
+        let (score, parent) = (0.0f64, i)
+        // After a long break the pulse may return on a different phase.
+        // Restarting costs two full-strength attacks, so a stray transient
+        // won't displace the last steady passage.
+        if i > 0 && pulse.at - pulses[best].at > step * 3 && scores[best] > 2.0 {
+            score = scores[best] - 2.0
+            parent = best
+        }
+        let j = i
+        while j > 0 {
+            j -= 1
+            let gap = pulse.at - pulses[j].at
+            if gap > step * 12 + tolerance { break }
+            let n = (gap + step / 2) / step
+            if n == 0 { continue }
+            let error = std.f64.abs(gap.to_f64() - (n * step).to_f64()) / tolerance.to_f64()
+            if error > 1.0 { continue }
+            let linked = scores[j] - 0.5 * error * error - 0.2 * std.num.min(n - 1, 5u64).to_f64()
+            if linked > score { score = linked; parent = j }
+        }
+        scores.push(score + std.f64.sqrt(pulse.strength))
+        previous.push(parent)
+        if scores[i] > scores[best] { best = i }
+    }
+    let beats_ms: Vec<u64> = []
+    let beat_steps: Vec<u64> = []
+    let spans = 0u64
+    let consecutive = 0u64
+    let time = 0u64
+    let i = best
+    let matched = 0.0f64
+    let confidence = 0.0f64
+    loop {
+        beats_ms.push(pulses[i].at * BEAT_HOP_MS)
+        matched += pulses[i].strength
+        if i == previous[i] { beat_steps.push(0); break }
+        let gap = pulses[i].at - pulses[previous[i]].at
+        let n = (gap + step / 2) / step
+        if n == 1 { consecutive += 1 }
+        // Use measured intervals, excluding the pauses between sections.
+        if gap <= step * 3 {
+            spans += n
+            time += gap * BEAT_HOP_MS
+            beat_steps.push(std.num.max(1u64, n))
+            let fit = 1.0 - std.f64.abs(gap.to_f64() - (n * step).to_f64()) / tolerance.to_f64()
+            confidence += fit * fit
+        } else {
+            beat_steps.push(0)
+        }
+        i = previous[i]
+    }
+    // An accidental run of near misses in a dense, irregular recording is
+    // weak evidence. Count close intervals more heavily than loose matches.
+    if beats_ms.len() < 4 || matched < total * 0.25 || consecutive * 2 < beats_ms.len() ||
+        confidence * 6.0 < pulses.len().to_f64() { fail unclear }
+    beats_ms.reverse()
+    beat_steps.reverse()
+    let bpm_tenths = (600_000 * spans + time / 2) / time
+    BeatAnalysis { bpm_tenths, beats_ms, duration_ms, beat_steps }
+}

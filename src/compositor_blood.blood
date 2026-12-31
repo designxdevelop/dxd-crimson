@@ -1,0 +1,571 @@
+namespace dxd_crimson
+
+// Pure-Blood compositor primitives exported over C ABI (`@export`) so macOS
+// (native/crimson_*.m) and Linux/Windows (native/port/*.c) share ONE Blood
+// implementation built on Blood's `color` and `motion` packages.
+
+/// Evaluates easing curve `kind` at normalized `t in [0, 1]`.
+/// Kind codes: 0=linear, 1=ease_in(CubicIn), 2=ease_out(CubicOut),
+/// 3=ease_in_out(Smoothstep), 4=snap, 5=whip, 6=expo_out, 7=cubic_in_out, 8=back_out.
+@export("crimson_blood_ease")
+pub fn crimson_blood_ease(t: f64, kind: i32) -> f64 {
+    let name = match kind {
+        0 => "linear",
+        1 => "ease_in",
+        2 => "ease_out",
+        3 => "ease_in_out",
+        4 => "snap",
+        5 => "whip",
+        6 => "expo_out",
+        7 => "cubic_in_out",
+        8 => "back_out",
+        _ => "linear",
+    }
+    eval_transition_ease(t, name)
+}
+
+priv fn eval_cubic(a: f64, b: f64, t: f64) -> f64 {
+    let u = 1.0 - t
+    3.0 * u * t * (u * a + t * b) + t * t * t
+}
+
+/// Evaluates Motion keyframe easing in pure Blood.
+/// Mode codes: 0=linear, 1=hold, 2=easeIn, 3=easeOut, 4=easeInOut,
+/// 5=spring, 6=bounce, 7=bezier (with clamped x1, x2 and 20-step bisection).
+@export("crimson_blood_keyframe_ease")
+pub fn crimson_blood_keyframe_ease(t: f64, mode: i32, x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
+    if mode == 1i32 { return 0.0 }
+    if mode == 2i32 { return t * t }
+    if mode == 3i32 { return 1.0 - (1.0 - t) * (1.0 - t) }
+    if mode == 4i32 { return t * t * (3.0 - 2.0 * t) }
+    if mode == 5i32 { return 1.0 - std.f64.exp(-7.0 * t) * std.f64.cos(12.0 * t) }
+    if mode == 6i32 {
+        let from = if t < 1.0 / 2.75 { 0.0 } else if t < 2.0 / 2.75 { 1.5 } else if t < 2.5 / 2.75 { 2.25 } else { 2.625 }
+        let height = if t < 1.0 / 2.75 { 0.0 } else if t < 2.0 / 2.75 { 0.75 } else if t < 2.5 / 2.75 { 0.9375 } else { 0.984375 }
+        let d = t - from / 2.75
+        return 7.5625 * d * d + height
+    }
+    if mode == 7i32 {
+        let cx1 = std.f64.clamp(x1, 0.0, 1.0)
+        let cx2 = std.f64.clamp(x2, 0.0, 1.0)
+        let lo = 0.0
+        let hi = 1.0
+        for _ in 0i32..20i32 {
+            let mid = (lo + hi) * 0.5
+            if eval_cubic(cx1, cx2, mid) < t { lo = mid } else { hi = mid }
+        }
+        return eval_cubic(y1, y2, (lo + hi) * 0.5)
+    }
+    t
+}
+
+/// Integrates flattened speed-ramp pairs `[t0, speed0, t1, speed1, ...]`.
+@export("crimson_blood_speed_source_ms")
+pub fn crimson_blood_speed_source_ms(pts: [f64], count: u64, len_ms: f64, t_in: f64, past: i32) -> f64 {
+    eval_speed_points_raw(pts, count, len_ms, t_in, past != 0)
+}
+
+/// Validates a 3D Adobe `.cube` buffer via `color.CubeLut.parse_3d` and returns its side length, or 0 on error.
+@export("crimson_blood_cube_size")
+pub fn crimson_blood_cube_size(text: [u8], max_side: u32) -> i32 {
+    if text.len() == 0 || max_side < 2u32 { return 0i32 }
+    let src = std.text.from_utf8_lossy(text.to_vec())
+    let Ok((side, _, _, _)) = (try color.CubeLut.parse_3d(src, max_side.to_u64())) else { return 0i32 }
+    side.to_i32()
+}
+
+/// Parses a 3D Adobe `.cube` buffer via `color.CubeLut.parse_3d` into caller-owned storage.
+/// Writes `domain[0..6]` as `[min_r, min_g, min_b, max_r, max_g, max_b]`.
+/// When `pack_rgba != 0`, packs `side^3 * 4` floats (`r, g, b, 1.0`) for Core Image.
+/// Otherwise packs `side^3 * 3` floats (`r, g, b`) for the cross-platform CPU compositor.
+@export("crimson_blood_cube_load")
+pub fn crimson_blood_cube_load(
+    text: [u8],
+    max_side: u32,
+    pack_rgba: i32,
+    mut out: [f32],
+    mut domain: [f32],
+) -> i32 {
+    if text.len() == 0 || max_side < 2u32 { return 0i32 }
+    let src = std.text.from_utf8_lossy(text.to_vec())
+    let Ok((side, dom_min, dom_max, data)) = (try color.CubeLut.parse_3d(src, max_side.to_u64())) else { return 0i32 }
+    let stride = if pack_rgba != 0 { 4u64 } else { 3u64 }
+    let needed = data.len() * stride
+    if out.len() < needed { return 0i32 }
+    if domain.len() >= 6u64 {
+        domain[0] = dom_min.r
+        domain[1] = dom_min.g
+        domain[2] = dom_min.b
+        domain[3] = dom_max.r
+        domain[4] = dom_max.g
+        domain[5] = dom_max.b
+    }
+    for i in 0..data.len() {
+        let px = data[i]
+        let base = i * stride
+        out[base] = px.r
+        out[base + 1] = px.g
+        out[base + 2] = px.b
+        if pack_rgba != 0 { out[base + 3] = 1.0f32 }
+    }
+    side.to_i32()
+}
+
+priv fn lut_axis(x: f32, lo: f32, hi: f32, max_i: u64, scale: f64) -> (u64, f64) {
+    if !(x > lo) { return (0u64, 0.0) }
+    if x >= hi { return (max_i, 1.0) }
+    let span = hi.to_f64() - lo.to_f64()
+    if !(span > 0.0) { return (0u64, 0.0) }
+    let p = (x.to_f64() - lo.to_f64()) / span * scale
+    let pi = p.to_i32()
+    let max_i32 = max_i.to_i32()
+    let ii = if pi < max_i32 { pi } else { max_i32 }
+    (ii.to_u64(), p - ii.to_f64())
+}
+
+@inline
+priv fn srgb_encode_f32(lin: f32) -> f32 {
+    if !(lin > 0.0f32) { return 0.0f32 }
+    let x = lin.to_f64()
+    if x <= 0.00313066844250063 {
+        (12.92 * x).to_f32()
+    } else {
+        (1.055 * std.f64.pow(x, 1.0 / 2.4) - 0.055).to_f32()
+    }
+}
+
+@inline
+priv fn srgb_decode_f32(sig: f32) -> f32 {
+    let x = sig.to_f64()
+    let ax = x.abs()
+    let y = if ax <= 0.0404482362771082 {
+        ax / 12.92
+    } else {
+        std.f64.pow((ax + 0.055) / 1.055, 2.4)
+    }
+    std.f64.copysign(y, x).to_f32()
+}
+
+@inline
+priv fn cdl_wheel_f32(x: f32, lift: f32, gamma: f32, gain: f32) -> f32 {
+    let a = lift.to_f64()
+    let b = gain.to_f64()
+    let v = if a == b { a } else { (1.0 - x.to_f64()) * a + x.to_f64() * b }
+    if gamma == 1.0f32 || !(gamma > 0.0f32) { return v.to_f32() }
+    let av = v.abs()
+    if av == 0.0 || av == 1.0 { return v.to_f32() }
+    let g = std.f32.clamp(gamma, 0.2f32, 16.0f32).to_f64()
+    std.f64.copysign(std.f64.exp2(std.f64.log2(av) / g), v).to_f32()
+}
+
+/// Applies primary grading (white balance, CDL lift/gamma/gain, shadows/highlights)
+/// and optional tetrahedral 3D `.cube` LUT in place on premultiplied linear RGBA float pixels.
+/// `params` layout (14 floats):
+/// `[temp, tint, shadows, highlights, lift_r, lift_g, lift_b, gamma_r, gamma_g, gamma_b, gain_r, gain_g, gain_b, lut_mix]`.
+@export("crimson_blood_grade_rgba")
+pub fn crimson_blood_grade_rgba(
+    mut rgba: [f32],
+    pixel_count: u64,
+    params: [f32],
+    lut_side: u32,
+    lut_rgb: [f32],
+    lut_dom: [f32],
+) {
+    if params.len() < 14u64 || pixel_count * 4u64 > rgba.len() { return }
+    let temp = params[0]
+    let tint = params[1]
+    let shadows = params[2]
+    let highlights = params[3]
+    let rm = std.f32.max(0.2f32, 1.0f32 + temp * 0.35f32 + tint * 0.08f32)
+    let gm = std.f32.max(0.2f32, 1.0f32 - tint * 0.25f32)
+    let bm = std.f32.max(0.2f32, 1.0f32 - temp * 0.35f32 + tint * 0.08f32)
+    let has_sh = std.f32.abs(shadows) > 0.001f32 || std.f32.abs(highlights) > 0.001f32
+    let l0 = params[4]; let l1 = params[5]; let l2 = params[6]
+    let g0 = std.f32.max(0.2f32, params[7])
+    let g1 = std.f32.max(0.2f32, params[8])
+    let g2 = std.f32.max(0.2f32, params[9])
+    let k0 = std.f32.max(0.0f32, params[10])
+    let k1 = std.f32.max(0.0f32, params[11])
+    let k2 = std.f32.max(0.0f32, params[12])
+    let lut_mix = std.f32.clamp(params[13], 0.0f32, 1.0f32)
+    let side = lut_side.to_u64()
+    let use_lut = side >= 2u64 && lut_mix > 0.001f32 && lut_rgb.len() >= side * side * side * 3u64
+    let min_r = if lut_dom.len() >= 6u64 { lut_dom[0] } else { 0.0f32 }
+    let min_g = if lut_dom.len() >= 6u64 { lut_dom[1] } else { 0.0f32 }
+    let min_b = if lut_dom.len() >= 6u64 { lut_dom[2] } else { 0.0f32 }
+    let max_r = if lut_dom.len() >= 6u64 { lut_dom[3] } else { 1.0f32 }
+    let max_g = if lut_dom.len() >= 6u64 { lut_dom[4] } else { 1.0f32 }
+    let max_b = if lut_dom.len() >= 6u64 { lut_dom[5] } else { 1.0f32 }
+    let max_i = if side >= 2u64 { side - 2u64 } else { 0u64 }
+    let scale = if side >= 2u64 { (side - 1u64).to_f64() } else { 1.0 }
+    let plane = side * side
+    let to_srgb = color.Primaries.Rec2020.conversion(color.Primaries.Srgb)
+    let to_2020 = color.Primaries.Srgb.conversion(color.Primaries.Rec2020)
+    let s00 = to_srgb.x[0]; let s01 = to_srgb.x[1]; let s02 = to_srgb.x[2]
+    let s10 = to_srgb.y[0]; let s11 = to_srgb.y[1]; let s12 = to_srgb.y[2]
+    let s20 = to_srgb.z[0]; let s21 = to_srgb.z[1]; let s22 = to_srgb.z[2]
+    let w00 = to_2020.x[0]; let w01 = to_2020.x[1]; let w02 = to_2020.x[2]
+    let w10 = to_2020.y[0]; let w11 = to_2020.y[1]; let w12 = to_2020.y[2]
+    let w20 = to_2020.z[0]; let w21 = to_2020.z[1]; let w22 = to_2020.z[2]
+    for p in 0..pixel_count {
+        let idx = p * 4u64
+        let a = rgba[idx + 3]
+        if a <= 0.0001f32 { continue }
+        let inv_a = 1.0f32 / a
+        let xr = (rgba[idx] * inv_a).to_f64()
+        let xg = (rgba[idx + 1] * inv_a).to_f64()
+        let xb = (rgba[idx + 2] * inv_a).to_f64()
+        let sr = (s00 * xr + s01 * xg + s02 * xb).to_f32()
+        let sg = (s10 * xr + s11 * xg + s12 * xb).to_f32()
+        let sb = (s20 * xr + s21 * xg + s22 * xb).to_f32()
+        let wb_r = std.f32.max(0.0f32, std.f32.max(0.0f32, sr) * rm)
+        let wb_g = std.f32.max(0.0f32, std.f32.max(0.0f32, sg) * gm)
+        let wb_b = std.f32.max(0.0f32, std.f32.max(0.0f32, sb) * bm)
+        let r = cdl_wheel_f32(std.f32.max(0.0f32, srgb_encode_f32(wb_r)), l0, g0, k0)
+        let g = cdl_wheel_f32(std.f32.max(0.0f32, srgb_encode_f32(wb_g)), l1, g1, k1)
+        let b = cdl_wheel_f32(std.f32.max(0.0f32, srgb_encode_f32(wb_b)), l2, g2, k2)
+        if has_sh {
+            let lum = 0.2126f32 * r + 0.7152f32 * g + 0.0722f32 * b
+            let sh_t = std.f32.clamp(lum / 0.55f32, 0.0f32, 1.0f32)
+            let hi_t = std.f32.clamp((lum - 0.45f32) / 0.55f32, 0.0f32, 1.0f32)
+            let sh_w = 1.0f32 - sh_t * sh_t * (3.0f32 - 2.0f32 * sh_t)
+            let hi_w = hi_t * hi_t * (3.0f32 - 2.0f32 * hi_t)
+            let delta = shadows * 0.25f32 * sh_w + highlights * 0.25f32 * hi_w
+            r = std.f32.clamp(r + delta, 0.0f32, 1.0f32)
+            g = std.f32.clamp(g + delta, 0.0f32, 1.0f32)
+            b = std.f32.clamp(b + delta, 0.0f32, 1.0f32)
+        }
+        if use_lut {
+            let (ri, rt) = lut_axis(r, min_r, max_r, max_i, scale)
+            let (gi, gt) = lut_axis(g, min_g, max_g, max_i, scale)
+            let (bi, bt) = lut_axis(b, min_b, max_b, max_i, scale)
+            let i = ri + side * gi + plane * bi
+            let last = i + plane + side + 1u64
+            if (last + 1u64) * 3u64 <= lut_rgb.len() {
+                let t0 = rt; let st0: u64 = 1u64
+                let t1 = gt; let st1 = side
+                let t2 = bt; let st2 = plane
+                if t0 < t1 { let tmp_s = st0; st0 = st1; st1 = tmp_s; let tmp_t = t0; t0 = t1; t1 = tmp_t }
+                if t1 < t2 { let tmp_s = st1; st1 = st2; st2 = tmp_s; let tmp_t = t1; t1 = t2; t2 = tmp_t }
+                if t0 < t1 { let tmp_s = st0; st0 = st1; st1 = tmp_s; let tmp_t = t0; t0 = t1; t1 = tmp_t }
+                let j = i + st0
+                let k = j + st1
+                let u = 1.0 - t0
+                let v = t0 - t1
+                let w = t1 - t2
+                let ia = i * 3u64
+                let ib = j * 3u64
+                let ic = k * 3u64
+                let id = last * 3u64
+                let mr = (u * lut_rgb[ia].to_f64() + v * lut_rgb[ib].to_f64() + w * lut_rgb[ic].to_f64() + t2 * lut_rgb[id].to_f64()).to_f32()
+                let mg = (u * lut_rgb[ia + 1].to_f64() + v * lut_rgb[ib + 1].to_f64() + w * lut_rgb[ic + 1].to_f64() + t2 * lut_rgb[id + 1].to_f64()).to_f32()
+                let mb = (u * lut_rgb[ia + 2].to_f64() + v * lut_rgb[ib + 2].to_f64() + w * lut_rgb[ic + 2].to_f64() + t2 * lut_rgb[id + 2].to_f64()).to_f32()
+                r = r + (mr - r) * lut_mix
+                g = g + (mg - g) * lut_mix
+                b = b + (mb - b) * lut_mix
+            }
+        }
+        let or_lin = srgb_decode_f32(r).to_f64()
+        let og_lin = srgb_decode_f32(g).to_f64()
+        let ob_lin = srgb_decode_f32(b).to_f64()
+        let wr = (w00 * or_lin + w01 * og_lin + w02 * ob_lin).to_f32()
+        let wg = (w10 * or_lin + w11 * og_lin + w12 * ob_lin).to_f32()
+        let wb_out = (w20 * or_lin + w21 * og_lin + w22 * ob_lin).to_f32()
+        rgba[idx] = wr * a
+        rgba[idx + 1] = wg * a
+        rgba[idx + 2] = wb_out * a
+    }
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+/// Parses `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, or bare hex (with surrounding ASCII
+/// whitespace trimmed) via `color.parse_hex` into packed sRGB `0xRRGGBBAA`.
+@export("crimson_blood_parse_hex")
+pub fn crimson_blood_parse_hex(text: [u8], fallback: u32) -> u32 {
+    let start = 0u64
+    let end = text.len()
+    while start < end && is_ascii_ws(text[start]) { start += 1 }
+    while end > start && is_ascii_ws(text[end - 1]) { end -= 1 }
+    if start >= end { return fallback }
+    let trimmed = text[start..end]
+    if trimmed[0] == '#' {
+        return color.parse_hex(trimmed) ?? fallback
+    }
+    if trimmed.len() <= 8u64 {
+        let buf = std.bytes.Bytes.with_capacity(trimmed.len() + 1u64)
+        buf.push_byte('#')
+        buf.push_bytes(trimmed)
+        let bytes = buf.into_vec()
+        return color.parse_hex(bytes.view_of()) ?? fallback
+    }
+    fallback
+}
+
+/// Applies a smoothstep luminance band key in pure Blood to premultiplied linear RGBA float pixels.
+@export("crimson_blood_luma_key")
+pub fn crimson_blood_luma_key(
+    mut rgba: [f32],
+    pixel_count: u64,
+    lo: f32,
+    hi: f32,
+    soft: f32,
+    invert: i32,
+) {
+    if pixel_count * 4u64 > rgba.len() { return }
+    let s_soft = std.f32.max(0.005f32, soft)
+    let denom = 2.0f32 * s_soft
+    let inv = invert != 0
+    let to_srgb = color.Primaries.Rec2020.conversion(color.Primaries.Srgb)
+    let s00 = to_srgb.x[0]; let s01 = to_srgb.x[1]; let s02 = to_srgb.x[2]
+    let s10 = to_srgb.y[0]; let s11 = to_srgb.y[1]; let s12 = to_srgb.y[2]
+    let s20 = to_srgb.z[0]; let s21 = to_srgb.z[1]; let s22 = to_srgb.z[2]
+    for p in 0..pixel_count {
+        let idx = p * 4u64
+        let xr = rgba[idx].to_f64()
+        let xg = rgba[idx + 1].to_f64()
+        let xb = rgba[idx + 2].to_f64()
+        let sr = srgb_encode_f32((s00 * xr + s01 * xg + s02 * xb).to_f32())
+        let sg = srgb_encode_f32((s10 * xr + s11 * xg + s12 * xb).to_f32())
+        let sb = srgb_encode_f32((s20 * xr + s21 * xg + s22 * xb).to_f32())
+        let l = 0.2126f32 * sr + 0.7152f32 * sg + 0.0722f32 * sb
+        let t1 = std.f32.clamp((l - (lo - s_soft)) / denom, 0.0f32, 1.0f32)
+        let t2 = std.f32.clamp((l - (hi - s_soft)) / denom, 0.0f32, 1.0f32)
+        let a1 = t1 * t1 * (3.0f32 - 2.0f32 * t1)
+        let a2 = 1.0f32 - t2 * t2 * (3.0f32 - 2.0f32 * t2)
+        let a = std.f32.min(a1, a2)
+        if inv { a = 1.0f32 - a }
+        rgba[idx] = rgba[idx] * a
+        rgba[idx + 1] = rgba[idx + 1] * a
+        rgba[idx + 2] = rgba[idx + 2] * a
+        rgba[idx + 3] = rgba[idx + 3] * a
+    }
+}
+
+/// Applies Euclidean RGB chroma key with green/blue despill in pure Blood on
+/// premultiplied linear RGBA float pixels.
+@export("crimson_blood_chroma_key")
+pub fn crimson_blood_chroma_key(
+    mut rgba: [f32],
+    pixel_count: u64,
+    key_rgba: u32,
+    tol: f32,
+    soft: f32,
+    spill: f32,
+    invert: i32,
+) {
+    if pixel_count * 4u64 > rgba.len() { return }
+    let kr = ((key_rgba >> 24) & 0xffu32).to_f32() / 255.0f32
+    let kg = ((key_rgba >> 16) & 0xffu32).to_f32() / 255.0f32
+    let kb = ((key_rgba >> 8) & 0xffu32).to_f32() / 255.0f32
+    let s_soft = std.f32.max(0.01f32, soft)
+    let green_screen = spill > 0.0f32 && kg > std.f32.max(kr, kb)
+    let blue_screen = spill > 0.0f32 && !green_screen && kb > std.f32.max(kr, kg)
+    let inv = invert != 0
+    let to_srgb = color.Primaries.Rec2020.conversion(color.Primaries.Srgb)
+    let to_2020 = color.Primaries.Srgb.conversion(color.Primaries.Rec2020)
+    let s00 = to_srgb.x[0]; let s01 = to_srgb.x[1]; let s02 = to_srgb.x[2]
+    let s10 = to_srgb.y[0]; let s11 = to_srgb.y[1]; let s12 = to_srgb.y[2]
+    let s20 = to_srgb.z[0]; let s21 = to_srgb.z[1]; let s22 = to_srgb.z[2]
+    let w00 = to_2020.x[0]; let w01 = to_2020.x[1]; let w02 = to_2020.x[2]
+    let w10 = to_2020.y[0]; let w11 = to_2020.y[1]; let w12 = to_2020.y[2]
+    let w20 = to_2020.z[0]; let w21 = to_2020.z[1]; let w22 = to_2020.z[2]
+    for p in 0..pixel_count {
+        let idx = p * 4u64
+        let sa = rgba[idx + 3]
+        if sa <= 0.0001f32 { continue }
+        let inv_a = 1.0f32 / sa
+        let xr = (rgba[idx] * inv_a).to_f64()
+        let xg = (rgba[idx + 1] * inv_a).to_f64()
+        let xb = (rgba[idx + 2] * inv_a).to_f64()
+        let r = srgb_encode_f32((s00 * xr + s01 * xg + s02 * xb).to_f32())
+        let g = srgb_encode_f32((s10 * xr + s11 * xg + s12 * xb).to_f32())
+        let b = srgb_encode_f32((s20 * xr + s21 * xg + s22 * xb).to_f32())
+        let dr = r - kr
+        let dg = g - kg
+        let db = b - kb
+        let d = std.f64.sqrt((dr * dr + dg * dg + db * db).to_f64()).to_f32()
+        let t = std.f32.clamp((d - tol) / s_soft, 0.0f32, 1.0f32)
+        let a = t * t * (3.0f32 - 2.0f32 * t)
+        if inv { a = 1.0f32 - a }
+        if green_screen {
+            let lim = 0.5f32 * (r + b)
+            if g > lim { g = g + (lim - g) * spill }
+        } else if blue_screen {
+            let lim = 0.5f32 * (r + g)
+            if b > lim { b = b + (lim - b) * spill }
+        }
+        let or_lin = srgb_decode_f32(r).to_f64()
+        let og_lin = srgb_decode_f32(g).to_f64()
+        let ob_lin = srgb_decode_f32(b).to_f64()
+        let wr = (w00 * or_lin + w01 * og_lin + w02 * ob_lin).to_f32()
+        let wg = (w10 * or_lin + w11 * og_lin + w12 * ob_lin).to_f32()
+        let wb = (w20 * or_lin + w21 * og_lin + w22 * ob_lin).to_f32()
+        let out_a = sa * a
+        rgba[idx] = wr * out_a
+        rgba[idx + 1] = wg * out_a
+        rgba[idx + 2] = wb * out_a
+        rgba[idx + 3] = out_a
+    }
+}
+
+priv fn read_clamped_rgba(buf: [f32], w: i32, h: i32, sx: f64, sy: f64) -> (f32, f32, f32, f32) {
+    let xi = std.num.clamp(std.f64.floor(sx + 0.5).to_i32(), 0i32, w - 1i32)
+    let yi = std.num.clamp(std.f64.floor(sy + 0.5).to_i32(), 0i32, h - 1i32)
+    let idx = (yi.to_u64() * w.to_u64() + xi.to_u64()) * 4u64
+    (buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3])
+}
+
+/// Composites transition rows `[from_y, to_y)` in pure Blood on linear premultiplied RGBA buffers.
+/// Kind codes: 0=fade, 1=dip, 2=wipe/mask_wipe, 3=slide, 4=zoom, 5=custom.
+/// Dir codes: 0=left, 1=right, 2=up, 3=down, 4=in, 5=out.
+/// When `src_a` is empty (`len == 0`), in-place modes (`0..=2`) read A pixels directly from `dst`.
+@export("crimson_blood_transition_rows")
+pub fn crimson_blood_transition_rows(
+    mut dst: [f32],
+    src_a: [f32],
+    src_b: [f32],
+    w: i32,
+    h: i32,
+    from_y: i32,
+    to_y: i32,
+    kind: i32,
+    dir: i32,
+    u: f32,
+    feather: f32,
+    color_rgba: [f32],
+) {
+    if w <= 0i32 || h <= 0i32 { return }
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let total = wu * hu * 4u64
+    if dst.len() < total || src_b.len() < total { return }
+    let has_a = src_a.len() >= total
+    let y0 = std.num.clamp(from_y, 0i32, h)
+    let y1 = std.num.clamp(to_y, 0i32, h)
+    if y0 >= y1 { return }
+
+    let cr = if color_rgba.len() >= 4u64 { color_rgba[0] } else { 0.0f32 }
+    let cg = if color_rgba.len() >= 4u64 { color_rgba[1] } else { 0.0f32 }
+    let cb = if color_rgba.len() >= 4u64 { color_rgba[2] } else { 0.0f32 }
+    let ca = if color_rgba.len() >= 4u64 { color_rgba[3] } else { 1.0f32 }
+
+    let f = std.f64.clamp(feather.to_f64(), 0.005, 0.5)
+    let wf = w.to_f64()
+    let hf = h.to_f64()
+    let cx = wf * 0.5
+    let cy = hf * 0.5
+    let max_rad = std.num.max(1.0, std.f64.sqrt(cx * cx + cy * cy))
+    let uf = u.to_f64()
+    let is_custom = kind == 5i32
+    let s_a = if dir == 5i32 { 1.0 - 0.25 * uf } else { 1.0 + (if is_custom { 0.16 } else { 0.35 }) * uf }
+    let s_b = if dir == 5i32 { 1.25 - 0.25 * uf } else { 0.75 + 0.25 * uf }
+
+    let dx_a = 0i32; let dy_a = 0i32; let dx_b = 0i32; let dy_b = 0i32
+    if dir == 1i32 { dx_a = (uf * wf).to_i32(); dx_b = -((1.0 - uf) * wf).to_i32() }
+    else if dir == 2i32 { dy_a = -(uf * hf).to_i32(); dy_b = ((1.0 - uf) * hf).to_i32() }
+    else if dir == 3i32 { dy_a = (uf * hf).to_i32(); dy_b = -((1.0 - uf) * hf).to_i32() }
+    else { dx_a = -(uf * wf).to_i32(); dx_b = ((1.0 - uf) * wf).to_i32() }
+
+    for y in y0..y1 {
+        let yu = y.to_u64()
+        let row_base = yu * wu * 4u64
+        for x in 0i32..w {
+            let idx = row_base + x.to_u64() * 4u64
+            if kind == 1i32 {
+                if u < 0.5f32 {
+                    let t = u * 2.0f32
+                    let ar = if has_a { src_a[idx] } else { dst[idx] }
+                    let ag = if has_a { src_a[idx + 1] } else { dst[idx + 1] }
+                    let ab = if has_a { src_a[idx + 2] } else { dst[idx + 2] }
+                    let aa = if has_a { src_a[idx + 3] } else { dst[idx + 3] }
+                    dst[idx] = ar + (cr - ar) * t
+                    dst[idx + 1] = ag + (cg - ag) * t
+                    dst[idx + 2] = ab + (cb - ab) * t
+                    dst[idx + 3] = aa + (ca - aa) * t
+                } else {
+                    let t = (u - 0.5f32) * 2.0f32
+                    dst[idx] = cr + (src_b[idx] - cr) * t
+                    dst[idx + 1] = cg + (src_b[idx + 1] - cg) * t
+                    dst[idx + 2] = cb + (src_b[idx + 2] - cb) * t
+                    dst[idx + 3] = ca + (src_b[idx + 3] - ca) * t
+                }
+            } else if kind == 2i32 {
+                let s = if dir == 1i32 {
+                    x.to_f64() / wf
+                } else if dir == 2i32 {
+                    1.0 - y.to_f64() / hf
+                } else if dir == 3i32 {
+                    y.to_f64() / hf
+                } else if dir == 4i32 {
+                    let dx = x.to_f64() - cx
+                    let dy = y.to_f64() - cy
+                    std.f64.sqrt(dx * dx + dy * dy) / max_rad
+                } else if dir == 5i32 {
+                    let dx = x.to_f64() - cx
+                    let dy = y.to_f64() - cy
+                    1.0 - std.f64.sqrt(dx * dx + dy * dy) / max_rad
+                } else {
+                    1.0 - x.to_f64() / wf
+                }
+                let edge = uf * (1.0 + f) - f * 0.5
+                let m = std.f64.clamp((edge + f * 0.5 - s) / f, 0.0, 1.0).to_f32()
+                let ar = if has_a { src_a[idx] } else { dst[idx] }
+                let ag = if has_a { src_a[idx + 1] } else { dst[idx + 1] }
+                let ab = if has_a { src_a[idx + 2] } else { dst[idx + 2] }
+                let aa = if has_a { src_a[idx + 3] } else { dst[idx + 3] }
+                dst[idx] = ar + (src_b[idx] - ar) * m
+                dst[idx + 1] = ag + (src_b[idx + 1] - ag) * m
+                dst[idx + 2] = ab + (src_b[idx + 2] - ab) * m
+                dst[idx + 3] = aa + (src_b[idx + 3] - aa) * m
+            } else if kind == 3i32 {
+                let ax = x - dx_a; let ay = y - dy_a
+                let bx = x - dx_b; let by = y - dy_b
+                if bx >= 0i32 && bx < w && by >= 0i32 && by < h {
+                    let bi = (by.to_u64() * wu + bx.to_u64()) * 4u64
+                    dst[idx] = src_b[bi]
+                    dst[idx + 1] = src_b[bi + 1]
+                    dst[idx + 2] = src_b[bi + 2]
+                    dst[idx + 3] = src_b[bi + 3]
+                } else if has_a && ax >= 0i32 && ax < w && ay >= 0i32 && ay < h {
+                    let ai = (ay.to_u64() * wu + ax.to_u64()) * 4u64
+                    dst[idx] = src_a[ai]
+                    dst[idx + 1] = src_a[ai + 1]
+                    dst[idx + 2] = src_a[ai + 2]
+                    dst[idx + 3] = src_a[ai + 3]
+                } else {
+                    dst[idx] = 0.0f32
+                    dst[idx + 1] = 0.0f32
+                    dst[idx + 2] = 0.0f32
+                    dst[idx + 3] = 1.0f32
+                }
+            } else if kind == 4i32 || kind == 5i32 {
+                let sx_a = cx + (x.to_f64() - cx) / s_a
+                let sy_a = cy + (y.to_f64() - cy) / s_a
+                let sx_b = cx + (x.to_f64() - cx) / s_b
+                let sy_b = cy + (y.to_f64() - cy) / s_b
+                let (ar, ag, ab, aa) = if has_a {
+                    read_clamped_rgba(src_a, w, h, sx_a, sy_a)
+                } else {
+                    (dst[idx], dst[idx + 1], dst[idx + 2], dst[idx + 3])
+                }
+                let (br, bg, bb, ba) = read_clamped_rgba(src_b, w, h, sx_b, sy_b)
+                dst[idx] = ar + (br - ar) * u
+                dst[idx + 1] = ag + (bg - ag) * u
+                dst[idx + 2] = ab + (bb - ab) * u
+                dst[idx + 3] = aa + (ba - aa) * u
+            } else {
+                let ar = if has_a { src_a[idx] } else { dst[idx] }
+                let ag = if has_a { src_a[idx + 1] } else { dst[idx + 1] }
+                let ab = if has_a { src_a[idx + 2] } else { dst[idx + 2] }
+                let aa = if has_a { src_a[idx + 3] } else { dst[idx + 3] }
+                dst[idx] = ar + (src_b[idx] - ar) * u
+                dst[idx + 1] = ag + (src_b[idx + 1] - ag) * u
+                dst[idx + 2] = ab + (src_b[idx + 2] - ab) * u
+                dst[idx + 3] = aa + (src_b[idx + 3] - aa) * u
+            }
+        }
+    }
+}

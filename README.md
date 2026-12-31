@@ -10,6 +10,8 @@ We made *The Trouble With One Drop* in Crimson. Pip sets out to paint the C and 
 
 ## New in 2.3
 
+> **Local 2.4 & 2.5 development build:** Beat cuts, multi-point speed ramps, real transitions & effect presets, smart reframing, linked music loops & sections, object tracking, masking & background removal, color grading & `.cube` LUTs, 18 motion-graphics templates, and the 5-bus audio mixer with sidechain ducking and stem exports are working locally on this branch (not yet published). See the [roadmap](docs/roadmap.md#24--25--creative-video-editing-motion--finishing-local-build) and [platform parity notes](docs/platform-parity.md#creative-editing-and-finishing-in-24-and-25).
+
 **Write music offline.** Open **Music** to play a bass line, try chords or build a drum beat. Choose from 12 instruments and an eight-piece kit. **Note** plays a single note or chord. **Loop** gives you up to 16 editable steps. Layer clips at the same playhead position, then choose **Edit music** to change any part. [Make your first loop](docs/editing.md#notes-chords-and-loops) or [use the CLI or MCP](docs/command-line.md#offline-instruments-and-loops).
 
 **Try 32 new sound effects.** Open **Effect** to browse 48 sounds, including whip pans, confirmation tones, Foley, ambience and drums. Adjust pitch, force and variation, then choose **Add at playhead**. [Explore the effects](docs/editing.md#sound-effects).
@@ -65,6 +67,8 @@ Choose **Local 3D** and **Storyboard only** to review the plan first. A provider
 [Write a brief](https://designxdevelop.com/tools/crimson/docs/#write-a-brief) · [Revise one shot](https://designxdevelop.com/tools/crimson/docs/#revise-a-shot) · [Direct the storyboard](docs/storyboard-direction.md) · [Frame a shot](docs/cinematography.md) · [Plan a longer film](docs/films.md)
 
 ## Editing in Crimson
+
+**In development for 2.4** · Select a sound and choose **Detect beats** to [preview and apply video cuts](docs/editing.md#cut-video-on-beats). Skip individual beats, adjust the timing by frames or undo the whole batch. Beat snapping starts off.
 
 Drag a clip edge to trim, press **S** to split at the playhead, or open **Words** to cut speech by its transcript. In **Motion**, animate text and layers with keyframes. In **Workshop**, preview an edit plan before applying it.
 
@@ -141,6 +145,7 @@ Crimson is written in [Blood](https://blood-lang.org/). For [Windows and Linux](
 ./scripts/build-macos-app.sh --preview  # separate Studio Preview app and workspace
 python3 tests/test_color.py             # HDR, alpha, playback and framing
 python3 tests/test_studio.py            # command line and local automation API
+python3 tests/test_beats.py --render    # beat detection, editing, undo and mixed-rate export
 python3 tests/test_story_length.py --with-mock  # timing and section continuity
 python3 tests/test_bloodshot.py          # product, lettering and screen renders
 python3 tests/test_film_gpu.py --hardware  # verify the GPU and decode three moving shots
