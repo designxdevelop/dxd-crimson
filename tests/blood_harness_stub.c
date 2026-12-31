@@ -30,7 +30,10 @@ void crimson_blood_grade_rgba(float *rgba, size_t rgba_len, uint64_t pixel_count
     (void)lut_side; (void)lut_rgb; (void)lut_rgb_len; (void)lut_dom; (void)lut_dom_len; blood_stub_unreached();
 }
 uint32_t crimson_blood_parse_hex(const uint8_t *text, size_t text_len, uint32_t fallback) {
-    (void)text; (void)text_len; (void)fallback; blood_stub_unreached(); return fallback;
+    (void)text;
+    if (text_len == 0) return fallback;
+    blood_stub_unreached();
+    return fallback;
 }
 void crimson_blood_luma_key(float *rgba, size_t rgba_len, uint64_t pixel_count,
                             float lo, float hi, float soft, int32_t invert) {

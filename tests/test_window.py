@@ -141,9 +141,9 @@ def check_agent(win, home):
     run("xdotool", "mousemove", "--window", win.id, "400", "750", "click", "1")
     time.sleep(.4)
     win.look("selected")
-    # The clip inspector now starts with the 28 px Convert shot row and
-    # the 8 px fields gap above the prompt and its actions.
-    agent_y = 233 + 28 + 8
+    # The clip inspector starts with the 28 px Convert shot row, 8 px gap,
+    # and the Clip | Timing | Look | Frame tab row (48 px total offset) above the prompt and actions.
+    agent_y = 233 + 28 + 8 + 48
     run("xdotool", "mousemove", "--window", win.id, "1352", str(agent_y), "click", "1")
     opened = home / "agent.json"
     until = time.monotonic() + 6
