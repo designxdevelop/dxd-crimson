@@ -108,14 +108,14 @@ Music normally drops in level under recorded speech. If your stem already has th
 
 | Engine | What it can photograph | Editable source |
 | --- | --- | --- |
-| [Bloodshot](../bridges/bloodshot/README.md) | The planner’s first choice for compatible product, glass, lettering and studio shots when the Film renderer is available | Product geometry, materials, camera and lights |
-| [Baku](baku-scenes.md) | Shared locations, custom geometry and materials, characters built from parts, weather, moving lights, landscapes and camera choreography | Named scene components, curves, clock and saved `.blend` |
+| [Bloodshot](../bridges/bloodshot/README.md) | Studio shots when the brief literally matches one of its templates (extruded lettering, a framed screen, a slab, a lathe-turned vessel, or an explicitly requested stoppered bottle) and the Film renderer is available | Studio geometry, materials, camera and lights |
+| [Baku](baku-scenes.md) | Default for custom 3D subjects, products, shared locations, custom geometry and materials, characters built from parts, weather, moving lights, landscapes and camera choreography | Named scene components, curves, clock and saved `.blend` |
 
 Baku includes a headless Blender runtime. Normal setup downloads Baku once and needs no separate Blender application. On supported systems you can start planning a scene while Baku downloads. The first render needs the local runtime. If setup failed, finish setup and retry the same scene. You can keep the approved writing pass. Existing [standalone scenes](blender-scenes.md) keep their original adapter and need the matching installation to render again. Convert a legacy clip if you want it redesigned for the current workflow. A conversion preserves the old setup separately. It cannot translate arbitrary Python or a full scene graph between engines.
 
 Reference images help the writer and can be used in supported texture slots. See [importing a model](mesh-import.md) for mesh and material limits. An image alone doesn’t contain a rig or guarantee an identical reconstruction.
 
-For another view of a Bloodshot product, ask the writer to keep the product and rig from an earlier shot and change the camera. It can use `{"from":"shot-01","patch":{"design":{"lens":80}}}` in `bloodshot_json`. The reviewed proposal contains the complete new setup. Changes to the first shot later leave this version alone. A copied move replays, so describe the new opening angle or pose to continue a turn.
+For another view of a Bloodshot subject, ask the writer to keep the subject and rig from an earlier shot and change the camera. It can use `{"from":"shot-01","patch":{"design":{"lens":80}}}` in `bloodshot_json`. The reviewed proposal contains the complete new setup. Changes to the first shot later leave this version alone. A copied move replays, so describe the new opening angle or pose to continue a turn.
 
 ### Use an existing object or location light
 
@@ -146,7 +146,7 @@ The next camera inherits the previous visit’s held state, including appropriat
 
 - **Keep later shots unchanged** on a targeted revision, lens or scene edit preserves the incoming pose and clock on the next affected visit. Use **Rejoin the current set** to resume inheritance.
 - **Start the world fresh** begins at the original set and clock. Use this for an intentional temporal break. To make a different location, use a new world ID.
-- **Camera** or **Lens & exposure** reads the resolved camera. In Baku, focus is the distance in metres from the camera. In a directed Bloodshot shot, focus is an offset from the product's front face in centimetres. A positive offset moves the mark deeper into the subject and keeps any authored focus pull. Change only the controls you want. If you need a full animated focus pull or several camera marks, edit the keys in the scene or request a targeted revision.
+- **Camera** or **Lens & exposure** reads the resolved camera. In Baku, focus is the distance in metres from the camera. In a directed Bloodshot shot, focus is an offset from the subject's front face in centimetres. A positive offset moves the mark deeper into the subject and keeps any authored focus pull. Change only the controls you want. If you need a full animated focus pull or several camera marks, edit the keys in the scene or request a targeted revision.
 - Splitting footage preserves the source action. Reusable segments can share the same take. The held pose at a trimmed cut follows the authored tracks. A procedural simulation has its own clock. Imported video does not supply recoverable 3D transforms.
 
 ## Quality and review

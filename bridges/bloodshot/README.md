@@ -6,15 +6,15 @@ The film includes [BloodGrip](https://github.com/IchoTolotos/bloodgrip), vendore
 
 ## Choose a scene
 
-With the film installed, **3D** starts with **Product**. New storyboards choose Bloodshot first when the subject fits the studio. Existing shots retain their renderer. Choose Baku in **Renderer** to build a larger set.
+With the film installed, **3D** offers **Product**, **Lettering**, **Screen** and **Film**. New storyboards choose Bloodshot only when the brief literally matches one of its studio templates; custom 3D subjects, products and environments use Baku (`directed`). Existing shots retain their renderer.
 
 | Scene | Inputs | Renderer |
 | --- | --- | --- |
 | [Film](../../docs/character-film.md) | Shared characters and sets, acting tracks, camera keys and effects | Bloodshot |
-| Product | Monolith, perfume bottle or vessel with an optional caption | Bloodshot |
+| Product | Only when the brief literally asks for a slab (`monolith`), a lathe-turned symmetric object (`vessel`), or a stoppered bottle (`perfume`) | Bloodshot |
 | Lettering | The headline in your brand font, extruded as a 3D object | Bloodshot |
 | Screen | A picture, a website capture or a title on a physical display | Bloodshot |
-| World, Gold, Molten, Light | Authored set, atmosphere, cinematic title or custom scene script | Baku |
+| World, Gold, Molten, Light | Authored set, custom 3D product/object, atmosphere, cinematic title or custom scene script | Baku |
 
 A website capture loads the requested page in Chrome. Local text, pictures and products render offline. Set **Orbit** from −180° to 180° to turn the subject. In a directed shot, use `arc` for camera travel. **Light** adjusts brightness from 10% to 300%. **Roughness** ranges from 5% to 95%. **Samples** ranges from 1 to 64. Higher values generally reduce noise and take more time.
 
@@ -77,35 +77,35 @@ On an M2 Max, a prepared v0.1.0 rebuild matched the working film's SHA-256 and a
 ## Use the command line
 
 ```sh
-bin/crimson init "Product study" --id study --size 1280x720 --fps 24
-bin/crimson shot add study --id bottle --name Bottle --kind bloodshot_3d \
-  --template product_turntable --shape perfume --orbit -48 --light 125 \
-  --roughness 18 --samples 16 --duration-ms 3000
-bin/crimson render study --shot bottle --preview --budget 0
-bin/crimson render study --shot bottle --budget 0
+bin/crimson init "<title>" --id study --size 1280x720 --fps 24
+bin/crimson shot add study --id title --name Title --kind bloodshot_3d \
+  --template title_monolith --headline "<headline>" --orbit -24 --light 115 \
+  --roughness 22 --samples 16 --duration-ms 3000
+bin/crimson render study --shot title --preview --budget 0
+bin/crimson render study --shot title --budget 0
 ```
 
-For lettering use `--template title_monolith --headline "Crimson"`. For a display use `--template device_showcase --image "/absolute/path/to/screen.png"`. In project JSON and the API, put `shape`, `orbit`, `light`, `roughness` and `samples` inside the shot's `bloodshot` object. Developers can set `CRIMSON_BLOODSHOT_BIN` to the absolute path of a locally built Crimson Studio film.
+For a display use `--template device_showcase --image "/absolute/path/to/screen.png"`. For `--template product_turntable`, pass `--shape monolith|vessel|perfume` only when the brief literally asks for that form (use Baku `directed` scenes for any other 3D object). In project JSON and the API, put `shape`, `orbit`, `light`, `roughness` and `samples` inside the shot's `bloodshot` object. Developers can set `CRIMSON_BLOODSHOT_BIN` to the absolute path of a locally built Crimson Studio film.
 
-## Direct a product shot
+## Direct a studio shot
 
 The optional `bloodshot.design` object turns on the directed studio. Older takes keep their original camera, glowing ring, geometry, lights and render keys. A new design starts with a stationary camera. Set `orbit` to zero for a stationary subject, too.
 
-Try the [amber bottle](../../examples/direction/bloodshot/amber.json) or [twisted vessel](../../examples/direction/bloodshot/prism.json) on the shot above. The file holds the complete `bloodshot` object. A patch changes only the fields it names.
+Optional fixture files exist under `examples/direction/bloodshot/` (`amber.json`, `prism.json`) for testing `perfume` and `vessel` controls. Each file holds a complete `bloodshot` object; a patch changes only the fields it names.
 
 ```sh
 bin/crimson direction study --local --quality preview --review 2
-bin/crimson scene study bottle --file examples/direction/bloodshot/amber.json
-bin/crimson render study --shot bottle --budget 0
-printf '%s\n' '{"design":{"lift":0.68,"aim":0.58,"distance":1.5}}' > reveal.json
-bin/crimson scene study bottle --patch reveal.json
+bin/crimson scene study <shot_id> --file <studio-config.json>
+bin/crimson render study --shot <shot_id> --budget 0
+printf '%s\n' '{"design":{"lens":72,"aim":0.52,"distance":1.4}}' > adjust.json
+bin/crimson scene study <shot_id> --patch adjust.json
 bin/crimson direction study --quality final
-bin/crimson render study --shot bottle --budget 0
+bin/crimson render study --shot <shot_id> --budget 0
 ```
 
-The [studio control reference](SCENE.md) also supplies the model with supported fields and limits. Use the same profile, body, trim, label and physical dimensions across angles. Copy the setup to the next shot and change the lens, starting yaw or lighting. A shot can photograph one product, title or screen. Use a shared Baku set for several objects, imported meshes or a larger environment.
+The [studio control reference](SCENE.md) also supplies the model with supported fields and limits. Use the same profile, body, trim, label and physical dimensions across angles. Copy the setup to the next shot and change the lens, starting yaw or lighting. A shot can photograph one supported studio subject, title or screen. Use a shared Baku set for other 3D subjects, multiple objects, imported meshes or environments.
 
-The bottle can hold a separately tinted body of liquid behind thick glass. Its fill level stays fixed during a turn. The stopper, with its two metal bands, lifts clear of the atomizer. A foil label follows the face through the turn. The brand font controls the lettering. An identical headline with different tracking or capitalization is suppressed in the lower third. For a new turned shape, trace the outline in radius and height and return along the inside wall for a hollow vessel. Flutes deform both surfaces. The film builds geometry once per render process and reuses it over the shot.
+Shape-specific controls: for a lathe-turned `vessel`, trace the outline in radius and height and return along the inside wall for a hollow piece (flutes deform both surfaces). For `perfume` (only when a stoppered bottle is explicitly requested), `level` and `liquid` add an interior liquid body behind transmissive glass, `lift` raises the stopper, and `label` adds a tracked foil mark (`label` also works on `monolith`). An identical headline with different tracking or capitalization is suppressed in the lower third. The film builds geometry once per render process and reuses it over the shot.
 
 The key can travel through the shot. Subject-linked reflection cards put strips of light on the silhouette without reflecting on the floor. A colored `glow` adds a luminous gradient to the cove. A physical lens uses a 24 mm sensor height and 10 cm scene units. Grain, bloom, print response and vignette are opt-in.
 
@@ -113,7 +113,7 @@ The key can travel through the shot. Subject-linked reflection cards put strips 
 
 Directed shots land on the exact starting and ending poses. A one-frame shot holds its start. Interior frames center the shutter on the eased move and evaluate the key light at the center. Exposure spans at most 4% of the move to avoid distorting a very short turn. A trimmed section uses the original shot clock. Stock shots without a `design` retain their original timing.
 
-For example, a bottle starting at `yaw: 34` with `orbit: -36` finishes at −2°. Set the next shot's yaw to −2° to hold that pose while changing the lens. For natural motion, try a small turn against a broad source, with a steady camera while the stopper rises. A luminous backdrop helps define a clear bottle at modest sample counts.
+For example, a subject starting at `yaw: 34` with `orbit: -36` finishes at −2°. Set the next shot's yaw to −2° to hold that pose while changing the lens. For natural motion, try a small turn against a broad source, with a steady camera while a part moves or focus pulls. A luminous backdrop helps define clear transmissive geometry at modest sample counts.
 
 ### Review and render cost
 
@@ -165,10 +165,10 @@ On an M2 Max, a two-second 24 fps perfume turn at 960×540 and eight samples too
 ## Plan a longer edit
 
 ```sh
-bin/crimson init "Lighthouse" --id lamp --fps 24 --brief "A keeper lights the lamp"
-bin/crimson plan lamp --template --min 3m --target 5:00 --max 6m
-bin/crimson show lamp
-bin/crimson plan lamp --template --target 30:00 --max 35m
+bin/crimson init "<title>" --id <project_id> --fps 24 --brief "<your brief>"
+bin/crimson plan <project_id> --template --min 3m --target 5:00 --max 6m
+bin/crimson show <project_id>
+bin/crimson plan <project_id> --template --target 30:00 --max 35m
 ```
 
 The offline template creates a timed outline. It replaces the current storyboard. Omit `--template` to use the configured planner, which can incur provider costs. Lengths are in seconds, clock notation or units such as `3m` or `1h`. Omitted fields keep saved settings. Use `--auto-length` to clear the range, or `--max auto` to clear a single field. Projects save integer milliseconds in `story_length.min_ms`, `target_ms` and `max_ms`.

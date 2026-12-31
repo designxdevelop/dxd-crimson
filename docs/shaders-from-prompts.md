@@ -17,9 +17,9 @@ The writing step may cost money. Previewing an already prepared local setup does
 
 Leave out anything that doesn't matter. A short note can be enough.
 
-> Keep the dial black. When it turns, I want a narrow fan of light to sweep across the circular tool marks. Leave the white lettering matte. Don't move the camera.
+> Keep the jug glazed deep black. When it turns, I want a narrow fan of light to sweep across the brushed bands around its shoulder. Leave the white lettering matte. Don't move the camera.
 
-The fan calls for a directional reflection. Painted bright stripes would stay bright when the dial turns. If the lettering and the dial share a single material with no mask or separate geometry, the writer needs to flag that before promising independent control.
+The fan calls for a directional reflection. Painted bright stripes would stay bright when the jug turns. If the lettering and the glaze share a single material with no mask or separate geometry, the writer needs to flag that before promising independent control.
 
 ## Two treatments of the same coast
 
@@ -52,7 +52,7 @@ Compare the two JSON files as JSON. The second camera should resolve to the same
 
 | If you want… | Describe the behavior | Where to start |
 | --- | --- | --- |
-| A satin metal product | Which way the brushing runs and how a reflection stretches across it | Bloodshot studio controls for supported products. Baku grain and anisotropy for a local axis or concentric marks. |
+| A satin metal surface | Which way the brushing runs and how a reflection stretches across it | Bloodshot studio controls only when the brief literally matches a Bloodshot studio template. Otherwise Baku grain and anisotropy for a local axis or concentric marks. |
 | Dyed glass | How the thin lip and thick foot differ when backlit | Baku transmission and absorption through a closed solid. State the tint and thickness in metres. |
 | A wet wall | Where the wet edge sits and whether the wall moves through it | World coordinates for a shared water height. Object coordinates for marks stuck to the wall. |
 | A flat illustration | Which faces get ink, how many tones and whether the contour responds to the viewer | Unlit color, directional bands and a facing mask. Leave out physically based highlights if the brief rules them out. |

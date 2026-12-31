@@ -27,7 +27,7 @@ Use Ctrl for Command (⌘) and Alt for Option on Windows and Linux. Right-click 
 
 ## Cut video on beats
 
-In the 2.4 development build, choose the sound with the clearest pulse. A drum track works well. Beat detection runs locally on just the trimmed part of the clip.
+Choose the sound with the clearest pulse. A drum track works well. Beat detection runs locally on just the trimmed part of the clip.
 
 1. Select the audio clip and click **Detect beats** in its inspector or above the timeline. For a rendered Bloodsynth music clip, Crimson uses the score's quarter notes, including rests and repeats.
 2. Play or scrub the timeline. The small ticks under the ruler mark beats. Lines on the video track show the proposed splits. Click the timecode to go to the displayed cut, or use the arrows to review the others.
@@ -121,7 +121,7 @@ Select words as in any text and press Delete: they are gone from the video. Sele
 
 Cuts and wording edits update captions made in Words and the times of the highlights. If you rewrote a cue with a different word count in Motion, Crimson keeps your text and prompts you to review it. **Make the captions again** replaces the Words captions and keeps separately imported subtitles. Export a fresh SRT after a cut. The previous file stays on disk.
 
-An agent can do the same: "Cut this interview down to the part about the lighthouse."
+An agent can do the same: "Cut this interview down to the part about the ferry timetable."
 
 ## Takes
 

@@ -30,9 +30,9 @@ Use only the parts you need. A lens number is optional. “The foreground ropes 
 
 **A local product render**
 
-> Frame a brushed steel watch at dial height. Turn it just far enough for the window reflection to cross the bevel. Keep the room dark in the metal. As the reflection clears, the stopped second hand ticks once.
+> Frame a brushed steel kettle at handle height. Turn it just far enough for the window reflection to cross the curved body. Keep the room dark in the metal. As the reflection clears, a bead of water runs down the side.
 
-The moving reflection describes the shape of the edge. The tick carries the story.
+The moving reflection describes the shape of the curve. The bead carries the story. Custom 3D objects use Baku or an imported mesh unless the brief literally matches one of Bloodshot’s studio templates.
 
 **A wide exterior**
 

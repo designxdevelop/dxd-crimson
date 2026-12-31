@@ -1,6 +1,12 @@
-# Crimson 2.3
+# Crimson
 
 Crimson is a free, open-source video studio for Mac, Windows and Linux. Direct a 3D scene, cut footage and mix sound on one timeline. Work in the desktop editor or ask a coding agent to edit the same project.
+
+## Current release
+
+- **Current version:** **2.5.3** (macOS Apple silicon) · **2.5.0** (Windows x64 & Linux x86-64 / ARM64)
+- **Highlights:** Prompt-driven 3D direction with strict Bloodshot/Baku routing (no hardcoded stock object defaults), bundled Explore Demo Project & interactive Getting Started walkthrough, 16 SPP Bloodshot defaults, beat cuts, speed ramps, transitions, smart reframing, tracking, Vision matting, color grading & `.cube` LUTs, 18 motion-graphics templates, and the pure-Blood 5-bus audio mixer.
+- See the [release notes and version history](#release-notes-and-history) at the bottom for full changelogs.
 
 **[Watch The Trouble With One Drop · 1:26](https://designxdevelop.com/tools/crimson/#theater)** · [Download Crimson](#make-your-first-video) · [Open four starter projects](https://designxdevelop.com/tools/crimson/crimson-2-starter-scenes.zip) · [Docs and prompts](https://designxdevelop.com/tools/crimson/docs/)
 
@@ -8,13 +14,11 @@ Crimson is a free, open-source video studio for Mac, Windows and Linux. Direct a
 
 We made *The Trouble With One Drop* in Crimson. Pip sets out to paint the C and ends up painting an ocean. [At 1:02](https://designxdevelop.com/tools/crimson/one-drop.mp4#t=62), the film cuts to the editor so you can see how we made him wave.
 
-## New in 2.3
-
-> **Local 2.4 & 2.5 development build:** Beat cuts, multi-point speed ramps, real transitions & effect presets, smart reframing, linked music loops & sections, object tracking, masking & background removal, color grading & `.cube` LUTs, 18 motion-graphics templates, and the 5-bus audio mixer with sidechain ducking and stem exports are working locally on this branch (not yet published). See the [roadmap](docs/roadmap.md#24--25--creative-video-editing-motion--finishing-local-build) and [platform parity notes](docs/platform-parity.md#creative-editing-and-finishing-in-24-and-25).
+## Offline music and sound effects
 
 **Write music offline.** Open **Music** to play a bass line, try chords or build a drum beat. Choose from 12 instruments and an eight-piece kit. **Note** plays a single note or chord. **Loop** gives you up to 16 editable steps. Layer clips at the same playhead position, then choose **Edit music** to change any part. [Make your first loop](docs/editing.md#notes-chords-and-loops) or [use the CLI or MCP](docs/command-line.md#offline-instruments-and-loops).
 
-**Try 32 new sound effects.** Open **Effect** to browse 48 sounds, including whip pans, confirmation tones, Foley, ambience and drums. Adjust pitch, force and variation, then choose **Add at playhead**. [Explore the effects](docs/editing.md#sound-effects).
+**Built-in sound effects.** Open **Effect** to browse 48 sounds, including whip pans, confirmation tones, Foley, ambience and drums. Adjust pitch, force and variation, then choose **Add at playhead**. [Explore the effects](docs/editing.md#sound-effects).
 
 [Bloodsynth](https://github.com/LordEmonad/bloodsynth) powers both tools on Mac, Windows and Linux. Each clip saves its settings and a stereo WAV in the project.
 
@@ -44,14 +48,14 @@ curl -fsSL https://github.com/designxdevelop/dxd-crimson/releases/latest/downloa
 2. [Compare Pip’s wave and bow](https://designxdevelop.com/tools/crimson/docs/#first-edit). To try it in Crimson, select **A little hello**, open **Acting**, change **Wave** to **Bow** and choose **Preview shot**.
 3. On any platform, try [trimming 12 frames](https://designxdevelop.com/tools/crimson/docs/#edit-footage) from the original shot. Choose **Export** and select H.264 MP4 to save a copy.
 
-On Windows and Linux, use **2.1.0 or later** to render new Film shots. Run `crimson doctor` to check the local renderer. See [GPU requirements and driver checks](docs/platform-parity.md#local-film-rendering).
+On Windows and Linux, run `crimson doctor` to check the local Film renderer. See [GPU requirements and driver checks](docs/platform-parity.md#local-film-rendering).
 
 ## What you can make
 
 | Try this | Start here |
 | --- | --- |
 | **A character short.** Follow the same robot from a wide shot into a close-up while snow keeps falling. | [Watch Snow day](https://designxdevelop.com/tools/crimson/#example-snow) · [Direct the cast](docs/character-film.md) |
-| **A product spot.** Turn a glass bottle under a moving light and leave room for the name. | [Open the OOPS example](https://designxdevelop.com/tools/crimson/#example-oops) · [Import a GLB](docs/mesh-import.md) |
+| **A 3D showcase.** Light your own imported GLB model or custom 3D set under a moving key light and leave room for titles. | [Import a GLB](docs/mesh-import.md) · [Build a 3D set](docs/baku-scenes.md) |
 | **A timed effect.** Make an actor jump as a fountain starts, then turn and bow. | [Try the fountain](https://designxdevelop.com/tools/crimson/#example-fountain) · [Build a 3D set](docs/baku-scenes.md) |
 | **A launch film.** Record an app or a web page, animate the title and cut a vertical version. | [Recording](docs/recording.md) · [Web shots](docs/website-motion.md) · [Motion](docs/motion-editor.md) |
 | **An interview or podcast.** Cut a line from the transcript, add captions and export the finished cut or a Resolve timeline. | [Edit by text](docs/editing.md#cut-the-words) · [Export formats](docs/exports.md) |
@@ -68,9 +72,9 @@ Choose **Local 3D** and **Storyboard only** to review the plan first. A provider
 
 ## Editing in Crimson
 
-**In development for 2.4** · Select a sound and choose **Detect beats** to [preview and apply video cuts](docs/editing.md#cut-video-on-beats). Skip individual beats, adjust the timing by frames or undo the whole batch. Beat snapping starts off.
+Select a sound and choose **Detect beats** to [preview and apply video cuts](docs/editing.md#cut-video-on-beats). Skip individual beats, adjust the timing by frames or undo the whole batch. Beat snapping starts off.
 
-Drag a clip edge to trim, press **S** to split at the playhead, or open **Words** to cut speech by its transcript. In **Motion**, animate text and layers with keyframes. In **Workshop**, preview an edit plan before applying it.
+Drag a clip edge to trim, press **S** to split at the playhead, or open **Words** to cut speech by its transcript. Use speed ramps, transitions, smart reframing, 2D tracking, masking & background removal, color grading & `.cube` LUTs, and the 5-bus audio mixer right on the timeline. In **Motion**, animate text and layers with keyframes. In **Workshop**, preview an edit plan before applying it.
 
 **Keep effects in sync.** Leave **Pinned to shot** on when you add a sound so it follows the action as you trim earlier clips. Select it and choose **Edit sound** to change the take without moving it.
 
@@ -147,14 +151,19 @@ python3 tests/test_color.py             # HDR, alpha, playback and framing
 python3 tests/test_studio.py            # command line and local automation API
 python3 tests/test_beats.py --render    # beat detection, editing, undo and mixed-rate export
 python3 tests/test_story_length.py --with-mock  # timing and section continuity
-python3 tests/test_bloodshot.py          # product, lettering and screen renders
+python3 tests/test_bloodshot.py          # studio, lettering and screen renders
 python3 tests/test_film_gpu.py --hardware  # verify the GPU and decode three moving shots
 python3 tests/test_films.py             # short films, with a stand-in for the paid models
 ```
 
 [Architecture](ARCHITECTURE.md) describes the project format, the native parts, the bridges and the API. To look inside finished projects, copy a folder from [examples](examples) into `~/Movies/Crimson/projects/`, or make a small one with editable layers: `python3 examples/motion-study/create.py "$HOME/Movies/Crimson"`.
 
-[Release notes](https://github.com/designxdevelop/dxd-crimson/releases) · [Crimson 1.x archive](docs/release-history.md) · [Roadmap](docs/roadmap.md)
+## Release notes and history
+
+- [GitHub Releases](https://github.com/designxdevelop/dxd-crimson/releases) (full changelogs and platform downloads)
+- [Crimson 1.x archive](docs/release-history.md)
+- [Roadmap](docs/roadmap.md)
+- [Platform parity notes](docs/platform-parity.md)
 
 ## License
 

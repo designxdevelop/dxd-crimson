@@ -1,6 +1,6 @@
 # Direct a Baku scene
 
-Use **Cinemify Storyboard** to describe a set, the changes that happen on it, and what each camera should reveal. Turn on **Prefer Local 3D** for a local render. For example, ask for a tide gauge that lights as a flock crosses its dial. In a second shot, ask for a close view of the same mechanism from the waterline, after the flock has passed.
+Use **Cinemify Storyboard** to describe a set, the changes that happen on it, and what each camera should reveal. Turn on **Prefer Local 3D** for a local render. For example, ask for a tide gauge that lights as a flock crosses its marker. In a second shot, ask for a close view of the same mechanism from the waterline, after the flock has passed.
 
 Baku uses Blender and Cycles locally. The storyboard planning step can still require a model. A saved scene needs no model call to render again. Keep the scene data to revise components by ID and the saved `.blend` to inspect the mesh data, curves, lights and node trees.
 
@@ -38,7 +38,7 @@ Ambient waves, ripples, particles, clouds, liquid shapes and texture flow use th
 
 ## Label a prop
 
-Give each `letters` object its own `text` for a dial mark, a sign or raised type. The text stays with the prop across cuts. Use a parent group to turn the label and the prop together. For example, add this object to a panel whose top face sits at `z = 0`.
+Give each `letters` object its own `text` for a marker, a sign or raised type. The text stays with the prop across cuts. Use a parent group to turn the label and the prop together. For example, add this object to a panel whose top face sits at `z = 0`.
 
 ```json
 {
@@ -103,7 +103,7 @@ All channels turn about the origin together, including the normal directions. Po
 
 ### Transparent solids, fibers and metal
 
-Separate a surface reflection from what happens inside the object. A clear vase can have near-white reflections, a pale rim and a richly colored foot. Use a profile that returns to the axis after tracing the outside, lip, inner wall and floor. That gives the material a closed volume while the mouth stays open.
+Separate a surface reflection from what happens inside the object. A clear glass body can have near-white reflections, a pale rim and a richly colored base. Use a profile that returns to the axis after tracing the outside, lip, inner wall and floor. That gives the material a closed volume while the opening stays open. The profile and flutes below are syntax only; author the shape for your own object.
 
 ```json
 {
@@ -112,7 +112,7 @@ Separate a surface reflection from what happens inside the object. A clear vase 
     "absorption": {"color": "#FFB641", "distance": 0.012}
   }],
   "objects": [{
-    "id": "vase", "type": "lathe", "material": "amber",
+    "id": "glass-01", "type": "lathe", "material": "amber",
     "profile": [[0,0],[0.043,0],[0.055,0.064],[0.032,0.125],[0.032,0.14],[0.028,0.14],[0.028,0.125],[0.051,0.064],[0.039,0.011],[0,0.011]],
     "flutes": {"count": 18, "depth": 0.039, "weights": [0,0,1,0.75,0,0,0.75,1,0,0]}
   }],
@@ -128,7 +128,7 @@ Separate a surface reflection from what happens inside the object. A clear vase 
 - **Surface treatments.** `coatTint`, `coatIor`, `sheenTint`, `sheenRoughness`, `subsurfaceScale` in metres and `subsurfaceRadius` in relative RGB distances refine the matching surface weights. `"thinFilm":{"nm":430,"ior":1.36}` sets optical interference thickness in nanometres and its refractive index.
 - **Reflection cards.** Lamps can select diffuse, glossy, transmission and volume rays. A shaped card can also affect shadows and the camera separately. A thin box with an unlit gradient and `"rays":{"camera":false,"shadow":false,"diffuse":false,"glossy":false,"volume":false}` appears through the glass. All paths default to visible. These are art direction controls for cases where manipulating actual light alone cannot achieve the intended effect.
 
-An area light accepts `height` separately from `size` (width), `round` for a disk or ellipse and `spread` in degrees. Keep a curved product still and animate the light's position and target for a traveling highlight. `flutes` on a lathe deform the actual silhouette. Depth is a fraction of the local radius. The optional weights list follows the profile rows. Phase and twist are in degrees. Crest adjusts the shape of the ridges.
+An area light accepts `height` separately from `size` (width), `round` for a disk or ellipse and `spread` in degrees. Keep a turned object still and animate the light's position and target for a traveling highlight. `flutes` on a lathe deform the actual silhouette. Depth is a fraction of the local radius. The optional weights list follows the profile rows. Phase and twist are in degrees. Crest adjusts the shape of the ridges.
 
 An open curve can animate `draw` from 0 to 1. The endpoint moves along the actual curve, allowing a pen to leave a line or a signal to advance through an existing set. Like other keyed properties, the ending state carries into the next shot.
 

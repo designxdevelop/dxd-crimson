@@ -1,8 +1,8 @@
 # Crimson roadmap
 
-## 2.4 & 2.5 · Creative video editing, motion & finishing (local build)
+## 2.4 & 2.5 · Creative video editing, motion & finishing (shipped in 2.5.x)
 
-All 2.4 and 2.5 capabilities are implemented locally on `t3/crimson-2-4-creative-editing` (nothing published). Every feature shares one cohesive model, one undo contract (`save_edit_group`), the native 4-tab shot inspector (**Clip | Timing | Look | Frame**), the timeline **Mixer** sheet, and unified **Workshop → Graphics** templates — with CLI and MCP parity and 2.3.0 backwards compatibility (`omit_empty` optional fields).
+All 2.4 and 2.5 capabilities are shipped in Crimson 2.5.x. Every feature shares one cohesive model, one undo contract (`save_edit_group`), the native 4-tab shot inspector (**Clip | Timing | Look | Frame**), the timeline **Mixer** sheet, and unified **Workshop → Graphics** templates — with CLI and MCP parity and 2.3.0 backwards compatibility (`omit_empty` optional fields).
 
 ### 2.4 · Creative video editing
 
@@ -20,7 +20,7 @@ All 2.4 and 2.5 capabilities are implemented locally on `t3/crimson-2-4-creative
 - **Animated title & motion-graphics templates.** Expanded `graphics.blood` library (18 built-in templates including 9 new 2.5 titles/callouts/social/behind-subject templates) plus `save-selection` to turn any project layer selection into a reusable template.
 - **Audio mixer, FX, sidechain & stems.** 5-bus mixer (`video`, `voice`, `music`, `effects`, `master`) with equal-power pan, mute/solo, HPF, 3-band EQ, compressor, reverb, Voice→Music sidechain ducking, LUFS loudness normalization/measurement, and frame-exact sample-aligned WAV/FLAC stem exports. Legacy projects without `mixer` or `pan` keep the exact 2.3.0 `mix_args` path.
 
-Remaining open choices before any public release: whether to add an explicit **"Save beat grid"** bundle sidecar (preview stays strictly read-only) and whether to build a separate Montage / Auto-Arrange tool for alternate footage. Windows x64 linking and runtime verification remain pending (see [platform parity](platform-parity.md#creative-editing-and-finishing-in-24-and-25)).
+Remaining open choices: whether to add an explicit **"Save beat grid"** bundle sidecar (preview stays strictly read-only) and whether to build a separate Montage / Auto-Arrange tool for alternate footage. Windows x64 linking and runtime verification remain pending (see [platform parity](platform-parity.md#creative-editing-and-finishing-in-24-and-25)).
 
 ## 1.5 · Implemented
 

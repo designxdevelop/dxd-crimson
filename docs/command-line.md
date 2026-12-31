@@ -32,20 +32,20 @@ crimson render light --budget 0
 
 ### Combine local 3D and AI video
 
-Use `crimson plan light --mixed --brief "Open on a 3D lighthouse, cut to AI video of its keeper, then return to the same tower."` to replace a storyboard. To keep the existing shots and change the mode, use `crimson direction light --mixed`.
+Use `crimson plan light --mixed --brief "Open on a 3D harbour crane, cut to AI video of its operator, then return to the same crane."` to replace a storyboard. To keep the existing shots and change the mode, use `crimson direction light --mixed`.
 
 Check `crimson render light --dry-run` for the methods and media estimate. `crimson preview-film light` saves eligible local renders and reports `needs_setup` if missing clips prevent assembly. `render --preview` changes quality and can still order AI clips.
 
 ### Bring in a model or a light
 
 ```sh
-crimson prop light flask --file flask.glb
+crimson prop light crate --file crate.glb
 crimson panorama light courtyard --file courtyard.hdr
 crimson prop light --json
 crimson panorama light --json
 ```
 
-The local writer can refer to the names `flask` and `courtyard`. Use `crimson prop light flask --add` for an independent moving test of the model without a writing request. The panorama is available to the set through `environment.panorama.source`. It is never forced onto an existing shot. See [model placement](mesh-import.md) and [lighting](baku-scenes.md#light-a-set-from-a-location).
+The local writer can refer to the names `crate` and `courtyard`. Use `crimson prop light crate --add` for an independent moving test of the model without a writing request. The panorama is available to the set through `environment.panorama.source`. It is never forced onto an existing shot. See [model placement](mesh-import.md) and [lighting](baku-scenes.md#light-a-set-from-a-location).
 
 ## One command for everything
 
@@ -228,7 +228,7 @@ crimson audio take film audio-02 1
 
 ## Preview and apply beat cuts
 
-In the 2.4 development build, `crimson beats` reads one local sound and prints a JSON preview. Use a project and audio clip ID, a project path, or `open selected` for the sound selected in the editor.
+`crimson beats` reads one local sound and prints a JSON preview. Use a project and audio clip ID, a project path, or `open selected` for the sound selected in the editor.
 
 ```sh
 crimson beats film audio-01 --every 4 --first 2 --offset-frames -1 --skip 6,14

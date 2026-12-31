@@ -145,7 +145,7 @@ Set `review.subject` to an object or group ID for projected bounds and a 5×5 vi
 **Refine** permits one adjustment and a second verification pass. Give explicit permission in the scene for each kind of adjustment.
 
 ```json
-{"review":{"subject":"bottle","frame_subject":true,"exposure":false}}
+{"review":{"subject":"<object-id>","frame_subject":true,"exposure":false}}
 ```
 
 A common shift of up to 0.35 sensor widths per axis can protect a cropped subject when the sampled boxes fit. Exposure changes by at most one stop if every sample meets the same dark or bright condition. The verification pass rolls back an ineffective exposure change or a shift that still leaves the subject hidden or cropped. The checks never relight the scene. Leave the flags off for intentional crops, silhouettes, unlit worlds and unconventional exposures. Review the actual clip for composition between samples, motion, interactions and artistic intent.
@@ -201,7 +201,7 @@ python3 -m unittest -v tests.test_directed_blender tests.test_bridges.BlenderBri
 
 ## Local validation
 
-With Blender 5.1.2 on an M2 Max, the original six-frame product template at 960×540 and 16 samples took 44.56 seconds using CPU defaults. The same template with a warm Metal device took 5.92 seconds. Decoded clip SSIM was 0.9974. The 1920×1080 studio still took 35.55 seconds at 96 samples while another local Blender job was running. Its 60-frame preview at 1280×720, 24 fps and 24 samples took 276.77 seconds on the shared GPU. These measurements depend on hardware, competing jobs, scene complexity and warm-up.
+With Blender 5.1.2 on an M2 Max, the legacy six-frame product template at 960×540 and 16 samples took 44.56 seconds using CPU defaults. The same template with a warm Metal device took 5.92 seconds. Decoded clip SSIM was 0.9974. The 1920×1080 studio still took 35.55 seconds at 96 samples while another local Blender job was running. Its 60-frame preview at 1280×720, 24 fps and 24 samples took 276.77 seconds on the shared GPU. These measurements depend on hardware, competing jobs, scene complexity and warm-up.
 
 The development renders included the studio, both observatory angles, the balloon and the unlit print. All 240 frames across five motion tests decoded without a blank or duplicate frame. Inspection led to a smoother vessel profile, corrected fabric contact and plant placement, and a curved-surface check that avoids treating invisible Bézier handles as a crop. A dark architectural test exposed crushed shadows under the first linear contrast operator. The revised grade retained dark blue surface detail at the same exposure. The tests also decode moving pixels, inspect linked data after reopening a saved scene and verify recovery after a failed encode with a deliberately truncated frame.
 

@@ -77,7 +77,7 @@ For 2.3, 80 additional renders covering all 12 instruments, drum hits, chords an
 
 After building Crimson, run `python3 tests/test_bloodsynth.py` and `python3 tests/test_bloodsynth_music.py` for the CLI and MCP checks and `python3 tests/test_audition.py` for the speaker-free mixer test.
 
-## Beat cuts in development for 2.4
+## Beat cuts (shipped in 2.5.x)
 
 All three desktops share the same editor controls, CLI and MCP implementation. Imported audio uses the bundled FFmpeg decoder. Rendered Bloodsynth parts use the saved score. The preview lives in the editor window. Applied cuts use regular shots and the existing take ID, so older projects need no conversion.
 
@@ -93,7 +93,7 @@ The shared Blood code compiled to Windows x64 object files. Linking the Windows 
 
 ## Creative editing and finishing in 2.4 and 2.5
 
-All 2.4 and 2.5 features share the same project model, undo history (`save_edit_group`), inspector tabs (**Clip | Timing | Look | Frame**), timeline **Mixer** sheet, focused **Templates** sheet (with **More in Workshop**), CLI and MCP implementations across macOS, Linux and Windows.
+All 2.4 and 2.5 features are shipped in Crimson 2.5.x. They share the same project model, undo history (`save_edit_group`), inspector tabs (**Clip | Timing | Look | Frame**), timeline **Mixer** sheet, focused **Templates** sheet (with **More in Workshop**), CLI and MCP implementations across macOS, Linux and Windows.
 
 | Capability | macOS | Linux / Windows C port |
 | --- | --- | --- |
@@ -106,12 +106,12 @@ All 2.4 and 2.5 features share the same project model, undo history (`save_edit_
 
 All 10 `@export("crimson_blood_*")` primitives are linked unconditionally across macOS, Linux and Windows (`CRIMSON_BLOOD_LINKED` and legacy C/Obj-C `#else` fallbacks were removed). Standalone C harnesses (`tests/test_motion.sh`, `tests/test_decoding.sh`, `ci/player/run.sh`) link `blood build --emit cdylib` when `blood` is installed, with `tests/blood_harness_stub.c` used only in bloodless offline player containers where `motion=None`.
 
-**Verified locally (Crimson `2.5.0`, unpublished):**
+**Verified locally (Crimson `2.5.x`, shipped):**
 - **Apple M2 Max (macOS):** `./scripts/build.sh` (`ok: check`, 650/650 Blood tests, 0 non-advice lint warnings/errors, `crimson 2.5.0`), `bash tests/test_motion.sh` (linking real `libcrimson_blood.dylib`, `Crimson compositor tests passed`), `bash tests/test_decoding.sh` (real `cdylib` and stub fallback), all 9 Python E2E suites (`test_color.py` with exact SDR `[454, 708, 872, 940]`, PQ `[771, 876, 923, 940]` and HLG `[692, 847, 916, 940]` fades and pure-Blood mono WAV loudness boost, `test_beats.py --render`, `test_motion_pixels.py`, `test_bloodsynth_music.py`, `test_over.py`, `test_studio.py`, `test_15_workflow.py`, `test_24_creative.py --render` and `test_25_finishing.py --render`), and all 30 `ci/editor.py` UI layout renders (`1440×900`, `720×760`, `480×520`).
 - **Linux ARM64 (`crimson-release-linux:arm64` via OrbStack):** `blood check`, `blood build --release` (0 clang warnings), **650/650** Blood tests, `test_beats.py --render`, `test_24_creative.py --render`, and `test_25_finishing.py --render`.
 - **Linux AMD64 (`crimson-release-linux:amd64` via OrbStack):** `blood check`, `blood build --release` (0 clang warnings), **650/650** Blood tests (including 64-pixel Rec.2020 blue grade and chroma blue regression checks), `bash tests/test_decoding.sh` (real `cdylib` and stub fallback), `test_beats.py --render`, `test_24_creative.py --render`, `test_25_finishing.py --render`, and `test_color.py` (SDR `[454, 708, 871, 940]`, PQ `[771, 876, 923, 940]`, HLG `[692, 848, 917, 940]`).
 - **Windows x64 LLVM IR:** `blood build --release --emit ir --target x86_64-pc-windows-msvc` emitted all 274 shards cleanly.
-- **Remaining gaps before publication:** Linking and running the Windows x64 desktop application (editor, FFmpeg fallback, Vision fallback and exports on real Windows hardware) and physical Linux GPU / desktop runs remain untested.
+- **Remaining gaps:** Linking and running the Windows x64 desktop application (editor, FFmpeg fallback, Vision fallback and exports on real Windows hardware) and physical Linux GPU / desktop runs remain untested.
 
 ## Local Film rendering
 

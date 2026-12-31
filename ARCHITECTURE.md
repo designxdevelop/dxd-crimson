@@ -198,7 +198,7 @@ A film keeps the people, places and things that have to look the same in every s
     {
       "id": "shot-04",
       "kind": "gemini_veo",
-      "prompt": "Close, on the steps. Ida pulls a rolled letter from the bottle and reads.",
+      "prompt": "Close, on the steps. Ida pulls a rolled letter from the satchel and reads.",
       "cast": ["Ida"],
       "dialogue": "Ida: Is anybody there?"
     }
@@ -317,7 +317,7 @@ Each template MUST:
 - Return a concise JSON-serializable summary object `{ template, objects, frames, camera }`.
 
 Templates:
-- `bridges/baku/product_turntable.js` — Studio cyclorama, glossy obsidian/metallic product hero monolith + glowing accent ring + orbital 3D camera animation.
+- `bridges/baku/product_turntable.js` — Legacy studio template (studio cyclorama, glossy obsidian/metallic product hero monolith + glowing accent ring + orbital 3D camera animation). Use it only when the brief literally matches a Bloodshot studio template; other custom 3D objects use Baku or an imported mesh.
 - `bridges/baku/title_monolith.js` — Extruded 3D typography (`headline` + `subheadline`) with dramatic crimson/brand rim lighting, reflective dark floor, and cinematic push-in camera move.
 - `bridges/baku/device_showcase.js` — Sleek chamfered 3D display slab framed in dark anodized aluminum; loads `PARAMS.image_path` (if provided) onto the emissive screen material (without one, an interface in the brand's colors), with smooth hero tilt & dolly.
 
@@ -339,6 +339,8 @@ blender -b --factory-startup --python bridges/blender/render_scene.py -- \
   --template product_hero \
   --save-blend /path/to/scene.blend
 ```
+`product_hero` is a legacy studio template. Route to it only when the brief literally matches a Bloodshot studio template; other custom 3D objects use Baku or an imported mesh.
+
 Or with an existing `.blend` file:
 ```sh
 blender -b /path/to/existing.blend --python bridges/blender/render_scene.py -- \

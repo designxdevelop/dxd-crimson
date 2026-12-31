@@ -157,7 +157,7 @@ The 1.5 proposal for a full AI-native storytelling, video, motion-graphics and e
 
 ### Beat cuts
 
-In the 2.4 development build, call `crimson_beats` to preview splits on the main video track. The source audio stays fixed. Use a local clip ID or choose `open` and `selected` explicitly.
+Call `crimson_beats` to preview splits on the main video track. The source audio stays fixed. Use a local clip ID or choose `open` and `selected` explicitly.
 
 ```json
 {"project_id":"film","clip_id":"audio-01","action":"preview","every":4,"first":2,"offset_frames":-1,"skip":[6,14]}
