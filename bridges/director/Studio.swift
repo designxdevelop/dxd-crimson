@@ -14,7 +14,7 @@ import FoundationModels
 // dialogue, assembly or independent subject motion requires a different set.
 @available(macOS 26.0, *)
 @Generable struct Product {
-    @Guide(description: "Use vessel for one continuous turned object, perfume for a bottle with a stopper, monolith for a block. Use set for other shapes.", .anyOf(["set", "vessel", "perfume", "monolith"]))
+    @Guide(description: "Use set by default. Only choose vessel for one explicitly requested lathe-turned object, perfume ONLY when the brief literally asks for a bottle with a stopper, or monolith ONLY for a plain block.", .anyOf(["set", "vessel", "perfume", "monolith"]))
     var shape: String
     @Guide(description: "Single object and defining features, one clause.")
     var subject: String
@@ -52,7 +52,7 @@ import FoundationModels
     static func candidate(_ input: Request) -> Bool {
         guard input.allow_studio == true, !SurfaceDetail.wantsScene(input) else { return false }
         let request = words(input.brief + " " + input.direction)
-        return !request.isDisjoint(with: ["vase", "vessel", "perfume", "flacon", "monolith", "urn", "bottle", "bloodshot"])
+        return !request.isDisjoint(with: ["vase", "vessel", "perfume", "flacon", "monolith", "urn", "bottle"])
             && request.isDisjoint(with: ["landscape", "outdoors", "beach", "room", "hands", "hand", "people", "multiple",
                                          "group", "other", "table", "assembly", "baku", "artwork", "letters", "label", "logo"])
     }

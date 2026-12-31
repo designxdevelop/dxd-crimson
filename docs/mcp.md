@@ -8,14 +8,14 @@ Crimson exposes one MCP prompt, `create_video`, for any kind of video: a film, e
 
 The prompt turns the agent into a creative collaborator. It explores what the user wants to make, asks one to three useful questions at a time, and reads whatever links, images or files they supply. Before planning, it pitches two to four distinct creative directions and lets the user choose, mix or keep riffing. It can lean on any Crimson capability the idea calls for, including local 3D worlds, shaders, motion graphics, generated images or film, captured pages, voice, music and sound. Once the user is happy with the direction, it creates the project, writes the storyboard, presents the shot list and helps with the next step.
 
-In OpenCode, the top-level `/crimson` command runs the same flow, for example `/crimson a 20-second film about a lighthouse in a storm`. The same flow is the portable [Crimson skill](../skills/crimson/SKILL.md): `crimson setup` writes it to `~/.agents/skills/crimson/SKILL.md` and links it into detected harnesses, including `~/.config/opencode/skills/crimson`, `~/.claude/skills/crimson` and `~/.codex/skills/crimson`; T3 Code reads `~/.agents/skills` directly. The skill is instructions only, so register Crimson's MCP server or keep the `crimson` CLI on `PATH` for whichever harness loads it. OpenCode also lists the MCP prompt as `/crimson:create_video` with an optional idea. Other MCP clients can list and fetch it directly:
+In OpenCode, the top-level `/crimson` command runs the same flow with an optional opening idea. The same flow is the portable [Crimson skill](../skills/crimson/SKILL.md): `crimson setup` writes it to `~/.agents/skills/crimson/SKILL.md` and links it into detected harnesses, including `~/.config/opencode/skills/crimson`, `~/.claude/skills/crimson` and `~/.codex/skills/crimson`; T3 Code reads `~/.agents/skills` directly. The skill is instructions only, so register Crimson's MCP server or keep the `crimson` CLI on `PATH` for whichever harness loads it. OpenCode also lists the MCP prompt as `/crimson:create_video` with an optional idea. Other MCP clients can list and fetch it directly:
 
 ```json
 {"method":"prompts/list"}
 ```
 
 ```json
-{"method":"prompts/get","params":{"name":"create_video","arguments":{"idea":"a quiet film about a lighthouse keeper"}}}
+{"method":"prompts/get","params":{"name":"create_video","arguments":{"idea":"<your idea>"}}}
 ```
 
 A blank or omitted idea starts with a question. An unknown prompt name returns a JSON-RPC invalid-params error.
@@ -26,15 +26,15 @@ Use `crimson_provider_preview` to write a new storyboard and render it here. Fir
 
 ```json
 {
-  "project_id": "reel",
-  "brief": "Make a two minute film about the last letter sent from a lighthouse.",
+  "project_id": "<project_id>",
+  "brief": "<your brief>",
   "via": "provider",
   "shot_count": 24,
   "site_use": "story"
 }
 ```
 
-Show the user the returned `provider`, `model` and `requests` count. This example needs four writing requests. Confirm that the user agrees to potential writing charges and replacement of the existing storyboard. Only then repeat the exact same arguments with the entire returned object under `approval`. A changed brief, model, estimate or edit requires fresh approval. Use `via` set to `opencode` only when the user chooses the OpenCode CLI.
+Show the user the returned `provider`, `model` and `requests` count. Confirm that the user agrees to potential writing charges and replacement of the existing storyboard. Only then repeat the exact same arguments with the entire returned object under `approval`. A changed brief, model, estimate or edit requires fresh approval. Use `via` set to `opencode` only when the user chooses the OpenCode CLI.
 
 The writer can plan narration and sound, but this tool only buys text. A successful call returns the separate local preview path in `master_mp4`, its duration in `total_ms`, `shot_count`, `updated_at_ms` and any `note`. Set `silent` to skip the local draft soundtrack. Imported sound stays. If a shot needs paid media or an unavailable setup, the plan stops before replacing the edit. Use `crimson_preview_film` to retry a saved storyboard without ordering more writing.
 
@@ -44,9 +44,9 @@ For a new local film, check the `on_device_writer` flag in `crimson_doctor`. On 
 
 ```json
 {
-  "project_id": "reel",
-  "brief": "Make a two minute film about a lighthouse in a storm. The lamp comes on at dawn.",
-  "creative_direction": "Cobalt sky, a single warm window. Stay low over the water.",
+  "project_id": "<project_id>",
+  "brief": "<your brief>",
+  "creative_direction": "<your visual direction>",
   "silent": true
 }
 ```
@@ -61,15 +61,15 @@ The tool returns the path to the separate draft under `master_mp4`, plus `total_
 
 ```json
 {
-  "project_id": "reel",
-  "brief": "An ad for the perfume on this site. Let us feel the wind before we see the bottle. No soundtrack.",
+  "project_id": "<project_id>",
+  "brief": "<your brief>",
   "story_length": {"target_ms": 12000},
   "prefer_local_3d": true,
   "site_use": "story"
 }
 ```
 
-For a mixed storyboard, send `{"project_id":"reel","mixed_3d":true,"brief":"Open on a local 3D bottle. Cut to AI footage of a perfumer lifting it."}`. Local shots get scene instructions. AI shots keep their generation prompts, cast and dialogue. Obtain separate approval before ordering footage.
+For a mixed storyboard, set `"mixed_3d": true` alongside `project_id` and `brief`. Local shots get scene instructions derived strictly from the brief. AI shots keep their generation prompts, cast and dialogue. Obtain separate approval before ordering footage.
 
 `crimson_direction` accepts the same mode switches without rewriting the edit. Set `prefer_local_3d` to true for Local 3D or false for AI video. `mixed_3d: true` selects Mixed and cannot be combined with `prefer_local_3d: true`. Omit both to preserve the timeline’s mode.
 
@@ -84,8 +84,8 @@ Use `crimson_preview_film` with `{"project_id":"reel"}` to build a separate loca
 
    ```json
    {
-     "project_id": "reel",
-     "creative_direction": "Etched paper. Keep the light at the right edge. The ink runs uphill as the letter opens.",
+     "project_id": "<project_id>",
+     "creative_direction": "<your creative direction>",
      "prefer_local_3d": true,
      "render_3d": {"quality": "preview", "review": 1}
    }
@@ -121,11 +121,11 @@ Read `crimson_scene` with `project_id` and `clip_id`. For Baku and legacy standa
 }
 ```
 
-Objects, materials and lights merge by ID. Other arrays replace the previous value. Use `{"id":"lamp","remove":true}` inside the relevant list to remove an element. Supply `scene` instead of `patch` to replace the authored delta. A shared `world` carries the prior shot's ending pose across cuts. Set `reset_world` to true for a deliberate return to the original set. New Baku and Blender shots can take a full scene, or an existing world and an optional scene delta, in `crimson_add_shot`.
+Objects, materials and lights merge by ID. Other arrays replace the previous value. Use `{"id":"<id>","remove":true}` inside the relevant list to remove an element. Supply `scene` instead of `patch` to replace the authored delta. A shared `world` carries the prior shot's ending pose across cuts. Set `reset_world` to true for a deliberate return to the original set. New Baku and Blender shots can take a full scene, or an existing world and an optional scene delta, in `crimson_add_shot`.
 
 A targeted proposal can include `only_here: true` to preserve later angles. The same field is available beside `patch` or `scene` in `crimson_scene`. Use the current `source` to reject a stale edit. A held pose keeps the next visit unchanged even when another camera or a cutaway comes between them.
 
-Bloodshot uses a studio object instead of a shared set. Use `bloodshot` when adding a clip, then `crimson_scene` with a patch such as `{"design":{"lens":85,"aperture":4}}`. Hand-edited setups stay protected during whole-board revisions. The local scene editor accepts data only. It cannot rewrite a custom program or a supplied Blender file. Each renderer also validates its own vocabulary and device limits during rendering.
+Bloodshot uses a studio object instead of a shared set. Only use Bloodshot when the requested subject literally matches its studio templates (`title_monolith`, `device_showcase`, or `product_turntable` for a slab, lathe-turned vessel or explicitly requested bottle) — never substitute a preset shape for an unrelated subject. Use `bloodshot` when adding a clip, then `crimson_scene` with a `patch` object under `design`. Hand-edited setups stay protected during whole-board revisions. The local scene editor accepts data only. It cannot rewrite a custom program or a supplied Blender file. Each renderer also validates its own vocabulary and device limits during rendering.
 
 ## Render explicitly
 
@@ -147,7 +147,7 @@ Sound clips can carry a structured `anchor` (`shot_start`, `shot_end`, `cut`, or
 
 ## Surface rules
 
-`crimson_shader` applies or previews a material rule on an editable local shot. Read with `action: "read"` or `list`; `preview` returns the compiled patch, targets, controls, exact/approximation/missing report, limitations and render-key changes without saving; `apply` saves a named revision and binding. `undo` and `redo` restore bindings after reopening. Pass `graph` for a versioned typed rule graph or `brief` for a supported recipe such as the printed tide, chipped porcelain or dyed glass. Target `objects` (including `object#slot` for an imported finish) or an existing `material`. A shared material used outside the targets is forked automatically so siblings, printed artwork and geometry stay untouched. `scope: "here"` keeps later visits identical; `use_revision` shares a named revision and `fork: true` creates a one-shot derivative. An approximation such as the porcelain lamp tie requires `accept_approximation: true` before it can apply; a missing operation is refused with its reason. The tool never converts renderers or starts paid work.
+`crimson_shader` applies or previews a material rule on an editable local shot. Read with `action: "read"` or `list`; `preview` returns the compiled patch, targets, controls, exact/approximation/missing report, limitations and render-key changes without saving; `apply` saves a named revision and binding. `undo` and `redo` restore bindings after reopening. Pass `graph` for a versioned typed rule graph or `brief` for a natural-language material description. Target `objects` (including `object#slot` for an imported finish) or an existing `material`. A shared material used outside the targets is forked automatically so siblings, printed artwork and geometry stay untouched. `scope: "here"` keeps later visits identical; `use_revision` shares a named revision and `fork: true` creates a one-shot derivative. Any reported approximation requires `accept_approximation: true` before it can apply; a missing operation is refused with its reason. The tool never converts renderers or starts paid work.
 
 ## Timeline edits from an agent
 

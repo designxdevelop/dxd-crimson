@@ -76,6 +76,15 @@ def exercise(home):
     for concept in ("## Guided start with `/crimson`", "## Keep going", "crimson_generate_storyboard", "crimson_assemble_video"):
         assert concept in skill, concept
     assert "crimson-video" in (ROOT / ".opencode/skills/crimson-video/SKILL.md").read_text()
+    for banned in ("Made for autumn", "Tom: I thought", "Rosa, Tom", "Launch Reel", "dog, product or drawing"):
+        assert banned not in skill, banned
+    bloodshot_guide = (ROOT / "bridges/bloodshot/SCENE.md").read_text()
+    baku_guide = (ROOT / "bridges/baku/SCENE.md").read_text()
+    mcp_doc = (ROOT / "docs/mcp.md").read_text()
+    assert "First choice on Apple silicon for one product" not in bloodshot_guide
+    assert "machined dial" not in bloodshot_guide
+    assert "Keep the mark unreadable" not in baku_guide and '"lantern"' not in baku_guide
+    assert "perfume" not in mcp_doc.lower() and "perfumer" not in mcp_doc.lower()
     for name in ("direction", "cinemify_storyboard", "scene", "convert_shot", "preview_film", "make_local_preview", "provider_preview"):
         assert tools["crimson_" + name]["additionalProperties"] is False
     add = tools["crimson_add_shot"]["properties"]

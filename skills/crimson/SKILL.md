@@ -28,7 +28,7 @@ The person's opening message is anything they wrote after `/crimson` (or equival
 Once you have the gist, give them something to react to before building anything:
 
 - Show you understood: reflect their idea back in a fresh sentence or two, including the feeling and any constraints.
-- Propose two to four genuinely different directions or concepts (or one strong direction with two or three ways into it if the idea is already specific). Give each a short name, a one-sentence premise, a visual or audio hook, a rough shape or length, and the Crimson ingredients you'd lean on — a local 3D world, custom shaders and materials, motion graphics, generated images or film, voiceover, a score, filmed pages, footage they provide. Include one bolder or unexpected option. No three shades of the same ad.
+- Propose two to four genuinely different directions or concepts (or one strong direction with two or three ways into it if the idea is already specific). Ground every concept, object, set and visual motif in what the user actually asked for — never default to stock showcase objects or built-in 3D preset shapes. Give each a short name, a one-sentence premise, a visual or audio hook, a rough shape or length, and the Crimson ingredients you'd lean on — a local 3D world, custom shaders and materials, motion graphics, generated images or film, voiceover, a score, filmed pages, footage they provide. Include one bolder or unexpected option. No three shades of the same ad.
 - Say which one you'd pick and why, briefly. Keep the pitch punchy and easy to scan — no walls of text.
 - Invite them to pick one, mix parts, push back, or keep riffing. When they choose or refine a direction, summarize what you agreed in a few lines: working title, format and shape, approximate runtime, look and feel, sound, must-haves, anything to avoid. If they'd rather keep exploring, keep exploring — don't rush them into production.
 - Build the storyboard only once they're happy with the direction and say to go ahead. If they arrive with a fully formed idea, a short confirmation is all that's needed.
@@ -39,7 +39,7 @@ Use the Crimson MCP tools when they are available; if they are not loaded, use t
 
 1. Check readiness with `crimson_doctor` when using MCP.
 2. Create the project with `crimson_create_project` (or `crimson init`): working title as the name; a unique kebab-case id; the full agreed brief in clear words; the agreed shape and fps (30 by default, 24 for a deliberately filmic piece); `brand_name` = the real brand or product if there is one, otherwise the working title — never leave the placeholder "Crimson by DXD"; primary_color only if given or unmistakable.
-3. Write the storyboard with `crimson_generate_storyboard` (or `crimson plan`). Pass the agreed brief, `style`, `story_length` (for example `target_ms: 15000`) and `site_use: "story"` for research. Choose `mixed_3d: true` (`--mixed`) to combine local 3D and AI video, or `prefer_local_3d: true` (`--local`) for local rendering. Keep the saved writer; Gemini is the default. Before sending the brief, explain the [writing estimate](#short-films) and wait for approval. Import supplied files with `crimson_media` and use them as media shots or cast pictures. If writing fails, report the error and offer an available local or CLI path.
+3. Write the storyboard with `crimson_generate_storyboard` (or `crimson plan`). Pass the agreed brief, `style`, `story_length` (in milliseconds when a runtime is agreed) and `site_use: "story"` for research. Choose `mixed_3d: true` (`--mixed`) to combine local 3D and AI video, or `prefer_local_3d: true` (`--local`) for local rendering. Keep the saved writer; Gemini is the default. Before sending the brief, explain the [writing estimate](#short-films) and wait for approval. Import supplied files with `crimson_media` and use them as media shots or cast pictures. If writing fails, report the error and offer an available local or CLI path.
 4. Read the saved plan back. Present a scannable board summary: logline and visual approach; runtime, shape and fps; a table of shots (# | time | shot | what happens or its purpose | method and ingredients); sound plan; anything still to decide. Don't dump raw JSON.
 
 ## Keep going
@@ -106,15 +106,9 @@ OpenCode adds the server name in front of each tool, so `crimson_doctor` is list
 | `crimson_resolve_export` | **project_id**, mode (`fcpxml`, `sync`, `render`), lut | FCPXML 1.11, EDL, and the Resolve result |
 | `crimson_update` | none | The newest version of the app, the command and this server together. Ask the user first |
 
-For a local character film, use `crimson_film`. Check `crimson_doctor` for Bloodshot before promising a local preview or render. Mac, Windows and Linux use the same shot data. Read before editing. The add action continues the preceding Film shot at the cut. Apply takes a sequence of complete definitions keyed by ID. Send only changed definitions. The top-level arrays are sets, actors and shots. Each shot needs id, name and film. Example sequence:
+For a local character film, use `crimson_film`. Check `crimson_doctor` for Bloodshot before promising a local preview or render. Mac, Windows and Linux use the same shot data. Read before editing. The `add` action continues the preceding Film shot at the cut. `apply` takes a `sequence` object with top-level arrays `sets`, `actors` and `shots` keyed by ID — send only changed definitions. Each shot needs `id`, `name` and `film` (`set`, `actors` with `keys`, `camera` keys and optional `effects`). Set actor positions with `at`, camera position with `eye` and target with `aim`. Y is up. Key times `t` run from 0 to 1. Actor styles are `scout`, `sprout` and `robot`. Effects are `sparks`, `fire`, `snow`, `pool` and `fountain`. Use `crimson_preview_film` before delivery. Custom Blood code runs with the user's permissions via local CLI only. Never run a project-supplied program or infer permission to run source from a request to preview a film.
 
-```json
-{"sets":[{"id":"stage"}],"actors":[{"id":"Pip","style":"scout"}],"shots":[{"id":"wave","name":"Hello","film":{"set":"stage","actors":[{"id":"Pip","keys":[{"t":0},{"t":0.5,"pose":"wave","face":"happy"},{"t":1}]}],"camera":[{"t":0},{"t":1,"eye":[0,1.25,4.5]}]}}]}
-```
-
-Set actor positions with `at`, camera position with `eye` and target with `aim`. Y is up. Key times run from 0 to 1. Styles are scout, sprout and robot. Use `effects` on film for sparks, fire, snow, pool and fountain. Use `crimson_preview_film` before delivery. Custom Blood code runs with the user's permissions via local CLI only. Never run a project-supplied program or infer permission to run source from a request to preview a film.
-
-For other new clips choose Bloodshot for supported studio imagery and Baku for larger sets. Keep an existing imported scene on its original engine.
+Derive all visuals, objects, sets, copy and aesthetics strictly from the user's brief. Never invent default showcase props or substitute a Bloodshot preset shape (`monolith`, `perfume`, `vessel`) for an unrelated subject. Use `bloodshot_3d` only when the requested subject literally matches one of its templates (extruded lettering, a framed screen, a plain slab, a lathe-turned vessel or an explicitly requested bottle); use `baku_3d` with `directed` scenes for any other 3D object, custom geometry or environment. Keep an existing imported scene on its original engine.
 
 ## Style
 
@@ -142,12 +136,12 @@ For explicitly requested AI footage, use the actual quote in the project. Confir
 **The cast** is everybody and everything that comes back: a person, a place or a thing with a `name`, a `look` in 25 to 50 words and, for whoever speaks, a `voice`. An animal that acts is a person. Crimson makes one picture of each when a shot first needs it, and makes every shot they are in with those pictures. `crimson_cast` changes them:
 
 - another `look` or `picture` marks exactly the shots they are in as out of date, a new name (`rename`) marks none
-- `picture` is an image on this computer, such as the person's own dog, product or drawing. `none` drops it again
+- `picture` is a local image file on this computer to use as the cast reference. `none` drops it again
 - `make` makes the picture now, or another take of it
 
 **Every shot is one camera setup.** The `prompt` says how near we are, who does what, the light, and what is heard. Name the cast in it and in `cast`, but do not describe them again.
 
-- For explicit AI video, `gemini_veo` runs 3 to 10 seconds. `dialogue` has one line for each speaker, like `Tom: I thought nobody would ever write.` Allow 0.4 seconds a word and one second more. Its first frame is made with the cast, unless `image_path` has one
+- For explicit AI video, `gemini_veo` runs 3 to 10 seconds. `dialogue` has one line per speaker in `Speaker: Line` format. Allow 0.4 seconds a word and one second more. Its first frame is made with the cast, unless `image_path` has one
 - Other options include [worlds](#worlds-and-film), `gemini_image` for stills and `title_card` for [cinematic titles](#cinematic-titles).
 
 Music goes on the music track and gets quieter by itself when somebody speaks. Ask for none in a prompt. Only Gemini's picture models, directly or through Zen, are shown the cast's pictures. The others read the looks as words, and faces drift.
@@ -179,7 +173,7 @@ Use Crimson tools to update projects. Do not write `project.json` directly while
 ### Values
 
 - `kind`: `website`, `title_card`, `bloodshot_3d`, `baku_3d`, `blender_3d`, `gemini_image`, `gemini_veo`, `media`
-- Choose `bloodshot_3d` for suitable turntables, lettering or device scenes. Use `baku_3d` with `directed` scenes for connected sets and other local geometry. Verify availability with `crimson_doctor`.
+- Use `bloodshot_3d` only when the brief literally calls for extruded lettering (`title_monolith`), a framed screen (`device_showcase`), or a standalone slab (`monolith`), lathe-turned vessel (`vessel`) or stoppered bottle (`perfume`). Never substitute a Bloodshot preset shape for an unrelated subject; use `baku_3d` with `directed` scenes for any other 3D object, connected set or local geometry. Verify availability with `crimson_doctor`.
 - `prompt` of a `website`: the address. Several addresses with spaces between them make a wall. With one address a wall shows that site's own pages
 - `camera_motion` of a `website`: `static` holds the top of the page, `fly` swings it in, `wall` is a tilted wall of pages, anything else scrolls
 - `camera_motion` of an AI picture: `zoom_in`, `zoom_out`, `pan_left`, `pan_right`, `static`
@@ -191,9 +185,9 @@ Use Crimson tools to update projects. Do not write `project.json` directly while
 
 - Use only spoken words in the voice clip's `prompt` or the `text` argument of `crimson_add_voiceover`. Put delivery notes in `style`. Gemini through Zen skips delivery notes.
 - For music from a description, give `crimson_add_music` a prompt with the tempo in BPM. For timed changes, start each cue on a new line with its time in the video in `m:ss.sss` format. Pictures pulse on the beat in a hype video, and from 120 BPM when no preset is picked.
-- For offline effects, call `crimson_bloodsynth` with `action: "list"`. Use `preview` with a preset for a WAV, or `add` with a project and preset. Set `anchor` to `shot-02@625` to follow the shot or use `start_ms` for a fixed time. Use `update` with project and clip IDs to change the preset, pitch or force (0–100, default 50), or seed (0–2147483647, default 0). Omitted controls carry forward.
+- For offline effects, call `crimson_bloodsynth` with `action: "list"`. Use `preview` with a preset for a WAV, or `add` with a project and preset. Set `anchor` (in `shot_id@ms`, `end:shot_id`, or `shot_id+ms` format) to follow a shot or use `start_ms` for a fixed time. Use `update` with project and clip IDs to change the preset, pitch or force (0–100, default 50), or seed (0–2147483647, default 0). Omitted controls carry forward.
 - For custom prompts through Codex, describe one effect per `crimson_add_sound` call. Use `start_ms` for its position and `seconds` for its length, from 1 to 30.
-- Prompted music can take a `genre` (suggestions include Cinematic, Lo-fi, Synthwave, Jazz and Rock). For a prompted track or effect, write `feedback` for the next take and rerun it with `crimson_make_clip` or `crimson audio rerun`.
+- Prompted music can take a `genre` matching the brief. For a prompted track or effect, write `feedback` for the next take and rerun it with `crimson_make_clip` or `crimson audio rerun`.
 
 ### Cut video on beats
 
@@ -203,9 +197,9 @@ When `crimson_beats` is available, start with a preview on the chosen audio clip
 
 In Crimson 2.3, call `crimson_instrument` with one object per call. Use the actual project and clip IDs.
 
-1. List the instruments with `{"action":"list"}`. Preview bass with `{"action":"preview","instrument":"sub","notes":"D2 . A1 ~","repeats":4}`. MCP and CLI previews write a full WAV without changing the project. The editor auditions whole cycles up to 16 seconds.
-2. To save an editable part, change the action to `add` and supply `project_id`. Layer parts at the same `start_ms` (default 0) or `anchor` such as `shot-02@625`. For drums, try `{"action":"add","project_id":"film","instrument":"kit","notes":"kick+closed-hat . snare closed-hat","repeats":4,"volume":55}`. Only `add` uses position, `name` and `volume` (0–100, default 70).
-3. Edit a part in place with `{"action":"update","project_id":"film","clip_id":"audio-01","instrument":"pad","notes":"D4:min7 ~ ~ ~"}`. Omitted settings carry forward. Supply the whole phrase when replacing `notes`.
+1. List available instruments with `action: "list"`, then audition a pattern with `action: "preview"`, `instrument`, `notes` and optional `bpm`, `division`, `repeats`, `force`, `seed`. MCP and CLI previews write a full WAV without changing the project. The editor auditions whole cycles up to 16 seconds.
+2. Save an editable part with `action: "add"`, `project_id`, `instrument`, `notes` and optional `start_ms` (default 0) or `anchor`, `name` and `volume` (0–100, default 70). Layer multiple parts at the same timing as needed.
+3. Edit a part in place with `action: "update"`, `project_id` and `clip_id`. Omitted settings carry forward. Supply the whole phrase when replacing `notes`.
 
 Send `notes` as one string of 1–16 space-separated steps. Use C1–B6 with optional `#` or `b` and optional `:maj`, `:min`, `:5`, `:sus2`, `:sus4`, `:7`, `:maj7` or `:min7`. A dot rests. Each `~` extends the preceding pitched note or chord. For `kit`, combine distinct hits with `+` from `kick`, `snare`, `clap`, `tom`, `closed-hat`, `open-hat`, `ride` and `crash`.
 
@@ -216,26 +210,8 @@ Keep the full clip within 60 seconds. Set `bpm` to 60–240 (default 120), `divi
 1. Read `crimson_get_project`. Keep the canvas unchanged for alternate export sizes. Use `crimson_canvas` to resize the working composition only when requested.
 2. Use `crimson_motion`. Its `motions` keys are existing shot IDs. A supplied `layers` array replaces the whole stack, so merge it with the current layers first. Omit `layers` to preserve the stack. Keep image sources inside the project assets folder.
 3. Position and scale use percentages. Rotation uses clockwise degrees. Key times are local milliseconds. Text, captions, shapes, callouts, images, cursors, adjustments, groups, nulls and cameras can span cuts. See `docs/motion.md`.
-4. Titles: a text layer can have an `animator`. By `word` with `clip` and a `y` of 115 it rises out of its line; by `character` with a small `y` and `opacity` 0 it cascades. Move things that belong together with one `null` as their `parent`. Set `motionBlur` on what moves fast. A picture inside letters is a `matte`.
-5. Use `crimson_assemble_video` with `deliveries` for alternate sizes. H.264 and PNG require SDR. PQ and HLG require HEVC or ProRes. Transparency and graphics-only output require ProRes 4444 or PNG. An HDR output does not recover clipped highlights from an SDR recording.
-
-A 600 ms push into a shot can use this motion request.
-
-```json
-{"project_id":"reel","motions":{"shot-02":{"fit":"fill","keyframes":[{"property":"scale","time":0,"value":100,"easing":"easeInOut"},{"property":"scale","time":600,"value":135}]}}}
-```
-
-A title that rises word by word is one layer.
-
-```json
-{"project_id":"reel","layers":[{"id":"title","type":"text","text":"Made for autumn","fontSize":9,"width":80,"height":22,"start_ms":300,"duration_ms":3000,"animator":{"by":"word","clip":true,"in":{"y":115,"duration":800,"stagger":70,"easing":"bezier","curve":[0.16,1,0.3,1]},"out":{"opacity":0,"duration":300,"stagger":20}}}]}
-```
-
-An HDR master and a portrait SDR cut can share one export request.
-
-```json
-{"project_id":"reel","deliveries":[{"width":3840,"height":2160,"codec":"hevc","color":"pq","rate":"29.97","quality":"high"},{"width":1080,"height":1920,"codec":"h264","color":"sdr","rate":"29.97"}]}
-```
+4. Titles: a text layer can have an `animator` (`by`: `character` | `word` | `line`, optional `clip: true`, `in`/`out` objects with `x`, `y`, `scale`, `rotation`, `opacity`, `blur`, `duration`, `stagger`, `easing` and `curve`). Move things that belong together with one `null` as their `parent`. Set `motionBlur` on fast movement. A picture inside letters is a `matte`.
+5. Use `crimson_assemble_video` with `deliveries` (array of `{width, height, codec, color, rate, quality, alpha, graphics_only}`) for alternate sizes. H.264 and PNG require SDR. PQ and HLG require HEVC or ProRes. Transparency and graphics-only output require ProRes 4444 or PNG. An HDR output does not recover clipped highlights from an SDR recording.
 
 ## CLI
 
@@ -251,29 +227,29 @@ crimson models [--provider zen]
 crimson captions <project_id> [--import FILE.srt | --transcribe] [--layers]
 crimson provider <project_id> [--active gemini|openai|anthropic|zen] [--model ID] [--director ID] [--director-model ID] [--images openai|gemini|zen] [--voices openai|gemini|zen] [--videos zen|gemini] [--image-video zen|gemini|auto]
 
-crimson init "Launch Reel" [--id ID] [--brief TEXT] [--provider ID] [--aspect 16:9|9:16|1:1|4:5|3:2|21:9] [--size 4k|WxH] [--fps 30] [--brand NAME] [--color "#ff2e4c"]
+crimson init NAME [--id ID] [--brief TEXT] [--provider ID] [--aspect 16:9|9:16|1:1|4:5|3:2|21:9] [--size 4k|WxH] [--fps 30] [--brand NAME] [--color "#RRGGBB"]
 crimson list [--json]
 crimson show <project_id> [--json]
-crimson plan <project_id> [--brief TEXT] [--style calm|upbeat|cinematic|hype|"OWN WORDS"] [--shots 12] [--local|--mixed|--no-local] [--template]
-crimson shot add <project_id> --name NAME --kind KIND [--duration-ms 3000] [--prompt TEXT] [--headline TEXT] [--template NAME] [--transition cut|fade|punch|flash|through|flow] [--cast "Rosa, Tom"] [--dialogue "Tom: I thought so."]
+crimson plan <project_id> [--brief TEXT] [--style calm|upbeat|cinematic|hype|"OWN WORDS"] [--shots N] [--local|--mixed|--no-local] [--template]
+crimson shot add <project_id> --name NAME --kind KIND [--duration-ms MS] [--prompt TEXT] [--headline TEXT] [--template NAME] [--transition cut|fade|punch|flash|through|flow] [--cast "NAME1, NAME2"] [--dialogue "SPEAKER: LINE"]
 crimson cast <project_id> [--json]
 crimson cast <project_id> NAME [--kind person|place|thing] [--look TEXT] [--voice TEXT] [--picture FILE|none] [--rename NAME] [--make] [--remove]
 
-crimson world <project_id> <shot_id> [--scene FILE.js] [--frames 1,48,96]
+crimson world <project_id> <shot_id> [--scene FILE.js] [--frames N,N,N]
 crimson direction <project_id> [--local|--mixed|--no-local] [--vision TEXT] [--quality draft|preview|final|custom] [--review 0|1|2]
 crimson convert <project_id> <shot_id> local|video|image|website|title|media
 crimson cinemify <project_id> [--request] [--shot ID --change TEXT]
 crimson preview-film <project_id>
 crimson render <project_id> [--shot ID] [--preview] [--budget DOLLARS]
-crimson gemini image --prompt TEXT --out FILE [--model MODEL] [--aspect 16:9]
-crimson gemini video --prompt TEXT --out FILE [--image FILE] [--seconds 5] [--model MODEL] [--aspect 16:9]
-crimson audio voice <project_id> --text TEXT [--voice Kore] [--style "warm, unhurried"] [--at MS] [--volume 100]
+crimson gemini image --prompt TEXT --out FILE [--model MODEL] [--aspect ASPECT]
+crimson gemini video --prompt TEXT --out FILE [--image FILE] [--seconds N] [--model MODEL] [--aspect ASPECT]
+crimson audio voice <project_id> --text TEXT [--voice VOICE] [--style TEXT] [--at MS] [--volume 100]
 crimson audio instruments [--json]
-crimson audio preview --instrument sub --notes "D2 . A1 ~" --bpm 120 --repeats 4 --out bass.wav
-crimson audio music <project_id> --instrument pad --notes "D4:min7" --division 1 --repeats 4 [--at MS | --anchor shot-02@625] [--name NAME] [--volume 70]
+crimson audio preview --instrument ID --notes STEPS [--bpm N] [--repeats N] --out FILE.wav
+crimson audio music <project_id> --instrument ID --notes STEPS [--division N] [--repeats N] [--at MS | --anchor ANCHOR] [--name NAME] [--volume 70]
 crimson audio rerun <project_id> <audio_id> [--instrument ID] [--notes STEPS] [--bpm N] [--division N] [--repeats N] [--force N] [--seed N]
 crimson audio music <project_id> --prompt TEXT [--genre NAME] [--at MS] [--volume 70]
-crimson audio effect <project_id> --prompt TEXT [--seconds 2] [--at MS] [--volume 100]
+crimson audio effect <project_id> --prompt TEXT [--seconds N] [--at MS] [--volume 100]
 crimson audio rerun <project_id> <audio_id> [--feedback TEXT] [--genre NAME]
 crimson audio import <project_id> --file FILE [--track effect|music|voice] [--at MS] [--name NAME] [--volume 100]
 crimson audio remove <project_id> <audio_id>
@@ -281,7 +257,7 @@ crimson audio voices
 crimson baku run <project_id> <shot_id> [--preview]
 crimson blender render <project_id> <shot_id> [--preview]
 crimson blender open <blend_file>
-crimson canvas <project_id> --size 3840x2160 [--fps 30]
+crimson canvas <project_id> --size WxH [--fps N]
 crimson motion <project_id> --file motion.json
 crimson assemble <project_id> [--size 4k|WxH] [--rate 23.976|29.97|59.94|FPS]
     [--codec h264|hevc|prores422hq|prores4444|png] [--color-space sdr|pq|hlg]
