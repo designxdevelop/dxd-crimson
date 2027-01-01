@@ -23,12 +23,12 @@ Open **Observatory** in Crimson. The timeline contains a media clip named **Firs
 
 ## Prepare Bloodshot once
 
-Use a trusted, prepared copy of the [pinned release](../bridges/bloodshot/release.json). A standalone Bloodshot CLI installation may lack the compiler and source. The following commands **download** the checked archive and run upstream setup in a new folder. Review the release pin and [Anomaly’s setup instructions](https://github.com/anomalyco/bloodshot/blob/b132dcad7f8bea45515c06ccb0f9c93077aebb7c/docs/setup.md) first. Skip setup if you already have a prepared checkout.
+Use a trusted, prepared copy of the [pinned release](../bridges/bloodshot/release.json). A standalone Bloodshot CLI installation may lack the compiler and source. The following commands **download** the checked archive and run upstream setup in a new folder. Review the release pin and [Anomaly’s setup instructions](https://github.com/anomalyco/bloodshot/blob/51d990d40acee1a1f05b49c5e3b9806cad23548a/docs/setup.md) first. Skip setup if you already have a prepared checkout.
 
 ### macOS and Linux
 
 - **macOS** uses Metal. Install the Xcode Command Line Tools on an Apple silicon Mac.
-- **Linux** uses the Vulkan driver and wgpu-native 29. Install Python 3, Bash, Clang with C23 `#embed` support, FFmpeg 8+ development files and the [Linux build dependencies](https://github.com/anomalyco/bloodshot/blob/b132dcad7f8bea45515c06ccb0f9c93077aebb7c/docs/setup.md#linux-headless). Put wgpu-native in `~/.local/opt/wgpu-29` or set `WGPU_HOME` to the absolute directory containing `include` and `lib`. For a specific compiler, set `BLOOD_CC` to the absolute path to Clang.
+- **Linux** uses the Vulkan driver and wgpu-native 29. Install Python 3, Bash, Clang with C23 `#embed` support, FFmpeg 8+ development files and the [Linux build dependencies](https://github.com/anomalyco/bloodshot/blob/51d990d40acee1a1f05b49c5e3b9806cad23548a/docs/setup.md#linux-headless). Put wgpu-native in `~/.local/opt/wgpu-29` or set `WGPU_HOME` to the absolute directory containing `include` and `lib`. For a specific compiler, set `BLOOD_CC` to the absolute path to Clang.
 
 ```sh
 (
@@ -39,8 +39,8 @@ Use a trusted, prepared copy of the [pinned release](../bridges/bloodshot/releas
   stage=$(mktemp -d "$base/setup.XXXXXXXX")
   cd "$stage"
   curl -fL --proto '=https' --proto-redir '=https' \
-    https://codeload.github.com/anomalyco/bloodshot/tar.gz/b132dcad7f8bea45515c06ccb0f9c93077aebb7c -o source.tar.gz
-  hash=a7f0d65193b975b359ac55098866c87fd40d8763f41e23095ef288e54e0fbc88
+    https://codeload.github.com/anomalyco/bloodshot/tar.gz/51d990d40acee1a1f05b49c5e3b9806cad23548a -o source.tar.gz
+  hash=27b683f3696f6af2167c672117c9545a3ad43fa05887abd79d451742142a11d7
   if command -v sha256sum >/dev/null; then
     echo "$hash  source.tar.gz" | sha256sum -c -
   else
@@ -58,15 +58,15 @@ Use a trusted, prepared copy of the [pinned release](../bridges/bloodshot/releas
 
 ### Windows x64
 
-Install Git for Windows, LLVM 19+ and the Visual Studio C++ Build Tools with the Windows SDK. The [Windows setup](https://github.com/anomalyco/bloodshot/blob/b132dcad7f8bea45515c06ccb0f9c93077aebb7c/docs/setup.md#windows-x64-headless) prepares Blood, the SDK paths, FFmpeg and wgpu-native in `target\win`. Run these PowerShell commands in a new folder. Keep the prepared tree at the same location so its SDK paths stay valid.
+Install Git for Windows, LLVM 19+ and the Visual Studio C++ Build Tools with the Windows SDK. The [Windows setup](https://github.com/anomalyco/bloodshot/blob/51d990d40acee1a1f05b49c5e3b9806cad23548a/docs/setup.md#windows-x64-headless) prepares Blood, the SDK paths, FFmpeg and wgpu-native in `target\win`. Run these PowerShell commands in a new folder. Keep the prepared tree at the same location so its SDK paths stay valid.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
 $source = Join-Path $HOME '.local\share\bloodshot\0.1.2'
 if (Test-Path -LiteralPath $source) { throw 'Choose a new source directory.' }
 $archive = New-TemporaryFile
-Invoke-WebRequest -Uri 'https://codeload.github.com/anomalyco/bloodshot/tar.gz/b132dcad7f8bea45515c06ccb0f9c93077aebb7c' -OutFile $archive.FullName
-if ((Get-FileHash -LiteralPath $archive.FullName -Algorithm SHA256).Hash -ne 'a7f0d65193b975b359ac55098866c87fd40d8763f41e23095ef288e54e0fbc88') { throw 'Archive digest mismatch.' }
+Invoke-WebRequest -Uri 'https://codeload.github.com/anomalyco/bloodshot/tar.gz/51d990d40acee1a1f05b49c5e3b9806cad23548a' -OutFile $archive.FullName
+if ((Get-FileHash -LiteralPath $archive.FullName -Algorithm SHA256).Hash -ne '27b683f3696f6af2167c672117c9545a3ad43fa05887abd79d451742142a11d7') { throw 'Archive digest mismatch.' }
 New-Item -ItemType Directory -Path $source -Force | Out-Null
 tar.exe -xzf $archive.FullName -C $source --strip-components 1
 if ($LASTEXITCODE -ne 0) { throw 'Archive extraction failed.' }

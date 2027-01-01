@@ -1,37 +1,31 @@
 --- a/src/mac/pathtrace_strips.h
 +++ b/src/mac/pathtrace_strips.h
-@@ -268,7 +268,8 @@
-     // A continuous shutter on a deforming triangle bank can visit both
-     // keyframes' bounds on every ray. On software RT a close crop of the
-     // liquid sheet used to starve the display even at 560 pixels wide.
--    uint64_t budget = hardwareRT ? 512u << 20 : (frame->deforming ? 256u << 10 : 2u << 20);
-+    // Keep command buffers short on the display GPU, even with hardware RT.
-+    uint64_t budget = hardwareRT ? 8u << 20 : (frame->deforming ? 256u << 10 : 2u << 20);
-     // A high-sample thermal exposure can exceed even the software
-     // watchdog budget on one row. A tile never splits a pixel cohort;
-     // use the absolute pixel for all integrator, lens and sensor keys.
-@@ -276,6 +277,13 @@
-     // A dense groom adds near-field exit queries in both directions and
-     // overlapping motion bounds. Yield between smaller full-sample tiles.
-     if (frame->groomIndices) budget=hardwareRT ? 4u<<20 : 64u<<10;
-+    // A one-row strip leaves half the 32x2 adaptive group idle. If the
-+    // second row misses the software budget by <= 12.5%, fill the pair.
-+    // No extra inflight commands. Keep specialised safety caps below.
-+    if (!hardwareRT && !frame->deforming && !volume && lanes == 4u &&
-+        c[BS_CAM_BOUNCES] >= 8 && c[BS_CAM_ADAPTIVE_ERROR] > 0 &&
-+        c[BS_CAM_MIN_SPP] < c[BS_CAM_SPP] && !c[BS_CAM_HISTORY_COUNT] &&
-+        rays * rw > (1u << 20) && rays * rw <= (9u << 17)) budget = 9u << 18;
-     const bool adaptWave = !volume && lanes == 4u && c[BS_CAM_HISTORY_COUNT] == 0 &&
-                            c[BS_CAM_ADAPTIVE_ERROR] > 0 && c[BS_CAM_MIN_SPP] < c[BS_CAM_SPP];
-     uint32_t waveStart[AdaptMaxWaves] = {}, waveEnd[AdaptMaxWaves] = {}, numWaves = 0;
-@@ -313,6 +321,10 @@
-     const bool syncStrips = syncEnv && syncEnv[0]!='\0' && strcmp(syncEnv,"0")!=0;
-     const NSUInteger singleIdx = volume ? 1u : 0u;
-     NSUInteger depth = syncStrips ? 1 : StripRing;
-+    // Deep refraction on M1/M2 can starve the WindowServer with three
-+    // strips in flight. Keep full-width cohorts, submit one at a time.
-+    // Respect BLOODSHOT_SYNC_STRIPS when explicitly set by an operator.
-+    if (!hardwareRT && c[BS_CAM_BOUNCES] >= 8 && !syncEnv) depth = 1;
+@@ -91,14 +91,12 @@
+     // plus shadow queries for the star and optional second disk. Never drop a sample.
+     if (!g.hardwareRT && !volume && !c[BS_CAM_HISTORY_COUNT] && c[BS_CAM_GPU_OCCULTER_AA]>0)
+         rays = MAX(64ull,rays) * (c[BS_CAM_GPU_SUN_INDEX]>0 ? 3u : 2u);
+-    // Keep 128M for volume (no MaxHwStripPixels cap) and multi-wave adaptive (3x3
+-    // window clamps to strip tiles); restore 512M on fixed/scalar paths for high-spp occupancy.
+-    const uint64_t hwBudget = (!volume && !g.adaptWave) ? (512u << 20) : (128u << 20);
+-    g.budget = g.hardwareRT ? hwBudget : (frame->deforming ? 256u << 10 : 2u << 20);
++    // Limit command buffers on the display GPU.
++    g.budget = g.hardwareRT ? 8u << 20 : (frame->deforming ? 256u << 10 : 2u << 20);
++    // Fill the second adaptive row if it exceeds the software budget by at most 12.5%.
++    if (!g.hardwareRT && !frame->deforming && g.adaptWave && c[BS_CAM_BOUNCES] >= 8 &&
++        rays * rw > (1u << 20) && rays * rw <= (9u << 17)) g.budget = 9u << 18;
+     if (!g.hardwareRT && (c[BS_CAM_AIR_BOX_ENABLED]>0 || frame->plume)) g.budget=MIN(g.budget,512u<<10);
+-    // Multi-wave adaptive on hardware RT bounds wave-0 row/column slices and 4-sample
+-    // tail sub-batches per CB, so keep the full 128M tile budget (<= AdaptMaxPixels)
+-    // to preserve GPU occupancy on compacted tail waves and full 3x3 error windows.
+     if (frame->groomIndices && !(g.hardwareRT && adaptMulti))
+         g.budget = g.hardwareRT ? 4u<<20 : 64u<<10;
+     g.alphaCount = volume ? 0u : strip_count_alpha(frame);
+@@ -285,6 +283,8 @@
+     // A failed pass can leave a partial prefix. Keep just one in flight
+     // so retry can replay both spatial children from sample zero.
+     NSUInteger depth = syncStrips || pass.prefix ? 1 : StripRing;
++    // Serialize deep refraction on M1/M2 unless explicitly overridden.
++    if (!sg.hardwareRT && c[BS_CAM_BOUNCES] >= 8 && !syncEnv) depth = 1;
      if (interruptible) depth = MIN(depth, 2u);
      if (adaptWave && depth > AdaptRing) depth = AdaptRing;
-     id<MTLCommandBuffer> ringCb[StripRing] = {};
+     if (tiled && (uint64_t)pacer.cols * (uint64_t)pacer.rows >= HeavyStripPixels) depth = MIN(depth, 2u);
