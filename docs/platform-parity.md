@@ -39,7 +39,9 @@ Each cell names the strongest check completed for that feature. **App** means a 
 | Voiceover streaming, partial responses and service errors | Double | Double | Double |
 | One to four takes, keep old files, switch takes and retry | Double | Test | Double |
 | Sound effects through Codex | Double | Test | Double |
-| Bloodsynth effects, notes, chords, drum patterns and editable loops | Media, layout | Synthesis under Wine, 2.2.1 effects on Windows | Media, layout on ARM64 and x86-64 |
+| Bloodsynth effects, notes, chords, drum patterns and editable loops | Media, layout | Media, layout | Media, layout on ARM64 and x86-64 |
+| Blood Sound instruments, kits and effects | Open | Media, layout | Media, layout on x86-64 under WSL |
+| MIDI controller input, pad learning and recording | CoreMIDI, open | WinMM, double | ALSA sequencer, double on x86-64 under WSL |
 | Motion rows, graph, easing, keyframes, grouping and transforms | Test | Test | Test |
 | Editor and compositor numeric agreement | 42,242 checks | 42,242 checks | 42,242 checks |
 | Text by character, word and line, parents, four matte modes and shutter blur | Media | Media | Media |
@@ -65,7 +67,21 @@ The checks live in [the build workflow](../.github/workflows/build.yml), [the Ma
 
 ## Offline sound effects
 
-**Effect** and **Music** use the same Bloodsynth presets, scores, editor controls, CLI and MCP tools on all three desktops. Local previews use AVFoundation on Mac and the existing miniaudio player on Windows and Linux. Project audio is 24-bit stereo WAV at 48 kHz.
+**Effect** and **Music** share Blood Sound and Bloodsynth presets, scores, editor controls, CLI and MCP tools across desktops. Local previews use AVFoundation on Mac and the existing miniaudio player on Windows and Linux. Project audio is 24-bit stereo WAV at 48 kHz.
+
+The Blood Sound integration was exercised on Windows x64 with an Intel Core i7-14700F. The editor, CLI, MCP and export tests cover all three sound libraries (pitched instruments, drums and effects). The render sweep covered each voice at the fastest step length with light and hard strikes, every drum hit and both pitch extremes for each effect. Mac and native Linux still need these runs with the new engine.
+
+### MIDI controllers
+
+Use **Music → MIDI** or `crimson audio midi --json` to inspect the inputs. Windows uses WinMM, macOS uses CoreMIDI and Linux reads the ALSA sequencer (`/dev/snd/seq`). The Linux user needs permission to access the sequencer. All three use the same note, velocity, pad mapping, click and pass recording code. Only MIDI input is supported. The saved score and rendered WAV travel with a project. Learned pads stay in the local workspace.
+
+Windows x64 and Ubuntu x86-64 under WSL passed the full Blood suite, native mixer tests, CLI and MCP previews, editor layouts and a video export with Blood Sound audio. The Windows run used an Intel Core i7-14700F. Simulated WinMM inputs exercised keys and pads, sustain, controller resets, port reordering, audio failure and retry, recording, undo and CLI/MCP capture. The Linux reader processed simulated ALSA records while the UI was stalled. Address and undefined behavior sanitizers covered the Linux queue and mixer.
+
+No physical MIDI controller was connected. WSL did not expose a sequencer device. Mac compilation, Linux ARM64, a live ALSA subscription, physical USB hot-plugging, audio route changes and input-to-speaker latency still need verification.
+
+On each desktop, connect a controller, refresh the list, learn two pads, record a pass and add a second layer. Check the click against the first downbeat, soft and loud strikes, octave switching, held notes, sustain, undo and disconnect. Switch the audio output during a pass. If monitoring stops, restore the output and use **MIDI → Retry audio** after the pass. Reopen the project without the controller, regenerate a missing WAV and compare the exported beat. See [MIDI keyboards and drum pads](editing.md#midi-keyboards-and-drum-pads).
+
+### Earlier Bloodsynth checks
 
 The CLI, MCP, shot anchors, portable projects and preview mixer were exercised on an Apple M2 Max and in AlmaLinux 9 containers on that Mac, both ARM64 and emulated x86-64. The export check used a four-impact timeline. The Linux runs regenerated missing WAVs from a Mac project before export. The first emulated x86-64 video encode stalled. Two subsequent exports completed, and the hit times agreed with Mac and ARM64 to within one sample.
 
@@ -79,7 +95,7 @@ After building Crimson, run `python3 tests/test_bloodsynth.py` and `python3 test
 
 ## Beat cuts (shipped in 2.5.x)
 
-All three desktops share the same editor controls, CLI and MCP implementation. Imported audio uses the bundled FFmpeg decoder. Rendered Bloodsynth parts use the saved score. The preview lives in the editor window. Applied cuts use regular shots and the existing take ID, so older projects need no conversion.
+All three desktops share the same editor controls, CLI and MCP implementation. Imported audio uses the bundled FFmpeg decoder. Local instrument and drum parts use the saved score. The preview lives in the editor window. Applied cuts use regular shots and the existing take ID, so older projects need no conversion.
 
 Run `python3 tests/test_beats.py --render` after building. It checks CLI, MCP, the editor's background job, portable undo and the picture and sound of 60 fps camera footage on a 24 fps timeline. Run `python3 ci/editor.py bin/crimson out` for the desktop layouts and `blood test` for the controls and edit history.
 

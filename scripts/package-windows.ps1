@@ -74,6 +74,7 @@ try {
   Copy-Item LICENSE "$app\share\LICENSE.txt"
   Copy-Item THIRD-PARTY-NOTICES.txt "$app\share"
   Copy-Item src\bloodsynth\NOTICE.md "$app\share\Bloodsynth-NOTICE.md"
+  Copy-Item src\blood_sound\NOTICE.md "$app\share\Blood-Sound-NOTICE.md"
   Set-Content "$app\share\VERSION" $version
   Get-ChildItem $app -Recurse -Directory -Filter __pycache__ | Remove-Item -Recurse
   # Python for the bridges. Windows has none of its own.

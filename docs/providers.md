@@ -78,14 +78,14 @@ Crimson checks submitted video jobs for up to 30 minutes and accepts an MP4 up t
 
 ## Sound effects
 
-**Offline effects.** Open **Effect** and choose a [Bloodsynth](https://github.com/LordEmonad/bloodsynth) preset. Preview, adjust and place the sound without an account, an API key or a network connection. [See the local controls](editing.md#sound-effects).
+**Offline sounds.** Open **Effect → All effects** for Blood Sound and Bloodsynth presets. [Preview and place effects](editing.md#sound-effects) or [play the instruments with a MIDI keyboard or pads](editing.md#midi-keyboards-and-drum-pads). Both engines work without an account, API key or network connection.
 
 **Described effects.** For a custom sound, Crimson can also use ChatGPT’s Sound through Codex.
 
 1. Install [Codex](https://github.com/openai/codex) and sign in with ChatGPT once.
 2. Choose **Effect → Describe with ChatGPT**, describe the sound, say how long it is and press **Make effect**. Or run `crimson audio effect PROJECT --prompt "A heavy door slams in a stone hall"`. Write **Feedback for the next take** and press **Rerun effect** to make a new take from it.
 
-A described effect takes about ten seconds and lasts up to thirty. It counts toward your plan limits. Crimson sends the description to OpenAI. Without Codex you can still use Bloodsynth or import your own sound files.
+A described effect takes about ten seconds and lasts up to thirty. It counts toward your plan limits. Crimson sends the description to OpenAI. You can always use the local sound library or import your own sound files.
 
 ## Timed captions
 

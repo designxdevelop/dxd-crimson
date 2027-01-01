@@ -216,13 +216,14 @@ def run_qa(binary: Path, evidence_dir: Path):
         assert trans_res["project"]["shots"][1]["transition"] == "fade"
         report["steps"].append("mcp_timeline_edits")
 
-        # 4. Offline Bloodsynth music loop + anchored sound effect via MCP
+        # 4. Offline Blood Sound drum performance + anchored sound effect via MCP
         music_res = mcp.call(
             "crimson_instrument",
             action="add",
             project_id="qa-reel",
-            instrument="kit",
-            notes="kick . snare .",
+            instrument="kit_studio_tight",
+            notes="kick+closed-hat . snare .",
+            velocities="105+61 . 96 .",
             bpm=120,
             division=4,
             repeats=3,
@@ -240,7 +241,7 @@ def run_qa(binary: Path, evidence_dir: Path):
             "crimson_bloodsynth",
             action="add",
             project_id="qa-reel",
-            preset="wood",
+            preset="wood_heavy",
             pitch=55,
             force=80,
             seed=7,
@@ -338,6 +339,12 @@ def run_qa(binary: Path, evidence_dir: Path):
             ("frame", "1440x900"),
             ("beats", "1440x900"),
             ("beats", "480x520"),
+            ("music", "1440x900"),
+            ("music-loop", "480x520"),
+            ("music-library", "720x760"),
+            ("music-kits", "480x520"),
+            ("effect-library", "1440x900"),
+            ("music-midi", "480x520"),
             ("mixer", "1440x900"),
             ("export", "1440x900"),
             ("ideas", "1440x900"),

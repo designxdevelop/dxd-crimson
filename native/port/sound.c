@@ -1,6 +1,7 @@
 // The sounds of an edit, and the sound card. Files are decoded once, by ffmpeg, with the same filters as in a delivery,
 // and mixed while they play.
 #include "port.h"
+#include "../crimson_midi.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -214,16 +215,17 @@ void mix_into(Mix *m, double at, double speed, float *out, int n) {
 
 // ---- The sound card -------------------------------------------------------------------------
 
-static struct { Lock *l; bool on, broken, ours; atomic_bool silent; } card; // ours: it stops because we said so
+static struct { Lock *l; bool on, broken, ours, live; atomic_bool silent, midi; } card; // ours: it stops because we said so
 bool speakers_missing(void) { return atomic_load(&card.silent); }
 static void want(ma_device *d, void *out, const void *in, ma_uint32 n) {
     (void)d; (void)in;
     play_into(out, (int)n);
+    if (atomic_load(&card.midi) && n) crimson_midi_mix(out, (float *)out + 1, 2, n);
 }
 static void note(const ma_device_notification *n) {
     if (n->type != ma_device_notification_type_stopped) return;
     lock(card.l);
-    if (!card.ours) card.broken = true; // unplugged
+    if (!card.ours) { card.broken = true; card.live = false; } // unplugged
     wake_all(card.l);
     unlock(card.l);
 }
@@ -242,15 +244,16 @@ static void keep_playing(void *unused) {
     c.notificationCallback = note;
     lock(card.l);
     for (double off = 0;;) {
-        if (card.on && !card.broken && runs) { off = 0; wait_on(card.l, -1); continue; }
-        if (!card.on) { // stays ready for a while, so that the next start is a quick one
+        if ((card.on || card.midi) && !card.broken && runs) { off = 0; wait_on(card.l, -1); continue; }
+        if (!card.on && !card.midi) { // stays ready for a while, so that the next start is a quick one
             if (!off) off = now_ms();
-            double left = off + 3000 - now_ms();
+            double left = card.silent ? 0 : off + 3000 - now_ms();
             if (!runs || left > 0) { wait_on(card.l, runs ? (int)left + 1 : -1); continue; }
         }
-        bool on = card.on, broken = card.broken;
+        bool on = card.on || card.midi, broken = card.broken;
         card.broken = false;
         card.ours = true;
+        card.live = false;
         unlock(card.l);
         if (broken && open) { ma_device_uninit(&device); open = runs = false; sleep_ms(200); }
         if (!on) {
@@ -270,24 +273,60 @@ static void keep_playing(void *unused) {
             if (!runs) card.silent = true;
             if (card.silent) poke();
             if (open && !runs) { ma_device_uninit(&device); open = false; }
-            if (!runs) { sleep_ms(500); card.silent = false; }
         }
         lock(card.l);
         card.ours = false;
+        card.live = runs && !card.silent;
+        // The null backend is a valid transport clock, never a monitor.
+        // A MIDI-only request must not keep retrying an unavailable device.
+        if (on && !card.live) card.midi = false;
+        wake_all(card.l);
+        if (on && !runs) {
+            if (card.on) wait_on(card.l, 500);
+            card.silent = false;
+        }
     }
 }
 static void card_ready(void) {
     card.l = lock_new();
     spawn_thread(keep_playing, NULL);
 }
+static atomic_int card_state;
 void speakers(bool on) {
-    static atomic_int state;
-    once(&state, card_ready);
+    once(&card_state, card_ready);
     lock(card.l);
     card.on = on;
     if (on && card.silent) poke();
     wake_all(card.l);
     unlock(card.l);
+}
+
+// Keep the device warm for overlapping MIDI voices, independently of
+// transport and one-off clip preview completion notifications.
+bool crimson_midi_output(bool enabled) {
+    once(&card_state, card_ready);
+    lock(card.l);
+    if (enabled && card.silent && !card.ours) {
+        if (card.on) { unlock(card.l); return false; }
+        card.broken = true; // retry a recently stopped null device
+    }
+    card.midi = enabled;
+    wake_all(card.l);
+    // Only connect/retry waits for the first start. wait_on releases the
+    // device lock, and neither the audio callback nor MIDI polling waits.
+    double deadline = now_ms() + 1500;
+    while (enabled && card.midi && !card.live) {
+        double left = deadline - now_ms();
+        if (left <= 0) { card.midi = false; wake_all(card.l); break; }
+        wait_on(card.l, (int)left + 1);
+    }
+    bool ok = !enabled || card.midi;
+    unlock(card.l);
+    return ok;
+}
+
+bool crimson_midi_output_ready(void) {
+    return atomic_load(&card.midi);
 }
 
 // ---- For a recording of the screen -----------------------------------------------------------

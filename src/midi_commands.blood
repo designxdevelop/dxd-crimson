@@ -1,0 +1,100 @@
+namespace dxd_crimson
+
+@derive(std.Json)
+priv struct MidiPort {
+    input: u64,
+    name: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct MidiRequest {
+    action: str,
+    input: u64 = 0,
+    instrument: str = "",
+    steps: u64 = 16,
+    bpm: u64 = 120,
+    division: u64 = 16,
+    layout: str = "saved",
+}
+
+@derive(std.Json)
+priv struct MidiPhrase {
+    instrument: str,
+    notes: str,
+    velocities: str,
+    bpm: u64,
+    division: u64,
+}
+
+priv fn midi_phrase(ed: MusicEditor) -> str fails { CrimsonError } {
+    let fx = music_fx(ed)
+    let .Some(part) = fx.music else { fail crimson_err("midi_empty", "No MIDI notes were recorded.") }
+    if !part.steps.any(|step| step != "." && step != "~") {
+        fail crimson_err("midi_empty", "No matching MIDI notes arrived during the pass. Check the input and drum mapping.")
+    }
+    let _ = music_ms(fx)?
+    std.json.encode(MidiPhrase { instrument: ed.instrument.clone(), notes: std.text.join(part.steps, " "),
+        velocities: std.text.join(part.velocities, " "), bpm: ed.bpm, division: ed.loop_div })
+}
+
+priv fn midi_command(workspace: str, req: MidiRequest, json: bool) -> str needs { Av, std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    if req.action == "list" {
+        let names = midi_inputs()
+        let rows: Vec<MidiPort> = []
+        let text = ""
+        for i in 0..names.len() {
+            rows.push(MidiPort { input: i + 1, name: names[i].clone() })
+            text.push("${i + 1}\t${names[i]}\n")
+        }
+        if json { return std.json.encode(rows) }
+        return if text.is_empty() { "No MIDI inputs found. Connect a keyboard or pad controller and try again." } else { text.trim().clone() }
+    }
+    if req.action != "record" || req.input == 0 || !instrument_valid(req.instrument) {
+        fail crimson_err("midi_record", "Choose record, a listed MIDI input and an instrument or drum kit.")
+    }
+    if req.steps < 2 || req.steps > 16 || req.bpm < 60 || req.bpm > 240 || ![4u64, 8, 16].any(|n| n == req.division) {
+        fail crimson_err("midi_record", "Use 2–16 steps, 60–240 BPM and division 4, 8 or 16.")
+    }
+    if !["saved", "pads", "gm"].any(|value| value == req.layout) { fail crimson_err("midi_record", "Choose saved, pads or gm for the layout.") }
+    let inputs = midi_inputs()
+    if req.input > inputs.len() { fail crimson_err("midi_port", "Choose an input listed by crimson audio midi.") }
+    let device = inputs[req.input - 1].clone()
+    let profile = if req.layout == "saved" { midi_profile(workspace, device) } else { MidiProfile { general_midi: req.layout == "gm" } }
+    let state = MidiState { port: req.input, device, profile }
+    let ed = MusicEditor { looping: true, bpm: req.bpm, length: req.steps, loop_div: req.division }
+    let _ = music_change(mut ed, .Instrument(req.instrument.clone()))
+    let _ = music_change(mut ed, .Clear)
+    // Headless capture is intentionally silent. It returns editable fields
+    // and never starts a device until both record and the input are explicit.
+    if Av.midi_open(req.input) == 0 { fail crimson_err("midi_port", "Could not open the MIDI input. Check the cable and close any app using it.") }
+    defer { let _ = Av.midi_close() }
+    midi_record(mut state, mut ed)?
+    while state.take.is_some() {
+        std.sys.Clock.sleep(std.time.millis(4))
+        midi_poll(mut state, mut ed, workspace)?
+    }
+    midi_phrase(ed)?
+}
+
+priv fn midi_cli(workspace: str, args: [str]) -> str needs { Av, std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    if args.len() == 2 || (args.len() == 3 && args[2] == "--json") {
+        return midi_command(workspace, MidiRequest { action: "list" }, args.len() == 3)?
+    }
+    let usage = crimson_err("usage", "Use crimson audio midi [--json] or crimson audio midi record --input N --instrument ID [--steps 16] [--bpm 120] [--division 16] [--layout saved|pads|gm].")
+    if args[2] != "record" { fail usage }
+    let i = 3u64
+    let valid = "--input --instrument --steps --bpm --division --layout".split(" ")
+    while i < args.len() {
+        if !valid.contains(args[i]) || i + 1 >= args.len() || args[i+1].starts_with("--") || has_flag(args[0..i], args[i]) {
+            fail usage
+        }
+        i += 2
+    }
+    let req = MidiRequest {
+        action: "record", input: synth_number(args, "--input")? ?? 0, instrument: flag_val(args, "--instrument", ""),
+        steps: synth_number(args, "--steps")? ?? 16, bpm: synth_number(args, "--bpm")? ?? 120,
+        division: synth_number(args, "--division")? ?? 16, layout: flag_val(args, "--layout", "saved"),
+    }
+    midi_command(workspace, req, true)?
+}

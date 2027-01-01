@@ -89,6 +89,7 @@ plutil -replace CFBundleVersion -string "${VERSION}" "${APP}/Contents/Info.plist
 cp "${ROOT}/LICENSE" "${APP}/Contents/Resources/LICENSE.txt"
 cp "${ROOT}/THIRD-PARTY-NOTICES.txt" "${APP}/Contents/Resources/"
 cp "${ROOT}/src/bloodsynth/NOTICE.md" "${APP}/Contents/Resources/Bloodsynth-NOTICE.md"
+cp "${ROOT}/src/blood_sound/NOTICE.md" "${APP}/Contents/Resources/Blood-Sound-NOTICE.md"
 cp "${ROOT}/opencode.json" "${APP}/Contents/Resources/opencode.json"
 mkdir -p "${APP}/Contents/Resources/scripts" "${APP}/Contents/Resources/examples"
 cp "${ROOT}/scripts/crimson-film-code.py" "${APP}/Contents/Resources/scripts/"

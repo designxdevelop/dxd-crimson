@@ -29,7 +29,7 @@ Use Ctrl for Command (⌘) and Alt for Option on Windows and Linux. Right-click 
 
 Choose the sound with the clearest pulse. A drum track works well. Beat detection runs locally on just the trimmed part of the clip.
 
-1. Select the audio clip and click **Detect beats** in its inspector or above the timeline. For a rendered Bloodsynth music clip, Crimson uses the score's quarter notes, including rests and repeats.
+1. Select the audio clip and click **Detect beats** in its inspector or above the timeline. For a local instrument or drum clip, Crimson uses the score's quarter notes, including rests and repeats.
 2. Play or scrub the timeline. The small ticks under the ruler mark beats. Lines on the video track show the proposed splits. Click the timecode to go to the displayed cut, or use the arrows to review the others.
 3. Set **Cut every** to 1, 2, 4 or 8 beats. **First beat** chooses where to start counting in that interval. **Cut offset** moves all proposed cuts up to one second earlier or later, one frame at a time. **Skip** omits one beat and **Restore** brings it back.
 4. Click **Apply** to split the main video track into separately editable pieces. Their order and playback timing stay the same. Sounds, overlays and existing markers stay in place. One **Undo** removes all the splits.
@@ -51,7 +51,7 @@ Selecting a shot opens four cohesive inspector tabs — **Clip**, **Timing**, **
 - **Frame → Reframe** — Run offline saliency **Auto-reframe** for `9:16`, `1:1`, `4:5` or `16:9` with internal scene-cut snapping and edge-safe framing keyframes.
 - **Frame → Track** — Track a moving subject into a `null` rig layer and add a tracked callout; layers also offer **Follow track** shortcuts in the layer inspector.
 - **Frame → Mask** — Run offline **Remove background** (Vision on macOS with FFmpeg fallback), add **Title behind subject**, or apply chroma green/blue, luma, and linear wipe masks with invert and clear.
-- **Audio, Sections & Mixer** — Adjust per-clip **Pan** (`L50 | C | R50`, `−10 / +10`), **Repeat ×2** linked loops (Bloodsynth edits sync across linked copies while preserving placements and off-grid SFX), and add colored song **Sections** shown along the ruler. Click **Mixer** beside **Snap** above the timeline to open the 5-bus **Audio mixer** (volume, pan, mute/solo, HPF, 3-band EQ, compressor, reverb, Voice → Music sidechain ducking, loudness target, and synchronized WAV **Export stems**).
+- **Audio, Sections & Mixer** — Adjust per-clip **Pan** (`L50 | C | R50`, `−10 / +10`), **Repeat ×2** linked loops (local music edits sync across linked copies while preserving placements and off-grid SFX), and add colored song **Sections** shown along the ruler. Click **Mixer** beside **Snap** above the timeline to open the 5-bus **Audio mixer** (volume, pan, mute/solo, HPF, 3-band EQ, compressor, reverb, Voice → Music sidechain ducking, loudness target, and synchronized WAV **Export stems**).
 - **Templates** — Open **Templates** from the layer inspector or Motion sheet to jump straight to **Workshop → Graphics** (18 built-in templates plus saved selections).
 
 ## Several timelines
@@ -68,11 +68,13 @@ Import audio files together or add them one by one from **Media** to place them 
 
 ### Notes, chords and loops
 
-Open **Music** and choose **Note**. Pick **Bass**, **Keys** or **Synth**, choose an instrument, then click a piano key. Choose **Single** to play one pitch or a chord such as **Minor 7** to hear several notes together. **Octave** sets the register from 1 to 6. **Drums** lets you combine hits by tapping pads. These sounds work offline.
+Open **Music** and click the instrument name, initially **Jazz Grand**. Choose a family or search for a sound. The play icon auditions a row without changing your part. Click the name to select it, or close the browser to keep your current instrument. The **Bloodsynth** group contains the original sounds.
+
+In **Note**, press a piano key to hear a single pitch or choose a chord such as **Minor 7**. **Octave** sets the register from 1 to 6. **Drums** recalls the last kit, initially **Studio tight**, and **Keys** returns to your last pitched instrument. Select a kit from **Drum kits** and use the arrows beside **Pads** to reach the remaining percussion. The ten 41-pad kits share a pattern. The 12-pad analog and original eight-pad kits each keep a separate draft.
 
 To make a two-second loop that plays four times, try this sequence.
 
-1. Choose **Loop** and **Bass → Pluck**. Set **16 steps**, **1/16** and **120 BPM**. Choose **Clear all** to start with rests.
+1. Choose **Loop** and find **Pluck** in **Bloodsynth**. Set **16 steps**, **1/16** and **120 BPM**. Choose **Clear all** to start with rests.
 2. Select step 1, set octave 2 and play C. Select step 2 and choose **Hold** to extend it. Try G on step 7 and B♭ (the A♯ key) on step 11. **Rest** removes a note and its held tail.
 3. Set **Plays** to 4 and choose **Preview**. Adjust **Force** and **Variation**. Choose **Add at playhead** to place the eight-second clip.
 4. Open **Music** again at the same time. Switch to **Drums** and try the starter beat. Click a step and tap pads to add or remove hits. Add the beat to hear both parts together.
@@ -82,14 +84,27 @@ The tempo ranges from 60 to 240 BPM. Each step lasts a quarter, eighth or sixtee
 
 In a small window, scroll the panel for more controls and use **Timeline** to return to the tracks. **Music → Describe with ChatGPT** still opens the online music prompt. [Use these tools from a terminal or MCP](command-line.md#offline-instruments-and-loops).
 
+### MIDI keyboards and drum pads
+
+1. Plug in your controller and open **Music → MIDI**. Choose the input bearing its name. If it was connected after opening the list, choose **Refresh**. A USB controller sends notes to Crimson, which plays the sound through your computer.
+2. Play a few notes. The matching keys and pads light up blue, and the number beside the last note shows its velocity. **Play only** lets you rehearse without changing the score. Switch to **Step input** to enter notes or hits at the selected step. Up to four pitches can share a step. The sustain pedal holds pitched notes.
+3. For an Akai MPK mini or a similar controller, try **Drums**. Notes 36–43 play the first eight pads and 44–51 reach more percussion on larger kits. Choose **General MIDI** for conventional drum assignments. When a pitched instrument is selected, channel 10 and learned pads play the last kit alongside the keys.
+4. If the pads trigger the wrong drums, open **MIDI → Learn pads**, choose a drum and tap its physical pad. Repeat as needed, then choose **Done**. The mapping remembers both note and channel and is saved for this input on this computer. **Reset pads** restores the default bank. Use the controller’s note mode if its pads are sending CC or program changes.
+5. Choose **Loop**, select the instrument or kit you want to record, set the tempo, step count and division, then choose **Clear all** for a blank pattern or keep the existing part. Press **Record**. Count four clicks, then play one pass. Crimson rounds each onset to the nearest step, keeps individual velocities and adds held steps for longer notes. Drum hits layer onto the existing pattern. A new pitched onset replaces the pitches on that step.
+6. **Stop** ends a pass early. **Undo pass** restores the previous pattern. **Preview** plays the result without the click. Choose **Add at playhead** or **Update music** to save it. To record keys and drums on separate tracks, add each part at the same playhead position.
+
+Only the visible part is recorded. Crimson prepares the selected instrument in the background, including while MIDI setup is open. A first strike can be quiet while a sound loads. Recording still captures its timing and velocity. Preview and saved clips use the full instrument at the recorded pitches.
+
+If the audio output drops out, follow the on-screen count-in and step indicator. MIDI input keeps working. After the pass, check your speakers or headphones, then choose **MIDI → Retry audio**. You can keep the controller connected. To release stuck notes and stop the current pass, choose **MIDI → All notes off**. Leaving Music closes the input so other apps can use it.
+
 ### Sound effects
 
-1. Move the playhead to the action and open **Effect**. Click a sound in **Bloodsynth** to hear it. This leaves the timeline as it was.
+1. Move the playhead to the action and open **Effect**. Choose **All effects** to search 225 sounds. Use the play button to audition one, then click its name to select it. This leaves the timeline as it was.
 2. Adjust **Pitch**, **Force** or **Variation** and press **Preview**. The same settings reproduce the same sound.
 3. Press **Add at playhead**. With **Pinned to shot** on, the sound follows the shot when you trim earlier clips. Turn it off for a fixed time.
 4. Select the effect and choose **Edit sound** to try another take. **Update sound** replaces it in place. **Undo** restores the earlier take.
 
-Crimson 2.3 includes the 16 original sounds under **Hits**, **Clicks**, **Objects** and **Textures** and adds 32 more. When the timeline leaves little space, click **All groups** to switch groups and scroll for the controls.
+Blood Sound adds 177 effects, from footsteps and weather to animal calls, vehicles and keyboard switches. The **Bloodsynth** family keeps the original 48 sounds. When the timeline leaves little space, scroll for the controls.
 
 | For | Choose | Sounds |
 | --- | --- | --- |

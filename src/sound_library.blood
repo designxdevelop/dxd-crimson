@@ -1,0 +1,195 @@
+namespace dxd_crimson
+
+/// The library is a temporary view of a draft. Hearing a row never selects it,
+/// re-writes a clip, or changes the notes waiting behind the browser.
+pub struct SoundLibrary {
+    pub open: bool = false,
+    pub music: bool = false,
+    pub rows: Vec<LibrarySound> = [],
+    pub families: Vec<str> = [],
+    pub matches: Vec<u64> = [],
+    pub query: str = "",
+    pub family: str = "",
+    pub page: u64 = 0,
+    pub audition: str = "",
+}
+
+pub struct LibrarySound {
+    pub id: str,
+    pub title: str,
+    pub family: str,
+    pub search: str,
+    pub detail: str,
+}
+
+priv const LIBRARY_PAGE: u64 = 12
+
+priv fn library_entry(mut lib: SoundLibrary, id: str, name: str, group: str, engine: str, detail: str, hits: Vec<str> = []) {
+    let family = if engine == "Bloodsynth" { "Bloodsynth" } else { group.clone() }
+    if !lib.families.contains(family) { lib.families.push(family.clone()) }
+    let search = std.text.lower("$id $name $engine $group").replace("_", " ").replace("-", " ")
+    if !hits.is_empty() { search.push(" drums percussion ${std.text.join(hits, " ").replace("_", " ").replace("-", " ")}") }
+    lib.rows.push(LibrarySound { id: id.clone(), title: name.clone(), family, search, detail: detail.clone() })
+}
+
+priv fn open_sound_library(music: bool) -> SoundLibrary {
+    let lib = SoundLibrary { open: true, music }
+    if music {
+        lib.families = ["Pianos", "Guitars", "Strings", "Basses", "Keys", "Synths", "Horns", "Woodwinds", "Mallets", "Voices", "Textures", "Drum kits"]
+        for row in music_instruments() {
+            let detail = if !row.hits.is_empty() { "${row.hits.len()} pads" } else if row.engine == "Bloodsynth" { "Bloodsynth" } else { row.group.clone() }
+            library_entry(mut lib, row.id, row.name, row.group, row.engine, detail, row.hits)
+        }
+    } else {
+        for row in effect_presets() {
+            library_entry(mut lib, row.id, row.name, row.group, row.engine, "${seconds_text(row.duration_ms)} s")
+        }
+    }
+    lib
+}
+
+priv fn filter_sound_library(mut lib: SoundLibrary, family: str, query: str) {
+    lib.family = family.clone()
+    lib.query = query.clone()
+    lib.matches = []
+    lib.page = 0
+    let words = std.text.lower(query).replace("_", " ").replace("-", " ").split_whitespace()
+    if words.is_empty() && family.is_empty() { return }
+    for i in 0..lib.rows.len() {
+        let row = lib.rows[i]
+        if !family.is_empty() && family != row.family { continue }
+        if words.any(|word| !row.search.contains(word)) { continue }
+        lib.matches.push(i)
+    }
+}
+
+priv fn change_library(mut s: Studio, action: SynthAction) {
+    match action {
+        .Library => {
+            s.synth.library = if s.synth.library.open { SoundLibrary {} } else { open_sound_library(s.panel is .Music) }
+        },
+        .Query(text) => filter_sound_library(mut s.synth.library, "", text),
+        .Family(name) => filter_sound_library(mut s.synth.library, name, ""),
+        .Page(page) => if page <= s.synth.library.matches.len() / LIBRARY_PAGE && page * LIBRARY_PAGE < s.synth.library.matches.len() {
+            s.synth.library.page = page
+        },
+        .Pick(id) => select_library_sound(mut s, id),
+        _ => {},
+    }
+}
+
+priv fn library_preview(s: Studio, id: str) -> audio.Buffer fails { CrimsonError } {
+    if !s.synth.library.music {
+        return effect_buffer(SynthSettings { preset: id.clone(), ..s.synth.fx.clone() })?
+    }
+    let token = if music_is_kit(id) { "kick+closed-hat" } else {
+        music_note_name(sounds.catalog_probe_midi(sound_instrument_id(id)).to_u64())
+    }
+    let fx = SynthSettings { preset: id.clone(), seed: s.music.seed, force: s.music.force, music: .Some(MusicPart { steps: [token] }) }
+    music_buffer(fx, true)?
+}
+
+priv fn select_library_sound(mut s: Studio, id: str) {
+    if !s.synth.library.rows.any(|row| row.id == id) { return }
+    if s.synth.library.music {
+        let _ = music_change(mut s.music, .Instrument(id.clone()))
+    } else {
+        s.synth.fx.preset = id.clone()
+        s.synth.choosing_group = false
+    }
+    s.synth.library = SoundLibrary {}
+}
+
+priv fn sound_picker_button(mut v: ui.View<StudioMsg>, key: str, name: str, hint: str) {
+    let st = v.style(ui.Style { bg: .Some(rgb(RAISED)), hover_bg: .Some(rgb(HOVER)), radius: 5.0, pad: ui.Insets.xy(10.0, 0.0) })
+    v.row(key, ui.Box { h: pt(30.0), w: .Fill, style: st, align: .Center, gap: 6.0 }) { mut v =>
+        v.on_click(StudioMsg.Synth(.Library))
+        v.describe(0u8, "$hint, $name selected")
+        let ink = v.style(ui.Style { color: .Some(rgb(TEXT)), font: ui.Font.sized(13.0, own_face(ui.FACE_SEMIBOLD)) })
+        v.text_box("name", name, .Fill, pt(20.0), ink)
+        symbol(mut v, "more", "chevron.down", 11.0, MUTED)
+    }
+}
+
+priv fn sound_library_row(s: Studio, mut v: ui.View<StudioMsg>, row: LibrarySound) {
+    let lib = s.synth.library
+    let selected = if lib.music { row.id == s.music.instrument } else { row.id == s.synth.fx.preset }
+    let playing = s.synth.playing && row.id == lib.audition
+    let style = v.style(ui.Style { bg: .Some(rgb(if selected { RAISED } else { WELL })), hover_bg: .Some(rgb(HOVER)),
+        radius: 5.0, pad: ui.Insets.xy(4.0, 0.0) })
+    v.row(row.id, ui.Box { h: pt(38.0), style, gap: 4.0, align: .Center }) { mut v =>
+        inked_btn(mut v, "hear", if playing { "Stop ${row.title}" } else { "Preview ${row.title}" },
+            if playing { "stop.circle.fill" } else { "play.fill" }, 30.0, 13.0, if playing { CRIMSON } else { TEXT }, false, StudioMsg.Synth(.Audition(row.id.clone())))
+        v.row("choose", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 5.0 }) { mut v =>
+            v.on_click(StudioMsg.Synth(.Pick(row.id.clone())))
+            v.describe(if selected { ui.SELECTED } else { 0u8 }, "Choose ${row.title}, ${row.detail}")
+            let ink = v.style(ui.Style { color: .Some(rgb(TEXT)), font: ui.Font.sized(12.5, own_face(ui.FACE_MEDIUM)) })
+            v.text_box("name", row.title, .Fill, pt(20.0), ink)
+            if selected { symbol(mut v, "on", "checkmark", 12.0, CRIMSON) }
+            else { txt(mut v, "detail", row.detail, 11.0, ui.FACE_MEDIUM, MUTED) }
+        }
+    }
+}
+
+priv fn sound_library(s: Studio, mut v: ui.View<StudioMsg>, wide: bool) {
+    let lib = s.synth.library
+    let home = lib.family.is_empty() && lib.query.trim().is_empty()
+    let total = lib.matches.len()
+    let start = lib.page * LIBRARY_PAGE
+    let end = std.num.min(total, start + LIBRARY_PAGE)
+    let title = if lib.music { "Instruments" } else { "Effects" }
+    let pad = v.style(ui.Style { pad: ui.Insets.xy(14.0, 8.0) })
+    v.col("library", ui.Box { h: .Fill, gap: 7.0, style: pad }) { mut v =>
+        v.row("heading", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            if !home { icon_btn(mut v, "back", "All groups", "chevron.left", 28.0, 12.0, false, StudioMsg.Synth(.Family(""))) }
+            let subtitle = if home { title.clone() } else if !lib.family.is_empty() { lib.family.clone() } else { "Results" }
+            txt(mut v, "title", subtitle, 16.0, ui.FACE_USER, TEXT)
+            label(mut v, "count", if home { "${lib.rows.len()}" } else { "$total" })
+            v.space()
+            icon_btn(mut v, "close", "Close library", "xmark", 28.0, 12.0, false, StudioMsg.Synth(.Library))
+        }
+        let hint = if lib.music { "Search instruments or drum kits" } else { "Search all effects" }
+        let style = field_style(mut v, lib.query.is_empty())
+        v.field("search", hint, lib.query, ui.FieldSpec { w: .Fill, h: pt(32.0), style }) { move t => StudioMsg.Synth(.Query(move t)) }
+        v.on_key(.Escape, ui.Mods {}, StudioMsg.Synth(.Library))
+        if start < end { v.on_key(.Enter, ui.Mods {}, StudioMsg.Synth(.Pick(lib.rows[lib.matches[start]].id.clone()))) }
+        if home {
+            v.scroll("families", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
+                let cols = if wide { 3u64 } else { 2u64 }
+                let columns = Vec.filled(cols, ui.GridTrack.Fr { n: 1.0 })
+                v.grid("groups", ui.Box { gap: 5.0 }, columns) { mut v =>
+                    for name in lib.families {
+                        let count = 0u64
+                        for row in lib.rows { if row.family == name { count += 1 } }
+                        let st = v.style(ui.Style { bg: .Some(rgb(RAISED)), hover_bg: .Some(rgb(HOVER)), radius: 5.0, pad: ui.Insets.xy(9.0, 0.0) })
+                        v.row(name, ui.Box { h: pt(36.0), align: .Center, style: st }) { mut v =>
+                            v.on_click(StudioMsg.Synth(.Family(name.clone())))
+                            v.describe(0u8, "$name, $count sounds")
+                            txt(mut v, "group", name, 12.5, ui.FACE_MEDIUM, TEXT)
+                            v.space()
+                            txt(mut v, "count", "$count", 11.0, ui.FACE_TABULAR_MONO, MUTED)
+                        }
+                    }
+                }
+            }
+        } else {
+            v.scroll("results-${lib.page}-$total", ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
+                if total == 0 { label(mut v, "empty", "No matches. Try a shorter name.") }
+                else {
+                    let columns = Vec.filled(if wide { 2u64 } else { 1u64 }, ui.GridTrack.Fr { n: 1.0 })
+                    v.grid("rows", ui.Box { gap: 4.0 }, columns) { mut v =>
+                        for i in start..end { sound_library_row(s, mut v, lib.rows[lib.matches[i]]) }
+                    }
+                }
+            }
+            if total > LIBRARY_PAGE {
+                v.row("pages", ui.Box { gap: 6.0, align: .Center, justify: .Center }) { mut v =>
+                    icon_btn(mut v, "prev", "Previous page", "chevron.left", 28.0, 11.0, lib.page == 0,
+                        StudioMsg.Synth(.Page(std.num.max(lib.page, 1u64) - 1)))
+                    label(mut v, "range", "${start + 1}–$end of $total")
+                    icon_btn(mut v, "next", "Next page", "chevron.right", 28.0, 11.0, end == total, StudioMsg.Synth(.Page(lib.page + 1)))
+                }
+            }
+        }
+    }
+}

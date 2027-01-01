@@ -1,0 +1,268 @@
+namespace dxd_crimson
+
+priv fn midi_inputs() -> Vec<str> needs { Av } {
+    let size = 16384u64
+    let bytes: buf<u8> = std.buf.filled<u8>(size, 0u8)
+    let n = {
+        let dst = std.buf.slice_u8_mut(mut bytes, 0, size)
+        Av.midi_inputs(mut dst)
+    }
+    if n == 0 || n > size { return [] }
+    let used: Vec<u8> = []
+    for i in 0..n { used.push(bytes.get(i)) }
+    std.text.from_utf8_lossy(used).split("\n").filter(|name| !name.is_empty())
+}
+
+priv fn midi_profile_path(workspace: str, device: str) -> str {
+    let key = std.hash.xxh64(std.bytes.of_str(device), 0u64)
+    std.path.join(workspace, ".midi-$key.json")
+}
+
+priv fn midi_profile(workspace: str, device: str) -> MidiProfile needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(midi_profile_path(workspace, device)) ?? ""
+    if raw.len() > 16384 { return MidiProfile {} }
+    let profile = std.json.decode<MidiProfile>(raw) ?? MidiProfile {}
+    if profile.bindings.len() > 64 || profile.bindings.any(|b| b.channel < 1 || b.channel > 16 || b.key > 127 || b.hit.len() > 32) {
+        return MidiProfile {}
+    }
+    profile
+}
+
+priv fn save_midi_profile(workspace: str, state: MidiState) needs { std.sys.Fs } fails { CrimsonError } {
+    if state.device.is_empty() || workspace.is_empty() { return }
+    try {
+        std.sys.Fs.make_dir_all(workspace)?
+        let raw = std.json.encode(state.profile)
+        std.sys.Fs.write_atomic(midi_profile_path(workspace, state.device), std.bytes.of_str(raw))?
+    } catch { _ => fail crimson_err("midi_profile", "The pad mapping works for now, but Crimson could not save it.") }
+}
+
+// Monitor samples are local to this connection. Six semitones per keyboard
+// zone keeps live playback cheap. Applied takes use the exact scored pitches,
+// velocities and durations in the full instrument renderer.
+priv fn midi_zone(key: u64) -> u64 { 41 + (key - 24) / 6 }
+priv fn midi_root(slot: u64) -> u64 { 27 + (slot - 41) * 6 }
+
+priv fn midi_patch(mut state: MidiState, ed: MusicEditor) needs { Av } {
+    let key = "${ed.last_tone}:${ed.last_kit}:${ed.seed}:${ed.force}"
+    if key == state.patch { return }
+    let _ = Av.midi_panic()
+    state.held = []
+    state.pedal = 0
+    state.lit_until = [0; 41]
+    state.pending = []
+    state.priority = 64
+    state.patch = move key
+    state.ready = [false; 64]
+    state.requested = [false; 64]
+}
+
+priv fn midi_sample_settings(ed: MusicEditor, slot: u64) -> SynthSettings {
+    let drums = slot < 41
+    let instrument = if drums { ed.last_kit.clone() } else { ed.last_tone.clone() }
+    let token = if drums {
+        let pads = drum_names(instrument)
+        pads[slot].clone()
+    } else { music_note_name(midi_root(slot)) }
+    SynthSettings {
+        preset: instrument, seed: ed.seed, force: ed.force,
+        music: .Some(MusicPart { steps: [token], division: if drums { 2u64 } else { 1u64 } }),
+    }
+}
+
+// Use the closest available root, up to an octave away, while the exact
+// zone loads. Drum slots must never borrow a different sound.
+priv fn midi_available(state: MidiState, key: u64, slot: u64) -> u64 {
+    if state.ready[slot] { return slot }
+    if slot < 41 { return 64 }
+    let best = 64u64
+    let nearest = 13u64
+    for i in 41..53 {
+        if !state.ready[i] { continue }
+        let root = midi_root(i)
+        let distance = std.num.max(root, key) - std.num.min(root, key)
+        if distance < nearest { nearest = distance; best = i }
+    }
+    best
+}
+
+priv fn midi_play_ready(e: MidiEvent, slot: u64) -> bool needs { Av } {
+    let ratio = if slot < 41 { 1.0 } else { std.f64.pow(2.0, (e.key.to_f64() - midi_root(slot).to_f64()) / 12.0) }
+    Av.midi_play(midi_id(e), slot, e.velocity, std.f64.round(ratio * 10000.0).to_u64()) != 0
+}
+
+priv fn midi_sound(mut state: MidiState, e: MidiEvent, slot: u64) needs { Av } fails { CrimsonError } {
+    if !state.monitor { return }
+    if !state.ready[slot] { state.priority = slot }
+    let play = midi_available(state, e.key, slot)
+    if play == 64 {
+        // Keep a bounded set of early attacks while the worker renders.
+        // The recorder already has the original timestamp and velocity.
+        if state.pending.len() >= 24 { let _ = state.pending.try_remove(0) }
+        state.pending.push(MidiPending { event: e, slot })
+    } else if !midi_play_ready(e, play) {
+        fail crimson_err("midi_monitor", "Could not play the MIDI input.")
+    }
+}
+
+priv fn midi_note_off(mut state: MidiState, mut ed: MusicEditor, id: u64, at: u64, pedal: bool) needs { Av } {
+    midi_release(mut state, mut ed, id, at, pedal)
+    if state.monitor && !pedal {
+        if !state.pending.is_empty() {
+            state.pending = state.pending.filter(|p| p.slot < 41 || midi_id(p.event) != id)
+        }
+        let _ = Av.midi_play(id, 0, 0, 0)
+    }
+}
+
+priv fn midi_stop(mut state: MidiState, mut ed: MusicEditor) needs { Av } {
+    let at = state.now
+    midi_end_take(mut state, mut ed, at)
+    if state.monitor {
+        let _ = Av.midi_panic()
+        let _ = Av.midi_sample(63, [])
+    }
+    state.last_step = 16
+    state.velocity = 0
+}
+
+priv fn midi_message(mut state: MidiState, mut ed: MusicEditor, e: MidiEvent) needs { Av } fails { CrimsonError } {
+    let pedal = 1u64 << (e.channel - 1)
+    let id = midi_id(e)
+    if e.control {
+        if e.key == 64 {
+            if e.velocity >= 64 { state.pedal |= pedal; return }
+            state.pedal &= std.u64.MAX ^ pedal
+            let held = state.held.clone()
+            for note in held {
+                if note.released && note.id / 128 == e.channel - 1 { midi_note_off(mut state, mut ed, note.id, e.at, false) }
+            }
+        } else if e.key == 120 || e.key == 123 {
+            // Channel-mode messages can accompany an octave change. CC123
+            // acts like releasing the keys, including sustain. CC120 also
+            // cuts one-shots and pedal-held voices on this channel.
+            if e.key == 120 {
+                state.pedal &= std.u64.MAX ^ pedal
+                state.pending = state.pending.filter(|p| p.event.channel != e.channel)
+                if state.monitor { let _ = Av.midi_silence(e.channel) }
+            }
+            let held = state.held.clone()
+            for note in held {
+                if note.id / 128 == e.channel - 1 {
+                    midi_note_off(mut state, mut ed, note.id, e.at, state.pedal & pedal != 0)
+                }
+            }
+        }
+        return
+    }
+    if e.velocity == 0 {
+        midi_note_off(mut state, mut ed, id, e.at, state.pedal & pedal != 0)
+        return
+    }
+    if !state.target.is_empty() { midi_learn(mut state, e); return }
+    if state.learn { return }
+    let drums = midi_maps_to_drums(state, ed, e)
+    let name = if drums { midi_hit(state.profile, ed.last_kit, e) } else { music_note_name(e.key) }
+    state.velocity = e.velocity
+    if name.is_empty() {
+        state.last = "Unmapped ${e.key} · Learn a pad"
+        return
+    }
+    if !drums && (e.key < 24 || e.key > 95) {
+        state.last = "$name · Use C1–B6"
+        return
+    }
+    let slot = if drums { drum_names(ed.last_kit).find_index(|hit| hit == name) ?? 0u64 } else { midi_zone(e.key) }
+    state.last = if drums { drum_pad_name(name) } else { name.clone() }
+    if state.held.any(|note| note.id == id) { midi_note_off(mut state, mut ed, id, e.at, false) }
+    let step = if state.setup { 16u64 } else { midi_write(mut state, mut ed, e, drums, name) }
+    if drums { state.lit_until[slot] = std.num.max(state.now, e.at) + 120 }
+    else { state.held.push(MidiHeld { id, step }) }
+    midi_sound(mut state, e, slot)?
+}
+
+priv fn midi_backing(ed: MusicEditor) -> Vec<f32> fails { CrimsonError } {
+    let intro = midi_count_in(ed)
+    let length = midi_length(ed)
+    let out = Vec.filled<f32>((intro + length) * 96, 0.0)
+    let cycle = MusicEditor { loop_plays: 1, ..ed.clone() }
+    let fx = music_fx(cycle)
+    if (try music_ms(fx)).is_ok() {
+        let track = music_buffer(fx, true)?
+        for i in 0..track.samples.len() { out[intro * 96 + i] = track.samples[i] * 0.65 }
+    }
+    // Four count-in beats, then quarter notes under the existing part. The
+    // click is monitor-only and never becomes a note in the saved clip.
+    for beat in 0..(4 + (ed.length * 4 + ed.loop_div - 1) / ed.loop_div) {
+        let first = (beat * 2880000 + ed.bpm / 2) / ed.bpm
+        let freq = if beat % 4 == 0 { 1560.0 } else { 1040.0 }
+        for i in 0..864 {
+            let frame = (first + i) * 2
+            if frame + 1 >= out.len() { break }
+            let t = i.to_f64() / 48000.0
+            let value = (0.22 * std.f64.sin(6.283185307179586 * freq * t) * std.f64.exp(-250.0 * t)).to_f32()
+            out[frame] += value
+            out[frame + 1] += value
+        }
+    }
+    move out
+}
+
+priv fn midi_record(mut state: MidiState, mut ed: MusicEditor) needs { Av } fails { CrimsonError } {
+    if !ed.looping || state.port == 0 { fail crimson_err("midi_record", "Connect a controller and choose Loop first.") }
+    midi_stop(mut state, mut ed)
+    midi_patch(mut state, ed)
+    if state.monitor {
+        let backing = midi_backing(ed)?
+        if Av.midi_sample(63, backing.view_of()) == 0 || Av.midi_play(2048, 63, 127, 10000) == 0 {
+            fail crimson_err("midi_record", "Could not start the count-in.")
+        }
+    }
+    midi_begin_take(mut state, ed, Av.midi_clock())
+    ed.step = 0
+}
+
+priv fn midi_poll(mut state: MidiState, mut ed: MusicEditor, workspace: str, paused: bool = false) needs { Av, std.sys.Fs } fails { CrimsonError } {
+    if state.port == 0 { return }
+    state.now = Av.midi_clock()
+    // Note-offs can arrive while the browser or timeline owns the keyboard.
+    // Release once on entry so ignoring that stream cannot leave a key down.
+    if paused && (state.take.is_some() || !state.held.is_empty() || !state.pending.is_empty() || state.pedal != 0) {
+        midi_stop(mut state, mut ed)
+    }
+    if state.monitor { midi_patch(mut state, ed) }
+    for _ in 0..128 {
+        let word = Av.midi_next()
+        if word == 0 { break }
+        if word == 255 {
+            midi_stop(mut state, mut ed)
+            let _ = Av.midi_close()
+            state.port = 0
+            state.monitor = false
+            state.device = ""
+            state.inputs = midi_inputs()
+            state.learn = false
+            state.target = ""
+            fail crimson_err("midi_lost", "MIDI input disconnected. Reconnect it under Music → MIDI.")
+        }
+        if word == 254 {
+            midi_stop(mut state, mut ed)
+            fail crimson_err("midi_overflow", "Too many MIDI messages. Playback stopped to release held notes.")
+        }
+        if word == 253 {
+            // The input can still record against the visual count-in.
+            state.monitor = false
+            state.pending = []
+            fail crimson_err("midi_monitor", "Audio output lost. MIDI input is still active. Choose MIDI → Retry audio.")
+        }
+        if paused { continue }
+        let learning = !state.target.is_empty()
+        midi_message(mut state, mut ed, midi_decode(word))?
+        if learning && state.target.is_empty() { save_midi_profile(workspace, state)? }
+    }
+    if state.take is .Some(take) {
+        let zero = take.zero
+        if state.now >= zero + midi_length(ed) { midi_stop(mut state, mut ed) }
+        else if state.now >= zero { ed.step = std.num.min(ed.length - 1, (state.now - zero) * ed.bpm * ed.loop_div / 240000) }
+    }
+}

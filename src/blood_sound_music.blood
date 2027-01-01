@@ -1,0 +1,128 @@
+namespace dxd_crimson
+
+// The analog model plays only these twelve MIDI keys. Route it through
+// drum pads so the keyboard cannot ask it for a silent note.
+priv const ANALOG_PADS: [(str, u8); 12] = [
+    ("kick", 36), ("snare", 38), ("clap", 39), ("tom", 45),
+    ("closed-hat", 42), ("open-hat", 46), ("cowbell", 50), ("crash", 49),
+    ("kick_punch", 43), ("rimshot", 37), ("tom_low", 41), ("tom_high", 48),
+]
+
+priv fn drum_names(id: str) -> Vec<str> {
+    let names: Vec<str> = []
+    if id == "analog_drum_kit" {
+        for pad in ANALOG_PADS { names.push(pad.0.clone()) }
+    } else if music_is_kit(id) {
+        // The first bank uses the original kit's spelling and layout.
+        for hit in MUSIC_DRUMS { names.push(hit.clone()) }
+        if id != "kit" {
+            for piece in sounds.drum_pieces_all() {
+                if piece is .HatClosed | .HatOpen | .TomMid { continue }
+                let name = piece.name()
+                if !names.contains(name) { names.push(move name) }
+            }
+        }
+    }
+    names
+}
+
+priv fn sound_drum_piece(name: str) -> sounds.DrumPiece fails { CrimsonError } {
+    if name == "tom" { return .TomMid }
+    if name == "closed-hat" { return .HatClosed }
+    if name == "open-hat" { return .HatOpen }
+    sounds.drum_piece(name) catch { sounds.SoundError { detail } => fail crimson_err("bad_music", detail) }
+}
+
+// Keep very soft attacks above the excitation threshold of the physical
+// models. The mix applies the original MIDI level after peak normalization.
+priv fn sound_velocity(base: f32, velocity: u8) -> f32 {
+    base * std.f32.sqrt(step_gain(velocity))
+}
+
+priv fn music_sound_notes(score: MusicScore, velocity: f32) -> Vec<sounds.SynthNote> {
+    let notes: Vec<sounds.SynthNote> = []
+    for i in 0..(score.count * score.plays) {
+        let step = score.steps[i % score.count]
+        let start = music_frame(score, i)
+        let at_s = start.to_f64() / 48000.0
+        if step.drums != 0 {
+            for j in 0..ANALOG_PADS.len() {
+                if step.drums & (1u64 << j) == 0 { continue }
+                notes.push(sounds.SynthNote { at_s, dur_s: 0.05, midi: ANALOG_PADS[j].1.to_f32(), vel: sound_velocity(velocity, step.velocity[j]) })
+            }
+        } else if step.notes[0] != 0 {
+            let dur_s = (music_frame(score, i + step.hold) - start).to_f64() / 48000.0
+            for j in 0..4 {
+                let key = step.notes[j]
+                if key == 0 { break }
+                notes.push(sounds.SynthNote { at_s, dur_s, midi: key.to_f32(), vel: sound_velocity(velocity, step.velocity[j]) })
+            }
+        }
+    }
+    notes
+}
+
+// Render a single continuous performance. Pedals, resonances, drum tails
+// and hi-hat chokes all span step and repeat boundaries.
+priv fn blood_sound_performance(fx: SynthSettings, score: MusicScore) -> sounds.AudioBuffer fails { CrimsonError } {
+    let .Some(part) = fx.music else { fail crimson_err("bad_music", "Provide a music part.") }
+    let rate = sounds.SampleRate.studio()
+    let seconds = score_ms(score).to_f64() / 1000.0
+    let vel = synth_control(0.72, fx.force).to_f32()
+    let bpm = part.bpm.to_f32()
+    let id = sound_instrument_id(fx.preset)
+    if id.starts_with("kit_") {
+        let style = sounds.drum_kit_style(id[4..id.len()]) catch {
+            sounds.SoundError { detail } => fail crimson_err("bad_music", detail)
+        }
+        let pieces: Vec<sounds.DrumPiece> = []
+        for hit in drum_names(id) { pieces.push(sound_drum_piece(hit)?) }
+        let hits: Vec<sounds.DrumHit> = []
+        for i in 0..(score.count * score.plays) {
+            let mask = score.steps[i % score.count].drums
+            let at_s = music_frame(score, i).to_f64() / 48000.0
+            for j in 0..pieces.len() {
+                if mask & (1u64 << j) != 0 {
+                    hits.push(sounds.DrumHit { at_s, piece: pieces[j], vel: sound_velocity(vel, score.steps[i % score.count].velocity[j]) })
+                }
+            }
+        }
+        return sounds.render_drum_kit(hits.view_of(), seconds, rate, sounds.DrumKitSpec { style, seed: fx.seed })
+    }
+    let notes = music_sound_notes(score, vel)
+    if id == "banjo" || id == "single_coil_twang" {
+        let tl = sounds.Timeline.new()
+        for n in notes { tl.note(n.at_s, n.dur_s, n.midi.to_u8(), n.vel) }
+        let spec = sounds.CatalogRenderSpec { rate, bpm, seed: fx.seed }
+        return sounds.render_guitar_family(id, tl, seconds, spec, 0.0) catch {
+            sounds.SoundError { detail } => fail crimson_err("bad_music", detail)
+        }
+    }
+    let spec = sounds.SynthRenderSpec { rate, bpm, seed: fx.seed }
+    // The long bagpipe drones have 130–160 ms of mechanical startup.
+    // Start those reeds early so even a sixteenth note can speak. Delay the
+    // other voices by the same pre-roll we cut from the returned buffer.
+    let preroll = if id == "bagpipe" && notes.any(|n| n.midi < 50.0) { 130u64 } else { 0u64 }
+    if preroll != 0 {
+        for n in mut notes {
+            if n.midi < 50.0 { n.dur_s += 0.13 } else { n.at_s += 0.13 }
+        }
+    }
+    let duration = (score_ms(score) + preroll).to_f64() / 1000.0
+    let rendered = sounds.render_instrument_notes(id, notes.view_of(), [], duration, spec) catch {
+        sounds.SoundError { detail } => fail crimson_err("bad_music", detail)
+    }
+    if preroll == 0 { return move rendered }
+    if rendered.samples.len() < preroll * 96 { fail crimson_err("bad_music", "Could not start the bagpipe drones.") }
+    sounds.AudioBuffer { sample_rate: rendered.sample_rate, samples: rendered.samples.slice(preroll * 96, rendered.samples.len()) }
+}
+
+priv fn blood_sound_music(fx: SynthSettings, score: MusicScore) -> Vec<f32> fails { CrimsonError } {
+    let raw = blood_sound_performance(fx, score)?
+    if raw.sample_rate != 48000 || raw.samples.len() != score_ms(score) * 96 {
+        fail crimson_err("bad_music", "Blood Sound returned an unexpected audio format or length.")
+    }
+    let pcm = move raw.samples
+    fade_synth_tail(mut pcm)
+    move pcm
+}
