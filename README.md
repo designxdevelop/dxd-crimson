@@ -4,7 +4,7 @@ Crimson is a free, open-source video studio for Mac, Windows and Linux. Direct a
 
 ## Current release
 
-- **Current version:** **2.5.7** (macOS Apple silicon, Windows x64 & Linux x86-64 / ARM64)
+- **Current version:** **2.5.8** (macOS Apple silicon; Windows x64 & Linux x86-64 / ARM64 stay on 2.5.7 while 2.5.8 UI polish is verified)
 - **Highlights:** Pure-Blood Pro NLE Workspace Tabs (`Edit | Color | Audio | Motion | Story`, `⌘1–⌘5` / `Ctrl+1–5`), floating `CLI · MCP` quick-reference HUD (`⌘K` / `Ctrl+K`) with live selection-aware commands, docked 5-bus Audio Mixer console, side-by-side dual IRE Waveform + Vectorscope with clipping badges, dedicated timeline edit-tool strip (`Select V | Roll R | Slip Y | Slide U | Split S`), polished Color/CDL/Timing/Frame cards, Baku/Blender repeat physics floor-clamp fix, plus all 2.5.6 NLE capabilities (direct viewer manipulation, Source Monitor, 720p proxies, streaming DSP, Optical Flow, FCPXML 1.11, Blood Sound & live MIDI, Metal GPU OIDN).
 - See the [release notes and version history](#release-notes-and-history) at the bottom for full changelogs.
 

@@ -64,7 +64,7 @@ pub struct BoardPanel {
 @derive(Eq, Copy)
 pub enum BoardAction {
     Pane(u64), Convert, More, PlanOptions, Site(bool),
-    Options, References, Manual, Frames, Suggest, Revise, Apply, Discard, Skip,
+    Options, References, Manual, Frames, Suggest, Revise, Apply, ApplyAndPreview, Discard, Skip, JumpReview,
     Page(u64), Shot, Data, ApplyData, Optics, ApplyOptics, LimitReview, LimitOptics, LimitData,
     Materials, Material(u64), MaterialPage(u64), ChooseMaterial, ChooseMap, ApplyMaterials, LimitMaterials,
     Shader, ShaderPreview, ShaderApply, ShaderUndo, ShaderRedo, ShaderAccept, ShaderFork, ShaderScopeAll, ShaderUse(u64),
@@ -136,13 +136,24 @@ pub fn receive_board(mut s: Studio, j: Job, e: JobEvent) {
     if !e.done || s.home || j.project != s.p.id { return }
     if !e.error.is_empty() { return say(mut s, first_line(e.error), true) }
     let .Some(review) = e.board else { return say(mut s, "No direction was returned. The edit is unchanged.", true) }
-    if review.source != proposal_source(s.p, review.include_manual) { return say(mut s, "The edit changed. Run Cinemify Storyboard again.", false) }
+    if review.source != proposal_source(s.p, review.include_manual) { return say(mut s, "The edit changed while AI was writing. Run AI direction again.", false) }
+    let target = review.target.clone()
     s.board.preview = .Some(review.clone())
     s.board.at = 0
     s.board.skip = []
     s.writing = .None
-    s.panel = .Ideas
-    s.aside = s.small()
+    if !target.is_empty() && find_shot_index(s.p, target).is_some() {
+        // Keep single-shot 3D/AI edits in place on the Clip inspector so the user never loses context.
+        select(mut s, target)
+        s.panel = .Clip
+        s.creative.tab = .Clip
+        s.aside = s.small()
+        say(mut s, "AI proposal ready — review it in the Clip panel and click Apply & Preview.", false)
+    } else {
+        s.panel = .Ideas
+        s.aside = s.small()
+        say(mut s, "Storyboard proposal ready — review the changes before applying.", false)
+    }
 }
 
 pub fn dismiss_board(mut s: Studio) {
@@ -167,23 +178,29 @@ priv fn request_board(mut s: Studio, mut pool: Vec<std.sys.IoChild>, single: boo
     s.board.references = false
     s.board.share_take = ""
     s.writing = .None
-    start(mut s, mut pool, move spec, "Directing the storyboard", 0)
+    let job_title = if single { "AI updating 3D shot" } else { "AI directing storyboard" }
+    start(mut s, mut pool, move spec, job_title, 0)
 }
 
 pub fn accept_board(mut s: Studio) {
-    let .Some(preview) = s.board.preview else { return }
-    if s.locked() { return }
+    let _ = accept_board_target(mut s)
+}
+
+priv fn accept_board_target(mut s: Studio) -> str {
+    let .Some(preview) = s.board.preview else { return "" }
+    if s.locked() { return "" }
     let result = try apply_board(s.p, preview, s.board.skip)
-    if result is .Err(e) { return say(mut s, e.message, true) }
-    let .Ok(next) = move result else { return }
+    if result is .Err(e) { say(mut s, e.message, true); return "" }
+    let .Ok(next) = move result else { return "" }
     let count = preview.shots.len() - s.board.skip.len()
     let target = preview.target.clone()
     dismiss_board(mut s)
     s.board.data_id = ""
     s.board.revision = ""
     take_board(mut s, move next)
-    if !target.is_empty() { select(mut s, target); s.board.open = "" }
-    say(mut s, "Applied direction to $count ${if count == 1 { "shot" } else { "shots" }}. Undo restores the previous edit.", false)
+    if !target.is_empty() { select(mut s, target.clone()); s.board.open = "" }
+    say(mut s, "Applied AI direction to $count ${if count == 1 { "shot" } else { "shots" }}. Undo restores the previous edit.", false)
+    target
 }
 
 priv fn editable_data(shot: Shot) -> str {
@@ -228,6 +245,22 @@ pub fn board_action(mut s: Studio, mut pool: Vec<std.sys.IoChild>, action: Board
         .Revise => request_board(mut s, mut pool, true),
         .Discard => dismiss_board(mut s),
         .Apply => accept_board(mut s),
+        .ApplyAndPreview => {
+            let target = accept_board_target(mut s)
+            if !target.is_empty() {
+                start_preview_scene(mut s, mut pool, target)
+            }
+        },
+        .JumpReview => if s.board.preview is .Some(review) {
+            if !review.target.is_empty() && find_shot_index(s.p, review.target).is_some() {
+                select(mut s, review.target.clone())
+                s.panel = .Clip
+                s.creative.tab = .Clip
+            } else {
+                s.panel = .Ideas
+            }
+            s.aside = s.small()
+        },
         .Page(n) => if s.board.preview is .Some(review) && n < review.shots.len() { s.board.at = n; s.writing = .None },
         .Skip => if s.board.preview is .Some(review) && s.board.at < review.shots.len() {
             let id = review.shots[s.board.at].id.clone()
