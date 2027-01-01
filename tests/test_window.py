@@ -190,7 +190,8 @@ def check_media(win, home):
     tile_height = min(58, max(27, (win.h - 8 - 31) / 16))
     click(42, round(8 + 22 + 12.5 * tile_height))
     win.look("media")
-    click(1278, 239)
+    # Below Import, Search input, Bin filter chips, Proxy row, and the media item row.
+    click(1278, 344)
     wait(lambda: paths() != {str(home / "film.mp4")}, "the film was not copied into the project")
     copied = folder / "assets" / "film.mp4"
     assert copied.read_bytes() == (home / "film.mp4").read_bytes(), "the copy is not the film"
