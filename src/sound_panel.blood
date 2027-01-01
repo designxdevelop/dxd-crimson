@@ -8,12 +8,14 @@ pub struct SynthPanel {
     pub playing: bool = false,
     pub pin: bool = true,
     pub choosing_group: bool = false,
+    pub library: SoundLibrary = SoundLibrary {},
 }
 
 @derive(Eq)
 pub enum SynthAction {
     Edit, Browse, Group(str), Listen(str), Pitch(u64), Force(u64), Variation(u64),
     Reset, Pin, Apply, Cancel,
+    Library, Family(str), Query(str), Page(u64), Audition(str), Pick(str),
 }
 
 priv fn stop_audition(mut s: Studio) needs { Av } {
@@ -49,7 +51,7 @@ priv fn apply_synth(mut s: Studio, fx: SynthSettings) needs { std.sys.Fs } fails
         }
     } else {
         let .Some(ix) = find_audio_index(s.p, s.synth.editing) else { fail crimson_err("not_found", "That sound is no longer on the timeline.") }
-        if s.p.audio_clips[ix].bloodsynth.is_none() { fail crimson_err("bad_sound", "Select a Bloodsynth clip to edit.") }
+        if s.p.audio_clips[ix].bloodsynth.is_none() { fail crimson_err("bad_sound", "Select a local music or effect clip to edit.") }
         s.p.audio_clips[ix].clone()
     }
     let made = synth_take(s.root, s.p, clip, fx)?
@@ -74,10 +76,23 @@ priv fn browse_group(mut panel: SynthPanel, action: SynthAction) {
 }
 
 priv fn synth_action(mut s: Studio, action: SynthAction) needs { Av, std.sys.Fs } fails { CrimsonError } {
+    if s.midi.port != 0 && (action is .Library | .Edit | .Cancel) {
+        midi_stop(mut s.midi, mut s.music)
+        s.midi.undo = .None
+    }
     let playing = s.synth.playing
     stop_audition(mut s)
     match action {
+        .Library | .Query(_) | .Family(_) | .Page(_) | .Pick(_) => change_library(mut s, action),
+        .Audition(id) => {
+            if playing && s.synth.library.audition == id { return }
+            if !s.synth.library.rows.any(|row| row.id == id) { return }
+            let buf = library_preview(s, id)?
+            play_synth(mut s, buf)?
+            s.synth.library.audition = id.clone()
+        },
         .Edit => {
+            s.synth.library = SoundLibrary {}
             let .Some(ix) = s.sound() else { return }
             let .Some(fx) = s.p.audio_clips[ix].bloodsynth else { return }
             if fx.music.is_some() {
@@ -209,6 +224,25 @@ priv fn synth_groups(fx: SynthSettings, group: str, mut v: ui.View<StudioMsg>) {
 
 priv fn synth_library(s: Studio, mut v: ui.View<StudioMsg>, height: f32, folded: bool) {
     let fx = s.synth.fx
+    if synth_engine(fx) == "Blood Sound" {
+        let rows = blood_sound_presets()
+        let .Some(ix) = rows.find_index(|row| row.id == fx.preset) else { return }
+        let selected = rows[ix].clone()
+        let family = rows.filter(|row| row.group == selected.group)
+        let pos = family.find_index(|row| row.id == fx.preset) ?? 0u64
+        v.row("family", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+            sound_picker_button(mut v, "browse", selected.group, "Browse all effects")
+            icon_btn(mut v, "prev", "Previous sound", "chevron.left", 26.0, 11.0, false,
+                StudioMsg.Synth(.Listen(family[(pos + family.len() - 1) % family.len()].id.clone())))
+            icon_btn(mut v, "next", "Next sound", "chevron.right", 26.0, 11.0, false,
+                StudioMsg.Synth(.Listen(family[(pos + 1) % family.len()].id.clone())))
+        }
+        let first = pos / 4 * 4
+        v.col("presets", ui.Box {}) { mut v =>
+            for i in first..std.num.min(first + 4, family.len()) { effect_row(s, mut v, family[i], height) }
+        }
+        return
+    }
     let group = if (try sound_preset(fx.preset)) is .Ok(preset) { preset.group.clone() } else { "Hits" }
     // With a tall timeline, let all twelve groups occupy the four preview
     // rows temporarily. Picking a group restores the previews in place.
@@ -228,23 +262,27 @@ priv fn synth_library(s: Studio, mut v: ui.View<StudioMsg>, height: f32, folded:
     v.col("presets", ui.Box {}) { mut v =>
         for row in SOUND_PRESETS {
             if row.group != group { continue }
-            let selected = fx.preset == row.id
-            let playing = selected && s.synth.playing
-            let st = v.style(ui.Style {
-                bg: .Some(rgb(if selected { RAISED } else { PANEL })), hover_bg: .Some(rgb(HOVER)),
-                radius: 4.0, pad: ui.Insets.xy(9.0, 0.0),
-            })
-            v.row(row.id, ui.Box { h: pt(height), align: .Center, gap: 9.0, style: st }) { mut v =>
-                v.on_click(StudioMsg.Synth(.Listen(row.id.clone())))
-                v.describe(if selected { ui.SELECTED } else { 0u8 }, if playing { "Stop ${row.name}" } else { "Preview ${row.name}" })
-                symbol(mut v, "play", if playing { "stop.circle.fill" } else { "play.fill" }, 12.0, if selected { CRIMSON } else { MUTED })
-                txt(mut v, "name", row.name, 13.0, ui.FACE_MEDIUM, TEXT)
-                v.space()
-                preset_wave(mut v, row.id, selected)
-                let ms = row.duration_ms
-                txt(mut v, "duration", if ms < 1000 { "$ms ms" } else { "${seconds_text(ms)} s" }, 12.0, ui.FACE_TABULAR_MONO, MUTED)
-            }
+            effect_row(s, mut v, row, height)
         }
+    }
+}
+
+priv fn effect_row(s: Studio, mut v: ui.View<StudioMsg>, row: SoundPreset, height: f32) {
+    let selected = s.synth.fx.preset == row.id
+    let playing = selected && s.synth.playing
+    let st = v.style(ui.Style {
+        bg: .Some(rgb(if selected { RAISED } else { PANEL })), hover_bg: .Some(rgb(HOVER)),
+        radius: 4.0, pad: ui.Insets.xy(9.0, 0.0),
+    })
+    v.row(row.id, ui.Box { h: pt(height), align: .Center, gap: 9.0, style: st }) { mut v =>
+        v.on_click(StudioMsg.Synth(.Listen(row.id.clone())))
+        v.describe(if selected { ui.SELECTED } else { 0u8 }, if playing { "Stop ${row.name}" } else { "Preview ${row.name}" })
+        symbol(mut v, "play", if playing { "stop.circle.fill" } else { "play.fill" }, 12.0, if selected { CRIMSON } else { MUTED })
+        txt(mut v, "name", row.name, 13.0, ui.FACE_MEDIUM, TEXT)
+        v.space()
+        if row.engine == "Bloodsynth" { preset_wave(mut v, row.id, selected) }
+        let ms = row.duration_ms
+        txt(mut v, "duration", if ms < 1000 { "$ms ms" } else { "${seconds_text(ms)} s" }, 12.0, ui.FACE_TABULAR_MONO, MUTED)
     }
 }
 
@@ -281,13 +319,14 @@ priv fn synth_panel(s: Studio, mut v: ui.View<StudioMsg>) {
     let fx = s.synth.fx
     let width = synth_width(s)
     let columns = width > SIDE_W
+    if s.synth.library.open { sound_library(s, mut v, columns); return }
     let room = if s.small() { stage(s).1 } else { s.h - TOP_H - timeline_h(s) - 2.0 }
     let tight = room < (if columns { 280.0 } else { 355.0 })
     let action_h = if tight { 32.0 } else { 36.0 }
     let compact = room < 380.0
     let title = v.style(ui.Style { pad: ui.Insets { left: 18.0, top: if tight { 3.0 } else { 8.0 }, right: 10.0, bottom: if tight { 2.0 } else { 6.0 }, specified: true } })
     v.row("head", ui.Box { align: .Center, style: title }) { mut v =>
-        txt(mut v, "title", "Bloodsynth", 18.0, ui.FACE_USER, TEXT)
+        btn(mut v, "library", "chevron.down", "All effects", Face { h: 28.0 }, StudioMsg.Synth(.Library))
         v.space()
         if add {
             btn(mut v, "describe", "", "Describe with ChatGPT", Face { tone: .Quiet, h: 28.0, off: s.locked() }, StudioMsg.Add("effect"))

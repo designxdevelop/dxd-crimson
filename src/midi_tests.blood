@@ -1,0 +1,383 @@
+namespace dxd_crimson
+
+priv fn midi_event(ms: u64, key: u64, velocity: u64, channel: u64 = 1) -> MidiEvent {
+    midi_decode((ms << 24) | (velocity << 16) | (key << 8) | 144 | (channel - 1))
+}
+
+priv fn empty_loop(id: str) -> MusicEditor {
+    let ed = MusicEditor { looping: true }
+    let _ = music_change(mut ed, .Instrument(id.clone()))
+    let _ = music_change(mut ed, .Clear)
+    ed
+}
+
+test "MIDI captures layered pads, keeps hit velocities and rebuilds exact audio after editing" {
+    provide { Av } {
+        let ed = empty_loop("kit_jazz_brush")
+        let m = MidiState {}
+        let before = music_fx(ed)
+        midi_message(mut m, mut ed, midi_event(99, 36, 108, 10))?
+        midi_message(mut m, mut ed, midi_event(106, 40, 75, 10))?
+        assert music_fx(ed) == before && midi_lights(m, true) == 17
+        m.now = 220
+        assert midi_lights(m, true) == 16
+        m.now = 230
+        assert midi_lights(m, true) == 0
+        midi_begin_take(mut m, ed, 1000)
+        midi_message(mut m, mut ed, midi_event(2900, 37, 110, 10))?
+        assert music_fx(ed) == before
+        midi_message(mut m, mut ed, midi_event(2990, 40, 67, 10))?
+        midi_message(mut m, mut ed, midi_event(3001, 36, 96, 10))?
+        midi_message(mut m, mut ed, midi_event(3011, 36, 100, 10))?
+        midi_message(mut m, mut ed, midi_event(3499, 37, 82, 10))?
+        midi_message(mut m, mut ed, midi_event(3509, 37, 0, 10))?
+        midi_message(mut m, mut ed, midi_event(4999, 39, 31, 10))?
+        midi_message(mut m, mut ed, midi_event(5000, 42, 65, 10))?
+        midi_end_take(mut m, mut ed, 5001)
+        assert m.undo.is_some() && music_active(ed) == "kick+closed-hat"
+        let fx = music_fx(ed)
+        let .Some(part) = fx.music else { assert false; return }
+        assert part.velocities[0] == "100+67" && part.velocities[1] == "."
+        assert part.steps[4] == "snare" && part.velocities[4] == "82"
+        assert part.steps[15] == "tom" && part.velocities[15] == "31"
+        let roundtrip = std.json.decode<SynthSettings>(std.json.encode(fx))?
+        assert music_fx(music_editor(roundtrip)?) == fx
+        assert music_buffer(fx, false)?.samples == music_buffer(roundtrip, true)?.samples
+        let _ = music_change(mut ed, .Drum("clap"))
+        assert music_levels(ed, 0) == "100+.+67"
+        let _ = music_change(mut ed, .Drum("kick"))
+        assert music_levels(ed, 0) == ".+67"
+        let _ = music_change(mut ed, .Rest)
+        assert music_levels(ed, 0) == "."
+        let _ = music_change(mut ed, .Clear)
+        assert music_fx(ed) == before
+    }
+}
+
+test "MIDI key voicings, pedal and release keep their timing and distinct velocities" {
+    provide { Av } {
+        let ed = empty_loop("jazz_grand")
+        let m = MidiState {}
+        midi_begin_take(mut m, ed, 100)
+        for (key, velocity) in [(60u64, 91u64), (67, 53), (76, 70), (83, 100), (87, 115)] {
+            midi_message(mut m, mut ed, midi_event(2100, key, velocity))?
+        }
+        assert music_active(ed) == "C4+G4+E5+B5" && music_levels(ed, 0) == "91+53+70+100"
+        midi_message(mut m, mut ed, midi_event(2110, 36, 110, 10))?
+        assert music_active(ed) == "C4+G4+E5+B5"
+        midi_message(mut m, mut ed, midi_decode((2111u64 << 24) | 0x7f40b0))?
+        for key in [60u64, 67, 76, 83, 87] { midi_message(mut m, mut ed, midi_event(2200, key, 0))? }
+        assert ed.pitches[1] == "." && !m.held.is_empty()
+        assert midi_lights(m, false) & 1 == 1
+        midi_message(mut m, mut ed, midi_decode((2600u64 << 24) | 0x0040b0))?
+        assert ed.pitches[1] == "~" && ed.pitches[3] == "~" && ed.pitches[4] == "." && m.held.is_empty()
+        assert midi_lights(m, false) == 0
+        midi_message(mut m, mut ed, midi_event(2850, 52, 82))?
+        midi_message(mut m, mut ed, midi_decode((3100u64 << 24) | 0x403480))?
+        midi_end_take(mut m, mut ed, 4100)
+        assert ed.pitches[6] == "E3" && ed.pitches[7] == "~" && ed.pitches[8] == "."
+        let fx = music_fx(ed)
+        let score = music_score(fx, false)?
+        assert score.steps[0].notes == [60u64, 67, 76, 83] && score.steps[0].hold == 4
+        let notes = music_sound_notes(score, 1.0)
+        assert notes.len() == 5 && notes[0].vel > notes[1].vel && notes[3].vel > notes[2].vel
+        assert music_fx(music_editor(fx)?) == fx && music_buffer(fx, false)?.frames() == 96000
+    }
+}
+
+test "MIDI channel resets release the right keys without ending a count-in or pass" {
+    provide { Av } {
+        let ed = empty_loop("jazz_grand")
+        let m = MidiState {}
+        midi_begin_take(mut m, ed, 100)
+        // Octave switches can send All Notes Off before the first downbeat.
+        midi_message(mut m, mut ed, midi_event(770, 52, 72))?
+        midi_message(mut m, mut ed, MidiEvent { at: 810, channel: 1, control: true, key: 123, velocity: 0 })?
+        assert m.take.is_some() && m.held.is_empty() && m.written == 0
+        midi_message(mut m, mut ed, midi_event(2100, 60, 87))?
+        midi_message(mut m, mut ed, midi_event(2110, 64, 62, 2))?
+        midi_message(mut m, mut ed, MidiEvent { at: 2200, channel: 2, control: true, key: 64, velocity: 127 })?
+        midi_message(mut m, mut ed, MidiEvent { at: 2350, channel: 1, control: true, key: 123, velocity: 0 })?
+        assert m.take.is_some() && m.held.len() == 1 && m.held[0].id == 192 && m.pedal == 2
+        assert ed.pitches[0] == "C4+E4" && ed.pitches[1] == "~"
+        midi_message(mut m, mut ed, MidiEvent { at: 2390, channel: 2, control: true, key: 123, velocity: 0 })?
+        assert m.held.len() == 1 && m.held[0].released
+        // All Sound Off silences even a sustained key on the affected channel.
+        midi_message(mut m, mut ed, MidiEvent { at: 2600, channel: 2, control: true, key: 120, velocity: 0 })?
+        assert m.take.is_some() && m.held.is_empty() && m.pedal == 0 && ed.pitches[3] == "~"
+        midi_message(mut m, mut ed, midi_event(2850, 67, 100))?
+        midi_end_take(mut m, mut ed, 2975)
+        assert ed.pitches[6] == "G4" && music_levels(ed, 6) == "100" && m.undo.is_some()
+    }
+}
+
+test "MIDI pad learning is channel aware, portable between kits and local to the controller" {
+    provide { std.sys.Host, Av } {
+        let tmp = std.r#test.TempDir.with_prefix("crimson-midi-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = real_path(tmp.path())
+        let m = MidiState { device: "Controller A", learn: true, target: "gong" }
+        let ed = empty_loop("kit_metal")
+        let press = midi_event(99, 73, 104, 2)
+        midi_message(mut m, mut ed, midi_event(97, 73, 0, 2))?
+        assert m.target == "gong"
+        midi_message(mut m, mut ed, press)?
+        assert m.target.is_empty() && m.profile.bindings.len() == 1 && music_active(ed) == "."
+        save_midi_profile(root, m)?
+        let profile = midi_profile(root, "Controller A")
+        assert midi_profile(root, "Controller B") == MidiProfile {} && profile == m.profile
+        assert midi_hit(profile, "kit_orchestral", press) == "gong"
+        assert midi_hit(profile, "analog_drum_kit", press).is_empty()
+        assert midi_hit(profile, "kit_metal", midi_event(99, 73, 104, 1)).is_empty()
+        let _ = music_change(mut ed, .Instrument("jazz_grand"))
+        assert midi_maps_to_drums(m, ed, press) && !midi_maps_to_drums(m, ed, midi_event(99, 73, 100))
+        let keys = music_fx(ed)
+        m.learn = false
+        m.step_input = true
+        midi_message(mut m, mut ed, press)?
+        assert m.last == "Gong" && music_fx(ed) == keys
+        midi_message(mut m, mut ed, midi_event(150, 60, 110))?
+        midi_message(mut m, mut ed, midi_event(161, 64, 98))?
+        assert music_active(ed) == "C4+E4" && music_levels(ed, 0) == "110+98"
+        midi_message(mut m, mut ed, midi_event(350, 72, 40))?
+        assert music_active(ed) == "C5" && music_levels(ed, 0) == "40"
+        let gm = MidiProfile { general_midi: true }
+        assert midi_hit(gm, "kit", midi_event(20, 42, 90)) == "closed-hat"
+        assert midi_hit(gm, "kit_studio_tight", midi_event(20, 38, 77)) == "snare"
+    }
+}
+
+test "MIDI clock quantizes a complete pass and the metronome never enters the score" {
+    for bpm in [60u64, 137, 240] {
+        for div in [4u64, 8, 16] {
+            let ed = empty_loop("kit")
+            ed.bpm = bpm
+            ed.loop_div = div
+            let zero = 10000u64
+            let duration = midi_length(ed)
+            for i in 0..ed.length {
+                let target = zero + (i * 240000 + bpm * div / 2) / (bpm * div)
+                assert midi_grid_step(ed, zero, target - 7) == i
+                assert midi_grid_step(ed, zero, target + 9) == i
+            }
+            assert midi_grid_step(ed, zero, zero + duration) == 16
+            assert midi_grid_step(ed, zero, zero - 2000) == 16
+            let pcm = midi_backing(ed)?
+            assert pcm.len() == (duration + midi_count_in(ed)) * 96
+            assert pcm[10] != 0.0 && (try music_ms(music_fx(ed))).is_err()
+        }
+    }
+}
+
+test "MIDI editing transposes voiced chords and overwriting a held note clears its old sustain" {
+    provide { Av } {
+        let ed = empty_loop("electric")
+        let m = MidiState {}
+        midi_begin_take(mut m, ed, 100)
+        for key in [67u64, 55, 80, 69, 73] { midi_message(mut m, mut ed, midi_event(2100, key, key))? }
+        for key in [67u64, 55, 80, 69] { midi_message(mut m, mut ed, midi_event(2190, key, 0))? }
+        // The fifth pitch is audible while monitoring, but must not extend the four recorded voices.
+        midi_message(mut m, mut ed, midi_event(2710, 73, 0))?
+        midi_end_take(mut m, mut ed, 4100)
+        assert ed.pitches[1] == "." && music_active(ed) == "G4+G3+G#5+A4"
+        assert music_change(mut ed, .Octave(6)) == "G5+G4+G#6+A5"
+        assert music_change(mut ed, .Octave(1)) == "G2+G1+G#3+A2"
+        assert music_levels(ed, 0) == "67+55+80+69"
+        assert music_change(mut ed, .Chord("min")) == "G2:min"
+        assert music_levels(ed, 0) == "67"
+        ed.pitches[1] = "~"
+        ed.pitches[2] = "~"
+        ed.pitches[3] = "A2"
+        midi_begin_take(mut m, ed, 5000)
+        midi_message(mut m, mut ed, midi_event(7000, 60, 99))?
+        midi_message(mut m, mut ed, midi_event(7055, 60, 0))?
+        midi_end_take(mut m, mut ed, 9000)
+        assert ed.pitches[0] == "C4" && ed.pitches[1] == "." && ed.pitches[2] == "." && ed.pitches[3] == "A2"
+    }
+}
+
+priv fn midi_probe_click(mut scene: ui.Scene<StudioMsg>, mut probe: MusicProbe, id: ui.Id, action: MidiAction)
+    needs { Av, std.sys.Fs } fails { CrimsonError } {
+    probe.midi = .None
+    let .Some(box) = scene.rect_of(id) else { assert false; return }
+    let .Some(side) = scene.rect_of(window_id().child("body").child("side")) else { assert false; return }
+    assert box.w > 0.0 && box.h > 0.0 && box.x >= side.x && box.x + box.w <= side.x + side.w
+    assert box.y >= side.y && box.y + box.h <= side.y + side.h
+    let (x, y) = (box.x + box.w * 0.5, box.y + box.h * 0.5)
+    scene.input_with(mut probe, ui.Input.Down { x, y }, music_probe_draw, music_probe_input)
+    scene.input_with(mut probe, ui.Input.Up { x, y }, music_probe_draw, music_probe_input)
+    assert probe.midi == .Some(action.clone())
+    midi_action(mut probe.studio, action)?
+    // The test runs the hardware handler outside input_with, so request the redraw here.
+    scene.invalidate()
+    let _ = scene.step_outline_with(probe, mut ui.FakeShell {}, ui.OutlineText {}, music_probe_draw)
+}
+
+test "MIDI desktop routes a learned pad into Record and Undo pass on compact and wide layouts" {
+    provide { std.sys.Host, Av } {
+        for (w, h) in [(1440.0f32, 900.0f32), (1280.0f32, 720.0f32), (720.0f32, 640.0f32), (480.0f32, 520.0f32)] {
+            let s = new_studio("", "/nowhere", Project { id: "midi", name: "MIDI",
+                shots: [Shot { id: "shot-01", kind: "media", name: "Cut", duration_ms: 8000 }] })
+            s.w = w
+            s.h = h
+            s.panel = .Music
+            s.aside = s.small()
+            s.midi = MidiState { port: 1, device: "Pad controller" }
+            s.music = empty_loop("kit_studio_tight")
+            let before = music_fx(s.music)
+            let probe = MusicProbe { studio: move s }
+            let scene = ui.Scene.open<StudioMsg>(2048u64, w, h)
+            scene.prefer(.Instant)
+            let _ = scene.step_outline_with(probe, mut ui.FakeShell {}, ui.OutlineText {}, music_probe_draw)
+            let side = window_id().child("body").child("side")
+            let setup = side.child("midi_setup")
+            let devices = setup.child("devices")
+            let controls = side.child("controller").child("midi")
+            midi_probe_click(mut scene, mut probe, side.child("head").child("midi"), .Setup)?
+            for _ in 0..2 { midi_probe_click(mut scene, mut probe, devices.child("entry").child("step"), .StepInput(true))? }
+            assert probe.studio.midi.step_input
+            midi_probe_click(mut scene, mut probe, devices.child("entry").child("play"), .StepInput(false))?
+            midi_probe_click(mut scene, mut probe, devices.child("actions").child("learn"), .Learn)?
+            midi_probe_click(mut scene, mut probe, setup.child("assign").child("pads").child("snare"), .Bind("snare"))?
+            midi_message(mut probe.studio.midi, mut probe.studio.music, midi_event(125, 68, 95, 3))?
+            midi_probe_click(mut scene, mut probe, setup.child("heading").child("done"), .Setup)?
+            midi_probe_click(mut scene, mut probe, controls.child("record"), .Record)?
+            let .Some(take) = probe.studio.midi.take else { assert false; return }
+            let at = take.zero
+            midi_message(mut probe.studio.midi, mut probe.studio.music, midi_event(at, 68, 87, 3))?
+            midi_probe_click(mut scene, mut probe, controls.child("record"), .Record)?
+            assert music_active(probe.studio.music) == "snare" && music_levels(probe.studio.music, 0) == "87"
+            midi_probe_click(mut scene, mut probe, controls.child("undo"), .Undo)?
+            assert music_fx(probe.studio.music) == before && probe.studio.p.audio_clips.is_empty()
+        }
+    }
+}
+
+test "MIDI samples prepare off the UI thread and ignore a late result for an old kit" {
+    provide { Av, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let jobs = std.sync.Channel.new<MidiSampleJob>(2)
+        let samples = std.sync.Channel.new<MidiSampleResult>(2)
+        defer std.sync.Channel.release(move jobs)
+        defer std.sync.Channel.release(move samples)
+        defer { let _ = Av.midi_close() }
+        let m = MidiState { monitor: true, setup: true }
+        let ed = empty_loop("kit_studio_tight")
+        midi_preload(mut m, ed, jobs, samples)
+        let .Ok(first) = jobs.try_recv() else { assert false; return }
+        assert first.slot == 0 && first.fx.preset == "kit_studio_tight"
+        let _ = music_change(mut ed, .Instrument("kit_metal"))
+        assert samples.try_send(MidiSampleResult { patch: first.patch.clone(), slot: first.slot, samples: [0.25f32, 0.25f32] }).is_ok()
+        midi_preload(mut m, ed, jobs, samples)
+        assert !m.ready[0] && m.requested[0] && m.patch != first.patch
+        // Queue exactly two zones, close the producer and wait for the
+        // worker to drain them. Both results fit even before the UI polls.
+        midi_preload(mut m, ed, jobs, samples)
+        assert m.requested[1]
+        std.sync.Channel.close(jobs)
+        scope {
+            let worker = fork { midi_sample_worker(jobs, samples) }
+            std.tasks.Task.join_ok(move worker)
+        }
+        midi_preload(mut m, ed, jobs, samples)
+        midi_preload(mut m, ed, jobs, samples)
+        assert m.ready[0] && m.ready[1]
+        midi_message(mut m, mut ed, midi_event(0, 37, 102, 10))?
+        assert m.last == "Snare" && music_active(ed) == "."
+    }
+}
+
+test "MIDI cold pad attacks record immediately and go first on the sample worker" {
+    provide { Av } {
+        defer { let _ = Av.midi_close() }
+        let m = MidiState { monitor: true }
+        let ed = empty_loop("kit_studio_tight")
+        midi_patch(mut m, ed)
+        midi_begin_take(mut m, ed, 0)
+        m.now = 2010
+        midi_message(mut m, mut ed, midi_event(2001, 37, 102, 10))?
+        midi_message(mut m, mut ed, midi_event(2003, 37, 0, 10))?
+        assert music_active(ed) == "snare" && music_levels(ed, 0) == "102"
+        assert !m.ready[1] && m.pending.len() == 1 && midi_preload_slot(m, ed) == 1
+        let jobs = std.sync.Channel.new<MidiSampleJob>(1)
+        let results = std.sync.Channel.new<MidiSampleResult>(1)
+        defer std.sync.Channel.release(move jobs)
+        defer std.sync.Channel.release(move results)
+        midi_preload(mut m, ed, jobs, results)
+        let .Ok(job) = jobs.try_recv() else { assert false; return }
+        assert job.slot == 1 && m.requested[1]
+        assert results.try_send(MidiSampleResult { patch: job.patch.clone(), slot: job.slot, samples: [0.2f32, 0.2f32] }).is_ok()
+        midi_preload(mut m, ed, jobs, results)
+        assert m.ready[1] && m.pending.is_empty() && m.written == 1
+        midi_message(mut m, mut ed, midi_event(2150, 36, 59, 10))?
+        assert m.pending.len() == 1 && !m.ready[0]
+        m.now = 2300
+        midi_play_pending(mut m)
+        assert m.pending.is_empty() && m.written == 3 && music_levels(ed, 1) == "59"
+        midi_message(mut m, mut ed, midi_event(2301, 39, 77, 10))?
+        assert m.pending.len() == 1
+        midi_message(mut m, mut ed, MidiEvent { channel: 10, key: 120, velocity: 0, at: 2302, control: true })?
+        assert m.pending.is_empty() && m.take.is_some()
+    }
+}
+
+test "MIDI cold keys respect release, pedal, nearest roots and preset changes" {
+    provide { Av } {
+        defer { let _ = Av.midi_close() }
+        let m = MidiState { monitor: true, now: 100 }
+        let ed = empty_loop("jazz_grand")
+        midi_patch(mut m, ed)
+        midi_message(mut m, mut ed, midi_event(100, 60, 72))?
+        assert m.pending.len() == 1 && !m.ready[47]
+        midi_message(mut m, mut ed, midi_event(104, 60, 0))?
+        assert m.pending.is_empty()
+        midi_message(mut m, mut ed, midi_event(109, 60, 99))?
+        midi_message(mut m, mut ed, MidiEvent { channel: 1, control: true, key: 64, velocity: 127, at: 110 })?
+        midi_message(mut m, mut ed, midi_event(116, 60, 0))?
+        assert m.pending.len() == 1
+        midi_message(mut m, mut ed, MidiEvent { channel: 1, control: true, key: 64, velocity: 0, at: 119 })?
+        assert m.pending.is_empty()
+        m.ready[44] = true
+        assert midi_available(m, 60, 47) == 64
+        let pcm: Vec<f32> = [0.125f32, 0.125f32]
+        assert Av.midi_sample(45, pcm.view_of()) != 0
+        m.ready[45] = true
+        assert midi_available(m, 60, 47) == 45
+        midi_message(mut m, mut ed, midi_event(124, 60, 69))?
+        assert m.pending.is_empty() && midi_preload_slot(m, ed) == 47
+        m.ready[48] = true
+        assert midi_available(m, 58, 46) == 45
+        assert midi_available(m, 62, 47) == 48
+        midi_message(mut m, mut ed, midi_event(128, 93, 90))?
+        assert m.pending.len() == 1 && midi_preload_slot(m, ed) == 52
+        let _ = music_change(mut ed, .Instrument("electric"))
+        midi_patch(mut m, ed)
+        assert m.pending.is_empty() && m.priority == 64 && !m.ready[45]
+    }
+}
+
+test "MIDI soft strings and short low drones speak on the fastest grid" {
+    for (id, note) in [("bagpipe", "C1"), ("bagpipe", "C3"), ("coil_guitar", "C4"), ("slide_guitar", "C5"), ("pedal_steel", "C6")] {
+        let part = MusicPart { bpm: 240, division: 16, steps: [note.clone()], velocities: ["1"] }
+        let fx = SynthSettings { preset: id.clone(), seed: 91, music: .Some(part) }
+        let buf = music_buffer(fx, false)?
+        assert buf.all_finite() && buf.frames() == 63 * 48
+    }
+}
+
+test "MIDI velocities shape the audio on both engines and reject invalid step data" {
+    for (id, token) in [("kit", "snare"), ("kit_jazz_brush", "snare"), ("jazz_grand", "C4"), ("electric", "C4")] {
+        let part = MusicPart { steps: [token.clone()], velocities: ["32"] }
+        let soft = SynthSettings { preset: id.clone(), music: .Some(part) }
+        let buf = music_buffer(soft, false)?
+        let peak = 0.0f32
+        for x in buf.samples { peak = std.f32.max(peak, x.abs()) }
+        assert peak > 0.13 && peak < 0.15
+        assert music_buffer(sound_test_part(id, token), false)?.all_finite()
+        assert !std.json.encode(sound_test_part(id, token)).contains("velocities")
+    }
+    for (token, levels) in [("C4+C4", "."), ("C4:maj+E4", "."), ("C4+E4+G4+B4+D5", "."), ("C4+G4", "50"),
+            ("C4", "128"), ("C4", "0"), ("C4 .", "70 44"), ("C4 ~", "70 54"), ("C4", "55 .")] {
+        let fx = SynthSettings { preset: "jazz_grand", music: .Some(MusicPart { steps: token.split(" "), velocities: levels.split(" ") }) }
+        assert (try music_ms(fx)).is_err()
+    }
+}

@@ -1,0 +1,74 @@
+namespace dxd_crimson
+
+priv struct MidiSampleJob {
+    patch: str,
+    slot: u64,
+    fx: SynthSettings,
+}
+
+priv struct MidiSampleResult {
+    patch: str,
+    slot: u64,
+    samples: Vec<f32>,
+}
+
+// No host services or audio APIs run on the worker. Bounded channels keep
+// switching presets cheap, and the patch key rejects stale results.
+priv fn midi_sample_worker(jobs: std.sync.Channel<MidiSampleJob>, results: std.sync.Channel<MidiSampleResult>) {
+    loop {
+        let .Ok(job) = try jobs.recv() else { return }
+        let samples = if (try music_buffer(job.fx, true)) is .Ok(buf) { move buf.samples } else { [] }
+        let result = MidiSampleResult { patch: job.patch.clone(), slot: job.slot, samples: move samples }
+        if results.send(move result).is_err() { return }
+    }
+}
+
+priv fn midi_preload_slot(state: MidiState, ed: MusicEditor) -> u64 {
+    // A player's first hit takes precedence over the background sweep.
+    for hit in state.pending {
+        if !state.requested[hit.slot] { return hit.slot }
+    }
+    let p = state.priority
+    if p < 53 && !state.ready[p] && !state.requested[p] { return p }
+    let order = if music_is_kit(ed.instrument) {
+        [0u64, 1, 2, 3, 4, 5, 6, 7, 47, 46, 45, 48, 44, 49, 43, 50, 42, 51, 41, 52]
+    } else {
+        [47u64, 46, 45, 48, 44, 49, 43, 50, 42, 51, 41, 52, 0, 1, 2, 3, 4, 5, 6, 7]
+    }
+    for slot in order {
+        if !state.ready[slot] && !state.requested[slot] { return slot }
+    }
+    let count = match drum_bank(ed.last_kit) { 0 => 8u64, 1 => 12, _ => 41 }
+    for slot in 8..count {
+        if !state.ready[slot] && !state.requested[slot] { return slot }
+    }
+    64
+}
+
+priv fn midi_play_pending(mut state: MidiState) needs { Av } {
+    if state.pending.is_empty() { return }
+    let keep: Vec<MidiPending> = []
+    for hit in state.pending {
+        // Do not play a stale attack after switching presets or falling
+        // behind the beat. The score is independent of monitor readiness.
+        if state.now > hit.event.at + 120 { continue }
+        let play = midi_available(state, hit.event.key, hit.slot)
+        if play == 64 { keep.push(hit) }
+        else if !midi_play_ready(hit.event, play) { state.last = "Could not play MIDI input" }
+    }
+    state.pending = move keep
+}
+
+priv fn midi_preload(mut state: MidiState, ed: MusicEditor, jobs: std.sync.Channel<MidiSampleJob>,
+                     results: std.sync.Channel<MidiSampleResult>) needs { Av } {
+    if !state.monitor { return }
+    midi_patch(mut state, ed)
+    if results.try_recv() is .Ok(done) && done.patch == state.patch && !state.ready[done.slot] && !done.samples.is_empty() {
+        state.ready[done.slot] = Av.midi_sample(done.slot, done.samples.view_of()) != 0
+    }
+    midi_play_pending(mut state)
+    let slot = midi_preload_slot(state, ed)
+    if slot >= 53 { return }
+    let job = MidiSampleJob { patch: state.patch.clone(), slot, fx: midi_sample_settings(ed, slot) }
+    if jobs.try_send(move job) is .Ok(_) { state.requested[slot] = true }
+}

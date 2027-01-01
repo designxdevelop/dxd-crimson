@@ -60,3 +60,5 @@ with tempfile.TemporaryDirectory(prefix="crimson-editor-") as workspace:
                    env=env, check=True, stdout=subprocess.DEVNULL)
     for size in ("1440x900", "720x760", "480x520"):
         render("beats", size)
+        for panel in ("music", "music-loop", "music-library", "music-kits", "music-midi", "sounds", "effect-library"):
+            render(panel, size)

@@ -128,6 +128,7 @@ pub enum StudioMsg {
     Show(Panel),
     Synth(SynthAction),
     Compose(MusicAction),
+    Midi(MidiAction),
     Beats(BeatAction),
     ShotTab(ShotTab),
     Creative(CreativeAction),
@@ -255,6 +256,7 @@ pub struct Studio {
     pub sound_origin: Option<u64> = .None,
     pub synth: SynthPanel = SynthPanel {},
     pub music: MusicEditor = MusicEditor {},
+    pub midi: MidiState = MidiState {},
     pub wall_ms: u64 = 0,
     pub health: Option<HealthReport> = .None,
     /// Completed key edits take precedence over startup scans still in flight.
@@ -1774,6 +1776,7 @@ priv fn check_disk(mut s: Studio) needs { std.sys.Fs } {
 priv fn enter(mut s: Studio, move p: Project) needs { std.sys.Fs } {
     s.p = p
     s.beats = .None
+    s.synth.library = SoundLibrary {}
     s.tour = TourState {}
     s.use_device = false
     name_layers(mut s.p)
@@ -1829,11 +1832,15 @@ priv fn enter(mut s: Studio, move p: Project) needs { std.sys.Fs } {
 // ---- Messages ------------------------------------------------------------------------------
 
 pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: StudioMsg, mut cmds: ui.Cmds<StudioMsg>) needs { ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, Av, Port, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if msg is .Midi(.Poll) {
+        if (try midi_action(mut s, .Poll)) is .Err(e) { say(mut s, e.message, true) }
+        return
+    }
     // Typing keeps the keyboard in its field. Anything else hands it back to the timeline, so that
     // Space plays instead of pressing the last button again. A prompt has a keyboard of its own: the
     // timeline waits below it, and a click that leaves the prompt decides alone where the keyboard goes.
     let background = msg is .Wake | .Tick | .Save | .AutoMake | .CheckDisk | .HideNote | .CheckUpdate { asked: false } | .Listen | .Over(_) | .Nudge | .CloseMenu | .Tall(_) | .Roll(_) | .Word(.Roll(_)) | .Volume(_) | .Scrub(_) | .Wheel { .. } | .Blink | .Record(.Second)
-    let in_field = msg is .Pen { .. } | .Secret(_) | .Set { field: .StoryMin | .StoryTarget | .StoryMax | .Name | .FadeIn | .FadeOut | .Headline | .Sub | .Length | .Delivery | .Address | .VideoName | .TimelineName | .BrandName | .Tagline | .Typeface | .Color | .Back | .Ink | .StyleWords | .MemberName | .MemberVoice | .ShaderBrief | .ShaderObjects | .ShaderMaterial | .BudgetLimit | .RuleText | .RuleScope | .RuleExcept | .RuleReason | .EvidenceValue | .EvidenceSource | .EvidenceQuote | .CueAnchor | .Pronunciation | .WordEdit | .Genre | .Feedback | .Tool(_) | .Film(_), .. }
+    let in_field = msg is .Synth(.Query(_)) | .Pen { .. } | .Secret(_) | .Set { field: .StoryMin | .StoryTarget | .StoryMax | .Name | .FadeIn | .FadeOut | .Headline | .Sub | .Length | .Delivery | .Address | .VideoName | .TimelineName | .BrandName | .Tagline | .Typeface | .Color | .Back | .Ink | .StyleWords | .MemberName | .MemberVoice | .ShaderBrief | .ShaderObjects | .ShaderMaterial | .BudgetLimit | .RuleText | .RuleScope | .RuleExcept | .RuleReason | .EvidenceValue | .EvidenceSource | .EvidenceQuote | .CueAnchor | .Pronunciation | .WordEdit | .Genre | .Feedback | .Tool(_) | .Film(_), .. }
     if s.home && !(msg is .Started(_) | .Wake | .Tick | .HideNote | .CheckUpdate { .. } | .Listen | .Open(_) | .Reach(_) | .Tool(_) | .ToolAct(_) | .Model(_) | .Set { field: .Tool(_), .. } | .ManageKey(_) | .Secret(_) | .KeepKey | .ForgetKey | .Restart | .Later | .Quit | .Document { .. } | .PlayFile(_) | .Reveal(_) | .FillWindow) { return }
     if s.sheet is .Tool && !(background || msg is .Started(_) | .Tool(_) | .ToolAct(_) | .OpenTemplates | .Model(_) | .Set { field: .Tool(_), .. } | .CheckUpdate { .. } | .Restart | .Later | .Reveal(_) | .PlayFile(_) | .Quit) { return }
     if s.recording && msg is .Direct {
@@ -2038,6 +2045,7 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
                 stop_audition(mut s)
                 s.synth.editing = ""
                 s.synth.choosing_group = false
+                s.synth.library = SoundLibrary {}
             }
             s.aside = s.small() && !(s.aside && s.panel == panel)
             if panel is .Clip && s.sel.is_empty() && s.showing() is .Some(ix) { select(mut s, s.p.shots[ix].id.clone()) }
@@ -2059,6 +2067,7 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
             if s.sheet is .Workshop { workshop_open(mut s) }
         },
         .Reach(i) => { s.line = .Some(i) },
+        .Midi(action) => if (try midi_action(mut s, action)) is .Err(e) { say(mut s, e.message, true) },
         .Synth(action) => if (try synth_action(mut s, action)) is .Err(e) { say(mut s, e.message, true) },
         .Compose(action) => if (try compose_action(mut s, action)) is .Err(e) { say(mut s, e.message, true) },
         .Beats(.Detect) => start_beats(mut s, mut pool),
@@ -2242,7 +2251,8 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
     if s.small() && (s.asking || (s.writing is .Some(f) && !(f is .Pitch | .PitchDirection))) { s.aside = true }
     if !s.home && !background && !in_field && s.sheet is .None {
         let writing: Option<Field> = if std.os.target() is .MacOs { .None } else { s.writing }
-        cmds.focus(if s.asking { if s.panel is .Style { member_name_id() } else { address_id() } } else if writing is .Some(f) { prompt_id(f) } else { timeline_id() })
+        let browsing = s.synth.library.open && (shows(s, .Music) || shows(s, .Sounds))
+        cmds.focus(if browsing { window_id().child("body").child("side").child("library").child("search") } else if s.asking { if s.panel is .Style { member_name_id() } else { address_id() } } else if writing is .Some(f) { prompt_id(f) } else { timeline_id() })
     }
     if !background { s.asking = false }
 }
@@ -2611,6 +2621,12 @@ pub fn refresh_mixer_preview(mut s: Studio) needs { std.sys.Env, std.sys.Fs, std
 
 /// Brings the player in line with the project: the edit, the playhead, the speed.
 priv fn sync_player(mut s: Studio) needs { Av } {
+    if s.home || !shows(s, .Music) || !(s.sheet is .None) || s.recording {
+        if s.midi.port != 0 { midi_disconnect(mut s) }
+        s.midi.setup = false
+    } else if s.midi.take.is_some() && (s.speed != 0 || s.synth.library.open) {
+        midi_stop(mut s.midi, mut s.music)
+    }
     if s.synth.playing && (!(shows(s, .Sounds) || shows(s, .Music)) || s.home || !(s.sheet is .None) || s.speed != 0 || s.seek.is_some()) {
         stop_audition(mut s)
     }
@@ -2890,12 +2906,28 @@ priv fn tell(mut s: Studio) needs { std.sys.Fs, std.sys.Process } {
 }
 
 /// Runs the editor window until it is closed (`Crimson.app` or `crimson app`). It begins with `document`, if there is one.
-pub fn run_desktop_app(work_root: str, repo_root: str, document: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, Av, Port, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+pub fn run_desktop_app(work_root: str, repo_root: str, document: str) -> u8 needs { std.tasks.Tasks, ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, Av, Port, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let jobs = std.sync.Channel.new<MidiSampleJob>(1)
+    let samples = std.sync.Channel.new<MidiSampleResult>(1)
+    defer std.sync.Channel.release(move jobs)
+    defer std.sync.Channel.release(move samples)
+    scope {
+        let worker = fork { midi_sample_worker(jobs, samples) }
+        let status = studio_window(work_root, repo_root, document, jobs, samples)
+        std.sync.Channel.close(jobs)
+        std.sync.Channel.close(samples)
+        std.tasks.Task.join_ok(move worker)
+        status
+    }
+}
+
+priv fn studio_window(work_root: str, repo_root: str, document: str, jobs: std.sync.Channel<MidiSampleJob>,
+                      samples: std.sync.Channel<MidiSampleResult>) -> u8 needs { ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, Av, Port, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let _ = Av.prepare()
     let r = ui.app.Runner.open<ui.app.Main, StudioMsg>()
     defer r.close()
     // On Windows the toolkit takes the window off the screen and then waits for its last picture, which waits for the screen.
-    defer { let _ = Av.audition([]); if std.os.target() is .Windows { let _ = Av.open(0) } }
+    defer { let _ = Av.midi_close(); let _ = Av.audition([]); if std.os.target() is .Windows { let _ = Av.open(0) } }
     let pool = Vec.new_linear<std.sys.IoChild>()
     defer { pool.drain_with({ move c => c.abort() }) }
     defer { tell_closed(work_root) }
@@ -2933,6 +2965,10 @@ pub fn run_desktop_app(work_root: str, repo_root: str, document: str) -> u8 need
         r.sh.on_quit(.Quit)
         if s.fd != 0 { r.sh.fd(s.fd.to_i32(), .Wake) }
         if !s.jobs.is_empty() { r.sh.every("jobs", std.time.millis(150), .Tick) }
+        if shows(s, .Music) && s.midi.port != 0 {
+            midi_preload(mut s.midi, s.music, jobs, samples)
+            r.sh.every("midi", std.time.millis(8), .Midi(.Poll))
+        }
         if shows(s, .Music) && s.synth.playing && s.music.listening { r.sh.every("music-step", std.time.millis(32), .Wake) }
         if !s.home { r.sh.every("disk", std.time.seconds(2), .CheckDisk) }
         if s.recorder.phase == "recording" { r.sh.every("second", std.time.seconds(1), .Record(.Second)) }
@@ -3056,7 +3092,7 @@ pub fn run_desktop_headless_render(work_root: str, repo_root: str, out_png: str,
     if panel == "about" { s.sheet = .About }
     if panel == "whats-new" || panel == "notes" { s.sheet = .ReleaseNotes }
     let film_panel = ["film", "film-camera", "film-effects", "film-set"].any(|which| which == panel)
-    if film_panel || ["tour", "media", "sounds", "sound-clip", "beats", "music", "music-loop", "timelines", "editor", "style", "words", "clip", "timing", "look", "frame", "mixer", "templates", "ideas", "quality", "lens", "materials", "material-list", "textures", "scene", "convert", "plan", "ask", "shader", "budget", "rules", "motion", "output", "export", "canvas", "providers", "models", "compare", "workshop"].any(|which| which == panel) {
+    if film_panel || ["tour", "media", "sounds", "sound-clip", "beats", "music", "music-loop", "music-library", "music-kits", "effect-library", "music-midi", "timelines", "editor", "style", "words", "clip", "timing", "look", "frame", "mixer", "templates", "ideas", "quality", "lens", "materials", "material-list", "textures", "scene", "convert", "plan", "ask", "shader", "budget", "rules", "motion", "output", "export", "canvas", "providers", "models", "compare", "workshop"].any(|which| which == panel) {
         let id = ""
         if !document.is_empty() {
             let .Ok(where) = try document_location(document) else { return 2u8 }
@@ -3084,6 +3120,17 @@ pub fn run_desktop_headless_render(work_root: str, repo_root: str, out_png: str,
             if panel == "words" { s.panel = .Words }
             if panel == "media" { s.panel = .Media }
             if panel == "sounds" { s.panel = .Sounds; s.aside = s.small() }
+            if panel == "music-library" || panel == "effect-library" || panel == "music-kits" || panel == "music-midi" {
+                s.panel = if panel == "effect-library" { .Sounds } else { .Music }
+                s.aside = s.small()
+                if panel == "music-midi" {
+                    s.midi.setup = true
+                    s.midi.inputs = midi_inputs()
+                } else {
+                    s.synth.library = open_sound_library(s.panel is .Music)
+                    if panel == "music-kits" { filter_sound_library(mut s.synth.library, "Drum kits", "") }
+                }
+            }
             if panel == "music" || panel == "music-loop" {
                 s.panel = .Music
                 s.aside = s.small()

@@ -80,12 +80,13 @@ crimson words interview --edit 4-6="the new wording" --relisten
 
 ## Offline sound effects
 
-Bloodsynth runs inside Crimson on Mac, Windows and Linux. List the available presets or write a preview without opening a project. Choose a new filename for each preview. These commands work offline without a provider account.
+Blood Sound and Bloodsynth run locally on Mac, Windows and Linux. Use a new filename for each preview. No provider account or open project is needed.
 
-Crimson 2.3 adds 32 [transitions, UI sounds, Foley, ambience and percussion](editing.md#sound-effects) to the 16 presets in 2.2.1. For example, run `crimson audio preview --preset rain --seed 4 --out rain.wav` for an eight-second background. Use the IDs from `audio presets --json` when scripting across versions.
+The [effects library](editing.md#sound-effects) includes 177 Blood Sound presets and the original 48 Bloodsynth presets. `crimson audio presets --json` lists each ID and engine. The original IDs still work. Use `air_whoosh`, `cloth_zipper` and `camera_shutter` to select the newer sounds with similar names.
 
 ```sh
 crimson audio presets --json
+crimson audio preview --preset wood_heavy --seed 4 --out keyboard.wav
 crimson audio preview --preset wood --pitch 60 --force 85 --seed 7 --out knock.wav
 crimson audio effect film --preset wood --pitch 60 --force 85 --seed 7 --anchor shot-02@625 --name Knock
 crimson show film --json
@@ -100,11 +101,12 @@ In MCP, call `crimson_bloodsynth` with `action` set to `list`, `preview`, `add` 
 
 ## Offline instruments and loops
 
-Crimson 2.3 adds 12 pitched instruments and a drum kit to Bloodsynth. List them and preview a bass part without a project. Choose a new WAV filename. The three `audio music` commands layer eight seconds of bass, chords and drums at the start of `film`.
+List all 136 pitched instruments and 12 kits, or preview a part without opening a project. Each JSON row gives the engine and a `hits` list for kits. Existing IDs, including `reese`, keep their Bloodsynth sound. Use `reese_bass` for the Blood Sound version. The three `audio music` commands below layer eight seconds of bass, chords and drums at the start of `film`.
 
 ```sh
 crimson audio instruments --json
-crimson audio preview --instrument sub --notes "D2 . A1 ~" --bpm 120 --repeats 4 --out bass.wav
+crimson audio preview --instrument jazz_grand --notes "C4+E4+G4 ~ . D4" --velocities "95+70+80 . . 62" --out keys.wav
+crimson audio preview --instrument kit_studio_tight --notes "kick+closed-hat . snare open-hat" --velocities "110+55 . 102 68" --division 16 --out beat.wav
 crimson audio music film --instrument sub --notes "D2 . A1 ~" --bpm 120 --repeats 4 --at 0 --volume 65
 crimson audio music film --instrument pad --notes "D4:min7" --division 1 --repeats 4 --at 0 --volume 40
 crimson audio music film --instrument kit --notes "kick+closed-hat closed-hat snare+closed-hat open-hat" --repeats 4 --at 0 --volume 55
@@ -114,14 +116,26 @@ crimson audio rerun film audio-01 --instrument pluck-bass --force 65 --seed 7
 
 Use the bass clip ID from `show` in place of `audio-01`. Rerun changes only the settings you supply. The clip keeps its position, mix and compatible trims. To replace the whole phrase, supply a new `--notes` string.
 
-- **Notes.** Quote 1–16 space-separated steps. Use C1–B6, including common sharps and flats (`F#3`, `Bb4`). Add `:maj`, `:min`, `:5`, `:sus2`, `:sus4`, `:7`, `:maj7` or `:min7` for a chord. A dot (`.`) rests for one step. Each `~` holds the preceding note or chord for one more step.
-- **Drums.** With `kit`, choose `kick`, `snare`, `clap`, `tom`, `closed-hat`, `open-hat`, `ride` or `crash`. Join simultaneous hits with `+`. Use `.` for a rest. Drum tails ring across steps without ties.
+- **Notes.** Quote 1–16 space-separated steps. Use C1–B6, including common sharps and flats (`F#3`, `Bb4`). Add `:maj`, `:min`, `:5`, `:sus2`, `:sus4`, `:7`, `:maj7` or `:min7` for a chord, or join up to four pitches with `+` to name the exact voicing. A dot (`.`) rests for one step. Each `~` holds the preceding note or chord for one more step.
+- **Velocity.** Optional `--velocities` takes one space-separated entry per step. Use `1`–`127` for each played note or hit, joining simultaneous velocities in the same order with `+`. Use `.` for a rest, a hold or the default intensity. Supplying new `--notes` clears previous velocities unless you send replacements.
+- **Drums.** Choose hit IDs from the instrument’s `hits` list. The ten style kits offer 41 hits each and `analog_drum_kit` offers 12. With `kit`, choose `kick`, `snare`, `clap`, `tom`, `closed-hat`, `open-hat`, `ride` or `crash`. Join simultaneous hits with `+`. Use `.` for a rest. Drum tails ring across steps without ties.
 - **Timing.** `--bpm` takes 60–240 (default 120). `--division` sets the step length to a quarter (4, default), eighth (8) or sixteenth (16) note. A single step also accepts a whole (1) or half (2) note. `--repeats` counts total plays, 1–8 (default 1). The full clip can last up to 60 seconds.
 - **Mix.** `--force` controls playing intensity (0–100, default 50). `--seed` selects a repeatable variation (0–2147483647, default 0). When adding a part, use `--name` to label it and `--volume` for its mix level (0–100, default 70). Music gets quieter under speech. Set `--at` in milliseconds (default 0) or use `--anchor shot-02@625` to follow a shot.
 
 CLI and MCP previews write the full WAV without changing the project. The editor plays as many complete cycles as fit in 16 seconds. Adding a clip saves the full part and its editable settings.
 
-In MCP, call `crimson_instrument` with `{"action":"list"}` or `{"action":"preview","instrument":"electric","notes":"D4:min7"}`. Preview returns the workspace WAV path. Use `add` with `project_id`, `instrument` and `notes` to save a music clip. Only `add` accepts `name`, `volume` and either `start_ms` or `anchor`. Use `update` with `project_id`, `clip_id` and the settings to change.
+In MCP, call `crimson_instrument` with `{"action":"list"}` or `{"action":"preview","instrument":"electric","notes":"D4:min7"}`. Preview returns the workspace WAV path. Use `add` with `project_id`, `instrument`, `notes` and optional `velocities` to save a music clip. Only `add` accepts `name`, `volume` and either `start_ms` or `anchor`. Use `update` with `project_id`, `clip_id` and the settings to change.
+
+### MIDI input
+
+```sh
+crimson audio midi --json
+crimson audio midi record --input 1 --instrument kit_studio_tight --steps 16 --bpm 120 --division 16 --layout saved
+```
+
+Select the one-based `input` from a fresh list. Recording waits four beats, then captures one pass. Terminal and MCP capture are silent. For a click, live sound or pad learning, use [Music → MIDI](editing.md#midi-keyboards-and-drum-pads). Choose 2–16 steps, 60–240 BPM and division 4, 8 or 16. `saved` uses the controller’s saved layout in this workspace. `pads` starts the bank at note 36. `gm` uses General MIDI percussion assignments.
+
+In MCP, call `crimson_midi` with `{"action":"list"}`, then `{"action":"record","input":1,"instrument":"kit_studio_tight"}` when the player is ready. Both interfaces return `instrument`, `notes`, `velocities`, `bpm` and `division` without modifying the project. Pass these fields to `crimson_instrument` with `action` set to `preview` or `add`.
 
 ## Music and described effects
 
@@ -234,7 +248,7 @@ crimson audio take film audio-02 1
 crimson beats film audio-01 --every 4 --first 2 --offset-frames -1 --skip 6,14
 ```
 
-Review the `cuts` array. Each entry names the one-based beat, zero-based timeline frame and original shot. `beats_ms` and `beat_frames` are absolute timeline positions before the offset. `source` is `audio` for measured hits or `score` for an editable Bloodsynth part. An empty list of cuts can still have useful beat positions.
+Review the `cuts` array. Each entry names the one-based beat, zero-based timeline frame and original shot. `beats_ms` and `beat_frames` are absolute timeline positions before the offset. `source` is `audio` for measured hits or `score` for an editable local music part. An empty list of cuts can still have useful beat positions.
 
 Repeat the same command with the returned `preview_id` to apply. Use the returned `undo_key` to reverse that batch. Replace the placeholders below with those values.
 

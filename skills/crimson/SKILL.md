@@ -95,7 +95,8 @@ OpenCode adds the server name in front of each tool, so `crimson_doctor` is list
 | `crimson_add_voiceover` | **project_id**, **text**, voice, style, start_ms, volume | A spoken line on the voice track |
 | `crimson_add_music` | **project_id**, **prompt**, genre, start_ms, volume | An instrumental from a description |
 | `crimson_beats` | **project_id**, **clip_id**, action, every, first, offset_frames, skip, preview_id | Preview and apply reversible video splits on the beats of a local sound |
-| `crimson_instrument` | **action**, project_id, clip_id, instrument, notes, bpm, division, repeats, force, seed, start_ms or anchor, name, volume | List, preview, add or update editable notes, chords and drum loops offline |
+| `crimson_instrument` | **action**, project_id, clip_id, instrument, notes, velocities, bpm, division, repeats, force, seed, start_ms or anchor, name, volume | List, preview, add or update editable notes, chords and drum loops offline |
+| `crimson_midi` | **action**, input, instrument, steps, bpm, division, layout | List local MIDI controllers or record one pass into editable instrument fields |
 | `crimson_bloodsynth` | **action**, project_id, clip_id, preset, pitch, force, seed, start_ms or anchor, name, volume | List, preview, add or update built-in effects offline |
 | `crimson_add_sound` | **project_id**, prompt, feedback, seconds or path, track (`effect`, `music`, `voice`), name, start_ms, volume | A sound effect made from words, or a sound file copied into the project, on the timeline. One that is much too quiet is made louder |
 | `crimson_render_baku` | **project_id**, **shot_id**, preview | A Baku render and a reusable `.blend` |
@@ -186,7 +187,7 @@ Use Crimson tools to update projects. Do not write `project.json` directly while
 
 - Use only spoken words in the voice clip's `prompt` or the `text` argument of `crimson_add_voiceover`. Put delivery notes in `style`. Gemini through Zen skips delivery notes.
 - For music from a description, give `crimson_add_music` a prompt with the tempo in BPM. For timed changes, start each cue on a new line with its time in the video in `m:ss.sss` format. Pictures pulse on the beat in a hype video, and from 120 BPM when no preset is picked.
-- For offline effects, call `crimson_bloodsynth` with `action: "list"`. Use `preview` with a preset for a WAV, or `add` with a project and preset. Set `anchor` (in `shot_id@ms`, `end:shot_id`, or `shot_id+ms` format) to follow a shot or use `start_ms` for a fixed time. Use `update` with project and clip IDs to change the preset, pitch or force (0–100, default 50), or seed (0–2147483647, default 0). Omitted controls carry forward.
+- For offline effects from either Blood Sound or Bloodsynth, call `crimson_bloodsynth` with `action: "list"`. Use a returned preset ID. Use `preview` with a preset for a WAV, or `add` with a project and preset. Set `anchor` (in `shot_id@ms`, `end:shot_id`, or `shot_id+ms` format) to follow a shot or use `start_ms` for a fixed time. Use `update` with project and clip IDs to change the preset, pitch or force (0–100, default 50), or seed (0–2147483647, default 0). Omitted controls carry forward.
 - For custom prompts through Codex, describe one effect per `crimson_add_sound` call. Use `start_ms` for its position and `seconds` for its length, from 1 to 30.
 - Prompted music can take a `genre` matching the brief. For a prompted track or effect, write `feedback` for the next take and rerun it with `crimson_make_clip` or `crimson audio rerun`.
 
@@ -196,13 +197,17 @@ When `crimson_beats` is available, start with a preview on the chosen audio clip
 
 ### Offline instruments and loops
 
-In Crimson 2.3, call `crimson_instrument` with one object per call. Use the actual project and clip IDs.
+Call `crimson_instrument` with one object per call for both Blood Sound and Bloodsynth. Use the actual project and clip IDs.
 
-1. List available instruments with `action: "list"`, then audition a pattern with `action: "preview"`, `instrument`, `notes` and optional `bpm`, `division`, `repeats`, `force`, `seed`. MCP and CLI previews write a full WAV without changing the project. The editor auditions whole cycles up to 16 seconds.
+1. List available instruments with `action: "list"`, then audition a pattern with `action: "preview"`, `instrument`, `notes` and optional `velocities`, `bpm`, `division`, `repeats`, `force`, `seed`. MCP and CLI previews write a full WAV without changing the project. The editor auditions whole cycles up to 16 seconds.
 2. Save an editable part with `action: "add"`, `project_id`, `instrument`, `notes` and optional `start_ms` (default 0) or `anchor`, `name` and `volume` (0–100, default 70). Layer multiple parts at the same timing as needed.
 3. Edit a part in place with `action: "update"`, `project_id` and `clip_id`. Omitted settings carry forward. Supply the whole phrase when replacing `notes`.
 
-Send `notes` as one string of 1–16 space-separated steps. Use C1–B6 with optional `#` or `b` and optional `:maj`, `:min`, `:5`, `:sus2`, `:sus4`, `:7`, `:maj7` or `:min7`. A dot rests. Each `~` extends the preceding pitched note or chord. For `kit`, combine distinct hits with `+` from `kick`, `snare`, `clap`, `tom`, `closed-hat`, `open-hat`, `ride` and `crash`.
+Send `notes` as one string of 1–16 space-separated steps. Use C1–B6 with optional `#` or `b` and optional `:maj`, `:min`, `:5`, `:sus2`, `:sus4`, `:7`, `:maj7` or `:min7`. A dot rests. Each `~` extends the preceding pitched note or chord. Join up to four pitches with `+` for a played voicing. For drums, use the kit’s `hits` list and join simultaneous hits with `+`.
+
+For a performance, keep the `velocities` string with `notes`. Supply one entry per step, e.g. `"108+50 . 76 ."` for `"kick+closed-hat . snare ."`. Levels run from 1 to 127. A dot is a rest, hold or default level. Replacing notes without levels clears the old dynamics.
+
+For MIDI controllers, use `crimson_midi` with `action` set to `list`. When the player is ready, `record` with an explicit listed `input`, `instrument` and optional `steps`, `bpm`, `division` and `layout` (`saved`, `pads`, `gm`). This waits four beats in silence and records one pass. Use the returned fields with `crimson_instrument` to preview or add the part. The Music panel provides monitoring, clicks and pad learning.
 
 Keep the full clip within 60 seconds. Set `bpm` to 60–240 (default 120), `division` to 4, 8 or 16 (default 4, also 1 or 2 for a single step), and `repeats` to 1–8 total plays (default 1). Use `force` for playing intensity (0–100, default 50) and `seed` for repeatable variation (0–2147483647, default 0).
 
@@ -246,8 +251,10 @@ crimson gemini image --prompt TEXT --out FILE [--model MODEL] [--aspect ASPECT]
 crimson gemini video --prompt TEXT --out FILE [--image FILE] [--seconds N] [--model MODEL] [--aspect ASPECT]
 crimson audio voice <project_id> --text TEXT [--voice VOICE] [--style TEXT] [--at MS] [--volume 100]
 crimson audio instruments [--json]
-crimson audio preview --instrument ID --notes STEPS [--bpm N] [--repeats N] --out FILE.wav
-crimson audio music <project_id> --instrument ID --notes STEPS [--division N] [--repeats N] [--at MS | --anchor ANCHOR] [--name NAME] [--volume 70]
+crimson audio midi [--json]
+crimson audio midi record --input N --instrument ID [--steps 16] [--bpm 120] [--division 16] [--layout saved|pads|gm]
+crimson audio preview --instrument ID --notes STEPS [--velocities LEVELS] [--bpm N] [--repeats N] --out FILE.wav
+crimson audio music <project_id> --instrument ID --notes STEPS [--velocities LEVELS] [--division N] [--repeats N] [--at MS | --anchor ANCHOR] [--name NAME] [--volume 70]
 crimson audio rerun <project_id> <audio_id> [--instrument ID] [--notes STEPS] [--bpm N] [--division N] [--repeats N] [--force N] [--seed N]
 crimson audio music <project_id> --prompt TEXT [--genre NAME] [--at MS] [--volume 70]
 crimson audio effect <project_id> --prompt TEXT [--seconds N] [--at MS] [--volume 100]

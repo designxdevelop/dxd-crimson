@@ -72,6 +72,16 @@ def exercise(home):
     assert all(item["name"] and item["group"] and item["duration_ms"] > 0 for item in presets)
     assert "crimson_bloodsynth" in {tool["name"] for tool in rpc("tools/list")["tools"]}
     assert call("list") == presets
+    engines = {item["id"]: item["engine"] for item in presets}
+    assert len(engines) == 225 and list(engines.values()).count("Blood Sound") == 177
+    for old, new in (("whoosh", "air_whoosh"), ("shutter", "camera_shutter"), ("zipper", "cloth_zipper")):
+        assert engines[old] == "Bloodsynth" and engines[new] == "Blood Sound"
+    for key in ("air_whoosh", "single_drip", "key_mxbrown", "punch_quick"):
+        out = home / f"{key}.wav"
+        cli("audio", "preview", "--preset", key, "--force", "43", "--pitch", "65", "--seed", "3", "--out", out)
+        take = call("preview", preset=key, force=43, pitch=65, seed=3)
+        assert take["engine"] == "Blood Sound"
+        assert samples(take["path"], take["duration_ms"]) == samples(out, durations[key])
     # Audition one sound from each new group on both surfaces, including
     # one of the 8-second stereo backgrounds and the shortest transients.
     for group, names in ADDITIONS.items():
@@ -165,7 +175,18 @@ def exercise(home):
     pitched, _ = clips(moved)
     assert pitched["bloodsynth"] == dict(options, pitch=20)
     assert samples(pitched["path"], pitched["duration_ms"]) != wood
-    print("Bloodsynth passed. Offline CLI and MCP previews, edits, timing and portable takes.")
+    call("update", project_id=str(moved), clip_id=bounce["id"], preset="single_drip")
+    new = clips(moved)[1]
+    assert new["bloodsynth"] == dict(page["bloodsynth"], preset="single_drip")
+    assert all(new[key] == page[key] for key in ("name", "volume", "start_ms", "id"))
+    assert new["render_key"].startswith("blood-sound-0.2.0-v1-")
+    drip = samples(new["path"], durations["single_drip"])
+    Path(new["path"]).unlink()
+    cli("audio", "rerun", moved, new["id"])
+    assert samples(clips(moved)[1]["path"], durations["single_drip"]) == drip
+    cli("audio", "rerun", moved, new["id"], "--preset", "page-turn")
+    assert samples(clips(moved)[1]["path"], durations["page-turn"]) == paper
+    print("Blood Sound and Bloodsynth passed. Offline CLI and MCP previews, edits, timing and portable takes.")
 
 
 if __name__ == "__main__":

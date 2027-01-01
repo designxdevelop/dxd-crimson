@@ -1,0 +1,106 @@
+namespace dxd_crimson
+
+priv fn sound_test_part(id: str, notes: str) -> SynthSettings {
+    SynthSettings { preset: id.clone(), music: .Some(MusicPart { steps: notes.split(" "), division: 8 }) }
+}
+
+test "Blood Sound lists unique playable IDs and preserves the original kit and Reese" {
+    let rows = music_instruments()
+    let seen = Set.new<str>()
+    let kits = 0u64
+    for row in rows {
+        assert seen.insert(row.id.clone())
+        assert instrument_valid(row.id) && instrument_name(row.id) == row.name
+        assert !row.name.is_empty() && !row.group.is_empty()
+        assert (row.engine == "Bloodsynth") == legacy_instrument(row.id)
+        assert music_is_kit(row.id) == !row.hits.is_empty()
+        if !row.hits.is_empty() {
+            kits += 1
+            let count = if row.id == "kit" { 8u64 } else if row.id == "analog_drum_kit" { 12u64 } else { 41u64 }
+            assert row.hits.len() == count
+            let combo = std.text.join(row.hits, "+")
+            assert music_score(sound_test_part(row.id, combo), false)?.drums == (1u64 << count) - 1
+        }
+    }
+    assert rows.len() == 148 && kits == 12
+    for id in ["reese", "reese_bass", "banjo", "single_coil_twang", "kit_jazz_brush", "jazz_grand"] { assert seen.contains(id) }
+    for id in ["kit_unknown", "kit_", "unknown", "../jazz_grand"] { assert !instrument_valid(id) }
+    assert (try music_ms(sound_test_part("kit", "gong"))).is_err()
+    assert (try music_ms(sound_test_part("kit_metal", "kick+kick"))).is_err()
+    assert (try music_ms(sound_test_part("analog_drum_kit", "ride"))).is_err()
+    assert (try music_ms(sound_test_part("kit_metal", "C4"))).is_err()
+    assert (try music_ms(sound_test_part("jazz_grand", "kick"))).is_err()
+}
+
+@tag("slow")
+test "Blood Sound plays every instrument, kit and analog pad through Crimson" {
+    for row in music_instruments() {
+        if row.engine == "Bloodsynth" { continue }
+        let token = if row.hits.is_empty() { music_note_name(sounds.catalog_probe_midi(sound_instrument_id(row.id)).to_u64()) }
+            else { "kick+closed-hat" }
+        let fx = sound_test_part(row.id, token)
+        let result = try music_buffer(fx, false)
+        if result is .Err(e) { dbg(row.id.clone()); dbg(e.message.clone()); assert false; return }
+        let .Ok(buf) = result else { assert false; return }
+        assert buf.sample_rate == 48000 && buf.frames() == 12000 && buf.all_finite()
+        assert buf.samples[0] == 0.0 && buf.samples[23999] == 0.0
+        let peak = 0.0f32
+        for x in buf.samples { peak = std.f32.max(peak, x.abs()) }
+        assert (peak - audio.db_to_lin(-5.0f32)).abs() < 0.00001f32
+    }
+    for id in ["analog_drum_kit", "kit_studio_tight"] {
+        for hit in drum_names(id) {
+            let audio = try music_buffer(sound_test_part(id, hit), false)
+            if audio is .Err(e) { dbg(hit.clone()); dbg(e.message.clone()); assert false; return }
+        }
+    }
+}
+
+test "Blood Sound schedules chords and ties on the absolute clip clock" {
+    let fx = SynthSettings { preset: "jazz_grand", seed: 15,
+        music: .Some(MusicPart { steps: [".", "F#3:min", "~", "D4"], bpm: 137, division: 16, repeats: 2 }) }
+    let score = music_score(fx, false)?
+    let notes = music_sound_notes(score, 0.7)
+    assert notes.len() == 8 && notes[0].midi == 54.0 && notes[1].midi == 57.0 && notes[2].midi == 61.0
+    assert notes[0].at_s == notes[2].at_s && notes[3].midi == 62.0
+    assert notes[4].at_s == music_frame(score, 5).to_f64() / 48000.0
+    assert (notes[0].at_s + notes[0].dur_s - notes[3].at_s).abs() < 0.00001
+    let preview = music_buffer(fx, true)?
+    assert preview.frames() == 48 * music_ms(fx)? && preview.samples == music_buffer(fx, false)?.samples
+    assert preview.samples != music_buffer(SynthSettings { preset: "felt_upright", ..fx.clone() }, false)?.samples
+}
+
+@tag("slow")
+test "Blood Sound renders all effects on the ms grid without shadowing Bloodsynth" {
+    let rows = effect_presets()
+    assert rows.len() == 225
+    let seen = Set.new<str>()
+    for item in rows {
+        assert seen.insert(item.id.clone())
+        assert !item.name.is_empty() && !item.group.is_empty()
+        let fx = SynthSettings { preset: item.id.clone() }
+        assert synth_engine(fx) == item.engine
+        if item.engine == "Bloodsynth" { continue }
+        let res = try effect_buffer(fx)
+        if res is .Err(e) { dbg(item.id.clone()); dbg(e.message.clone()); assert false; return }
+        let .Ok(buf) = res else { assert false; return }
+        assert buf.sample_rate == 48000 && buf.all_finite()
+        assert buf.frames() == item.duration_ms * 48 && buf.samples[buf.samples.len() - 1] == 0.0
+    }
+    for id in ["zipper", "shutter", "whoosh"] { assert sound_preset(id)?.engine == "Bloodsynth" }
+    for id in ["cloth_zipper", "camera_shutter", "air_whoosh"] { assert sound_preset(id)?.engine == "Blood Sound" }
+}
+
+test "Blood Sound pitch, force and seed preserve effect timing and support repeatable previews" {
+    for id in ["single_drip", "key_mxbrown", "punch_quick"] {
+        let fx = SynthSettings { preset: id.clone(), seed: SYNTH_MAX_SEED }
+        let a = effect_buffer(fx)?
+        let b = effect_buffer(SynthSettings { pitch: 100, ..fx.clone() })?
+        let c = effect_buffer(SynthSettings { pitch: 0, force: 0, ..fx.clone() })?
+        assert a.samples == effect_buffer(fx)?.samples && b.samples != a.samples && c.samples != b.samples
+        assert a.frames() == b.frames() && b.frames() == c.frames()
+        let level = 0.0f32
+        for x in c.samples { level = std.f32.max(level, x.abs()) }
+        assert level > 0.1 && level < 0.2
+    }
+}

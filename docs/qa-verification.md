@@ -23,9 +23,9 @@ python3 tests/test_qa_exploratory.py --evidence-dir out/qa
 ```
 
 Artifacts saved under `out/qa/`:
-- `panels/*.png`: headless renders of `editor`, `timing`, `look`, `frame`, `beats`, `mixer`, `export`, and `ideas` across `1440x900`, `720x760`, and `480x520`.
+- `panels/*.png`: headless renders of `editor`, `timing`, `look`, `frame`, `beats`, `music`, `music-loop`, `music-library`, `music-kits`, `music-midi`, `effect-library`, `mixer`, `export`, and `ideas` across `1440x900`, `720x760`, and `480x520`.
 - `export_frames/*.png`: sampled frames from the exported MP4 (start, mid-timeline, end title card).
-- `qa-reel-master.mp4`: assembled video with rendered picture + offline Bloodsynth music/SFX.
+- `qa-reel-master.mp4`: assembled video with rendered picture + offline Blood Sound instruments and effects.
 - `qa_report.json`: structured summary (version, timings, panel luminance stats, `ffprobe` video/audio stream metadata, and stage checks).
 
 To test a packaged app bundle instead of `bin/crimson`:
@@ -47,7 +47,9 @@ Automated tests verify invariants you already wrote down. To catch UX regression
    - Resize the window across desktop and compact widths (`1440x900`, `720x760`, `480x520`) and visually inspect screenshots for clipping, overlapping controls, or blank canvases.
    - Verify end-to-end user journeys:
      - New project -> import/add clip -> trim/split/reorder -> undo & redo -> verify `project.json` matches what the UI shows.
-     - Add offline Bloodsynth music/SFX -> preview & apply Beat Cuts -> undo -> confirm timeline restores cleanly.
+     - Add offline instruments and effects from both engines, preview and apply Beat Cuts, then undo and check the original timeline.
+     - With a controller connected, choose **Music → MIDI**, learn pads and capture a pass after the count-in. Check soft and hard strikes, sustain, **Undo pass**, device removal and reopening the saved clip without hardware.
+     - Change octaves during the count-in and release a chord with the sustain pedal down. The click should continue. Disconnect a different MIDI device during the take, then change the audio output. Confirm the input keeps recording and the click resumes on time. If no output remains, restore it after the pass and choose **MIDI → Retry audio**.
      - Open Timing / Look / Frame / Mixer / Export sheets -> render/export -> confirm exported MP4 plays with both video and audio streams (`ffprobe`) and non-blank frames.
      - Quit cleanly and confirm no orphan `ffmpeg` / renderer helper processes remain.
 3. **Cross-platform GUI parity harnesses:**

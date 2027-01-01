@@ -1,0 +1,250 @@
+namespace dxd_crimson
+
+// The editor and the CLI recorder share this state machine. Times are
+// monotonic milliseconds from the MIDI adapter, independent of UI redraws.
+@derive(std.Json, Eq)
+pub struct MidiBinding {
+    pub channel: u64,
+    pub key: u64,
+    pub hit: str,
+}
+
+@derive(std.Json, Eq)
+pub struct MidiProfile {
+    pub general_midi: bool = false,
+    pub bindings: Vec<MidiBinding> = [],
+}
+
+@derive(Copy)
+priv struct MidiEvent {
+    channel: u64,
+    key: u64,
+    velocity: u64,
+    at: u64,
+    control: bool = false,
+}
+
+priv fn midi_decode(word: u64) -> MidiEvent {
+    let kind = word & 240
+    MidiEvent {
+        channel: (word & 15) + 1, key: (word >> 8) & 127,
+        velocity: if kind == 128 { 0 } else { (word >> 16) & 127 },
+        at: word >> 24, control: kind == 176,
+    }
+}
+
+@derive(Copy)
+priv struct MidiHeld {
+    id: u64,
+    step: u64 = 16,
+    released: bool = false,
+}
+
+@derive(Copy)
+priv struct MidiPending {
+    event: MidiEvent,
+    slot: u64,
+}
+
+pub struct MidiTake {
+    pub zero: u64,
+    pub before: MusicEditor,
+}
+
+pub struct MidiState {
+    pub setup: bool = false,
+    pub inputs: Vec<str> = [],
+    pub port: u64 = 0,
+    pub device: str = "",
+    pub profile: MidiProfile = MidiProfile {},
+    pub learn: bool = false,
+    pub target: str = "",
+    pub step_input: bool = false,
+    pub take: Option<MidiTake> = .None,
+    pub written: u64 = 0,
+    pub undo: Option<MusicEditor> = .None,
+    pub now: u64 = 0,
+    pub last: str = "",
+    pub velocity: u64 = 0,
+    pub last_at: u64 = 0,
+    pub last_step: u64 = 16,
+    pub pedal: u64 = 0,
+    pub held: Vec<MidiHeld> = [],
+    pub lit_until: [u64; 41] = [0; 41],
+    pub pending: Vec<MidiPending> = [],
+    pub priority: u64 = 64,
+    pub ready: [bool; 64] = [false; 64],
+    pub requested: [bool; 64] = [false; 64],
+    pub patch: str = "",
+    pub monitor: bool = false,
+}
+
+@derive(Eq)
+pub enum MidiAction {
+    Setup, Scan, Connect(u64), Disconnect, Poll, Learn, Bind(str), Reset, Layout(bool),
+    StepInput(bool), Record, Undo, Panic, RetryAudio,
+}
+
+priv fn midi_id(event: MidiEvent) -> u64 { (event.channel - 1) * 128 + event.key }
+
+// Keep physical feedback separate from the notes selected in the editor.
+// The one-octave keyboard shows pitch classes, including sustained keys.
+priv fn midi_lights(state: MidiState, kit: bool) -> u64 {
+    let lights = 0u64
+    if kit {
+        for i in 0..41 {
+            if state.lit_until[i] > state.now { lights |= 1u64 << i }
+        }
+    } else {
+        for key in state.held { lights |= 1u64 << ((key.id % 128) % 12) }
+    }
+    lights
+}
+
+// Compact pad banks conventionally start at note 36. A General MIDI map and
+// per-channel learning cover controllers with other factory programs.
+priv fn gm_drum(n: u64) -> str {
+    match n {
+        35 | 36 => "kick", 37 => "rimshot", 38 | 40 => "snare", 39 => "clap",
+        41 | 43 => "tom_low", 42 => "closed-hat", 44 => "hat_pedal", 45 | 47 => "tom",
+        46 => "open-hat", 48 | 50 => "tom_high", 49 | 57 => "crash", 51 | 59 => "ride",
+        52 | 55 => "splash", 53 => "ride_bell", 54 => "tambourine", 56 => "cowbell",
+        60 | 61 => "bongo", 62 | 63 | 64 => "conga", 69 | 70 => "shaker", 75 => "claves",
+        76 | 77 => "woodblock", 80 => "triangle_muted", 81 => "triangle_open", _ => "",
+    }
+}
+
+priv fn midi_maps_to_drums(state: MidiState, ed: MusicEditor, e: MidiEvent) -> bool {
+    music_is_kit(ed.instrument) || e.channel == 10 ||
+        state.profile.bindings.any(|b| b.channel == e.channel && b.key == e.key)
+}
+
+priv fn midi_hit(profile: MidiProfile, kit: str, e: MidiEvent) -> str {
+    let pads = drum_names(kit)
+    for b in profile.bindings {
+        if b.channel == e.channel && b.key == e.key { return if pads.contains(b.hit) { b.hit.clone() } else { "" } }
+    }
+    if !profile.general_midi && e.key >= 36 && e.key < 52 && e.key - 36 < pads.len() {
+        return pads[e.key - 36].clone()
+    }
+    let hit = gm_drum(e.key)
+    if pads.contains(hit) { return hit }
+    match hit {
+        "tom_low" | "tom_high" => "tom", "hat_pedal" => "closed-hat", "rimshot" => "snare",
+        "ride_bell" | "ride" => if kit == "analog_drum_kit" { "cowbell" } else { "ride" },
+        _ => "",
+    }
+}
+
+priv fn midi_learn(mut state: MidiState, e: MidiEvent) {
+    if e.control || e.velocity == 0 || state.target.is_empty() { return }
+    let target = state.target.clone()
+    let rows = state.profile.bindings.filter(|b| b.hit != target && !(b.channel == e.channel && b.key == e.key))
+    rows.push(MidiBinding { channel: e.channel, key: e.key, hit: target.clone() })
+    state.profile.bindings = move rows
+    state.last = "${drum_pad_name(target)} · Ch ${e.channel} · ${e.key}"
+    state.velocity = e.velocity
+    state.target = ""
+}
+
+priv fn midi_count_in(ed: MusicEditor) -> u64 { (240000 + ed.bpm / 2) / ed.bpm }
+
+priv fn midi_length(ed: MusicEditor) -> u64 {
+    let rate = ed.bpm * ed.loop_div
+    (240000 * ed.length + rate / 2) / rate
+}
+
+// Round from the start of the take at every onset, so an odd tempo cannot
+// accumulate rounding errors. Accept pickups within half a step of beat one.
+priv fn midi_grid_step(ed: MusicEditor, zero: u64, at: u64) -> u64 {
+    let rate = ed.bpm * ed.loop_div
+    if at < zero { return if zero - at <= 120000 / rate { 0 } else { 16 } }
+    let delta = at - zero
+    if delta >= midi_length(ed) { return 16 }
+    std.num.min(ed.length - 1, (delta * rate + 120000) / 240000)
+}
+
+priv fn midi_insert(mut ed: MusicEditor, name: str, velocity: u64, layer: bool) -> bool {
+    let index = music_index(ed)
+    let old = music_active(ed)
+    let names = old.split("+")
+    let token = name.clone()
+    if layer && old != "." && old != "~" {
+        if names.contains(name) { token = old.clone() }
+        else if music_is_kit(ed.instrument) { token = music_toggle(ed.instrument, old, name) }
+        else if names.len() < 4 && !old.contains(":") { token = "$old+$name" }
+        else { return false }
+    }
+    // A short new attack should not inherit the tail of a previous take.
+    if !layer && ed.looping && !music_is_kit(ed.instrument) { music_put(mut ed, ".") }
+    let levels = music_remap_levels(old, music_levels(ed, index), token, name, velocity)
+    music_put(mut ed, token)
+    set_music_levels(mut ed, index, levels)
+    music_selection(mut ed)
+    true
+}
+
+priv fn midi_write(mut state: MidiState, mut ed: MusicEditor, e: MidiEvent, drums: bool, name: str) -> u64 {
+    // A split keyboard can sound both parts. Record only the visible one.
+    if drums != music_is_kit(ed.instrument) { return 16 }
+    if state.take is .Some(take) {
+        let step = midi_grid_step(ed, take.zero, e.at)
+        if step >= ed.length { return 16 }
+        ed.step = step
+        let mask = 1u64 << step
+        let layer = drums || (state.written & mask != 0)
+        if !midi_insert(mut ed, name, e.velocity, layer) { return 16 }
+        state.written |= mask
+        return step
+    }
+    if !state.step_input { return 16 }
+    state.undo = .None
+    let index = music_index(ed)
+    let near = index == state.last_step && e.at >= state.last_at && e.at - state.last_at < 75
+    let _ = midi_insert(mut ed, name, e.velocity, drums || near)
+    state.last_step = index
+    state.last_at = e.at
+    16
+}
+
+priv fn midi_extend(mut ed: MusicEditor, zero: u64, start: u64, at: u64) {
+    if start >= ed.length || at <= zero || music_is_kit(ed.instrument) { return }
+    let delta = std.num.min(at - zero, midi_length(ed))
+    let end = std.num.min(ed.length, (delta * ed.bpm * ed.loop_div + 120000) / 240000)
+    if start + 1 >= end { return }
+    for i in (start + 1)..end {
+        if ed.pitches[i] != "." && ed.pitches[i] != "~" { break }
+        ed.pitches[i] = "~"
+        ed.levels.steps[i] = "."
+    }
+}
+
+priv fn midi_release(mut state: MidiState, mut ed: MusicEditor, id: u64, at: u64, pedal: bool) {
+    let .Some(ix) = state.held.find_index(|v| v.id == id) else { return }
+    if pedal { state.held[ix].released = true; return }
+    if state.take is .Some(take) { midi_extend(mut ed, take.zero, state.held[ix].step, at) }
+    let _ = state.held.try_remove(ix)
+}
+
+priv fn midi_end_take(mut state: MidiState, mut ed: MusicEditor, at: u64) {
+    if state.take is .Some(take) {
+        for note in state.held { midi_extend(mut ed, take.zero, note.step, at) }
+        if state.written != 0 { state.undo = .Some(take.before.clone()) }
+        ed.step = 0
+        music_selection(mut ed)
+    }
+    state.held = []
+    state.pending = []
+    state.lit_until = [0; 41]
+    state.pedal = 0
+    state.take = .None
+}
+
+priv fn midi_begin_take(mut state: MidiState, ed: MusicEditor, clock: u64) {
+    state.written = 0
+    state.now = clock
+    state.pedal = 0
+    state.held = []
+    state.last_step = 16
+    state.take = .Some(MidiTake { zero: clock + midi_count_in(ed), before: ed.clone() })
+}

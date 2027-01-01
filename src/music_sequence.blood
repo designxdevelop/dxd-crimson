@@ -8,6 +8,10 @@ pub struct MusicPart {
     pub division: u64 = 4,
     pub repeats: u64 = 1,
     pub steps: Vec<str> = [],
+    /// One entry per step when recorded. Dots keep the normal playing
+    /// intensity. Simultaneous hits follow the order in the step token.
+    @std.Json(omit_empty: true)
+    pub velocities: Vec<str> = [],
 }
 
 priv const MUSIC_DRUMS: [str; 8] = ["kick", "snare", "clap", "tom", "closed-hat", "open-hat", "ride", "crash"]
@@ -27,6 +31,22 @@ priv fn invalid_music_note() -> CrimsonError {
 }
 
 priv fn music_chord(token: str) -> ([u64; 4], str) fails { CrimsonError } {
+    if !token.contains("+") { return music_single(token)? }
+    // A played chord may have a nonstandard voicing. Keep the exact pitches.
+    let bad = crimson_err("bad_music", "Join up to four different pitches with +, like C4+E4+G4.")
+    if token.len() > 15 || token.contains(":") { fail bad }
+    let notes = [0u64; 4]
+    let items = token.split("+")
+    if items.len() < 2 || items.len() > 4 { fail bad }
+    for i in 0..items.len() {
+        let (part, _) = music_single(items[i])?
+        if notes.any(|note| note == part[0]) { fail bad }
+        notes[i] = part[0]
+    }
+    (notes, "")
+}
+
+priv fn music_single(token: str) -> ([u64; 4], str) fails { CrimsonError } {
     if token.len() < 2 || token.len() > 8 { fail invalid_music_note() }
     let mark = token.byte(1)
     let n = if mark == '#' || mark == 'b' { 3u64 } else { 2u64 }
@@ -62,14 +82,14 @@ priv fn music_chord(token: str) -> ([u64; 4], str) fails { CrimsonError } {
     (notes, move suffix)
 }
 
-priv fn music_drum_mask(token: str) -> u64 fails { CrimsonError } {
+priv fn music_drum_mask(token: str, pads: [str]) -> u64 fails { CrimsonError } {
     let bad = crimson_err("bad_music", "Use a drum name, a + combination like kick+closed-hat, or . for a rest.")
-    if token.is_empty() || token.len() > 50 { fail bad }
+    if token.is_empty() || token.len() > 512 { fail bad }
     let mask = 0u64
     for name in token.split("+") {
         let bit = 0u64
-        for j in 0..MUSIC_DRUMS.len() {
-            if name == MUSIC_DRUMS[j] { bit = 1u64 << j }
+        for j in 0..pads.len() {
+            if name == pads[j] { bit = 1u64 << j }
         }
         if bit == 0 { fail bad }
         if mask & bit != 0 { fail crimson_err("bad_music", "Use each drum only once per step.") }
@@ -83,6 +103,43 @@ priv struct MusicStep {
     notes: [u64; 4] = [0; 4],
     hold: u64 = 1,
     drums: u64 = 0,
+    // Pitched voices occupy 0..4. Drum velocities are indexed by the kit's
+    // pad order even if the caller supplied the hits in another order.
+    velocity: [u8; 41] = [0; 41],
+}
+
+priv fn step_gain(velocity: u8) -> f32 {
+    if velocity == 0 { 1.0 } else { velocity.to_f32() / 127.0 }
+}
+
+priv fn step_velocities(mut step: MusicStep, token: str, raw: str, pads: [str]) fails { CrimsonError } {
+    if raw == "." { return }
+    let bad = crimson_err("bad_music", "Give each played pitch or hit a velocity of 1–127, or use . for the default.")
+    if raw.is_empty() || raw.len() > 163 || token == "." || token == "~" { fail bad }
+    let values = raw.split("+")
+    let names = token.split("+")
+    if values.len() != names.len() { fail bad }
+    for i in 0..names.len() {
+        if values[i] == "." { continue }
+        let .Some(n) = parse_u64_opt(values[i]) else { fail bad }
+        if n == 0 || n > 127 { fail bad }
+        if !pads.is_empty() {
+            let .Some(j) = pads.find_index(|name| name == names[i]) else { fail bad }
+            step.velocity[j] = n.to_u8()
+        } else if names.len() == 1 {
+            for k in 0..4 { step.velocity[k] = n.to_u8() }
+        } else { step.velocity[i] = n.to_u8() }
+    }
+}
+
+priv fn loudest_step(step: MusicStep) -> f32 {
+    let gain = 0.0f32
+    for i in 0..41 {
+        if step.drums & (1u64 << i) != 0 || (i < 4 && step.notes[i] != 0) {
+            gain = std.f32.max(gain, step_gain(step.velocity[i]))
+        }
+    }
+    gain
 }
 
 priv struct MusicScore {
@@ -91,6 +148,7 @@ priv struct MusicScore {
     plays: u64,
     rate: u64,
     drums: u64 = 0,
+    level: f32 = 0.0,
 }
 
 // Compile one cycle and bound all arithmetic before allocating audio.
@@ -109,17 +167,23 @@ priv fn music_score(fx: SynthSettings, preview: bool) -> MusicScore fails { Crim
     if div != 4 && div != 8 && div != 16 && !(count == 1 && (div == 1 || div == 2)) {
         fail crimson_err("bad_music", "Use division 4, 8 or 16. A single step also allows 1 or 2.")
     }
+    if !part.velocities.is_empty() && part.velocities.len() != count {
+        fail crimson_err("bad_music", "Supply one velocity entry per step, including . for each rest and hold.")
+    }
     let rate = part.bpm * div
     if count * part.repeats * 240000 > 60000 * rate { fail crimson_err("bad_music", "Keep the music clip within 60 seconds.") }
     let plays = if preview { std.num.min(part.repeats, 16000 * rate / (240000 * count)) } else { part.repeats }
     let score = MusicScore { count, plays, rate }
+    let pads = drum_names(fx.preset)
     let onset = 0u64
     let audible = false
     for i in 0..count {
         let token = part.steps[i]
-        if token == "." { continue }
-        if fx.preset == "kit" {
-            let mask = music_drum_mask(token)?
+        let levels = if part.velocities.is_empty() { "." } else { part.velocities[i].clone() }
+        if token == "." && levels == "." { continue }
+        if token == "." { fail crimson_err("bad_music", "Use . for the velocity of a rest.") }
+        if !pads.is_empty() {
+            let mask = music_drum_mask(token, pads.view_of())?
             score.steps[i].drums = mask
             score.drums |= mask
         } else if token == "~" {
@@ -130,6 +194,8 @@ priv fn music_score(fx: SynthSettings, preview: bool) -> MusicScore fails { Crim
             score.steps[i].notes = notes
             onset = i
         }
+        step_velocities(mut score.steps[i], token, levels, pads)?
+        score.level = std.f32.max(score.level, loudest_step(score.steps[i]))
         audible = true
     }
     if !audible { fail crimson_err("bad_music", "Include at least one note, chord or drum hit.") }
@@ -162,9 +228,14 @@ priv fn music_kit(mut pcm: Vec<f32>, fx: SynthSettings, score: MusicScore) fails
             if score.steps[i % score.count].drums & bit == 0 { continue }
             let offset = 2 * music_frame(score, i)
             let length = std.num.min(drum.samples.len(), pcm.len() - offset)
-            for k in 0..length { pcm[offset + k] += drum.samples[k] }
+            let gain = step_gain(score.steps[i % score.count].velocity[j])
+            for k in 0..length { pcm[offset + k] += drum.samples[k] * gain }
         }
     }
+    fade_synth_tail(mut pcm)
+}
+
+priv fn fade_synth_tail(mut pcm: Vec<f32>) {
     let fade = std.num.min(240u64, pcm.len() / 2)
     for i in 0..fade {
         let u = i.to_f32() / fade.to_f32()
@@ -187,7 +258,7 @@ priv fn music_tones(mut pcm: Vec<f32>, fx: SynthSettings, score: MusicScore) {
             let hz = 440.0 * std.f64.pow(2.0, (hit.notes[j].to_f64() - 69.0) / 12.0)
             let pan = if voices == 1 { 0.0 } else { 0.36 * j.to_f64() / (voices - 1).to_f64() - 0.18 }
             let seed = std.rand.splitmix_word(fx.seed, 4 * step + j)
-            bloodsynth.play_note(mut pcm, fx.preset, at, end - at, hz, force, seed, pan)
+            bloodsynth.play_note(mut pcm, fx.preset, at, end - at, hz, force * step_gain(hit.velocity[j]).to_f64(), seed, pan)
         }
         if voices > 1 {
             let gain = 1.0f32 / std.f32.sqrt(voices.to_f32())
@@ -198,10 +269,12 @@ priv fn music_tones(mut pcm: Vec<f32>, fx: SynthSettings, score: MusicScore) {
 
 priv fn music_buffer(fx: SynthSettings, preview: bool) -> audio.Buffer fails { CrimsonError } {
     let score = music_score(fx, preview)?
-    let frames = 48 * score_ms(score)
-    let pcm = Vec.filled<f32>(2 * frames, 0.0)
-    if score.drums != 0 { music_kit(mut pcm, fx, score)? }
-    else { music_tones(mut pcm, fx, score) }
+    let pcm = if legacy_instrument(fx.preset) {
+        let samples = Vec.filled<f32>(96 * score_ms(score), 0.0)
+        if score.drums != 0 { music_kit(mut samples, fx, score)? }
+        else { music_tones(mut samples, fx, score) }
+        move samples
+    } else { blood_sound_music(fx, score)? }
     for ch in 0..2 {
         pcm[ch] = 0.0
         pcm[pcm.len() - 2 + ch] = 0.0
@@ -214,7 +287,7 @@ priv fn music_buffer(fx: SynthSettings, preview: bool) -> audio.Buffer fails { C
     if peak < 0.00001f32 { fail crimson_err("bad_music", "The music clip was silent.") }
     let delta = fx.force.to_f32() - 50.0
     let db = -5.0f32 + delta * (if delta < 0.0 { 0.24f32 } else { 0.04f32 })
-    let gain = audio.db_to_lin(db) / peak
+    let gain = audio.db_to_lin(db) * score.level / peak
     for x in mut pcm { x *= gain }
     audio.Buffer { sample_rate: 48000, samples: move pcm }
 }

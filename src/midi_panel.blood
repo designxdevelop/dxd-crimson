@@ -1,0 +1,213 @@
+namespace dxd_crimson
+
+priv fn midi_disconnect(mut s: Studio) needs { Av } {
+    if s.midi.port != 0 {
+        s.midi.now = Av.midi_clock()
+        midi_stop(mut s.midi, mut s.music)
+        let _ = Av.midi_close()
+    }
+    let setup = s.midi.setup
+    let inputs = s.midi.inputs.clone()
+    s.midi = MidiState { setup, inputs }
+}
+
+priv fn midi_connect(mut s: Studio, port: u64) needs { Av, std.sys.Fs } fails { CrimsonError } {
+    if port == 0 || port > s.midi.inputs.len() { fail crimson_err("midi_port", "Choose an available MIDI input.") }
+    let device = s.midi.inputs[port - 1].clone()
+    midi_disconnect(mut s)
+    s.midi.inputs = midi_inputs()
+    if port > s.midi.inputs.len() || s.midi.inputs[port - 1] != device {
+        fail crimson_err("midi_port", "The MIDI device list changed. Choose the controller again.")
+    }
+    if Av.midi_open(port) == 0 { fail crimson_err("midi_port", "Could not open $device. Check the cable or close other music apps using this input.") }
+    s.midi.port = port
+    s.midi.profile = midi_profile(s.workspace, device)
+    s.midi.device = move device
+    s.midi.monitor = Av.midi_monitor(1) != 0
+    s.midi.setup = false
+    s.midi.last = "Play a key or pad"
+    if !s.midi.monitor { say(mut s, "MIDI connected without monitoring. Check your audio output.", true) }
+}
+
+priv fn midi_action(mut s: Studio, action: MidiAction) needs { Av, std.sys.Fs } fails { CrimsonError } {
+    if !shows(s, .Music) || s.home { return }
+    if action is .Poll {
+        if s.midi.port == 0 { return }
+        midi_poll(mut s.midi, mut s.music, s.workspace, s.synth.library.open || s.speed != 0)?
+        return
+    }
+    stop_audition(mut s)
+    if s.midi.port != 0 { s.midi.now = Av.midi_clock() }
+    if s.midi.take.is_some() {
+        midi_stop(mut s.midi, mut s.music)
+        if action is .Record | .Panic { return }
+    }
+    match action {
+        .Setup => {
+            s.midi.setup = !s.midi.setup
+            s.midi.learn = false
+            s.midi.target = ""
+            if s.midi.setup { s.midi.inputs = midi_inputs() }
+        },
+        .Scan => { s.midi.inputs = midi_inputs() },
+        .RetryAudio => if s.midi.port != 0 && !s.midi.monitor {
+            s.midi.monitor = Av.midi_monitor(1) != 0
+            if !s.midi.monitor { say(mut s, "No audio output. Check your speakers or headphones.", true) }
+        },
+        .Connect(port) => midi_connect(mut s, port)?,
+        .Disconnect => { midi_disconnect(mut s); s.midi.inputs = midi_inputs() },
+        .Learn => { s.midi.learn = !s.midi.learn; s.midi.target = "" },
+        .Bind(hit) => if drum_names(s.music.last_kit).contains(hit) { s.midi.target = hit.clone() },
+        .Reset | .Layout(_) => {
+            if action is .Layout(gm) { s.midi.profile.general_midi = gm }
+            else { s.midi.profile = MidiProfile {} }
+            s.midi.target = ""
+            save_midi_profile(s.workspace, s.midi)?
+        },
+        .StepInput(on) => { s.midi.step_input = on; s.midi.last_step = 16 },
+        .Record => {
+            s.speed = 0
+            sync_player(mut s)
+            midi_record(mut s.midi, mut s.music)?
+        },
+        .Undo => {
+            midi_stop(mut s.midi, mut s.music)
+            if s.midi.undo is .Some(before) { s.music = before.clone() }
+            s.midi.undo = .None
+        },
+        .Panic => { midi_stop(mut s.midi, mut s.music); s.midi.last = "All notes off" },
+        .Poll => {},
+    }
+}
+
+priv fn midi_label(mut v: ui.View<StudioMsg>, key: str, message: str, bright: bool = false) {
+    let ink = v.style(ui.Style { font: ui.Font.sized(12.5, own_face(ui.FACE_MEDIUM)), color: .Some(rgb(if bright { TEXT } else { MUTED })) })
+    v.text_box(key, message, .Fill, pt(19.0), ink)
+}
+
+priv fn midi_status(state: MidiState, ed: MusicEditor) -> str {
+    if state.take is .Some(take) {
+        if state.now < take.zero {
+            let remaining = (take.zero - state.now) * ed.bpm
+            return "Count in · ${std.num.min(4u64, (remaining + 59999) / 60000)}"
+        }
+        return "Recording · ${ed.step + 1}/${ed.length}"
+    }
+    if !state.target.is_empty() { return "Tap a pad for ${drum_pad_name(state.target)}" }
+    if state.last.is_empty() { return "Play a key or pad" }
+    if state.velocity == 0 { state.last.clone() } else { "${state.last} · ${state.velocity}" }
+}
+
+priv fn midi_controls(s: Studio, mut v: ui.View<StudioMsg>) {
+    let m = s.midi
+    let recording = m.take.is_some()
+    v.row("midi", ui.Box { gap: 5.0, align: .Center }) { mut v =>
+        midi_label(mut v, "input", midi_status(m, s.music), true)
+        if !recording {
+            if m.undo.is_some() {
+                btn(mut v, "undo", "", "Undo pass", Face { tone: .Quiet, h: 26.0 }, StudioMsg.Midi(.Undo))
+            } else {
+                btn(mut v, "write", "", if m.step_input { "Step on" } else { "Play only" },
+                    Face { tone: if m.step_input { .Main } else { .Quiet }, h: 26.0 }, StudioMsg.Midi(.StepInput(!m.step_input)))
+            }
+        }
+        if s.music.looping {
+            btn(mut v, "record", if recording { "stop.circle.fill" } else { "" }, if recording { "Stop" } else { "Record" },
+                Face { tone: if recording { .Main } else { .Plain }, h: 27.0, off: s.locked() || s.recording }, StudioMsg.Midi(.Record))
+        } else {
+            btn(mut v, "loop", "", "Loop", Face { h: 26.0 }, StudioMsg.Compose(.Loop(true)))
+        }
+    }
+}
+
+priv fn midi_pad_setup(s: Studio, mut v: ui.View<StudioMsg>, wide: bool) {
+    let m = s.midi
+    let pads = drum_names(s.music.last_kit)
+    let cols: Vec<ui.GridTrack> = Vec.filled(if wide { 3u64 } else { 2u64 }, .Fr { n: 1.0 })
+    v.grid("pads", ui.Box { gap: 5.0 }, cols) { mut v =>
+        for hit in pads {
+            let active = m.target == hit
+            let st = v.style(ui.Style { bg: .Some(rgb(if active { BLOOD } else { RAISED })), hover_bg: .Some(rgb(HOVER)),
+                radius: 5.0, pad: ui.Insets.xy(9.0, 5.0) })
+            v.col(hit, ui.Box { gap: 2.0, style: st }) { mut v =>
+                v.on_click(StudioMsg.Midi(.Bind(hit.clone())))
+                let title = drum_pad_name(hit)
+                v.describe(if active { ui.SELECTED } else { 0u8 }, "Assign a MIDI pad to $title")
+                midi_label(mut v, "hit", title, true)
+                let binding = if active { "Tap a pad…" }
+                    else if m.profile.bindings.find_index(|b| b.hit == hit) is .Some(i) {
+                        let b = m.profile.bindings[i]
+                        "Ch ${b.channel} · ${b.key}"
+                    } else { "Default" }
+                txt(mut v, "key", binding, 11.0, ui.FACE_TABULAR_MONO, if active { TEXT } else { MUTED })
+            }
+        }
+    }
+}
+
+priv fn midi_setup(s: Studio, mut v: ui.View<StudioMsg>, wide: bool) {
+    let m = s.midi
+    let pad = v.style(ui.Style { pad: ui.Insets.xy(14.0, 8.0) })
+    v.col("midi_setup", ui.Box { h: .Fill, gap: 7.0, style: pad }) { mut v =>
+        v.row("heading", ui.Box { align: .Center, gap: 5.0 }) { mut v =>
+            txt(mut v, "title", if m.learn { "Learn pads" } else { "MIDI input" }, 16.0, ui.FACE_USER, TEXT)
+            v.space()
+            if m.learn { btn(mut v, "back", "", "Back", Face { h: 28.0 }, StudioMsg.Midi(.Learn)) }
+            else { btn(mut v, "scan", "", "Refresh", Face { h: 28.0 }, StudioMsg.Midi(.Scan)) }
+            btn(mut v, "done", "", "Done", Face { h: 28.0 }, StudioMsg.Midi(.Setup))
+        }
+        if m.learn {
+            midi_label(mut v, "hint", if m.target.is_empty() { "Choose a drum, then tap a physical pad." } else { midi_status(m, s.music) }, !m.target.is_empty())
+            v.scroll("assign", ui.Box { h: .Fill }) { mut v => midi_pad_setup(s, mut v, wide) }
+            return
+        }
+        v.scroll("devices", ui.Box { h: .Fill, gap: 7.0 }) { mut v =>
+            if m.port != 0 {
+                midi_label(mut v, "name", m.device, true)
+                v.row("status", ui.Box { align: .Center, gap: 5.0 }) { mut v =>
+                    midi_label(mut v, "input", midi_status(m, s.music))
+                    btn(mut v, "panic", "", "All notes off", Face { h: 26.0 }, StudioMsg.Midi(.Panic))
+                }
+                if !m.monitor {
+                    v.row("audio", ui.Box { align: .Center, gap: 5.0 }) { mut v =>
+                        midi_label(mut v, "silent", "No audio output", true)
+                        btn(mut v, "retry", "", "Retry audio", Face { h: 26.0 }, StudioMsg.Midi(.RetryAudio))
+                    }
+                }
+                v.row("entry", ui.Box { gap: 4.0 }) { mut v =>
+                    chip(mut v, "play", "Play only", !m.step_input, StudioMsg.Midi(.StepInput(false)))
+                    chip(mut v, "step", "Step input", m.step_input, StudioMsg.Midi(.StepInput(true)))
+                }
+                label(mut v, "mapping", "Drum pad layout")
+                v.row("layout", ui.Box { gap: 4.0 }) { mut v =>
+                    chip(mut v, "pads", "Pads 36–51", !m.profile.general_midi, StudioMsg.Midi(.Layout(false)))
+                    chip(mut v, "gm", "General MIDI", m.profile.general_midi, StudioMsg.Midi(.Layout(true)))
+                }
+                v.row("actions", ui.Box { gap: 5.0, align: .Center }) { mut v =>
+                    btn(mut v, "learn", "", "Learn pads", Face { h: 28.0 }, StudioMsg.Midi(.Learn))
+                    btn(mut v, "reset", "", "Reset pads", Face { tone: .Quiet, h: 28.0 }, StudioMsg.Midi(.Reset))
+                }
+                label(mut v, "split", "Channel 10 and learned pads play drums.")
+                label(mut v, "record", "Loop records one pass after four beats.")
+                btn(mut v, "disconnect", "", "Disconnect", Face { h: 28.0 }, StudioMsg.Midi(.Disconnect))
+            }
+            if m.inputs.is_empty() {
+                midi_label(mut v, "none", "No MIDI inputs found", true)
+                label(mut v, "connect", "Connect a USB keyboard or drum pad.")
+                label(mut v, "again", "Choose Refresh to look again.")
+            } else {
+                if m.port == 0 { label(mut v, "pick", "Choose your keyboard or pad controller.") }
+                for i in 0..m.inputs.len() {
+                    if m.port == i + 1 && m.device == m.inputs[i] { continue }
+                    let st = v.style(ui.Style { bg: .Some(rgb(RAISED)), hover_bg: .Some(rgb(HOVER)), radius: 5.0, pad: ui.Insets.xy(9.0, 0.0) })
+                    v.row("device-$i", ui.Box { h: pt(38.0), style: st, align: .Center, gap: 4.0 }) { mut v =>
+                        v.on_click(StudioMsg.Midi(.Connect(i + 1)))
+                        v.describe(0u8, "Connect ${m.inputs[i]}")
+                        midi_label(mut v, "name", m.inputs[i], true)
+                        symbol(mut v, "open", "chevron.right", 12.0, MUTED)
+                    }
+                }
+            }
+        }
+    }
+}
