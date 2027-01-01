@@ -67,6 +67,21 @@ class DirectedData(unittest.TestCase):
             with self.subTest(patch=patch), self.assertRaisesRegex(ValueError, message):
                 validate_scene({**BASE, "objects": [{**body, **patch}, {"id": "pivot", "type": "group"}]})
 
+    def test_repeat_copies_clamp_to_floor_while_the_base_stays_strict(self):
+        p = {"ground": 0, "restitution": 0, "slide": 0}
+        with self.assertRaisesRegex(ValueError, "starts below"):
+            Trajectory(p, (0, 0, 0.1), (0, 0, 0), random.Random(1), index=0, floor=0.2)
+        for index in (1, 5, 11):
+            moved = Trajectory(p, (0, 0, -0.3), (0, 0, 0), random.Random(1), index=index, floor=0.2)
+            self.assertEqual(moved.arcs[0].position, (0, 0, 0.2))
+            self.assertAlmostEqual(moved.at(1)[0][2], 0.2)
+        scene = {**BASE, "objects": [{**MARK, "size": [0.4, 0.4, 0.4], "position": [0, 0, 0.2],
+                  "repeat": {"count": 12, "offset": [0.2, 0.2, -0.5]},
+                  "physics": {"ground": 0, "restitution": 0}}]}
+        original = copy.deepcopy(scene)
+        validate_scene(scene)
+        self.assertEqual(scene, original)
+
     def test_ballistic_arcs_resolve_contact_without_tunnelling(self):
         p = {"start": 0.25, "velocity": [2, 0, 0], "gravity": 8, "restitution": 0.5, "friction": 0.25,
              "slide": 0.2, "spin": [0, 90, 0]}

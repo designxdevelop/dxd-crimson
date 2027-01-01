@@ -100,6 +100,23 @@ test('contact derives from source shape, transform and rounded rim, with explici
   near(flight(mesh).at(4)[2], 0.2);
 });
 
+test('vertical repeat jitter clamps copies to the plane while the base stays strict', () => {
+  const drops = ball({ ground: 0, restitution: 0, slide: 0 }, {
+    id: 'splash_droplets', position: [0, 0, 0.2],
+    repeat: { count: 12, jitter: [0.2, 0.2, 0.5] },
+  });
+  check(drops);
+  const start = [0, 0, -0.3];
+  for (const index of [1, 5, 11]) {
+    const path = trajectory(drops, drops, start, origin, [1, 1, 1], index, () => 0.5);
+    near(path.at(0)[2], 0.2);
+    near(path.at(2)[2], 0.2);
+  }
+  assert.deepEqual(start, [0, 0, -0.3]);
+  assert.throws(() => trajectory(drops, drops, [0, 0, 0.1], origin, [1, 1, 1], 0, () => 0.5),
+    /starts below/);
+});
+
 test('reject unsafe or ambiguous motion before allocating geometry', () => {
   for (const [params, reason] of [
     [{ wind: [1, 0, 0] }, /drag/], [{ radius: 0.2 }, /ground/], [{ frequency: 2 }, /sway/],

@@ -541,7 +541,10 @@ function contact(o, source, at, angles, scale, index) {
     reach = round ? 0 : (reach ?? Math.hypot(...half)) * Math.max(...scale);
   }
   const floor = p.ground + base;
-  need(at[2] >= floor - 1e-6, path, 'copy ' + index + ' starts below the plane. Raise position.z or reduce spread.');
+  // Repeated copies can be pushed under the plane by vertical jitter or
+  // rotation. They rest on the plane; the authored base object stays strict.
+  if (!index) need(at[2] >= floor - 1e-6, path,
+    'copy ' + index + ' starts below the plane. Raise position.z or reduce spread.');
   return { floor, reach };
 }
 
@@ -562,6 +565,7 @@ function smooth(t) {
 export function trajectory(o, source, position, angles, scale, index, random) {
   const p = o.physics;
   const { floor, reach = 0 } = contact(o, source, position, angles, scale, index);
+  if (floor !== undefined && index > 0 && position[2] < floor) position = [position[0], position[1], floor];
   const start = (p.start ?? 0) + index * (p.stagger ?? 0);
   const duration = p.duration ?? 4, drag = (p.drag ?? 0) / (p.mass ?? 1);
   const acceleration = (p.wind ?? origin).map((v, i) => drag * v - (i === 2 ? p.gravity ?? 9.81 : 0));

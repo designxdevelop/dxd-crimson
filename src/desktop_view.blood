@@ -333,6 +333,11 @@ pub fn draw_studio(s: Studio, mut v: ui.View<StudioMsg>) {
                 sheet_layer(s, mut v, true)
             }
         } else {
+            if s.ws.cli_hud && !s.home {
+                v.col("cli_hud_layer", ui.Box { h: .Fill, align: .End, pad: ui.Insets { left: 0.0, top: TOP_H + 8.0, right: 14.0, bottom: 0.0, specified: true } }) { mut v =>
+                    cli_mcp_card(s, s.ws, mut v, |m: WorkspaceMsg| -> StudioMsg { StudioMsg.Workspace(m.clone()) })
+                }
+            }
             if s.note is .Some(n) { toast(s, mut v, n) }
             if s.menu is .Some((x, y)) && !s.home { clip_menu(s, mut v, x, y) }
             if !s.update.is_empty() && !(s.later && s.busy()) { updater(s, mut v) }
@@ -460,6 +465,12 @@ priv fn shortcuts(mut v: ui.View<StudioMsg>) {
     v.key(ui.KeyIn.Char { ch: 44u32 }, cmd, StudioMsg.Open(.Settings))
     v.key(ui.KeyIn.Char { ch: 61u32 }, cmd, StudioMsg.Do(.ZoomIn))
     v.key(ui.KeyIn.Char { ch: 45u32 }, cmd, StudioMsg.Do(.ZoomOut))
+    v.key(ui.KeyIn.Char { ch: 49u32 }, cmd, StudioMsg.Workspace(.Set(.Edit)))
+    v.key(ui.KeyIn.Char { ch: 50u32 }, cmd, StudioMsg.Workspace(.Set(.Color)))
+    v.key(ui.KeyIn.Char { ch: 51u32 }, cmd, StudioMsg.Workspace(.Set(.Audio)))
+    v.key(ui.KeyIn.Char { ch: 52u32 }, cmd, StudioMsg.Workspace(.Set(.Motion)))
+    v.key(ui.KeyIn.Char { ch: 53u32 }, cmd, StudioMsg.Workspace(.Set(.Story)))
+    v.key(ui.KeyIn.Char { ch: 107u32 }, cmd, StudioMsg.Workspace(.ToggleCliHud))
 }
 
 priv fn top_bar(s: Studio, mut v: ui.View<StudioMsg>) {
@@ -485,8 +496,17 @@ priv fn top_bar(s: Studio, mut v: ui.View<StudioMsg>) {
             }
             timeline_button(s, mut v)
         }
-        // The empty part is the window's title bar.
-        if !narrow { v.col("bar", ui.Box { h: .Fill }) { mut v => v.decorative() } }
+        // The center holds the Workspace switcher while keeping empty title-bar drag space.
+        if !narrow {
+            let fit = workspace_bar_fit(s.w)
+            v.row("bar", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.spacer("bar_l", .Fill, pt(1.0))
+                if !(fit is .Hidden) {
+                    workspace_bar(s.ws.mode, fit is .Icons || s.w < 1160.0, mut v, |m: WorkspaceMsg| -> StudioMsg { StudioMsg.Workspace(m.clone()) })
+                }
+                v.spacer("bar_r", .Fill, pt(1.0))
+            }
+        }
         v.on_input(|move e: ui.InputEvent| -> ui.Reply<StudioMsg> {
             match e.kind {
                 .Down { button: .Left, clicks: 2 } => .Send(StudioMsg.FillWindow),
@@ -496,6 +516,10 @@ priv fn top_bar(s: Studio, mut v: ui.View<StudioMsg>) {
         })
         record_pill(s, mut v)
         work_pill(s, mut v)
+        if s.w >= 1120.0 {
+            cli_mcp_pill(s.ws.cli_hud, mut v, |m: WorkspaceMsg| -> StudioMsg { StudioMsg.Workspace(m.clone()) })
+            v.spacer("cli_gap", pt(4.0), pt(1.0))
+        }
         icon_btn(mut v, "undo", "Undo", "arrow.uturn.backward", 32.0, 13.0, s.hist.undo.is_empty(), StudioMsg.Do(.Undo))
         icon_btn(mut v, "redo", "Redo", "arrow.uturn.forward", 32.0, 13.0, s.hist.redo.is_empty(), StudioMsg.Do(.Redo))
         // The menu has them, too.
@@ -629,11 +653,22 @@ priv fn tour_h(s: Studio) -> f32 {
     if s.tour.minimized { 38.0 } else if s.small() { 104.0 } else { 88.0 }
 }
 
+priv fn color_side_w(s: Studio) -> f32 {
+    if !s.small() && s.ws.mode is .Color && s.w >= 1200.0 { 372.0 } else { SIDE_W }
+}
+
+priv fn side_w(s: Studio) -> f32 {
+    if s.panel is .Sounds { synth_width(s) }
+    else if s.panel is .Music { music_width(s) }
+    else { color_side_w(s) }
+}
+
 /// The room between the rail, the panel and the bars.
 priv fn stage(s: Studio) -> (f32, f32) {
-    let w = s.w - rail_w(s) - if s.small() { 1.0 } else if s.panel is .Music { music_width(s) + 2.0 } else { SIDE_W + 2.0 }
+    let w = s.w - rail_w(s) - if s.small() { 1.0 } else if s.panel is .Music { music_width(s) + 2.0 } else { color_side_w(s) + 2.0 }
     let controls = if s.small() { TRANSPORT_H + 1.0 } else if s.has_tracks() { TRANSPORT_H } else { 0.0 }
-    let h = s.h - TOP_H - timeline_h(s) - 2.0 - controls - tour_h(s)
+    let banner = if workspace_has_banner(s.ws.mode) { 32.0 } else { 0.0 }
+    let h = s.h - TOP_H - timeline_h(s) - 2.0 - controls - tour_h(s) - banner
     (w, h)
 }
 
@@ -709,59 +744,80 @@ priv fn tour_bar(s: Studio, mut v: ui.View<StudioMsg>) {
 
 priv fn viewer(s: Studio, mut v: ui.View<StudioMsg>) {
     let f = s.p.format
-    let (w, h) = stage(s)
-    let room_w = w - if s.small() { 24.0 } else { 56.0 }
-    let room_h = h - if s.small() || s.low() { 24.0 } else { 40.0 }
+    let (sw, sh) = stage(s)
+    let scopes_on = s.scopes.open && !(s.ws.mode is .Audio) && !s.source_mon.active && !s.p.shots.is_empty()
+    let side_scopes = scopes_on && sw >= 680.0
+    let wide_scopes = side_scopes && s.ws.mode is .Color
+    let scopes_w = if side_scopes { if wide_scopes { 312.0 } else { 290.0 } } else { 0.0 }
+    let scopes_h = if scopes_on && !side_scopes { 216.0 } else { 0.0 }
+    let room_w = std.f32.max(160.0, sw - scopes_w - if s.small() { 24.0 } else { 44.0 })
+    let room_h = std.f32.max(120.0, sh - scopes_h - if s.small() || s.low() { 20.0 } else { 32.0 })
     let k = std.f32.max(0.02, std.f32.min(room_w / std.f32.max(1.0, f.width.to_f32()), room_h / std.f32.max(1.0, f.height.to_f32())))
     let w = std.f32.floor(f.width.to_f32() * k)
     let h = std.f32.floor(f.height.to_f32() * k)
     v.col("viewer", ui.Box { h: .Fill }) { mut v =>
+        if workspace_has_banner(s.ws.mode) {
+            workspace_banner(s, s.ws.mode, mut v, |k: str| -> StudioMsg { StudioMsg.WorkspaceAct(k.clone()) })
+        }
         if s.tour.active { tour_bar(s, mut v) }
         v.col("stage", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
-            if s.source_mon.active {
+            if s.ws.mode is .Audio && !s.source_mon.active {
+                mixer_console_view(s, mut v, true)
+            } else if s.source_mon.active {
                 source_monitor_view(s, mut v, w, h)
             } else if s.p.shots.is_empty() {
                 welcome(s, mut v)
-            } else {
-                let st = v.style(ui.Style { bg: .Some(rgb(0u32)), clip_children: true })
-                v.stack("picture", ui.Box { w: pt(w), h: pt(h), style: st }) { mut v =>
-                    if !s.monitor.label.is_empty() {
-                        v.image("render", ui.Size { w, h }, s.monitor.id)
-                        let inset = v.style(ui.Style { pad: ui.Insets.xy(8.0, 8.0) })
-                        v.row("monitor", ui.Box { w: .Hug, style: inset }) { mut v =>
-                            let badge = v.style(ui.Style { bg: .Some(rgb(ROOT).with_alpha(0.8)), radius: 3.0, pad: ui.Insets.xy(7.0, 4.0) })
-                            v.row("progress", ui.Box { w: .Hug, style: badge }) { mut v =>
-                                let time = if live_job(s) is .Some(at) && s.jobs[at].clips is .Some(clips) { clips.shot_time.clone() } else { "" }
-                                txt(mut v, "frame", proof_caption(s.monitor.label, time, w), 11.0, ui.FACE_MEDIUM, TEXT)
-                            }
-                        }
-                    } else {
-                        if ui.ExternalSlot.new(SLOT_VIEWER) is .Some(slot) { v.image("video", ui.Size { w, h }, ui.ImageId.external(slot)) }
-                        if s.showing() is .Some(ix) && s.p.shots[ix].video_path.is_empty() { slate(s, mut v, s.p.shots[ix], w, h) }
-                        else { viewer_overlay_paint(s, mut v, w, h) }
+            } else if side_scopes {
+                v.row("split_stage", ui.Box { w: .Hug, h: .Hug, gap: 14.0, align: .Center, justify: .Center }) { mut v =>
+                    viewer_picture(s, mut v, w, h)
+                    v.col("scopes_dock", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center }) { mut v =>
+                        scopes_dock_view(s, mut v, wide_scopes)
                     }
                 }
-                let vw = w
-                let vh = h
-                let vdrag = s.viewer.drag_active
-                v.on_input(|move e: ui.InputEvent| -> ui.Reply<StudioMsg> {
-                    match e.kind {
-                        .Wheel { dx, dy, .. } => .Send(StudioMsg.Scrub(if dx.abs() > dy.abs() { dx } else { dy })),
-                        .Down { button, .. } => if button is .Left { .Send(StudioMsg.Viewer(.Down { x: e.x, y: e.y, w: vw, h: vh, shift: e.mods.shift })) } else { .Send(StudioMsg.Adrift) },
-                        .Move => if vdrag { .Send(StudioMsg.Viewer(.Move { x: e.x, y: e.y, w: vw, h: vh })) } else { .Pass },
-                        .Up { .. } | .Cancel => if vdrag { .Send(StudioMsg.Viewer(.Up)) } else { .Pass },
-                        _ => .Pass,
-                    }
-                })
+            } else {
+                viewer_picture(s, mut v, w, h)
                 if s.scopes.open {
-                    v.col("scopes_dock", ui.Box { h: .Hug, align: .End, pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
-                        scopes_card_view(s, mut v)
+                    v.col("scopes_dock", ui.Box { h: .Hug, align: .Center, pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
+                        scopes_dock_view(s, mut v, false)
                     }
                 }
             }
         }
         if !s.small() && s.has_tracks() { transport(s, mut v) }
     }
+}
+
+priv fn viewer_picture(s: Studio, mut v: ui.View<StudioMsg>, w: f32, h: f32) {
+    let st = v.style(ui.Style { bg: .Some(rgb(0u32)), clip_children: true })
+    v.stack("picture", ui.Box { w: pt(w), h: pt(h), style: st }) { mut v =>
+        if !s.monitor.label.is_empty() {
+            v.image("render", ui.Size { w, h }, s.monitor.id)
+            let inset = v.style(ui.Style { pad: ui.Insets.xy(8.0, 8.0) })
+            v.row("monitor", ui.Box { w: .Hug, style: inset }) { mut v =>
+                let badge = v.style(ui.Style { bg: .Some(rgb(ROOT).with_alpha(0.8)), radius: 3.0, pad: ui.Insets.xy(7.0, 4.0) })
+                v.row("progress", ui.Box { w: .Hug, style: badge }) { mut v =>
+                    let time = if live_job(s) is .Some(at) && s.jobs[at].clips is .Some(clips) { clips.shot_time.clone() } else { "" }
+                    txt(mut v, "frame", proof_caption(s.monitor.label, time, w), 11.0, ui.FACE_MEDIUM, TEXT)
+                }
+            }
+        } else {
+            if ui.ExternalSlot.new(SLOT_VIEWER) is .Some(slot) { v.image("video", ui.Size { w, h }, ui.ImageId.external(slot)) }
+            if s.showing() is .Some(ix) && s.p.shots[ix].video_path.is_empty() { slate(s, mut v, s.p.shots[ix], w, h) }
+            else { viewer_overlay_paint(s, mut v, w, h) }
+        }
+    }
+    let vw = w
+    let vh = h
+    let vdrag = s.viewer.drag_active
+    v.on_input(|move e: ui.InputEvent| -> ui.Reply<StudioMsg> {
+        match e.kind {
+            .Wheel { dx, dy, .. } => .Send(StudioMsg.Scrub(if dx.abs() > dy.abs() { dx } else { dy })),
+            .Down { button, .. } => if button is .Left { .Send(StudioMsg.Viewer(.Down { x: e.x, y: e.y, w: vw, h: vh, shift: e.mods.shift })) } else { .Send(StudioMsg.Adrift) },
+            .Move => if vdrag { .Send(StudioMsg.Viewer(.Move { x: e.x, y: e.y, w: vw, h: vh })) } else { .Pass },
+            .Up { .. } | .Cancel => if vdrag { .Send(StudioMsg.Viewer(.Up)) } else { .Pass },
+            _ => .Pass,
+        }
+    })
 }
 
 /// A clip that does not exist yet, shown as its card in the storyboard.
@@ -1069,22 +1125,27 @@ pub fn audio_meter_view(s: Studio, mut v: ui.View<StudioMsg>, compact: bool) {
 }
 
 priv fn transport(s: Studio, mut v: ui.View<StudioMsg>) {
-    let st = v.style(ui.Style { pad: ui.Insets.xy(if s.small() { 10.0 } else { 20.0 }, 0.0) })
-    v.row("transport", ui.Box { h: pt(TRANSPORT_H), align: .Center, style: st }) { mut v =>
+    let sw = stage(s).0
+    let st = v.style(ui.Style { pad: ui.Insets.xy(if s.small() { 10.0 } else { 16.0 }, 0.0) })
+    v.row("transport", ui.Box { h: pt(TRANSPORT_H), gap: 8.0, align: .Center, style: st }) { mut v =>
         if s.has_tracks() {
-            times(s, mut v, if s.w < 570.0 { .Hug } else { .Fill })
-            if s.w >= 1060.0 { viewer_controls_bar(s, mut v); v.spacer("vtg", pt(8.0), pt(1.0)) }
-            play_buttons(s, mut v)
-        }
-        v.row("shape", ui.Box { justify: .End, align: .Center }) { mut v =>
-            if s.w >= 920.0 && s.has_tracks() {
-                audio_meter_view(s, mut v, s.w < 1180.0)
-                v.spacer("mg", pt(10.0), pt(1.0))
+            times(s, mut v, .Hug)
+            v.space()
+            if sw >= 840.0 && !(s.ws.mode is .Audio) {
+                viewer_controls_bar(s, mut v)
+                v.spacer("vtg", pt(6.0), pt(1.0))
             }
-            if s.speed != 0 && s.speed != 100 { txt(mut v, "speed", "${s.speed / 100}×", 13.0, ui.FACE_MEDIUM, CRIMSON); v.spacer("sg", pt(12.0), pt(1.0)) }
+            play_buttons(s, mut v)
+            v.space()
+        }
+        v.row("shape", ui.Box { w: .Hug, justify: .End, align: .Center, gap: 6.0 }) { mut v =>
+            if sw >= 560.0 && s.has_tracks() {
+                audio_meter_view(s, mut v, true)
+            }
+            if s.speed != 0 && s.speed != 100 { txt(mut v, "speed", "${s.speed / 100}×", 13.0, ui.FACE_MEDIUM, CRIMSON) }
             let f = s.p.format
             let rate_lbl = format_rate_label(f)
-            let size = if s.w > 1180.0 { "${f.width} × ${f.height}  ·  ${rate_lbl} fps" } else { f.aspect.clone() }
+            let size = if sw >= 760.0 { "${f.aspect} · ${rate_lbl}p" } else { f.aspect.clone() }
             if s.w < 700.0 { icon_btn(mut v, "format", "Canvas", "aspectratio", 30.0, 13.0, false, StudioMsg.Tool("canvas")) }
             else { btn(mut v, "format", "aspectratio", size, Face { tone: .Quiet, h: 30.0 }, StudioMsg.Tool("canvas")) }
             if s.small() {
@@ -1099,7 +1160,7 @@ priv fn transport(s: Studio, mut v: ui.View<StudioMsg>) {
 // ---- The panel on the right ----------------------------------------------------------------
 
 priv fn side_panel(s: Studio, mut v: ui.View<StudioMsg>) {
-    let width = if s.panel is .Sounds { synth_width(s) } else if s.panel is .Music { music_width(s) } else { SIDE_W }
+    let width = side_w(s)
     let air = if s.small() { (stage(s).0 - width) / 2.0 } else { 0.0 }
     let st = v.style(ui.Style { bg: .Some(rgb(PANEL)), pad: ui.Insets.xy(air, 0.0) })
     v.col("side", ui.Box { w: pt(width + 2.0 * air), h: .Fill, style: st }) { mut v =>
@@ -1857,9 +1918,9 @@ priv fn sound_panel(s: Studio, mut v: ui.View<StudioMsg>, c: AudioClip) {
         }
         volume_row(mut v, c.volume)
         let cur_pan = clip_pan(c)
-        let pan_lbl = if cur_pan == 0 { "Center" } else if cur_pan < 0 { "L${-cur_pan}" } else { "R$cur_pan" }
+        let pan_lbl = if cur_pan == 0 { "C" } else if cur_pan < 0 { "L${-cur_pan}" } else { "R$cur_pan" }
         v.row("pan_row", ui.Box { h: pt(30.0), gap: 4.0, align: .Center }) { mut v =>
-            label(mut v, "pl", "Balance · $pan_lbl")
+            label(mut v, "pl", "Pan · $pan_lbl")
             v.space()
             chip(mut v, "pm", "−10", false, StudioMsg.Creative(.AudioPanDelta(-10)), true)
             chip(mut v, "pl50", "L50", cur_pan == -50, StudioMsg.Creative(.AudioPan(-50)), true)
@@ -2245,14 +2306,18 @@ priv fn tools(s: Studio, mut v: ui.View<StudioMsg>) {
     v.row("tools", ui.Box { h: pt(TOOLS_H), gap: 2.0, align: .Center, style: st }) { mut v =>
         let quiet = Face { tone: .Quiet, off: none }
         let small = s.small()
-        tool(mut v, "split", "scissors", "Split", small, none, StudioMsg.Do(.Split))
-        tool(mut v, "copy", "plus.square.on.square", "Duplicate", small, s.sel.is_empty(), StudioMsg.Do(.Duplicate))
-        tool(mut v, "delete", "trash", "Delete", small, s.sel.is_empty() && s.words_picked().is_none(), StudioMsg.Do(.Delete))
-        if !small { tool(mut v, "marker", "viewfinder", "Mark", s.w < 1180.0, none, StudioMsg.Do(.ToggleMarker)) }
+        if !small && s.w >= 1020.0 {
+            edit_tool_strip(s.ws.tool, s.w < 1340.0, false, mut v, |m: WorkspaceMsg| -> StudioMsg { StudioMsg.Workspace(m.clone()) })
+            v.spacer("etg", pt(6.0), pt(1.0))
+        }
+        tool(mut v, "split", "scissors", "Split", small || s.w < 1260.0, none, StudioMsg.Do(.Split))
+        tool(mut v, "copy", "plus.square.on.square", "Duplicate", small || s.w < 1260.0, s.sel.is_empty(), StudioMsg.Do(.Duplicate))
+        tool(mut v, "delete", "trash", "Delete", small || s.w < 1260.0, s.sel.is_empty() && s.words_picked().is_none(), StudioMsg.Do(.Delete))
+        if !small { tool(mut v, "marker", "viewfinder", "Mark", s.w < 1360.0, none, StudioMsg.Do(.ToggleMarker)) }
         if s.beats.is_some() {
-            tool(mut v, "beats", "waveform", "Beat cuts", s.w < 1160.0, false, StudioMsg.Beats(.Show))
+            tool(mut v, "beats", "waveform", "Beat cuts", s.w < 1360.0, false, StudioMsg.Beats(.Show))
         } else if s.also.is_empty() && s.sound() is .Some(ix) && !s.p.audio_clips[ix].path.is_empty() {
-            tool(mut v, "beats", "waveform", "Detect beats", s.w < 1160.0, s.locked() || s.jobs.any(|j| j.kind == "beats"), StudioMsg.Beats(.Detect))
+            tool(mut v, "beats", "waveform", "Detect beats", s.w < 1360.0, s.locked() || s.jobs.any(|j| j.kind == "beats"), StudioMsg.Beats(.Detect))
         }
         if !s.also.is_empty() && s.w >= 760.0 {
             v.spacer("cg", pt(8.0), pt(1.0))
@@ -2262,9 +2327,9 @@ priv fn tools(s: Studio, mut v: ui.View<StudioMsg>) {
         let all = all_price(s, false)
         if !all.is_empty() && !small && s.pending_setup().is_none() && !(s.p.shots.len() == 1 && scene_renderer(s.p.shots[0].kind) && s.p.audio_clips.is_empty()) {
             btn(mut v, "make", "", all, Face { h: 30.0 }, StudioMsg.MakeAll)
-            v.spacer("mg", pt(12.0), pt(1.0))
+            v.spacer("mg", pt(10.0), pt(1.0))
         }
-        btn(mut v, "mixer", "slider.vertical.3", if small { "Mix" } else { "Mixer" }, quiet, StudioMsg.Tool("mixer"))
+        btn(mut v, "mixer", "slider.horizontal.3", if small { "Mix" } else { "Mixer" }, quiet, StudioMsg.Workspace(.Set(.Audio)))
         if !small { btn(mut v, "sync", if s.p.sync_lock { "checkmark" } else { "circle" }, "Sync", quiet, StudioMsg.Do(.ToggleSyncLock)) }
         btn(mut v, "snap", if s.snapping { "checkmark" } else { "circle" }, "Snap", quiet, StudioMsg.Do(.Snap))
         icon_btn(mut v, "out", "Zoom out", "minus.magnifyingglass", 30.0, 13.0, none, StudioMsg.Do(.ZoomOut))
@@ -2380,7 +2445,10 @@ priv fn lanes(s: Studio, mut v: ui.View<StudioMsg>) {
 pub fn Studio.cursor_at(s: Studio, x: f32, y: f32, mods: ui.Mods) -> ui.PointerCursor {
     match s.hit(x, y) {
         .Some((_, .Front | .Back | .FadeIn | .FadeOut)) => .ResizeEW,
-        .Some((_, .Body)) => if mods.opt && mods.cmd { .ResizeEW } else { .Default },
+        .Some((id, .Body)) => {
+            let is_shot = find_shot_index(s.p, id).is_some()
+            if (mods.opt && mods.cmd) || (is_shot && (s.ws.tool is .Slip | .Slide)) { .ResizeEW } else { .Default }
+        },
         _ => .Default,
     }
 }
@@ -2424,6 +2492,10 @@ priv fn letter_act(text: str, source_active: bool, shift: bool) -> ui.Reply<Stud
     }
     if t == "g" { return .Send(StudioMsg.Viewer(.ToggleGuides)) }
     if t == "h" { return .Send(StudioMsg.Viewer(.ToggleOverlays)) }
+    if t == "v" { return .Send(StudioMsg.Workspace(.SetTool(.Select))) }
+    if t == "r" { return .Send(StudioMsg.Workspace(.SetTool(.Roll))) }
+    if t == "y" { return .Send(StudioMsg.Workspace(.SetTool(.Slip))) }
+    if t == "u" { return .Send(StudioMsg.Workspace(.SetTool(.Slide))) }
     let a = if t == "j" { Act.Rewind } else if t == "k" { Act.Pause } else if t == "l" { Act.Faster } else if t == "s" { Act.Split } else if t == "q" { Act.TrimStart } else if t == "w" { Act.TrimEnd }
         else if t == "m" { Act.ToggleMarker } else if t == "[" { Act.PrevMarker } else if t == "]" { Act.NextMarker }
         else if t == "n" { Act.Snap } else if t == "f" { Act.Fit } else if t == "=" || t == "+" { Act.ZoomIn } else if t == "-" { Act.ZoomOut } else { return .Pass }

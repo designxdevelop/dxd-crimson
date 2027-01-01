@@ -7,12 +7,29 @@ namespace dxd_crimson
 @derive(Eq, Copy)
 pub enum ScopeKind { Waveform, Parade, Vectorscope, Histogram }
 
+/// Analyzed luma levels of the current scope frame, in IRE percent (0..100).
+@derive(Eq, Copy)
+pub struct ScopeLevels {
+    pub low: f64 = 0.0,
+    pub high: f64 = 0.0,
+    pub avg: f64 = 0.0,
+    pub highlights_clipped: bool = false,
+    pub blacks_crushed: bool = false,
+}
+
 pub struct ScopeUi {
     pub open: bool = false,
     pub kind: ScopeKind = .Waveform,
     pub key: str = "",
     pub img: ui.ImageId = ui.ImageId { raw: 0u32 },
+    /// Companion scope frame for the wide Color workspace (Vectorscope, or Waveform when active is Vectorscope).
+    pub aux_img: ui.ImageId = ui.ImageId { raw: 0u32 },
     pub stats: str = "",
+    pub low_ire: f64 = 0.0,
+    pub high_ire: f64 = 0.0,
+    pub avg_ire: f64 = 0.0,
+    pub highlights_clipped: bool = false,
+    pub blacks_crushed: bool = false,
 }
 
 @derive(Eq, Copy)
@@ -46,12 +63,19 @@ priv fn scope_bg(sw: u64, sh: u64) -> Vec<u8> {
     out
 }
 
+/// Crisp IRE graticule at 0, 25, 50, 75 and 100 with stronger 0/50/100 reference lines.
 priv fn draw_ire_graticule(mut out: Vec<u8>, sw: u64, sh: u64) {
     for pct in [0u64, 25u64, 50u64, 75u64, 100u64] {
         let y = if sh > 2 { (sh - 2u64) * (100u64 - pct) / 100u64 + 1u64 } else { 0u64 }
+        let (cr, cg, cb) = if pct == 0u64 || pct == 100u64 { (68u8, 68u8, 80u8) }
+            else if pct == 50u64 { (52u8, 52u8, 64u8) }
+            else { (36u8, 36u8, 44u8) }
         for x in 0..sw {
-            if (x % 4u64) < 2u64 || pct == 0 || pct == 100 {
-                scope_put(mut out, sw, sh, x, y, 48u8, 48u8, 56u8, 255u8)
+            let on = if pct == 0u64 || pct == 100u64 { true }
+                else if pct == 50u64 { (x % 8u64) < 5u64 }
+                else { (x % 4u64) < 2u64 }
+            if on {
+                scope_put(mut out, sw, sh, x, y, cr, cg, cb, 255u8)
             }
         }
     }
@@ -90,8 +114,8 @@ pub fn render_parade_rgba(pixels: [u8], w: u64, h: u64, sw: u64, sh: u64) -> Vec
     if w == 0 || h == 0 || sw < 6 || pixels.len() < w * h * 4u64 { return out }
     let third = sw / 3u64
     for y in 0..sh {
-        scope_put(mut out, sw, sh, third, y, 45u8, 45u8, 52u8, 255u8)
-        scope_put(mut out, sw, sh, third * 2u64, y, 45u8, 45u8, 52u8, 255u8)
+        scope_put(mut out, sw, sh, third, y, 52u8, 52u8, 64u8, 255u8)
+        scope_put(mut out, sw, sh, third * 2u64, y, 52u8, 52u8, 64u8, 255u8)
     }
     let step_y = std.num.max(1u64, h / 120u64)
     let step_x = std.num.max(1u64, w / std.num.max(1u64, third))
@@ -121,13 +145,13 @@ pub fn render_vectorscope_rgba(pixels: [u8], w: u64, h: u64, sw: u64, sh: u64) -
     let cy = sh.to_f32() * 0.5f32
     let rad = std.f32.min(cx, cy) * 0.88f32
     // Crosshairs + 75% saturation circle + skin-tone I-line (~123 degrees).
-    for x in 0..sw { scope_put(mut out, sw, sh, x, cy.to_u64(), 42u8, 42u8, 50u8, 255u8) }
-    for y in 0..sh { scope_put(mut out, sw, sh, cx.to_u64(), y, 42u8, 42u8, 50u8, 255u8) }
+    for x in 0..sw { scope_put(mut out, sw, sh, x, cy.to_u64(), 44u8, 44u8, 54u8, 255u8) }
+    for y in 0..sh { scope_put(mut out, sw, sh, cx.to_u64(), y, 44u8, 44u8, 54u8, 255u8) }
     for deg in 0u64..180u64 {
         let a = deg.to_f64() * 2.0 * std.f64.PI / 180.0
         let px = (cx.to_f64() + rad.to_f64() * std.f64.cos(a)).to_u64()
         let py = (cy.to_f64() - rad.to_f64() * std.f64.sin(a)).to_u64()
-        scope_put(mut out, sw, sh, px, py, 64u8, 64u8, 76u8, 255u8)
+        scope_put(mut out, sw, sh, px, py, 74u8, 74u8, 88u8, 255u8)
     }
     // Skin tone line (I-axis: angle ~123 deg in Cb/Cr plane).
     let i_rad = 123.0 * std.f64.PI / 180.0
@@ -203,8 +227,9 @@ pub fn render_histogram_rgba(pixels: [u8], w: u64, h: u64, sw: u64, sh: u64) -> 
     out
 }
 
-pub fn scope_luma_summary(pixels: [u8], w: u64, h: u64) -> str {
-    if w == 0 || h == 0 || pixels.len() < w * h * 4u64 { return "" }
+/// Measures low/high/average luma IRE and highlight/blacks clipping thresholds purely from pixels.
+pub fn measure_scope_levels(pixels: [u8], w: u64, h: u64) -> ScopeLevels {
+    if w == 0 || h == 0 || pixels.len() < w * h * 4u64 { return ScopeLevels {} }
     let n = w * h
     let step = std.num.max(1u64, n / 8000u64)
     let lo = 100.0
@@ -222,7 +247,19 @@ pub fn scope_luma_summary(pixels: [u8], w: u64, h: u64) -> str {
         p += step
     }
     let avg = if cnt > 0 { sum / cnt.to_f64() } else { 0.0 }
-    "IRE ${std.f64.round(lo).to_i64()}–${std.f64.round(hi).to_i64()} · avg ${std.f64.round(avg).to_i64()}"
+    ScopeLevels {
+        low: lo,
+        high: hi,
+        avg,
+        highlights_clipped: hi >= 99.0,
+        blacks_crushed: lo <= 1.0,
+    }
+}
+
+pub fn scope_luma_summary(pixels: [u8], w: u64, h: u64) -> str {
+    if w == 0 || h == 0 || pixels.len() < w * h * 4u64 { return "" }
+    let levels = measure_scope_levels(pixels, w, h)
+    "IRE ${std.f64.round(levels.low).to_i64()}–${std.f64.round(levels.high).to_i64()} · avg ${std.f64.round(levels.avg).to_i64()}"
 }
 
 pub fn scope_action(mut s: Studio, msg: ScopeMsg) {
@@ -237,7 +274,7 @@ pub fn show_scopes(mut s: Studio, mut sh: ui.Window) needs { ui.WindowHost, Av }
     if !s.scopes.open || s.home || s.p.shots.is_empty() || s.speed != 0 { return }
     let kind_id: u64 = match s.scopes.kind { .Waveform => 0u64, .Parade => 1u64, .Vectorscope => 2u64, .Histogram => 3u64 }
     let key = "${s.p.id}|${s.rev}|${s.head}|$kind_id"
-    if key == s.scopes.key && s.scopes.img.raw != 0u32 { return }
+    if key == s.scopes.key && s.scopes.img.raw != 0u32 && s.scopes.aux_img.raw != 0u32 { return }
     let .Some(ix) = s.showing() else { return }
     let shot = s.p.shots[ix]
     let st_start = if ix < s.tl.shots.len() { s.tl.shots[ix].start_ms } else { 0u64 }
@@ -275,42 +312,150 @@ pub fn show_scopes(mut s: Studio, mut sh: ui.Window) needs { ui.WindowHost, Av }
     let b64 = reply.dataURL[prefix.len()..].clone()
     let .Ok(data) = (try std.enc.base64_decode_vec(std.bytes.of_str(b64), .Standard)) else { return }
     let .Ok(img) = (try image.decode(data, image.Caps { max_pixels: 400 * 400 })) else { return }
-    let sw = 256u64
-    let sh_px = 144u64
+    let iw = img.w.to_u64()
+    let ih = img.h.to_u64()
+    let levels = measure_scope_levels(img.pixels.view_of(), iw, ih)
+    let (sw, sh_px) = if s.scopes.kind is .Vectorscope { (360u64, 360u64) } else { (448u64, 252u64) }
     let scope_rgba = match s.scopes.kind {
-        .Waveform => render_waveform_rgba(img.pixels.view_of(), img.w.to_u64(), img.h.to_u64(), sw, sh_px),
-        .Parade => render_parade_rgba(img.pixels.view_of(), img.w.to_u64(), img.h.to_u64(), sw, sh_px),
-        .Vectorscope => render_vectorscope_rgba(img.pixels.view_of(), img.w.to_u64(), img.h.to_u64(), sw, sh_px),
-        .Histogram => render_histogram_rgba(img.pixels.view_of(), img.w.to_u64(), img.h.to_u64(), sw, sh_px),
+        .Waveform => render_waveform_rgba(img.pixels.view_of(), iw, ih, sw, sh_px),
+        .Parade => render_parade_rgba(img.pixels.view_of(), iw, ih, sw, sh_px),
+        .Vectorscope => render_vectorscope_rgba(img.pixels.view_of(), iw, ih, sw, sh_px),
+        .Histogram => render_histogram_rgba(img.pixels.view_of(), iw, ih, sw, sh_px),
     }
-    s.scopes.stats = scope_luma_summary(img.pixels.view_of(), img.w.to_u64(), img.h.to_u64())
+    let aux_kind: ScopeKind = if s.scopes.kind is .Vectorscope { .Waveform } else { .Vectorscope }
+    let (aw, ah) = if aux_kind is .Vectorscope { (240u64, 240u64) } else { (320u64, 180u64) }
+    let aux_rgba = match aux_kind {
+        .Vectorscope => render_vectorscope_rgba(img.pixels.view_of(), iw, ih, aw, ah),
+        _ => render_waveform_rgba(img.pixels.view_of(), iw, ih, aw, ah),
+    }
+    s.scopes.low_ire = levels.low
+    s.scopes.high_ire = levels.high
+    s.scopes.avg_ire = levels.avg
+    s.scopes.highlights_clipped = levels.highlights_clipped
+    s.scopes.blacks_crushed = levels.blacks_crushed
+    s.scopes.stats = scope_luma_summary(img.pixels.view_of(), iw, ih)
     s.scopes.img = sh.replace_image(s.scopes.img, scope_rgba, sw, sh_px)
+    s.scopes.aux_img = sh.replace_image(s.scopes.aux_img, aux_rgba, aw, ah)
     s.scopes.key = key
+}
+
+priv fn scope_chip(mut v: ui.View<StudioMsg>, key: str, label: str, on: bool, msg: StudioMsg) {
+    let st = v.style(ui.Style {
+        bg: .Some(rgb(if on { TEXT } else { RAISED })), hover_bg: .Some(rgb(if on { TEXT } else { HOVER })),
+        pressed_bg: .Some(rgb(HOVER)), radius: 4.0, pad: ui.Insets.xy(6.0, 0.0),
+    })
+    v.row(key, ui.Box { w: .Hug, h: pt(22.0), align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(msg.clone())
+        v.describe(if on { ui.SELECTED } else { 0u8 }, "")
+        txt(mut v, "label", label, 11.0, ui.FACE_MEDIUM, if on { ROOT } else { TEXT })
+    }
+}
+
+priv fn scope_has_ire(kind: ScopeKind) -> bool {
+    kind is .Waveform || kind is .Parade
+}
+
+/// Draws crisp IRE labels (0, 25, 50, 75, 100) over the waveform/parade image.
+priv fn scope_ire_labels(mut v: ui.View<StudioMsg>, w: f32, h: f32) {
+    for pct in [100u64, 75u64, 50u64, 25u64, 0u64] {
+        let y = if h > 2.0 { (h - 2.0) * (100.0 - pct.to_f32()) / 100.0 + 1.0 } else { 0.0 }
+        let ly = std.f32.clamp(y - 5.5, 1.0, std.f32.max(1.0, h - 12.0))
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 2.0, y: ly, w: 24.0, h: 11.0 }, fill: rgb(ROOT).with_alpha(0.72), radius: 2.5 })
+        let _ = v.paint_text("$pct", ui.PaintText {
+            at: ui.Rect { x: 5.0, y: ly + 1.0, w: 20.0, h: 10.0 },
+            color: rgb(if pct == 100u64 || pct == 0u64 { MUTED } else { FAINT }),
+            font: ui.Font.sized(8.5, ui.FACE_TABULAR_MONO),
+        })
+    }
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: w - 32.0, y: 3.0, w: 29.0, h: 11.0 }, fill: rgb(ROOT).with_alpha(0.72), radius: 2.5 })
+    let _ = v.paint_text("IRE", ui.PaintText {
+        at: ui.Rect { x: w - 29.0, y: 4.0, w: 24.0, h: 10.0 },
+        color: rgb(FAINT), font: ui.Font.sized(8.5, ui.FACE_TABULAR_MONO),
+    })
+}
+
+priv fn scope_canvas(mut v: ui.View<StudioMsg>, key: str, img_key: str, img: ui.ImageId, box_w: f32, box_h: f32, img_w: f32, img_h: f32, kind: ScopeKind) {
+    let well = v.style(ui.Style { bg: .Some(rgb(0x0e0e11u32)), radius: 4.0, border_w: 1.0, border: .Some(rgb(LINE)), clip_children: true })
+    v.stack(key, ui.Box { w: pt(box_w), h: pt(box_h), align: .Center, justify: .Center, style: well }) { mut v =>
+        if img.raw != 0u32 {
+            v.image(img_key, ui.Size { w: img_w, h: img_h }, img)
+            if scope_has_ire(kind) {
+                v.col("${key}_ire", ui.Box.fill()) { mut v =>
+                    v.decorative()
+                    scope_ire_labels(mut v, box_w, box_h)
+                }
+            }
+        } else {
+            txt(mut v, "${key}_wait", "Pause on a rendered clip", 11.0, ui.FACE_REGULAR, MUTED)
+        }
+    }
+}
+
+priv fn scope_readout(s: Studio, mut v: ui.View<StudioMsg>, wide: bool) {
+    if s.scopes.stats.is_empty() {
+        txt(mut v, "sc_wait_lbl", "Waiting for frame data", 10.0, ui.FACE_TABULAR_MONO, FAINT)
+        return
+    }
+    let clipped = s.scopes.highlights_clipped || s.scopes.blacks_crushed
+    let peak = std.num.clamp(std.f64.round(s.scopes.high_ire).to_i64(), 0i64, 100i64)
+    let low = std.num.clamp(std.f64.round(s.scopes.low_ire).to_i64(), 0i64, 100i64)
+    let flag = if s.scopes.highlights_clipped && s.scopes.blacks_crushed { "CLIP+CRUSH" }
+        else if s.scopes.highlights_clipped { "CLIP" }
+        else if s.scopes.blacks_crushed { "CRUSH" }
+        else { "OK" }
+    let badge_txt = "Peak $peak% IRE  ·  Low $low% IRE  ·  $flag"
+    let badge_st = v.style(ui.Style {
+        bg: .Some(if clipped { rgb(CRIMSON).with_alpha(0.14) } else { rgb(WELL) }),
+        border_w: 1.0, border: .Some(rgb(if clipped { CRIMSON } else { LINE })), radius: 4.0, pad: ui.Insets.xy(6.0, 3.0),
+    })
+    v.row("sc_badge", ui.Box { w: .Hug, align: .Center, style: badge_st }) { mut v =>
+        txt(mut v, "t", badge_txt, if wide { 10.0 } else { 9.5 }, ui.FACE_TABULAR_MONO, if clipped { CRIMSON } else { MUTED })
+    }
+    txt(mut v, "sc_st", s.scopes.stats, 10.0, ui.FACE_TABULAR_MONO, FAINT)
 }
 
 /// Renders the compact docked Video Scopes HUD card inside the viewer area.
 pub fn scopes_card_view(s: Studio, mut v: ui.View<StudioMsg>) {
+    scopes_dock_view(s, mut v, false)
+}
+
+/// Renders the Video Scopes dock. `wide: true` renders a crisp stacked dual-scope
+/// panel (primary Waveform/Parade/Hist + companion Vectorscope) designed to sit right
+/// beside the video preview in the Color workspace.
+pub fn scopes_dock_view(s: Studio, mut v: ui.View<StudioMsg>, wide: bool) {
     if !s.scopes.open { return }
     let card = v.style(ui.Style { bg: .Some(rgb(PANEL).with_alpha(0.95)), radius: 6.0, border_w: 1.0, border: .Some(rgb(LINE)), pad: ui.Insets.all(8.0) })
-    v.col("scopes_card", ui.Box { w: pt(274.0), gap: 6.0, style: card }) { mut v =>
+    let card_w = if wide { 296.0f32 } else { 274.0f32 }
+    let main_w = if wide { 278.0f32 } else { 256.0f32 }
+    let main_h = if wide { 150.0f32 } else { 144.0f32 }
+    let is_vec = s.scopes.kind is .Vectorscope
+    let img_w = if is_vec { main_h } else { main_w }
+    let img_h = main_h
+    v.col("scopes_card", ui.Box { w: pt(card_w), gap: 6.0, style: card }) { mut v =>
         v.row("sc_head", ui.Box { gap: 4.0, align: .Center }) { mut v =>
-            chip(mut v, "sc_wf", "Wave", s.scopes.kind is .Waveform, StudioMsg.Scope(.SetKind(.Waveform)), true)
-            chip(mut v, "sc_pr", "Parade", s.scopes.kind is .Parade, StudioMsg.Scope(.SetKind(.Parade)), true)
-            chip(mut v, "sc_vc", "Vector", s.scopes.kind is .Vectorscope, StudioMsg.Scope(.SetKind(.Vectorscope)), true)
-            chip(mut v, "sc_hs", "Hist", s.scopes.kind is .Histogram, StudioMsg.Scope(.SetKind(.Histogram)), true)
+            scope_chip(mut v, "sc_wf", "Wave", s.scopes.kind is .Waveform, StudioMsg.Scope(.SetKind(.Waveform)))
+            scope_chip(mut v, "sc_pr", "Parade", s.scopes.kind is .Parade, StudioMsg.Scope(.SetKind(.Parade)))
+            scope_chip(mut v, "sc_vc", "Vector", s.scopes.kind is .Vectorscope, StudioMsg.Scope(.SetKind(.Vectorscope)))
+            scope_chip(mut v, "sc_hs", "Hist", s.scopes.kind is .Histogram, StudioMsg.Scope(.SetKind(.Histogram)))
             v.space()
             icon_btn(mut v, "sc_x", "Hide scopes", "xmark", 20.0, 9.0, false, StudioMsg.Scope(.Toggle))
         }
-        let well = v.style(ui.Style { bg: .Some(rgb(0x0e0e11u32)), radius: 4.0, clip_children: true })
-        v.col("sc_img_box", ui.Box { w: pt(256.0), h: pt(144.0), align: .Center, justify: .Center, style: well }) { mut v =>
-            if s.scopes.img.raw != 0u32 {
-                v.image("sc_img", ui.Size { w: 256.0, h: 144.0 }, s.scopes.img)
-            } else {
-                txt(mut v, "sc_wait", "Pause on a rendered clip", 11.0, ui.FACE_REGULAR, MUTED)
+        scope_canvas(mut v, "sc_img_box", "sc_img", s.scopes.img, main_w, main_h, img_w, img_h, s.scopes.kind)
+        scope_readout(s, mut v, wide)
+        if wide {
+            let aux_vec = !is_vec
+            let aux_kind: ScopeKind = if aux_vec { .Vectorscope } else { .Waveform }
+            let aux_w = if aux_vec { 132.0f32 } else { main_w }
+            let aux_h = if aux_vec { 132.0f32 } else { 96.0f32 }
+            v.row("sc_aux_row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                scope_canvas(mut v, "sc_aux_box", "sc_aux_img", s.scopes.aux_img, aux_w, aux_h, aux_w, aux_h, aux_kind)
+                if aux_vec {
+                    v.col("sc_aux_meta", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                        txt(mut v, "sc_aux_lbl", "VECTORSCOPE", 9.5, ui.FACE_TABULAR_MONO, MUTED)
+                        para(mut v, "sc_aux_note", "Rec.709 Cb/Cr chroma with skin-tone I-line.", 10.5, ui.FACE_REGULAR, FAINT, false)
+                    }
+                }
             }
-        }
-        if !s.scopes.stats.is_empty() {
-            txt(mut v, "sc_st", s.scopes.stats, 10.5, ui.FACE_TABULAR_MONO, MUTED)
         }
     }
 }
@@ -336,4 +481,15 @@ test "pure-Blood video scopes render waveform, parade, vectorscope and histogram
     assert hs.len() == 128u64 * 72u64 * 4u64
     let summary = scope_luma_summary(px.view_of(), w, h)
     assert summary.starts_with("IRE ")
+    let levels = measure_scope_levels(px.view_of(), w, h)
+    assert levels.low > 1.0 && levels.high < 99.0
+    assert !levels.highlights_clipped && !levels.blacks_crushed
+    // A pure white/black frame flags both clipping thresholds.
+    let clip_px = Vec.with_capacity<u8>(16u64 * 4u64)
+    for i in 0..16u64 {
+        if i < 8u64 { clip_px.push(255u8); clip_px.push(255u8); clip_px.push(255u8); clip_px.push(255u8) }
+        else { clip_px.push(0u8); clip_px.push(0u8); clip_px.push(0u8); clip_px.push(255u8) }
+    }
+    let clipped = measure_scope_levels(clip_px.view_of(), 4u64, 4u64)
+    assert clipped.highlights_clipped && clipped.blacks_crushed
 }

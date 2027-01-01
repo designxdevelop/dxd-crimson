@@ -1,0 +1,598 @@
+namespace dxd_crimson
+
+// Crimson Pro NLE Workspace (pure Blood): the top-bar workspace switcher,
+// timeline edit-tool strip, per-workspace mode banner, and the CLI · MCP
+// quick-reference pill and floating card. Every view builder is drawn with
+// `ui.View<StudioMsg>` and maps its own `WorkspaceMsg` through a caller-supplied
+// closure, so the module stays independent of how `desktop.blood` stores state.
+
+@derive(Eq, Copy)
+pub enum Workspace { Edit, Color, Audio, Motion, Story }
+
+@derive(Eq, Copy)
+pub enum EditTool { Select, Roll, Slip, Slide, Split }
+
+@derive(Eq)
+pub enum WorkspaceMsg {
+    Set(Workspace),
+    SetTool(EditTool),
+    ToggleCliHud,
+    CopyCli(str),
+}
+
+pub struct WorkspaceState {
+    pub mode: Workspace = .Edit,
+    pub tool: EditTool = .Select,
+    pub cli_hud: bool = false,
+    pub copied_hint: str = "",
+}
+
+/// How the workspace switcher fits the top bar at a window width.
+@derive(Eq, Copy)
+pub enum WorkspaceBarFit { Hidden, Icons, Full }
+
+// ---- Pure labels, icons, shortcuts and hints ------------------------------------------------
+
+pub fn workspace_label(w: Workspace) -> str {
+    match w {
+        .Edit => "Edit",
+        .Color => "Color",
+        .Audio => "Audio",
+        .Motion => "Motion",
+        .Story => "Story",
+    }
+}
+
+pub fn workspace_icon(w: Workspace) -> str {
+    match w {
+        .Edit => "scissors",
+        .Color => "paintpalette",
+        .Audio => "slider.horizontal.3",
+        .Motion => "point.topleft.down.curvedto.point.bottomright.up",
+        .Story => "sparkles",
+    }
+}
+
+pub fn workspace_shortcut(w: Workspace) -> str {
+    match w {
+        .Edit => "${SHORTCUT}1",
+        .Color => "${SHORTCUT}2",
+        .Audio => "${SHORTCUT}3",
+        .Motion => "${SHORTCUT}4",
+        .Story => "${SHORTCUT}5",
+    }
+}
+
+pub fn edit_tool_label(t: EditTool) -> str {
+    match t {
+        .Select => "Select",
+        .Roll => "Roll",
+        .Slip => "Slip",
+        .Slide => "Slide",
+        .Split => "Split",
+    }
+}
+
+pub fn edit_tool_key(t: EditTool) -> str {
+    match t {
+        .Select => "V",
+        .Roll => "R",
+        .Slip => "Y",
+        .Slide => "U",
+        .Split => "S",
+    }
+}
+
+pub fn edit_tool_hint(t: EditTool) -> str {
+    match t {
+        .Select => "Select and move clips; drag edges to trim in or out.",
+        .Roll => "Roll: move the cut between two clips while keeping their total duration.",
+        .Slip => "Slip: change a clip's source in and out points without moving its cut.",
+        .Slide => "Slide: move a clip along the timeline and ripple the cut next to it.",
+        .Split => "Split: click a clip at the playhead to divide it in two.",
+    }
+}
+
+/// Switcher density for the top bar: full at 980px and wider, icons only from
+/// 820 to 979px, hidden below 820px.
+pub fn workspace_bar_fit(w: f32) -> WorkspaceBarFit {
+    if w < 820.0 { .Hidden } else if w < 980.0 { .Icons } else { .Full }
+}
+
+priv fn ws_slug(w: Workspace) -> str {
+    match w {
+        .Edit => "edit",
+        .Color => "color",
+        .Audio => "audio",
+        .Motion => "motion",
+        .Story => "story",
+    }
+}
+
+pub fn edit_tool_slug(t: EditTool) -> str {
+    match t {
+        .Select => "select",
+        .Roll => "roll",
+        .Slip => "slip",
+        .Slide => "slide",
+        .Split => "split",
+    }
+}
+
+/// The live CLI command and MCP tool hint for whatever is selected in the editor:
+/// (card title, crimson CLI command, MCP tool hint).
+pub fn cli_example_for_selection(s: Studio) -> (str, str, str) {
+    let pid = s.p.id.clone()
+    if s.shot() is .Some(ix) {
+        let sh = s.p.shots[ix]
+        let name = if sh.name.is_empty() { sh.id.clone() } else { sh.name.clone() }
+        let sid = sh.id.clone()
+        return ("Shot · ${name}", "crimson color ${pid} ${sid} grade --exposure 0.15 --contrast 108", "crimson_color · crimson_speed · crimson_edit_clip")
+    }
+    if s.layer() is .Some(ix) {
+        let l = s.p.layers[ix]
+        let name = layer_name(l)
+        return ("Layer · ${name}", "crimson motion ${pid} --file layers.json", "crimson_motion · crimson_selected")
+    }
+    if s.sound() is .Some(ix) {
+        let a = s.p.audio_clips[ix]
+        let name = if a.name.is_empty() { a.id.clone() } else { a.name.clone() }
+        let bus = if a.track == "effect" { "effects" } else { a.track.clone() }
+        let volume = a.volume
+        return ("Audio · ${name} (${bus})", "crimson mixer ${pid} bus ${bus} --volume ${volume}", "crimson_mixer · crimson_bloodsynth")
+    }
+    let title = if s.p.name.is_empty() { "Project · ${pid}" } else { "Project · ${s.p.name}" }
+    (title, "crimson show ${pid} --json", "crimson_selected · crimson_edit_clip · crimson_assemble_video")
+}
+
+pub fn apply_workspace_mode(mut ws: WorkspaceState, mode: Workspace) {
+    ws.mode = mode
+}
+
+/// Quick actions shown in each workspace's 32px mode banner: labels and action keys.
+pub fn workspace_action_labels(w: Workspace) -> [str; 4] {
+    match w {
+        .Edit => ["Markers", "Snap", "Sync Lock", "Link"],
+        .Color => ["A/B Bypass", "Match Shot", "Scopes", "Import .cube"],
+        .Audio => ["Measure LUFS", "Export Stems", "Music", "Effects"],
+        .Motion => ["Move", "Crop", "Guides", "Open Keyframes"],
+        .Story => ["Ideas", "Workshop", "Director", "3D Demo"],
+    }
+}
+
+pub fn workspace_action_keys(w: Workspace) -> [str; 4] {
+    match w {
+        .Edit => ["edit:markers", "edit:snap", "edit:sync_lock", "edit:link"],
+        .Color => ["color:bypass", "color:match", "color:scopes", "color:import_lut"],
+        .Audio => ["audio:measure_lufs", "audio:export_stems", "audio:music", "audio:effects"],
+        .Motion => ["motion:move", "motion:crop", "motion:guides", "motion:keyframes"],
+        .Story => ["story:ideas", "story:workshop", "story:director", "story:3d_demo"],
+    }
+}
+
+pub fn workspace_has_banner(w: Workspace) -> bool {
+    !(w is .Edit)
+}
+
+// ---- Workspace switcher bar -----------------------------------------------------------------
+
+/// Center-pill workspace switcher: Edit | Color | Audio | Motion | Story.
+/// Fits the empty center of the top bar; `compact` draws icon-only segments.
+pub fn workspace_bar(mode: Workspace, compact: bool, mut v: ui.View<StudioMsg>, send: |WorkspaceMsg| -> StudioMsg) {
+    let st = v.style(ui.Style { bg: .Some(rgb(WELL)), border_w: 1.0, border: .Some(rgb(LINE)), radius: 7.0, pad: ui.Insets.xy(3.0, 3.0) })
+    v.row("ws_bar", ui.Box { w: .Hug, h: pt(32.0), gap: 2.0, align: .Center, justify: .Center, style: st }) { mut v =>
+        for w in [Workspace.Edit, Workspace.Color, Workspace.Audio, Workspace.Motion, Workspace.Story] {
+            let on = mode == w
+            let label = workspace_label(w)
+            let tab_st = v.style(ui.Style {
+                bg: .Some(if on { rgb(CRIMSON) } else { ui.Color.clear() }),
+                hover_bg: .Some(if on { rgb(CRIMSON) } else { rgb(RAISED) }),
+                pressed_bg: .Some(if on { rgb(CRIMSON) } else { rgb(HOVER) }),
+                radius: 5.0, pad: ui.Insets.xy(if compact { 7.0 } else { 9.0 }, 0.0),
+            })
+            v.row("ws_${ws_slug(w)}", ui.Box { w: .Hug, h: pt(26.0), gap: 5.0, align: .Center, justify: .Center, style: tab_st }) { mut v =>
+                v.on_click(send(.Set(w)))
+                v.describe(if on { ui.SELECTED } else { 0u8 }, "${label} workspace (${workspace_shortcut(w)})")
+                symbol(mut v, "ico", workspace_icon(w), 11.5, if on { TEXT } else { MUTED })
+                if !compact {
+                    txt(mut v, "lbl", label, 12.5, ui.FACE_MEDIUM, if on { TEXT } else { MUTED })
+                    txt(mut v, "key", workspace_shortcut(w), 10.0, ui.FACE_TABULAR_MONO, if on { TEXT } else { FAINT })
+                }
+            }
+        }
+    }
+}
+
+// ---- CLI · MCP pill and quick-reference card ------------------------------------------------
+
+/// Subtle top-bar pill that opens the CLI · MCP quick-reference card.
+pub fn cli_mcp_pill(open: bool, mut v: ui.View<StudioMsg>, send: |WorkspaceMsg| -> StudioMsg) {
+    let st = v.style(ui.Style {
+        bg: .Some(rgb(if open { RAISED } else { PANEL })),
+        hover_bg: .Some(rgb(HOVER)), pressed_bg: .Some(rgb(HOVER)),
+        border_w: 1.0, border: .Some(rgb(if open { CRIMSON } else { LINE })),
+        radius: 6.0, pad: ui.Insets.xy(9.0, 0.0),
+    })
+    v.row("cli_pill", ui.Box { w: .Hug, h: pt(28.0), gap: 6.0, align: .Center, style: st }) { mut v =>
+        v.on_click(send(.ToggleCliHud))
+        v.describe(if open { ui.SELECTED } else { 0u8 }, "CLI and MCP quick reference")
+        symbol(mut v, "ico", "terminal", 11.0, if open { CRIMSON } else { MUTED })
+        txt(mut v, "lbl", "CLI · MCP", 11.5, ui.FACE_TABULAR_MONO, if open { TEXT } else { MUTED })
+    }
+}
+
+/// Docked/floating quick-reference card for terminal and coding-agent control.
+pub fn cli_mcp_card(s: Studio, ws: WorkspaceState, mut v: ui.View<StudioMsg>, send: |WorkspaceMsg| -> StudioMsg) {
+    let (title, cmd, mcp_hint) = cli_example_for_selection(s)
+    let card = v.style(ui.Style {
+        overlay: true, blocks_input: true, bg: .Some(rgb(PANEL)),
+        border_w: 1.0, border: .Some(rgb(HOVER)), radius: 8.0, pad: ui.Insets.all(14.0),
+        shadow_blur: 28.0, shadow_dy: 10.0, shadow_alpha: 0.5,
+    })
+    v.col("cli_card", ui.Box { w: pt(412.0), gap: 8.0, style: card }) { mut v =>
+        v.row("head", ui.Box { h: pt(24.0), gap: 6.0, align: .Center }) { mut v =>
+            symbol(mut v, "ico", "terminal", 11.0, CRIMSON)
+            txt(mut v, "title", "CLI · MCP", 12.5, ui.FACE_SEMIBOLD, TEXT)
+            txt(mut v, "key", "${SHORTCUT}K", 10.5, ui.FACE_TABULAR_MONO, FAINT)
+            v.space()
+            icon_btn(mut v, "close", "Close CLI reference", "xmark", 22.0, 9.0, false, send(.ToggleCliHud))
+        }
+        label(mut v, "connect_lbl", "Connect an agent")
+        let setup_cmd = "claude mcp add crimson -- crimson mcp"
+        let well = v.style(ui.Style { bg: .Some(rgb(WELL)), border_w: 1.0, border: .Some(rgb(LINE)), radius: 5.0, pad: ui.Insets.xy(8.0, 6.0) })
+        v.col("connect_cmds", ui.Box { gap: 4.0, style: well }) { mut v =>
+            txt(mut v, "srv", "crimson mcp", 11.5, ui.FACE_TABULAR_MONO, TEXT)
+            v.row("add_row", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                txt(mut v, "add", setup_cmd, 10.5, ui.FACE_TABULAR_MONO, MUTED)
+                v.space()
+                let copied_add = ws.copied_hint == setup_cmd
+                let mini_st = v.style(ui.Style { bg: .Some(rgb(RAISED)), hover_bg: .Some(rgb(HOVER)), radius: 4.0, pad: ui.Insets.xy(7.0, 2.0) })
+                v.row("copy_mcp", ui.Box { w: .Hug, align: .Center, justify: .Center, style: mini_st }) { mut v =>
+                    v.on_click(send(.CopyCli(setup_cmd.clone())))
+                    txt(mut v, "l", if copied_add { "Copied" } else { "Copy" }, 10.0, ui.FACE_MEDIUM, TEXT)
+                }
+            }
+        }
+        label(mut v, "sel_lbl", title)
+        v.row("cmd_row", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            let cmd_st = v.style(ui.Style { bg: .Some(rgb(WELL)), border_w: 1.0, border: .Some(rgb(LINE)), radius: 5.0, pad: ui.Insets.xy(8.0, 6.0) })
+            v.col("cmd_box", ui.Box { w: .Fill, h: .Hug, style: cmd_st }) { mut v =>
+                para(mut v, "cmd", cmd, 11.0, ui.FACE_TABULAR_MONO, TEXT, false)
+            }
+            let copied = ws.copied_hint == cmd
+            let copy_st = v.style(ui.Style {
+                bg: .Some(rgb(if copied { RAISED } else { CRIMSON })),
+                hover_bg: .Some(rgb(if copied { HOVER } else { BLOOD })),
+                radius: 5.0, pad: ui.Insets.xy(10.0, 0.0),
+            })
+            v.row("copy_btn", ui.Box { w: .Hug, h: pt(28.0), align: .Center, justify: .Center, style: copy_st }) { mut v =>
+                v.on_click(send(.CopyCli(cmd.clone())))
+                txt(mut v, "copy_lbl", if copied { "Copied" } else { "Copy" }, 11.5, ui.FACE_MEDIUM, TEXT)
+            }
+        }
+        txt(mut v, "mcp_hint", "MCP: $mcp_hint", 11.0, ui.FACE_TABULAR_MONO, MUTED)
+        para(mut v, "note", "Every timeline, color, audio, proxy and 3D edit can also be driven by your coding agent or terminal.", 11.5, ui.FACE_REGULAR, MUTED, false)
+    }
+}
+
+// ---- Timeline edit tool selector strip ------------------------------------------------------
+
+/// Edit tool strip: Select (V) | Roll (R) | Slip (Y) | Slide (U) | Split (S), with active crimson highlight and optional mode hint.
+pub fn edit_tool_strip(tool: EditTool, compact: bool, show_hint: bool, mut v: ui.View<StudioMsg>, send: |WorkspaceMsg| -> StudioMsg) {
+    v.row("et_strip", ui.Box { w: .Hug, h: pt(32.0), gap: 6.0, align: .Center }) { mut v =>
+        let rail = v.style(ui.Style { bg: .Some(rgb(WELL)), border_w: 1.0, border: .Some(rgb(LINE)), radius: 6.0, pad: ui.Insets.xy(3.0, 3.0) })
+        v.row("et_tools", ui.Box { w: .Hug, h: pt(32.0), gap: 2.0, align: .Center, style: rail }) { mut v =>
+            for t in [EditTool.Select, EditTool.Roll, EditTool.Slip, EditTool.Slide, EditTool.Split] {
+                let on = tool == t
+                let label = edit_tool_label(t)
+                let key = edit_tool_key(t)
+                let btn_st = v.style(ui.Style {
+                    bg: .Some(if on { rgb(CRIMSON) } else { ui.Color.clear() }),
+                    hover_bg: .Some(if on { rgb(CRIMSON) } else { rgb(RAISED) }),
+                    pressed_bg: .Some(if on { rgb(CRIMSON) } else { rgb(HOVER) }),
+                    radius: 4.0, pad: ui.Insets.xy(if compact { 6.0 } else { 8.0 }, 0.0),
+                })
+                v.row("et_${edit_tool_slug(t)}", ui.Box { w: .Hug, h: pt(24.0), gap: 4.0, align: .Center, justify: .Center, style: btn_st }) { mut v =>
+                    v.on_click(send(.SetTool(t)))
+                    v.describe(if on { ui.SELECTED } else { 0u8 }, "${label} tool (${key})")
+                    if compact {
+                        txt(mut v, "key", key, 11.0, ui.FACE_TABULAR_MONO, if on { TEXT } else { MUTED })
+                    } else {
+                        txt(mut v, "lbl", label, 11.5, ui.FACE_MEDIUM, if on { TEXT } else { MUTED })
+                        txt(mut v, "key", key, 10.0, ui.FACE_TABULAR_MONO, if on { TEXT } else { FAINT })
+                    }
+                }
+            }
+        }
+        if show_hint && !compact {
+            txt(mut v, "et_hint", edit_tool_hint(tool), 11.5, ui.FACE_REGULAR, MUTED)
+        }
+    }
+}
+
+// ---- Workspace mode banner ------------------------------------------------------------------
+
+/// Compact 32px mode header above the stage for Color, Audio, Motion and Story,
+/// with quick actions for that workspace. Edit has no banner.
+pub fn workspace_banner(s: Studio, mode: Workspace, mut v: ui.View<StudioMsg>, act: |str| -> StudioMsg) {
+    if !workspace_has_banner(mode) { return }
+    let labels = workspace_action_labels(mode)
+    let keys = workspace_action_keys(mode)
+    let bar = v.style(ui.Style { bg: .Some(rgb(RAISED)), border_w: 1.0, border: .Some(rgb(LINE)), radius: 0.0, pad: ui.Insets.xy(10.0, 0.0) })
+    v.row("ws_banner", ui.Box { h: pt(32.0), gap: 6.0, align: .Center, style: bar }) { mut v =>
+        symbol(mut v, "ico", workspace_icon(mode), 11.5, CRIMSON)
+        txt(mut v, "mode", workspace_label(mode), 12.0, ui.FACE_SEMIBOLD, TEXT)
+        txt(mut v, "key", workspace_shortcut(mode), 10.5, ui.FACE_TABULAR_MONO, FAINT)
+        v.spacer("sep", pt(10.0), pt(1.0))
+        let i = 0u64
+        for label in labels {
+            let k = keys[i]
+            let on = (k == "color:scopes" && s.scopes.open)
+                || (k == "color:bypass" && s.creative.bypassed_grade.is_some())
+                || (k == "audio:music" && s.panel is .Music)
+                || (k == "audio:effects" && s.panel is .Sounds)
+                || (k == "motion:move" && s.viewer.tool is .Select)
+                || (k == "motion:crop" && s.viewer.tool is .Crop)
+                || (k == "motion:guides" && s.viewer.guides)
+                || (k == "story:ideas" && s.panel is .Ideas && s.board.pane != 2)
+                || (k == "story:director" && s.panel is .Ideas && s.board.pane == 2)
+                || (k == "story:workshop" && s.sheet is .Workshop)
+            let bst = v.style(ui.Style {
+                bg: .Some(rgb(if on { CRIMSON } else { HOVER })), hover_bg: .Some(rgb(if on { CRIMSON } else { RAISED })),
+                radius: 4.0, pad: ui.Insets.xy(9.0, 0.0),
+            })
+            v.row("ws_act_${i}", ui.Box { w: .Hug, h: pt(23.0), align: .Center, justify: .Center, style: bst }) { mut v =>
+                v.on_click(act(k))
+                v.describe(if on { ui.SELECTED } else { 0u8 }, "${label} in ${workspace_label(mode)}")
+                txt(mut v, "lbl", label, 11.5, ui.FACE_MEDIUM, if on { TEXT } else { MUTED })
+            }
+            i += 1
+        }
+    }
+}
+
+// ---- Tests ----------------------------------------------------------------------------------
+
+priv fn ws_test_msg(m: WorkspaceMsg) -> StudioMsg {
+    match m {
+        .Set(w) => StudioMsg.Tool("set:${workspace_label(w)}"),
+        .SetTool(t) => StudioMsg.Tool("tool:${edit_tool_label(t)}"),
+        .ToggleCliHud => StudioMsg.Tool("hud"),
+        .CopyCli(text) => StudioMsg.Tool("copy:${text}"),
+    }
+}
+
+priv struct WorkspaceProbe {
+    studio: Studio,
+    state: WorkspaceState = WorkspaceState {},
+    sent: str = "",
+    acted: str = "",
+    compact: bool = false,
+}
+
+priv fn workspace_probe_draw(probe: WorkspaceProbe, mut v: ui.View<StudioMsg>) {
+    let st = v.style(ui.Style { bg: .Some(rgb(ROOT)), pad: ui.Insets.all(8.0) })
+    v.col("ws_probe", ui.Box { h: .Fill, gap: 8.0, style: st }) { mut v =>
+        workspace_bar(probe.state.mode, probe.compact, mut v, |m: WorkspaceMsg| -> StudioMsg { ws_test_msg(m) })
+        edit_tool_strip(probe.state.tool, probe.compact, true, mut v, |m: WorkspaceMsg| -> StudioMsg { ws_test_msg(m) })
+        cli_mcp_pill(probe.state.cli_hud, mut v, |m: WorkspaceMsg| -> StudioMsg { ws_test_msg(m) })
+        if probe.state.cli_hud {
+            cli_mcp_card(probe.studio, probe.state, mut v, |m: WorkspaceMsg| -> StudioMsg { ws_test_msg(m) })
+        }
+        workspace_banner(probe.studio, .Color, mut v, |key: str| -> StudioMsg { StudioMsg.Tool("act:${key}") })
+    }
+}
+
+priv fn workspace_probe_input(mut probe: WorkspaceProbe, move msg: StudioMsg, move cmds: ui.Cmds<StudioMsg>) -> ui.Cmds<StudioMsg> {
+    if msg is .Tool(text) {
+        if text.starts_with("act:") { probe.acted = text.clone() } else { probe.sent = text.clone() }
+    }
+    cmds
+}
+
+priv fn workspace_probe_click(mut scene: ui.Scene<StudioMsg>, mut probe: WorkspaceProbe, id: ui.Id) {
+    let .Some(box) = scene.rect_of(id) else { assert false; return }
+    assert box.w > 0.0 && box.h > 0.0
+    let (x, y) = (box.x + box.w * 0.5, box.y + box.h * 0.5)
+    scene.input_with(mut probe, ui.Input.Down { x, y }, workspace_probe_draw, workspace_probe_input)
+    scene.input_with(mut probe, ui.Input.Up { x, y }, workspace_probe_draw, workspace_probe_input)
+    let _ = scene.step_outline_with(probe, mut ui.FakeShell {}, ui.OutlineText {}, workspace_probe_draw)
+}
+
+priv fn ws_fixture() -> Studio {
+    let layer = std.json.Value.parse("{\"id\":\"l1\",\"type\":\"text\",\"text\":\"Title\",\"start_ms\":0,\"duration_ms\":2000}") ?? .Null
+    let p = Project {
+        id: "ws1",
+        name: "Workspace Demo",
+        shots: [Shot { id: "s1", name: "Opening", kind: "media", duration_ms: 2000 }],
+        layers: [layer],
+        audio_clips: [AudioClip { id: "a1", name: "Narration", track: "voice", duration_ms: 2000 }],
+    }
+    new_studio("/work", "/nowhere", move p)
+}
+
+test "workspace labels, icons, shortcuts and edit tool keys" {
+    assert workspace_label(.Edit) == "Edit"
+    assert workspace_label(.Color) == "Color"
+    assert workspace_label(.Audio) == "Audio"
+    assert workspace_label(.Motion) == "Motion"
+    assert workspace_label(.Story) == "Story"
+    assert workspace_icon(.Edit) == "scissors"
+    assert workspace_icon(.Color) == "paintpalette"
+    assert workspace_icon(.Audio) == "slider.horizontal.3"
+    assert workspace_icon(.Motion) == "point.topleft.down.curvedto.point.bottomright.up"
+    assert workspace_icon(.Story) == "sparkles"
+    assert workspace_shortcut(.Edit) == "${SHORTCUT}1"
+    assert workspace_shortcut(.Color) == "${SHORTCUT}2"
+    assert workspace_shortcut(.Audio) == "${SHORTCUT}3"
+    assert workspace_shortcut(.Motion) == "${SHORTCUT}4"
+    assert workspace_shortcut(.Story) == "${SHORTCUT}5"
+    assert edit_tool_label(.Select) == "Select"
+    assert edit_tool_label(.Roll) == "Roll"
+    assert edit_tool_label(.Slip) == "Slip"
+    assert edit_tool_label(.Slide) == "Slide"
+    assert edit_tool_label(.Split) == "Split"
+    assert edit_tool_key(.Select) == "V"
+    assert edit_tool_key(.Roll) == "R"
+    assert edit_tool_key(.Slip) == "Y"
+    assert edit_tool_key(.Slide) == "U"
+    assert edit_tool_key(.Split) == "S"
+    for t in [EditTool.Select, EditTool.Roll, EditTool.Slip, EditTool.Slide, EditTool.Split] {
+        let hint = edit_tool_hint(t)
+        assert !hint.is_empty() && hint.contains(edit_tool_label(t))
+    }
+    // Hints are distinct per tool.
+    assert edit_tool_hint(.Select) != edit_tool_hint(.Split)
+}
+
+test "workspace bar density thresholds and banner action tables" {
+    assert workspace_bar_fit(1200.0) is .Full
+    assert workspace_bar_fit(980.0) is .Full
+    assert workspace_bar_fit(979.0) is .Icons
+    assert workspace_bar_fit(820.0) is .Icons
+    assert workspace_bar_fit(819.0) is .Hidden
+    assert !workspace_has_banner(.Edit)
+    assert workspace_has_banner(.Color) && workspace_has_banner(.Audio) && workspace_has_banner(.Motion) && workspace_has_banner(.Story)
+    assert workspace_action_labels(.Color) == ["A/B Bypass", "Match Shot", "Scopes", "Import .cube"]
+    assert workspace_action_labels(.Audio) == ["Measure LUFS", "Export Stems", "Music", "Effects"]
+    assert workspace_action_labels(.Motion) == ["Move", "Crop", "Guides", "Open Keyframes"]
+    assert workspace_action_labels(.Story) == ["Ideas", "Workshop", "Director", "3D Demo"]
+    for w in [Workspace.Edit, Workspace.Color, Workspace.Audio, Workspace.Motion, Workspace.Story] {
+        let keys = workspace_action_keys(w)
+        let labels = workspace_action_labels(w)
+        for i in 0..4u64 {
+            assert !keys[i].is_empty() && !labels[i].is_empty()
+        }
+    }
+}
+
+test "workspace state defaults and apply_workspace_mode" {
+    let ws = WorkspaceState {}
+    assert ws.mode is .Edit && ws.tool is .Select && !ws.cli_hud && ws.copied_hint.is_empty()
+    apply_workspace_mode(mut ws, .Audio)
+    assert ws.mode is .Audio
+    apply_workspace_mode(mut ws, .Color)
+    assert ws.mode is .Color
+    assert ws.tool is .Select && !ws.cli_hud
+}
+
+test "cli example follows shot, layer, audio and empty selection" {
+    let s = ws_fixture()
+    // Nothing selected.
+    let (t0, c0, m0) = cli_example_for_selection(s)
+    assert t0.contains("Workspace Demo")
+    assert c0 == "crimson show ws1 --json"
+    assert m0.contains("crimson_selected")
+    // Selected shot.
+    select(mut s, "s1")
+    let (t1, c1, m1) = cli_example_for_selection(s)
+    assert t1.contains("Opening")
+    assert c1.contains("crimson color ws1 s1 grade")
+    assert m1.contains("crimson_color") && m1.contains("crimson_speed")
+    // Selected layer.
+    select(mut s, "l1")
+    let (t2, c2, m2) = cli_example_for_selection(s)
+    assert t2.contains("Title")
+    assert c2.contains("crimson motion ws1 --file")
+    assert m2.contains("crimson_motion")
+    // Selected audio clip.
+    select(mut s, "a1")
+    let (t3, c3, m3) = cli_example_for_selection(s)
+    assert t3.contains("Narration") && t3.contains("voice")
+    assert c3.contains("crimson mixer ws1 bus voice")
+    assert m3.contains("crimson_mixer")
+    // Effects map to the mixer's effects bus.
+    s.p.audio_clips[0].track = "effect"
+    let (_, c4, _) = cli_example_for_selection(s)
+    assert c4.contains("bus effects")
+}
+
+test "workspace UI draws and routes clicks for tabs, tools, CLI card and banner" {
+    let s = ws_fixture()
+    let ws = WorkspaceState { mode: .Edit, tool: .Select, cli_hud: true, copied_hint: "" }
+    let probe = WorkspaceProbe { studio: move s, state: move ws }
+    let w = 1280.0f32
+    let h = 720.0f32
+    let scene = ui.Scene.open<StudioMsg>(2048u64, w, h)
+    let _ = scene.step_outline_with(probe, mut ui.FakeShell {}, ui.OutlineText {}, workspace_probe_draw)
+    let base = ui.Id.root().child("ws_probe")
+    assert scene.rect_of(base.child("ws_bar")).is_some()
+    assert scene.rect_of(base.child("et_strip")).is_some()
+    assert scene.rect_of(base.child("cli_pill")).is_some()
+    assert scene.rect_of(base.child("cli_card")).is_some()
+    assert scene.rect_of(base.child("ws_banner")).is_some()
+
+    // Clicking a workspace tab sends Set(...).
+    workspace_probe_click(mut scene, mut probe, base.child("ws_bar").child("ws_color"))
+    assert probe.sent == "set:Color"
+    // Clicking an edit tool sends SetTool(...).
+    workspace_probe_click(mut scene, mut probe, base.child("et_strip").child("et_tools").child("et_roll"))
+    assert probe.sent == "tool:Roll"
+    // Clicking Copy sends CopyCli with the live context command.
+    workspace_probe_click(mut scene, mut probe, base.child("cli_card").child("cmd_row").child("copy_btn"))
+    assert probe.sent.starts_with("copy:crimson show ws1 --json")
+    // Clicking a banner action sends its action key.
+    workspace_probe_click(mut scene, mut probe, base.child("ws_banner").child("ws_act_2"))
+    assert probe.acted == "act:color:scopes"
+    // The pill toggles the HUD.
+    workspace_probe_click(mut scene, mut probe, base.child("cli_pill"))
+    assert probe.sent == "hud"
+
+    // Compact bar renders icons only (no label text nodes are required to lay out).
+    let compact_probe = WorkspaceProbe { studio: ws_fixture(), state: WorkspaceState { mode: .Color }, compact: true }
+    let cscene = ui.Scene.open<StudioMsg>(2048u64, 900.0f32, 400.0f32)
+    let _ = cscene.step_outline_with(compact_probe, mut ui.FakeShell {}, ui.OutlineText {}, workspace_probe_draw)
+    assert cscene.rect_of(ui.Id.root().child("ws_probe").child("ws_bar").child("ws_color")).is_some()
+
+    // Edit workspace draws no mode banner.
+    let edit_probe = WorkspaceProbe { studio: ws_fixture(), state: WorkspaceState { mode: .Edit, cli_hud: false } }
+    let escene = ui.Scene.open<StudioMsg>(2048u64, w, 180.0f32)
+    let _ = escene.step_outline_with(edit_probe, mut ui.FakeShell {}, ui.OutlineText {}, workspace_probe_draw)
+    assert escene.rect_of(ui.Id.root().child("ws_probe").child("ws_bar")).is_some()
+}
+
+test "studio layouts all five workspaces, CLI HUD and click-to-split tool cleanly" {
+    let s = ws_fixture()
+    s.p.shots[0].duration_ms = 3000
+    s.p.shots[0].video_path = "/clip.mp4"
+    s.tl = compute_timeline(s.p)
+    let win = window_id()
+    let bar = win.child("top").child("bar").child("ws_bar")
+    let pill = win.child("top").child("cli_pill")
+    let tools = win.child("timeline").child("top").child("tools").child("et_strip")
+    let viewer = win.child("body").child("viewer")
+
+    // Edit workspace (default): workspace bar, CLI pill, edit tool strip, no banner.
+    let sc_edit = ui.Scene.open<StudioMsg>(2048u64, 1440.0f32, 900.0f32)
+    let _ = sc_edit.step_outline_with(s, mut ui.FakeShell {}, ui.OutlineText {}, draw_studio)
+    assert sc_edit.rect_of(bar).is_some() && sc_edit.rect_of(pill).is_some() && sc_edit.rect_of(tools).is_some()
+    assert sc_edit.rect_of(viewer.child("ws_banner")).is_none()
+
+    // Color workspace: banner + side-by-side dual scopes dock.
+    s.ws.mode = .Color
+    s.scopes.open = true
+    let sc_color = ui.Scene.open<StudioMsg>(2048u64, 1440.0f32, 900.0f32)
+    let _ = sc_color.step_outline_with(s, mut ui.FakeShell {}, ui.OutlineText {}, draw_studio)
+    assert sc_color.rect_of(viewer.child("ws_banner")).is_some()
+    assert sc_color.rect_of(viewer.child("stage").child("split_stage").child("scopes_dock").child("scopes_card")).is_some()
+
+    // Audio workspace: banner + docked 5-bus mixer console inside stage.
+    s.ws.mode = .Audio
+    let sc_audio = ui.Scene.open<StudioMsg>(2048u64, 1440.0f32, 900.0f32)
+    let _ = sc_audio.step_outline_with(s, mut ui.FakeShell {}, ui.OutlineText {}, draw_studio)
+    assert sc_audio.rect_of(viewer.child("ws_banner")).is_some()
+    assert sc_audio.rect_of(viewer.child("stage").child("mixer_console")).is_some()
+
+    // CLI · MCP HUD floating card.
+    s.ws.mode = .Edit
+    s.ws.cli_hud = true
+    let sc_cli = ui.Scene.open<StudioMsg>(2048u64, 1440.0f32, 900.0f32)
+    let _ = sc_cli.step_outline_with(s, mut ui.FakeShell {}, ui.OutlineText {}, draw_studio)
+    assert sc_cli.rect_of(ui.Id.root().child("frame").child("cli_hud_layer").child("cli_card")).is_some()
+
+    // Split tool clicks directly inside a shot to split it in two.
+    s.ws.tool = .Split
+    let y = s.layout().lanes[1].y + 20.0
+    press(mut s, s.x_of(45), y, ui.Mods {})
+    assert s.p.shots.len() == 2 && s.head == 45
+}

@@ -4,8 +4,8 @@ Crimson is a free, open-source video studio for Mac, Windows and Linux. Direct a
 
 ## Current release
 
-- **Current version:** **2.5.6** (macOS Apple silicon, Windows x64 & Linux x86-64 / ARM64)
-- **Highlights:** Direct on-viewer Transform/Crop/Mask/Tracking manipulation & live Motion canvas, Rec.709 Video Scopes (Waveform, Parade, Vectorscope, Histogram), Source Monitor with I/O 3-point editing & managed 720p proxies, persistent tracks + Roll/Slide/J-L/Compound Clips & rational NTSC drop-frame timecode, bounded-memory streaming 5-bus audio DSP with live stereo VU/RMS meters & WSOLA pitch-preserving retime, Frame Blend & Optical Flow slow-mo, upgraded FCPXML 1.11 + Resolve preflight/baking, Blood Sound instruments/effects & live MIDI recording, plus bundled Metal GPU OIDN on Apple silicon.
+- **Current version:** **2.5.7** (macOS Apple silicon, Windows x64 & Linux x86-64 / ARM64)
+- **Highlights:** Pure-Blood Pro NLE Workspace Tabs (`Edit | Color | Audio | Motion | Story`, `⌘1–⌘5` / `Ctrl+1–5`), floating `CLI · MCP` quick-reference HUD (`⌘K` / `Ctrl+K`) with live selection-aware commands, docked 5-bus Audio Mixer console, side-by-side dual IRE Waveform + Vectorscope with clipping badges, dedicated timeline edit-tool strip (`Select V | Roll R | Slip Y | Slide U | Split S`), polished Color/CDL/Timing/Frame cards, Baku/Blender repeat physics floor-clamp fix, plus all 2.5.6 NLE capabilities (direct viewer manipulation, Source Monitor, 720p proxies, streaming DSP, Optical Flow, FCPXML 1.11, Blood Sound & live MIDI, Metal GPU OIDN).
 - See the [release notes and version history](#release-notes-and-history) at the bottom for full changelogs.
 
 **[Watch The Trouble With One Drop · 1:26](https://designxdevelop.com/tools/crimson/#theater)** · [Download Crimson](#make-your-first-video) · [Open four starter projects](https://designxdevelop.com/tools/crimson/crimson-2-starter-scenes.zip) · [Docs and prompts](https://designxdevelop.com/tools/crimson/docs/)

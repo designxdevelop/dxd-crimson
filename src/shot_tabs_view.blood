@@ -67,6 +67,8 @@ pub enum CreativeAction {
     LutClear,
     MatchShot(str),
     ColorReset,
+    GradeReset,
+    CdlReset,
     // Look -> Effects (2.4 #3)
     EffectApply(str),
     EffectSaveShot,
@@ -554,6 +556,30 @@ priv fn creative_action(mut s: Studio, mut pool: Vec<std.sys.IoChild>, action: C
             reset_shot_grade(mut s.p.shots[ix])
             touched(mut s)
         },
+        .GradeReset => {
+            if !(s.p.shots[ix].motion is .Object { .. }) { return }
+            let obj = s.p.shots[ix].motion.clone()
+            for key in ["exposure", "brightness", "contrast", "saturation", "temperature", "tint", "shadows", "highlights"] {
+                remove_json_key(mut obj, key)
+            }
+            s.creative.bypassed_grade = .None
+            s.creative.bypassed_shot_id = ""
+            s.hist.mark(s.p, s.sel, "")
+            s.p.shots[ix].motion = if obj.len() == 0 { .Null } else { move obj }
+            touched(mut s)
+        },
+        .CdlReset => {
+            if !(s.p.shots[ix].motion is .Object { .. }) { return }
+            let obj = s.p.shots[ix].motion.clone()
+            for key in ["lift", "gamma", "gain"] {
+                remove_json_key(mut obj, key)
+            }
+            s.creative.bypassed_grade = .None
+            s.creative.bypassed_shot_id = ""
+            s.hist.mark(s.p, s.sel, "")
+            s.p.shots[ix].motion = if obj.len() == 0 { .Null } else { move obj }
+            touched(mut s)
+        },
         .EffectApply(preset_id) => {
             let .Some(preset) = find_effect_preset(s.workspace, preset_id)? else { return }
             s.hist.mark(s.p, s.sel, "")
@@ -708,96 +734,184 @@ priv fn shot_active_badges(s: Studio, mut v: ui.View<StudioMsg>, sh: Shot) {
     air(mut v, "badge_air")
 }
 
+// ---- Shared inspector card helpers -------------------------------------------------------
+
+priv fn sec_style(mut v: ui.View<StudioMsg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(rgb(WELL)), border_w: 1.0, border: .Some(rgb(LINE)), radius: 6.0, pad: ui.Insets.all(10.0),
+    })
+}
+
+priv fn section_title(mut v: ui.View<StudioMsg>, title: str) {
+    txt(mut v, "sec_title", title, 10.5, ui.FACE_SEMIBOLD, MUTED)
+}
+
+priv fn section_bar(mut v: ui.View<StudioMsg>, title: str, reset_label: str, msg: StudioMsg) {
+    v.row("sec_head", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+        txt(mut v, "sec_title", title, 10.5, ui.FACE_SEMIBOLD, MUTED)
+        v.space()
+        if !reset_label.is_empty() {
+            px_btn(mut v, "sec_reset", reset_label, false, msg, 20.0, 10.5)
+        }
+    }
+}
+
+priv fn px_btn(mut v: ui.View<StudioMsg>, key: str, label: str, on: bool, msg: StudioMsg, h: f32, size: f32) {
+    let st = v.style(ui.Style {
+        bg: .Some(rgb(if on { TEXT } else { RAISED })), hover_bg: .Some(rgb(if on { TEXT } else { HOVER })),
+        pressed_bg: .Some(rgb(HOVER)), radius: 4.0, pad: ui.Insets.xy(7.0, 0.0),
+    })
+    v.row(key, ui.Box { w: .Hug, h: pt(h), align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(msg.clone())
+        v.describe(if on { ui.SELECTED } else { 0u8 }, "")
+        txt(mut v, "label", label, size, ui.FACE_MEDIUM, if on { ROOT } else { TEXT })
+    }
+}
+
+priv fn toggle_card(mut v: ui.View<StudioMsg>, key: str, title: str, sub: str, on: bool, msg: StudioMsg) {
+    let st = v.style(ui.Style {
+        bg: .Some(rgb(if on { 0x26262au32 } else { 0x141416u32 })), hover_bg: .Some(rgb(HOVER)),
+        border_w: 1.0, border: .Some(rgb(if on { TEXT } else { LINE })), hover_border: .Some(rgb(if on { TEXT } else { HOVER })),
+        radius: 6.0, pad: ui.Insets.all(7.0),
+    })
+    v.col(key, ui.Box { w: .Fill, gap: 2.0, style: st }) { mut v =>
+        v.on_click(msg.clone())
+        v.describe(if on { ui.SELECTED } else { 0u8 }, "")
+        v.row("top", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+            txt(mut v, "t", title, 11.5, ui.FACE_MEDIUM, TEXT)
+            v.space()
+            if on { txt(mut v, "on", "ON", 8.0, ui.FACE_TABULAR_MONO, CRIMSON) }
+        }
+        txt(mut v, "sub", sub, 9.5, ui.FACE_REGULAR, FAINT)
+    }
+}
+
+priv fn fix2(val: f64, signed: bool) -> str {
+    let n = std.f64.round(val * 100.0).to_i64()
+    let neg = n < 0
+    let a = if neg { -n } else { n }
+    let whole = a / 100
+    let frac = a % 100
+    let fs = if frac < 10 { "0$frac" } else { "$frac" }
+    let sign = if neg { "−" } else if signed && n > 0 { "+" } else { "" }
+    "$sign$whole.$fs"
+}
+
 priv fn timing_tab_view(s: Studio, mut v: ui.View<StudioMsg>, sh: Shot) {
     let spec = motion_speed_spec(sh.motion)
-    let compact = stage(s).1 < 340.0
     let lbl = speed_label_for(sh)
-    label(mut v, "spd_lbl", if lbl.is_empty() { "Speed · 100%" } else { "Speed · $lbl" })
-    v.grid("spd_presets", ui.Box { gap: 4.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
-        for (id, name) in SPEED_PRESETS {
-            chip(mut v, id, name, spec.preset == id, StudioMsg.Creative(.SpeedPreset(id.clone())), compact)
+    let card = sec_style(mut v)
+    let inner = SIDE_W - 36.0 - 20.0
+    v.col("sec_speed", ui.Box { gap: 8.0, style: card }) { mut v =>
+        section_bar(mut v, "SPEED RAMP", "Reset", StudioMsg.Creative(.SpeedReset))
+        txt(mut v, "spd_lbl", if lbl.is_empty() { "Speed · 100%" } else { "Speed · $lbl" }, 12.0, ui.FACE_MEDIUM, TEXT)
+        v.grid("spd_presets", ui.Box { gap: 4.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+            for (id, name) in SPEED_PRESETS {
+                chip(mut v, id, name, spec.preset == id, StudioMsg.Creative(.SpeedPreset(id.clone())), true)
+            }
         }
-    }
-    air(mut v, "t_a1")
-    // Interactive Speed Ramp curve graph (0%..400%, dashed 100% baseline, draggable selected point)
-    let gw = SIDE_W - 36.0
-    let gh = 78.0f32
-    let pi = if spec.points.is_empty() { 0 } else { std.num.min(s.creative.speed_point, spec.points.len() - 1) }
-    let graph_bg = v.style(ui.Style { bg: .Some(rgb(WELL)), radius: 5.0, border_w: 1.0, border: .Some(rgb(LINE)), clip_children: true })
-    v.col("spd_graph", ui.Box { w: pt(gw), h: pt(gh), style: graph_bg }) { mut v =>
-        // 100% baseline reference line (y = gh * 0.75 since scale is 0..400%)
-        let base_y = gh * 0.75
-        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: base_y, w: gw, h: 1.0 }, fill: rgb(FAINT).with_alpha(0.45) })
-        let _ = v.paint_text("100%", ui.PaintText { at: ui.Rect { x: 4.0, y: base_y - 12.0, w: 36.0, h: 11.0 }, color: rgb(FAINT), font: ui.Font.sized(9.0, ui.FACE_TABULAR_MONO) })
-        if spec.points.len() >= 2 {
-            for k in 1..spec.points.len() {
-                let a = spec.points[k - 1]
-                let b = spec.points[k]
-                let x0 = a.t.to_f32() * (gw - 12.0) + 6.0
-                let y0 = gh - 6.0 - std.f32.clamp(a.speed.to_f32() / 400.0, 0.0, 1.0) * (gh - 12.0)
-                let x1 = b.t.to_f32() * (gw - 12.0) + 6.0
-                let y1 = gh - 6.0 - std.f32.clamp(b.speed.to_f32() / 400.0, 0.0, 1.0) * (gh - 12.0)
-                let segs = std.num.max(2u64, ((x1 - x0).abs() / 3.0).to_u64())
-                for si in 0..segs {
-                    let u = si.to_f32() / segs.to_f32()
-                    let px = x0 + (x1 - x0) * u
-                    let py = y0 + (y1 - y0) * u
-                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: px, y: py, w: 3.5, h: 2.0 }, fill: rgb(CRIMSON) })
+        // Interactive Speed Ramp curve graph with speed axis ticks (0.25x, 1x, 2x, 4x)
+        let gw = inner
+        let gh = 122.0f32
+        let gx0 = 42.0f32
+        let gy0 = 9.0f32
+        let gx1 = gw - 10.0f32
+        let gy1 = gh - 10.0f32
+        let pi = if spec.points.is_empty() { 0 } else { std.num.min(s.creative.speed_point, spec.points.len() - 1) }
+        let graph_bg = v.style(ui.Style { bg: .Some(rgb(0x0c0c0eu32)), radius: 5.0, border_w: 1.0, border: .Some(rgb(LINE)), clip_children: true })
+        v.col("spd_graph", ui.Box { w: pt(gw), h: pt(gh), style: graph_bg }) { mut v =>
+            // Speed axis reference lines
+            for (sp, tick_lbl) in [(400.0f32, "4×"), (200.0f32, "2×"), (100.0f32, "1×"), (25.0f32, "0.25×")] {
+                let ty = gy0 + (1.0f32 - sp / 400.0f32) * (gy1 - gy0)
+                let is_base = (sp - 100.0f32).abs() < 0.01
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect { x: gx0, y: ty, w: gx1 - gx0, h: 1.0 },
+                    fill: rgb(if is_base { MUTED } else { LINE }).with_alpha(if is_base { 0.55 } else { 0.85 }),
+                })
+                let _ = v.paint_text(tick_lbl, ui.PaintText {
+                    at: ui.Rect { x: 4.0, y: ty - 5.5, w: 34.0, h: 11.0 },
+                    color: rgb(if is_base { MUTED } else { FAINT }),
+                    font: ui.Font.sized(9.0, ui.FACE_TABULAR_MONO),
+                })
+            }
+            // Vertical guides at 25%, 50%, 75% of clip time
+            for frac in [0.25f32, 0.5f32, 0.75f32] {
+                let tx = gx0 + frac * (gx1 - gx0)
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: tx, y: gy0, w: 1.0, h: gy1 - gy0 }, fill: rgb(LINE).with_alpha(0.45) })
+            }
+            if spec.points.len() >= 2 {
+                for k in 1..spec.points.len() {
+                    let a = spec.points[k - 1]
+                    let b = spec.points[k]
+                    let x0 = gx0 + a.t.to_f32() * (gx1 - gx0)
+                    let y0 = gy1 - std.f32.clamp(a.speed.to_f32() / 400.0f32, 0.0f32, 1.0f32) * (gy1 - gy0)
+                    let x1 = gx0 + b.t.to_f32() * (gx1 - gx0)
+                    let y1 = gy1 - std.f32.clamp(b.speed.to_f32() / 400.0f32, 0.0f32, 1.0f32) * (gy1 - gy0)
+                    let segs = std.num.max(2u64, ((x1 - x0).abs() / 3.0).to_u64())
+                    for si in 0..segs {
+                        let u = si.to_f32() / segs.to_f32()
+                        let px = x0 + (x1 - x0) * u
+                        let py = y0 + (y1 - y0) * u
+                        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: px, y: py - 1.0, w: 3.5, h: 2.5 }, fill: rgb(CRIMSON) })
+                    }
+                }
+                for k in 0..spec.points.len() {
+                    let pt_k = spec.points[k]
+                    let px = gx0 + pt_k.t.to_f32() * (gx1 - gx0)
+                    let py = gy1 - std.f32.clamp(pt_k.speed.to_f32() / 400.0f32, 0.0f32, 1.0f32) * (gy1 - gy0)
+                    let sel_pt = k == pi
+                    let r = if sel_pt { 5.0f32 } else { 3.5f32 }
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: px - r, y: py - r, w: r * 2.0, h: r * 2.0 }, fill: rgb(if sel_pt { TEXT } else { CRIMSON }), radius: r, border_w: 1.5, border_color: rgb(if sel_pt { CRIMSON } else { ROOT }) })
                 }
             }
-            for k in 0..spec.points.len() {
-                let pt_k = spec.points[k]
-                let px = pt_k.t.to_f32() * (gw - 12.0) + 6.0
-                let py = gh - 6.0 - std.f32.clamp(pt_k.speed.to_f32() / 400.0, 0.0, 1.0) * (gh - 12.0)
-                let sel_pt = k == pi
-                let r = if sel_pt { 5.0f32 } else { 3.5f32 }
-                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: px - r, y: py - r, w: r * 2.0, h: r * 2.0 }, fill: rgb(if sel_pt { TEXT } else { CRIMSON }), radius: r, border_w: 1.5, border_color: rgb(ROOT) })
+            v.on_drag(|ev: ui.DragEvent| -> Option<StudioMsg> {
+                if ev.kind is .Cancel | .End { return .None }
+                let nt = std.f64.clamp(((ev.x - gx0) / std.f32.max(1.0, gx1 - gx0)).to_f64(), 0.05, 0.95)
+                let nsp = std.f64.clamp((1.0 - (ev.y - gy0) / std.f32.max(1.0, gy1 - gy0)).to_f64() * 400.0, 0.0, 400.0)
+                .Some(StudioMsg.Creative(.SpeedPointDrag { t: nt, speed: nsp }))
+            })
+        }
+        if !spec.points.is_empty() {
+            let pt_cur = spec.points[pi]
+            label(mut v, "pt_lbl", "Point ${pi + 1} of ${spec.points.len()} · ${std.f64.round(pt_cur.t * 100.0).to_i64()}% in · ${std.f64.round(pt_cur.speed).to_i64()}%")
+            v.grid("pt_sel", ui.Box { gap: 4.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+                chip(mut v, "pp", "Prev", false, StudioMsg.Creative(.SpeedSelectPoint(-1)), true)
+                chip(mut v, "pn", "Next", false, StudioMsg.Creative(.SpeedSelectPoint(1)), true)
+                chip(mut v, "padd", "Add", false, StudioMsg.Creative(.SpeedAddPoint), true)
+                chip(mut v, "prem", "Remove", false, StudioMsg.Creative(.SpeedRemovePoint), true)
+            }
+            v.grid("pt_nudge", ui.Box { gap: 4.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+                chip(mut v, "tm", "Earlier", false, StudioMsg.Creative(.SpeedPointTime(-5)), true)
+                chip(mut v, "tp", "Later", false, StudioMsg.Creative(.SpeedPointTime(5)), true)
+                chip(mut v, "sm", "Slower", false, StudioMsg.Creative(.SpeedPointValue(-25)), true)
+                chip(mut v, "sp", "Faster", false, StudioMsg.Creative(.SpeedPointValue(25)), true)
             }
         }
-        v.on_drag(|ev: ui.DragEvent| -> Option<StudioMsg> {
-            if ev.kind is .Cancel | .End { return .None }
-            let nt = std.f64.clamp(((ev.x - 6.0) / std.f32.max(1.0, gw - 12.0)).to_f64(), 0.05, 0.95)
-            let nsp = std.f64.clamp((1.0 - (ev.y - 6.0) / std.f32.max(1.0, gh - 12.0)).to_f64() * 400.0, 0.0, 400.0)
-            .Some(StudioMsg.Creative(.SpeedPointDrag { t: nt, speed: nsp }))
-        })
-    }
-    if !spec.points.is_empty() {
-        let pt_cur = spec.points[pi]
-        label(mut v, "pt_lbl", "Point ${pi + 1} of ${spec.points.len()} · ${std.f64.round(pt_cur.t * 100.0).to_i64()}% in · ${std.f64.round(pt_cur.speed).to_i64()}%")
-        v.row("pt_sel", ui.Box { gap: 4.0, align: .Center }) { mut v =>
-            chip(mut v, "pp", "Prev", false, StudioMsg.Creative(.SpeedSelectPoint(-1)), true)
-            chip(mut v, "pn", "Next", false, StudioMsg.Creative(.SpeedSelectPoint(1)), true)
-            chip(mut v, "padd", "Add", false, StudioMsg.Creative(.SpeedAddPoint), true)
-            chip(mut v, "prem", "Remove", false, StudioMsg.Creative(.SpeedRemovePoint), true)
-        }
-        v.row("pt_nudge", ui.Box { gap: 4.0, align: .Center }) { mut v =>
-            chip(mut v, "tm", "Earlier", false, StudioMsg.Creative(.SpeedPointTime(-5)), true)
-            chip(mut v, "tp", "Later", false, StudioMsg.Creative(.SpeedPointTime(5)), true)
-            chip(mut v, "sm", "Slower", false, StudioMsg.Creative(.SpeedPointValue(-25)), true)
-            chip(mut v, "sp", "Faster", false, StudioMsg.Creative(.SpeedPointValue(25)), true)
+        v.grid("spd_ops", ui.Box { gap: 4.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+            chip(mut v, "rev", "Reverse", spec.reverse, StudioMsg.Creative(.SpeedReverse), true)
+            chip(mut v, "fit", "Fit length", false, StudioMsg.Creative(.SpeedFit), true)
         }
     }
-    air(mut v, "t_a2")
-    v.grid("spd_ops", ui.Box { gap: 4.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
-        chip(mut v, "rev", "Reverse", spec.reverse, StudioMsg.Creative(.SpeedReverse), true)
-        chip(mut v, "fit", "Fit length", false, StudioMsg.Creative(.SpeedFit), true)
-        chip(mut v, "rst", "Reset", false, StudioMsg.Creative(.SpeedReset), true)
-    }
-    if retimed(sh.motion) {
-        let cur_interp = shot_interp_mode(sh.motion)
-        label(mut v, "interp_lbl", "Slow-mo frames")
+    let is_rt = retimed(sh.motion)
+    let cur_interp = shot_interp_mode(sh.motion)
+    v.col("sec_interp", ui.Box { gap: 7.0, style: card }) { mut v =>
+        section_title(mut v, "SLOW-MOTION FRAMES")
         v.grid("spd_interp", ui.Box { gap: 4.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
-            chip(mut v, "in_near", "Nearest", cur_interp == "nearest", StudioMsg.Creative(.SpeedInterp("nearest")), true)
-            chip(mut v, "in_blend", "Blend", cur_interp == "blend", StudioMsg.Creative(.SpeedInterp("blend")), true)
-            chip(mut v, "in_flow", "Optical flow", cur_interp == "optical_flow", StudioMsg.Creative(.SpeedInterp("optical_flow")), true)
+            toggle_card(mut v, "in_near", "Nearest", "Sharp steps", cur_interp == "nearest", StudioMsg.Creative(.SpeedInterp("nearest")))
+            toggle_card(mut v, "in_blend", "Blend", "Soft mix", cur_interp == "blend", StudioMsg.Creative(.SpeedInterp("blend")))
+            toggle_card(mut v, "in_flow", "Optical flow", "Motion vectors", cur_interp == "optical_flow", StudioMsg.Creative(.SpeedInterp("optical_flow")))
         }
-        let keep_a = shot_retime_audio(sh.motion)
+    }
+    v.col("sec_audio_retime", ui.Box { gap: 7.0, style: card }) { mut v =>
+        section_title(mut v, "AUDIO RETIME · WSOLA")
+        let raw_keep = if is_rt { shot_retime_audio(sh.motion) } else { sh.motion.get_view("retimeAudio") is .Some(rv) && rv.as_bool() == .Some(true) }
+        let keep_a = raw_keep
         let keep_p = shot_preserve_pitch(sh.motion)
         v.grid("spd_aud", ui.Box { gap: 4.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
-            chip(mut v, "retime_a", "Keep audio", keep_a, StudioMsg.Creative(.SpeedRetimeAudio), true)
-            chip(mut v, "pitch_p", "Preserve pitch", keep_a && keep_p, StudioMsg.Creative(.SpeedPreservePitch), true)
+            toggle_card(mut v, "retime_a", "Keep audio", "WSOLA time-stretch", keep_a, StudioMsg.Creative(.SpeedRetimeAudio))
+            toggle_card(mut v, "pitch_p", "Preserve pitch", "Keep natural tone", keep_a && keep_p, StudioMsg.Creative(.SpeedPreservePitch))
         }
-        para(mut v, "spd_note", if keep_a { if keep_p { "Time-stretching camera audio with pitch preservation (WSOLA)." } else { "Retiming camera audio with natural varispeed pitch shift." } } else { "Camera audio is muted while retimed. Enable Keep audio to time-stretch it." }, 12.0, ui.FACE_REGULAR, FAINT, false)
+        para(mut v, "spd_note", if !is_rt { "These apply when the clip is retimed with a speed preset or ramp." } else if keep_a { if keep_p { "Time-stretching camera audio with pitch preservation (WSOLA)." } else { "Retiming camera audio with natural varispeed pitch shift." } } else { "Camera audio is muted while retimed. Enable Keep audio to time-stretch it." }, 11.0, ui.FACE_REGULAR, FAINT, false)
     }
 }
 
@@ -810,7 +924,7 @@ priv fn fmt_grade_val(key: str, val: f64) -> str {
     else { "${if r > 0.0 { "+" } else { "" }}$num" }
 }
 
-priv fn grade_slider(mut v: ui.View<StudioMsg>, key: str, name: str, val: f64, lo: f64, hi: f64) {
+priv fn grade_slider(mut v: ui.View<StudioMsg>, key: str, name: str, val: f64, lo: f64, hi: f64, w: f32) {
     let norm = std.f32.clamp(((val - lo) / std.f64.max(0.001, hi - lo)).to_f32(), 0.0, 1.0)
     let k = key.clone()
     v.col("gr_$key", ui.Box { gap: 2.0 }) { mut v =>
@@ -819,22 +933,46 @@ priv fn grade_slider(mut v: ui.View<StudioMsg>, key: str, name: str, val: f64, l
             v.space()
             txt(mut v, "v", fmt_grade_val(key, val), 11.5, ui.FACE_TABULAR_MONO, TEXT)
         }
-        slide(mut v, "sl_$key", name, norm, SIDE_W - 36.0) { x => StudioMsg.Creative(.GradeSet { key: k.clone(), value: lo + x.to_f64() * (hi - lo) }) }
+        slide(mut v, "sl_$key", name, norm, w) { x => StudioMsg.Creative(.GradeSet { key: k.clone(), value: lo + x.to_f64() * (hi - lo) }) }
     }
 }
 
-priv fn cdl_slider(mut v: ui.View<StudioMsg>, wheel: str, name: str, ch: u64, val: f64, lo: f64, hi: f64) {
+priv fn cdl_channel_slider(mut v: ui.View<StudioMsg>, wheel: str, name: str, ch: u64, val: f64, lo: f64, hi: f64, w: f32) {
     let norm = std.f32.clamp(((val - lo) / std.f64.max(0.001, hi - lo)).to_f32(), 0.0, 1.0)
-    let w = wheel.clone()
-    let r = std.f64.round(val * 100.0) / 100.0
-    v.row("cdl_${wheel}_$ch", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-        txt(mut v, "n", name, 11.0, ui.FACE_MEDIUM, MUTED)
-        slide(mut v, "s", name, norm, SIDE_W - 128.0) { x => StudioMsg.Creative(.CdlSet { wheel: w.clone(), ch, value: lo + x.to_f64() * (hi - lo) }) }
-        txt(mut v, "v", "$r", 11.0, ui.FACE_TABULAR_MONO, TEXT)
+    let wh = wheel.clone()
+    slide(mut v, "c_$ch", "$name channel ${ch + 1}", norm, w) { x => StudioMsg.Creative(.CdlSet { wheel: wh.clone(), ch, value: lo + x.to_f64() * (hi - lo) }) }
+}
+
+priv fn cdl_wheel(mut v: ui.View<StudioMsg>, wheel: str, name: str, vals: Vec<f64>, lo: f64, hi: f64, w: f32) {
+    let avg = (vals[0] + vals[1] + vals[2]) / 3.0
+    let norm_avg = std.f32.clamp(((avg - lo) / std.f64.max(0.001, hi - lo)).to_f32(), 0.0, 1.0)
+    let wh = wheel.clone()
+    let signed = wheel == "lift"
+    let ch_w = (w - 10.0) / 3.0
+    v.col("cdl_$wheel", ui.Box { gap: 3.0 }) { mut v =>
+        v.row("h", ui.Box { gap: 5.0, align: .Center }) { mut v =>
+            txt(mut v, "n", name, 11.5, ui.FACE_MEDIUM, TEXT)
+            v.space()
+            for ch in 0..3u64 {
+                let dot_col = if ch == 0 { 0xe2685cu32 } else if ch == 1 { 0x5cc47au32 } else { 0x5c9de2u32 }
+                let dot_st = v.style(ui.Style { bg: .Some(rgb(dot_col)), radius: 3.0 })
+                v.stack("dot_$ch", ui.Box { w: pt(6.0), h: pt(6.0), style: dot_st }) { mut v => v.decorative() }
+                txt(mut v, "v_$ch", fix2(vals[ch], signed), 10.0, ui.FACE_TABULAR_MONO, MUTED)
+                if ch < 2u64 { v.spacer("sg_$ch", pt(2.0), pt(1.0)) }
+            }
+            v.spacer("mg", pt(5.0), pt(1.0))
+            txt(mut v, "avg", fix2(avg, signed), 11.5, ui.FACE_TABULAR_MONO, TEXT)
+        }
+        slide(mut v, "master", "$name all channels", norm_avg, w) { x => StudioMsg.Creative(.CdlSet { wheel: wh.clone(), ch: 3u64, value: lo + x.to_f64() * (hi - lo) }) }
+        v.grid("ch_$wheel", ui.Box { gap: 5.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+            for ch in 0..3u64 {
+                cdl_channel_slider(mut v, wheel, name, ch, vals[ch], lo, hi, ch_w)
+            }
+        }
     }
 }
 
-priv fn mask_slider(mut v: ui.View<StudioMsg>, key: str, name: str, val: f64, lo: f64, hi: f64) {
+priv fn mask_slider(mut v: ui.View<StudioMsg>, key: str, name: str, val: f64, lo: f64, hi: f64, w: f32) {
     let norm = std.f32.clamp(((val - lo) / std.f64.max(0.001, hi - lo)).to_f32(), 0.0, 1.0)
     let k = key.clone()
     let pct = std.f64.round(val * 100.0).to_i64()
@@ -844,7 +982,7 @@ priv fn mask_slider(mut v: ui.View<StudioMsg>, key: str, name: str, val: f64, lo
             v.space()
             txt(mut v, "v", if key == "angle" { "${std.f64.round(val).to_i64()}°" } else { "$pct%" }, 11.5, ui.FACE_TABULAR_MONO, TEXT)
         }
-        slide(mut v, "s", name, norm, SIDE_W - 36.0) { x => StudioMsg.Creative(.MaskParam { key: k.clone(), value: lo + x.to_f64() * (hi - lo) }) }
+        slide(mut v, "s", name, norm, w) { x => StudioMsg.Creative(.MaskParam { key: k.clone(), value: lo + x.to_f64() * (hi - lo) }) }
     }
 }
 
@@ -905,48 +1043,94 @@ priv fn look_tab_view(s: Studio, mut v: ui.View<StudioMsg>, sh: Shot) {
         .Color => {
             let g = c_ui_grade(sh.motion)
             let bypassed = s.creative.bypassed_shot_id == sh.id && s.creative.bypassed_grade.is_some()
+            let card = sec_style(mut v)
+            let inner = SIDE_W - 36.0 - 20.0
+            let lut_path = json_text(sh.motion, "lutPath")
+            let lut_name = if lut_path.is_empty() { "No LUT selected" }
+                else if lut_path.contains("cinematic-teal-orange") { "Teal & Orange" }
+                else if lut_path.contains("film-warm") { "Film Warm" }
+                else if lut_path.contains("crisp-rec709") { "Crisp 709" }
+                else if lut_path.contains("bleach-bypass") { "Bleach Bypass" }
+                else if lut_path.contains("noir-mono") { "Noir Mono" }
+                else if lut_path.contains("vintage-fade") { "Vintage Fade" }
+                else { "Custom .cube" }
             v.row("col_bar", ui.Box { gap: 5.0, align: .Center }) { mut v =>
-                chip(mut v, "ab_cmp", if bypassed { "Show Graded" } else { "A/B Bypass" }, bypassed, StudioMsg.Creative(.ColorBypass), true)
-                chip(mut v, "sc_btn", if s.scopes.open { "Scopes On" } else { "Scopes" }, s.scopes.open, StudioMsg.Scope(.Toggle), true)
+                px_btn(mut v, "ab_cmp", if bypassed { "Show Graded" } else { "A/B Bypass" }, bypassed, StudioMsg.Creative(.ColorBypass), 26.0, 11.5)
+                px_btn(mut v, "sc_btn", if s.scopes.open { "Scopes On" } else { "Scopes" }, s.scopes.open, StudioMsg.Scope(.Toggle), 26.0, 11.5)
                 v.space()
-                chip(mut v, "lut_imp", "Import .cube…", false, StudioMsg.PickLut, true)
+                px_btn(mut v, "lbl_bypass", if bypassed { "ORIGINAL" } else { "GRADED" }, false, StudioMsg.Creative(.ColorBypass), 26.0, 10.0)
             }
-            grade_slider(mut v, "exposure", "Exposure", g.exposure, -3.0, 3.0)
-            grade_slider(mut v, "contrast", "Contrast", g.contrast, 50.0, 200.0)
-            grade_slider(mut v, "saturation", "Saturation", g.saturation, 0.0, 200.0)
-            grade_slider(mut v, "temperature", "Warmth", g.temperature, -100.0, 100.0)
-            grade_slider(mut v, "tint", "Tint", g.tint, -100.0, 100.0)
-            grade_slider(mut v, "shadows", "Shadows", g.shadows, -100.0, 100.0)
-            grade_slider(mut v, "highlights", "Highlights", g.highlights, -100.0, 100.0)
-            air(mut v, "c_cdl")
-            label(mut v, "cdl_lbl", "Color wheels (Lift · Gamma · Gain)")
-            cdl_slider(mut v, "lift", "Lift  ", 3u64, (g.lift[0] + g.lift[1] + g.lift[2]) / 3.0, -0.35, 0.35)
-            cdl_slider(mut v, "gamma", "Gamma", 3u64, (g.gamma[0] + g.gamma[1] + g.gamma[2]) / 3.0, 0.4, 2.2)
-            cdl_slider(mut v, "gain", "Gain  ", 3u64, (g.gain[0] + g.gain[1] + g.gain[2]) / 3.0, 0.2, 2.4)
-            air(mut v, "c_a1")
-            label(mut v, "lut_lbl", "Color look (.cube LUT)")
-            v.grid("luts", ui.Box { gap: 4.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
-                for (id, name) in STARTER_LUTS {
-                    chip(mut v, id, name, json_text(sh.motion, "lutPath").contains(id), StudioMsg.Creative(.LutStarter(id.clone())), true)
+            v.col("sec_primary", ui.Box { gap: 7.0, style: card }) { mut v =>
+                section_bar(mut v, "PRIMARY GRADE", "Reset", StudioMsg.Creative(.GradeReset))
+                grade_slider(mut v, "exposure", "Exposure", g.exposure, -3.0, 3.0, inner)
+                grade_slider(mut v, "contrast", "Contrast", g.contrast, 50.0, 200.0, inner)
+                grade_slider(mut v, "saturation", "Saturation", g.saturation, 0.0, 200.0, inner)
+                grade_slider(mut v, "temperature", "Warmth", g.temperature, -100.0, 100.0, inner)
+                grade_slider(mut v, "tint", "Tint", g.tint, -100.0, 100.0, inner)
+                grade_slider(mut v, "shadows", "Shadows", g.shadows, -100.0, 100.0, inner)
+                grade_slider(mut v, "highlights", "Highlights", g.highlights, -100.0, 100.0, inner)
+            }
+            v.col("sec_cdl", ui.Box { gap: 9.0, style: card }) { mut v =>
+                section_bar(mut v, "COLOR WHEELS · CDL", "Reset", StudioMsg.Creative(.CdlReset))
+                cdl_wheel(mut v, "lift", "Lift", g.lift, -0.35, 0.35, inner)
+                cdl_wheel(mut v, "gamma", "Gamma", g.gamma, 0.4, 2.2, inner)
+                cdl_wheel(mut v, "gain", "Gain", g.gain, 0.2, 2.4, inner)
+            }
+            v.col("sec_lut", ui.Box { gap: 7.0, style: card }) { mut v =>
+                section_bar(mut v, "LOOK · LUT", "Reset", StudioMsg.Creative(.LutClear))
+                v.row("lut_now", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                    txt(mut v, "lut_name", clipped_name(lut_name, 18), 11.5, ui.FACE_MEDIUM, if lut_path.is_empty() { FAINT } else { TEXT })
+                    v.space()
+                    px_btn(mut v, "lut_imp", "Import .cube…", false, StudioMsg.PickLut, 22.0, 10.5)
                 }
-            }
-            v.row("lut_int", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-                txt(mut v, "li_n", "Mix ${std.f64.round(s.creative.lut_intensity * 100.0).to_i64()}%", 11.5, ui.FACE_TABULAR_MONO, MUTED)
-                slide(mut v, "li_s", "LUT mix", s.creative.lut_intensity.to_f32(), SIDE_W - 148.0) { x => StudioMsg.Creative(.LutIntensity(x.to_f64())) }
-                chip(mut v, "lc", "Clear", false, StudioMsg.Creative(.LutClear), true)
+                v.grid("luts", ui.Box { gap: 4.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+                    for (id, name) in STARTER_LUTS {
+                        chip(mut v, id, name, lut_path.contains(id), StudioMsg.Creative(.LutStarter(id.clone())), true)
+                    }
+                }
+                v.row("lut_int", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                    txt(mut v, "li_n", "Mix ${std.f64.round(s.creative.lut_intensity * 100.0).to_i64()}%", 10.5, ui.FACE_TABULAR_MONO, MUTED)
+                    slide(mut v, "li_s", "LUT mix", s.creative.lut_intensity.to_f32(), inner - 62.0) { x => StudioMsg.Creative(.LutIntensity(x.to_f64())) }
+                }
             }
             let others: Vec<Shot> = s.p.shots.filter(|other| other.id != sh.id && !other.video_path.is_empty())
             if !others.is_empty() {
-                air(mut v, "c_a2")
-                label(mut v, "match_lbl", "Match another clip")
-                v.grid("match_shots", ui.Box { gap: 4.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
-                    for i in 0..std.num.min(4u64, others.len()) {
-                        chip(mut v, "m_${others[i].id}", clipped_name(others[i].name, 14), false, StudioMsg.Creative(.MatchShot(others[i].id.clone())), true)
+                v.col("sec_match", ui.Box { gap: 6.0, style: card }) { mut v =>
+                    section_title(mut v, "MATCH COLOR TO ANOTHER CLIP")
+                    v.grid("match_shots", ui.Box { gap: 4.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+                        for i in 0..std.num.min(4u64, others.len()) {
+                            chip(mut v, "m_${others[i].id}", clipped_name(others[i].name, 14), false, StudioMsg.Creative(.MatchShot(others[i].id.clone())), true)
+                        }
                     }
                 }
             }
+            let mask_type = if sh.motion.get_view("mask") is .Some(mv) { json_text(mv, "type") } else { "" }
+            let mask_color = if sh.motion.get_view("mask") is .Some(mv) { std.text.lower(json_text(mv, "color")) } else { "" }
+            let mask_inv = if sh.motion.get_view("mask") is .Some(mv) && mv.get_view("invert") is .Some(bv) { bv.as_bool() ?? false } else { false }
+            v.col("sec_key", ui.Box { gap: 7.0, style: card }) { mut v =>
+                section_bar(mut v, "MASK & KEYING", "Reset", StudioMsg.Creative(.MaskClear))
+                if has_mask(sh) {
+                    let active_lbl = if mask_type == "chroma" { if mask_color.contains("ff00") { "Chroma · Green screen" } else { "Chroma · Blue screen" } }
+                        else if mask_type == "luma" { "Brightness key" }
+                        else if mask_type == "linear" { "Split edge mask" }
+                        else { "Alpha mask" }
+                    v.row("mk_status", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                        txt(mut v, "mk_on", active_lbl, 10.5, ui.FACE_TABULAR_MONO, MUTED)
+                        v.space()
+                        px_btn(mut v, "mk_inv", if mask_inv { "Inverted" } else { "Invert" }, mask_inv, StudioMsg.Creative(.MaskInvert), 22.0, 10.5)
+                    }
+                } else {
+                    txt(mut v, "mk_none", "No key or mask on this clip", 10.5, ui.FACE_TABULAR_MONO, FAINT)
+                }
+                v.grid("mk_grid", ui.Box { gap: 4.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+                    chip(mut v, "lk_cg", "Green screen", mask_type == "chroma" && mask_color.contains("ff00"), StudioMsg.Creative(.MaskQuick("chroma_green")), true)
+                    chip(mut v, "lk_cb", "Blue screen", mask_type == "chroma" && mask_color.contains("44ff"), StudioMsg.Creative(.MaskQuick("chroma_blue")), true)
+                    chip(mut v, "lk_lu", "Brightness key", mask_type == "luma", StudioMsg.Creative(.MaskQuick("luma")), true)
+                    chip(mut v, "lk_ln", "Split edge", mask_type == "linear", StudioMsg.Creative(.MaskQuick("linear")), true)
+                }
+            }
             air(mut v, "c_a3")
-            btn(mut v, "color_rst", "", "Reset", Face { wide: true, h: 28.0 }, StudioMsg.Creative(.ColorReset))
+            btn(mut v, "color_rst", "", "Reset all color", Face { tone: .Quiet, wide: true, h: 28.0 }, StudioMsg.Creative(.ColorReset))
         },
         .Effects => {
             let list = if s.creative.effect_presets.is_empty() { builtin_effect_presets() } else { s.creative.effect_presets.clone() }
@@ -965,6 +1149,8 @@ priv fn look_tab_view(s: Studio, mut v: ui.View<StudioMsg>, sh: Shot) {
 }
 
 priv fn frame_tab_view(s: Studio, mut v: ui.View<StudioMsg>, sh: Shot) {
+    let card = sec_style(mut v)
+    let inner = SIDE_W - 36.0 - 20.0
     v.grid("frame_tabs", ui.Box { gap: 4.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
         for (p, name) in [(FramePane.Reframe, "Reframe"), (FramePane.Track, "Track"), (FramePane.Mask, "Mask")] {
             chip(mut v, name, name, s.creative.frame == p, StudioMsg.Creative(.Frame(p)), true)
@@ -973,44 +1159,66 @@ priv fn frame_tab_view(s: Studio, mut v: ui.View<StudioMsg>, sh: Shot) {
     air(mut v, "f_a0")
     match s.creative.frame {
         .Reframe => {
-            label(mut v, "rf_aspect", "Shape")
-            v.grid("rf_aspects", ui.Box { gap: 4.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
-                for a in ["9:16", "1:1", "4:5", "16:9"] {
-                    chip(mut v, a, a, s.creative.reframe_aspect == a, StudioMsg.Creative(.ReframeAspect(a.clone())), true)
+            v.col("sec_reframe", ui.Box { gap: 7.0, style: card }) { mut v =>
+                section_title(mut v, "FRAMING · SMART REFRAME")
+                label(mut v, "rf_aspect", "Shape")
+                v.grid("rf_aspects", ui.Box { gap: 4.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+                    for a in ["9:16", "1:1", "4:5", "16:9"] {
+                        chip(mut v, a, a, s.creative.reframe_aspect == a, StudioMsg.Creative(.ReframeAspect(a.clone())), true)
+                    }
                 }
-            }
-            label(mut v, "rf_smooth", "Camera motion")
-            v.grid("rf_sm", ui.Box { gap: 4.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
-                for (val, name) in [(0.3f64, "Quick"), (0.6f64, "Balanced"), (0.85f64, "Steady")] {
-                    chip(mut v, name, name, std.f64.abs(s.creative.reframe_smooth - val) < 0.05, StudioMsg.Creative(.ReframeSmooth(val)), true)
+                label(mut v, "rf_smooth", "Camera motion")
+                v.grid("rf_sm", ui.Box { gap: 4.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+                    for (val, name) in [(0.3f64, "Quick"), (0.6f64, "Balanced"), (0.85f64, "Steady")] {
+                        chip(mut v, name, name, std.f64.abs(s.creative.reframe_smooth - val) < 0.05, StudioMsg.Creative(.ReframeSmooth(val)), true)
+                    }
                 }
+                air(mut v, "f_a1")
+                let busy = s.jobs.any(|j| j.kind == "reframe")
+                btn(mut v, "rf_run", "crop", if busy { "Reframing…" } else { "Reframe clip" }, Face { tone: .Main, wide: true, h: 32.0, off: busy || sh.video_path.is_empty() }, StudioMsg.Creative(.ReframeRun))
+                if has_reframe(sh) { btn(mut v, "rf_clr", "", "Clear reframe", Face { tone: .Quiet, wide: true, h: 28.0 }, StudioMsg.Creative(.ReframeClear)) }
             }
-            air(mut v, "f_a1")
-            let busy = s.jobs.any(|j| j.kind == "reframe")
-            btn(mut v, "rf_run", "crop", if busy { "Reframing…" } else { "Reframe clip" }, Face { tone: .Main, wide: true, h: 32.0, off: busy || sh.video_path.is_empty() }, StudioMsg.Creative(.ReframeRun))
-            if has_reframe(sh) { btn(mut v, "rf_clr", "", "Clear reframe", Face { tone: .Quiet, wide: true, h: 28.0 }, StudioMsg.Creative(.ReframeClear)) }
         },
         .Track => {
-            label(mut v, "tk_lbl", "Track region (drag box on viewer)")
-            para(mut v, "tk_hint", "Center ${std.f64.round(s.creative.track_x * 100.0).to_i64()}%, ${std.f64.round(s.creative.track_y * 100.0).to_i64()}% · Size ${std.f64.round(s.creative.track_w * 100.0).to_i64()}%×${std.f64.round(s.creative.track_h * 100.0).to_i64()}%", 11.5, ui.FACE_TABULAR_MONO, MUTED, false)
-            v.grid("tk_spots", ui.Box { gap: 4.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
-                for (name, tx, ty) in [("Left", 0.25f64, 0.5f64), ("Center", 0.5f64, 0.5f64), ("Right", 0.75f64, 0.5f64), ("Upper", 0.5f64, 0.3f64), ("Lower", 0.5f64, 0.7f64), ("Top left", 0.25f64, 0.3f64)] {
-                    let on = std.f64.abs(s.creative.track_x - tx) < 0.05 && std.f64.abs(s.creative.track_y - ty) < 0.05
-                    chip(mut v, name, name, on, StudioMsg.Creative(.TrackSpot { x: tx, y: ty }), true)
+            let cx_pct = std.f64.round(s.creative.track_x * 100.0).to_i64()
+            let cy_pct = std.f64.round(s.creative.track_y * 100.0).to_i64()
+            let tw_pct = std.f64.round(s.creative.track_w * 100.0).to_i64()
+            let th_pct = std.f64.round(s.creative.track_h * 100.0).to_i64()
+            v.col("sec_track", ui.Box { gap: 8.0, style: card }) { mut v =>
+                section_title(mut v, "TRACKING REGION · VIEWER ROI")
+                let status_st = v.style(ui.Style {
+                    bg: .Some(rgb(0x10222cu32)), border_w: 1.0, border: .Some(rgb(0x38bdf8u32).with_alpha(0.55)), radius: 5.0, pad: ui.Insets.all(8.0),
+                })
+                v.col("tk_status", ui.Box { gap: 3.0, style: status_st }) { mut v =>
+                    let dot_st = v.style(ui.Style { bg: .Some(rgb(0x38bdf8u32)), radius: 3.0 })
+                    v.row("tk_live", ui.Box { gap: 5.0, align: .Center }) { mut v =>
+                        v.stack("dot", ui.Box { w: pt(6.0), h: pt(6.0), style: dot_st }) { mut v => v.decorative() }
+                        txt(mut v, "lbl", "ROI ACTIVE ON VIEWER", 8.5, ui.FACE_SEMIBOLD, 0x7dd3fcu32)
+                    }
+                    txt(mut v, "tk_lbl", "Drag the tracking box directly on the viewer", 11.5, ui.FACE_MEDIUM, TEXT)
+                    txt(mut v, "tk_hint", "Center $cx_pct%, $cy_pct% · Size $tw_pct%×$th_pct%", 10.5, ui.FACE_TABULAR_MONO, MUTED)
                 }
+                label(mut v, "tk_spots_lbl", "Jump to region")
+                v.grid("tk_spots", ui.Box { gap: 4.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+                    for (name, tx, ty) in [("Left", 0.25f64, 0.5f64), ("Center", 0.5f64, 0.5f64), ("Right", 0.75f64, 0.5f64), ("Upper", 0.5f64, 0.3f64), ("Lower", 0.5f64, 0.7f64), ("Top left", 0.25f64, 0.3f64)] {
+                        let on = std.f64.abs(s.creative.track_x - tx) < 0.05 && std.f64.abs(s.creative.track_y - ty) < 0.05
+                        chip(mut v, name, name, on, StudioMsg.Creative(.TrackSpot { x: tx, y: ty }), true)
+                    }
+                }
+                air(mut v, "tk_a1")
+                let busy = s.jobs.any(|j| j.kind == "track")
+                btn(mut v, "tk_run", "viewfinder", if busy { "Tracking…" } else { "Track motion" }, Face { tone: .Main, wide: true, h: 32.0, off: busy || sh.video_path.is_empty() }, StudioMsg.Creative(.TrackRun))
             }
-            air(mut v, "tk_a1")
-            let busy = s.jobs.any(|j| j.kind == "track")
-            btn(mut v, "tk_run", "viewfinder", if busy { "Tracking…" } else { "Track motion" }, Face { tone: .Main, wide: true, h: 32.0, off: busy || sh.video_path.is_empty() }, StudioMsg.Creative(.TrackRun))
             let tracks = shot_tracks(s.p, sh.id)
             if !tracks.is_empty() {
-                air(mut v, "tk_a2")
-                label(mut v, "tk_list", "Tracked points")
-                for (tid, tname) in tracks {
-                    v.row("tk_$tid", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-                        txt(mut v, "n", clipped_name(tname, 16), 12.0, ui.FACE_MEDIUM, TEXT)
-                        v.space()
-                        chip(mut v, "c_$tid", "Add callout", false, StudioMsg.Creative(.TrackCallout(tid.clone())), true)
+                v.col("sec_tracks", ui.Box { gap: 6.0, style: card }) { mut v =>
+                    section_title(mut v, "TRACKED POINTS")
+                    for (tid, tname) in tracks {
+                        v.row("tk_$tid", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                            txt(mut v, "n", clipped_name(tname, 16), 12.0, ui.FACE_MEDIUM, TEXT)
+                            v.space()
+                            chip(mut v, "c_$tid", "Add callout", false, StudioMsg.Creative(.TrackCallout(tid.clone())), true)
+                        }
                     }
                 }
             }
@@ -1020,36 +1228,40 @@ priv fn frame_tab_view(s: Studio, mut v: ui.View<StudioMsg>, sh: Shot) {
             let mask_type = if sh.motion.get_view("mask") is .Some(mv) { json_text(mv, "type") } else { "" }
             let mask_color = if sh.motion.get_view("mask") is .Some(mv) { std.text.lower(json_text(mv, "color")) } else { "" }
             let mask_inv = if sh.motion.get_view("mask") is .Some(mv) && mv.get_view("invert") is .Some(bv) { bv.as_bool() ?? false } else { false }
-            btn(mut v, "bg_rm", "person.crop.rectangle", if busy { "Removing…" } else { "Remove background" }, Face { tone: .Main, wide: true, h: 32.0, off: busy || sh.video_path.is_empty() }, StudioMsg.Creative(.MaskRemoveBg))
-            btn(mut v, "behind", "textformat", "Put title behind subject", Face { wide: true, h: 30.0 }, StudioMsg.Creative(.MaskBehindTitle))
-            air(mut v, "mk_a1")
-            label(mut v, "mk_quick", "Key & mask")
-            v.grid("mk_grid", ui.Box { gap: 4.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
-                chip(mut v, "cg", "Green screen", mask_type == "chroma" && mask_color.contains("ff00"), StudioMsg.Creative(.MaskQuick("chroma_green")), true)
-                chip(mut v, "cb", "Blue screen", mask_type == "chroma" && mask_color.contains("44ff"), StudioMsg.Creative(.MaskQuick("chroma_blue")), true)
-                chip(mut v, "lu", "Brightness key", mask_type == "luma", StudioMsg.Creative(.MaskQuick("luma")), true)
-                chip(mut v, "ln", "Split edge", mask_type == "linear", StudioMsg.Creative(.MaskQuick("linear")), true)
+            v.col("sec_mask_tools", ui.Box { gap: 7.0, style: card }) { mut v =>
+                section_title(mut v, "SUBJECT & BACKGROUND")
+                btn(mut v, "bg_rm", "person.crop.rectangle", if busy { "Removing…" } else { "Remove background" }, Face { tone: .Main, wide: true, h: 32.0, off: busy || sh.video_path.is_empty() }, StudioMsg.Creative(.MaskRemoveBg))
+                btn(mut v, "behind", "textformat", "Put title behind subject", Face { wide: true, h: 30.0 }, StudioMsg.Creative(.MaskBehindTitle))
             }
-            if has_mask(sh) {
-                air(mut v, "mk_a2")
-                if sh.motion.get_view("mask") is .Some(mv) {
-                    if mask_type == "chroma" {
-                        mask_slider(mut v, "tolerance", "Tolerance", c_ui_f64(mv.to_owned(), "tolerance", 0.28), 0.02, 0.75)
-                        mask_slider(mut v, "softness", "Softness", c_ui_f64(mv.to_owned(), "softness", 0.12), 0.01, 0.5)
-                        mask_slider(mut v, "spill", "Despill", c_ui_f64(mv.to_owned(), "spill", 0.6), 0.0, 1.0)
-                    } else if mask_type == "luma" {
-                        mask_slider(mut v, "low", "Low luma", c_ui_f64(mv.to_owned(), "low", 0.2), 0.0, 1.0)
-                        mask_slider(mut v, "high", "High luma", c_ui_f64(mv.to_owned(), "high", 1.0), 0.0, 1.0)
-                        mask_slider(mut v, "softness", "Softness", c_ui_f64(mv.to_owned(), "softness", 0.1), 0.01, 0.5)
-                    } else if mask_type == "linear" {
-                        mask_slider(mut v, "position", "Split position", c_ui_f64(mv.to_owned(), "position", 0.5), 0.0, 1.0)
-                        mask_slider(mut v, "angle", "Angle", c_ui_f64(mv.to_owned(), "angle", 0.0), -180.0, 180.0)
-                        mask_slider(mut v, "feather", "Feather", c_ui_f64(mv.to_owned(), "feather", 0.15), 0.01, 0.5)
-                    }
+            v.col("sec_mask_key", ui.Box { gap: 8.0, style: card }) { mut v =>
+                section_bar(mut v, "KEY & MASK", if has_mask(sh) { "Reset" } else { "" }, StudioMsg.Creative(.MaskClear))
+                v.grid("mk_grid", ui.Box { gap: 4.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+                    chip(mut v, "cg", "Green screen", mask_type == "chroma" && mask_color.contains("ff00"), StudioMsg.Creative(.MaskQuick("chroma_green")), true)
+                    chip(mut v, "cb", "Blue screen", mask_type == "chroma" && mask_color.contains("44ff"), StudioMsg.Creative(.MaskQuick("chroma_blue")), true)
+                    chip(mut v, "lu", "Brightness key", mask_type == "luma", StudioMsg.Creative(.MaskQuick("luma")), true)
+                    chip(mut v, "ln", "Split edge", mask_type == "linear", StudioMsg.Creative(.MaskQuick("linear")), true)
                 }
-                v.grid("mk_ops", ui.Box { gap: 4.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
-                    chip(mut v, "inv", "Invert", mask_inv, StudioMsg.Creative(.MaskInvert), true)
-                    chip(mut v, "clr", "Clear mask", false, StudioMsg.Creative(.MaskClear), true)
+                if has_mask(sh) {
+                    air(mut v, "mk_a2")
+                    if sh.motion.get_view("mask") is .Some(mv) {
+                        if mask_type == "chroma" {
+                            mask_slider(mut v, "tolerance", "Tolerance", c_ui_f64(mv.to_owned(), "tolerance", 0.28), 0.02, 0.75, inner)
+                            mask_slider(mut v, "softness", "Softness", c_ui_f64(mv.to_owned(), "softness", 0.12), 0.01, 0.5, inner)
+                            mask_slider(mut v, "spill", "Despill", c_ui_f64(mv.to_owned(), "spill", 0.6), 0.0, 1.0, inner)
+                        } else if mask_type == "luma" {
+                            mask_slider(mut v, "low", "Low luma", c_ui_f64(mv.to_owned(), "low", 0.2), 0.0, 1.0, inner)
+                            mask_slider(mut v, "high", "High luma", c_ui_f64(mv.to_owned(), "high", 1.0), 0.0, 1.0, inner)
+                            mask_slider(mut v, "softness", "Softness", c_ui_f64(mv.to_owned(), "softness", 0.1), 0.01, 0.5, inner)
+                        } else if mask_type == "linear" {
+                            mask_slider(mut v, "position", "Split position", c_ui_f64(mv.to_owned(), "position", 0.5), 0.0, 1.0, inner)
+                            mask_slider(mut v, "angle", "Angle", c_ui_f64(mv.to_owned(), "angle", 0.0), -180.0, 180.0, inner)
+                            mask_slider(mut v, "feather", "Feather", c_ui_f64(mv.to_owned(), "feather", 0.15), 0.01, 0.5, inner)
+                        }
+                    }
+                    v.grid("mk_ops", ui.Box { gap: 4.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+                        chip(mut v, "inv", "Invert", mask_inv, StudioMsg.Creative(.MaskInvert), true)
+                        chip(mut v, "clr", "Clear mask", false, StudioMsg.Creative(.MaskClear), true)
+                    }
                 }
             }
         },

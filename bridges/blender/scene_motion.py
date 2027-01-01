@@ -57,12 +57,16 @@ class Trajectory:
         velocity = p.get("velocity", ZERO)
         if index and "scatter" in p:
             velocity = tuple(v + rng.uniform(-r, r) for v, r in zip(velocity, p["scatter"]))
+        if floor is not None and position[2] < floor - 1e-6:
+            if not index:
+                raise ValueError(f"copy {index} starts below the floor. Raise position.z or reduce vertical spread")
+            # Repeated copies pushed under the plane by repeat offset or
+            # jitter rest on it instead of rejecting the whole scene.
+            position = (position[0], position[1], floor)
         self.arcs = [Arc(0, position, velocity, 0, 1)]
         self.slide = p.get("slide", 0.15)
         self.rest = math.inf
         if floor is not None:
-            if position[2] < floor - 1e-6:
-                raise ValueError(f"copy {index} starts below the floor. Raise position.z or reduce vertical spread")
             self._contacts(p.get("restitution", 0.25), p.get("friction", 0.25))
         self.times = [arc.time for arc in self.arcs]
         self.end = min(self.duration, self.rest + self.slide)
