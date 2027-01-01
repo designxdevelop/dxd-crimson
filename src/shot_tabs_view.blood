@@ -22,7 +22,12 @@ pub struct CreativeUi {
     pub reframe_smooth: f64 = 0.6,
     pub track_x: f64 = 0.5,
     pub track_y: f64 = 0.5,
+    pub track_w: f64 = 0.14,
+    pub track_h: f64 = 0.14,
     pub lut_intensity: f64 = 1.0,
+    /// Stashed grade while A/B Bypass Compare is active.
+    pub bypassed_grade: Option<std.json.Value> = .None,
+    pub bypassed_shot_id: str = "",
     pub effect_presets: Vec<EffectPreset> = [],
     pub error: str = "",
 }
@@ -38,11 +43,15 @@ pub enum CreativeAction {
     SpeedSelectPoint(i64),
     SpeedPointTime(i64),
     SpeedPointValue(i64),
+    SpeedPointDrag { t: f64, speed: f64 },
     SpeedAddPoint,
     SpeedRemovePoint,
     SpeedReverse,
     SpeedFit,
     SpeedReset,
+    SpeedRetimeAudio,
+    SpeedPreservePitch,
+    SpeedInterp(str),
     // Look -> Transition (2.4 #3)
     TransitionPreset(str),
     TransitionMs(u64),
@@ -50,6 +59,9 @@ pub enum CreativeAction {
     LoopCut,
     // Look -> Color (2.5 #3)
     GradeStep { key: str, delta: f64 },
+    GradeSet { key: str, value: f64 },
+    CdlSet { wheel: str, ch: u64, value: f64 },
+    ColorBypass,
     LutStarter(str),
     LutIntensity(f64),
     LutClear,
@@ -72,11 +84,14 @@ pub enum CreativeAction {
     MaskRemoveBg,
     MaskBehindTitle,
     MaskQuick(str),
+    MaskParam { key: str, value: f64 },
     MaskInvert,
     MaskClear,
     // Audio & Arrangement shortcuts (2.4 #5 / 2.5 #5)
     AudioPan(i64),
     AudioPanDelta(i64),
+    AudioGainKey(f64),
+    AudioGainClear,
     LoopRepeat,
     LoopDetach,
     AddSection,
@@ -85,6 +100,13 @@ pub enum CreativeAction {
 
 priv fn c_ui_f64(m: std.json.Value, key: str, fallback: f64) -> f64 {
     if m.get_view(key) is .Some(v) { v.as_f64() ?? fallback } else { fallback }
+}
+
+priv fn c_ui_vec3(m: std.json.Value, key: str, fallback: f64) -> Vec<f64> {
+    if m.get_view(key) is .Some(v) && v is .List { items } && items.len() >= 3 {
+        return [items[0].as_f64() ?? fallback, items[1].as_f64() ?? fallback, items[2].as_f64() ?? fallback]
+    }
+    [fallback, fallback, fallback]
 }
 
 priv fn c_ui_grade(m: std.json.Value) -> GradeSpec {
@@ -97,6 +119,9 @@ priv fn c_ui_grade(m: std.json.Value) -> GradeSpec {
     g.tint = c_ui_f64(m, "tint", 0.0)
     g.shadows = c_ui_f64(m, "shadows", 0.0)
     g.highlights = c_ui_f64(m, "highlights", 0.0)
+    g.lift = c_ui_vec3(m, "lift", 0.0)
+    g.gamma = c_ui_vec3(m, "gamma", 1.0)
+    g.gain = c_ui_vec3(m, "gain", 1.0)
     g
 }
 
@@ -202,6 +227,27 @@ priv fn creative_action(mut s: Studio, mut pool: Vec<std.sys.IoChild>, action: C
             touched(mut s)
             return
         },
+        .AudioGainKey(gain) => {
+            let .Some(ix) = s.sound() else { return }
+            if s.locked() { return }
+            let head_ms = frames_to_ms(s.head, s.tl.fps)
+            let c = s.p.audio_clips[ix]
+            let local = if head_ms > c.start_ms { std.num.min(c.duration_ms, head_ms - c.start_ms) } else { 0u64 }
+            s.hist.mark(s.p, s.sel, "")
+            set_audio_gain_key(mut s.p.audio_clips[ix], local, gain)
+            touched(mut s)
+            say(mut s, "Added gain keyframe at ${seconds_text(local)}s.", false)
+            return
+        },
+        .AudioGainClear => {
+            let .Some(ix) = s.sound() else { return }
+            if s.locked() { return }
+            s.hist.mark(s.p, s.sel, "")
+            clear_audio_gain_keys(mut s.p.audio_clips[ix])
+            touched(mut s)
+            say(mut s, "Cleared gain keyframes.", false)
+            return
+        },
         .LoopRepeat => {
             let .Some(ix) = s.sound() else { return }
             if s.locked() { return }
@@ -286,6 +332,19 @@ priv fn creative_action(mut s: Studio, mut pool: Vec<std.sys.IoChild>, action: C
             set_shot_speed_ramp(mut s.p.shots[ix], cur, false, s.p.format.fps)?
             touched(mut s)
         },
+        .SpeedPointDrag { t, speed } => {
+            let cur = motion_speed_spec(s.p.shots[ix].motion)
+            if cur.points.is_empty() { return }
+            let pi = std.num.min(s.creative.speed_point, cur.points.len() - 1)
+            if pi > 0 && pi + 1 < cur.points.len() {
+                cur.points[pi].t = std.f64.clamp(std.f64.round(t * 100.0) / 100.0, 0.05, 0.95)
+            }
+            cur.points[pi].speed = std.f64.clamp(std.f64.round(speed / 5.0) * 5.0, 0.0, 400.0)
+            cur.preset = ""
+            s.hist.mark(s.p, s.sel, "speed_curve")
+            set_shot_speed_ramp(mut s.p.shots[ix], cur, false, s.p.format.fps)?
+            touched(mut s)
+        },
         .SpeedAddPoint => {
             let cur = motion_speed_spec(s.p.shots[ix].motion)
             if cur.points.len() >= 12 { return }
@@ -326,6 +385,33 @@ priv fn creative_action(mut s: Studio, mut pool: Vec<std.sys.IoChild>, action: C
             s.hist.mark(s.p, s.sel, "")
             set_shot_speed_ramp(mut s.p.shots[ix], SpeedRampSpec { points: pts, reverse: false, preset: "" }, false, s.p.format.fps)?
             s.creative.speed_point = 0
+            touched(mut s)
+        },
+        .SpeedRetimeAudio => {
+            let obj = if s.p.shots[ix].motion is .Object { .. } { s.p.shots[ix].motion.clone() } else { std.json.Value.parse("{}") ?? .Null }
+            let next = !shot_retime_audio(s.p.shots[ix].motion)
+            s.hist.mark(s.p, s.sel, "")
+            set_json(mut obj, "retimeAudio", .Bool { value: next })
+            if next && obj.get_view("preservePitch").is_none() {
+                set_json(mut obj, "preservePitch", .Bool { value: true })
+            }
+            s.p.shots[ix].motion = move obj
+            touched(mut s)
+        },
+        .SpeedPreservePitch => {
+            let obj = if s.p.shots[ix].motion is .Object { .. } { s.p.shots[ix].motion.clone() } else { std.json.Value.parse("{}") ?? .Null }
+            let next = !shot_preserve_pitch(s.p.shots[ix].motion)
+            s.hist.mark(s.p, s.sel, "")
+            set_json(mut obj, "preservePitch", .Bool { value: next })
+            s.p.shots[ix].motion = move obj
+            touched(mut s)
+        },
+        .SpeedInterp(mode) => {
+            let obj = if s.p.shots[ix].motion is .Object { .. } { s.p.shots[ix].motion.clone() } else { std.json.Value.parse("{}") ?? .Null }
+            s.hist.mark(s.p, s.sel, "")
+            if mode == "nearest" || mode.is_empty() { remove_json_key(mut obj, "interp") }
+            else { set_json(mut obj, "interp", .Str { value: mode.clone() }) }
+            s.p.shots[ix].motion = if obj.len() == 0 { .Null } else { move obj }
             touched(mut s)
         },
         .TransitionPreset(preset_id) => {
@@ -395,6 +481,55 @@ priv fn creative_action(mut s: Studio, mut pool: Vec<std.sys.IoChild>, action: C
             apply_grade_spec(mut s.p.shots[ix], g)
             touched(mut s)
         },
+        .GradeSet { key, value } => {
+            let g = c_ui_grade(s.p.shots[ix].motion)
+            match key {
+                "exposure" => { g.exposure = std.f64.clamp(std.f64.round(value * 100.0) / 100.0, -3.0, 3.0) },
+                "contrast" => { g.contrast = std.f64.clamp(std.f64.round(value), 50.0, 200.0) },
+                "saturation" => { g.saturation = std.f64.clamp(std.f64.round(value), 0.0, 200.0) },
+                "temperature" => { g.temperature = std.f64.clamp(std.f64.round(value), -100.0, 100.0) },
+                "tint" => { g.tint = std.f64.clamp(std.f64.round(value), -100.0, 100.0) },
+                "shadows" => { g.shadows = std.f64.clamp(std.f64.round(value), -100.0, 100.0) },
+                "highlights" => { g.highlights = std.f64.clamp(std.f64.round(value), -100.0, 100.0) },
+                _ => return,
+            }
+            s.creative.bypassed_grade = .None
+            s.hist.mark(s.p, s.sel, "grade_$key")
+            apply_grade_spec(mut s.p.shots[ix], g)
+            touched(mut s)
+        },
+        .CdlSet { wheel, ch, value } => {
+            let g = c_ui_grade(s.p.shots[ix].motion)
+            let v = std.f64.round(value * 100.0) / 100.0
+            if wheel == "lift" {
+                let c = std.f64.clamp(v, -0.35, 0.35)
+                if ch == 3 { g.lift = [c, c, c] } else if ch < 3 { g.lift[ch] = c }
+            } else if wheel == "gamma" {
+                let c = std.f64.clamp(v, 0.4, 2.2)
+                if ch == 3 { g.gamma = [c, c, c] } else if ch < 3 { g.gamma[ch] = c }
+            } else if wheel == "gain" {
+                let c = std.f64.clamp(v, 0.2, 2.4)
+                if ch == 3 { g.gain = [c, c, c] } else if ch < 3 { g.gain[ch] = c }
+            }
+            s.creative.bypassed_grade = .None
+            s.hist.mark(s.p, s.sel, "cdl_${wheel}_$ch")
+            apply_grade_spec(mut s.p.shots[ix], g)
+            touched(mut s)
+        },
+        .ColorBypass => {
+            if s.creative.bypassed_shot_id == sid && std.mem.take(mut s.creative.bypassed_grade) is .Some(stashed) {
+                s.p.shots[ix].motion = move stashed
+                s.creative.bypassed_shot_id = ""
+                touched(mut s)
+                say(mut s, "Grade enabled.", false)
+            } else {
+                s.creative.bypassed_grade = .Some(s.p.shots[ix].motion.clone())
+                s.creative.bypassed_shot_id = sid.clone()
+                reset_shot_grade(mut s.p.shots[ix])
+                touched(mut s)
+                say(mut s, "Showing ungraded original (A/B compare).", false)
+            }
+        },
         .LutStarter(name) => {
             let path = ensure_starter_lut(s.root, s.p.id, name)?
             s.hist.mark(s.p, s.sel, "")
@@ -457,7 +592,10 @@ priv fn creative_action(mut s: Studio, mut pool: Vec<std.sys.IoChild>, action: C
         },
         .TrackRun => {
             if s.jobs.any(|j| j.kind == "track") { return }
-            let cfg = "{\"x\":${s.creative.track_x},\"y\":${s.creative.track_y},\"w\":0.14,\"h\":0.14,\"at_ms\":0,\"name\":\"Track\"}"
+            let shot_start = if ix < s.tl.shots.len() { s.tl.shots[ix].start_ms } else { 0u64 }
+            let head_ms = frames_to_ms(s.head, s.tl.fps)
+            let local_ms = if head_ms > shot_start { std.num.min(s.p.shots[ix].duration_ms, head_ms - shot_start) } else { 0u64 }
+            let cfg = "{\"x\":${s.creative.track_x},\"y\":${s.creative.track_y},\"w\":${s.creative.track_w},\"h\":${s.creative.track_h},\"at_ms\":${local_ms},\"name\":\"Track\"}"
             let spec = JobSpec {
                 kind: "track",
                 root: s.root.clone(),
@@ -506,6 +644,16 @@ priv fn creative_action(mut s: Studio, mut pool: Vec<std.sys.IoChild>, action: C
             s.hist.mark(s.p, s.sel, "")
             set_shot_mask(mut s.p.shots[ix], mask)
             touched(mut s)
+        },
+        .MaskParam { key, value } => {
+            if s.p.shots[ix].motion.get_view("mask") is .Some(mv) {
+                let copy = mv.to_owned()
+                let rounded = std.f64.round(value * 1000.0) / 1000.0
+                set_json_f64(mut copy, key.clone(), rounded)
+                s.hist.mark(s.p, s.sel, "mask_$key")
+                set_shot_mask(mut s.p.shots[ix], copy)
+                touched(mut s)
+            }
         },
         .MaskInvert => {
             if s.p.shots[ix].motion.get_view("mask") is .Some(ms) && ms.is_object() {
@@ -571,7 +719,48 @@ priv fn timing_tab_view(s: Studio, mut v: ui.View<StudioMsg>, sh: Shot) {
         }
     }
     air(mut v, "t_a1")
+    // Interactive Speed Ramp curve graph (0%..400%, dashed 100% baseline, draggable selected point)
+    let gw = SIDE_W - 36.0
+    let gh = 78.0f32
     let pi = if spec.points.is_empty() { 0 } else { std.num.min(s.creative.speed_point, spec.points.len() - 1) }
+    let graph_bg = v.style(ui.Style { bg: .Some(rgb(WELL)), radius: 5.0, border_w: 1.0, border: .Some(rgb(LINE)), clip_children: true })
+    v.col("spd_graph", ui.Box { w: pt(gw), h: pt(gh), style: graph_bg }) { mut v =>
+        // 100% baseline reference line (y = gh * 0.75 since scale is 0..400%)
+        let base_y = gh * 0.75
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: base_y, w: gw, h: 1.0 }, fill: rgb(FAINT).with_alpha(0.45) })
+        let _ = v.paint_text("100%", ui.PaintText { at: ui.Rect { x: 4.0, y: base_y - 12.0, w: 36.0, h: 11.0 }, color: rgb(FAINT), font: ui.Font.sized(9.0, ui.FACE_TABULAR_MONO) })
+        if spec.points.len() >= 2 {
+            for k in 1..spec.points.len() {
+                let a = spec.points[k - 1]
+                let b = spec.points[k]
+                let x0 = a.t.to_f32() * (gw - 12.0) + 6.0
+                let y0 = gh - 6.0 - std.f32.clamp(a.speed.to_f32() / 400.0, 0.0, 1.0) * (gh - 12.0)
+                let x1 = b.t.to_f32() * (gw - 12.0) + 6.0
+                let y1 = gh - 6.0 - std.f32.clamp(b.speed.to_f32() / 400.0, 0.0, 1.0) * (gh - 12.0)
+                let segs = std.num.max(2u64, ((x1 - x0).abs() / 3.0).to_u64())
+                for si in 0..segs {
+                    let u = si.to_f32() / segs.to_f32()
+                    let px = x0 + (x1 - x0) * u
+                    let py = y0 + (y1 - y0) * u
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: px, y: py, w: 3.5, h: 2.0 }, fill: rgb(CRIMSON) })
+                }
+            }
+            for k in 0..spec.points.len() {
+                let pt_k = spec.points[k]
+                let px = pt_k.t.to_f32() * (gw - 12.0) + 6.0
+                let py = gh - 6.0 - std.f32.clamp(pt_k.speed.to_f32() / 400.0, 0.0, 1.0) * (gh - 12.0)
+                let sel_pt = k == pi
+                let r = if sel_pt { 5.0f32 } else { 3.5f32 }
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: px - r, y: py - r, w: r * 2.0, h: r * 2.0 }, fill: rgb(if sel_pt { TEXT } else { CRIMSON }), radius: r, border_w: 1.5, border_color: rgb(ROOT) })
+            }
+        }
+        v.on_drag(|ev: ui.DragEvent| -> Option<StudioMsg> {
+            if ev.kind is .Cancel | .End { return .None }
+            let nt = std.f64.clamp(((ev.x - 6.0) / std.f32.max(1.0, gw - 12.0)).to_f64(), 0.05, 0.95)
+            let nsp = std.f64.clamp((1.0 - (ev.y - 6.0) / std.f32.max(1.0, gh - 12.0)).to_f64() * 400.0, 0.0, 400.0)
+            .Some(StudioMsg.Creative(.SpeedPointDrag { t: nt, speed: nsp }))
+        })
+    }
     if !spec.points.is_empty() {
         let pt_cur = spec.points[pi]
         label(mut v, "pt_lbl", "Point ${pi + 1} of ${spec.points.len()} · ${std.f64.round(pt_cur.t * 100.0).to_i64()}% in · ${std.f64.round(pt_cur.speed).to_i64()}%")
@@ -595,7 +784,20 @@ priv fn timing_tab_view(s: Studio, mut v: ui.View<StudioMsg>, sh: Shot) {
         chip(mut v, "rst", "Reset", false, StudioMsg.Creative(.SpeedReset), true)
     }
     if retimed(sh.motion) {
-        para(mut v, "spd_note", "Changing speed mutes this clip's camera sound.", 12.0, ui.FACE_REGULAR, FAINT, false)
+        let cur_interp = shot_interp_mode(sh.motion)
+        label(mut v, "interp_lbl", "Slow-mo frames")
+        v.grid("spd_interp", ui.Box { gap: 4.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+            chip(mut v, "in_near", "Nearest", cur_interp == "nearest", StudioMsg.Creative(.SpeedInterp("nearest")), true)
+            chip(mut v, "in_blend", "Blend", cur_interp == "blend", StudioMsg.Creative(.SpeedInterp("blend")), true)
+            chip(mut v, "in_flow", "Optical flow", cur_interp == "optical_flow", StudioMsg.Creative(.SpeedInterp("optical_flow")), true)
+        }
+        let keep_a = shot_retime_audio(sh.motion)
+        let keep_p = shot_preserve_pitch(sh.motion)
+        v.grid("spd_aud", ui.Box { gap: 4.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+            chip(mut v, "retime_a", "Keep audio", keep_a, StudioMsg.Creative(.SpeedRetimeAudio), true)
+            chip(mut v, "pitch_p", "Preserve pitch", keep_a && keep_p, StudioMsg.Creative(.SpeedPreservePitch), true)
+        }
+        para(mut v, "spd_note", if keep_a { if keep_p { "Time-stretching camera audio with pitch preservation (WSOLA)." } else { "Retiming camera audio with natural varispeed pitch shift." } } else { "Camera audio is muted while retimed. Enable Keep audio to time-stretch it." }, 12.0, ui.FACE_REGULAR, FAINT, false)
     }
 }
 
@@ -608,13 +810,41 @@ priv fn fmt_grade_val(key: str, val: f64) -> str {
     else { "${if r > 0.0 { "+" } else { "" }}$num" }
 }
 
-priv fn grade_row(mut v: ui.View<StudioMsg>, key: str, name: str, val: f64, delta: f64) {
-    v.row("gr_$key", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-        txt(mut v, "n", name, 12.0, ui.FACE_MEDIUM, MUTED)
-        v.space()
-        txt(mut v, "v", fmt_grade_val(key, val), 12.0, ui.FACE_TABULAR_MONO, TEXT)
-        chip(mut v, "m", "−", false, StudioMsg.Creative(.GradeStep { key: key.clone(), delta: -delta }), true)
-        chip(mut v, "p", "+", false, StudioMsg.Creative(.GradeStep { key: key.clone(), delta }), true)
+priv fn grade_slider(mut v: ui.View<StudioMsg>, key: str, name: str, val: f64, lo: f64, hi: f64) {
+    let norm = std.f32.clamp(((val - lo) / std.f64.max(0.001, hi - lo)).to_f32(), 0.0, 1.0)
+    let k = key.clone()
+    v.col("gr_$key", ui.Box { gap: 2.0 }) { mut v =>
+        v.row("h", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            txt(mut v, "n", name, 11.5, ui.FACE_MEDIUM, MUTED)
+            v.space()
+            txt(mut v, "v", fmt_grade_val(key, val), 11.5, ui.FACE_TABULAR_MONO, TEXT)
+        }
+        slide(mut v, "sl_$key", name, norm, SIDE_W - 36.0) { x => StudioMsg.Creative(.GradeSet { key: k.clone(), value: lo + x.to_f64() * (hi - lo) }) }
+    }
+}
+
+priv fn cdl_slider(mut v: ui.View<StudioMsg>, wheel: str, name: str, ch: u64, val: f64, lo: f64, hi: f64) {
+    let norm = std.f32.clamp(((val - lo) / std.f64.max(0.001, hi - lo)).to_f32(), 0.0, 1.0)
+    let w = wheel.clone()
+    let r = std.f64.round(val * 100.0) / 100.0
+    v.row("cdl_${wheel}_$ch", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        txt(mut v, "n", name, 11.0, ui.FACE_MEDIUM, MUTED)
+        slide(mut v, "s", name, norm, SIDE_W - 128.0) { x => StudioMsg.Creative(.CdlSet { wheel: w.clone(), ch, value: lo + x.to_f64() * (hi - lo) }) }
+        txt(mut v, "v", "$r", 11.0, ui.FACE_TABULAR_MONO, TEXT)
+    }
+}
+
+priv fn mask_slider(mut v: ui.View<StudioMsg>, key: str, name: str, val: f64, lo: f64, hi: f64) {
+    let norm = std.f32.clamp(((val - lo) / std.f64.max(0.001, hi - lo)).to_f32(), 0.0, 1.0)
+    let k = key.clone()
+    let pct = std.f64.round(val * 100.0).to_i64()
+    v.col("mk_$key", ui.Box { gap: 2.0 }) { mut v =>
+        v.row("h", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            txt(mut v, "n", name, 11.5, ui.FACE_MEDIUM, MUTED)
+            v.space()
+            txt(mut v, "v", if key == "angle" { "${std.f64.round(val).to_i64()}°" } else { "$pct%" }, 11.5, ui.FACE_TABULAR_MONO, TEXT)
+        }
+        slide(mut v, "s", name, norm, SIDE_W - 36.0) { x => StudioMsg.Creative(.MaskParam { key: k.clone(), value: lo + x.to_f64() * (hi - lo) }) }
     }
 }
 
@@ -674,24 +904,35 @@ priv fn look_tab_view(s: Studio, mut v: ui.View<StudioMsg>, sh: Shot) {
         },
         .Color => {
             let g = c_ui_grade(sh.motion)
-            grade_row(mut v, "exposure", "Exposure", g.exposure, 0.1)
-            grade_row(mut v, "contrast", "Contrast", g.contrast, 5.0)
-            grade_row(mut v, "saturation", "Saturation", g.saturation, 5.0)
-            grade_row(mut v, "temperature", "Warmth", g.temperature, 5.0)
-            grade_row(mut v, "tint", "Tint", g.tint, 5.0)
-            grade_row(mut v, "shadows", "Shadows", g.shadows, 5.0)
-            grade_row(mut v, "highlights", "Highlights", g.highlights, 5.0)
+            let bypassed = s.creative.bypassed_shot_id == sh.id && s.creative.bypassed_grade.is_some()
+            v.row("col_bar", ui.Box { gap: 5.0, align: .Center }) { mut v =>
+                chip(mut v, "ab_cmp", if bypassed { "Show Graded" } else { "A/B Bypass" }, bypassed, StudioMsg.Creative(.ColorBypass), true)
+                chip(mut v, "sc_btn", if s.scopes.open { "Scopes On" } else { "Scopes" }, s.scopes.open, StudioMsg.Scope(.Toggle), true)
+                v.space()
+                chip(mut v, "lut_imp", "Import .cube…", false, StudioMsg.PickLut, true)
+            }
+            grade_slider(mut v, "exposure", "Exposure", g.exposure, -3.0, 3.0)
+            grade_slider(mut v, "contrast", "Contrast", g.contrast, 50.0, 200.0)
+            grade_slider(mut v, "saturation", "Saturation", g.saturation, 0.0, 200.0)
+            grade_slider(mut v, "temperature", "Warmth", g.temperature, -100.0, 100.0)
+            grade_slider(mut v, "tint", "Tint", g.tint, -100.0, 100.0)
+            grade_slider(mut v, "shadows", "Shadows", g.shadows, -100.0, 100.0)
+            grade_slider(mut v, "highlights", "Highlights", g.highlights, -100.0, 100.0)
+            air(mut v, "c_cdl")
+            label(mut v, "cdl_lbl", "Color wheels (Lift · Gamma · Gain)")
+            cdl_slider(mut v, "lift", "Lift  ", 3u64, (g.lift[0] + g.lift[1] + g.lift[2]) / 3.0, -0.35, 0.35)
+            cdl_slider(mut v, "gamma", "Gamma", 3u64, (g.gamma[0] + g.gamma[1] + g.gamma[2]) / 3.0, 0.4, 2.2)
+            cdl_slider(mut v, "gain", "Gain  ", 3u64, (g.gain[0] + g.gain[1] + g.gain[2]) / 3.0, 0.2, 2.4)
             air(mut v, "c_a1")
-            label(mut v, "lut_lbl", "Color look")
+            label(mut v, "lut_lbl", "Color look (.cube LUT)")
             v.grid("luts", ui.Box { gap: 4.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
                 for (id, name) in STARTER_LUTS {
                     chip(mut v, id, name, json_text(sh.motion, "lutPath").contains(id), StudioMsg.Creative(.LutStarter(id.clone())), true)
                 }
             }
-            v.row("lut_int", ui.Box { gap: 4.0, align: .Center }) { mut v =>
-                chip(mut v, "i50", "50%", std.f64.abs(s.creative.lut_intensity - 0.5) < 0.05, StudioMsg.Creative(.LutIntensity(0.5)), true)
-                chip(mut v, "i75", "75%", std.f64.abs(s.creative.lut_intensity - 0.75) < 0.05, StudioMsg.Creative(.LutIntensity(0.75)), true)
-                chip(mut v, "i100", "100%", std.f64.abs(s.creative.lut_intensity - 1.0) < 0.05, StudioMsg.Creative(.LutIntensity(1.0)), true)
+            v.row("lut_int", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                txt(mut v, "li_n", "Mix ${std.f64.round(s.creative.lut_intensity * 100.0).to_i64()}%", 11.5, ui.FACE_TABULAR_MONO, MUTED)
+                slide(mut v, "li_s", "LUT mix", s.creative.lut_intensity.to_f32(), SIDE_W - 148.0) { x => StudioMsg.Creative(.LutIntensity(x.to_f64())) }
                 chip(mut v, "lc", "Clear", false, StudioMsg.Creative(.LutClear), true)
             }
             let others: Vec<Shot> = s.p.shots.filter(|other| other.id != sh.id && !other.video_path.is_empty())
@@ -750,7 +991,8 @@ priv fn frame_tab_view(s: Studio, mut v: ui.View<StudioMsg>, sh: Shot) {
             if has_reframe(sh) { btn(mut v, "rf_clr", "", "Clear reframe", Face { tone: .Quiet, wide: true, h: 28.0 }, StudioMsg.Creative(.ReframeClear)) }
         },
         .Track => {
-            label(mut v, "tk_lbl", "Start on")
+            label(mut v, "tk_lbl", "Track region (drag box on viewer)")
+            para(mut v, "tk_hint", "Center ${std.f64.round(s.creative.track_x * 100.0).to_i64()}%, ${std.f64.round(s.creative.track_y * 100.0).to_i64()}% · Size ${std.f64.round(s.creative.track_w * 100.0).to_i64()}%×${std.f64.round(s.creative.track_h * 100.0).to_i64()}%", 11.5, ui.FACE_TABULAR_MONO, MUTED, false)
             v.grid("tk_spots", ui.Box { gap: 4.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
                 for (name, tx, ty) in [("Left", 0.25f64, 0.5f64), ("Center", 0.5f64, 0.5f64), ("Right", 0.75f64, 0.5f64), ("Upper", 0.5f64, 0.3f64), ("Lower", 0.5f64, 0.7f64), ("Top left", 0.25f64, 0.3f64)] {
                     let on = std.f64.abs(s.creative.track_x - tx) < 0.05 && std.f64.abs(s.creative.track_y - ty) < 0.05
@@ -790,6 +1032,21 @@ priv fn frame_tab_view(s: Studio, mut v: ui.View<StudioMsg>, sh: Shot) {
             }
             if has_mask(sh) {
                 air(mut v, "mk_a2")
+                if sh.motion.get_view("mask") is .Some(mv) {
+                    if mask_type == "chroma" {
+                        mask_slider(mut v, "tolerance", "Tolerance", c_ui_f64(mv.to_owned(), "tolerance", 0.28), 0.02, 0.75)
+                        mask_slider(mut v, "softness", "Softness", c_ui_f64(mv.to_owned(), "softness", 0.12), 0.01, 0.5)
+                        mask_slider(mut v, "spill", "Despill", c_ui_f64(mv.to_owned(), "spill", 0.6), 0.0, 1.0)
+                    } else if mask_type == "luma" {
+                        mask_slider(mut v, "low", "Low luma", c_ui_f64(mv.to_owned(), "low", 0.2), 0.0, 1.0)
+                        mask_slider(mut v, "high", "High luma", c_ui_f64(mv.to_owned(), "high", 1.0), 0.0, 1.0)
+                        mask_slider(mut v, "softness", "Softness", c_ui_f64(mv.to_owned(), "softness", 0.1), 0.01, 0.5)
+                    } else if mask_type == "linear" {
+                        mask_slider(mut v, "position", "Split position", c_ui_f64(mv.to_owned(), "position", 0.5), 0.0, 1.0)
+                        mask_slider(mut v, "angle", "Angle", c_ui_f64(mv.to_owned(), "angle", 0.0), -180.0, 180.0)
+                        mask_slider(mut v, "feather", "Feather", c_ui_f64(mv.to_owned(), "feather", 0.15), 0.01, 0.5)
+                    }
+                }
                 v.grid("mk_ops", ui.Box { gap: 4.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
                     chip(mut v, "inv", "Invert", mask_inv, StudioMsg.Creative(.MaskInvert), true)
                     chip(mut v, "clr", "Clear mask", false, StudioMsg.Creative(.MaskClear), true)

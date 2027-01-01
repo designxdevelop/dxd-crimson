@@ -11,7 +11,7 @@ def main():
     flags = ["-std=c23", "-O2", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Werror"]
     if sys.platform == "darwin":
         command = ["xcrun", "clang", *flags, "-fobjc-arc", "-mmacosx-version-min=15.0", "-Wl,-dead_strip"]
-        for framework in ("Foundation", "AppKit", "CoreVideo", "CoreMedia", "AVFoundation", "ImageIO", "CoreGraphics"):
+        for framework in ("Foundation", "AppKit", "CoreVideo", "CoreMedia", "AVFoundation", "ImageIO", "CoreGraphics", "MediaToolbox"):
             command.extend(("-framework", framework))
         command.append("tests/test_audition.m")
     else:

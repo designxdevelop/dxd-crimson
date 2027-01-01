@@ -53,3 +53,17 @@ void crimson_blood_transition_rows(float *dst, size_t dst_len,
     (void)w; (void)h; (void)from_y; (void)to_y; (void)kind; (void)dir; (void)u; (void)feather;
     (void)color_rgba; (void)color_len; blood_stub_unreached();
 }
+void crimson_blood_blend_frames(float *dst, size_t dst_len,
+                                const float *a, size_t a_len,
+                                const float *b, size_t b_len,
+                                uint64_t pixel_count, float alpha) {
+    (void)dst; (void)dst_len; (void)a; (void)a_len; (void)b; (void)b_len;
+    (void)pixel_count; (void)alpha; blood_stub_unreached();
+}
+void crimson_blood_optical_flow_blend(float *dst, size_t dst_len,
+                                      const float *a, size_t a_len,
+                                      const float *b, size_t b_len,
+                                      int32_t w, int32_t h, float alpha) {
+    (void)dst; (void)dst_len; (void)a; (void)a_len; (void)b; (void)b_len;
+    (void)w; (void)h; (void)alpha; blood_stub_unreached();
+}

@@ -718,7 +718,9 @@ priv fn viewer(s: Studio, mut v: ui.View<StudioMsg>) {
     v.col("viewer", ui.Box { h: .Fill }) { mut v =>
         if s.tour.active { tour_bar(s, mut v) }
         v.col("stage", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
-            if s.p.shots.is_empty() {
+            if s.source_mon.active {
+                source_monitor_view(s, mut v, w, h)
+            } else if s.p.shots.is_empty() {
                 welcome(s, mut v)
             } else {
                 let st = v.style(ui.Style { bg: .Some(rgb(0u32)), clip_children: true })
@@ -736,15 +738,26 @@ priv fn viewer(s: Studio, mut v: ui.View<StudioMsg>) {
                     } else {
                         if ui.ExternalSlot.new(SLOT_VIEWER) is .Some(slot) { v.image("video", ui.Size { w, h }, ui.ImageId.external(slot)) }
                         if s.showing() is .Some(ix) && s.p.shots[ix].video_path.is_empty() { slate(s, mut v, s.p.shots[ix], w, h) }
+                        else { viewer_overlay_paint(s, mut v, w, h) }
                     }
                 }
+                let vw = w
+                let vh = h
+                let vdrag = s.viewer.drag_active
                 v.on_input(|move e: ui.InputEvent| -> ui.Reply<StudioMsg> {
                     match e.kind {
                         .Wheel { dx, dy, .. } => .Send(StudioMsg.Scrub(if dx.abs() > dy.abs() { dx } else { dy })),
-                        .Down { .. } => .Send(StudioMsg.Adrift),
+                        .Down { button, .. } => if button is .Left { .Send(StudioMsg.Viewer(.Down { x: e.x, y: e.y, w: vw, h: vh, shift: e.mods.shift })) } else { .Send(StudioMsg.Adrift) },
+                        .Move => if vdrag { .Send(StudioMsg.Viewer(.Move { x: e.x, y: e.y, w: vw, h: vh })) } else { .Pass },
+                        .Up { .. } | .Cancel => if vdrag { .Send(StudioMsg.Viewer(.Up)) } else { .Pass },
                         _ => .Pass,
                     }
                 })
+                if s.scopes.open {
+                    v.col("scopes_dock", ui.Box { h: .Hug, align: .End, pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
+                        scopes_card_view(s, mut v)
+                    }
+                }
             }
         }
         if !s.small() && s.has_tracks() { transport(s, mut v) }
@@ -985,9 +998,14 @@ priv fn welcome(s: Studio, mut v: ui.View<StudioMsg>) {
 }
 
 priv fn times(s: Studio, mut v: ui.View<StudioMsg>, w: ui.Sizing) {
+    let f = s.p.format
+    let (num, den) = effective_rate(f)
+    let use_smpte = f.drop_frame || f.tc_start_frame > 0
+    let now_txt = if use_smpte { format_timecode_ext(s.head, num, den, f.drop_frame, f.tc_start_frame) } else { clock_text(s.head, s.tl.fps) }
+    let all_txt = if use_smpte { format_timecode_ext(s.tl.total_frames, num, den, f.drop_frame, f.tc_start_frame) } else { clock_text(s.tl.total_frames, s.tl.fps) }
     v.row("time", ui.Box { w, gap: 7.0, align: .Center }) { mut v =>
-        txt(mut v, "now", clock_text(s.head, s.tl.fps), 14.0, ui.FACE_TABULAR_MONO, TEXT)
-        txt(mut v, "all", clock_text(s.tl.total_frames, s.tl.fps), 14.0, ui.FACE_TABULAR_MONO, FAINT)
+        txt(mut v, "now", now_txt, 14.0, ui.FACE_TABULAR_MONO, TEXT)
+        txt(mut v, "all", all_txt, 14.0, ui.FACE_TABULAR_MONO, FAINT)
     }
 }
 
@@ -1000,17 +1018,71 @@ priv fn play_buttons(s: Studio, mut v: ui.View<StudioMsg>) {
     }
 }
 
+/// Live stereo L/R audio peak & RMS meter painted in transport bar and Mixer.
+pub fn audio_meter_view(s: Studio, mut v: ui.View<StudioMsg>, compact: bool) {
+    let mw: f32 = if compact { 78.0 } else { 152.0 }
+    let mh: f32 = if compact { 14.0 } else { 18.0 }
+    let lv = s.audio_levels
+    let db_l = level_to_db(std.f32.max(lv.peak_l, s.peak_hold_l))
+    let db_r = level_to_db(std.f32.max(lv.peak_r, s.peak_hold_r))
+    let max_db = std.f32.max(db_l, db_r)
+    v.row("meter", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        v.col("bars", ui.Box { w: pt(mw), h: pt(mh) }) { mut v =>
+            v.decorative()
+            let bar_h = if compact { 5.0f32 } else { 6.0f32 }
+            for (ch, pk, rms, hold) in [(0u64, lv.peak_l, lv.rms_l, s.peak_hold_l), (1u64, lv.peak_r, lv.rms_r, s.peak_hold_r)] {
+                let y = ch.to_f32() * (bar_h + 2.0) + 1.0
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y, w: mw, h: bar_h }, fill: rgb(WELL), radius: 2.0 })
+                let norm_rms = std.f32.clamp((level_to_db(rms) + 60.0) / 60.0, 0.0, 1.0)
+                let norm_pk = std.f32.clamp((level_to_db(pk) + 60.0) / 60.0, 0.0, 1.0)
+                let norm_hold = std.f32.clamp((level_to_db(hold) + 60.0) / 60.0, 0.0, 1.0)
+                let fill_w = mw * norm_pk
+                if fill_w > 0.5 {
+                    let g_w = std.f32.min(fill_w, mw * 0.72)
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y, w: g_w, h: bar_h }, fill: rgb(0x3cb371u32), radius: 1.5 })
+                    if fill_w > mw * 0.72 {
+                        let y_w = std.f32.min(fill_w - mw * 0.72, mw * 0.18)
+                        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: mw * 0.72, y, w: y_w, h: bar_h }, fill: rgb(0xe5a93bu32) })
+                    }
+                    if fill_w > mw * 0.90 {
+                        let r_w = fill_w - mw * 0.90
+                        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: mw * 0.90, y, w: r_w, h: bar_h }, fill: rgb(CRIMSON) })
+                    }
+                }
+                if norm_rms > 0.02 {
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: y + bar_h * 0.3, w: mw * norm_rms, h: bar_h * 0.4 }, fill: rgb(TEXT).with_alpha(0.35) })
+                }
+                if norm_hold > 0.02 {
+                    let hx = std.f32.clamp(mw * norm_hold - 1.5, 0.0, mw - 2.0)
+                    let hc = if norm_hold > 0.90 { CRIMSON } else if norm_hold > 0.72 { 0xe5a93bu32 } else { TEXT }
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: hx, y, w: 2.0, h: bar_h }, fill: rgb(hc) })
+                }
+            }
+        }
+        if !compact {
+            let db_txt = if max_db <= -59.5 { "−∞ dB" } else { "${std.f32.round(max_db).to_i64()} dB" }
+            txt(mut v, "db", db_txt, 11.0, ui.FACE_TABULAR_MONO, if max_db > -3.0 { CRIMSON } else { MUTED })
+        }
+    }
+}
+
 priv fn transport(s: Studio, mut v: ui.View<StudioMsg>) {
     let st = v.style(ui.Style { pad: ui.Insets.xy(if s.small() { 10.0 } else { 20.0 }, 0.0) })
     v.row("transport", ui.Box { h: pt(TRANSPORT_H), align: .Center, style: st }) { mut v =>
         if s.has_tracks() {
             times(s, mut v, if s.w < 570.0 { .Hug } else { .Fill })
+            if s.w >= 1060.0 { viewer_controls_bar(s, mut v); v.spacer("vtg", pt(8.0), pt(1.0)) }
             play_buttons(s, mut v)
         }
         v.row("shape", ui.Box { justify: .End, align: .Center }) { mut v =>
+            if s.w >= 920.0 && s.has_tracks() {
+                audio_meter_view(s, mut v, s.w < 1180.0)
+                v.spacer("mg", pt(10.0), pt(1.0))
+            }
             if s.speed != 0 && s.speed != 100 { txt(mut v, "speed", "${s.speed / 100}×", 13.0, ui.FACE_MEDIUM, CRIMSON); v.spacer("sg", pt(12.0), pt(1.0)) }
             let f = s.p.format
-            let size = if s.w > 1180.0 { "${f.width} × ${f.height}  ·  ${f.fps} fps" } else { f.aspect.clone() }
+            let rate_lbl = format_rate_label(f)
+            let size = if s.w > 1180.0 { "${f.width} × ${f.height}  ·  ${rate_lbl} fps" } else { f.aspect.clone() }
             if s.w < 700.0 { icon_btn(mut v, "format", "Canvas", "aspectratio", 30.0, 13.0, false, StudioMsg.Tool("canvas")) }
             else { btn(mut v, "format", "aspectratio", size, Face { tone: .Quiet, h: 30.0 }, StudioMsg.Tool("canvas")) }
             if s.small() {
@@ -1793,6 +1865,14 @@ priv fn sound_panel(s: Studio, mut v: ui.View<StudioMsg>, c: AudioClip) {
             chip(mut v, "pr50", "R50", cur_pan == 50, StudioMsg.Creative(.AudioPan(50)), true)
             chip(mut v, "pp", "+10", false, StudioMsg.Creative(.AudioPanDelta(10)), true)
         }
+        v.row("gk_row", ui.Box { h: pt(30.0), gap: 4.0, align: .Center }) { mut v =>
+            label(mut v, "gkl", if c.gain_keys.is_empty() { "Gain keys" } else { "Gain keys · ${c.gain_keys.len()}" })
+            v.space()
+            chip(mut v, "gkm", "−6 dB", false, StudioMsg.Creative(.AudioGainKey(0.5)), true)
+            chip(mut v, "gk0", "0 dB", false, StudioMsg.Creative(.AudioGainKey(1.0)), true)
+            chip(mut v, "gkp", "+6 dB", false, StudioMsg.Creative(.AudioGainKey(2.0)), true)
+            if !c.gain_keys.is_empty() { chip(mut v, "gkc", "Clear", false, StudioMsg.Creative(.AudioGainClear), true) }
+        }
         if c.track == "music" || !c.loop_group.is_empty() {
             let lcount = if c.loop_group.is_empty() { 0u64 } else { linked_loop_count(s.p, c.loop_group) }
             if lcount > 1 { label(mut v, "lnk_lbl", "Linked loop · $lcount copies") }
@@ -1905,8 +1985,9 @@ priv fn style_panel(s: Studio, mut v: ui.View<StudioMsg>) {
         shape_tiles(mut v, "shape", s.p.format.aspect, .Shape)
         air(mut v, "a3")
         label(mut v, "l4", "Frames per second")
-        v.row("fps", ui.Box { gap: 6.0 }) { mut v =>
-            for n in ["24", "25", "30", "60"] { chip(mut v, n, n, "${s.p.format.fps}" == n, StudioMsg.Set { field: .Fps, text: n.clone() }) }
+        let cur_rate = format_rate_label(s.p.format)
+        v.grid("fps", ui.Box { gap: 5.0 }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+            for n in ["23.976", "24", "25", "29.97", "30", "59.94", "60"] { chip(mut v, n, n, cur_rate == n, StudioMsg.Set { field: .Fps, text: n.clone() }, true) }
         }
         air(mut v, "a4")
         label(mut v, "l5", "Brand")
@@ -2165,6 +2246,7 @@ priv fn tools(s: Studio, mut v: ui.View<StudioMsg>) {
         tool(mut v, "split", "scissors", "Split", small, none, StudioMsg.Do(.Split))
         tool(mut v, "copy", "plus.square.on.square", "Duplicate", small, s.sel.is_empty(), StudioMsg.Do(.Duplicate))
         tool(mut v, "delete", "trash", "Delete", small, s.sel.is_empty() && s.words_picked().is_none(), StudioMsg.Do(.Delete))
+        if !small { tool(mut v, "marker", "viewfinder", "Mark", s.w < 1180.0, none, StudioMsg.Do(.ToggleMarker)) }
         if s.beats.is_some() {
             tool(mut v, "beats", "waveform", "Beat cuts", s.w < 1160.0, false, StudioMsg.Beats(.Show))
         } else if s.also.is_empty() && s.sound() is .Some(ix) && !s.p.audio_clips[ix].path.is_empty() {
@@ -2181,6 +2263,7 @@ priv fn tools(s: Studio, mut v: ui.View<StudioMsg>) {
             v.spacer("mg", pt(12.0), pt(1.0))
         }
         btn(mut v, "mixer", "slider.vertical.3", if small { "Mix" } else { "Mixer" }, quiet, StudioMsg.Tool("mixer"))
+        if !small { btn(mut v, "sync", if s.p.sync_lock { "checkmark" } else { "circle" }, "Sync", quiet, StudioMsg.Do(.ToggleSyncLock)) }
         btn(mut v, "snap", if s.snapping { "checkmark" } else { "circle" }, "Snap", quiet, StudioMsg.Do(.Snap))
         icon_btn(mut v, "out", "Zoom out", "minus.magnifyingglass", 30.0, 13.0, none, StudioMsg.Do(.ZoomOut))
         let fit = s.fit_px()
@@ -2201,9 +2284,11 @@ priv fn lane_heads(s: Studio, mut v: ui.View<StudioMsg>) {
             let at = v.style(ui.Style { pad: ui.Insets { left: 6.0, top: std.f32.max(0.0, lane.y), right: 6.0, bottom: 0.0, specified: true } })
             let (name, icon) = lane_names(lane.name)
             let off = s.p.muted.contains(lane.name) || (lane.name != "over" && !effective_bus_active(s.p, lane.name))
+            let locked_lane = is_lane_locked(s.p, lane.name)
             let folds = lane.name == "over" && l.folds
             v.row(lane.name, ui.Box { h: if folds { pt(std.f32.max(0.0, lane.y) + 26.0) } else { .Fill }, align: if folds { .Center } else { .Start }, style: at }) { mut v =>
                 if folds { icon_btn(mut v, "fold", if s.unfolded { "Fold the layers together" } else { "Show every layer" }, if s.unfolded { "chevron.down" } else { "chevron.right" }, 16.0, 9.0, false, StudioMsg.Unfold(!s.unfolded)) }
+                else if lane.h >= 34.0 { icon_btn(mut v, "lock", if locked_lane { "Unlock $name" } else { "Lock $name" }, if locked_lane { "checkmark" } else { "circle" }, 14.0, 8.5, false, StudioMsg.LockTrack(lane.name.clone())) }
                 v.stack("box", ui.Box { h: pt(if folds { std.f32.min(lane.h, 26.0) } else { lane.h }) }) { mut v =>
                     let b = v.style(ui.Style { font: ui.Font.sized(0.0, 0u8), bg: .Some(ui.Color.clear()), hover_bg: .Some(rgb(RAISED)), pressed_bg: .Some(rgb(HOVER)), radius: 4.0, pad: ui.Insets.all(0.0) })
                     v.button_box("mute", if off { "Hear $name again" } else { "Mute $name" }, .Fill, .Fill, b, StudioMsg.Mute(lane.name.clone()))
@@ -2283,7 +2368,7 @@ priv fn lanes(s: Studio, mut v: ui.View<StudioMsg>) {
             .Leave => if s.cursor is .Default { .Pass } else { .Send(StudioMsg.Over(.Default)) },
             .Wheel { dx, dy, .. } => .Send(StudioMsg.Wheel { x: e.x, dx, dy, zoom: e.mods.cmd || e.mods.opt }),
             .Key { key, repeat } => if plain { key_act(key, e.mods.shift, live, !s.sel.is_empty()) } else if e.mods.cmd && !e.mods.ctrl && !e.mods.opt { command_act(key, e.mods.shift, repeat) } else { .Pass },
-            .Text { text } => if plain { letter_act(text) } else { .Pass },
+            .Text { text } => if plain { letter_act(text, s.source_mon.active, e.mods.shift) } else { .Pass },
             _ => .Pass,
         }
     })
@@ -2326,9 +2411,19 @@ priv fn command_act(key: ui.KeyIn, shift: bool, repeat: bool) -> ui.Reply<Studio
     .Send(StudioMsg.Do(a))
 }
 
-priv fn letter_act(text: str) -> ui.Reply<StudioMsg> {
+priv fn letter_act(text: str, source_active: bool, shift: bool) -> ui.Reply<StudioMsg> {
     let t = std.text.lower(text)
+    if shift && t == "f" { return .Send(StudioMsg.Source(.MatchFrame)) }
+    if source_active {
+        if t == "i" { return .Send(StudioMsg.Source(.MarkIn)) }
+        if t == "o" { return .Send(StudioMsg.Source(.MarkOut)) }
+        if t == "," { return .Send(StudioMsg.Source(.Insert)) }
+        if t == "." { return .Send(StudioMsg.Source(.Overwrite)) }
+    }
+    if t == "g" { return .Send(StudioMsg.Viewer(.ToggleGuides)) }
+    if t == "h" { return .Send(StudioMsg.Viewer(.ToggleOverlays)) }
     let a = if t == "j" { Act.Rewind } else if t == "k" { Act.Pause } else if t == "l" { Act.Faster } else if t == "s" { Act.Split } else if t == "q" { Act.TrimStart } else if t == "w" { Act.TrimEnd }
+        else if t == "m" { Act.ToggleMarker } else if t == "[" { Act.PrevMarker } else if t == "]" { Act.NextMarker }
         else if t == "n" { Act.Snap } else if t == "f" { Act.Fit } else if t == "=" || t == "+" { Act.ZoomIn } else if t == "-" { Act.ZoomOut } else { return .Pass }
     .Send(StudioMsg.Do(a))
 }
@@ -2350,6 +2445,17 @@ priv fn ruler(s: Studio, mut v: ui.View<StudioMsg>, w: f32) {
                 if ex - sx > 44.0 {
                     let _ = v.paint_text(sec.name, ui.PaintText { at: ui.Rect { x: sx + 4.0, y: 12.0, w: ex - sx - 6.0, h: 12.0 }, color: rgb(hex).with_alpha(0.9), font: ui.Font.sized(9.5, own_face(ui.FACE_SEMIBOLD)) })
                 }
+            }
+        }
+        for m in s.p.markers {
+            let mf = ms_to_nearest_frame(m.at_ms, s.tl.fps)
+            let mx = s.x_of(mf)
+            if mx < -8.0 || mx > w + 8.0 { continue }
+            let mhex = parse_hex(m.color) ?? CRIMSON
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: mx - 4.0, y: 14.0, w: 8.0, h: 8.0 }, fill: rgb(mhex), radius: 2.0 })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: mx - 0.5, y: 20.0, w: 1.0, h: 4.0 }, fill: rgb(mhex).with_alpha(0.9) })
+            if !m.name.is_empty() && mx + 52.0 < w {
+                let _ = v.paint_text(clipped(m.name, 12), ui.PaintText { at: ui.Rect { x: mx + 6.0, y: 12.0, w: 72.0, h: 11.0 }, color: rgb(mhex).with_alpha(0.95), font: ui.Font.sized(9.0, own_face(ui.FACE_SEMIBOLD)) })
             }
         }
         let pps = s.px() * s.tl.fps.to_f32()
@@ -2417,6 +2523,41 @@ priv fn overlay_marks(s: Studio, mut v: ui.View<StudioMsg>, l: Layout, w: f32) {
         let px = s.px()
         let video = l.lanes[1]
         if s.beats.is_some() { paint_beats(s, mut v, video, l.shown, w, px) }
+        // Paint per-clip gain automation lines & keyframe nodes on audio clips.
+        for c in l.items {
+            if !(c.sort is .Sound) || c.ix >= s.p.audio_clips.len() { continue }
+            let ac = s.p.audio_clips[c.ix]
+            if ac.gain_keys.is_empty() || ac.duration_ms == 0 { continue }
+            let cx = s.x_of(c.start)
+            let cw = std.f32.max(2.0, c.frames.to_f32() * px - 1.0)
+            let top = std.f32.max(RULER_H, c.y)
+            let ch = c.y + c.h - top
+            if ch < 12.0 || cx > w || cx + cw < 0.0 { continue }
+            let band_top = top + 12.0
+            let band_h = std.f32.max(6.0, ch - 16.0)
+            let prev_kx = cx
+            let prev_ky = band_top + band_h * (1.0 - std.f32.clamp(eval_gain_keys(ac.gain_keys.view_of(), 0u64).to_f32() * 0.5, 0.0, 1.0))
+            for k in ac.gain_keys {
+                let frac = std.f32.clamp(k.ms.to_f32() / ac.duration_ms.to_f32(), 0.0, 1.0)
+                let kx = cx + cw * frac
+                let ky = band_top + band_h * (1.0 - std.f32.clamp(k.gain.to_f32() * 0.5, 0.0, 1.0))
+                if kx > prev_kx + 1.0 {
+                    let steps = std.num.max(1u64, ((kx - prev_kx) / 4.0).to_u64())
+                    for st_i in 0..steps {
+                        let u = st_i.to_f32() / steps.to_f32()
+                        let sx = prev_kx + (kx - prev_kx) * u
+                        let sy = prev_ky + (ky - prev_ky) * u
+                        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: sx, y: sy, w: 4.5, h: 1.5 }, fill: rgb(0xe5a93bu32).with_alpha(0.9) })
+                    }
+                }
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: kx - 3.0, y: ky - 3.0, w: 6.0, h: 6.0 }, fill: rgb(0xe5a93bu32), radius: 3.0, border_w: 1.0, border_color: rgb(ROOT) })
+                prev_kx = kx
+                prev_ky = ky
+            }
+            if cx + cw > prev_kx + 1.0 {
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: prev_kx, y: prev_ky, w: cx + cw - prev_kx, h: 1.5 }, fill: rgb(0xe5a93bu32).with_alpha(0.8) })
+            }
+        }
         for c in l.items {
             if !s.is_picked(c.id) { continue }
             let x = s.x_of(c.start)
@@ -2460,6 +2601,20 @@ priv fn overlay_marks(s: Studio, mut v: ui.View<StudioMsg>, l: Layout, w: f32) {
             if g.snap is .Some(f) {
                 let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: s.x_of(f) - 0.5, y: RULER_H, w: 1.0, h: l.shown - RULER_H }, fill: rgb(CRIMSON).with_alpha(0.8) })
             }
+            if (g.grip is .Front | .Back | .Roll | .Slip) && find_shot_index(s.p, g.id) is .Some(ix) {
+                let (hh, th) = shot_handles(s.p.shots[ix], s.tl.fps)
+                let (sf, slen) = s.shot_span(ix)
+                let sx = s.x_of(sf)
+                let sw = slen.to_f32() * px
+                if hh > 0 {
+                    let hw = std.f32.min(sx, hh.to_f32() * px)
+                    if hw > 2.0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: sx - hw, y: video.y + 4.0, w: hw, h: video.h - 8.0 }, fill: rgb(TEXT).with_alpha(0.10), radius: 2.0, border_w: 1.0, border_color: rgb(TEXT).with_alpha(0.35) }) }
+                }
+                if th > 0 {
+                    let tw = std.f32.min(std.f32.max(0.0, w - (sx + sw)), th.to_f32() * px)
+                    if tw > 2.0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: sx + sw, y: video.y + 4.0, w: tw, h: video.h - 8.0 }, fill: rgb(TEXT).with_alpha(0.10), radius: 2.0, border_w: 1.0, border_color: rgb(TEXT).with_alpha(0.35) }) }
+                }
+            }
         }
         if s.words_picked() is .Some((a, b)) {
             let (from, to) = (s.x_of(s.words.said[a].from), s.x_of(s.words.said[b].to))
@@ -2499,12 +2654,23 @@ priv fn menu_items(s: Studio) -> Vec<(str, str, str, bool, StudioMsg)> {
             if !c.video_path.is_empty() && has_takes(c) { out.push(("make", clip_price(s.p, c.id, with_takes(s.p, if s.due(c) { "Make it again" } else { "Another take" }, [c.id.clone()]), shot_cents(s.p, c)), "", !(s.making(c.id) is .No), StudioMsg.Make(c.id.clone()))) }
             out.push(("convert", "Convert shot…", "", s.locked() || !(s.making(c.id) is .No), StudioMsg.Board(.Convert)))
             out.push(("lift", "Put on top of the video", "", (c.video_path.is_empty() && c.image_path.is_empty()) || s.p.shots.len() < 2, StudioMsg.Do(.Lift)))
+            if !c.video_path.is_empty() && c.volume > 0 { out.push(("detach", "Detach audio", "", s.locked(), StudioMsg.Do(.DetachAudio))) }
+            if !c.video_path.is_empty() || !c.image_path.is_empty() { out.push(("match_f", "Match frame in Source", "⇧F", false, StudioMsg.Source(.MatchFrame))) }
+            if c.kind == "compound" { out.push(("flatten", "Flatten compound clip", "", s.locked(), StudioMsg.Do(.FlattenCompound))) }
+        }
+        if s.sound().is_some() {
+            out.push(("jcut", "J-Cut audio lead (0.5s)", "", s.locked(), StudioMsg.Do(.JCut)))
+            out.push(("lcut", "L-Cut audio tail (0.5s)", "", s.locked(), StudioMsg.Do(.LCut)))
         }
         if s.layer() is .Some(ix) {
             if layer_kind(s.p.layers[ix]) == "video" || layer_kind(s.p.layers[ix]) == "image" { out.push(("lower", "Put into the video", "", false, StudioMsg.Do(.Lower))) }
             out.push(("motion", "Open in Motion", "", false, StudioMsg.Tool("motion")))
         }
+    } else if s.picked().any(|id| find_shot_index(s.p, id).is_some()) {
+        out.push(("compound", "Create compound clip", "", s.locked(), StudioMsg.Do(.CreateCompound)))
     }
+    out.push(("gap_ins", "Insert gap", "", s.locked(), StudioMsg.Do(.InsertGap)))
+    out.push(("mark", "Toggle marker", "M", s.locked(), StudioMsg.Do(.ToggleMarker)))
     if !out.is_empty() { out.push(("", "", "", false, StudioMsg.CloseMenu)) }
     out.push(("split", "Split", "S", false, StudioMsg.Do(.Split)))
     out.push(("start", "Trim start to playhead", "Q", none, StudioMsg.Do(.TrimStart)))

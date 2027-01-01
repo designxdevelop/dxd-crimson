@@ -33,6 +33,11 @@ pub enum Act {
     TrimStart, TrimEnd,
     /// Puts a clip over the video, or a film that lies over it back into it.
     Lift, Lower,
+    /// Core NLE editing actions: markers, sync lock, linked selection, J/L cuts, detach audio, gaps, track locks.
+    ToggleMarker, PrevMarker, NextMarker,
+    ToggleSyncLock, ToggleLinkSel,
+    DetachAudio, InsertGap, JCut, LCut,
+    CreateCompound, FlattenCompound,
 }
 
 @derive(Eq, Copy, Show)
@@ -84,6 +89,7 @@ pub enum Field {
     MemberName, Looks, MemberVoice,
     /// A field of an open native tool sheet, identified by tool_ui.blood.
     Tool(u64),
+    MediaSearch,
 }
 
 @derive(Eq)
@@ -114,6 +120,7 @@ pub enum StudioMsg {
     /// Up and down through its tracks.
     Roll(f32),
     Mute(str),
+    LockTrack(str),
     /// Folds the layers on top together, or shows them all.
     Unfold(bool),
     /// Something in the text of the video.
@@ -132,6 +139,11 @@ pub enum StudioMsg {
     Beats(BeatAction),
     ShotTab(ShotTab),
     Creative(CreativeAction),
+    Viewer(ViewerMsg),
+    Source(SourceMsg),
+    Scope(ScopeMsg),
+    MixerSlide { param: str, value: f32 },
+    PickLut,
     Tour(TourAction),
     OpenTemplates,
     Open(Sheet),
@@ -286,6 +298,7 @@ pub struct Studio {
     /// The part of a frame that scrolling has built up so far.
     pub scrubbed: f32 = 0.0,
     pub snapping: bool = true,
+    pub link_sel: bool = true,
     pub beats: Option<BeatDraft> = .None,
     pub gesture: Option<Gesture> = .None,
     /// How tall the timeline was pulled; 0 is as tall as its tracks.
@@ -331,6 +344,9 @@ pub struct Studio {
     pub creative: CreativeUi = CreativeUi {},
     pub mixer_ui: MixerUi = MixerUi {},
     pub tour: TourState = TourState {},
+    pub viewer: ViewerState = ViewerState {},
+    pub source_mon: SourceMonitor = SourceMonitor {},
+    pub scopes: ScopeUi = ScopeUi {},
     /// The prompt being written, if any.
     pub writing: Option<Field> = .None,
     /// Where it stands in there, outside the Mac.
@@ -386,6 +402,10 @@ pub struct Studio {
     pub loaded: str = "",
     pub mixer_preview_key: str = "",
     pub mixer_preview_wav: str = "",
+    pub mixer_preview_pending: str = "",
+    pub audio_levels: AudioLevels = AudioLevels {},
+    pub peak_hold_l: f32 = 0.0,
+    pub peak_hold_r: f32 = 0.0,
     pub painted: str = "",
     pub text_sent: str = "",
     /// The prompt in the text view (`box_key`).
@@ -590,8 +610,8 @@ pub fn Studio.big_job(s: Studio) -> Option<u64> {
     s.jobs.find_index(|j| j.kind == "props" || j.kind == "texture" || j.kind == "local-preview" || j.kind == "export" || j.kind == "resolve" || j.kind == "plan" || j.kind == "cinemify" || j.kind == "board" || j.kind == "direct")
 }
 
-/// Something for the video is being made. Looking for tools and updates does not count.
-pub fn Studio.busy(s: Studio) -> bool { s.recording || !s.queue.is_empty() || s.jobs.any(|j| j.kind != "key" && j.kind != "doctor" && j.kind != "update" && j.kind != "models" && j.kind != "setup") }
+/// Something for the video is being made. Looking for tools, updates and live mix previews does not count.
+pub fn Studio.busy(s: Studio) -> bool { s.recording || !s.queue.is_empty() || s.jobs.any(|j| j.kind != "key" && j.kind != "doctor" && j.kind != "update" && j.kind != "models" && j.kind != "setup" && j.kind != "mix_preview") }
 
 /// The tool that downloads now and how much of all of them is there, 0 to 1.
 pub fn Studio.setting_up(s: Studio) -> Option<(str, f32)> {
@@ -777,6 +797,18 @@ pub fn act(mut s: Studio, a: Act) {
             follow(mut s)
         },
         .Snap => { s.snapping = !s.snapping },
+        .ToggleLinkSel => {
+            s.link_sel = !s.link_sel
+            say(mut s, if s.link_sel { "Linked A/V selection on." } else { "Linked A/V selection off." }, false)
+        },
+        .PrevMarker => {
+            if jump_marker(s.p, s.head, false) is .Some(f) { go(mut s, f); follow(mut s) }
+            else { say(mut s, "No earlier marker.", false) }
+        },
+        .NextMarker => {
+            if jump_marker(s.p, s.head, true) is .Some(f) { go(mut s, f); follow(mut s) }
+            else { say(mut s, "No later marker.", false) }
+        },
         .ZoomIn => zoom_to(mut s, s.px() * 1.5, s.x_of(s.head)),
         .ZoomOut => zoom_to(mut s, s.px() / 1.5, s.x_of(s.head)),
         .Fit => { s.zoom = 0.0; s.scroll = 0.0 },
@@ -839,11 +871,17 @@ priv fn edit(mut s: Studio, a: Act) {
             let ids = s.picked().filter(|id| under(s, id))
             if ids.is_empty() && s.showing() is .Some(ix) { ids.push(s.p.shots[ix].id.clone()) }
             for id in ids {
+                if is_clip_locked(s.p, id) { continue }
                 let tl = compute_timeline(s.p)
                 let .Some((start, len)) = clip_span(s.p, tl, id) else { continue }
                 if s.head <= start || s.head >= start + len { continue }
                 if find_shot_index(s.p, id) is .Some(ix) {
+                    let old_f = tl.shots[ix].frames
                     if front { trim_shot_start(mut s.p, tl, ix, (s.head - start).to_i64()) } else { set_shot_frames(mut s.p, ix, s.head - start, tl.fps) }
+                    if s.p.sync_lock {
+                        let new_f = compute_timeline(s.p).shots[ix].frames
+                        shift_synced_after(mut s.p, tl, if front { start } else { start + len }, new_f.to_i64() - old_f.to_i64())
+                    }
                 } else if find_layer_index(s.p, id) is .Some(ix) {
                     if front { trim_layer_start(mut s.p, tl, ix, s.head) } else { trim_layer_end(mut s.p, tl, ix, s.head) }
                 } else if find_audio_index(s.p, id) is .Some(ix) {
@@ -893,11 +931,16 @@ priv fn edit(mut s: Studio, a: Act) {
         .Delete | .DeleteGap => {
             if s.sel.is_empty() && cut_words(mut s) { return }
             let was = s.p.clone()
-            let ids = s.picked()
+            let ids = if s.link_sel { linked_selection_ids(s.p, s.picked()) } else { s.picked() }
             for id in ids {
-                if a is .DeleteGap && find_shot_index(s.p, id) is .Some(ix) {
+                if is_clip_locked(s.p, id) { continue }
+                if (a is .DeleteGap || s.p.sync_lock) && find_shot_index(s.p, id) is .Some(ix) {
                     let t = compute_timeline(s.p)
-                    close_gap(mut s.p, t, t.shots[ix].start_frame, t.shots[ix].frames)
+                    if a is .DeleteGap {
+                        close_gap(mut s.p, t, t.shots[ix].start_frame, t.shots[ix].frames)
+                    } else {
+                        shift_synced_after(mut s.p, t, t.shots[ix].end_frame, -(t.shots[ix].frames.to_i64()))
+                    }
                 }
                 let _ = remove_clip(mut s.p, id)
             }
@@ -908,6 +951,57 @@ priv fn edit(mut s: Studio, a: Act) {
             select(mut s, "")
             touched(mut s)
             go(mut s, s.head)
+        },
+        .ToggleMarker => {
+            let was = s.p.clone()
+            let (added, mid) = toggle_marker_at_head(mut s.p, s.head, "", "")
+            s.hist.mark(was, s.sel, "")
+            touched(mut s)
+            say(mut s, if added { "Added marker '$mid' at ${clock_text(s.head, s.tl.fps)}." } else { "Removed marker '$mid'." }, false)
+        },
+        .ToggleSyncLock => {
+            s.hist.mark(s.p, s.sel, "")
+            s.p.sync_lock = !s.p.sync_lock
+            touched(mut s)
+            say(mut s, if s.p.sync_lock { "Sync lock on: primary edits shift unlocked tracks & markers." } else { "Sync lock off." }, false)
+        },
+        .DetachAudio => {
+            let Some(ix) = s.shot() else { return say(mut s, "Select a video shot to detach its audio.", false) }
+            let sid = s.p.shots[ix].id.clone()
+            let was = s.p.clone()
+            match (try detach_shot_audio(mut s.p, sid)) {
+                .Ok(aid) => {
+                    s.hist.mark(was, s.sel, "")
+                    touched(mut s)
+                    select(mut s, aid.clone())
+                    say(mut s, "Detached audio into '$aid' (linked to shot).", false)
+                },
+                .Err(e) => say(mut s, e.message, true),
+            }
+        },
+        .InsertGap => {
+            let was = s.p.clone()
+            match (try insert_gap_shot(mut s.p, s.insert_at(), s.tl.fps)) {
+                .Ok(gid) => {
+                    s.hist.mark(was, s.sel, "")
+                    touched(mut s)
+                    select(mut s, gid)
+                    say(mut s, "Inserted 1-second gap clip.", false)
+                },
+                .Err(e) => say(mut s, e.message, true),
+            }
+        },
+        .JCut | .LCut => {
+            let Some(ix) = s.sound() else { return say(mut s, "Select an audio clip (or detach audio first) for a J/L cut.", false) }
+            let cid = s.p.audio_clips[ix].id.clone()
+            let was = s.p.clone()
+            let at_ms = frames_to_ms(s.head, s.tl.fps)
+            let res = if a is .JCut { j_cut(mut s.p, cid, at_ms, 500, 120) } else { l_cut(mut s.p, cid, at_ms, 500, 120) }
+            if s.p != was {
+                s.hist.mark(was, s.sel, "")
+                touched(mut s)
+            }
+            say(mut s, res.note, false)
         },
         .Lower => if s.layer() is .Some(ix) { lower(mut s, ix, drop_index(s.tl, layer_span(s.p, s.tl, ix).0)) },
         // An AI video that starts from this picture, right after it.
@@ -1017,6 +1111,7 @@ pub fn add_clip(mut s: Studio, kind: str) {
 pub fn set_field(mut s: Studio, field: Field, text: str) {
     match field {
         .Film(entry) => { edit_film_entry(mut s, entry, text); return },
+        .MediaSearch => { s.source_mon.search = text.clone(); return },
         .Tool(id) => { set_tool_field(mut s, id, text); return },
         .StoryMin | .StoryTarget | .StoryMax | .StoryPreset => { update_length(mut s, field, text); return },
         .Ask => { s.ask = text.clone(); return },
@@ -1079,7 +1174,7 @@ pub fn set_field(mut s: Studio, field: Field, text: str) {
         .Takes => { s.p.takes_each = std.num.parse_u64(text) ?? 1 },
         .Looks => if s.open_member() is .Some(ix) { s.p.cast[ix].look = text.clone() },
         .MemberVoice => if s.open_member() is .Some(ix) { s.p.cast[ix].voice = text.clone() },
-        .Fps => { s.p.format.fps = try { std.num.parse_u64(text)? } catch { std.Malformed { .. } => s.p.format.fps, std.Overflow { .. } => s.p.format.fps } },
+        .Fps => { let _ = apply_fps_label(mut s.p.format, text) },
         _ => if s.shot() is .Some(ix) {
             let new_scene = field is .Look && !studio_scene(s.p.shots[ix])
             value = set_shot_field(mut s.p, ix, s.tl.fps, field, text)
@@ -1511,6 +1606,17 @@ priv fn on_event(mut s: Studio, j: Job, e: JobEvent) needs { std.sys.Fs, std.sys
     if j.kind == "track" { return receive_track(mut s, j, e) }
     if j.kind == "matte" { return receive_matte(mut s, j, e) }
     if j.kind == "stems" { return receive_stems(mut s, j, e) }
+    if j.kind == "proxy" { return receive_proxies(mut s, j, e) }
+    if j.kind == "mix_preview" {
+        if !e.done { return }
+        if s.mixer_preview_pending == j.target { s.mixer_preview_pending = "" }
+        if !s.home && j.project == s.p.id && e.error.is_empty() && !e.log.is_empty() {
+            s.mixer_preview_key = e.target.clone()
+            s.mixer_preview_wav = e.log.clone()
+            s.rev += 1
+        }
+        return
+    }
     if j.kind == "board" { return receive_board(mut s, j, e) }
     if j.kind == "texture" { return receive_texture(mut s, j, e) }
     if j.kind == "props" { return receive_props(mut s, j, e) }
@@ -1909,6 +2015,14 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
         },
         .Wake => {
             let got = unpack_pull(Av.pull())
+            let lv = unpack_levels(Av.levels())
+            s.audio_levels = lv
+            s.peak_hold_l = std.f32.max(lv.peak_l, s.peak_hold_l * 0.92)
+            s.peak_hold_r = std.f32.max(lv.peak_r, s.peak_hold_r * 0.92)
+            if s.speed == 0 && !s.synth.playing {
+                if s.peak_hold_l < 0.002 { s.peak_hold_l = 0.0 }
+                if s.peak_hold_r < 0.002 { s.peak_hold_r = 0.0 }
+            }
             if got.audition_failed && s.synth.playing { say(mut s, "Could not play the preview. Check the audio output device.", true) }
             if got.audition_ended { s.synth.playing = false }
             if got.reply {
@@ -2013,7 +2127,14 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
                 s.p.mixer = .Some(copy)
             }
             touched(mut s)
-            refresh_mixer_preview(mut s)
+            refresh_mixer_preview(mut s, mut pool)
+        },
+        .LockTrack(lane) => {
+            if s.locked() { return }
+            s.hist.mark(s.p, s.sel, "")
+            let now_locked = toggle_track_lock(mut s.p, lane.clone())
+            touched(mut s)
+            say(mut s, if now_locked { "Locked $lane track." } else { "Unlocked $lane track." }, false)
         },
         .Word(a) => word_act(mut s, a),
         .DragCancel => drop_drag(mut s, false),
@@ -2037,7 +2158,36 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
             if a is .Leave { s.writing = .None }
             s.menu = .None
             let gone = s.picked()
-            if a is .Lift { if !s.locked() { lift(mut s, s.sel.clone(), .None) } } else { act(mut s, a) }
+            if a is .Lift { if !s.locked() { lift(mut s, s.sel.clone(), .None) } }
+            else if a is .CreateCompound {
+                if !s.locked() {
+                    let was = s.p.clone()
+                    let shot_ids = s.picked().filter(|id| find_shot_index(s.p, id).is_some())
+                    match (try create_compound_clip(s.root, mut s.p, shot_ids, "")) {
+                        .Ok((cid, _)) => {
+                            s.hist.mark(was, s.sel, "")
+                            touched(mut s)
+                            read_lists(mut s)
+                            select(mut s, cid)
+                            say(mut s, "Created compound clip.", false)
+                        },
+                        .Err(e) => say(mut s, e.message, true),
+                    }
+                }
+            } else if a is .FlattenCompound {
+                if !s.locked() && s.shot() is .Some(ix) {
+                    let sid = s.p.shots[ix].id.clone()
+                    let was = s.p.clone()
+                    match (try flatten_compound_clip(s.root, mut s.p, sid)) {
+                        .Ok(n) => {
+                            s.hist.mark(was, s.sel, "")
+                            touched(mut s)
+                            say(mut s, "Flattened compound clip ($n shots).", false)
+                        },
+                        .Err(e) => say(mut s, e.message, true),
+                    }
+                }
+            } else { act(mut s, a) }
             if a is .Delete | .DeleteGap | .Cut { for id in gone { if !on_timeline(s.p, id) { stop(mut s, mut pool, id) } } }
         },
         .Show(panel) => {
@@ -2075,7 +2225,26 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
         .ShotTab(tab) => if (try creative_action(mut s, mut pool, .Tab(tab))) is .Err(e) { say(mut s, e.message, true) },
         .Creative(action) => {
             if (try creative_action(mut s, mut pool, action.clone())) is .Err(e) { s.creative.error = e.message.clone(); say(mut s, e.message, true) }
-            else if action is .AudioPan(_) | .AudioPanDelta(_) { refresh_mixer_preview(mut s) }
+            else if action is .AudioPan(_) | .AudioPanDelta(_) | .AudioGainKey(_) | .AudioGainClear | .SpeedRetimeAudio | .SpeedPreservePitch { refresh_mixer_preview(mut s, mut pool) }
+        },
+        .Viewer(msg) => viewer_action(mut s, msg),
+        .Source(msg) => source_action(mut s, mut pool, msg),
+        .Scope(msg) => scope_action(mut s, msg),
+        .MixerSlide { param, value } => mixer_slide(mut s, param, value),
+        .PickLut => if s.shot() is .Some(ix) && !s.locked() {
+            let sid = s.p.shots[ix].id.clone()
+            let picked = pick_files(s, "lut", sid, "Import a 3D .cube LUT", "Import", "3D LUT", "cube", false)
+            if !picked.is_empty() {
+                match (try import_cube_lut(s.root, s.p.id, picked[0])) {
+                    .Ok(imported) => {
+                        s.hist.mark(s.p, s.sel, "")
+                        set_shot_lut(mut s.p.shots[ix], imported, s.creative.lut_intensity)
+                        touched(mut s)
+                        say(mut s, "Applied LUT ${file_title(picked[0])}.", false)
+                    },
+                    .Err(e) => say(mut s, e.message, true),
+                }
+            }
         },
         .Tour(action) => tour_action(mut s, action),
         .OpenTemplates => {
@@ -2258,7 +2427,11 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
 }
 
 priv fn tick(mut s: Studio, mut pool: Vec<std.sys.IoChild>) needs { Av, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    refresh_mixer_preview(mut s)
+    refresh_mixer_preview(mut s, mut pool)
+    let lv = unpack_levels(Av.levels())
+    s.audio_levels = lv
+    s.peak_hold_l = std.f32.max(lv.peak_l, s.peak_hold_l * 0.90)
+    s.peak_hold_r = std.f32.max(lv.peak_r, s.peak_hold_r * 0.90)
     let i: u64 = 0
     let make_preview = false
     while i < s.jobs.len() {
@@ -2598,25 +2771,32 @@ priv fn add_over(mut s: Studio, paths: [str]) needs { std.sys.Env, std.sys.Fs, s
 
 // ---- The window ----------------------------------------------------------------------------
 
-pub fn refresh_mixer_preview(mut s: Studio) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+pub fn refresh_mixer_preview(mut s: Studio, mut pool: Vec<std.sys.IoChild>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if !needs_mixer_graph(s.p) {
         if !s.mixer_preview_key.is_empty() || !s.mixer_preview_wav.is_empty() {
             s.mixer_preview_key = ""
             s.mixer_preview_wav = ""
+            s.mixer_preview_pending = ""
             s.rev += 1
         }
         return
     }
-    if s.home || s.host == 0 || s.gesture.is_some() || s.tl.total_ms == 0 || s.tl.total_ms > 120_000 { return }
+    if s.home || s.host == 0 || s.gesture.is_some() || s.tl.total_ms == 0 { return }
     let fp = mixer_preview_fingerprint(s.p, s.tl)
-    if fp == s.mixer_preview_key { return }
+    if fp == s.mixer_preview_key || fp == s.mixer_preview_pending { return }
+    if s.jobs.any(|j| j.kind == "mix_preview" && j.project == s.p.id) { return }
     let name = slugify(s.p.id)
-    let out = std.path.join(temp_dir(), "crimson-mix-preview-${if name.is_empty() { "project" } else { name }}.wav")
-    if render_preview_mix_wav(s.p, s.tl, out.clone()) {
-        s.mixer_preview_key = fp
-        s.mixer_preview_wav = out
-        s.rev += 1
+    let out = std.path.join(temp_dir(), "crimson-mix-preview-${if name.is_empty() { "project" } else { name }}-$fp.wav")
+    s.mixer_preview_pending = fp.clone()
+    let spec = JobSpec {
+        kind: "mix_preview",
+        root: s.root.clone(),
+        repo_root: s.repo_root.clone(),
+        project: s.p.clone(),
+        target: fp,
+        text: out,
     }
+    start(mut s, mut pool, move spec, "Rendering mixer preview", 0)
 }
 
 /// Brings the player in line with the project: the edit, the playhead, the speed.
@@ -2636,7 +2816,8 @@ priv fn sync_player(mut s: Studio) needs { Av } {
         let mix_wav = if needs_mixer_graph(s.p) && !s.mixer_preview_wav.is_empty() && s.mixer_preview_key == mixer_preview_fingerprint(s.p, s.tl) {
             s.mixer_preview_wav.clone()
         } else { "" }
-        let list = edit_list_with_mix(s.p, s.tl, mix_wav)
+        let play_proj = project_for_proxy_playback(s.p, s.media.view_of())
+        let list = edit_list_with_mix(play_proj, s.tl, mix_wav)
         if list != s.loaded {
             let _ = Av.load(std.bytes.of_str(list))
             s.loaded = list
@@ -2965,6 +3146,7 @@ priv fn studio_window(work_root: str, repo_root: str, document: str, jobs: std.s
         r.sh.on_quit(.Quit)
         if s.fd != 0 { r.sh.fd(s.fd.to_i32(), .Wake) }
         if !s.jobs.is_empty() { r.sh.every("jobs", std.time.millis(150), .Tick) }
+        if s.speed != 0 { r.sh.every("meter", std.time.millis(50), .Wake) }
         if shows(s, .Music) && s.midi.port != 0 {
             midi_preload(mut s.midi, s.music, jobs, samples)
             r.sh.every("midi", std.time.millis(8), .Midi(.Poll))
@@ -3045,7 +3227,7 @@ priv fn studio_window(work_root: str, repo_root: str, document: str, jobs: std.s
                         s.inset = Av.inset().to_f32()
                         if std.os.target() is .MacOs { let _ = lw.sh.set_cursor(s.cursor) }
                         sync_player(mut s)
-                        if !s.home { paint_strip(mut s); show_render(mut s, mut lw.sh); show_tool_images(mut s, mut lw.sh); show_swatches(mut s, mut lw.sh); show_cast(mut s, mut lw.sh); measure_words(mut s, mut lw.sh) }
+                        if !s.home { paint_strip(mut s); show_render(mut s, mut lw.sh); show_tool_images(mut s, mut lw.sh); show_source_preview(mut s, mut lw.sh); show_scopes(mut s, mut lw.sh); show_swatches(mut s, mut lw.sh); show_cast(mut s, mut lw.sh); measure_words(mut s, mut lw.sh) }
                         draw_studio(s, mut lw.session.scene.draft)
                     }
                     pump = r.after_draw()

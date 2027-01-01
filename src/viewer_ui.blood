@@ -1,0 +1,517 @@
+namespace dxd_crimson
+
+// Direct on-canvas viewer manipulation: click-to-select layers, drag transform/scale/rotate
+// handles, interactive edge crop bars, Track ROI box drawing, linear/polygon mask handles,
+// safe-area/thirds guides (G), overlay hide toggle (H), and A|B trim preview HUD.
+
+@derive(Eq, Copy)
+pub enum ViewerTool { Select, Crop }
+
+pub struct ViewerState {
+    pub tool: ViewerTool = .Select,
+    pub guides: bool = false,
+    pub show_overlays: bool = true,
+    pub drag_active: bool = false,
+    pub drag_handle: str = "",
+    pub drag_target: str = "", // "layer" | "shot" | "roi" | "mask"
+    pub drag_x0: f32 = 0.0,
+    pub drag_y0: f32 = 0.0,
+    pub base_x: f64 = 50.0,
+    pub base_y: f64 = 50.0,
+    pub base_scale: f64 = 100.0,
+    pub base_rot: f64 = 0.0,
+    pub base_crop_l: f64 = 0.0,
+    pub base_crop_r: f64 = 0.0,
+    pub base_crop_t: f64 = 0.0,
+    pub base_crop_b: f64 = 0.0,
+    pub base_w: f64 = 0.14,
+    pub base_h: f64 = 0.14,
+    pub base_project: Option<Project> = .None,
+}
+
+@derive(Eq)
+pub enum ViewerMsg {
+    Down { x: f32, y: f32, w: f32, h: f32, shift: bool },
+    Move { x: f32, y: f32, w: f32, h: f32 },
+    Up,
+    ToggleGuides,
+    ToggleOverlays,
+    SetTool(ViewerTool),
+    ResetTransform,
+}
+
+priv fn v_f64(obj: std.json.Value, key: str, fallback: f64) -> f64 {
+    if obj.get_view(key) is .Some(v) { v.as_f64() ?? fallback } else { fallback }
+}
+
+priv fn viewer_is_track_mode(s: Studio) -> bool {
+    s.panel is .Clip && s.creative.tab is .Frame && s.creative.frame is .Track && s.shot().is_some()
+}
+
+priv fn viewer_is_mask_mode(s: Studio) -> bool {
+    s.panel is .Clip && s.creative.tab is .Frame && s.creative.frame is .Mask && s.shot().is_some()
+}
+
+/// Computes the visual bounding rect `(bx, by, bw, bh)` in viewer points for the active transform target.
+priv fn viewer_target_box(s: Studio, vw: f32, vh: f32) -> Option<(str, f32, f32, f32, f32, f64, f64, f64, f64)> {
+    if s.layer() is .Some(ix) {
+        let l = s.p.layers[ix]
+        let cx_pct = v_f64(l, "x", 50.0)
+        let cy_pct = v_f64(l, "y", 50.0)
+        let sc_pct = std.f64.clamp(v_f64(l, "scale", 100.0), 5.0, 500.0)
+        let rot = v_f64(l, "rotation", 0.0)
+        let w_pct = v_f64(l, "width", if layer_kind(l) == "video" || layer_kind(l) == "image" { 55.0 } else { 40.0 })
+        let h_pct = v_f64(l, "height", if layer_kind(l) == "video" || layer_kind(l) == "image" { 55.0 } else { 18.0 })
+        let bw = std.f32.clamp((w_pct / 100.0 * sc_pct / 100.0).to_f32() * vw, 28.0, vw * 1.5)
+        let bh = std.f32.clamp((h_pct / 100.0 * sc_pct / 100.0).to_f32() * vh, 24.0, vh * 1.5)
+        let cx = (cx_pct / 100.0).to_f32() * vw
+        let cy = (cy_pct / 100.0).to_f32() * vh
+        return .Some(("layer", cx - bw * 0.5, cy - bh * 0.5, bw, bh, cx_pct, cy_pct, sc_pct, rot))
+    }
+    if s.shot() is .Some(ix) {
+        let m = s.p.shots[ix].motion
+        let cx_pct = v_f64(m, "x", 50.0)
+        let cy_pct = v_f64(m, "y", 50.0)
+        let sc_pct = std.f64.clamp(v_f64(m, "scale", 100.0), 5.0, 500.0)
+        let rot = v_f64(m, "rotation", 0.0)
+        let cl = std.f64.clamp(v_f64(m, "cropLeft", 0.0), 0.0, 48.0)
+        let cr = std.f64.clamp(v_f64(m, "cropRight", 0.0), 0.0, 48.0)
+        let ct = std.f64.clamp(v_f64(m, "cropTop", 0.0), 0.0, 48.0)
+        let cb = std.f64.clamp(v_f64(m, "cropBottom", 0.0), 0.0, 48.0)
+        let full_w = (sc_pct / 100.0).to_f32() * vw
+        let full_h = (sc_pct / 100.0).to_f32() * vh
+        let left0 = (cx_pct / 100.0).to_f32() * vw - full_w * 0.5
+        let top0 = (cy_pct / 100.0).to_f32() * vh - full_h * 0.5
+        let bx = left0 + full_w * (cl / 100.0).to_f32()
+        let by = top0 + full_h * (ct / 100.0).to_f32()
+        let bw = std.f32.max(24.0, full_w * ((100.0 - cl - cr) / 100.0).to_f32())
+        let bh = std.f32.max(24.0, full_h * ((100.0 - ct - cb) / 100.0).to_f32())
+        return .Some(("shot", bx, by, bw, bh, cx_pct, cy_pct, sc_pct, rot))
+    }
+    .None
+}
+
+/// Finds the topmost visible overlay layer at the playhead containing `(x, y)` in viewer points.
+priv fn hit_visible_layer(s: Studio, x: f32, y: f32, vw: f32, vh: f32) -> Option<str> {
+    let head_ms = frames_to_ms(s.head, s.tl.fps)
+    let i = s.p.layers.len()
+    while i > 0 {
+        i -= 1
+        let l = s.p.layers[i]
+        if mcp_arg_bool(l, "hidden", false) || mcp_arg_bool(l, "locked", false) { continue }
+        let start = ms_of(l, "start_ms")
+        let dur = ms_of(l, "duration_ms")
+        if head_ms < start || (dur > 0 && head_ms > start + dur) { continue }
+        let cx = (v_f64(l, "x", 50.0) / 100.0).to_f32() * vw
+        let cy = (v_f64(l, "y", 50.0) / 100.0).to_f32() * vh
+        let sc = std.f64.clamp(v_f64(l, "scale", 100.0), 10.0, 500.0) / 100.0
+        let bw = std.f32.max(36.0, (v_f64(l, "width", 40.0) / 100.0 * sc).to_f32() * vw)
+        let bh = std.f32.max(28.0, (v_f64(l, "height", 18.0) / 100.0 * sc).to_f32() * vh)
+        if x >= cx - bw * 0.5 && x <= cx + bw * 0.5 && y >= cy - bh * 0.5 && y <= cy + bh * 0.5 {
+            let lid = json_text(l, "id")
+            if !lid.is_empty() { return .Some(lid) }
+        }
+    }
+    .None
+}
+
+priv fn near_pt(x: f32, y: f32, px: f32, py: f32, rad: f32) -> bool {
+    let dx = x - px
+    let dy = y - py
+    dx * dx + dy * dy <= rad * rad
+}
+
+priv fn ensure_shot_motion_obj(mut s: Studio, ix: u64) -> std.json.Value {
+    if s.p.shots[ix].motion is .Object { .. } { s.p.shots[ix].motion.clone() }
+    else { std.json.Value.parse("{}") ?? .Null }
+}
+
+pub fn viewer_action(mut s: Studio, msg: ViewerMsg) {
+    match msg {
+        .ToggleGuides => { s.viewer.guides = !s.viewer.guides },
+        .ToggleOverlays => { s.viewer.show_overlays = !s.viewer.show_overlays },
+        .SetTool(t) => { s.viewer.tool = t; s.viewer.show_overlays = true },
+        .ResetTransform => {
+            if s.locked() { return }
+            if s.layer() is .Some(ix) {
+                s.hist.mark(s.p, s.sel, "")
+                set_json_f64(mut s.p.layers[ix], "x", 50.0)
+                set_json_f64(mut s.p.layers[ix], "y", 50.0)
+                set_json_f64(mut s.p.layers[ix], "scale", 100.0)
+                set_json_f64(mut s.p.layers[ix], "rotation", 0.0)
+                set_json_f64(mut s.p.layers[ix], "cropLeft", 0.0)
+                set_json_f64(mut s.p.layers[ix], "cropRight", 0.0)
+                set_json_f64(mut s.p.layers[ix], "cropTop", 0.0)
+                set_json_f64(mut s.p.layers[ix], "cropBottom", 0.0)
+                touched(mut s)
+                say(mut s, "Reset layer transform.", false)
+            } else if s.shot() is .Some(ix) {
+                s.hist.mark(s.p, s.sel, "")
+                let obj = ensure_shot_motion_obj(mut s, ix)
+                for k in ["x", "y", "scale", "rotation", "cropLeft", "cropRight", "cropTop", "cropBottom"] {
+                    remove_json_key(mut obj, k)
+                }
+                s.p.shots[ix].motion = if obj.len() == 0 { .Null } else { move obj }
+                touched(mut s)
+                say(mut s, "Reset clip transform & crop.", false)
+            }
+        },
+        .Down { x, y, w, h, shift } => {
+            let _ = shift
+            s.writing = .None
+            if s.locked() || w < 10.0 || h < 10.0 { return }
+
+            // 1. Track ROI direct box drawing / move / resize
+            if viewer_is_track_mode(s) {
+                let rx = (s.creative.track_x.to_f32() - s.creative.track_w.to_f32() * 0.5) * w
+                let ry = (s.creative.track_y.to_f32() - s.creative.track_h.to_f32() * 0.5) * h
+                let rw = s.creative.track_w.to_f32() * w
+                let rh = s.creative.track_h.to_f32() * h
+                let handle = if near_pt(x, y, rx + rw, ry + rh, 12.0) { "roi_br" }
+                    else if x >= rx && x <= rx + rw && y >= ry && y <= ry + rh { "roi_move" }
+                    else {
+                        s.creative.track_x = std.f64.clamp((x / w).to_f64(), 0.05, 0.95)
+                        s.creative.track_y = std.f64.clamp((y / h).to_f64(), 0.05, 0.95)
+                        "roi_move"
+                    }
+                s.viewer.drag_active = true
+                s.viewer.drag_target = "roi"
+                s.viewer.drag_handle = handle
+                s.viewer.drag_x0 = x
+                s.viewer.drag_y0 = y
+                s.viewer.base_x = s.creative.track_x
+                s.viewer.base_y = s.creative.track_y
+                s.viewer.base_w = s.creative.track_w
+                s.viewer.base_h = s.creative.track_h
+                return
+            }
+
+            // 2. Mask split-edge handle or polygon vertex insertion when on Frame -> Mask
+            if viewer_is_mask_mode(s) && s.shot() is .Some(ix) {
+                if s.p.shots[ix].motion.get_view("mask") is .Some(mv) {
+                    let mtype = json_text(mv, "type")
+                    if mtype == "linear" {
+                        s.viewer.drag_active = true
+                        s.viewer.drag_target = "mask"
+                        s.viewer.drag_handle = "mask_split"
+                        s.viewer.drag_x0 = x
+                        s.viewer.drag_y0 = y
+                        s.viewer.base_project = .Some(s.p.clone())
+                        let pos = std.f64.clamp((x / w).to_f64(), 0.02, 0.98)
+                        let copy = mv.to_owned()
+                        set_json_f64(mut copy, "position", std.f64.round(pos * 1000.0) / 1000.0)
+                        set_shot_mask(mut s.p.shots[ix], copy)
+                        touched(mut s)
+                        return
+                    }
+                }
+            }
+
+            if !s.viewer.show_overlays { return }
+
+            // 3. Transform / Crop handle hit-testing on active layer or shot
+            if viewer_target_box(s, w, h) is .Some((kind, bx, by, bw, bh, cx_pct, cy_pct, sc_pct, rot)) {
+                let handle = ""
+                if s.viewer.tool is .Crop {
+                    if (x - bx).abs() <= 12.0 && y >= by - 8.0 && y <= by + bh + 8.0 { handle = "crop_l" }
+                    else if (x - (bx + bw)).abs() <= 12.0 && y >= by - 8.0 && y <= by + bh + 8.0 { handle = "crop_r" }
+                    else if (y - by).abs() <= 12.0 && x >= bx - 8.0 && x <= bx + bw + 8.0 { handle = "crop_t" }
+                    else if (y - (by + bh)).abs() <= 12.0 && x >= bx - 8.0 && x <= bx + bw + 8.0 { handle = "crop_b" }
+                } else {
+                    if near_pt(x, y, bx + bw * 0.5, by - 18.0, 12.0) { handle = "rot" }
+                    else if near_pt(x, y, bx, by, 12.0) { handle = "tl" }
+                    else if near_pt(x, y, bx + bw, by, 12.0) { handle = "tr" }
+                    else if near_pt(x, y, bx, by + bh, 12.0) { handle = "bl" }
+                    else if near_pt(x, y, bx + bw, by + bh, 12.0) { handle = "br" }
+                    else if x >= bx && x <= bx + bw && y >= by && y <= by + bh { handle = "move" }
+                }
+
+                // If clicking on a visible overlay layer while a shot is selected (and not grabbing a corner/crop handle),
+                // select that layer directly on canvas!
+                if kind == "shot" && (handle == "move" || handle.is_empty()) && s.viewer.tool is .Select {
+                    if hit_visible_layer(s, x, y, w, h) is .Some(lid) {
+                        select(mut s, lid)
+                        if viewer_target_box(s, w, h) is .Some((_, lbx, lby, lbw, lbh, lcx, lcy, lsc, lrot)) {
+                            let _ = (lbx, lby, lbw, lbh)
+                            s.viewer.drag_active = true
+                            s.viewer.drag_target = "layer"
+                            s.viewer.drag_handle = "move"
+                            s.viewer.drag_x0 = x
+                            s.viewer.drag_y0 = y
+                            s.viewer.base_x = lcx
+                            s.viewer.base_y = lcy
+                            s.viewer.base_scale = lsc
+                            s.viewer.base_rot = lrot
+                            s.viewer.base_project = .Some(s.p.clone())
+                            return
+                        }
+                    }
+                }
+
+                if handle.is_empty() {
+                    if hit_visible_layer(s, x, y, w, h) is .Some(lid) {
+                        select(mut s, lid)
+                    }
+                    return
+                }
+
+                let obj = if kind == "layer" && s.layer() is .Some(ix) { s.p.layers[ix].clone() }
+                    else if s.shot() is .Some(ix) { s.p.shots[ix].motion.clone() }
+                    else { std.json.Value.Null }
+                s.viewer.drag_active = true
+                s.viewer.drag_target = kind
+                s.viewer.drag_handle = handle
+                s.viewer.drag_x0 = x
+                s.viewer.drag_y0 = y
+                s.viewer.base_x = cx_pct
+                s.viewer.base_y = cy_pct
+                s.viewer.base_scale = sc_pct
+                s.viewer.base_rot = rot
+                s.viewer.base_crop_l = v_f64(obj, "cropLeft", 0.0)
+                s.viewer.base_crop_r = v_f64(obj, "cropRight", 0.0)
+                s.viewer.base_crop_t = v_f64(obj, "cropTop", 0.0)
+                s.viewer.base_crop_b = v_f64(obj, "cropBottom", 0.0)
+                s.viewer.base_project = .Some(s.p.clone())
+            }
+        },
+        .Move { x, y, w, h } => {
+            if !s.viewer.drag_active || w < 10.0 || h < 10.0 { return }
+            let dx_pct = ((x - s.viewer.drag_x0) / w).to_f64() * 100.0
+            let dy_pct = ((y - s.viewer.drag_y0) / h).to_f64() * 100.0
+
+            if s.viewer.drag_target == "roi" {
+                if s.viewer.drag_handle == "roi_br" {
+                    s.creative.track_w = std.f64.clamp(s.viewer.base_w + ((x - s.viewer.drag_x0) / w).to_f64() * 2.0, 0.05, 0.8)
+                    s.creative.track_h = std.f64.clamp(s.viewer.base_h + ((y - s.viewer.drag_y0) / h).to_f64() * 2.0, 0.05, 0.8)
+                } else {
+                    s.creative.track_x = std.f64.clamp(s.viewer.base_x + ((x - s.viewer.drag_x0) / w).to_f64(), 0.05, 0.95)
+                    s.creative.track_y = std.f64.clamp(s.viewer.base_y + ((y - s.viewer.drag_y0) / h).to_f64(), 0.05, 0.95)
+                }
+                return
+            }
+
+            if s.viewer.drag_target == "mask" && s.shot() is .Some(ix) {
+                if s.p.shots[ix].motion.get_view("mask") is .Some(mv) {
+                    let copy = mv.to_owned()
+                    let pos = std.f64.clamp((x / w).to_f64(), 0.02, 0.98)
+                    set_json_f64(mut copy, "position", std.f64.round(pos * 1000.0) / 1000.0)
+                    set_shot_mask(mut s.p.shots[ix], copy)
+                    s.rev += 1
+                }
+                return
+            }
+
+            let target_is_layer = s.viewer.drag_target == "layer"
+            let obj = if target_is_layer {
+                let .Some(ix) = s.layer() else { return }
+                s.p.layers[ix].clone()
+            } else {
+                let .Some(ix) = s.shot() else { return }
+                ensure_shot_motion_obj(mut s, ix)
+            }
+
+            match s.viewer.drag_handle {
+                "move" => {
+                    let nx = std.f64.round((s.viewer.base_x + dx_pct) * 10.0) / 10.0
+                    let ny = std.f64.round((s.viewer.base_y + dy_pct) * 10.0) / 10.0
+                    // Magnetic snap to canvas center (50%, 50%) within 1.2%.
+                    let sx = if std.f64.abs(nx - 50.0) < 1.2 { 50.0 } else { nx }
+                    let sy = if std.f64.abs(ny - 50.0) < 1.2 { 50.0 } else { ny }
+                    set_json_f64(mut obj, "x", sx)
+                    set_json_f64(mut obj, "y", sy)
+                },
+                "tl" | "tr" | "bl" | "br" => {
+                    let sign_x = if s.viewer.drag_handle == "tl" || s.viewer.drag_handle == "bl" { -1.0 } else { 1.0 }
+                    let sign_y = if s.viewer.drag_handle == "tl" || s.viewer.drag_handle == "tr" { -1.0 } else { 1.0 }
+                    let delta = (dx_pct * sign_x + dy_pct * sign_y) * 1.2
+                    let next_sc = std.f64.clamp(std.f64.round((s.viewer.base_scale + delta) * 10.0) / 10.0, 10.0, 400.0)
+                    set_json_f64(mut obj, "scale", next_sc)
+                },
+                "rot" => {
+                    let cx = (s.viewer.base_x / 100.0).to_f32() * w
+                    let cy = (s.viewer.base_y / 100.0).to_f32() * h
+                    let a0 = std.f64.atan2((s.viewer.drag_y0 - cy).to_f64(), (s.viewer.drag_x0 - cx).to_f64())
+                    let a1 = std.f64.atan2((y - cy).to_f64(), (x - cx).to_f64())
+                    let deg = s.viewer.base_rot + (a1 - a0) * 180.0 / std.f64.PI
+                    let rounded = std.f64.round(deg * 2.0) / 2.0
+                    let snapped = if std.f64.abs(rounded) < 2.0 { 0.0 } else { rounded }
+                    set_json_f64(mut obj, "rotation", snapped)
+                },
+                "crop_l" => { set_json_f64(mut obj, "cropLeft", std.f64.clamp(std.f64.round((s.viewer.base_crop_l + dx_pct) * 10.0) / 10.0, 0.0, 48.0)) },
+                "crop_r" => { set_json_f64(mut obj, "cropRight", std.f64.clamp(std.f64.round((s.viewer.base_crop_r - dx_pct) * 10.0) / 10.0, 0.0, 48.0)) },
+                "crop_t" => { set_json_f64(mut obj, "cropTop", std.f64.clamp(std.f64.round((s.viewer.base_crop_t + dy_pct) * 10.0) / 10.0, 0.0, 48.0)) },
+                "crop_b" => { set_json_f64(mut obj, "cropBottom", std.f64.clamp(std.f64.round((s.viewer.base_crop_b - dy_pct) * 10.0) / 10.0, 0.0, 48.0)) },
+                _ => return,
+            }
+
+            if target_is_layer {
+                if s.layer() is .Some(ix) { s.p.layers[ix] = move obj }
+            } else if s.shot() is .Some(ix) {
+                s.p.shots[ix].motion = move obj
+            }
+            s.rev += 1
+        },
+        .Up => {
+            if !s.viewer.drag_active { return }
+            s.viewer.drag_active = false
+            s.viewer.drag_handle = ""
+            if std.mem.take(mut s.viewer.base_project) is .Some(was) {
+                if was != s.p {
+                    s.hist.mark(was, s.sel, "")
+                    touched(mut s)
+                }
+            }
+        },
+    }
+}
+
+/// Paints interactive viewer overlays: guides, transform/crop gizmos, Track ROI box,
+/// linear mask split line, and two-sided A|B trim HUD during timeline trim/roll/slip drags.
+pub fn viewer_overlay_paint(s: Studio, mut v: ui.View<StudioMsg>, w: f32, h: f32) {
+    v.col("viewer_gizmo", ui.Box.fill()) { mut v =>
+        v.decorative()
+        // 1. Safe-area (90% action, 80% title) & rule-of-thirds guides (`G`)
+        if s.viewer.guides {
+            let guide_c = rgb(TEXT).with_alpha(0.28)
+            for frac in [0.3333f32, 0.6667f32] {
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: w * frac, y: 0.0, w: 1.0, h }, fill: guide_c })
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: h * frac, w, h: 1.0 }, fill: guide_c })
+            }
+            // Action safe (90%) & Title safe (80%)
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: w * 0.05, y: h * 0.05, w: w * 0.9, h: h * 0.9 }, fill: ui.Color.clear(), border_w: 1.0, border_color: rgb(0x52c4ffu32).with_alpha(0.35) })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: w * 0.10, y: h * 0.10, w: w * 0.8, h: h * 0.8 }, fill: ui.Color.clear(), border_w: 1.0, border_color: rgb(0xe5a93bu32).with_alpha(0.45) })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: w * 0.5 - 8.0, y: h * 0.5 - 0.5, w: 16.0, h: 1.0 }, fill: guide_c })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: w * 0.5 - 0.5, y: h * 0.5 - 8.0, w: 1.0, h: 16.0 }, fill: guide_c })
+        }
+
+        // 2. Two-sided A|B Trim / Roll / Slip / Slide HUD while trimming on timeline
+        if s.gesture is .Some(g) && g.live && (g.grip is .Front | .Back | .Roll | .Slip | .Slide) {
+            let mode = match g.grip { .Roll => "ROLL", .Slip => "SLIP", .Slide => "SLIDE", .Front => "TRIM IN", _ => "TRIM OUT" }
+            let detail = s.readout()
+            let hud_w = std.f32.min(w - 16.0, 290.0)
+            let hx = (w - hud_w) * 0.5
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: hx, y: 10.0, w: hud_w, h: 26.0 }, fill: rgb(ROOT).with_alpha(0.88), radius: 5.0, border_w: 1.0, border_color: rgb(CRIMSON) })
+            let _ = v.paint_text("$mode  ·  $detail", ui.PaintText { at: ui.Rect { x: hx + 10.0, y: 16.0, w: hud_w - 20.0, h: 14.0 }, color: rgb(TEXT), font: ui.Font.sized(11.5, ui.FACE_TABULAR_MONO) })
+        }
+
+        // 3. Track ROI interactive cyan box (active on Frame -> Track)
+        if viewer_is_track_mode(s) {
+            let rx = (s.creative.track_x.to_f32() - s.creative.track_w.to_f32() * 0.5) * w
+            let ry = (s.creative.track_y.to_f32() - s.creative.track_h.to_f32() * 0.5) * h
+            let rw = s.creative.track_w.to_f32() * w
+            let rh = s.creative.track_h.to_f32() * h
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: rx, y: ry, w: rw, h: rh }, fill: rgb(0x38bdf8u32).with_alpha(0.14), border_w: 2.0, border_color: rgb(0x38bdf8u32), radius: 2.0 })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: rx + rw - 5.0, y: ry + rh - 5.0, w: 10.0, h: 10.0 }, fill: rgb(0x38bdf8u32), radius: 2.0 })
+            let _ = v.paint_text("TRACK ROI", ui.PaintText { at: ui.Rect { x: rx + 4.0, y: std.f32.max(2.0, ry - 15.0), w: 80.0, h: 12.0 }, color: rgb(0x38bdf8u32), font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD) })
+            return
+        }
+
+        // 4. Linear mask split-edge handle (active on Frame -> Mask)
+        if viewer_is_mask_mode(s) && s.shot() is .Some(ix) {
+            if s.p.shots[ix].motion.get_view("mask") is .Some(mv) && json_text(mv, "type") == "linear" {
+                let pos = v_f64(mv, "position", 0.5).to_f32()
+                let mx = std.f32.clamp(pos * w, 2.0, w - 2.0)
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: mx - 1.0, y: 0.0, w: 2.0, h }, fill: rgb(0xe5a93bu32) })
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: mx - 6.0, y: h * 0.5 - 6.0, w: 12.0, h: 12.0 }, fill: rgb(0xe5a93bu32), radius: 6.0, border_w: 1.5, border_color: rgb(ROOT) })
+                return
+            }
+        }
+
+        // 5. Transform / Crop handles on selected layer or transformed/cropping shot
+        if !s.viewer.show_overlays { return }
+        let show_box = s.layer().is_some() || s.viewer.tool is .Crop || s.viewer.drag_active
+            || (s.shot() is .Some(ix) && (
+                std.f64.abs(v_f64(s.p.shots[ix].motion, "x", 50.0) - 50.0) > 0.1
+                || std.f64.abs(v_f64(s.p.shots[ix].motion, "y", 50.0) - 50.0) > 0.1
+                || std.f64.abs(v_f64(s.p.shots[ix].motion, "scale", 100.0) - 100.0) > 0.1
+                || std.f64.abs(v_f64(s.p.shots[ix].motion, "rotation", 0.0)) > 0.1
+            ))
+        if !show_box { return }
+        let .Some((_, bx, by, bw, bh, cx_pct, cy_pct, sc_pct, rot)) = viewer_target_box(s, w, h) else { return }
+
+        let accent = if s.viewer.tool is .Crop { 0xe5a93bu32 } else { CRIMSON }
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: bx, y: by, w: bw, h: bh }, fill: ui.Color.clear(), border_w: 1.5, border_color: rgb(accent) })
+        if s.viewer.tool is .Crop {
+            // 4 edge crop bars
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: bx - 2.0, y: by + bh * 0.35, w: 4.0, h: bh * 0.3 }, fill: rgb(accent), radius: 2.0 })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: bx + bw - 2.0, y: by + bh * 0.35, w: 4.0, h: bh * 0.3 }, fill: rgb(accent), radius: 2.0 })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: bx + bw * 0.35, y: by - 2.0, w: bw * 0.3, h: 4.0 }, fill: rgb(accent), radius: 2.0 })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: bx + bw * 0.35, y: by + bh - 2.0, w: bw * 0.3, h: 4.0 }, fill: rgb(accent), radius: 2.0 })
+        } else {
+            // 4 corner scale knobs + top rotation stem/knob + center anchor crosshair
+            for (hx, hy) in [(bx, by), (bx + bw, by), (bx, by + bh), (bx + bw, by + bh)] {
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: hx - 4.5, y: hy - 4.5, w: 9.0, h: 9.0 }, fill: rgb(TEXT), radius: 2.0, border_w: 1.5, border_color: rgb(accent) })
+            }
+            let rkx = bx + bw * 0.5
+            let rky = by - 18.0
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: rkx - 0.5, y: rky + 4.0, w: 1.0, h: 14.0 }, fill: rgb(accent) })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: rkx - 4.5, y: rky - 4.5, w: 9.0, h: 9.0 }, fill: rgb(accent), radius: 4.5, border_w: 1.0, border_color: rgb(TEXT) })
+            let ax = bx + bw * 0.5
+            let ay = by + bh * 0.5
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: ax - 6.0, y: ay - 0.5, w: 12.0, h: 1.0 }, fill: rgb(TEXT).with_alpha(0.7) })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: ax - 0.5, y: ay - 6.0, w: 1.0, h: 12.0 }, fill: rgb(TEXT).with_alpha(0.7) })
+        }
+        if s.viewer.drag_active {
+            let readout = if s.viewer.tool is .Crop { "Crop" } else { "X ${std.f64.round(cx_pct).to_i64()}%  Y ${std.f64.round(cy_pct).to_i64()}%  ${std.f64.round(sc_pct).to_i64()}%  ${std.f64.round(rot).to_i64()}°" }
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 8.0, y: h - 28.0, w: 224.0, h: 20.0 }, fill: rgb(ROOT).with_alpha(0.85), radius: 4.0 })
+            let _ = v.paint_text(readout, ui.PaintText { at: ui.Rect { x: 14.0, y: h - 25.0, w: 214.0, h: 14.0 }, color: rgb(TEXT), font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO) })
+        }
+    }
+}
+
+/// Compact viewer toolstrip (Transform | Crop | Guides | Hide overlays | Scopes).
+pub fn viewer_controls_bar(s: Studio, mut v: ui.View<StudioMsg>) {
+    v.row("vtools", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+        chip(mut v, "vt_sel", "Move", s.viewer.tool is .Select, StudioMsg.Viewer(.SetTool(.Select)), true)
+        chip(mut v, "vt_crop", "Crop", s.viewer.tool is .Crop, StudioMsg.Viewer(.SetTool(.Crop)), true)
+        chip(mut v, "vt_guides", "Guides", s.viewer.guides, StudioMsg.Viewer(.ToggleGuides), true)
+        chip(mut v, "vt_ov", if s.viewer.show_overlays { "HUD" } else { "HUD off" }, s.viewer.show_overlays, StudioMsg.Viewer(.ToggleOverlays), true)
+        chip(mut v, "vt_sc", "Scopes", s.scopes.open, StudioMsg.Scope(.Toggle), true)
+    }
+}
+
+test "viewer direct transform, crop, track ROI and guides work with single-step undo" {
+    let layer = std.json.Value.parse("{\"id\":\"l1\",\"type\":\"text\",\"text\":\"Hello\",\"start_ms\":0,\"duration_ms\":2000,\"x\":50,\"y\":50,\"scale\":100,\"width\":40,\"height\":20}") ?? .Null
+    let p = Project {
+        id: "vw1",
+        name: "Viewer",
+        format: Format { width: 1920, height: 1080, fps: 30 },
+        shots: [Shot { id: "s1", name: "S1", kind: "media", video_path: "/v.mp4", duration_ms: 2000 }],
+        layers: [layer],
+    }
+    let s = new_studio("/tmp", "/tmp", move p)
+    select(mut s, "l1")
+
+    // Drag layer body right by 10% of viewer width (40px on 400px viewer).
+    viewer_action(mut s, .Down { x: 200.0, y: 112.5, w: 400.0, h: 225.0, shift: false })
+    assert s.viewer.drag_active && s.viewer.drag_handle == "move"
+    viewer_action(mut s, .Move { x: 240.0, y: 112.5, w: 400.0, h: 225.0 })
+    viewer_action(mut s, .Up)
+    assert std.f64.abs(v_f64(s.p.layers[0], "x", 50.0) - 60.0) < 0.2
+    // Single undo restores x=50.
+    act(mut s, .Undo)
+    assert std.f64.abs(v_f64(s.p.layers[0], "x", 50.0) - 50.0) < 0.2
+
+    // Crop mode on shot updates cropLeft.
+    select(mut s, "s1")
+    viewer_action(mut s, .SetTool(.Crop))
+    viewer_action(mut s, .Down { x: 2.0, y: 112.5, w: 400.0, h: 225.0, shift: false })
+    assert s.viewer.drag_active && s.viewer.drag_handle == "crop_l"
+    viewer_action(mut s, .Move { x: 42.0, y: 112.5, w: 400.0, h: 225.0 })
+    viewer_action(mut s, .Up)
+    assert std.f64.abs(v_f64(s.p.shots[0].motion, "cropLeft", 0.0) - 10.0) < 0.5
+
+    // Track ROI mode updates creative.track_x/y/w/h directly.
+    s.panel = .Clip
+    s.creative.tab = .Frame
+    s.creative.frame = .Track
+    viewer_action(mut s, .Down { x: 100.0, y: 112.5, w: 400.0, h: 225.0, shift: false })
+    assert std.f64.abs(s.creative.track_x - 0.25) < 0.02
+    viewer_action(mut s, .Up)
+
+    // Guides & overlays toggle cleanly.
+    viewer_action(mut s, .ToggleGuides)
+    assert s.viewer.guides
+    viewer_action(mut s, .ToggleOverlays)
+    assert !s.viewer.show_overlays
+}

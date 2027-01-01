@@ -8,6 +8,65 @@ priv fn pad2(n: u64) -> str {
     }
 }
 
+/// Returns the exact rational frame rate `(num, den)` for a project `Format`.
+/// Honors explicit `fps_num`/`fps_den` (e.g. `24000/1001`, `30000/1001`, `60000/1001`)
+/// and falls back to integer `fps/1` for 2.3/2.5 projects.
+pub fn effective_rate(f: Format) -> (u64, u64) {
+    if f.fps_num > 0 && f.fps_den > 0 && f.fps_num <= 240_000 && f.fps_den <= 10_000 {
+        return (f.fps_num, f.fps_den)
+    }
+    let fps_val = if f.fps == 0 || f.fps > 240 { 30u64 } else { f.fps }
+    (fps_val, 1u64)
+}
+
+/// Nominal integer timebase (e.g. 24000/1001 -> 24, 30000/1001 -> 30, 60000/1001 -> 60).
+pub fn nominal_fps(num: u64, den: u64) -> u64 {
+    if den == 0 { return 30u64 }
+    std.num.max(1u64, (num + den / 2u64) / den)
+}
+
+/// Human-readable frame rate label ("23.976", "24", "25", "29.97", "30", "59.94", "60").
+pub fn format_rate_label(f: Format) -> str {
+    let (num, den) = effective_rate(f)
+    if den == 1001 && num == 24000 { return "23.976" }
+    if den == 1001 && num == 30000 { return "29.97" }
+    if den == 1001 && num == 60000 { return "59.94" }
+    if den == 1 { return "$num" }
+    let r = std.f64.round(num.to_f64() / den.to_f64() * 1000.0) / 1000.0
+    "$r"
+}
+
+/// Applies a frame rate preset string ("23.976", "24", "25", "29.97", "30", "59.94", "60") to `Format`.
+pub fn apply_fps_label(mut f: Format, text: str) -> bool {
+    let t = text.trim()
+    if t == "23.976" || t == "23.98" {
+        f.fps = 24; f.fps_num = 24000; f.fps_den = 1001; f.drop_frame = false
+        return true
+    }
+    if t == "29.97" || t == "29.97df" {
+        f.fps = 30; f.fps_num = 30000; f.fps_den = 1001; f.drop_frame = true
+        return true
+    }
+    if t == "59.94" || t == "59.94df" {
+        f.fps = 60; f.fps_num = 60000; f.fps_den = 1001; f.drop_frame = true
+        return true
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(t)
+    if parsed is .Some(v) && v >= 1 && v <= 240 {
+        f.fps = v; f.fps_num = v; f.fps_den = 1; f.drop_frame = false
+        return true
+    }
+    false
+}
+
+/// Sample-accurate audio conversion helpers at 48 kHz.
+pub fn ms_to_samples_48k(ms: u64) -> u64 { ms * 48u64 }
+pub fn samples_to_ms_48k(samples: u64) -> u64 { (samples + 24u64) / 48u64 }
+pub fn frame_to_samples_48k(frame: u64, num: u64, den: u64) -> u64 {
+    if num == 0 { return 0u64 }
+    (frame * 48000u64 * den + num / 2u64) / num
+}
+
 pub fn format_timecode(frame: u64, fps: u64) -> str {
     let f = if fps == 0 { 30 } else { fps }
     let total_secs = frame / f
@@ -16,6 +75,35 @@ pub fn format_timecode(frame: u64, fps: u64) -> str {
     let mins = (total_secs % 3600) / 60
     let secs = total_secs % 60
     "${pad2(hours)}:${pad2(mins)}:${pad2(secs)}:${pad2(rem_frames)}"
+}
+
+/// SMPTE timecode supporting rational drop-frame (29.97 DF / 59.94 DF with `;`) and timeline start timecode.
+pub fn format_timecode_ext(frame: u64, num: u64, den: u64, drop_frame: bool, tc_start_frame: u64) -> str {
+    let nom = nominal_fps(num, den)
+    let total_f = tc_start_frame + frame
+    let is_df_30 = drop_frame && nom == 30 && den == 1001
+    let is_df_60 = drop_frame && nom == 60 && den == 1001
+    if is_df_30 {
+        let d = total_f / 17982u64
+        let m = total_f % 17982u64
+        let adj = total_f + 18u64 * d + (if m > 1u64 { 2u64 * ((m - 2u64) / 1798u64) } else { 0u64 })
+        let ff = adj % 30u64
+        let ss = (adj / 30u64) % 60u64
+        let mm = (adj / 1800u64) % 60u64
+        let hh = (adj / 108000u64) % 24u64
+        return "${pad2(hh)}:${pad2(mm)}:${pad2(ss)};${pad2(ff)}"
+    }
+    if is_df_60 {
+        let d = total_f / 35964u64
+        let m = total_f % 35964u64
+        let adj = total_f + 36u64 * d + (if m > 3u64 { 4u64 * ((m - 4u64) / 3596u64) } else { 0u64 })
+        let ff = adj % 60u64
+        let ss = (adj / 60u64) % 60u64
+        let mm = (adj / 3600u64) % 60u64
+        let hh = (adj / 216000u64) % 24u64
+        return "${pad2(hh)}:${pad2(mm)}:${pad2(ss)};${pad2(ff)}"
+    }
+    format_timecode(total_f, nom)
 }
 
 /// The length in ms that `compute_timeline` turns back into exactly `n` frames.
@@ -38,9 +126,10 @@ pub fn ms_to_nearest_frame(ms: u64, fps: u64) -> u64 {
 
 /// Computes exact drift-free timeline metrics using Blood's `pkg/timeline` rational timebase.
 pub fn compute_timeline(p: Project) -> TimelineSummary {
-    let fps_val = if p.format.fps == 0 || p.format.fps > 240 { 30 } else { p.format.fps }
+    let (num, den) = effective_rate(p.format)
+    let fps_val = nominal_fps(num, den)
     let tb = try {
-        timeline.Timebase.new(fps_val, 1)?
+        timeline.Timebase.new(num, den)?
     } catch {
         timeline.Error.Timeline { .. } => timeline.Timebase.NTSC_29_97,
     }
@@ -67,8 +156,8 @@ pub fn compute_timeline(p: Project) -> TimelineSummary {
             start_frame,
             end_frame,
             frames,
-            start_tc: format_timecode(start_frame, fps_val),
-            end_tc: format_timecode(end_frame, fps_val),
+            start_tc: format_timecode_ext(start_frame, num, den, p.format.drop_frame, p.format.tc_start_frame),
+            end_tc: format_timecode_ext(end_frame, num, den, p.format.drop_frame, p.format.tc_start_frame),
         }
         timings.push(move st)
         cursor_frame = end_frame
@@ -79,7 +168,7 @@ pub fn compute_timeline(p: Project) -> TimelineSummary {
         fps: fps_val,
         total_ms: cursor_ms,
         total_frames: cursor_frame,
-        timecode: format_timecode(cursor_frame, fps_val),
+        timecode: format_timecode_ext(cursor_frame, num, den, p.format.drop_frame, p.format.tc_start_frame),
         shots: move timings,
     }
 }
@@ -136,20 +225,124 @@ priv fn placed_audio(p: Project, tl: TimelineSummary) -> Vec<PlacedAudio> {
     out
 }
 
-/// Generates a DaVinci Resolve-compatible FCPXML 1.11 timeline using exact rational frame durations.
+priv fn fcpxml_time(frames: u64, num: u64, den: u64) -> str {
+    "${frames * den}/${num}s"
+}
+
+priv fn fcpxml_colorspace(color: str) -> str {
+    if color == "pq" { "9-16-9 (Rec. 2020 PQ)" }
+    else if color == "hlg" { "9-18-9 (Rec. 2020 HLG)" }
+    else { "1-1-1 (Rec. 709)" }
+}
+
+priv fn fcpxml_json_f64(v: std.json.Value, key: str, fallback: f64) -> f64 {
+    if v.get_view(key) is .Some(x) { x.as_f64() ?? fallback } else { fallback }
+}
+
+priv fn emit_fcpxml_transform(mut out: std.bytes.Bytes, m: std.json.Value, indent: str) {
+    if !(m is .Object { .. }) { return }
+    let x = fcpxml_json_f64(m, "x", 0.0)
+    let y = fcpxml_json_f64(m, "y", 0.0)
+    let scale = fcpxml_json_f64(m, "scale", 1.0)
+    let rot = fcpxml_json_f64(m, "rotation", 0.0)
+    if std.f64.abs(x) < 0.001 && std.f64.abs(y) < 0.001 && std.f64.abs(scale - 1.0) < 0.001 && std.f64.abs(rot) < 0.001 { return }
+    let pos_x = std.f64.round(x * 100.0) / 100.0
+    let pos_y = std.f64.round(y * 100.0) / 100.0
+    let sc = std.f64.round(scale * 1000.0) / 1000.0
+    let rt = std.f64.round(rot * 100.0) / 100.0
+    out.push_str("${indent}<adjust-transform position=\"${pos_x} ${pos_y}\" scale=\"${sc} ${sc}\" rotation=\"${rt}\"/>\n")
+}
+
+priv fn emit_fcpxml_timemap(mut out: std.bytes.Bytes, m: std.json.Value, trim: u64, frames: u64, num: u64, den: u64, fps: u64, indent: str) {
+    if !retimed(m) || frames == 0 { return }
+    let spec = motion_speed_spec(m)
+    let len_ms = frames_to_ms(frames, fps).to_f64()
+    out.push_str("${indent}<timeMap>\n")
+    for pt in spec.points {
+        let out_f = std.f64.round(pt.t * frames.to_f64()).to_u64()
+        let src_ms = integrate_speed_points(spec.points.view_of(), len_ms, pt.t * len_ms, false)
+        let src_f = trim + ms_to_nearest_frame(std.f64.round(src_ms).to_u64(), fps)
+        out.push_str("${indent}  <timept time=\"${fcpxml_time(out_f, num, den)}\" value=\"${fcpxml_time(src_f, num, den)}\" interp=\"linear\"/>\n")
+    }
+    out.push_str("${indent}</timeMap>\n")
+}
+
+priv struct PlacedOverlay {
+    ix: u64,
+    lane: u64,
+    at: u64,
+    frames: u64,
+    trim: u64,
+    has_video: bool,
+    path: str,
+    name: str,
+    val: std.json.Value,
+}
+
+priv fn placed_overlays(p: Project, tl: TimelineSummary) -> Vec<PlacedOverlay> {
+    let out: Vec<PlacedOverlay> = []
+    let lane_n: u64 = 1u64
+    for ix in 0..p.layers.len() {
+        let v = p.layers[ix]
+        if mcp_arg_bool(v, "hidden", false) { continue }
+        let kind = layer_kind(v)
+        if kind != "video" && kind != "image" { continue }
+        let path = json_text(v, "path")
+        if path.is_empty() { continue }
+        let at = ms_to_nearest_frame(ms_of(v, "start_ms"), tl.fps)
+        if at >= tl.total_frames { continue }
+        let raw_dur = ms_of(v, "duration_ms")
+        let want = if raw_dur == 0 { tl.total_frames - at } else { ms_to_nearest_frame(raw_dur, tl.fps) }
+        let frames = std.num.min(want, tl.total_frames - at)
+        if frames == 0 { continue }
+        out.push(PlacedOverlay {
+            ix,
+            lane: lane_n,
+            at,
+            frames,
+            trim: trim_ms_to_frame(ms_of(v, "trim_in_ms"), tl.fps),
+            has_video: kind == "video",
+            path,
+            name: layer_name(v),
+            val: v.clone(),
+        })
+        lane_n += 1u64
+    }
+    out
+}
+
+priv fn owner_spine_index(tl: TimelineSummary, at_frame: u64) -> u64 {
+    for i in 0..tl.shots.len() {
+        let st = tl.shots[i]
+        if at_frame >= st.start_frame && at_frame < st.end_frame { return i }
+    }
+    if tl.shots.is_empty() { 0u64 } else { tl.shots.len() - 1u64 }
+}
+
+/// Generates a DaVinci Resolve-compatible FCPXML 1.11 timeline using exact rational frame durations,
+/// real SDR/HDR color space metadata, overlay lanes, transitions, transforms, speed timeMaps,
+/// timeline markers, and audio roles/fades/pan/mute state.
 pub fn generate_fcpxml(p: Project) -> str {
     let tl = compute_timeline(p)
+    let (num, den) = effective_rate(p.format)
     let fps = tl.fps
     let width = if p.format.width == 0 { 1920 } else { p.format.width }
     let height = if p.format.height == 0 { 1080 } else { p.format.height }
     let sound = placed_audio(p, tl)
+    let overlays = placed_overlays(p, tl)
+    let has_transitions = p.shots.len() > 1 && p.shots.any(|s| fade_ms(s) > 0)
+    let tc_format = if p.format.drop_frame { "DF" } else { "NDF" }
+    let color_space = fcpxml_colorspace(p.delivery.color)
     let out = std.bytes.Bytes.new()
 
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
     out.push_str("<!DOCTYPE fcpxml>\n")
     out.push_str("<fcpxml version=\"1.11\">\n")
     out.push_str("  <resources>\n")
-    out.push_str("    <format id=\"r1\" name=\"FFVideoFormat${width}x${height}p${fps}\" frameDuration=\"1/${fps}s\" width=\"${width}\" height=\"${height}\" colorSpace=\"1-1-1 (Rec. 709)\"/>\n")
+    out.push_str("    <format id=\"r1\" name=\"FFVideoFormat${width}x${height}p${format_rate_label(p.format)}\" frameDuration=\"${den}/${num}s\" width=\"${width}\" height=\"${height}\" colorSpace=\"${color_space}\"/>\n")
+    if has_transitions {
+        out.push_str("    <effect id=\"re1\" name=\"Cross Dissolve\" uid=\".../Transitions.localized/Dissolves.localized/Cross Dissolve.localized/Cross Dissolve.motn\"/>\n")
+    }
 
     for idx in 0..p.shots.len() {
         let shot = p.shots[idx]
@@ -159,15 +352,23 @@ pub fn generate_fcpxml(p: Project) -> str {
         let used = trim + tl.shots[idx].frames
         let have = trim_ms_to_frame(shot.source_ms, fps)
         let has_audio = if !shot.video_path.is_empty() { "1" } else { "0" }
-        out.push_str("    <asset id=\"r${idx + 2}\" name=\"${xml_escape(shot.name)}\" start=\"0/${fps}s\" duration=\"${if have > used { have } else { used }}/${fps}s\" hasVideo=\"1\" format=\"r1\" hasAudio=\"${has_audio}\">\n")
+        let asset_start = fcpxml_time(shot.source_tc_frame, num, den)
+        let asset_dur = fcpxml_time(if have > used { have } else { used }, num, den)
+        out.push_str("    <asset id=\"r${idx + 2}\" name=\"${xml_escape(shot.name)}\" start=\"${asset_start}\" duration=\"${asset_dur}\" hasVideo=\"1\" format=\"r1\" hasAudio=\"${has_audio}\">\n")
         out.push_str("      <media-rep kind=\"original-media\" src=\"${xml_escape(file_url_escape(media_path))}\"/>\n")
+        out.push_str("    </asset>\n")
+    }
+    for ov in overlays {
+        let dur_f = ov.trim + ov.frames
+        out.push_str("    <asset id=\"rl${ov.ix + 1}\" name=\"${xml_escape(ov.name)}\" start=\"0/${num}s\" duration=\"${fcpxml_time(dur_f, num, den)}\" hasVideo=\"1\" format=\"r1\" hasAudio=\"${if ov.has_video { "1" } else { "0" }}\">\n")
+        out.push_str("      <media-rep kind=\"original-media\" src=\"${xml_escape(file_url_escape(ov.path))}\"/>\n")
         out.push_str("    </asset>\n")
     }
     for a in sound {
         let c = p.audio_clips[a.ix]
         let have = trim_ms_to_frame(c.source_ms, fps)
         let used = a.trim + a.frames
-        out.push_str("    <asset id=\"ra${a.ix + 1}\" name=\"${xml_escape(c.name)}\" start=\"0/${fps}s\" duration=\"${if have > used { have } else { used }}/${fps}s\" hasAudio=\"1\" audioSources=\"1\">\n")
+        out.push_str("    <asset id=\"ra${a.ix + 1}\" name=\"${xml_escape(c.name)}\" start=\"${fcpxml_time(c.source_tc_frame, num, den)}\" duration=\"${fcpxml_time(if have > used { have } else { used }, num, den)}\" hasAudio=\"1\" audioSources=\"1\">\n")
         out.push_str("      <media-rep kind=\"original-media\" src=\"${xml_escape(file_url_escape(c.path))}\"/>\n")
         out.push_str("    </asset>\n")
     }
@@ -176,35 +377,84 @@ pub fn generate_fcpxml(p: Project) -> str {
     out.push_str("  <library>\n")
     out.push_str("    <event name=\"${xml_escape(p.name)}\">\n")
     out.push_str("      <project name=\"${xml_escape(p.name)}\">\n")
-    out.push_str("        <sequence format=\"r1\" duration=\"${tl.total_frames}/${fps}s\" tcStart=\"0/1s\" tcFormat=\"NDF\" audioLayout=\"stereo\" audioRate=\"48k\">\n")
+    out.push_str("        <sequence format=\"r1\" duration=\"${fcpxml_time(tl.total_frames, num, den)}\" tcStart=\"${fcpxml_time(p.format.tc_start_frame, num, den)}\" tcFormat=\"${tc_format}\" audioLayout=\"stereo\" audioRate=\"48k\">\n")
     out.push_str("          <spine>\n")
 
     for sidx in 0..p.shots.len() {
         let shot = p.shots[sidx]
         let st = tl.shots[sidx]
+        if sidx > 0 {
+            let fms = fade_ms(shot)
+            if fms > 0 {
+                let tf = std.num.max(1u64, ms_to_nearest_frame(fms, fps))
+                let half = tf / 2u64
+                let tr_off = if st.start_frame > half { st.start_frame - half } else { 0u64 }
+                let tr_name = if shot.transition_spec is .Some(sp) { transition_display_name(sp) } else { "Cross Dissolve" }
+                out.push_str("            <transition name=\"${xml_escape(tr_name)}\" offset=\"${fcpxml_time(tr_off, num, den)}\" duration=\"${fcpxml_time(tf, num, den)}\">\n")
+                out.push_str("              <filter-video ref=\"re1\" name=\"Cross Dissolve\"/>\n")
+                out.push_str("            </transition>\n")
+            }
+        }
         let trim = trim_ms_to_frame(shot.trim_in_ms, fps)
-        let has_media = !shot.video_path.is_empty() || !shot.image_path.is_empty()
+        let has_media = shot.kind != "gap" && (!shot.video_path.is_empty() || !shot.image_path.is_empty())
         let tag = if has_media { "asset-clip" } else { "gap" }
+        let base_start = if has_media { shot.source_tc_frame + trim } else { 0u64 }
         if has_media {
-            out.push_str("            <asset-clip ref=\"r${sidx + 2}\" offset=\"${st.start_frame}/${fps}s\" name=\"${xml_escape(shot.name)}\" start=\"${trim}/${fps}s\" duration=\"${st.frames}/${fps}s\" format=\"r1\">\n")
-            if shot.volume != 100 {
-                out.push_str("              <adjust-volume amount=\"${volume_db(shot.volume)}\"/>\n")
+            out.push_str("            <asset-clip ref=\"r${sidx + 2}\" offset=\"${fcpxml_time(st.start_frame, num, den)}\" name=\"${xml_escape(shot.name)}\" start=\"${fcpxml_time(base_start, num, den)}\" duration=\"${fcpxml_time(st.frames, num, den)}\" format=\"r1\">\n")
+            emit_fcpxml_transform(mut out, shot.motion, "              ")
+            emit_fcpxml_timemap(mut out, shot.motion, trim, st.frames, num, den, fps, "              ")
+            let effective_vol = if p.muted.contains("video") || (retimed(shot.motion) && !shot_retime_audio(shot.motion)) { 0u64 } else { shot.volume }
+            if effective_vol != 100 {
+                out.push_str("              <adjust-volume amount=\"${volume_db(effective_vol)}\"/>\n")
             }
         } else {
-            out.push_str("            <gap name=\"${xml_escape(shot.name)} (Unrendered)\" offset=\"${st.start_frame}/${fps}s\" start=\"0/${fps}s\" duration=\"${st.frames}/${fps}s\">\n")
+            let gap_name = if shot.kind == "gap" { shot.name.clone() } else { "${shot.name} (Unrendered)" }
+            out.push_str("            <gap name=\"${xml_escape(gap_name)}\" offset=\"${fcpxml_time(st.start_frame, num, den)}\" start=\"0/${num}s\" duration=\"${fcpxml_time(st.frames, num, den)}\">\n")
         }
-        // Voice and music hang off the first clip, on that clip's own clock.
-        if sidx == 0 {
-            let base = if has_media { trim } else { 0 }
-            for a in sound {
-                let c = p.audio_clips[a.ix]
-                let (lane, role) = if c.track == "voice" { ("-1", "dialogue") } else if c.track == "effect" { ("-3", "effects") } else { ("-2", "music") }
-                out.push_str("              <asset-clip ref=\"ra${a.ix + 1}\" lane=\"${lane}\" offset=\"${base + a.at}/${fps}s\" name=\"${xml_escape(c.name)}\" start=\"${a.trim}/${fps}s\" duration=\"${a.frames}/${fps}s\" audioRole=\"${role}\">\n")
-                if c.volume != 100 {
+
+        // Attach timeline markers belonging to this spine clip.
+        for mk in p.markers {
+            let mf = ms_to_nearest_frame(mk.at_ms, fps)
+            if owner_spine_index(tl, mf) != sidx { continue }
+            let local_f = if mf >= st.start_frame { mf - st.start_frame } else { 0u64 }
+            let note_attr = if mk.kind.is_empty() || mk.kind == "marker" { "" } else { " note=\"${xml_escape(mk.kind)}\"" }
+            out.push_str("              <marker start=\"${fcpxml_time(base_start + local_f, num, den)}\" duration=\"${den}/${num}s\" value=\"${xml_escape(if mk.name.is_empty() { mk.id.clone() } else { mk.name.clone() })}\"${note_attr}/>\n")
+        }
+
+        // Attach secondary video/image overlay lanes overlapping this spine clip.
+        for ov in overlays {
+            if owner_spine_index(tl, ov.at) != sidx { continue }
+            let rel_at = if ov.at >= st.start_frame { ov.at - st.start_frame } else { 0u64 }
+            out.push_str("              <asset-clip ref=\"rl${ov.ix + 1}\" lane=\"${ov.lane}\" offset=\"${fcpxml_time(base_start + rel_at, num, den)}\" name=\"${xml_escape(ov.name)}\" start=\"${fcpxml_time(ov.trim, num, den)}\" duration=\"${fcpxml_time(ov.frames, num, den)}\" format=\"r1\">\n")
+            emit_fcpxml_transform(mut out, ov.val, "                ")
+            out.push_str("              </asset-clip>\n")
+        }
+
+        // Attach audio clips to the spine clip that owns their start frame.
+        for a in sound {
+            if owner_spine_index(tl, a.at) != sidx { continue }
+            let c = p.audio_clips[a.ix]
+            let (lane, role) = if c.track == "voice" { ("-1", "dialogue") } else if c.track == "effect" { ("-3", "effects") } else { ("-2", "music") }
+            let rel_at = if a.at >= st.start_frame { a.at - st.start_frame } else { 0u64 }
+            let muted_attr = if p.muted.contains(sound_lane(c.track)) { " enabled=\"0\"" } else { "" }
+            out.push_str("              <asset-clip ref=\"ra${a.ix + 1}\" lane=\"${lane}\" offset=\"${fcpxml_time(base_start + rel_at, num, den)}\" name=\"${xml_escape(c.name)}\" start=\"${fcpxml_time(c.source_tc_frame + a.trim, num, den)}\" duration=\"${fcpxml_time(a.frames, num, den)}\" audioRole=\"${role}\"${muted_attr}>\n")
+            let (fin_ms, fout_ms) = fades_of(c, frames_to_ms(a.frames, fps))
+            let has_fades = fin_ms > 0 || fout_ms > 0
+            if c.volume != 100 || has_fades {
+                if has_fades {
+                    out.push_str("                <adjust-volume amount=\"${volume_db(c.volume)}\">\n")
+                    if fin_ms > 0 { out.push_str("                  <fadeIn duration=\"${fcpxml_time(std.num.max(1u64, ms_to_nearest_frame(fin_ms, fps)), num, den)}\"/>\n") }
+                    if fout_ms > 0 { out.push_str("                  <fadeOut duration=\"${fcpxml_time(std.num.max(1u64, ms_to_nearest_frame(fout_ms, fps)), num, den)}\"/>\n") }
+                    out.push_str("                </adjust-volume>\n")
+                } else {
                     out.push_str("                <adjust-volume amount=\"${volume_db(c.volume)}\"/>\n")
                 }
-                out.push_str("              </asset-clip>\n")
             }
+            let pan = clip_pan(c)
+            if pan != 0 {
+                out.push_str("                <adjust-panner amount=\"${pan}\"/>\n")
+            }
+            out.push_str("              </asset-clip>\n")
         }
         out.push_str("            </$tag>\n")
     }
@@ -232,10 +482,11 @@ priv fn pad3(n: u64) -> str {
 /// Generates a standard CMX 3600 EDL for DaVinci Resolve and other NLEs.
 pub fn generate_edl(p: Project) -> str {
     let tl = compute_timeline(p)
+    let (num, den) = effective_rate(p.format)
     let fps = tl.fps
     let out = std.bytes.Bytes.new()
     out.push_str("TITLE: ${p.name}\n")
-    out.push_str("FCM: NON-DROP FRAME\n\n")
+    out.push_str("FCM: ${if p.format.drop_frame { "DROP FRAME" } else { "NON-DROP FRAME" }}\n\n")
 
     let idx: u64 = 0
     for shot in p.shots {
@@ -244,10 +495,10 @@ pub fn generate_edl(p: Project) -> str {
         let end_f: u64 = if st_opt is .Some(v) { v.end_frame } else { fps * 3 }
         let frames: u64 = if st_opt is .Some(v) { v.frames } else { fps * 3 }
         let trim = trim_ms_to_frame(shot.trim_in_ms, fps)
-        let src_in = format_timecode(trim, fps)
-        let src_out = format_timecode(trim + frames, fps)
-        let rec_in = format_timecode(start_f, fps)
-        let rec_out = format_timecode(end_f, fps)
+        let src_in = format_timecode_ext(trim, num, den, p.format.drop_frame, shot.source_tc_frame)
+        let src_out = format_timecode_ext(trim + frames, num, den, p.format.drop_frame, shot.source_tc_frame)
+        let rec_in = format_timecode_ext(start_f, num, den, p.format.drop_frame, p.format.tc_start_frame)
+        let rec_out = format_timecode_ext(end_f, num, den, p.format.drop_frame, p.format.tc_start_frame)
         let ev = pad3(idx + 1)
         out.push_str("${ev}  AX       V     C        ${src_in} ${src_out} ${rec_in} ${rec_out}\n")
         out.push_str("* FROM CLIP NAME: ${shot.name}\n")
@@ -258,6 +509,11 @@ pub fn generate_edl(p: Project) -> str {
         }
         out.push_str("\n")
         idx += 1
+    }
+    for mk in p.markers {
+        let mf = ms_to_nearest_frame(mk.at_ms, fps)
+        let tc = format_timecode_ext(mf, num, den, p.format.drop_frame, p.format.tc_start_frame)
+        out.push_str("* MARKER ${tc} ${mk.name}${if mk.kind.is_empty() || mk.kind == "marker" { "" } else { " (${mk.kind})" }}\n")
     }
 
     bytes_to_str_lossy(move out)
@@ -326,4 +582,42 @@ test "handoff files carry trims, sound and volume" {
     assert xml.contains("lane=\"-2\" offset=\"15/30s\" name=\"Score\" start=\"0/30s\" duration=\"90/30s\"")
     assert !xml.contains("Not generated yet")
     assert generate_edl(p).contains("00:00:00:15 00:00:02:15 00:00:00:00 00:00:02:00")
+}
+
+test "rational timebases, SMPTE drop-frame timecodes, sample math and optical flow work" {
+    let f = Format {}
+    assert apply_fps_label(mut f, "29.97")
+    assert effective_rate(f) == (30000u64, 1001u64) && f.drop_frame && format_rate_label(f) == "29.97"
+    // Frame 1800 at 29.97 DF skips 00:01:00;00 and 00:01:00;01 -> lands on 00:01:00;02!
+    assert format_timecode_ext(1800u64, 30000u64, 1001u64, true, 0u64) == "00:01:00;02"
+    // Frame 17982 at 29.97 DF is exact 10-minute mark -> 00:10:00;00 (no drop on 10th minute!).
+    assert format_timecode_ext(17982u64, 30000u64, 1001u64, true, 0u64) == "00:10:00;00"
+    // 59.94 DF drops 4 frames on minute 1 -> 00:01:00;04.
+    assert format_timecode_ext(3600u64, 60000u64, 1001u64, true, 0u64) == "00:01:00;04"
+    // Sample-accurate conversions.
+    assert ms_to_samples_48k(1000u64) == 48000u64 && samples_to_ms_48k(48000u64) == 1000u64
+    assert frame_to_samples_48k(24000u64, 24000u64, 1001u64) == 48048000u64
+
+    // Pure-Blood blend & optical flow interpolation on a shifting bright square (moves +4 px right).
+    let w: i32 = 32i32
+    let h: i32 = 32i32
+    let total = w.to_u64() * h.to_u64() * 4u64
+    let a = Vec.filled<f32>(total, 0.0f32)
+    let b = Vec.filled<f32>(total, 0.0f32)
+    let out_blend = Vec.filled<f32>(total, 0.0f32)
+    let out_flow = Vec.filled<f32>(total, 0.0f32)
+    for y in 8i32..24i32 {
+        for x in 8i32..16i32 {
+            let ia = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+            a[ia] = 1.0f32; a[ia + 1u64] = 1.0f32; a[ia + 2u64] = 1.0f32; a[ia + 3u64] = 1.0f32
+            let ib = (y.to_u64() * w.to_u64() + (x + 4i32).to_u64()) * 4u64
+            b[ib] = 1.0f32; b[ib + 1u64] = 1.0f32; b[ib + 2u64] = 1.0f32; b[ib + 3u64] = 1.0f32
+        }
+    }
+    crimson_blood_blend_frames(mut out_blend, a.view_of(), b.view_of(), w.to_u64() * h.to_u64(), 0.5f32)
+    assert std.f32.abs(out_blend[(16u64 * 32u64 + 10u64) * 4u64] - 0.5f32) < 0.01f32
+    crimson_blood_optical_flow_blend(mut out_flow, a.view_of(), b.view_of(), w, h, 0.5f32)
+    // At alpha=0.5, the moving square center should be bright around x=14 (shifted +2 px from 8..16 -> 10..18).
+    let mid_px = out_flow[(16u64 * 32u64 + 14u64) * 4u64]
+    assert mid_px > 0.7f32
 }

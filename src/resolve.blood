@@ -1,12 +1,161 @@
 namespace dxd_crimson
 
 @derive(std.Json, std.Eq)
+pub struct ResolvePreflightItem {
+    pub id: str,
+    pub kind: str,
+    /// "editable" | "approximated" | "bake_recommended" | "omitted"
+    pub category: str,
+    pub reason: str,
+}
+
+@derive(std.Json, std.Eq)
+pub struct ResolvePreflightReport {
+    pub project_id: str,
+    pub editable: u64 = 0,
+    pub approximated: u64 = 0,
+    pub bake_recommended: u64 = 0,
+    pub omitted: u64 = 0,
+    pub items: Vec<ResolvePreflightItem> = [],
+    pub summary: str = "",
+}
+
+@derive(std.Json, std.Eq)
 pub struct ResolveSyncResult {
     pub ok: bool,
     pub fcpxml_path: str,
     pub edl_path: str,
     pub resolve_connected: bool,
     pub log: str,
+    /// "synced" | "degraded_fallback" | "offline_exported" | "preflight" | "failed"
+    pub status: str = "",
+    pub warnings: Vec<str> = [],
+    pub fallback_used: bool = false,
+    pub clips_missing: Vec<str> = [],
+}
+
+/// Audits every element of a project before Resolve handoff and classifies it as
+/// `editable`, `approximated`, `bake_recommended`, or `omitted`.
+pub fn resolve_preflight(p: Project) -> ResolvePreflightReport {
+    let report = ResolvePreflightReport { project_id: p.id.clone() }
+    for s in p.shots {
+        if s.kind == "gap" {
+            report.editable += 1
+            report.items.push(ResolvePreflightItem { id: s.id.clone(), kind: "gap", category: "editable", reason: "Timeline gap transfers as native FCPXML gap." })
+            continue
+        }
+        if s.video_path.is_empty() && s.image_path.is_empty() {
+            report.omitted += 1
+            report.items.push(ResolvePreflightItem { id: s.id.clone(), kind: "shot", category: "omitted", reason: "Shot has no rendered media yet; transfers as placeholder gap." })
+            continue
+        }
+        let needs_bake = has_mask(s) || has_color_grade(s) || is_scene(s) || s.kind == "title_card" || s.kind == "website" || s.kind == "compound"
+        if needs_bake {
+            report.bake_recommended += 1
+            let why = if has_mask(s) { "Crimson mask/key should be baked to ProRes intermediate for pixel-exact Resolve conform." }
+                else if has_color_grade(s) { "Crimson inline grade/LUT is not native FCPXML; bake or re-grade in Resolve." }
+                else { "Generated 3D/graphic shot transfers best as a baked ProRes intermediate with handles." }
+            report.items.push(ResolvePreflightItem { id: s.id.clone(), kind: "shot", category: "bake_recommended", reason: why })
+        } else {
+            report.editable += 1
+            report.items.push(ResolvePreflightItem { id: s.id.clone(), kind: "shot", category: "editable", reason: "Original camera media transfers cleanly with trims and source timecode." })
+        }
+        if s.transition_spec is .Some(sp) && sp.kind != "fade" && sp.kind != "dissolve" {
+            report.approximated += 1
+            report.items.push(ResolvePreflightItem { id: "${s.id}:transition", kind: "transition", category: "approximated", reason: "Custom transition '${sp.kind}' approximates as Cross Dissolve in FCPXML." })
+        }
+        if retimed(s.motion) {
+            let spec = motion_speed_spec(s.motion)
+            if spec.points.len() > 2 || shot_interp_mode(s.motion) != "nearest" {
+                report.approximated += 1
+                report.items.push(ResolvePreflightItem { id: "${s.id}:speed", kind: "speed", category: "approximated", reason: "Multi-point speed ramp / optical-flow interpolation transfers via FCPXML timeMap." })
+            } else {
+                report.editable += 1
+                report.items.push(ResolvePreflightItem { id: "${s.id}:speed", kind: "speed", category: "editable", reason: "Constant speed retime transfers via FCPXML timeMap." })
+            }
+        }
+    }
+    for i in 0..p.layers.len() {
+        let l = p.layers[i]
+        let lid = json_text(l, "id")
+        let kind = layer_kind(l)
+        if mcp_arg_bool(l, "hidden", false) {
+            report.omitted += 1
+            report.items.push(ResolvePreflightItem { id: lid, kind: "layer", category: "omitted", reason: "Hidden layer omitted from FCPXML." })
+        } else if kind == "video" || kind == "image" {
+            report.editable += 1
+            report.items.push(ResolvePreflightItem { id: lid, kind: "layer", category: "editable", reason: "Overlay $kind transfers on secondary FCPXML lane." })
+        } else {
+            report.bake_recommended += 1
+            report.items.push(ResolvePreflightItem { id: lid, kind: "layer", category: "bake_recommended", reason: "Motion '$kind' graphic layer is Crimson-native; bake graphics pass for Resolve." })
+        }
+    }
+    if p.mixer is .Some(m) {
+        let has_fx = m.sidechain.enabled || m.loudness_lufs < -1.0
+            || [m.video, m.voice, m.music, m.effects, m.master].any(|b| b.hpf_hz >= 20 || b.comp.enabled || b.reverb.enabled || std.f64.abs(b.eq.low_db) > 0.1 || std.f64.abs(b.eq.mid_db) > 0.1 || std.f64.abs(b.eq.high_db) > 0.1)
+        if has_fx {
+            report.approximated += 1
+            report.items.push(ResolvePreflightItem { id: "mixer", kind: "audio_mixer", category: "approximated", reason: "Bus EQ/Compressor/Reverb/Sidechain do not map to FCPXML; export stems for exact Fairlight parity." })
+        }
+    }
+    for c in p.audio_clips {
+        if c.path.is_empty() {
+            report.omitted += 1
+            report.items.push(ResolvePreflightItem { id: c.id.clone(), kind: "audio", category: "omitted", reason: "Unrendered audio clip omitted from FCPXML." })
+        } else {
+            report.editable += 1
+            report.items.push(ResolvePreflightItem { id: c.id.clone(), kind: "audio", category: "editable", reason: "Audio clip transfers with lane, role, fades, and pan." })
+        }
+    }
+    report.summary = "${report.editable} editable, ${report.approximated} approximated, ${report.bake_recommended} bake-recommended, ${report.omitted} omitted"
+    report
+}
+
+/// Selectively bakes Crimson-only composites (masks, inline grades, Motion graphics) into ProRes 422 HQ
+/// intermediates with `handle_frames` handles, leaving raw camera cuts pointing to original camera media.
+pub fn bake_for_resolve(
+    root: str,
+    repo_root: str,
+    p: Project,
+    handle_frames: u64,
+) -> (Project, Vec<str>) needs { Av, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    let out = p.clone()
+    let baked_ids: Vec<str> = []
+    let tl = compute_timeline(p)
+    let bake_dir = std.path.join(project_subdir(root, p.id, "exports")?, "resolve-bake")
+    try { std.sys.Fs.make_dir_all(bake_dir.clone())? } catch {
+        e => fail crimson_err("fs_error", "Could not create resolve-bake folder: $e"),
+    }
+    let handle_ms = frames_to_ms(handle_frames, tl.fps)
+    for ix in 0..out.shots.len() {
+        let s = out.shots[ix].clone()
+        if s.video_path.is_empty() && s.image_path.is_empty() { continue }
+        let needs_bake = has_mask(s) || has_color_grade(s)
+        if !needs_bake { continue }
+        let sub = out.clone()
+        let baked_shot = s.clone()
+        let lead = std.num.min(baked_shot.trim_in_ms, handle_ms)
+        let extra_tail = if baked_shot.source_ms > baked_shot.trim_in_ms + baked_shot.duration_ms {
+            std.num.min(baked_shot.source_ms - (baked_shot.trim_in_ms + baked_shot.duration_ms), handle_ms)
+        } else { 0u64 }
+        baked_shot.trim_in_ms = baked_shot.trim_in_ms - lead
+        baked_shot.duration_ms = baked_shot.duration_ms + lead + extra_tail
+        sub.shots = [baked_shot]
+        sub.layers = []
+        sub.audio_clips = []
+        sub.delivery = Delivery { codec: "prores422hq", color: p.delivery.color.clone(), quality: "high", width: p.format.width, height: p.format.height }
+        let (ex, _) = export_media(root, repo_root, sub, "", false)?
+        if !ex.master_mp4.is_empty() {
+            let dest = std.path.join(bake_dir, "${s.id}-baked.mov")
+            let _ = try std.sys.Fs.copy_file(ex.master_mp4.clone(), dest.clone())
+            out.shots[ix].video_path = dest
+            out.shots[ix].trim_in_ms = lead
+            out.shots[ix].source_ms = s.duration_ms + lead + extra_tail
+            out.shots[ix].motion = .Null
+            baked_ids.push(s.id.clone())
+        }
+    }
+    (out, baked_ids)
 }
 
 /// Writes the FCPXML 1.11 + CMX 3600 EDL timelines and returns their paths. Files only.
@@ -32,8 +181,13 @@ pub fn export_resolve_files(root: str, move p: Project) -> (Project, str, str) n
     (move saved, fcpxml_path, edl_path)
 }
 
-/// Writes FCPXML/EDL and, unless mode is "fcpxml", builds the timeline in DaVinci Resolve through its
-/// scripting bridge. Files only: saving the project is the caller's.
+/// Writes FCPXML/EDL and builds or renders the timeline in DaVinci Resolve through its scripting bridge.
+/// Modes:
+/// - `"fcpxml"`: export FCPXML 1.11 + EDL only (`status: "offline_exported"`).
+/// - `"preflight"`: run Resolve compatibility preflight report without invoking Resolve.
+/// - `"sync"`: push FCPXML 1.11 into DaVinci Resolve as a new timeline.
+/// - `"render"` / `"render_current"`: render the CURRENT graded timeline already open in Resolve (no `--fcpxml`!).
+/// - `"render_synced"`: push fresh FCPXML and immediately render it in Resolve.
 pub fn resolve_sync_media(
     root: str,
     repo_root: str,
@@ -41,12 +195,24 @@ pub fn resolve_sync_media(
     mode: str,
     lut_path: str,
 ) -> ResolveSyncResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
-    let (fcpxml_path, edl_path) = write_resolve_files(root, p)?
     let effective_mode = if mode.is_empty() { "sync" } else { mode.clone() }
-    let res = ResolveSyncResult { ok: true, fcpxml_path, edl_path, resolve_connected: false, log: "" }
+    if effective_mode == "preflight" {
+        let rep = resolve_preflight(p)
+        return ResolveSyncResult {
+            ok: true,
+            fcpxml_path: "",
+            edl_path: "",
+            resolve_connected: false,
+            log: std.json.encode(rep),
+            status: "preflight",
+        }
+    }
+    let (fcpxml_path, edl_path) = write_resolve_files(root, p)?
+    let res = ResolveSyncResult { ok: true, fcpxml_path, edl_path, resolve_connected: false, log: "", status: "offline_exported" }
 
     if effective_mode == "fcpxml" {
-        res.log = "Exported FCPXML 1.11 and CMX 3600 EDL (import into DaVinci Resolve with File, Import, Timeline)."
+        let pf = resolve_preflight(p)
+        res.log = "Exported FCPXML 1.11 and CMX 3600 EDL (${pf.summary}). Import into DaVinci Resolve with File, Import, Timeline."
         return res
     }
     let bridge_py = std.path.join(repo_root, "bridges/resolve/resolve_bridge.py")
@@ -65,19 +231,38 @@ pub fn resolve_sync_media(
     defer remove_if_exists(proj_json)
     try { std.sys.write_text(proj_json, std.json.encode(p))? } catch { e => fail crimson_err("fs_error", "failed writing $proj_json: $e") }
 
-    let args: Vec<str> = [bridge_py, "--mode", effective_mode.clone(), "--project-json", proj_json.clone(), "--fcpxml", res.fcpxml_path.clone()]
+    let bridge_mode = if effective_mode == "render_current" || effective_mode == "render_synced" { "render" } else { effective_mode.clone() }
+    let args: Vec<str> = [bridge_py, "--mode", bridge_mode.clone(), "--project-json", proj_json.clone()]
+    // Only pass --fcpxml on "sync" or explicit "render_synced"; "render"/"render_current" delivers the graded Resolve timeline!
+    if effective_mode == "sync" || effective_mode == "render_synced" {
+        args.append_cloned(["--fcpxml", res.fcpxml_path.clone()])
+    }
     if !lut_path.is_empty() { args.append_cloned(["--lut", lut_path.clone()]) }
-    if effective_mode == "render" {
+    if bridge_mode == "render" {
         args.append_cloned(["--render-out", std.path.join(project_subdir(root, p.id, "exports")?, "${p.id}-resolve-deliver.mp4")])
     }
 
-    let timeout_s: u64 = if effective_mode == "render" { 3600 } else { 300 }
+    let timeout_s: u64 = if bridge_mode == "render" { 3600 } else { 300 }
     let out = run_cmd(py_bin, args, repo_root, timeout_s)?
-    // Exit 0 means done or Resolve is unreachable: the FCPXML/EDL are ready for manual import.
     res.ok = exit_code_of(out.status) == 0
     if (try std.json.Value.parse(out.stdout.trim())) is .Ok(v) {
         if v.get_view("connected") is .Some(cv) { res.resolve_connected = cv.as_bool() ?? false }
+        if v.get_view("fallback_used") is .Some(fv) { res.fallback_used = fv.as_bool() ?? false }
+        if v.get_view("warnings") is .Some(wv) && wv is .List { items } {
+            for i in 0..items.len() {
+                if items[i].as_str() is .Some(s) { res.warnings.push(s.clone()) }
+            }
+        }
+        if v.get_view("clips_missing") is .Some(mv) && mv is .List { items } {
+            for i in 0..items.len() {
+                if items[i].as_str() is .Some(s) { res.clips_missing.push(s.clone()) }
+            }
+        }
     }
+    res.status = if !res.ok { "failed" }
+        else if !res.resolve_connected { "offline_exported" }
+        else if res.fallback_used || !res.warnings.is_empty() { "degraded_fallback" }
+        else { "synced" }
     res.log = if !out.stdout.is_empty() { out.stdout.clone() } else { out.stderr.clone() }
     res
 }
@@ -91,8 +276,49 @@ pub fn resolve_sync_project(
 ) -> (Project, ResolveSyncResult) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
     let res = resolve_sync_media(root, repo_root, p, mode, lut_path)?
     let now = load_project(root, p.id)?
-    now.exports.fcpxml_path = res.fcpxml_path.clone()
-    now.exports.edl_path = res.edl_path.clone()
+    if !res.fcpxml_path.is_empty() { now.exports.fcpxml_path = res.fcpxml_path.clone() }
+    if !res.edl_path.is_empty() { now.exports.edl_path = res.edl_path.clone() }
     let saved = save_project(root, move now)?
     (move saved, move res)
+}
+
+test "resolve preflight, FCPXML 1.11 upgrades and portability LUT/mask refs work" {
+    let mask_motion = std.json.Value.parse("{\"x\":10,\"y\":-5,\"scale\":1.25,\"rotation\":3,\"lutPath\":\"/luts/film.cube\",\"mask\":{\"type\":\"alpha_file\",\"maskPath\":\"/masks/s1.mov\"}}") ?? .Null
+    let layer_v = std.json.Value.parse("{\"id\":\"ov-1\",\"type\":\"video\",\"name\":\"B-Roll\",\"path\":\"/tmp/broll.mp4\",\"start_ms\":1000,\"duration_ms\":1500,\"scale\":0.5}") ?? .Null
+    let p = Project {
+        id: "rpref",
+        name: "Resolve Audit",
+        format: Format { width: 1920, height: 1080, fps: 30, fps_num: 30000, fps_den: 1001, drop_frame: true, tc_start_frame: 108000 },
+        delivery: Delivery { color: "pq" },
+        shots: [
+            Shot { id: "s1", name: "Raw A", kind: "media", video_path: "/tmp/a.mp4", duration_ms: 2000, source_ms: 4000, motion: mask_motion },
+            Shot { id: "s2", name: "Cut B", kind: "media", video_path: "/tmp/b.mp4", duration_ms: 1500, source_ms: 3000, transition: "fade", transition_ms: 500 },
+            Shot { id: "s3", name: "Missing", kind: "media", duration_ms: 1000 },
+        ],
+        audio_clips: [
+            AudioClip { id: "a1", track: "voice", name: "VO", path: "/tmp/vo.wav", start_ms: 2000, duration_ms: 1000, source_ms: 1000, pan: .Some(-40) },
+        ],
+        layers: [layer_v],
+        markers: [TimelineMarker { id: "m1", name: "VFX Note", at_ms: 500, kind: "vfx" }],
+        muted: ["voice"],
+    }
+    let pf = resolve_preflight(p)
+    assert pf.bake_recommended >= 1 && pf.omitted >= 1 && pf.editable >= 2
+
+    let xml = generate_fcpxml(p)
+    assert xml.contains("frameDuration=\"1001/30000s\"")
+    assert xml.contains("colorSpace=\"9-16-9 (Rec. 2020 PQ)\"")
+    assert xml.contains("tcFormat=\"DF\"")
+    assert xml.contains("<transition name=\"Cross Dissolve\"")
+    assert xml.contains("<adjust-transform position=\"10.0 -5.0\" scale=\"1.25 1.25\" rotation=\"3.0\"/>")
+    assert xml.contains("<marker ") && xml.contains("VFX Note")
+    assert xml.contains("lane=\"1\"") && xml.contains("B-Roll")
+    assert xml.contains("enabled=\"0\"") && xml.contains("<adjust-panner amount=\"-40\"/>")
+
+    // Portability collects lutPath and maskPath inside shot.motion!
+    provide { std.sys.MemFs } {
+        let refs = project_file_refs("/mem", p)?
+        assert refs.any(|r| r.path == "/luts/film.cube")
+        assert refs.any(|r| r.path == "/masks/s1.mov")
+    }
 }

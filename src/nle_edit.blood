@@ -1,0 +1,510 @@
+namespace dxd_crimson
+
+// Core NLE timeline architecture: persistent tracks, track locks & sync locks,
+// unified sync-aware trims/deletes, slide edit, gaps/slugs, detachable linked A/V,
+// compound clips and ruler marker helpers.
+
+pub fn default_tracks() -> Vec<TimelineTrack> {
+    [
+        TimelineTrack { id: "v2", name: "Overlays", kind: "video", role: "over", order: 0, locked: false, muted: false, solo: false, targeted: true, sync_lock: true },
+        TimelineTrack { id: "v1", name: "Video 1", kind: "video", role: "video", order: 1, locked: false, muted: false, solo: false, targeted: true, sync_lock: true },
+        TimelineTrack { id: "a1", name: "Voice", kind: "audio", role: "voice", order: 2, locked: false, muted: false, solo: false, targeted: true, sync_lock: true },
+        TimelineTrack { id: "a2", name: "Music", kind: "audio", role: "music", order: 3, locked: false, muted: false, solo: false, targeted: true, sync_lock: false },
+        TimelineTrack { id: "a3", name: "Effects", kind: "audio", role: "effect", order: 4, locked: false, muted: false, solo: false, targeted: true, sync_lock: true },
+    ]
+}
+
+pub fn effective_tracks(p: Project) -> Vec<TimelineTrack> {
+    if p.tracks.is_empty() { default_tracks() } else { p.tracks.clone() }
+}
+
+pub fn ensure_tracks(mut p: Project) {
+    if p.tracks.is_empty() { p.tracks = default_tracks() }
+}
+
+pub fn find_track_index(p: Project, id_or_role: str) -> Option<u64> {
+    for i in 0..p.tracks.len() {
+        if p.tracks[i].id == id_or_role || p.tracks[i].role == id_or_role { return .Some(i) }
+    }
+    .None
+}
+
+pub fn add_track(mut p: Project, kind: str, role: str, name: str) -> TimelineTrack fails { CrimsonError } {
+    let k = if kind == "video" { "video" } else { "audio" }
+    let r = if !role.trim().is_empty() {
+        role.trim().clone()
+    } else if k == "video" { "over" } else { "effect" }
+    if !["over", "video", "voice", "music", "effect"].any(|x| x == r) {
+        fail crimson_err("bad_track", "Choose track role: over, video, voice, music or effect.")
+    }
+    ensure_tracks(mut p)
+    let prefix = if k == "video" { "v" } else { "a" }
+    let n = 1u64
+    let id = ""
+    loop {
+        let cand = "$prefix$n"
+        if !p.tracks.any(|t| t.id == cand) { id = cand; break }
+        n += 1
+    }
+    let label = if !name.trim().is_empty() { name.trim().clone() } else if k == "video" { "Video $n" } else { "Audio $n" }
+    let tr = TimelineTrack {
+        id,
+        name: label,
+        kind: k,
+        role: r.clone(),
+        order: p.tracks.len(),
+        locked: false,
+        muted: false,
+        solo: false,
+        targeted: true,
+        sync_lock: r != "music",
+    }
+    p.tracks.push(tr.clone())
+    tr
+}
+
+pub fn toggle_track_lock(mut p: Project, id_or_role: str) -> bool {
+    ensure_tracks(mut p)
+    let .Some(ix) = find_track_index(p, id_or_role) else { return false }
+    p.tracks[ix].locked = !p.tracks[ix].locked
+    p.tracks[ix].locked
+}
+
+pub fn set_track_lock(mut p: Project, id_or_role: str, locked: bool) -> bool {
+    ensure_tracks(mut p)
+    let .Some(ix) = find_track_index(p, id_or_role) else { return false }
+    p.tracks[ix].locked = locked
+    true
+}
+
+pub fn toggle_track_sync_lock(mut p: Project, id_or_role: str) -> bool {
+    ensure_tracks(mut p)
+    let .Some(ix) = find_track_index(p, id_or_role) else { return false }
+    p.tracks[ix].sync_lock = !p.tracks[ix].sync_lock
+    p.tracks[ix].sync_lock
+}
+
+pub fn toggle_track_target(mut p: Project, id_or_role: str) -> bool {
+    ensure_tracks(mut p)
+    let .Some(ix) = find_track_index(p, id_or_role) else { return false }
+    p.tracks[ix].targeted = !p.tracks[ix].targeted
+    p.tracks[ix].targeted
+}
+
+pub fn is_lane_locked(p: Project, lane: str) -> bool {
+    if p.tracks.is_empty() { return false }
+    for t in p.tracks {
+        if (t.id == lane || t.role == lane) && t.locked { return true }
+    }
+    false
+}
+
+pub fn is_lane_sync_locked(p: Project, lane: str) -> bool {
+    for t in effective_tracks(p) {
+        if t.id == lane || t.role == lane { return t.sync_lock }
+    }
+    lane != "music"
+}
+
+pub fn is_clip_locked(p: Project, id: str) -> bool {
+    if find_shot_index(p, id).is_some() { return is_lane_locked(p, "video") }
+    if find_audio_index(p, id) is .Some(ix) {
+        let c = p.audio_clips[ix]
+        if !c.track_id.is_empty() && is_lane_locked(p, c.track_id) { return true }
+        return is_lane_locked(p, sound_lane(c.track))
+    }
+    if find_layer_index(p, id) is .Some(ix) {
+        if mcp_arg_bool(p.layers[ix], "locked", false) { return true }
+        let tid = json_text(p.layers[ix], "track_id")
+        if !tid.is_empty() && is_lane_locked(p, tid) { return true }
+        return is_lane_locked(p, "over")
+    }
+    false
+}
+
+/// Expands a selection with any clips sharing a non-empty `link_group`.
+pub fn linked_selection_ids(p: Project, ids: Vec<str>) -> Vec<str> {
+    let groups: Vec<str> = []
+    for id in ids {
+        if find_shot_index(p, id) is .Some(ix) {
+            let g = p.shots[ix].link_group.clone()
+            if !g.is_empty() && !groups.contains(g) { groups.push(g) }
+        } else if find_audio_index(p, id) is .Some(ix) {
+            let g = p.audio_clips[ix].link_group.clone()
+            if !g.is_empty() && !groups.contains(g) { groups.push(g) }
+        }
+    }
+    if groups.is_empty() { return ids.clone() }
+    let out = ids.clone()
+    for s in p.shots {
+        if !s.link_group.is_empty() && groups.contains(s.link_group) && !out.contains(s.id) {
+            out.push(s.id.clone())
+        }
+    }
+    for c in p.audio_clips {
+        if !c.link_group.is_empty() && groups.contains(c.link_group) && !out.contains(c.id) {
+            out.push(c.id.clone())
+        }
+    }
+    out
+}
+
+priv fn can_shift_audio_track(p: Project, lane: str, tid: str) -> bool {
+    if !tid.is_empty() && is_lane_locked(p, tid) { return false }
+    if is_lane_locked(p, lane) { return false }
+    if !tid.is_empty() { is_lane_sync_locked(p, tid) } else { is_lane_sync_locked(p, lane) }
+}
+
+/// Shifts unlocked, sync-locked secondary items (overlays, audio clips, markers) starting at or after
+/// `pivot_frame` by `delta_frames` (positive shifts right, negative shifts left).
+pub fn shift_synced_after(mut p: Project, tl: TimelineSummary, pivot_frame: u64, delta_frames: i64) {
+    if delta_frames == 0 { return }
+    let fps = tl.fps
+    for i in 0..p.audio_clips.len() {
+        if p.audio_clips[i].anchor.is_some() { continue }
+        let lane = sound_lane(p.audio_clips[i].track)
+        if !can_shift_audio_track(p, lane, p.audio_clips[i].track_id) { continue }
+        let (start, _) = audio_span(p, tl, i)
+        if start >= pivot_frame {
+            let next = start.to_i64() + delta_frames
+            let clamped = if next < 0 { 0u64 } else { next.to_u64() }
+            p.audio_clips[i].planned_ms = .None
+            p.audio_clips[i].start_ms = frames_to_ms(clamped, fps)
+        }
+    }
+    if !is_lane_locked(p, "over") && is_lane_sync_locked(p, "over") {
+        for i in 0..p.layers.len() {
+            if mcp_arg_bool(p.layers[i], "locked", false) { continue }
+            let (start, _) = layer_span(p, tl, i)
+            if start >= pivot_frame {
+                let next = start.to_i64() + delta_frames
+                let clamped = if next < 0 { 0u64 } else { next.to_u64() }
+                move_layer(mut p, i, clamped, fps)
+            }
+        }
+    }
+    let pivot_ms = frames_to_ms(pivot_frame, fps)
+    let delta_ms = if delta_frames > 0 {
+        frames_to_ms(pivot_frame + delta_frames.to_u64(), fps).to_i64() - pivot_ms.to_i64()
+    } else {
+        let back = delta_frames.abs().to_u64()
+        let to_f = if pivot_frame > back { pivot_frame - back } else { 0u64 }
+        frames_to_ms(to_f, fps).to_i64() - pivot_ms.to_i64()
+    }
+    for i in 0..p.markers.len() {
+        if p.markers[i].at_ms >= pivot_ms {
+            let nm = p.markers[i].at_ms.to_i64() + delta_ms
+            p.markers[i].at_ms = if nm < 0 { 0u64 } else { nm.to_u64() }
+        }
+    }
+}
+
+/// Unified shot trim used across desktop, CLI, MCP, and API.
+/// `edge`: "front" | "end" | "duration".
+/// For "front": positive `delta_frames` cuts into start (shortens shot); negative extends start earlier.
+/// For "end": positive `delta_frames` extends end later; negative shortens end earlier.
+/// For "duration": `delta_frames` is target frame length.
+pub fn synced_trim_shot(mut p: Project, id: str, edge: str, delta_frames: i64, ripple_synced: bool) -> i64 fails { CrimsonError } {
+    if is_lane_locked(p, "video") { fail crimson_err("track_locked", "Video track is locked.") }
+    let tl = compute_timeline(p)
+    let .Some(ix) = find_shot_index(p, id) else { fail crimson_err("bad_shot", "Select a shot to trim.") }
+    let old_frames = tl.shots[ix].frames
+    let pivot = if edge == "front" { tl.shots[ix].start_frame } else { tl.shots[ix].end_frame }
+    if edge == "duration" {
+        let want = if delta_frames < MIN_CLIP_FRAMES.to_i64() { MIN_CLIP_FRAMES } else { delta_frames.to_u64() }
+        set_shot_frames(mut p, ix, want, tl.fps)
+    } else if edge == "end" {
+        let want_i = old_frames.to_i64() + delta_frames
+        let want = if want_i < MIN_CLIP_FRAMES.to_i64() { MIN_CLIP_FRAMES } else { want_i.to_u64() }
+        set_shot_frames(mut p, ix, want, tl.fps)
+    } else {
+        trim_shot_start(mut p, tl, ix, delta_frames)
+    }
+    let after = compute_timeline(p)
+    let new_frames = after.shots[ix].frames
+    let diff = new_frames.to_i64() - old_frames.to_i64()
+    if diff != 0 && (ripple_synced || p.sync_lock) {
+        shift_synced_after(mut p, tl, pivot, diff)
+    }
+    let _ = retime_anchored_cues(mut p)
+    diff
+}
+
+/// Slide edit: moves shot `id` earlier (negative `delta_frames`) or later (positive `delta_frames`)
+/// by adjusting the previous shot's out point and the next shot's in point while keeping the
+/// sliding shot's own duration/content and the overall timeline length unchanged.
+pub fn slide_shot(mut p: Project, id: str, delta_frames: i64) -> i64 fails { CrimsonError } {
+    if is_lane_locked(p, "video") { fail crimson_err("track_locked", "Video track is locked.") }
+    let tl = compute_timeline(p)
+    let .Some(ix) = find_shot_index(p, id) else { fail crimson_err("bad_shot", "Shot '$id' not found.") }
+    if ix == 0 || ix + 1 >= p.shots.len() {
+        fail crimson_err("bad_slide", "Slide requires clips both before and after '${p.shots[ix].name}'.")
+    }
+    if delta_frames == 0 { return 0 }
+    let prev_f = tl.shots[ix - 1].frames
+    let next_f = tl.shots[ix + 1].frames
+    let fps = tl.fps
+    let applied = delta_frames
+    if applied > 0 {
+        // Sliding right: previous shot grows, next shot trims its front.
+        let prev_max = if shot_room(p.shots[ix - 1], fps) is .Some(room) {
+            if room > prev_f { room - prev_f } else { 0u64 }
+        } else { applied.to_u64() }
+        let next_max = if next_f > MIN_CLIP_FRAMES { next_f - MIN_CLIP_FRAMES } else { 0u64 }
+        let cap = std.num.min(applied.to_u64(), std.num.min(prev_max, next_max))
+        applied = cap.to_i64()
+    } else {
+        // Sliding left: previous shot shrinks, next shot reveals earlier head handles.
+        let want = (-applied).to_u64()
+        let prev_max = if prev_f > MIN_CLIP_FRAMES { prev_f - MIN_CLIP_FRAMES } else { 0u64 }
+        let next_trim = trim_ms_to_frame(p.shots[ix + 1].trim_in_ms, fps)
+        let cap = std.num.min(want, std.num.min(prev_max, next_trim))
+        applied = -(cap.to_i64())
+    }
+    if applied == 0 { return 0 }
+    set_shot_frames(mut p, ix - 1, (prev_f.to_i64() + applied).to_u64(), fps)
+    let mid_tl = compute_timeline(p)
+    trim_shot_start(mut p, mid_tl, ix + 1, applied)
+    let _ = retime_anchored_cues(mut p)
+    applied
+}
+
+/// Inserts an explicit blank slug/gap clip on the primary video storyline.
+pub fn insert_gap_shot(mut p: Project, at_index: u64, frames: u64) -> str fails { CrimsonError } {
+    if is_lane_locked(p, "video") { fail crimson_err("track_locked", "Video track is locked.") }
+    let fps = if p.format.fps == 0 { 30 } else { p.format.fps }
+    let count = std.num.max(MIN_CLIP_FRAMES, frames)
+    let id = next_shot_id(p)
+    let gap = Shot {
+        id: id.clone(),
+        name: "Gap",
+        kind: "gap",
+        duration_ms: frames_to_ms(count, fps),
+        status: "ready",
+    }
+    let idx = std.num.min(at_index, p.shots.len())
+    let tl = compute_timeline(p)
+    let pivot = if idx < tl.shots.len() { tl.shots[idx].start_frame } else { tl.total_frames }
+    if (try p.shots.insert(idx, move gap)).is_err() {
+        fail crimson_err("bad_edit", "Could not insert gap clip.")
+    }
+    if p.sync_lock { shift_synced_after(mut p, tl, pivot, count.to_i64()) }
+    let _ = retime_anchored_cues(mut p)
+    id
+}
+
+/// Detaches a shot's embedded camera audio into a linked AudioClip on the voice/effects lane,
+/// silencing the shot's own audio while preserving link_group sync.
+pub fn detach_shot_audio(mut p: Project, shot_id: str) -> str fails { CrimsonError } {
+    if is_lane_locked(p, "video") { fail crimson_err("track_locked", "Video track is locked.") }
+    let tl = compute_timeline(p)
+    let .Some(ix) = find_shot_index(p, shot_id) else { fail crimson_err("not_found", "Shot '$shot_id' not found.") }
+    let s = p.shots[ix].clone()
+    if s.video_path.is_empty() { fail crimson_err("no_audio", "Shot '${s.name}' has no video audio to detach.") }
+    let aid = next_audio_id(p)
+    let group = if !s.link_group.is_empty() { s.link_group.clone() } else { "link-${s.id}" }
+    p.shots[ix].link_group = group.clone()
+    let vol = if s.volume == 0 { 100u64 } else { s.volume }
+    p.shots[ix].volume = 0
+    let clip = AudioClip {
+        id: aid.clone(),
+        track: "voice",
+        track_id: "a1",
+        name: "${s.name} (Audio)",
+        path: s.video_path.clone(),
+        start_ms: tl.shots[ix].start_ms,
+        trim_in_ms: s.trim_in_ms,
+        duration_ms: s.duration_ms,
+        source_ms: s.source_ms,
+        volume: vol,
+        auto_duck: false,
+        fade_in_ms: .Some(0),
+        fade_out_ms: .Some(0),
+        status: "ready",
+        link_group: group,
+        trim_in_samples: s.trim_in_samples,
+        duration_samples: s.duration_samples,
+        source_tc_frame: s.source_tc_frame,
+    }
+    p.audio_clips.push(move clip)
+    aid
+}
+
+/// Packages selected contiguous shots into a nested sub-timeline and replaces them with a
+/// single `kind: "compound"` clip referencing that sub-timeline.
+pub fn create_compound_clip(root: str, mut p: Project, shot_ids: Vec<str>, name: str) -> (str, str) needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    if is_lane_locked(p, "video") { fail crimson_err("track_locked", "Video track is locked.") }
+    let indices: Vec<u64> = []
+    for i in 0..p.shots.len() {
+        if shot_ids.contains(p.shots[i].id) { indices.push(i) }
+    }
+    if indices.is_empty() { fail crimson_err("bad_compound", "Select at least one shot to make a compound clip.") }
+    let first = indices[0]
+    let last = indices[indices.len() - 1]
+    if last - first + 1 != indices.len() {
+        fail crimson_err("bad_compound", "Select contiguous shots to group into a compound clip.")
+    }
+    let label = if name.trim().is_empty() { "Compound ${first + 1}–${last + 1}" } else { name.trim().clone() }
+    let sub = add_timeline(root, p, false, label.clone())?
+    let total_ms = 0u64
+    let preview_video = ""
+    let preview_img = ""
+    for i in first..last + 1 {
+        let sh = p.shots[i].clone()
+        total_ms += sh.duration_ms
+        if preview_video.is_empty() && !sh.video_path.is_empty() { preview_video = sh.video_path.clone() }
+        if preview_img.is_empty() && !sh.image_path.is_empty() { preview_img = sh.image_path.clone() }
+        sub.shots.push(move sh)
+    }
+    let saved_sub = save_project(root, move sub)?
+    let cid = next_shot_id(p)
+    let comp = Shot {
+        id: cid.clone(),
+        name: label,
+        kind: "compound",
+        duration_ms: std.num.max(100u64, total_ms),
+        source_ms: total_ms,
+        video_path: preview_video,
+        image_path: preview_img,
+        compound_timeline: saved_sub.id.clone(),
+        status: "ready",
+    }
+    let kept: Vec<Shot> = []
+    for i in 0..p.shots.len() {
+        if i == first { kept.push(comp.clone()) }
+        else if i < first || i > last { kept.push(p.shots[i].clone()) }
+    }
+    p.shots = kept
+    let _ = retime_anchored_cues(mut p)
+    (cid, saved_sub.id)
+}
+
+/// Expands a compound clip back into its constituent shots in place.
+pub fn flatten_compound_clip(root: str, mut p: Project, shot_id: str) -> u64 needs { std.sys.Fs } fails { CrimsonError } {
+    if is_lane_locked(p, "video") { fail crimson_err("track_locked", "Video track is locked.") }
+    let .Some(ix) = find_shot_index(p, shot_id) else { fail crimson_err("not_found", "Shot '$shot_id' not found.") }
+    let s = p.shots[ix].clone()
+    if s.kind != "compound" || s.compound_timeline.is_empty() {
+        fail crimson_err("bad_compound", "Shot '${s.name}' is not a compound clip.")
+    }
+    let sub = load_project(root, s.compound_timeline)?
+    if sub.shots.is_empty() { fail crimson_err("bad_compound", "Compound timeline has no shots.") }
+    let out: Vec<Shot> = []
+    for i in 0..p.shots.len() {
+        if i == ix {
+            for child in sub.shots {
+                let copy = child.clone()
+                if p.shots.any(|e| e.id == copy.id) || out.any(|e| e.id == copy.id) {
+                    change_shot_id(mut copy, next_shot_id(Project { shots: out.clone(), ..p.clone() }))
+                }
+                out.push(move copy)
+            }
+        } else {
+            out.push(p.shots[i].clone())
+        }
+    }
+    p.shots = out
+    let _ = retime_anchored_cues(mut p)
+    sub.shots.len()
+}
+
+/// Adds a marker at `head_frame`, or removes an existing marker on the same frame.
+/// Returns `(added, marker_id)`.
+pub fn toggle_marker_at_head(mut p: Project, head_frame: u64, name: str, color: str) -> (bool, str) {
+    let fps = if p.format.fps == 0 { 30 } else { p.format.fps }
+    for i in 0..p.markers.len() {
+        if ms_to_nearest_frame(p.markers[i].at_ms, fps) == head_frame {
+            let gone = p.markers[i].id.clone()
+            let _ = p.markers.try_remove(i)
+            return (false, gone)
+        }
+    }
+    let label = if name.trim().is_empty() { "Marker ${p.markers.len() + 1}" } else { name.trim().clone() }
+    let tint = if color.trim().is_empty() { "#ff2e4c" } else { color.trim().clone() }
+    let m = add_marker(mut p, frames_to_ms(head_frame, fps), label, "marker", tint)
+    (true, m.id)
+}
+
+/// Jumps to the previous (`forward == false`) or next (`forward == true`) marker frame.
+pub fn jump_marker(p: Project, head_frame: u64, forward: bool) -> Option<u64> {
+    let fps = if p.format.fps == 0 { 30 } else { p.format.fps }
+    let frames: Vec<u64> = []
+    for m in list_markers(p) {
+        let f = ms_to_nearest_frame(m.at_ms, fps)
+        if !frames.contains(f) { frames.push(f) }
+    }
+    frames.sort()
+    if forward {
+        for f in frames { if f > head_frame { return .Some(f) } }
+        .None
+    } else {
+        let best: Option<u64> = .None
+        for f in frames { if f < head_frame { best = .Some(f) } }
+        best
+    }
+}
+
+/// Available head and tail handle frames for a shot: `(head_handles, tail_handles)`.
+pub fn shot_handles(s: Shot, fps: u64) -> (u64, u64) {
+    let head = trim_ms_to_frame(s.trim_in_ms, fps)
+    let tail = if shot_room(s, fps) is .Some(room) {
+        let used = ms_to_nearest_frame(s.duration_ms, fps)
+        if room > used { room - used } else { 0u64 }
+    } else { 0u64 }
+    (head, tail)
+}
+
+test "tracks, locks, sync-aware trims, slide edit, detach audio, gap and markers" {
+    let p = Project {
+        id: "nle-test",
+        name: "NLE",
+        format: Format { width: 1920, height: 1080, fps: 30 },
+        sync_lock: true,
+        shots: [
+            Shot { id: "shot-01", name: "A", kind: "media", video_path: "/a.mp4", duration_ms: 2000, source_ms: 6000, trim_in_ms: 0 },
+            Shot { id: "shot-02", name: "B", kind: "media", video_path: "/b.mp4", duration_ms: 2000, source_ms: 6000, trim_in_ms: 1000 },
+            Shot { id: "shot-03", name: "C", kind: "media", video_path: "/c.mp4", duration_ms: 2000, source_ms: 6000, trim_in_ms: 1000 },
+        ],
+        audio_clips: [
+            AudioClip { id: "audio-01", track: "voice", path: "/vo.wav", start_ms: 2500, duration_ms: 1000, source_ms: 1000 },
+            AudioClip { id: "audio-02", track: "music", path: "/bg.wav", start_ms: 2500, duration_ms: 4000, source_ms: 4000 },
+        ],
+        markers: [TimelineMarker { id: "m1", at_ms: 3000, name: "Beat", kind: "marker", color: "#ff2e4c" }],
+    }
+    // Synced end trim shortens shot-01 by 15 frames (-500ms); voice + marker follow, music stays put.
+    let diff = synced_trim_shot(mut p, "shot-01", "end", -15, true)?
+    assert diff == -15
+    assert compute_timeline(p).shots[0].frames == 45
+    assert p.audio_clips[0].start_ms == 2000
+    assert p.audio_clips[1].start_ms == 2500
+    assert p.markers[0].at_ms == 2500
+
+    // Slide shot-02 right by 10 frames: total length unchanged, shot-02 duration unchanged.
+    let before_total = compute_timeline(p).total_frames
+    let slid = slide_shot(mut p, "shot-02", 10)?
+    assert slid == 10
+    let after = compute_timeline(p)
+    assert after.total_frames == before_total
+    assert after.shots[0].frames == 55
+    assert after.shots[1].frames == 60
+    assert after.shots[2].frames == 50
+
+    // Detach audio links video + voice clip and silences shot volume.
+    let aid = detach_shot_audio(mut p, "shot-02")?
+    assert p.shots[1].volume == 0 && !p.shots[1].link_group.is_empty()
+    let linked = linked_selection_ids(p, ["shot-02"])
+    assert linked.contains("shot-02") && linked.contains(aid)
+
+    // Gap insert & marker toggle/jump.
+    let gid = insert_gap_shot(mut p, 1, 30)?
+    assert p.shots[1].id == gid && p.shots[1].kind == "gap" && !shot_needs_render(p, p.shots[1])
+    let (added, _) = toggle_marker_at_head(mut p, 10, "Cue", "")
+    assert added && jump_marker(p, 0, true) == .Some(10)
+    let (added2, _) = toggle_marker_at_head(mut p, 10, "", "")
+    assert !added2
+
+    // Track lock blocks trims.
+    let locked = toggle_track_lock(mut p, "video")
+    assert locked && is_clip_locked(p, "shot-01")
+    assert (try synced_trim_shot(mut p, "shot-01", "end", -5, false)) is .Err(_)
+}

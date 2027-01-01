@@ -353,7 +353,59 @@ static const double early = .001;
     if (![path isKindOfClass:NSString.class] || graphicsOnly) path = @"";
     [self open:path hdr:hdr];
     double srcTime = sourceTime(clip, m, localMS, past);
-    CIImage *source = [self frame:srcTime reverse:[m[@"reverse"] isEqual:@YES]];
+    BOOL rev = [m[@"reverse"] isEqual:@YES];
+    CIImage *source = nil;
+    NSString *interp = string(m[@"interp"]);
+    if (!graphicsOnly && _track && CrimsonRetimed(m) && ([interp isEqual:@"blend"] || [interp isEqual:@"optical_flow"])) {
+        double srcFps = _track.nominalFrameRate > 1.0 ? _track.nominalFrameRate : MAX(1.0, [clip[@"fps"] doubleValue]);
+        double step = 1.0 / srcFps;
+        double t0 = floor(srcTime / step) * step;
+        double frac = MIN(1.0, MAX(0.0, (srcTime - t0) / step));
+        if (frac > 0.02 && frac < 0.98) {
+            CIImage *img0 = [self frame:t0 reverse:rev];
+            CIImage *img1 = [self frame:t0 + step reverse:rev];
+            if (img0 && img1) {
+                if ([interp isEqual:@"optical_flow"] && !CGRectIsEmpty(img0.extent)) {
+                    CGRect origExt = img0.extent;
+                    int rw = (int)MIN(1920, MAX(1, round(origExt.size.width)));
+                    int rh = (int)MIN(1080, MAX(1, round(origExt.size.height)));
+                    size_t total = (size_t)rw * (size_t)rh * 4;
+                    float *buf0 = calloc(total, sizeof(float));
+                    float *buf1 = calloc(total, sizeof(float));
+                    float *outb = calloc(total, sizeof(float));
+                    if (buf0 && buf1 && outb) {
+                        CGRect ext = CGRectMake(0, 0, rw, rh);
+                        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearITUR_2020);
+                        CIContext *ctx = CrimsonContext();
+                        CGAffineTransform toBuf = CGAffineTransformConcat(
+                            CGAffineTransformMakeTranslation(-origExt.origin.x, -origExt.origin.y),
+                            CGAffineTransformMakeScale((CGFloat)rw / origExt.size.width, (CGFloat)rh / origExt.size.height));
+                        CIImage *s0 = [img0 imageByApplyingTransform:toBuf];
+                        CIImage *s1 = [img1 imageByApplyingTransform:toBuf];
+                        [ctx render:s0 toBitmap:buf0 rowBytes:(size_t)rw * 16 bounds:ext format:kCIFormatRGBAf colorSpace:cs];
+                        [ctx render:s1 toBitmap:buf1 rowBytes:(size_t)rw * 16 bounds:ext format:kCIFormatRGBAf colorSpace:cs];
+                        crimson_blood_optical_flow_blend(outb, total, buf0, total, buf1, total, rw, rh, (float)frac);
+                        NSData *data = [NSData dataWithBytesNoCopy:outb length:total * sizeof(float) freeWhenDone:YES];
+                        outb = NULL;
+                        CIImage *blended = [CIImage imageWithBitmapData:data bytesPerRow:(size_t)rw * 16 size:CGSizeMake(rw, rh) format:kCIFormatRGBAf colorSpace:cs];
+                        CGAffineTransform toOrig = CGAffineTransformConcat(
+                            CGAffineTransformMakeScale(origExt.size.width / (CGFloat)rw, origExt.size.height / (CGFloat)rh),
+                            CGAffineTransformMakeTranslation(origExt.origin.x, origExt.origin.y));
+                        source = [blended imageByApplyingTransform:toOrig];
+                        CGColorSpaceRelease(cs);
+                    }
+                    free(buf0);
+                    free(buf1);
+                    free(outb);
+                }
+                if (!source) {
+                    source = [[img0 imageByApplyingFilter:@"CIDissolveTransition" withInputParameters:@{
+                        kCIInputTargetImageKey: img1, kCIInputTimeKey: @(frac)}] imageByCroppingToRect:img0.extent];
+                }
+            }
+        }
+    }
+    if (!source) source = [self frame:srcTime reverse:rev];
     NSDictionary *useMotion = graphicsOnly ? @{} : m;
     NSDictionary *mdict = [m[@"mask"] isKindOfClass:NSDictionary.class] ? m[@"mask"] : nil;
     if (!graphicsOnly && mdict && [string(mdict[@"type"]) isEqual:@"alpha_file"]) {

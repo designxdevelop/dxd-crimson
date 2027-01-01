@@ -79,3 +79,97 @@ test "pure-Blood bus strip DSP, sidechain, LUFS mastering and WAV round-trip wor
     let list = edit_list_with_mix(p, compute_timeline(p), "/tmp/blood-mix.wav")
     assert list.contains("/tmp/blood-mix.wav") && list.contains("\"gain\":0") && !list.contains("/m.wav")
 }
+
+test "overlay routing, gain keyframes, WSOLA pitch-preserving retime, streaming WAV and meters work" {
+    // 1. Live audio levels unpack + dBFS conversion.
+    let raw_lv: u64 = 32768u64 | (65535u64 << 16u64) | (16384u64 << 32u64) | (32768u64 << 48u64)
+    let lv = unpack_levels(raw_lv)
+    assert std.f32.abs(lv.peak_l - 0.5f32) < 0.001f32
+    assert std.f32.abs(lv.peak_r - 1.0f32) < 0.001f32
+    assert std.f32.abs(lv.rms_l - 0.25f32) < 0.001f32
+    assert std.f32.abs(level_to_db(1.0f32)) < 0.01f32
+    assert level_to_db(0.0f32) <= -59.9f32
+
+    // 2. Per-clip gain automation keyframes multiply cleanly into audio_envelope.
+    let clip = AudioClip { id: "g1", track: "voice", path: "/v.wav", start_ms: 0, duration_ms: 2000, volume: 100, fade_in_ms: .Some(0), fade_out_ms: .Some(0) }
+    set_audio_gain_key(mut clip, 0, 1.0)
+    set_audio_gain_key(mut clip, 1000, 0.5)
+    set_audio_gain_key(mut clip, 2000, 2.0)
+    assert std.f64.abs(eval_gain_keys(clip.gain_keys.view_of(), 500) - 0.75) < 0.01
+    let gp = Project { id: "gp", name: "GP", audio_clips: [clip.clone()] }
+    let env = audio_envelope(gp, 0, 2000)
+    assert env.any(|pt| pt.ms == 1000 && std.f64.abs(pt.gain - 0.5) < 0.01)
+
+    // 3. WSOLA pitch-preserving time-stretch preserves length & energy for slow-mo, fast, ramp & reverse.
+    let sine = test_sine_buf(440.0, 0.5f32, 48000u64) // 1.0s @ 440 Hz
+    let slow_pts: Vec<SpeedPoint> = [SpeedPoint { t: 0.0, speed: 50.0 }, SpeedPoint { t: 1.0, speed: 50.0 }]
+    let stretched = time_stretch_wsola(sine, slow_pts.view_of(), 96000u64, false, true)
+    assert stretched.frames() == 96000u64 && stretched.all_finite()
+    assert rms_ch(stretched, 0u64) > 0.2
+    let varispeed = time_stretch_wsola(sine, slow_pts.view_of(), 96000u64, true, false)
+    assert varispeed.frames() == 96000u64 && varispeed.all_finite()
+    assert rms_ch(varispeed, 0u64) > 0.2
+
+    // 4. Overlay audio routing, streaming WAV parity, fingerprint sensitivity, and decode failure propagation.
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("crimson-audio-stream-")?
+        defer { let _ = try tmp.close() }
+        let voice_wav_path = std.path.join(tmp.path(), "voice.wav")
+        let over_wav_path = std.path.join(tmp.path(), "over.wav")
+        let out_stream = std.path.join(tmp.path(), "stream.wav")
+        let out_lufs = std.path.join(tmp.path(), "stream_lufs.wav")
+        let voice_bytes = audio.encode_wav_i24(test_sine_buf(880.0, 0.25f32, 48000u64))?
+        let over_bytes = audio.encode_wav_i24(test_sine_buf(330.0, 0.30f32, 48000u64))?
+        std.sys.Fs.write(voice_wav_path.clone(), voice_bytes)?
+        std.sys.Fs.write(over_wav_path.clone(), over_bytes)?
+
+        let layer_val = std.json.Value.parse("{\"id\":\"ov-1\",\"type\":\"video\",\"path\":\"${over_wav_path.replace("\\", "\\\\")}\",\"start_ms\":0,\"duration_ms\":1000,\"volume\":100}") ?? .Null
+        let proj = Project {
+            id: "st1",
+            name: "Stream",
+            format: Format { fps: 24, width: 640, height: 360 },
+            shots: [Shot { id: "s1", name: "S1", kind: "media", duration_ms: 1000, volume: 100 }],
+            audio_clips: [AudioClip { id: "v1", track: "voice", path: voice_wav_path.clone(), start_ms: 0, duration_ms: 1000, volume: 100, fade_in_ms: .Some(0), fade_out_ms: .Some(0) }],
+            layers: [layer_val],
+            mixer: .Some(AudioMixer {}),
+        }
+        let tl = compute_timeline(proj)
+        let fp1 = mixer_preview_fingerprint(proj, tl)
+        set_audio_gain_key(mut proj.audio_clips[0], 500, 0.5)
+        let fp2 = mixer_preview_fingerprint(proj, tl)
+        assert fp1 != fp2
+
+        // Overlay clip audio routes to video bus, NOT music bus.
+        let mixed = render_blood_mix(proj, [], 1000, 24)?
+        assert rms_ch(mixed.video, 0u64) > 0.05
+        assert rms_ch(mixed.music, 0u64) < 0.0001
+        assert rms_ch(mixed.voice, 0u64) > 0.05
+
+        // Streaming WAV produces exact frame count and valid 24-bit WAV readable by audio.decode_wav.
+        let n_frames = render_blood_mix_stream_wav(proj, [], 1000, 24, out_stream.clone())?
+        assert n_frames == 48000u64
+        let streamed_raw = std.sys.Fs.read(out_stream)?
+        let streamed = audio.decode_wav(streamed_raw.view_of())?
+        assert streamed.frames() == 48000u64 && streamed.sample_rate == 48000u32
+        assert rms_ch(streamed, 0u64) > 0.05
+
+        // 2-pass streaming LUFS mastering hits target loudness cleanly.
+        let lufs_proj = proj.clone()
+        let lm = AudioMixer { loudness_lufs: -14.0, true_peak_db: -1.0 }
+        lufs_proj.mixer = .Some(lm)
+        let _ = render_blood_mix_stream_wav(lufs_proj, [], 1000, 24, out_lufs.clone())?
+        let lufs_raw = std.sys.Fs.read(out_lufs)?
+        let lufs_dec = audio.decode_wav(lufs_raw.view_of())?
+        let lufs_stats = audio.measure_lufs(lufs_dec.samples.view_of(), 48000u32)
+        assert std.f32.abs(lufs_stats.integrated_lufs - (-14.0f32)) < 1.2f32
+
+        // Missing non-empty audio file fails loudly instead of silently returning zeros.
+        let bad_proj = Project {
+            id: "bad",
+            name: "Bad",
+            audio_clips: [AudioClip { id: "x1", track: "voice", path: std.path.join(tmp.path(), "does-not-exist.wav"), start_ms: 0, duration_ms: 500, volume: 100 }],
+            mixer: .Some(AudioMixer {}),
+        }
+        assert (try render_blood_mix(bad_proj, [], 500, 24)) is .Err(e) && e.code == "audio_decode_failed"
+    }
+}

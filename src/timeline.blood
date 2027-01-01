@@ -29,7 +29,7 @@ pub struct Layout { pub lanes: Vec<Lane>, pub items: Vec<Placed>, pub h: f32, pu
 /// What a drag on the timeline has hold of. `Top` is a clip on its way out of its lane, `Box` a frame that is drawn
 /// around clips, `Bar` the bar that shows which part of a zoomed timeline is in view.
 @derive(Eq, Copy)
-pub enum Grip { Head, Body, Front, Back, FadeIn, FadeOut, Slip, Box, Bar }
+pub enum Grip { Head, Body, Front, Back, FadeIn, FadeOut, Slip, Roll, Slide, Box, Bar }
 
 pub struct Gesture {
     pub grip: Grip,
@@ -345,8 +345,16 @@ pub fn press(mut s: Studio, x: f32, y: f32, mods: ui.Mods) {
             pick(mut s, ids)
         }
         if s.locked() { return }
-        g.grip = if mods.opt && mods.cmd { .Slip } else { grip }
-        g.copy = mods.opt && !mods.cmd && grip is .Body
+        if is_clip_locked(s.p, id) {
+            say(mut s, "That track is locked. Unlock it on the track header to edit.", false)
+            return
+        }
+        let is_shot = find_shot_index(s.p, id).is_some()
+        g.grip = if mods.opt && mods.cmd { .Slip }
+            else if is_shot && mods.opt && !mods.cmd && !mods.shift && (grip is .Front | .Back) { .Roll }
+            else if is_shot && mods.opt && mods.shift && !mods.cmd && grip is .Body { .Slide }
+            else { grip }
+        g.copy = mods.opt && !mods.cmd && !mods.shift && grip is .Body
         g.id = id
     } else if y >= RULER_H {
         g.grip = .Box
@@ -422,12 +430,28 @@ pub fn drag(mut s: Studio, x: f32, y: f32) {
     if g.grip is .Slip {
         slip_clip(mut s.p, g.base_tl, g.id, -delta)
         s.seek = .Some(clip_span(g.base, g.base_tl, g.id).map({ move a => a.0 }) ?? s.head)
+    } else if g.grip is .Roll && find_shot_index(g.base, g.id) is .Some(ix) {
+        let on_front = (g.x0 - s.x_of(g.base_tl.shots[ix].start_frame)).abs() < (s.x_of(g.base_tl.shots[ix].end_frame) - g.x0).abs()
+        let left_ix = if on_front && ix > 0 { ix - 1 } else { ix }
+        if left_ix + 1 < g.base.shots.len() {
+            let left_id = g.base.shots[left_ix].id.clone()
+            let _ = roll_edit(mut s.p, left_id, delta)
+            let now_tl = compute_timeline(s.p)
+            if left_ix < now_tl.shots.len() { s.seek = .Some(now_tl.shots[left_ix].end_frame) }
+        }
+    } else if g.grip is .Slide && find_shot_index(g.base, g.id) is .Some(ix) {
+        let _ = try slide_shot(mut s.p, g.id.clone(), delta)
+        let now_tl = compute_timeline(s.p)
+        if ix < now_tl.shots.len() { s.seek = .Some(now_tl.shots[ix].start_frame) }
     } else if find_shot_index(g.base, g.id) is .Some(ix) {
         let t = g.base_tl.shots[ix].clone()
         match g.grip {
             .Front => {
                 trim_shot_start(mut s.p, g.base_tl, ix, delta)
                 let now = compute_timeline(s.p).shots[ix].frames
+                if s.p.sync_lock && now != t.frames {
+                    shift_synced_after(mut s.p, g.base_tl, t.start_frame, now.to_i64() - t.frames.to_i64())
+                }
                 // The frame that will open the clip, as far as the loaded edit has it.
                 s.seek = .Some(t.start_frame + (if t.frames > now { t.frames - now } else { 0 }))
             },
@@ -439,6 +463,9 @@ pub fn drag(mut s: Studio, x: f32, y: f32) {
                 }
                 set_shot_frames(mut s.p, ix, if end > t.start_frame { end - t.start_frame } else { 0 }, g.base_tl.fps)
                 let now = compute_timeline(s.p).shots[ix].frames
+                if s.p.sync_lock && now != t.frames {
+                    shift_synced_after(mut s.p, g.base_tl, t.end_frame, now.to_i64() - t.frames.to_i64())
+                }
                 s.seek = .Some(t.start_frame + (if now > t.frames { t.frames } else { now }) - 1)
             },
             _ => {
@@ -593,7 +620,21 @@ pub fn Studio.readout(s: Studio) -> str {
     let (.Some((was, had)), .Some((now, have))) = (clip_span(g.base, g.base_tl, g.id), clip_span(s.p, s.tl, g.id)) else { return "" }
     let fps = s.tl.fps
     match g.grip {
-        .Front | .Back => "${seconds_text(frames_to_ms(have, fps))} s  ${if have >= had { "+" } else { "−" }}${seconds_text(frames_to_ms(if have > had { have - had } else { had - have }, fps))}",
+        .Front | .Back => {
+            let handles = if find_shot_index(s.p, g.id) is .Some(ix) {
+                let (hh, th) = shot_handles(s.p.shots[ix], fps)
+                if hh > 0 || th > 0 { "  (${hh}f|${th}f)" } else { "" }
+            } else { "" }
+            "${seconds_text(frames_to_ms(have, fps))} s  ${if have >= had { "+" } else { "−" }}${seconds_text(frames_to_ms(if have > had { have - had } else { had - have }, fps))}$handles"
+        },
+        .Roll => {
+            let df = std.f32.round((g.x - g.x0) / s.px()).to_i64()
+            "Roll ${if df >= 0 { "+" } else { "−" }}${df.abs()}f (${seconds_text(frames_to_ms(df.abs().to_u64(), fps))} s)"
+        },
+        .Slide => {
+            let df = std.f32.round((g.x - g.x0) / s.px()).to_i64()
+            "Slide ${if df >= 0 { "+" } else { "−" }}${df.abs()}f (${seconds_text(frames_to_ms(df.abs().to_u64(), fps))} s)"
+        },
         .FadeIn | .FadeOut => {
             let (fin, fout) = fades_of(s.p.audio_clips[s.sound() ?? 0], frames_to_ms(have, fps))
             "Fade ${seconds_text(if g.grip is .FadeIn { fin } else { fout })} s"

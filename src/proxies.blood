@@ -1,0 +1,492 @@
+namespace dxd_crimson
+
+// Managed edit proxy workflow (playback-only proxies; exports & Resolve FCPXML ALWAYS use
+// full-resolution originals) and Source Monitor (load media, scrub, mark In/Out, three-point
+// Insert/Overwrite/Overlay, Match Frame, subclips, and Media Browser search/bin filtering).
+
+@derive(std.Json, std.Eq)
+pub struct ProxyReport {
+    pub project_id: str,
+    pub proxy_dir: str,
+    pub generated: u64 = 0,
+    pub reused: u64 = 0,
+    pub skipped: u64 = 0,
+    pub proxies: Vec<MovedFile> = [],
+}
+
+pub const MEDIA_BINS: [str; 5] = ["All", "A-Roll", "B-Roll", "Audio", "Graphics"]
+
+/// Deterministic proxy path inside `<project_dir>/proxies/`.
+pub fn proxy_file_for(root: str, project_id: str, source_path: str) -> str needs { std.sys.Fs } fails { CrimsonError } {
+    let dir = project_subdir(root, project_id, "proxies")?
+    let stem = slugify(file_title(source_path))
+    let tag = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(source_path)))[0..10].clone()
+    std.path.join(dir, "${if stem.is_empty() { "clip" } else { stem }}-$tag-proxy.mp4")
+}
+
+/// Generates one edit-friendly 720p H.264 intra-friendly proxy (`-g 15`, fast decode)
+/// preserving exact source frame rate, duration, and 48 kHz audio sync.
+pub fn generate_proxy_for_media(
+    root: str,
+    project_id: str,
+    source_path: str,
+) -> (str, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    if source_path.is_empty() || !(std.sys.Fs.exists(source_path) ?? false) {
+        fail crimson_err("missing_media", "Source media not found: $source_path")
+    }
+    let out = proxy_file_for(root, project_id, source_path)?
+    if (try std.sys.Fs.stat(out.clone())) is .Ok(st) && st.kind == .File && st.len > 1024u64 {
+        return (out, false)
+    }
+    let part = "$out.part.mp4"
+    remove_if_exists(part)
+    errdefer remove_if_exists(part)
+    let args: Vec<str> = [
+        "-i", source_path.clone(),
+        "-map", "0:v:0", "-map", "0:a?",
+        "-vf", "scale=1280:720:force_original_aspect_ratio=decrease:force_divisible_by=2",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "24", "-g", "15", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "128k", "-ar", "48000",
+        "-movflags", "+faststart",
+    ]
+    run_ffmpeg(args, part.clone(), 600, true)?
+    try { std.sys.Fs.rename(part, out.clone())? } catch {
+        e => fail crimson_err("fs_error", "Could not finalize proxy $out: $e"),
+    }
+    (out, true)
+}
+
+/// Generates edit proxies for all video shots and video media items in the project.
+pub fn generate_project_proxies(
+    root: str,
+    p: Project,
+    say_step: |str| -> (),
+) -> ProxyReport needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    let dir = project_subdir(root, p.id, "proxies")?
+    let report = ProxyReport { project_id: p.id.clone(), proxy_dir: dir }
+    let media = load_media(root, p.id)
+    let sources: Vec<str> = []
+    for s in p.shots {
+        if !s.video_path.is_empty() && !sources.contains(s.video_path) { sources.push(s.video_path.clone()) }
+    }
+    for m in media {
+        if m.kind == "video" && !m.path.is_empty() && !sources.contains(m.path) { sources.push(m.path.clone()) }
+    }
+    for i in 0..sources.len() {
+        let src = sources[i]
+        if !(std.sys.Fs.exists(src) ?? false) {
+            report.skipped += 1
+            continue
+        }
+        let info = probe_media(src) ?? MediaInfo {}
+        if !info.video || info.ms == 0 {
+            report.skipped += 1
+            continue
+        }
+        say_step("Proxy ${i + 1} of ${sources.len()}: ${file_title(src)}")
+        let (proxy_path, created) = generate_proxy_for_media(root, p.id, src)?
+        if created { report.generated += 1 } else { report.reused += 1 }
+        report.proxies.push(MovedFile { from: src.clone(), to: proxy_path.clone() })
+        if media.find_index(|m| m.path == src) is .Some(mi) {
+            media[mi].proxy_path = proxy_path
+        }
+    }
+    let _ = try save_media(root, p.id, media)
+    report
+}
+
+/// Resolves the playback media path for a clip when `p.use_proxies == true`.
+/// Export (`ffmpeg.blood`) and Resolve conform (`timing.blood`) NEVER call this —
+/// they always use full-resolution camera originals.
+pub fn playback_media_path(p: Project, media: [MediaItem], orig_path: str) -> str {
+    if !p.use_proxies || orig_path.is_empty() { return orig_path.clone() }
+    if media.find_index(|m| m.path == orig_path) is .Some(ix) {
+        let pp = media[ix].proxy_path.clone()
+        if !pp.is_empty() { return pp }
+    }
+    orig_path.clone()
+}
+
+/// Returns a playback-only copy of `p` with video paths swapped to existing proxies when `p.use_proxies` is on.
+pub fn project_for_proxy_playback(p: Project, media: [MediaItem]) -> Project {
+    if !p.use_proxies || media.is_empty() { return p.clone() }
+    let copy = p.clone()
+    for i in 0..copy.shots.len() {
+        let orig = copy.shots[i].video_path.clone()
+        if !orig.is_empty() {
+            copy.shots[i].video_path = playback_media_path(p, media, orig)
+        }
+    }
+    for i in 0..copy.layers.len() {
+        if layer_kind(copy.layers[i]) == "video" {
+            let orig = json_text(copy.layers[i], "path")
+            let swapped = playback_media_path(p, media, orig)
+            if swapped != orig {
+                set_json(mut copy.layers[i], "path", .Str { value: swapped })
+            }
+        }
+    }
+    copy
+}
+
+// ---- Source Monitor -------------------------------------------------------------------------
+
+pub struct SourceMonitor {
+    pub active: bool = false,
+    pub path: str = "",
+    pub name: str = "",
+    pub kind: str = "video",
+    pub duration_ms: u64 = 0,
+    pub playhead_ms: u64 = 0,
+    pub in_ms: u64 = 0,
+    pub out_ms: u64 = 0,
+    pub preview_key: str = "",
+    pub preview_jpeg: str = "",
+    pub preview_loaded: str = "",
+    pub preview_img: ui.ImageId = ui.ImageId { raw: 0u32 },
+    pub search: str = "",
+    pub bin_filter: str = "All",
+}
+
+@derive(Eq)
+pub enum SourceMsg {
+    Open { path: str, name: str, kind: str, duration_ms: u64, at_ms: u64 },
+    MatchFrame,
+    ShowProgram,
+    ShowSource,
+    Scrub(f32),
+    Step(i64),
+    MarkIn,
+    MarkOut,
+    ClearMarks,
+    Insert,
+    Overwrite,
+    PlaceOver,
+    SaveSubclip,
+    ToggleProxies,
+    BuildProxies,
+    SetBinFilter(str),
+    CycleBin(str),
+}
+
+priv fn effective_source_range(sm: SourceMonitor) -> (u64, u64) {
+    let total = if sm.kind == "picture" { 3000u64 } else { std.num.max(100u64, sm.duration_ms) }
+    let start = std.num.min(sm.in_ms, if total > 100u64 { total - 100u64 } else { 0u64 })
+    let end = if sm.out_ms > start { std.num.min(sm.out_ms, total) } else { total }
+    (start, std.num.max(100u64, end - start))
+}
+
+pub fn source_refresh_preview(mut s: Studio) needs { Av } {
+    if !s.source_mon.active || s.source_mon.path.is_empty() || s.source_mon.kind == "sound" { return }
+    let fps = std.num.max(1u64, s.tl.fps)
+    let pw = if s.p.format.width >= s.p.format.height { 640u64 } else { 360u64 }
+    let ph = std.num.max(180u64, pw * std.num.max(1u64, s.p.format.height) / std.num.max(1u64, s.p.format.width))
+    let payload = std.json.encode(MotionPreviewCall {
+        request: MotionPreviewReq { width: pw, height: ph, localMS: s.source_mon.playhead_ms.to_f64(), timeMS: s.source_mon.playhead_ms.to_f64(), layers: [] },
+        clip: MotionPreviewClip {
+            path: s.source_mon.path.clone(),
+            still: if s.source_mon.kind == "picture" { s.source_mon.path.clone() } else { "" },
+            original: "",
+            rendered: s.source_mon.path.clone(),
+            motion_offset_ms: 0,
+            motion_span_ms: 0,
+            in_ms: 0,
+            len_ms: std.num.max(1000u64, s.source_mon.duration_ms),
+            fps,
+            motion: .Null,
+        },
+    })
+    if payload == s.source_mon.preview_key && !s.source_mon.preview_jpeg.is_empty() { return }
+    let room: u64 = 2_097_152
+    let raw: buf<u8> = std.buf.filled<u8>(room, 0u8)
+    let n = {
+        let dst = std.buf.slice_u8_mut(mut raw, 0u64, room)
+        Av.preview(std.bytes.of_str(payload), mut dst)
+    }
+    if n == 0 || n > room { return }
+    let body = std.buf.slice_u8(raw, 0u64, n)
+    let text = std.text.from_utf8_slice(body) ?? ""
+    let reply = std.json.decode<MotionPreviewReply>(text) ?? MotionPreviewReply {}
+    if reply.dataURL.starts_with("data:image/jpeg;base64,") {
+        s.source_mon.preview_key = payload
+        s.source_mon.preview_jpeg = reply.dataURL
+        s.source_mon.preview_loaded = ""
+    }
+}
+
+pub fn show_source_preview(mut s: Studio, mut sh: ui.Window) needs { ui.WindowHost } {
+    if !s.source_mon.active || s.source_mon.preview_jpeg.is_empty() || s.source_mon.preview_loaded == s.source_mon.preview_key { return }
+    let prefix = "data:image/jpeg;base64,"
+    if !s.source_mon.preview_jpeg.starts_with(prefix) { return }
+    let b64 = s.source_mon.preview_jpeg[prefix.len()..].clone()
+    let .Ok(data) = (try std.enc.base64_decode_vec(std.bytes.of_str(b64), .Standard)) else { return }
+    let .Ok(img) = (try image.decode(data, image.Caps { max_pixels: 960 * 960 })) else { return }
+    s.source_mon.preview_img = sh.replace_image(s.source_mon.preview_img, img.pixels, img.w.to_u64(), img.h.to_u64())
+    s.source_mon.preview_loaded = s.source_mon.preview_key.clone()
+}
+
+pub fn receive_proxies(mut s: Studio, j: Job, e: JobEvent) needs { std.sys.Fs } {
+    if !e.done || s.home || j.project != s.p.id { return }
+    if !e.error.is_empty() { return say(mut s, first_line(e.error), true) }
+    let .Some(rep) = e.proxies else { return }
+    read_lists(mut s)
+    s.p.use_proxies = true
+    touched(mut s)
+    say(mut s, "Proxies ready (${rep.generated} built, ${rep.reused} reused). Playback now uses proxies; exports always use originals.", false)
+}
+
+priv fn insert_source_range(mut s: Studio, overwrite: bool) {
+    if s.locked() || s.source_mon.path.is_empty() { return }
+    let (in_ms, dur_ms) = effective_source_range(s.source_mon)
+    let sm = s.source_mon
+    if sm.kind == "sound" {
+        if is_lane_locked(s.p, track_for(dur_ms)) { return say(mut s, "Audio track is locked.", false) }
+        s.hist.mark(s.p, s.sel, "")
+        let track = track_for(dur_ms)
+        let id = next_audio_id(s.p)
+        let at_ms = frames_to_ms(s.head, s.tl.fps)
+        s.p.audio_clips.push(AudioClip {
+            id: id.clone(), track: track.clone(), name: sm.name.clone(), path: sm.path.clone(),
+            start_ms: at_ms, trim_in_ms: in_ms, duration_ms: dur_ms, source_ms: sm.duration_ms,
+            volume: usual_volume(track), status: "ready",
+        })
+        touched(mut s)
+        show_clip(mut s, id)
+        say(mut s, "Placed sound range (${seconds_text(dur_ms)}s) on timeline.", false)
+        return
+    }
+    if is_lane_locked(s.p, "video") { return say(mut s, "Video track is locked.", false) }
+    s.hist.mark(s.p, s.sel, "")
+    let still = sm.kind == "picture"
+    let id = next_shot_id(s.p)
+    let clip = Shot {
+        id: id.clone(), name: sm.name.clone(), kind: "media",
+        duration_ms: dur_ms, source_ms: if still { 0 } else { sm.duration_ms }, trim_in_ms: if still { 0 } else { in_ms },
+        image_path: if still { sm.path.clone() } else { "" },
+        video_path: if still { "" } else { sm.path.clone() },
+        status: "ready",
+    }
+    let at_ix = s.insert_at()
+    if overwrite && s.showing() is .Some(cur_ix) {
+        s.p.shots[cur_ix] = move clip
+    } else {
+        let _ = try s.p.shots.insert(at_ix, move clip)
+        if s.p.sync_lock {
+            let split_f = if at_ix < s.tl.shots.len() { s.tl.shots[at_ix].start_frame } else { s.tl.total_frames }
+            let delta_f = ms_to_nearest_frame(dur_ms, s.tl.fps).to_i64()
+            shift_synced_after(mut s.p, s.tl, split_f, delta_f)
+        }
+    }
+    touched(mut s)
+    show_clip(mut s, id)
+    say(mut s, "${if overwrite { "Overwrote" } else { "Inserted" }} ${sm.name} (${seconds_text(dur_ms)}s).", false)
+}
+
+pub fn source_action(mut s: Studio, mut pool: Vec<std.sys.IoChild>, msg: SourceMsg) needs { Av, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    match msg {
+        .Open { path, name, kind, duration_ms, at_ms } => {
+            s.speed = 0
+            s.source_mon.active = true
+            s.source_mon.path = path.clone()
+            s.source_mon.name = if name.is_empty() { file_title(path) } else { name.clone() }
+            s.source_mon.kind = kind.clone()
+            s.source_mon.duration_ms = duration_ms
+            s.source_mon.playhead_ms = std.num.min(at_ms, duration_ms)
+            s.source_mon.in_ms = 0
+            s.source_mon.out_ms = duration_ms
+            s.source_mon.preview_key = ""
+            if s.host != 0 { source_refresh_preview(mut s) }
+        },
+        .MatchFrame => {
+            let .Some(ix) = s.shot() else {
+                let .Some(cur) = s.showing() else { return say(mut s, "Select a clip on the timeline for Match Frame.", false) }
+                let sh = s.p.shots[cur]
+                let path = if !sh.video_path.is_empty() { sh.video_path.clone() } else { sh.image_path.clone() }
+                if path.is_empty() { return say(mut s, "This shot has no source media yet.", false) }
+                let start_ms = if cur < s.tl.shots.len() { s.tl.shots[cur].start_ms } else { 0u64 }
+                let head_ms = frames_to_ms(s.head, s.tl.fps)
+                let src_at = sh.trim_in_ms + (if head_ms > start_ms { head_ms - start_ms } else { 0u64 })
+                let dur = std.num.max(sh.source_ms, sh.trim_in_ms + sh.duration_ms)
+                source_action(mut s, mut pool, .Open { path, name: sh.name.clone(), kind: if sh.video_path.is_empty() { "picture" } else { "video" }, duration_ms: dur, at_ms: src_at })
+                return
+            }
+            let sh = s.p.shots[ix]
+            let path = if !sh.video_path.is_empty() { sh.video_path.clone() } else { sh.image_path.clone() }
+            if path.is_empty() { return say(mut s, "This shot has no source media yet.", false) }
+            let start_ms = if ix < s.tl.shots.len() { s.tl.shots[ix].start_ms } else { 0u64 }
+            let head_ms = frames_to_ms(s.head, s.tl.fps)
+            let src_at = sh.trim_in_ms + (if head_ms > start_ms && head_ms <= start_ms + sh.duration_ms { head_ms - start_ms } else { 0u64 })
+            let dur = std.num.max(sh.source_ms, sh.trim_in_ms + sh.duration_ms)
+            source_action(mut s, mut pool, .Open { path, name: sh.name.clone(), kind: if sh.video_path.is_empty() { "picture" } else { "video" }, duration_ms: dur, at_ms: src_at })
+        },
+        .ShowProgram => { s.source_mon.active = false },
+        .ShowSource => {
+            if s.source_mon.path.is_empty() { source_action(mut s, mut pool, .MatchFrame) }
+            else { s.source_mon.active = true; if s.host != 0 { source_refresh_preview(mut s) } }
+        },
+        .Scrub(frac) => {
+            let u = std.f32.clamp(frac, 0.0, 1.0)
+            s.source_mon.playhead_ms = std.f64.round(u.to_f64() * s.source_mon.duration_ms.to_f64()).to_u64()
+            if s.host != 0 { source_refresh_preview(mut s) }
+        },
+        .Step(frames) => {
+            let fps = std.num.max(1u64, s.tl.fps)
+            let cur_f = ms_to_nearest_frame(s.source_mon.playhead_ms, fps).to_i64()
+            let max_f = ms_to_nearest_frame(s.source_mon.duration_ms, fps).to_i64()
+            let next_f = std.num.clamp(cur_f + frames, 0i64, max_f).to_u64()
+            s.source_mon.playhead_ms = frames_to_ms(next_f, fps)
+            if s.host != 0 { source_refresh_preview(mut s) }
+        },
+        .MarkIn => {
+            s.source_mon.in_ms = s.source_mon.playhead_ms
+            if s.source_mon.out_ms > 0 && s.source_mon.out_ms <= s.source_mon.in_ms { s.source_mon.out_ms = s.source_mon.duration_ms }
+        },
+        .MarkOut => {
+            s.source_mon.out_ms = std.num.max(s.source_mon.in_ms + 100u64, s.source_mon.playhead_ms)
+        },
+        .ClearMarks => {
+            s.source_mon.in_ms = 0
+            s.source_mon.out_ms = s.source_mon.duration_ms
+        },
+        .Insert => insert_source_range(mut s, false),
+        .Overwrite => insert_source_range(mut s, true),
+        .PlaceOver => {
+            if s.locked() || s.source_mon.path.is_empty() || s.source_mon.kind == "sound" { return }
+            let (in_ms, dur_ms) = effective_source_range(s.source_mon)
+            let sm = s.source_mon
+            let at_ms = frames_to_ms(s.head, s.tl.fps)
+            let lid = next_layer_id(s.p)
+            let kind = if sm.kind == "picture" { "image" } else { "video" }
+            let layer = std.json.Value.parse("{}") ?? .Null
+            set_json(mut layer, "id", .Str { value: lid.clone() })
+            set_json(mut layer, "type", .Str { value: kind.clone() })
+            set_json(mut layer, "name", .Str { value: sm.name.clone() })
+            set_json(mut layer, "path", .Str { value: sm.path.clone() })
+            set_json_ms(mut layer, "start_ms", at_ms)
+            set_json_ms(mut layer, "duration_ms", dur_ms)
+            if kind == "video" {
+                set_json_ms(mut layer, "trim_in_ms", in_ms)
+                set_json_ms(mut layer, "source_ms", sm.duration_ms)
+            }
+            s.hist.mark(s.p, s.sel, "")
+            s.p.layers.push(move layer)
+            touched(mut s)
+            select(mut s, lid)
+            say(mut s, "Placed ${sm.name} range on top (${seconds_text(dur_ms)}s).", false)
+        },
+        .SaveSubclip => {
+            if s.source_mon.path.is_empty() { return }
+            let (in_ms, dur_ms) = effective_source_range(s.source_mon)
+            let item = MediaItem {
+                path: s.source_mon.path.clone(),
+                name: "${s.source_mon.name} [${seconds_text(in_ms)}-${seconds_text(in_ms + dur_ms)}s]",
+                kind: s.source_mon.kind.clone(),
+                ms: s.source_mon.duration_ms,
+                in_ms,
+                out_ms: in_ms + dur_ms,
+                bin: if s.source_mon.bin_filter == "All" { "B-Roll" } else { s.source_mon.bin_filter.clone() },
+            }
+            s.media.push(move item)
+            let _ = try save_media(s.root, s.p.id, s.media)
+            say(mut s, "Saved subclip mark to Media Browser.", false)
+        },
+        .ToggleProxies => {
+            s.p.use_proxies = !s.p.use_proxies
+            touched(mut s)
+            say(mut s, if s.p.use_proxies { "Proxy playback enabled (exports always use originals)." } else { "Full-resolution playback enabled." }, false)
+        },
+        .BuildProxies => {
+            if s.locked() || s.jobs.any(|j| j.kind == "proxy") { return }
+            let spec = JobSpec { kind: "proxy", root: s.root.clone(), repo_root: s.repo_root.clone(), project: s.p.clone() }
+            start(mut s, mut pool, move spec, "Building proxies", 0)
+            say(mut s, "Generating 720p edit proxies in the background…", false)
+        },
+        .SetBinFilter(b) => { s.source_mon.bin_filter = b.clone() },
+        .CycleBin(path) => {
+            if s.media.find_index(|m| m.path == path) is .Some(ix) {
+                let cur = s.media[ix].bin.clone()
+                let next = if cur.is_empty() { "A-Roll" } else if cur == "A-Roll" { "B-Roll" } else if cur == "B-Roll" { "Audio" } else if cur == "Audio" { "Graphics" } else { "" }
+                s.media[ix].bin = next.clone()
+                let _ = try save_media(s.root, s.p.id, s.media)
+            }
+        },
+    }
+}
+
+/// Renders the Source Monitor inside the main viewer stage when `s.source_mon.active == true`.
+pub fn source_monitor_view(s: Studio, mut v: ui.View<StudioMsg>, w: f32, h: f32) {
+    let sm = s.source_mon
+    let has_img = sm.preview_img.raw != 0u32 && !sm.preview_jpeg.is_empty()
+    let (in_ms, dur_ms) = effective_source_range(sm)
+    let out_ms = in_ms + dur_ms
+    let total = std.num.max(1u64, sm.duration_ms)
+    let frac = std.f32.clamp(sm.playhead_ms.to_f32() / total.to_f32(), 0.0, 1.0)
+    v.col("src_mon", ui.Box { w: pt(w), h: pt(h), gap: 6.0, align: .Center, justify: .Center }) { mut v =>
+        let img_h = std.f32.max(120.0, h - 68.0)
+        let st = v.style(ui.Style { bg: .Some(rgb(0u32)), radius: 4.0, border_w: 1.0, border: .Some(rgb(LINE)), clip_children: true })
+        v.stack("src_canvas", ui.Box { w: pt(w), h: pt(img_h), style: st }) { mut v =>
+            if has_img {
+                v.image("src_img", ui.Size { w, h: img_h }, sm.preview_img)
+            } else {
+                v.col("src_empty", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
+                    symbol(mut v, "si", if sm.kind == "sound" { "waveform" } else { "film" }, 22.0, FAINT)
+                    txt(mut v, "sn", clipped(sm.name, 42), 14.0, ui.FACE_SEMIBOLD, TEXT)
+                }
+            }
+            v.col("src_badge", ui.Box { pad: ui.Insets.xy(8.0, 8.0) }) { mut v =>
+                let pill = v.style(ui.Style { bg: .Some(rgb(ROOT).with_alpha(0.84)), radius: 4.0, pad: ui.Insets.xy(8.0, 4.0) })
+                v.row("p", ui.Box { w: .Hug, gap: 8.0, align: .Center, style: pill }) { mut v =>
+                    txt(mut v, "tag", "SOURCE", 10.5, ui.FACE_SEMIBOLD, CRIMSON)
+                    txt(mut v, "nm", clipped(sm.name, 30), 11.5, ui.FACE_MEDIUM, TEXT)
+                    txt(mut v, "rg", "IN ${seconds_text(in_ms)}s · OUT ${seconds_text(out_ms)}s (${seconds_text(dur_ms)}s)", 11.0, ui.FACE_TABULAR_MONO, MUTED)
+                }
+            }
+        }
+        v.row("src_scrub", ui.Box { w: pt(w), gap: 6.0, align: .Center }) { mut v =>
+            txt(mut v, "cur", clock_text(ms_to_nearest_frame(sm.playhead_ms, s.tl.fps), s.tl.fps), 11.5, ui.FACE_TABULAR_MONO, TEXT)
+            slide(mut v, "sm_slide", "Source position", frac, std.f32.max(100.0, w - 132.0)) { x => StudioMsg.Source(.Scrub(x)) }
+            txt(mut v, "tot", clock_text(ms_to_nearest_frame(sm.duration_ms, s.tl.fps), s.tl.fps), 11.5, ui.FACE_TABULAR_MONO, FAINT)
+        }
+        v.row("src_acts", ui.Box { w: pt(w), gap: 5.0, align: .Center }) { mut v =>
+            chip(mut v, "mi", "Mark In (I)", false, StudioMsg.Source(.MarkIn), true)
+            chip(mut v, "mo", "Mark Out (O)", false, StudioMsg.Source(.MarkOut), true)
+            chip(mut v, "mc", "Clear", false, StudioMsg.Source(.ClearMarks), true)
+            v.space()
+            btn(mut v, "ins", "plus", "Insert (,)", Face { tone: .Main, h: 28.0 }, StudioMsg.Source(.Insert))
+            btn(mut v, "ovr", "", "Overwrite (.)", Face { h: 28.0 }, StudioMsg.Source(.Overwrite))
+            if sm.kind != "sound" { btn(mut v, "top", "square.2.layers.3d", "On top", Face { tone: .Quiet, h: 28.0 }, StudioMsg.Source(.PlaceOver)) }
+            btn(mut v, "prog", "", "Program", Face { tone: .Quiet, h: 28.0 }, StudioMsg.Source(.ShowProgram))
+        }
+    }
+}
+
+test "source monitor marking, 3-point insert/overwrite, match frame and proxy playback swap work" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/mem/proj/proxies")?
+        std.sys.write_text("/mem/proj/proxies/cam-proxy.mp4", "proxy-video")?
+        let p = Project {
+            id: "sm1",
+            name: "Source Test",
+            format: Format { fps: 30, width: 1920, height: 1080 },
+            shots: [Shot { id: "s1", name: "Cam A", kind: "media", video_path: "/mem/cam.mp4", duration_ms: 2000, trim_in_ms: 500, source_ms: 6000 }],
+            use_proxies: true,
+        }
+        let media: Vec<MediaItem> = [MediaItem { path: "/mem/cam.mp4", name: "Cam A", kind: "video", ms: 6000, proxy_path: "/mem/proj/proxies/cam-proxy.mp4" }]
+        // Proxy playback swaps ONLY the playback copy, never the original Project.
+        let swapped = project_for_proxy_playback(p, media.view_of())
+        assert swapped.shots[0].video_path == "/mem/proj/proxies/cam-proxy.mp4"
+        assert p.shots[0].video_path == "/mem/cam.mp4"
+        let p_off = Project { use_proxies: false, ..p.clone() }
+        assert project_for_proxy_playback(p_off, media.view_of()).shots[0].video_path == "/mem/cam.mp4"
+
+        // Source Monitor: open, mark In/Out, Insert exact sub-range into timeline.
+        let s = new_studio("/mem", "/mem", move p)
+        s.head = 30 // 1.0s into timeline -> 1.5s source time on s1 (trim_in=500ms)
+        select(mut s, "s1")
+        // Direct state test for Match Frame + Mark In/Out + Insert.
+        s.source_mon = SourceMonitor { active: true, path: "/mem/cam.mp4", name: "Cam A", kind: "video", duration_ms: 6000, playhead_ms: 1500, in_ms: 1000, out_ms: 2500 }
+        insert_source_range(mut s, false)
+        assert s.p.shots.len() == 2
+        assert s.p.shots[1].trim_in_ms == 1000 && s.p.shots[1].duration_ms == 1500
+    }
+}

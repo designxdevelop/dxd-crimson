@@ -18,6 +18,22 @@ fn tl_u64(v: std.json.Value, key: str, fallback: u64) -> u64 {
     match v.get_view(key) { .Some(x) => x.as_u64() ?? fallback, .None => fallback }
 }
 
+fn tl_i64(v: std.json.Value, key: str, fallback: i64) -> i64 {
+    match v.get_view(key) {
+        .Some(x) => {
+            if x.as_i64() is .Some(n) { n }
+            else if x.as_u64() is .Some(u) { u.to_i64() }
+            else if x.as_f64() is .Some(f) { std.f64.round(f).to_i64() }
+            else { fallback }
+        },
+        .None => fallback,
+    }
+}
+
+fn tl_bool(v: std.json.Value, key: str, fallback: bool) -> bool {
+    match v.get_view(key) { .Some(x) => x.as_bool() ?? fallback, .None => fallback }
+}
+
 fn tl_has(v: std.json.Value, key: str) -> bool { v.get_view(key).is_some() }
 
 /// Trim, split, cut, move, set transitions/fades/volume, anchor or pronounce.
@@ -34,19 +50,81 @@ pub fn edit_timeline(root: str, move p: Project, data: std.json.Value) -> Timeli
     if action == "trim" {
         let id = tl_str(data, "clip_id")
         let .Some(ix) = find_shot_index(p, id) else { fail crimson_err("bad_shot", "Select a shot to trim.") }
+        let ripple = tl_bool(data, "ripple", p.sync_lock)
         if tl_has(data, "by_frames") {
-            let by = (tl_u64(data, "by_frames", 0)).to_i64()
-            let signed = if tl_str(data, "direction") == "end" { by } else if tl_str(data, "direction") == "front" { by } else { by }
-            if tl_str(data, "direction") == "duration" {
-                let n = if signed < MIN_CLIP_FRAMES.to_i64() { MIN_CLIP_FRAMES } else { signed.to_u64() }
-                set_shot_frames(mut p, ix, n, tl.fps)
-            } else { trim_shot_start(mut p, tl, ix, signed) }
+            let signed = tl_i64(data, "by_frames", 0)
+            let dir = tl_str(data, "direction")
+            let edge = if dir == "end" || dir == "out" { "end" } else if dir == "duration" { "duration" } else { "front" }
+            let _ = synced_trim_shot(mut p, id.clone(), edge, signed, ripple)?
         } else if tl_has(data, "duration_ms") {
             let ms = tl_u64(data, "duration_ms", 0)
             if ms == 0 { fail crimson_err("bad_edit", "Choose a duration of at least one millisecond.") }
-            set_shot_frames(mut p, ix, ms_to_nearest_frame(ms, tl.fps), tl.fps)
+            let _ = synced_trim_shot(mut p, id.clone(), "duration", ms_to_nearest_frame(ms, tl.fps).to_i64(), ripple)?
         } else { fail crimson_err("bad_edit", "Give by_frames or duration_ms to trim.") }
-        note = "Trimmed ‘$id’. Anchored cues followed, captions and layers outside the trim keep their clock."
+        let _ = ix
+        note = "Trimmed ‘$id’. Anchored cues followed${if ripple { ", and synced tracks shifted with the edit." } else { ", captions and layers outside the trim keep their clock." }}"
+    } else if action == "roll" {
+        let id = tl_str(data, "clip_id")
+        let delta = tl_i64(data, "by_frames", 0)
+        if is_lane_locked(p, "video") { fail crimson_err("track_locked", "Video track is locked.") }
+        let r = roll_edit(mut p, id.clone(), delta)
+        note = r.note
+    } else if action == "slide" {
+        let id = tl_str(data, "clip_id")
+        let delta = tl_i64(data, "by_frames", 0)
+        let moved = slide_shot(mut p, id.clone(), delta)?
+        note = "Slid ‘$id’ by $moved frames without changing total duration."
+    } else if action == "j_cut" || action == "l_cut" {
+        let id = tl_str(data, "clip_id")
+        let cut_ms = tl_u64(data, "at_ms", 0)
+        let offset_ms = tl_u64(data, "offset_ms", 500)
+        let xf = tl_u64(data, "crossfade_ms", 120)
+        let res = if action == "j_cut" { j_cut(mut p, id.clone(), cut_ms, offset_ms, xf) } else { l_cut(mut p, id.clone(), cut_ms, offset_ms, xf) }
+        note = res.note
+    } else if action == "detach_audio" {
+        let id = tl_str(data, "clip_id")
+        created = detach_shot_audio(mut p, id.clone())?
+        note = "Detached audio from ‘$id’ as ‘$created’."
+    } else if action == "gap" {
+        let at = tl_u64(data, "position", p.shots.len() + 1)
+        let idx = if at == 0 { 0 } else { at - 1 }
+        let frames = if tl_has(data, "frames") { tl_u64(data, "frames", tl.fps) } else { ms_to_nearest_frame(tl_u64(data, "duration_ms", 1000), tl.fps) }
+        created = insert_gap_shot(mut p, idx, frames)?
+        note = "Inserted gap ‘$created’ ($frames frames)."
+    } else if action == "marker" {
+        let ms = tl_u64(data, "at_ms", 0)
+        let op = tl_str(data, "op")
+        if op == "remove" {
+            let key = if !tl_str(data, "marker_id").is_empty() { tl_str(data, "marker_id") } else { "$ms" }
+            let ok = remove_marker(mut p, key)
+            note = if ok { "Removed marker." } else { "No matching marker found." }
+        } else {
+            let m = add_marker(mut p, ms, tl_str(data, "name"), tl_str(data, "kind"), tl_str(data, "color"))
+            created = m.id.clone()
+            note = "Added marker ‘${m.id}’ at ${ms} ms."
+        }
+    } else if action == "track" {
+        let op = tl_str(data, "op")
+        if op == "add" {
+            let tr = add_track(mut p, tl_str(data, "kind"), tl_str(data, "role"), tl_str(data, "name"))?
+            created = tr.id.clone()
+            note = "Added track ‘${tr.name}’ (${tr.id})."
+        } else if op == "lock" {
+            let tid = tl_str(data, "track_id")
+            let on = toggle_track_lock(mut p, tid.clone())
+            note = if on { "Locked track ‘$tid’." } else { "Unlocked track ‘$tid’." }
+        } else if op == "sync_lock" {
+            let tid = tl_str(data, "track_id")
+            if tid.is_empty() {
+                p.sync_lock = !p.sync_lock
+                note = if p.sync_lock { "Timeline sync lock enabled." } else { "Timeline sync lock disabled." }
+            } else {
+                let on = toggle_track_sync_lock(mut p, tid.clone())
+                note = if on { "Sync lock enabled on ‘$tid’." } else { "Sync lock disabled on ‘$tid’." }
+            }
+        } else {
+            fail crimson_err("bad_edit", "Choose track op: add, lock or sync_lock.")
+        }
     } else if action == "split" {
         let id = tl_str(data, "clip_id")
         let ms = tl_u64(data, "at_ms", 0)

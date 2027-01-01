@@ -31,6 +31,14 @@ void crimson_blood_transition_rows(float *dst, size_t dst_len,
                                    int32_t w, int32_t h, int32_t from_y, int32_t to_y,
                                    int32_t kind, int32_t dir, float u, float feather,
                                    const float *color_rgba, size_t color_len);
+void crimson_blood_blend_frames(float *dst, size_t dst_len,
+                                const float *a, size_t a_len,
+                                const float *b, size_t b_len,
+                                uint64_t pixel_count, float alpha);
+void crimson_blood_optical_flow_blend(float *dst, size_t dst_len,
+                                      const float *a, size_t a_len,
+                                      const float *b, size_t b_len,
+                                      int32_t w, int32_t h, float alpha);
 
 #ifdef __cplusplus
 }

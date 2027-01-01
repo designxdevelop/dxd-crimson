@@ -253,7 +253,8 @@ priv fn mcp_tools_list_json() -> str {
         w.raw(r#"{"name":"crimson_canvas","description":"Change the project canvas, keeping the original media. Use an even pixel size like 2160x3840 or 4k. Output dimensions can be set independently.","inputSchema":{"type":"object","properties":{"project_id":{"type":"string"},"size":{"type":"string"},"fps":{"type":"integer"}},"required":["project_id","size"]}}"#)?
         w.raw(r#"{"name":"crimson_motion","description":"Edit shot framing and animation by shot ID, and optionally replace all timed layers. Use x/y/scale/opacity percentages, rotation degrees, fit fill/fit/stretch, keyframes [{property,time,value,easing}] with easing linear/hold/easeIn/easeOut/easeInOut/spring/bounce/bezier and curve [x1,y1,x2,y2]. Layers have id, type text/shape/image/video/callout/cursor/adjustment/caption/group/camera/null, start_ms, duration_ms. Titles look designed with animator {by:character|word|line, clip:true, in:{y:115,duration:800,stagger:70,easing,curve}, out:{...}}; x, y and blur are percent of the type size, and scale, rotation, opacity, order forward/backward/center/random and scatter work too. parent is the id of a layer to follow (a null is an invisible one), matte {layer,mode:alpha|alphaInverted|luma|lumaInverted} shows a layer only where another one is, motionBlur:true with shutter degrees blurs movement, wiggle {property,amount,perSecond} adds random movement, loop cycle/pingpong repeats the keyframes. See docs/motion.md.","inputSchema":{"type":"object","properties":{"project_id":{"type":"string"},"motions":{"type":"object"},"layers":{"type":"array","items":{"type":"object"}}},"required":["project_id"]}}"#)?
         w.raw(r#"{"name":"crimson_assemble_video","description":"Export current media. Set aspect or supply up to 12 deliveries. HDR requires HEVC or ProRes. Alpha requires ProRes 4444 or PNG. Rates include 23.976, 29.97 and 59.94. Existing project settings are preserved.","inputSchema":{"type":"object","properties":{"project_id":{"type":"string"},"aspect":{"enum":["16:9","9:16","1:1","4:5","3:2","21:9","4k"]},"deliveries":{"type":"array","maxItems":12,"items":{"type":"object","properties":{"width":{"type":"integer"},"height":{"type":"integer"},"codec":{"enum":["h264","hevc","prores422hq","prores4444","png"]},"color":{"enum":["sdr","pq","hlg"]},"quality":{"enum":["draft","standard","high","maximum"]},"rate":{"type":"string"},"mbps":{"type":"integer"},"alpha":{"type":"boolean"},"graphics_only":{"type":"boolean"}}}}},"required":["project_id"]}}"#)?
-        w.raw("{\"name\":\"crimson_resolve_export\",\"description\":\"Export FCPXML 1.11 + CMX 3600 EDL and optionally sync or render directly in DaVinci Resolve via ResolvePython.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"project_id\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\",\"enum\":[\"fcpxml\",\"sync\",\"render\"]},\"lut\":{\"type\":\"string\"}},\"required\":[\"project_id\"]}}")?
+        w.raw("{\"name\":\"crimson_resolve_export\",\"description\":\"Export FCPXML 1.11 + CMX 3600 EDL, run Resolve handoff preflight, selectively bake Crimson-only composites with handles, or sync/render directly in DaVinci Resolve via ResolvePython (render preserves the graded Resolve timeline; render_synced pushes a fresh cut first).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"project_id\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\",\"enum\":[\"fcpxml\",\"preflight\",\"bake\",\"sync\",\"render\",\"render_current\",\"render_synced\"]},\"lut\":{\"type\":\"string\"},\"handles\":{\"type\":\"integer\"}},\"required\":[\"project_id\"]}}")?
+        w.raw(r#"{"name":"crimson_proxy","description":"Build edit-friendly 720p playback proxies or toggle proxy playback mode. Exports and Resolve FCPXML conform always use original full-resolution camera media.","inputSchema":{"type":"object","properties":{"project_id":{"type":"string"},"action":{"type":"string","enum":["build","enable","disable","status"]}},"required":["project_id"]}}"#)?
         w.raw(r#"{"name":"crimson_update","description":"Get the newest version of Crimson. The app, the crimson command and this server are one program and change together. Ask the user first. An open app is not replaced: it asks there when to restart.","inputSchema":{"type":"object","properties":{}}}"#)?
         w.raw(BEAT_SCHEMA)?
         w.raw(SPEED_SCHEMA)?
@@ -726,16 +727,41 @@ priv fn mcp_call_tool(
             let (final_p, fcpxml, edl) = export_resolve_files(root, move saved)?
             let _ = try { write_manifest_for_delivery(root, repo_root, final_p.clone())?; true } catch { CrimsonError { .. } => false }
             "Assembled: ${final_p.exports.master_mp4}\nContact Sheet: ${final_p.exports.contact_sheet}\nFCPXML: ${fcpxml}\nEDL: ${edl}\n\n${asm_log}"
+        } else if tool_name == "crimson_proxy" {
+            let pid = mcp_arg_str(args, "project_id", "")
+            let action = mcp_arg_str(args, "action", "build")
+            let p = load_project(root, pid)?
+            if action == "status" {
+                let media = load_media(root, p.id)
+                let proxied = media.filter(|m| !m.proxy_path.is_empty()).len()
+                "{\"project_id\":${std.json.encode(p.id)},\"use_proxies\":${p.use_proxies},\"proxied_count\":$proxied}"
+            } else if action == "enable" || action == "disable" {
+                p.use_proxies = action == "enable"
+                let saved = save_project(root, move p)?
+                "{\"project_id\":${std.json.encode(saved.id)},\"use_proxies\":${saved.use_proxies}}"
+            } else {
+                let rep = generate_project_proxies(root, p.clone(), |_| {})?
+                p.use_proxies = true
+                let _ = save_project(root, move p)?
+                std.json.encode(rep)
+            }
         } else if tool_name == "crimson_resolve_export" {
             let pid = mcp_arg_str(args, "project_id", "")
             let mode = mcp_arg_str(args, "mode", "sync")
             let lut = mcp_arg_str(args, "lut", "")
             let p = load_project(root, pid)?
-            let (_, res) = resolve_sync_project(root, repo_root, move p, mode, lut)?
-            if !res.ok {
-                fail crimson_err("resolve_sync_failed", std.json.encode(res))
+            if mode == "bake" {
+                let handles = mcp_arg_u64(args, "handles", 24u64)
+                let (baked_p, baked_ids) = bake_for_resolve(root, repo_root, p, handles)?
+                let (fcpxml, edl) = write_resolve_files(root, baked_p)?
+                "{\"baked\":${std.json.encode(baked_ids)},\"handles\":$handles,\"fcpxml_path\":${std.json.encode(fcpxml)},\"edl_path\":${std.json.encode(edl)}}"
+            } else {
+                let (_, res) = resolve_sync_project(root, repo_root, move p, mode, lut)?
+                if !res.ok {
+                    fail crimson_err("resolve_sync_failed", std.json.encode(res))
+                }
+                std.json.encode(res)
             }
-            std.json.encode(res)
         } else {
             fail crimson_err("unknown_tool", "unknown Crimson MCP tool: $tool_name")
         }

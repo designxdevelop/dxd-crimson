@@ -28,10 +28,74 @@ extern uint64_t blood_linux_image(uint64_t host, uint64_t image, const uint8_t *
 #define AUDITION_DONE (1uLL << 43)
 #define AUDITION_FAILED (1uLL << 44)
 
-enum { MOVING = 1280, STILL = 1920, REST = 100, REVERSE_BATCH = 24 }; // the longest side of a picture, the ms until the good one, and the pictures read at once
+enum { MOVING = 1280, STILL = 1920, REST = 100, REVERSE_BATCH = 24, FRAME_CACHE_SLOTS = 32, FRAME_CACHE_BUDGET = 64 << 20 }; // bounded playback LRU cache (64 MiB max)
 typedef struct { atomic_int refs; Doc doc; const J *clips, *layers; int w, h; double fps; int64_t frames; Mix *mix; } Edit;
 
 typedef struct { uint8_t *px; int w, h; } Shot;
+typedef struct { uint64_t gen; int64_t frame; int quality; uint64_t stamp; size_t bytes; Shot shot; } CacheEntry;
+static CacheEntry g_cache[FRAME_CACHE_SLOTS];
+static size_t g_cache_bytes;
+static uint64_t g_cache_clock, g_edit_gen;
+
+static void cache_clear_locked(void) {
+    for (int i = 0; i < FRAME_CACHE_SLOTS; i++) {
+        free(g_cache[i].shot.px);
+        g_cache[i] = (CacheEntry){ .frame = -1 };
+    }
+    g_cache_bytes = 0;
+}
+
+static bool cache_get_locked(uint64_t gen, int64_t frame, int min_quality, Shot *out) {
+    for (int i = 0; i < FRAME_CACHE_SLOTS; i++) {
+        if (g_cache[i].shot.px && g_cache[i].gen == gen && g_cache[i].frame == frame && g_cache[i].quality >= min_quality) {
+            g_cache[i].stamp = ++g_cache_clock;
+            size_t n = g_cache[i].bytes;
+            uint8_t *copy = malloc(n);
+            if (!copy) return false;
+            memcpy(copy, g_cache[i].shot.px, n);
+            *out = (Shot){ copy, g_cache[i].shot.w, g_cache[i].shot.h };
+            return true;
+        }
+    }
+    return false;
+}
+
+static void cache_put_locked(uint64_t gen, int64_t frame, int quality, Shot s) {
+    if (!s.px || s.w < 1 || s.h < 1) return;
+    size_t n = (size_t)s.w * (size_t)s.h * 4;
+    if (n > FRAME_CACHE_BUDGET / 2) return;
+    int slot = -1;
+    for (int i = 0; i < FRAME_CACHE_SLOTS; i++) {
+        if (g_cache[i].shot.px && g_cache[i].gen == gen && g_cache[i].frame == frame) { slot = i; break; }
+    }
+    while (slot < 0 && g_cache_bytes + n > FRAME_CACHE_BUDGET) {
+        int oldest = -1;
+        for (int i = 0; i < FRAME_CACHE_SLOTS; i++) {
+            if (g_cache[i].shot.px && (oldest < 0 || g_cache[i].stamp < g_cache[oldest].stamp)) oldest = i;
+        }
+        if (oldest < 0) break;
+        g_cache_bytes -= g_cache[oldest].bytes;
+        free(g_cache[oldest].shot.px);
+        g_cache[oldest] = (CacheEntry){ .frame = -1 };
+    }
+    if (slot < 0) {
+        int oldest = 0;
+        for (int i = 0; i < FRAME_CACHE_SLOTS; i++) {
+            if (!g_cache[i].shot.px) { slot = i; break; }
+            if (g_cache[i].stamp < g_cache[oldest].stamp) oldest = i;
+        }
+        if (slot < 0) slot = oldest;
+    }
+    uint8_t *copy = malloc(n);
+    if (!copy) return;
+    memcpy(copy, s.px, n);
+    if (g_cache[slot].shot.px) {
+        g_cache_bytes -= g_cache[slot].bytes;
+        free(g_cache[slot].shot.px);
+    }
+    g_cache[slot] = (CacheEntry){ .gen = gen, .frame = frame, .quality = quality, .stamp = ++g_cache_clock, .bytes = n, .shot = { copy, s.w, s.h } };
+    g_cache_bytes += n;
+}
 
 static uint64_t g_host;
 static Lock *g_lock;             // for all that follows
@@ -49,6 +113,36 @@ static Shot g_ready;             // for the window to take
 static atomic_bool g_media, g_quit;
 typedef struct { float *samples; size_t at, count; } Audition;
 static Audition g_audition;
+static atomic_uint_fast64_t g_audio_levels;
+
+static void meter_stereo(const float *out, int n) {
+    if (!out || n <= 0) {
+        atomic_store_explicit(&g_audio_levels, 0, memory_order_relaxed);
+        return;
+    }
+    float pl = 0.0f, pr = 0.0f;
+    double sl = 0.0, sr = 0.0;
+    for (int i = 0; i < n; i++) {
+        float l = fabsf(out[i * 2]);
+        float r = fabsf(out[i * 2 + 1]);
+        if (l > pl) pl = l;
+        if (r > pr) pr = r;
+        sl += (double)l * (double)l;
+        sr += (double)r * (double)r;
+    }
+    float rl = sqrtf((float)(sl / (double)n));
+    float rr = sqrtf((float)(sr / (double)n));
+    uint64_t qpl = (uint64_t)limit(round(pl * 65535.0), 0.0, 65535.0);
+    uint64_t qpr = (uint64_t)limit(round(pr * 65535.0), 0.0, 65535.0);
+    uint64_t qrl = (uint64_t)limit(round(rl * 65535.0), 0.0, 65535.0);
+    uint64_t qrr = (uint64_t)limit(round(rr * 65535.0), 0.0, 65535.0);
+    uint64_t packed = qpl | (qpr << 16) | (qrl << 32) | (qrr << 48);
+    atomic_store_explicit(&g_audio_levels, packed, memory_order_relaxed);
+}
+
+uint64_t crimson_av_levels(void) {
+    return atomic_load_explicit(&g_audio_levels, memory_order_relaxed);
+}
 
 static void drop(Edit *e) {
     if (!e || atomic_fetch_sub(&e->refs, 1) != 1) return;
@@ -157,6 +251,7 @@ void play_into(float *out, int n) {
         g_audition.at += take;
         bool finished = g_audition.at == g_audition.count;
         unlock(g_lock);
+        meter_stereo(out, n);
         if (finished) poke();
         return;
     }
@@ -180,7 +275,10 @@ void play_into(float *out, int n) {
         }
     }
     unlock(g_lock);
-    if (!e) return;
+    if (!e) {
+        atomic_store_explicit(&g_audio_levels, 0, memory_order_relaxed);
+        return;
+    }
     // Backwards and at several times the speed there is nothing to understand.
     if (out_) {
         if (n > 240) n = 240;
@@ -188,6 +286,7 @@ void play_into(float *out, int n) {
     }
     if (rate > 0 && rate <= 2) mix_into(e->mix, from / e->fps, rate, out, n);
     if (in || out_) for (int i = 0; i < n && i < 240; i++) for (int k = 0; k < 2; k++) out[i * 2 + k] *= (float)(in ? i : n - i) / 240; // no clicks
+    meter_stereo(out, n);
     if (runs && (floor(from) != floor(from + rate * e->fps * n / SOUND_RATE) || g_ended)) poke();
     drop(e);
 }
@@ -346,10 +445,14 @@ static void make_pictures(void *unused) {
             continue;
         }
         atomic_store(&g_drop_next, false);
+        uint64_t gen = g_edit_gen;
+        Shot cached = { 0 };
+        bool hit = cache_get_locked(gen, want, 0, &cached);
         hold(e);
         unlock(g_lock);
-        Shot s = draw(own, e, want, way, rate);
+        Shot s = hit ? cached : draw(own, e, want, way, rate);
         lock(g_lock);
+        if (!hit && s.px && g_edit_gen == gen && !atomic_load(&g_drop_next)) cache_put_locked(gen, want, 0, s);
         bool dropped = atomic_load(&g_drop_next);
         if (moves && !fresh) cost = cost * .8 + fmin(now_ms() - now, 200) * .2; // the first one waited for ffmpeg
         // Nothing sounds backwards, so there the clock waits for a late batch. Otherwise it leaves out what the batch is for.
@@ -387,19 +490,25 @@ static void make_good(void *unused) {
         if (!e || g_blank || g_rate != 0 || g_fine == asked) { wait_on(g_lock, -1); continue; }
         if (left > 0) { wait_on(g_lock, (int)left + 1); continue; }
         int64_t frame = frame_of(e, position());
+        uint64_t gen = g_edit_gen;
+        Shot cached_good = { 0 };
+        bool hit_good = cache_get_locked(gen, frame, 1, &cached_good);
         atomic_store(&g_drop_good, false);
         hold(e);
         unlock(g_lock);
-        const J *before, *clip = clip_at(e, frame, &before, &begin);
-        double ms = 1000 / e->fps;
-        Shot s = { 0 };
-        if (clip) {
-            double local = ((double)frame - begin) * ms;
-            int k = reader_near(r[1], clip_path(clip), source_time(clip, motion_of(clip), local, false));
-            s = shot_new(e, STILL);
-            screen_picture((Take[2]){ { r[k], clip, 0 }, { r[!k], before, 0 } }, e->layers, s.w, s.h, local, (double)frame * ms, s.px);
+        Shot s = hit_good ? cached_good : (Shot){ 0 };
+        if (!hit_good) {
+            const J *before, *clip = clip_at(e, frame, &before, &begin);
+            double ms = 1000 / e->fps;
+            if (clip) {
+                double local = ((double)frame - begin) * ms;
+                int k = reader_near(r[1], clip_path(clip), source_time(clip, motion_of(clip), local, false));
+                s = shot_new(e, STILL);
+                screen_picture((Take[2]){ { r[k], clip, 0 }, { r[!k], before, 0 } }, e->layers, s.w, s.h, local, (double)frame * ms, s.px);
+            }
         }
         lock(g_lock);
+        if (!hit_good && s.px && g_edit_gen == gen) cache_put_locked(gen, frame, 1, s);
         if (g_edit == e && g_asked == asked && g_rate == 0) {
             g_fine = asked;
             wake_all(g_lock);
@@ -441,6 +550,8 @@ uint64_t crimson_av_load(const uint8_t *json, size_t n) {
     interrupt_audition();
     Edit *old = g_edit;
     g_edit = e;
+    g_edit_gen++;
+    cache_clear_locked();
     g_serial++;
     g_blank = true;
     g_ended = false;
@@ -477,6 +588,7 @@ uint64_t crimson_av_play(int64_t percent) {
     interrupt_audition();
     double rate = g_edit ? (double)percent / 100 : 0, now = now_ms();
     if (rate == 0 && g_rate != 0) {
+        atomic_store_explicit(&g_audio_levels, 0, memory_order_relaxed);
         put_head(position());
         g_fade_out = g_rate == 1;
         g_asked = now - REST / 2.;

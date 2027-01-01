@@ -8,6 +8,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreVideo/CoreVideo.h>
 #import <ImageIO/ImageIO.h>
+#import <MediaToolbox/MediaToolbox.h>
 #include <crt_externs.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
@@ -79,7 +80,122 @@ static float g_rate;
 static bool g_seeking;
 static int g_retries;
 static atomic_bool g_seek_done, g_ended, g_media;
+enum { CRIMSON_METER_SLOTS = 16 };
+static _Atomic uint64_t g_track_levels[CRIMSON_METER_SLOTS];
+static _Atomic uint64_t g_track_stamp_ms[CRIMSON_METER_SLOTS];
+static atomic_uint g_meter_slot_next;
 static bool g_typed, g_left;
+
+static uint64_t meter_now_ms(void) {
+    return (uint64_t)(CFAbsoluteTimeGetCurrent() * 1000.0);
+}
+
+static void crimson_meter_clear(void) {
+    atomic_store_explicit(&g_meter_slot_next, 0, memory_order_relaxed);
+    for (int i = 0; i < CRIMSON_METER_SLOTS; i++) {
+        atomic_store_explicit(&g_track_levels[i], 0, memory_order_relaxed);
+        atomic_store_explicit(&g_track_stamp_ms[i], 0, memory_order_relaxed);
+    }
+}
+
+static void crimson_meter_store_slot(unsigned slot, float pl, float pr, float rl, float rr) {
+    slot = slot % CRIMSON_METER_SLOTS;
+    uint64_t qpl = (uint64_t)fmin(65535.0, fmax(0.0, round(pl * 65535.0)));
+    uint64_t qpr = (uint64_t)fmin(65535.0, fmax(0.0, round(pr * 65535.0)));
+    uint64_t qrl = (uint64_t)fmin(65535.0, fmax(0.0, round(rl * 65535.0)));
+    uint64_t qrr = (uint64_t)fmin(65535.0, fmax(0.0, round(rr * 65535.0)));
+    atomic_store_explicit(&g_track_levels[slot], qpl | (qpr << 16) | (qrl << 32) | (qrr << 48), memory_order_relaxed);
+    atomic_store_explicit(&g_track_stamp_ms[slot], meter_now_ms(), memory_order_relaxed);
+}
+
+static void crimson_tap_init(MTAudioProcessingTapRef tap, void *clientInfo, void **tapStorageOut) {
+    (void)tap;
+    *tapStorageOut = clientInfo;
+}
+
+static void crimson_tap_process(MTAudioProcessingTapRef tap, CMItemCount numberFrames, MTAudioProcessingTapFlags flags, AudioBufferList *bufferListInOut, CMItemCount *numberFramesOut, MTAudioProcessingTapFlags *flagsOut) {
+    (void)flags;
+    OSStatus status = MTAudioProcessingTapGetSourceAudio(tap, numberFrames, bufferListInOut, flagsOut, NULL, numberFramesOut);
+    if (status != noErr || !bufferListInOut || *numberFramesOut <= 0) return;
+    unsigned slot = (unsigned)(uintptr_t)MTAudioProcessingTapGetStorage(tap);
+    CMItemCount n = *numberFramesOut;
+    float pl = 0.0f, pr = 0.0f;
+    double sl = 0.0, sr = 0.0;
+    if (bufferListInOut->mNumberBuffers >= 2 && bufferListInOut->mBuffers[0].mData && bufferListInOut->mBuffers[1].mData) {
+        const float *cl = (const float *)bufferListInOut->mBuffers[0].mData;
+        const float *cr = (const float *)bufferListInOut->mBuffers[1].mData;
+        for (CMItemCount i = 0; i < n; i++) {
+            float l = fabsf(cl[i]), r = fabsf(cr[i]);
+            if (l > pl) pl = l;
+            if (r > pr) pr = r;
+            sl += (double)l * (double)l;
+            sr += (double)r * (double)r;
+        }
+    } else if (bufferListInOut->mNumberBuffers == 1 && bufferListInOut->mBuffers[0].mData) {
+        const AudioBuffer *b = &bufferListInOut->mBuffers[0];
+        const float *src = (const float *)b->mData;
+        UInt32 ch = b->mNumberChannels;
+        if (ch >= 2) {
+            for (CMItemCount i = 0; i < n; i++) {
+                float l = fabsf(src[i * ch]), r = fabsf(src[i * ch + 1]);
+                if (l > pl) pl = l;
+                if (r > pr) pr = r;
+                sl += (double)l * (double)l;
+                sr += (double)r * (double)r;
+            }
+        } else {
+            for (CMItemCount i = 0; i < n; i++) {
+                float v = fabsf(src[i]);
+                if (v > pl) pl = v;
+                sl += (double)v * (double)v;
+            }
+            pr = pl;
+            sr = sl;
+        }
+    }
+    crimson_meter_store_slot(slot, pl, pr, sqrtf((float)(sl / (double)n)), sqrtf((float)(sr / (double)n)));
+}
+
+static void attach_meter_tap(AVMutableAudioMixInputParameters *params) {
+    unsigned slot = atomic_fetch_add_explicit(&g_meter_slot_next, 1, memory_order_relaxed) % CRIMSON_METER_SLOTS;
+    MTAudioProcessingTapCallbacks cb = {
+        .version = kMTAudioProcessingTapCallbacksVersion_0,
+        .clientInfo = (void *)(uintptr_t)slot,
+        .init = crimson_tap_init,
+        .finalize = NULL,
+        .prepare = NULL,
+        .unprepare = NULL,
+        .process = crimson_tap_process,
+    };
+    MTAudioProcessingTapRef tap = NULL;
+    if (MTAudioProcessingTapCreate(kCFAllocatorDefault, &cb, kMTAudioProcessingTapCreationFlag_PostEffects, &tap) == noErr && tap) {
+        params.audioTapProcessor = tap;
+        CFRelease(tap);
+    }
+}
+
+uint64_t crimson_av_levels(void) {
+    uint64_t now = meter_now_ms();
+    double pl = 0.0, pr = 0.0, rms_l2 = 0.0, rms_r2 = 0.0;
+    for (int i = 0; i < CRIMSON_METER_SLOTS; i++) {
+        uint64_t ts = atomic_load_explicit(&g_track_stamp_ms[i], memory_order_relaxed);
+        if (ts == 0 || now > ts + 150) continue;
+        uint64_t v = atomic_load_explicit(&g_track_levels[i], memory_order_relaxed);
+        double tpl = (double)(v & 0xFFFFu) / 65535.0;
+        double tpr = (double)((v >> 16) & 0xFFFFu) / 65535.0;
+        double trl = (double)((v >> 32) & 0xFFFFu) / 65535.0;
+        double trr = (double)((v >> 48) & 0xFFFFu) / 65535.0;
+        if (tpl > pl) pl = tpl;
+        if (tpr > pr) pr = tpr;
+        rms_l2 += trl * trl;
+        rms_r2 += trr * trr;
+    }
+    uint64_t qpl = (uint64_t)fmin(65535.0, fmax(0.0, round(pl * 65535.0)));
+    uint64_t qpr = (uint64_t)fmin(65535.0, fmax(0.0, round(pr * 65535.0)));
+    uint64_t qrl = (uint64_t)fmin(65535.0, fmax(0.0, round(sqrt(fmin(1.0, rms_l2)) * 65535.0)));
+    uint64_t qrr = (uint64_t)fmin(65535.0, fmax(0.0, round(sqrt(fmin(1.0, rms_r2)) * 65535.0)));
+    return qpl | (qpr << 16) | (qrl << 32) | (qrr << 48);
+}
 static NSMutableDictionary<NSString *, AVURLAsset *> *g_assets;
 
 static void poke(void) {
@@ -453,6 +569,7 @@ uint64_t crimson_av_load(const uint8_t *json, size_t len) {
         g_frames = [e[@"frames"] longLongValue];
         g_viewer = [CrimsonViewer viewerForEdit:e wake:^{ poke(); }];
         g_rate = 0;
+        crimson_meter_clear();
         [g_player pause];
         if (g_frames <= 0 || size.width < 2 || size.height < 2) {
             [g_player replaceCurrentItemWithPlayerItem:nil];
@@ -464,6 +581,7 @@ uint64_t crimson_av_load(const uint8_t *json, size_t len) {
         AVMutableCompositionTrack *vt = [comp addMutableTrackWithMediaType:AVMediaTypeVideo preferredTrackID:kCMPersistentTrackID_Invalid];
         AVMutableCompositionTrack *at = [comp addMutableTrackWithMediaType:AVMediaTypeAudio preferredTrackID:kCMPersistentTrackID_Invalid];
         AVMutableAudioMixInputParameters *clip_gain = [AVMutableAudioMixInputParameters audioMixInputParametersWithTrack:at];
+        attach_meter_tap(clip_gain);
         NSMutableArray *gains = [NSMutableArray arrayWithObject:clip_gain];
         NSMutableArray *instructions = [NSMutableArray new];
 
@@ -500,6 +618,7 @@ uint64_t crimson_av_load(const uint8_t *json, size_t len) {
             AVMutableCompositionTrack *t = [comp addMutableTrackWithMediaType:AVMediaTypeAudio preferredTrackID:kCMPersistentTrackID_Invalid];
             lay(t, a, CMTimeMake([c[@"in_ms"] longLongValue], 1000), start, dur, false);
             AVMutableAudioMixInputParameters *g = [AVMutableAudioMixInputParameters audioMixInputParametersWithTrack:t];
+            attach_meter_tap(g);
             NSDictionary *prev = nil;
             for (NSDictionary *p in c[@"env"]) {
                 CMTime pt = CMTimeMake([p[@"ms"] longLongValue], 1000);
@@ -592,8 +711,10 @@ uint64_t crimson_av_play(int64_t percent) {
     @autoreleasepool {
         interrupt_audition();
         g_rate = (float)percent / 100.0f;
-        if (g_rate == 0) [g_player pause];
-        else if (!g_seeking && g_want < 0) g_player.rate = g_rate;
+        if (g_rate == 0) {
+            crimson_meter_clear();
+            [g_player pause];
+        } else if (!g_seeking && g_want < 0) g_player.rate = g_rate;
     }
     return g_player.currentItem != nil;
 }
@@ -633,6 +754,7 @@ uint64_t crimson_av_pull(void) {
         if (atomic_exchange(&g_ended, false)) {
             flags |= PULL_ENDED;
             g_rate = 0;
+            crimson_meter_clear();
         }
         if (g_rate != 0) flags |= PULL_PLAYING;
         if (g_audition_pending) {

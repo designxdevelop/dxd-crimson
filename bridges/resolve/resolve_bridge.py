@@ -123,9 +123,13 @@ def open_project(pm, data, warnings):
             raise BridgeError(f'Resolve could neither load nor create the project "{name}"')
     if not project.GetTimelineCount():  # the frame rate is locked once a timeline exists
         fmt = data.get("format") or {}
+        fps_num = float(fmt.get("fps_num") or 0)
+        fps_den = float(fmt.get("fps_den") or 0)
+        fps_val = (fps_num / fps_den) if (fps_num > 0 and fps_den > 0) else float(fmt.get("fps") or 30)
+        fps_str = f"{fps_val:.3f}".rstrip("0").rstrip(".") if fps_den == 1001 else f"{fps_val:g}"
         settings = {"timelineResolutionWidth": str(int(fmt.get("width") or 1920)),
                     "timelineResolutionHeight": str(int(fmt.get("height") or 1080)),
-                    "timelineFrameRate": f"{float(fmt.get('fps') or 30):g}"}
+                    "timelineFrameRate": fps_str}
         if not project.SetSettings(settings):
             warnings.append("Resolve refused the project resolution or frame rate")
     return project
@@ -173,16 +177,18 @@ def video_clips(timeline):
     return [item for item in items if item.GetMediaPoolItem()]
 
 
-def sync(project, data, args, warnings):
+def sync(project, data, args, warnings, out):
     pool = project.GetMediaPool()
     name = timeline_name(project, str(data.get("name") or data["id"]))
     timeline = None
     if args.fcpxml:
         timeline = pool.ImportTimelineFromFile(args.fcpxml, {"timelineName": name, "importSourceClips": True})
         if not timeline:
+            out["fallback_used"] = True
             warnings.append("Resolve rejected the FCPXML, so the timeline was cut from the shot media")
     if not timeline:
         timeline, missing = timeline_from_shots(pool, name, data, os.path.dirname(args.project_json))
+        out["clips_missing"] = missing
         if missing:
             warnings.append("shots without importable media: " + ", ".join(missing))
     if not timeline:
@@ -303,8 +309,9 @@ def render(project, data, args, out):
 def run(argv, connect=connect):
     """Returns (result, exit code)."""
     out = {"ok": False, "connected": False, "version": "", "project_name": "", "timeline_name": "",
-           "clips_imported": 0, "render_job_id": "", "message": ""}
-    warnings = []
+           "clips_imported": 0, "render_job_id": "", "message": "",
+           "warnings": [], "fallback_used": False, "clips_missing": []}
+    warnings = out["warnings"]
     try:
         args = parse_args(argv)
         data = load_project_json(args.project_json) if args.mode != "status" else {}
@@ -329,7 +336,7 @@ def run(argv, connect=connect):
         timeline = project.GetCurrentTimeline() if args.mode == "render" and not args.fcpxml else None
         reused = bool(timeline)
         if not timeline:
-            timeline = sync(project, data, args, warnings)
+            timeline = sync(project, data, args, warnings, out)
             out["clips_imported"] = len(video_clips(timeline))
             if not out["clips_imported"]:
                 raise BridgeError(f'the timeline "{timeline.GetName()}" has no media: check the paths in the FCPXML')

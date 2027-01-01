@@ -2,9 +2,10 @@ namespace dxd_crimson
 
 // Multi-bus Audio Mixer, per-bus FX (HPF, 3-band EQ, Compressor, Reverb),
 // Voice->Music sidechain ducking, LUFS loudness measurement/normalization,
-// and frame-exact synchronized stem exports.
-// When `Project.mixer` is `.None` and every clip has `pan == 0`, `ffmpeg.blood`
-// retains its exact 2.3.0 `mix_args` output path.
+// pure-Blood WSOLA pitch-preserving audio retime, bounded-memory block-streamed
+// 24-bit WAV rendering, and frame-exact synchronized stem exports.
+// When `Project.mixer` is `.None`, every clip has `pan == 0`, and no shot uses
+// retimed audio, `ffmpeg.blood` retains its exact 2.3.0 `mix_args` output path.
 
 @derive(std.Json, std.Eq)
 pub struct LoudnessReport {
@@ -41,7 +42,7 @@ pub fn mixer_of(p: Project) -> AudioMixer {
 
 pub fn bus_strip_of(m: AudioMixer, name: str) -> BusStrip {
     match name {
-        "video" => m.video.clone(),
+        "video" | "over" => m.video.clone(),
         "voice" => m.voice.clone(),
         "music" => m.music.clone(),
         "effect" | "effects" => m.effects.clone(),
@@ -51,7 +52,7 @@ pub fn bus_strip_of(m: AudioMixer, name: str) -> BusStrip {
 
 pub fn set_bus_strip(mut m: AudioMixer, name: str, move strip: BusStrip) {
     match name {
-        "video" => { m.video = strip },
+        "video" | "over" => { m.video = strip },
         "voice" => { m.voice = strip },
         "music" => { m.music = strip },
         "effect" | "effects" => { m.effects = strip },
@@ -64,7 +65,7 @@ pub fn any_bus_soloed(m: AudioMixer) -> bool {
 }
 
 pub fn effective_bus_active(p: Project, bus: str) -> bool {
-    let track = if bus == "effects" { "effect" } else { bus }
+    let track = if bus == "effects" { "effect" } else if bus == "over" { "video" } else { bus }
     if p.muted.contains(track) { return false }
     let .Some(m) = p.mixer else { return true }
     let strip = bus_strip_of(m, bus)
@@ -73,9 +74,25 @@ pub fn effective_bus_active(p: Project, bus: str) -> bool {
     true
 }
 
+/// Whether a retimed shot opts to keep and time-stretch its camera audio.
+pub fn shot_retime_audio(motion: std.json.Value) -> bool {
+    retimed(motion) && motion.get_view("retimeAudio") is .Some(v) && v.as_bool() == .Some(true)
+}
+
+/// Whether a retimed shot preserves pitch (WSOLA) vs varispeed. Defaults to true.
+pub fn shot_preserve_pitch(motion: std.json.Value) -> bool {
+    if motion.get_view("preservePitch") is .Some(v) && v.as_bool() is .Some(b) { b } else { true }
+}
+
+/// Idempotent helper ensuring overlay video layer audio clips are present on the project.
+pub fn with_overlay_audio(p: Project) -> Project {
+    if p.audio_clips.any(|c| c.track == "over") { p.clone() } else { with_layer_sounds(p) }
+}
+
 pub fn needs_mixer_graph(p: Project) -> bool {
     if p.mixer.is_some() { return true }
-    p.audio_clips.any(|c| clip_pan(c) != 0)
+    if p.audio_clips.any(|c| clip_pan(c) != 0) { return true }
+    p.shots.any(|s| shot_retime_audio(s.motion))
 }
 
 // Pure-Blood multi-bus stereo DSP engine built on Blood's `audio` package
@@ -123,6 +140,245 @@ priv fn PeakingEq.step(mut eq: PeakingEq, l: f32, r: f32) -> (f32, f32) {
     (yl, yr)
 }
 
+/// Persistent DSP state for a single stereo bus across streaming chunks.
+priv struct BusDspState {
+    active: bool,
+    use_hpf: bool,
+    hpf_l: audio.CytomicSvf,
+    hpf_r: audio.CytomicSvf,
+    use_eq_l: bool,
+    use_eq_m: bool,
+    use_eq_h: bool,
+    eq_l: PeakingEq,
+    eq_m: PeakingEq,
+    eq_h: PeakingEq,
+    use_comp: bool,
+    comp: audio.GlueCompressor,
+    use_rev: bool,
+    rev_mix: f32,
+    rev: Option<audio.HouseholderFdnReverb>,
+    gl: f32,
+    gr: f32,
+    frame_idx: u64 = 0u64,
+}
+
+priv fn BusDspState.new(strip: BusStrip, active: bool) -> BusDspState {
+    let use_hpf = strip.hpf_hz >= 20
+    let hpf_fc = std.num.clamp(strip.hpf_hz, 20u64, 2000u64).to_f32()
+    let use_rev = strip.reverb.enabled && strip.reverb.mix > 0.01
+    let rev_mix = std.f64.clamp(strip.reverb.mix, 0.01, 0.85).to_f32()
+    let rev_t60 = std.f64.clamp(strip.reverb.decay * 2.5, 0.25, 4.0).to_f32()
+    let (pan_l, pan_r) = audio.equal_power_pan(std.f64.clamp(strip.pan.to_f64() / 100.0, -1.0, 1.0).to_f32())
+    let vol = std.f64.clamp(strip.volume.to_f64() / 100.0, 0.0, 4.0).to_f32()
+    BusDspState {
+        active,
+        use_hpf,
+        hpf_l: audio.CytomicSvf.new(hpf_fc, 0.707f32),
+        hpf_r: audio.CytomicSvf.new(hpf_fc, 0.707f32),
+        use_eq_l: std.f64.abs(strip.eq.low_db) > 0.05,
+        use_eq_m: std.f64.abs(strip.eq.mid_db) > 0.05,
+        use_eq_h: std.f64.abs(strip.eq.high_db) > 0.05,
+        eq_l: PeakingEq.new(100.0, 1.0, strip.eq.low_db, 48000.0),
+        eq_m: PeakingEq.new(1000.0, 1.2, strip.eq.mid_db, 48000.0),
+        eq_h: PeakingEq.new(8000.0, 1.0, strip.eq.high_db, 48000.0),
+        use_comp: strip.comp.enabled && strip.comp.ratio >= 1.2,
+        comp: audio.GlueCompressor.new(
+            std.f64.clamp(strip.comp.threshold_db, -48.0, 0.0).to_f32(),
+            std.f64.clamp(strip.comp.ratio, 1.2, 12.0).to_f32(),
+            0.0f32,
+            1.0f32,
+        ),
+        use_rev,
+        rev_mix,
+        rev: if use_rev { .Some(audio.HouseholderFdnReverb.new(rev_t60, 14.0f32, 0.45f32)) } else { .None },
+        gl: pan_l * vol,
+        gr: pan_r * vol,
+    }
+}
+
+priv fn BusDspState.process_chunk(mut st: BusDspState, mut buf: audio.Buffer) {
+    let frames = buf.frames()
+    if !st.active {
+        for i in 0..(frames * 2u64) { buf.samples[i] = 0.0f32 }
+        st.frame_idx += frames
+        return
+    }
+    for fi in 0..frames {
+        let idx = fi * 2u64
+        let l = buf.samples[idx]
+        let r = buf.samples[idx + 1u64]
+        if st.use_hpf {
+            l = st.hpf_l.step(audio.SvfMode.HighPass, l)
+            r = st.hpf_r.step(audio.SvfMode.HighPass, r)
+        }
+        if st.use_eq_l { let (a, b) = st.eq_l.step(l, r); l = a; r = b }
+        if st.use_eq_m { let (a, b) = st.eq_m.step(l, r); l = a; r = b }
+        if st.use_eq_h { let (a, b) = st.eq_h.step(l, r); l = a; r = b }
+        if st.use_comp {
+            let (a, b) = st.comp.step(l, r)
+            l = a
+            r = b
+        }
+        buf.samples[idx] = l
+        buf.samples[idx + 1u64] = r
+    }
+    if st.use_rev {
+        if std.mem.take(mut st.rev) is .Some(rev) {
+            let dry = 1.0f32 - st.rev_mix
+            for fi in 0..frames {
+                let idx = fi * 2u64
+                let l = buf.samples[idx]
+                let r = buf.samples[idx + 1u64]
+                let (wl, wr) = rev.step(l, r, ((st.frame_idx + fi) & 63u64) == 0u64)
+                buf.samples[idx] = l * dry + wl * st.rev_mix
+                buf.samples[idx + 1u64] = r * dry + wr * st.rev_mix
+            }
+            st.rev = .Some(move rev)
+        }
+    }
+    for fi in 0..frames {
+        let idx = fi * 2u64
+        buf.samples[idx] = buf.samples[idx] * st.gl
+        buf.samples[idx + 1u64] = buf.samples[idx + 1u64] * st.gr
+    }
+    st.frame_idx += frames
+}
+
+@derive(Copy)
+priv struct SidechainState {
+    enabled: bool,
+    thresh_db: f32,
+    att_c: f32,
+    rel_c: f32,
+    slope: f32,
+    env: f32 = 0.0f32,
+}
+
+priv fn SidechainState.new(sc: SidechainDuck) -> SidechainState {
+    let ratio = std.f64.clamp(sc.ratio, 1.0, 20.0).to_f32()
+    let att_s = std.f64.max(0.001, sc.attack_ms.to_f64() * 0.001)
+    let rel_s = std.f64.max(0.010, sc.release_ms.to_f64() * 0.001)
+    SidechainState {
+        enabled: sc.enabled && ratio > 1.01f32,
+        thresh_db: std.f64.clamp(sc.threshold_db, -48.0, 0.0).to_f32(),
+        att_c: (1.0 - std.f64.exp(-1.0 / (att_s * 48000.0))).to_f32(),
+        rel_c: (1.0 - std.f64.exp(-1.0 / (rel_s * 48000.0))).to_f32(),
+        slope: 1.0f32 - 1.0f32 / ratio,
+    }
+}
+
+priv fn SidechainState.process_chunk(mut st: SidechainState, mut music: audio.Buffer, voice_key: audio.Buffer) {
+    if !st.enabled { return }
+    let frames = std.num.min(music.frames(), voice_key.frames())
+    for fi in 0..frames {
+        let idx = fi * 2u64
+        let kl = std.f32.abs(voice_key.samples[idx])
+        let kr = std.f32.abs(voice_key.samples[idx + 1u64])
+        let det = if kl > kr { kl } else { kr }
+        let c = if det > st.env { st.att_c } else { st.rel_c }
+        st.env = st.env + c * (det - st.env)
+        if st.env < 1.0e-7f32 { st.env = 0.0f32 }
+        let env_db = audio.lin_to_db(st.env.to_f64())
+        let over = env_db - st.thresh_db
+        if over > 0.0f32 {
+            let gain = audio.db_to_lin(-over * st.slope)
+            music.samples[idx] = music.samples[idx] * gain
+            music.samples[idx + 1u64] = music.samples[idx + 1u64] * gain
+        }
+    }
+}
+
+/// ITU-R BS.1770-4 / EBU R128 streaming K-weighted integrated loudness meter (48 kHz stereo).
+/// Uses O(duration_s * 10) floats (~144 KB per hour) so arbitrarily long timelines measure cleanly.
+priv struct StreamLufsMeter {
+    // Stage 1: pre-filter high shelf (+4 dB @ 1681.97 Hz, 48 kHz)
+    s1_z1l: f64 = 0.0, s1_z2l: f64 = 0.0,
+    s1_z1r: f64 = 0.0, s1_z2r: f64 = 0.0,
+    // Stage 2: RLB high-pass (38.13 Hz, 48 kHz)
+    s2_z1l: f64 = 0.0, s2_z2l: f64 = 0.0,
+    s2_z1r: f64 = 0.0, s2_z2r: f64 = 0.0,
+    // Accumulate 100 ms sub-blocks (4800 frames each) and form 400 ms sliding blocks.
+    sub_sum: f64 = 0.0,
+    sub_frames: u64 = 0u64,
+    sub_ring: [f64; 4] = [0.0, 0.0, 0.0, 0.0],
+    sub_count: u64 = 0u64,
+    block_means: Vec<f64> = [],
+    true_peak: f64 = 0.0,
+}
+
+priv fn StreamLufsMeter.feed(mut m: StreamLufsMeter, samples: [f32]) {
+    let frames = samples.len() / 2u64
+    for fi in 0..frames {
+        let l = samples[fi * 2u64].to_f64()
+        let r = samples[fi * 2u64 + 1u64].to_f64()
+        let al = std.f64.abs(l)
+        let ar = std.f64.abs(r)
+        if al > m.true_peak { m.true_peak = al }
+        if ar > m.true_peak { m.true_peak = ar }
+
+        // Stage 1 BS.1770-4 @ 48 kHz
+        let y1l = 1.53512485958697 * l + m.s1_z1l
+        m.s1_z1l = -2.69169618940638 * l + 1.69065929318241 * y1l + m.s1_z2l
+        m.s1_z2l = 1.19839281085285 * l - 0.73248077421585 * y1l
+        let y1r = 1.53512485958697 * r + m.s1_z1r
+        m.s1_z1r = -2.69169618940638 * r + 1.69065929318241 * y1r + m.s1_z2r
+        m.s1_z2r = 1.19839281085285 * r - 0.73248077421585 * y1r
+
+        // Stage 2 RLB high-pass @ 48 kHz
+        let y2l = y1l + m.s2_z1l
+        m.s2_z1l = -2.0 * y1l + 1.99004745483398 * y2l + m.s2_z2l
+        m.s2_z2l = y1l - 0.99007225036621 * y2l
+        let y2r = y1r + m.s2_z1r
+        m.s2_z1r = -2.0 * y1r + 1.99004745483398 * y2r + m.s2_z2r
+        m.s2_z2r = y1r - 0.99007225036621 * y2r
+
+        m.sub_sum += y2l * y2l + y2r * y2r
+        m.sub_frames += 1u64
+        if m.sub_frames >= 4800u64 {
+            let slot = m.sub_count % 4u64
+            m.sub_ring[slot] = m.sub_sum / 4800.0
+            m.sub_sum = 0.0
+            m.sub_frames = 0u64
+            m.sub_count += 1u64
+            if m.sub_count >= 4u64 {
+                let mean4 = (m.sub_ring[0] + m.sub_ring[1] + m.sub_ring[2] + m.sub_ring[3]) * 0.25
+                m.block_means.push(mean4)
+            }
+        }
+    }
+}
+
+priv fn StreamLufsMeter.integrated_lufs(m: StreamLufsMeter) -> f64 {
+    if m.block_means.is_empty() {
+        if m.sub_frames > 0 && m.sub_sum > 1e-12 {
+            return -0.691 + 10.0 * (std.f64.ln(m.sub_sum / m.sub_frames.to_f64()) / std.f64.ln(10.0))
+        }
+        return -70.0
+    }
+    let abs_thresh = std.f64.pow(10.0, (-70.0 + 0.691) / 10.0)
+    let sum1 = 0.0
+    let cnt1 = 0u64
+    for v in m.block_means {
+        if v > abs_thresh {
+            sum1 += v
+            cnt1 += 1u64
+        }
+    }
+    if cnt1 == 0 { return -70.0 }
+    let ungated_lufs = -0.691 + 10.0 * (std.f64.ln(sum1 / cnt1.to_f64()) / std.f64.ln(10.0))
+    let rel_thresh = std.f64.pow(10.0, (ungated_lufs - 10.0 + 0.691) / 10.0)
+    let sum2 = 0.0
+    let cnt2 = 0u64
+    for v in m.block_means {
+        if v > abs_thresh && v > rel_thresh {
+            sum2 += v
+            cnt2 += 1u64
+        }
+    }
+    if cnt2 == 0 { return ungated_lufs }
+    -0.691 + 10.0 * (std.f64.ln(sum2 / cnt2.to_f64()) / std.f64.ln(10.0))
+}
+
 priv fn resample_buffer_to_48k(move buf: audio.Buffer) -> audio.Buffer {
     if buf.sample_rate == 48000u32 || buf.frames() == 0 {
         return audio.Buffer { sample_rate: 48000u32, samples: buf.samples }
@@ -142,9 +398,9 @@ priv fn resample_buffer_to_48k(move buf: audio.Buffer) -> audio.Buffer {
 
 priv fn slice_buffer_48k(buf: audio.Buffer, trim_in_ms: u64, len_ms: u64) -> audio.Buffer {
     let total = buf.frames()
-    let start = std.num.min(total, trim_in_ms * 48u64)
+    let start = std.num.min(total, ms_to_samples_48k(trim_in_ms))
     let max_len = total - start
-    let take = if len_ms == 0 { max_len } else { std.num.min(max_len, len_ms * 48u64) }
+    let take = if len_ms == 0 { max_len } else { std.num.min(max_len, ms_to_samples_48k(len_ms)) }
     let out = Vec.with_capacity<f32>(take * 2u64)
     for fi in 0..take {
         let idx = (start + fi) * 2u64
@@ -167,131 +423,218 @@ priv fn decode_f32le_stereo(raw: [u8]) -> audio.Buffer {
 /// Decodes a clip slice to 48 kHz stereo `audio.Buffer`.
 /// Uses pure-Blood `audio.decode_wav` + `audio.PolyphaseResampler` for WAV files (zero FFmpeg).
 /// Uses FFmpeg strictly as a raw PCM decoder for compressed containers.
+/// Fails loudly with `audio_decode_failed` if a non-empty file cannot be decoded.
 priv fn decode_audio_slice_48k(path: str, trim_in_ms: u64, len_ms: u64) -> audio.Buffer needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
-    let fallback_frames = if len_ms > 0 { len_ms * 48u64 } else { 0u64 }
+    let fallback_frames = if len_ms > 0 { ms_to_samples_48k(len_ms) } else { 0u64 }
+    if path.trim().is_empty() { return audio.Buffer.silent(48000u32, fallback_frames) }
     let source = real_path(path)
-    if source.is_empty() { return audio.Buffer.silent(48000u32, fallback_frames) }
+    if source.is_empty() {
+        fail crimson_err("audio_decode_failed", "Audio file not found: $path")
+    }
     if std.text.lower(source).ends_with(".wav") {
-        if (try std.sys.Fs.read(source.clone())) is .Ok(bytes) {
-            if (try audio.decode_wav(bytes.view_of())) is .Ok(decoded) {
-                let at48 = resample_buffer_to_48k(move decoded)
-                return slice_buffer_48k(at48, trim_in_ms, len_ms)
-            }
+        let wav_bytes = try { std.sys.Fs.read(source.clone())? } catch {
+            e => fail crimson_err("audio_decode_failed", "Could not read WAV $source: $e"),
+        }
+        if (try audio.decode_wav(wav_bytes.view_of())) is .Ok(decoded) {
+            let at48 = resample_buffer_to_48k(move decoded)
+            return slice_buffer_48k(at48, trim_in_ms, len_ms)
         }
     }
     let .Some(ffmpeg) = resolve_ffmpeg_bin() else { fail crimson_err("missing_ffmpeg", NO_FFMPEG) }
     let args: Vec<str> = ["-v", "error", "-nostdin"]
     if trim_in_ms > 0 { args.append_cloned(["-ss", secs(trim_in_ms)]) }
     if len_ms > 0 { args.append_cloned(["-t", secs(len_ms)]) }
-    args.append_cloned(["-i", source, "-map", "0:a:0", "-ar", "48000", "-ac", "2", "-f", "f32le", "pipe:1"])
-    let cap = if len_ms > 0 { len_ms * 48u64 * 8u64 + 65536u64 } else { 256u64 * 1024u64 * 1024u64 }
+    args.append_cloned(["-i", source.clone(), "-map", "0:a:0", "-ar", "48000", "-ac", "2", "-f", "f32le", "pipe:1"])
+    let cap = if len_ms > 0 { ms_to_samples_48k(len_ms) * 8u64 + 65536u64 } else { 256u64 * 1024u64 * 1024u64 }
     let cmd = command_of(ffmpeg, args, "", 180)
-    if (try std.sys.run_bytes(cmd, cap)) is .Ok(out) && exit_code_of(out.status) == 0 {
-        return decode_f32le_stereo(out.stdout.view_of())
+    match (try std.sys.run_bytes(cmd, cap)) {
+        .Ok(out) => {
+            if exit_code_of(out.status) == 0 {
+                return decode_f32le_stereo(out.stdout.view_of())
+            }
+            fail crimson_err("audio_decode_failed", "Could not decode audio from $source: ${std.text.from_utf8_lossy(out.stderr).trim()}")
+        },
+        .Err(e) => fail crimson_err("audio_decode_failed", "Failed running FFmpeg decoder on $source: $e"),
     }
-    audio.Buffer.silent(48000u32, fallback_frames)
+}
+
+/// Pure-Blood WSOLA (Waveform Similarity Overlap-Add) pitch-preserving time-stretcher
+/// supporting constant speeds, speed ramps, freeze segments, and reverse playback.
+/// When `preserve_pitch == false`, performs sample-accurate linear varispeed resampling.
+pub fn time_stretch_wsola(src: audio.Buffer, points: [SpeedPoint], target_frames: u64, reverse: bool, preserve_pitch: bool) -> audio.Buffer {
+    if target_frames == 0 { return audio.Buffer { sample_rate: 48000u32, samples: [] } }
+    let in_frames = src.frames()
+    if in_frames < 2 { return audio.Buffer.silent(48000u32, target_frames) }
+    // Reverse source buffer up front when reverse playback is requested.
+    let work: Vec<f32> = if reverse {
+        let rev = Vec.with_capacity<f32>(in_frames * 2u64)
+        for i in 0..in_frames {
+            let si = (in_frames - 1u64 - i) * 2u64
+            rev.push(src.samples[si])
+            rev.push(src.samples[si + 1u64])
+        }
+        rev
+    } else {
+        src.samples.clone()
+    }
+    let total_ms = target_frames.to_f64() / 48.0
+    if !preserve_pitch || in_frames < 2048u64 {
+        let out = Vec.with_capacity<f32>(target_frames * 2u64)
+        let max_pos = (in_frames - 1u64).to_f64()
+        for fi in 0..target_frames {
+            let local_ms = fi.to_f64() / 48.0
+            let rate = speed_rate_at(points, if total_ms > 0.0 { local_ms / total_ms } else { 0.0 })
+            if rate < 0.01 {
+                out.push(0.0f32)
+                out.push(0.0f32)
+                continue
+            }
+            let src_ms = integrate_speed_points(points, total_ms, local_ms, false)
+            let pos = std.f64.clamp(src_ms * 48.0, 0.0, max_pos)
+            let i0 = std.f64.floor(pos).to_u64()
+            let i1 = std.num.min(i0 + 1u64, in_frames - 1u64)
+            let frac = (pos - i0.to_f64()).to_f32()
+            let l = work[i0 * 2u64] + (work[i1 * 2u64] - work[i0 * 2u64]) * frac
+            let r = work[i0 * 2u64 + 1u64] + (work[i1 * 2u64 + 1u64] - work[i0 * 2u64 + 1u64]) * frac
+            out.push(l)
+            out.push(r)
+        }
+        return audio.Buffer { sample_rate: 48000u32, samples: out }
+    }
+
+    // WSOLA parameters at 48 kHz: 1024-frame Hann window (~21.3 ms), 512-frame hop (50% COLA), ±256 search.
+    let win: u64 = 1024u64
+    let hop: u64 = 512u64
+    let delta: i64 = 256i64
+    let hann = Vec.with_capacity<f32>(win)
+    for i in 0..win {
+        let w = 0.5 * (1.0 - std.f64.cos(2.0 * std.f64.PI * i.to_f64() / win.to_f64()))
+        hann.push(w.to_f32())
+    }
+    let out = Vec.filled<f32>(target_frames * 2u64, 0.0f32)
+    let norm = Vec.filled<f32>(target_frames, 0.0f32)
+    let max_start = if in_frames > win { in_frames - win } else { 0u64 }
+    let prev_nat: u64 = 0u64
+    let has_prev = false
+    let out_pos: u64 = 0u64
+
+    while out_pos < target_frames {
+        let local_ms = out_pos.to_f64() / 48.0
+        let u = if total_ms > 0.0 { std.f64.clamp(local_ms / total_ms, 0.0, 1.0) } else { 0.0 }
+        let rate = speed_rate_at(points, u)
+        if rate < 0.04 {
+            // Freeze frame segment: smoothly fade to silence instead of buzzing.
+            out_pos += hop
+            has_prev = false
+            continue
+        }
+        let target_src_ms = integrate_speed_points(points, total_ms, local_ms, false)
+        let ideal = std.num.min(max_start, std.f64.round(target_src_ms * 48.0).to_u64())
+        let chosen = ideal
+        if has_prev && prev_nat + win <= in_frames {
+            // Coarse-then-fine normalized correlation against the natural continuation grain (mono mix).
+            let lo = if ideal.to_i64() > delta { (ideal.to_i64() - delta).to_u64() } else { 0u64 }
+            let hi = std.num.min(max_start, ideal + delta.to_u64())
+            let best_score = -1.0e30
+            let best_pos = ideal
+            let cand = lo
+            while cand <= hi {
+                let dot = 0.0
+                let e_ref = 1e-9
+                let e_cand = 1e-9
+                let k: u64 = 0u64
+                while k < hop {
+                    let rl = work[(prev_nat + k) * 2u64].to_f64()
+                    let rr = work[(prev_nat + k) * 2u64 + 1u64].to_f64()
+                    let rm = rl + rr
+                    let cl = work[(cand + k) * 2u64].to_f64()
+                    let cr = work[(cand + k) * 2u64 + 1u64].to_f64()
+                    let cm = cl + cr
+                    dot += rm * cm
+                    e_ref += rm * rm
+                    e_cand += cm * cm
+                    k += 4u64
+                }
+                let score = dot / std.f64.sqrt(e_ref * e_cand)
+                if score > best_score {
+                    best_score = score
+                    best_pos = cand
+                }
+                cand += 8u64
+            }
+            // Refine around best_pos with step 1.
+            let rlo = if best_pos > 8u64 { best_pos - 8u64 } else { lo }
+            let rhi = std.num.min(hi, best_pos + 8u64)
+            let rc = rlo
+            while rc <= rhi {
+                let dot = 0.0
+                let e_ref = 1e-9
+                let e_cand = 1e-9
+                let k: u64 = 0u64
+                while k < hop {
+                    let rm = (work[(prev_nat + k) * 2u64] + work[(prev_nat + k) * 2u64 + 1u64]).to_f64()
+                    let cm = (work[(rc + k) * 2u64] + work[(rc + k) * 2u64 + 1u64]).to_f64()
+                    dot += rm * cm
+                    e_ref += rm * rm
+                    e_cand += cm * cm
+                    k += 4u64
+                }
+                let score = dot / std.f64.sqrt(e_ref * e_cand)
+                if score > best_score {
+                    best_score = score
+                    best_pos = rc
+                }
+                rc += 1u64
+            }
+            chosen = best_pos
+        }
+        let copy_len = std.num.min(win, std.num.min(target_frames - out_pos, in_frames - chosen))
+        for k in 0..copy_len {
+            let w = hann[k]
+            let si = (chosen + k) * 2u64
+            let di = (out_pos + k) * 2u64
+            out[di] = out[di] + work[si] * w
+            out[di + 1u64] = out[di + 1u64] + work[si + 1u64] * w
+            norm[out_pos + k] = norm[out_pos + k] + w
+        }
+        prev_nat = std.num.min(max_start, chosen + hop)
+        has_prev = true
+        out_pos += hop
+    }
+
+    for fi in 0..target_frames {
+        let w = norm[fi]
+        if w > 1e-4f32 {
+            let inv = 1.0f32 / w
+            out[fi * 2u64] = out[fi * 2u64] * inv
+            out[fi * 2u64 + 1u64] = out[fi * 2u64 + 1u64] * inv
+        }
+    }
+    audio.Buffer { sample_rate: 48000u32, samples: out }
+}
+
+priv fn decode_shot_cut_48k(c: Cut, samples: u64, safe_fps: u64) -> audio.Buffer needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    let len_ms = (c.frames * 1000u64 + safe_fps - 1u64) / safe_fps
+    if retimed(c.motion) && shot_retime_audio(c.motion) {
+        let spec = motion_speed_spec(c.motion)
+        let needed_src_ms = std.num.max(50u64, speed_curve_source_ms(spec.points.view_of(), len_ms) + 250u64)
+        let raw = decode_audio_slice_48k(c.path, c.trim_ms, needed_src_ms)?
+        return time_stretch_wsola(raw, spec.points.view_of(), samples, spec.reverse, shot_preserve_pitch(c.motion))
+    }
+    decode_audio_slice_48k(c.path, c.trim_ms, len_ms)?
 }
 
 /// Processes one stereo bus buffer in pure Blood via `CytomicSvf`, RBJ 3-band EQ,
 /// `GlueCompressor`, `HouseholderFdnReverb`, and `equal_power_pan`.
 pub fn process_bus_strip(mut buf: audio.Buffer, strip: BusStrip, active: bool) {
-    let frames = buf.frames()
-    if !active {
-        for i in 0..(frames * 2u64) { buf.samples[i] = 0.0f32 }
-        return
-    }
-    let use_hpf = strip.hpf_hz >= 20
-    let hpf_fc = std.num.clamp(strip.hpf_hz, 20u64, 2000u64).to_f32()
-    let hpf_l = audio.CytomicSvf.new(hpf_fc, 0.707f32)
-    let hpf_r = audio.CytomicSvf.new(hpf_fc, 0.707f32)
-    let use_eq_l = std.f64.abs(strip.eq.low_db) > 0.05
-    let use_eq_m = std.f64.abs(strip.eq.mid_db) > 0.05
-    let use_eq_h = std.f64.abs(strip.eq.high_db) > 0.05
-    let eq_l = PeakingEq.new(100.0, 1.0, strip.eq.low_db, 48000.0)
-    let eq_m = PeakingEq.new(1000.0, 1.2, strip.eq.mid_db, 48000.0)
-    let eq_h = PeakingEq.new(8000.0, 1.0, strip.eq.high_db, 48000.0)
-    let use_comp = strip.comp.enabled && strip.comp.ratio >= 1.2
-    let comp = audio.GlueCompressor.new(
-        std.f64.clamp(strip.comp.threshold_db, -48.0, 0.0).to_f32(),
-        std.f64.clamp(strip.comp.ratio, 1.2, 12.0).to_f32(),
-        0.0f32,
-        1.0f32,
-    )
-    let use_rev = strip.reverb.enabled && strip.reverb.mix > 0.01
-    let rev_mix = std.f64.clamp(strip.reverb.mix, 0.01, 0.85).to_f32()
-    let rev_t60 = std.f64.clamp(strip.reverb.decay * 2.5, 0.25, 4.0).to_f32()
-    let (pan_l, pan_r) = audio.equal_power_pan(std.f64.clamp(strip.pan.to_f64() / 100.0, -1.0, 1.0).to_f32())
-    let vol = std.f64.clamp(strip.volume.to_f64() / 100.0, 0.0, 4.0).to_f32()
-    let gl = pan_l * vol
-    let gr = pan_r * vol
-    for fi in 0..frames {
-        let idx = fi * 2u64
-        let l = buf.samples[idx]
-        let r = buf.samples[idx + 1u64]
-        if use_hpf {
-            l = hpf_l.step(audio.SvfMode.HighPass, l)
-            r = hpf_r.step(audio.SvfMode.HighPass, r)
-        }
-        if use_eq_l { let (a, b) = eq_l.step(l, r); l = a; r = b }
-        if use_eq_m { let (a, b) = eq_m.step(l, r); l = a; r = b }
-        if use_eq_h { let (a, b) = eq_h.step(l, r); l = a; r = b }
-        if use_comp {
-            let (a, b) = comp.step(l, r)
-            l = a
-            r = b
-        }
-        buf.samples[idx] = l
-        buf.samples[idx + 1u64] = r
-    }
-    if use_rev {
-        let rev = audio.HouseholderFdnReverb.new(rev_t60, 14.0f32, 0.45f32)
-        let dry = 1.0f32 - rev_mix
-        for fi in 0..frames {
-            let idx = fi * 2u64
-            let l = buf.samples[idx]
-            let r = buf.samples[idx + 1u64]
-            let (wl, wr) = rev.step(l, r, (fi & 63u64) == 0u64)
-            buf.samples[idx] = l * dry + wl * rev_mix
-            buf.samples[idx + 1u64] = r * dry + wr * rev_mix
-        }
-    }
-    for fi in 0..frames {
-        let idx = fi * 2u64
-        buf.samples[idx] = buf.samples[idx] * gl
-        buf.samples[idx + 1u64] = buf.samples[idx + 1u64] * gr
-    }
+    let st = BusDspState.new(strip, active)
+    st.process_chunk(mut buf)
 }
 
 /// Pure-Blood sample-locked Voice -> Music sidechain compressor.
 pub fn apply_sidechain_duck(mut music: audio.Buffer, voice_key: audio.Buffer, sc: SidechainDuck) {
-    if !sc.enabled { return }
-    let frames = std.num.min(music.frames(), voice_key.frames())
-    if frames == 0 { return }
-    let thresh_db = std.f64.clamp(sc.threshold_db, -48.0, 0.0).to_f32()
-    let ratio = std.f64.clamp(sc.ratio, 1.0, 20.0).to_f32()
-    if ratio <= 1.01f32 { return }
-    let att_s = std.f64.max(0.001, sc.attack_ms.to_f64() * 0.001)
-    let rel_s = std.f64.max(0.010, sc.release_ms.to_f64() * 0.001)
-    let att_c = (1.0 - std.f64.exp(-1.0 / (att_s * 48000.0))).to_f32()
-    let rel_c = (1.0 - std.f64.exp(-1.0 / (rel_s * 48000.0))).to_f32()
-    let slope = 1.0f32 - 1.0f32 / ratio
-    let env: f32 = 0.0f32
-    for fi in 0..frames {
-        let idx = fi * 2u64
-        let kl = std.f32.abs(voice_key.samples[idx])
-        let kr = std.f32.abs(voice_key.samples[idx + 1u64])
-        let det = if kl > kr { kl } else { kr }
-        let c = if det > env { att_c } else { rel_c }
-        env = env + c * (det - env)
-        if env < 1.0e-7f32 { env = 0.0f32 }
-        let env_db = audio.lin_to_db(env.to_f64())
-        let over = env_db - thresh_db
-        if over > 0.0f32 {
-            let gain = audio.db_to_lin(-over * slope)
-            music.samples[idx] = music.samples[idx] * gain
-            music.samples[idx + 1u64] = music.samples[idx + 1u64] * gain
-        }
-    }
+    let st = SidechainState.new(sc)
+    st.process_chunk(mut music, voice_key)
 }
 
 pub struct BloodMixResult {
@@ -303,18 +646,28 @@ pub struct BloodMixResult {
     pub expected_samples: u64,
 }
 
-priv fn place_audio_clip_blood(mut bus: audio.Buffer, clip_buf: audio.Buffer, start_ms: u64, env: [GainPoint], pan: i64) {
-    let dest_frames = bus.frames()
+priv fn place_audio_clip_blood_window(
+    mut bus: audio.Buffer,
+    win_start_frame: u64,
+    clip_buf: audio.Buffer,
+    clip_start_ms: u64,
+    env: [GainPoint],
+    pan: i64,
+) {
+    let win_frames = bus.frames()
     let src_frames = clip_buf.frames()
-    if dest_frames == 0 || src_frames == 0 || env.is_empty() { return }
-    let start_frame = start_ms * 48u64
-    if start_frame >= dest_frames { return }
+    if win_frames == 0 || src_frames == 0 || env.is_empty() { return }
+    let clip_start_frame = ms_to_samples_48k(clip_start_ms)
+    let clip_end_frame = clip_start_frame + src_frames
+    let win_end_frame = win_start_frame + win_frames
+    let ov_start = std.num.max(clip_start_frame, win_start_frame)
+    let ov_end = std.num.min(clip_end_frame, win_end_frame)
+    if ov_start >= ov_end { return }
     let (pan_l, pan_r) = audio.equal_power_pan(std.f64.clamp(pan.to_f64() / 100.0, -1.0, 1.0).to_f32())
-    let count = std.num.min(src_frames, dest_frames - start_frame)
     let seg: u64 = 0u64
     let env_len = env.len()
-    for fi in 0..count {
-        let t_ms = start_ms.to_f64() + fi.to_f64() / 48.0
+    for gf_frame in ov_start..ov_end {
+        let t_ms = gf_frame.to_f64() / 48.0
         while seg + 1u64 < env_len && env[seg + 1u64].ms.to_f64() <= t_ms {
             seg += 1u64
         }
@@ -328,11 +681,15 @@ priv fn place_audio_clip_blood(mut bus: audio.Buffer, clip_buf: audio.Buffer, st
             } else { b.gain }
         } else { env[seg].gain }
         let gf = g.to_f32()
-        let si = fi * 2u64
-        let di = (start_frame + fi) * 2u64
+        let si = (gf_frame - clip_start_frame) * 2u64
+        let di = (gf_frame - win_start_frame) * 2u64
         bus.samples[di] = bus.samples[di] + clip_buf.samples[si] * gf * pan_l
         bus.samples[di + 1u64] = bus.samples[di + 1u64] + clip_buf.samples[si + 1u64] * gf * pan_r
     }
+}
+
+priv fn place_audio_clip_blood(mut bus: audio.Buffer, clip_buf: audio.Buffer, start_ms: u64, env: [GainPoint], pan: i64) {
+    place_audio_clip_blood_window(mut bus, 0u64, clip_buf, start_ms, env, pan)
 }
 
 priv fn limit_buffer_blood(buf: audio.Buffer, ceiling_lin: f64) -> audio.Buffer {
@@ -341,19 +698,41 @@ priv fn limit_buffer_blood(buf: audio.Buffer, ceiling_lin: f64) -> audio.Buffer 
     audio.Buffer { sample_rate: 48000u32, samples: dst }
 }
 
-/// Renders all 4 stems and the mastered stereo mix entirely in pure Blood at 48 kHz.
-pub fn render_blood_mix(p: Project, cuts: Vec<Cut>, total_ms: u64, fps: u64) -> BloodMixResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
-    let m = mixer_of(p)
+priv fn mix_rate(p: Project, fps: u64) -> (u64, u64) {
     let safe_fps = std.num.max(1u64, fps)
+    let (num, den) = effective_rate(p.format)
+    if nominal_fps(num, den) == safe_fps { (num, den) } else { (safe_fps, 1u64) }
+}
+
+priv fn expected_mix_samples(cuts: [Cut], total_ms: u64, rate_num: u64, rate_den: u64) -> u64 {
     let expected = 0u64
     let at_frames = 0u64
     for c in cuts {
-        let samples = (at_frames + c.frames) * 48000u64 / safe_fps - at_frames * 48000u64 / safe_fps
+        let samples = frame_to_samples_48k(at_frames + c.frames, rate_num, rate_den) - frame_to_samples_48k(at_frames, rate_num, rate_den)
         expected += samples
         at_frames += c.frames
     }
-    if cuts.is_empty() { expected = std.num.max(1u64, total_ms * 48u64) }
-    else { expected = std.num.max(1u64, expected) }
+    if cuts.is_empty() { std.num.max(1u64, ms_to_samples_48k(total_ms)) } else { std.num.max(1u64, expected) }
+}
+
+priv fn env_project_for_mix(p: Project, m: AudioMixer) -> Project {
+    if !m.sidechain.enabled { return p.clone() }
+    let copy = p.clone()
+    for ci in 0..copy.audio_clips.len() {
+        if copy.audio_clips[ci].track != "voice" && copy.audio_clips[ci].track != "effect" && copy.audio_clips[ci].track != "over" {
+            copy.audio_clips[ci].auto_duck = false
+        }
+    }
+    copy
+}
+
+/// Renders all 4 stems and the mastered stereo mix entirely in pure Blood at 48 kHz.
+pub fn render_blood_mix(project: Project, cuts: Vec<Cut>, total_ms: u64, fps: u64) -> BloodMixResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    let p = with_overlay_audio(project)
+    let m = mixer_of(p)
+    let safe_fps = std.num.max(1u64, fps)
+    let (rate_num, rate_den) = mix_rate(p, safe_fps)
+    let expected = expected_mix_samples(cuts.view_of(), total_ms, rate_num, rate_den)
 
     let video_buf = audio.Buffer.silent(48000u32, expected)
     let voice_buf = audio.Buffer.silent(48000u32, expected)
@@ -363,10 +742,9 @@ pub fn render_blood_mix(p: Project, cuts: Vec<Cut>, total_ms: u64, fps: u64) -> 
     let cursor_frames = 0u64
     let dst_frame = 0u64
     for c in cuts {
-        let samples = (cursor_frames + c.frames) * 48000u64 / safe_fps - cursor_frames * 48000u64 / safe_fps
+        let samples = frame_to_samples_48k(cursor_frames + c.frames, rate_num, rate_den) - frame_to_samples_48k(cursor_frames, rate_num, rate_den)
         if c.info.audio && c.volume > 0 && !c.path.is_empty() {
-            let len_ms = (c.frames * 1000u64 + safe_fps - 1u64) / safe_fps
-            let decoded = decode_audio_slice_48k(c.path, c.trim_ms, len_ms)?
+            let decoded = decode_shot_cut_48k(c, samples, safe_fps)?
             let take = std.num.min(samples, decoded.frames())
             let gain = (c.volume.to_f64() / 100.0).to_f32()
             for fi in 0..take {
@@ -382,19 +760,11 @@ pub fn render_blood_mix(p: Project, cuts: Vec<Cut>, total_ms: u64, fps: u64) -> 
         dst_frame += samples
     }
 
-    let skip_env_duck = m.sidechain.enabled
-    let env_proj = if skip_env_duck {
-        let copy = p.clone()
-        for ci in 0..copy.audio_clips.len() {
-            if copy.audio_clips[ci].track != "voice" && copy.audio_clips[ci].track != "effect" {
-                copy.audio_clips[ci].auto_duck = false
-            }
-        }
-        copy
-    } else { p.clone() }
+    let env_proj = env_project_for_mix(p, m)
 
     for ix in 0..p.audio_clips.len() {
         let c = p.audio_clips[ix]
+        if c.track == "over" && !(probe_media(c.path) ?? MediaInfo {}).audio { continue }
         let env = audio_envelope(env_proj, ix, total_ms)
         if env.is_empty() { continue }
         let len_ms = env[env.len() - 1u64].ms - c.start_ms
@@ -403,6 +773,7 @@ pub fn render_blood_mix(p: Project, cuts: Vec<Cut>, total_ms: u64, fps: u64) -> 
         let pan = clip_pan(c)
         if c.track == "voice" { place_audio_clip_blood(mut voice_buf, clip_buf, c.start_ms, env, pan) }
         else if c.track == "effect" { place_audio_clip_blood(mut effects_buf, clip_buf, c.start_ms, env, pan) }
+        else if c.track == "over" { place_audio_clip_blood(mut video_buf, clip_buf, c.start_ms, env, pan) }
         else { place_audio_clip_blood(mut music_buf, clip_buf, c.start_ms, env, pan) }
     }
 
@@ -451,6 +822,313 @@ pub fn render_blood_mix(p: Project, cuts: Vec<Cut>, total_ms: u64, fps: u64) -> 
     }
 }
 
+// ---- Bounded-memory block-streamed 24-bit WAV renderer --------------------------------------
+
+priv fn wav_header_i24_48k(expected_frames: u64) -> Vec<u8> {
+    let data_bytes = std.num.min(expected_frames * 6u64, 0xffff_ffd0u64)
+    let riff_size = data_bytes + 36u64
+    let h = Vec.with_capacity<u8>(44u64)
+    for b in std.bytes.of_str("RIFF") { h.push(b) }
+    h.push((riff_size & 255u64).to_u8())
+    h.push(((riff_size >> 8u64) & 255u64).to_u8())
+    h.push(((riff_size >> 16u64) & 255u64).to_u8())
+    h.push(((riff_size >> 24u64) & 255u64).to_u8())
+    for b in std.bytes.of_str("WAVEfmt ") { h.push(b) }
+    // fmt chunk size = 16, PCM = 1, channels = 2
+    for b in [16u8, 0u8, 0u8, 0u8, 1u8, 0u8, 2u8, 0u8] { h.push(b) }
+    // sample rate = 48000 (0x0000BB80)
+    for b in [0x80u8, 0xbbu8, 0x00u8, 0x00u8] { h.push(b) }
+    // byte rate = 288000 (0x00046500)
+    for b in [0x00u8, 0x65u8, 0x04u8, 0x00u8] { h.push(b) }
+    // block align = 6, bits = 24
+    for b in [6u8, 0u8, 24u8, 0u8] { h.push(b) }
+    for b in std.bytes.of_str("data") { h.push(b) }
+    h.push((data_bytes & 255u64).to_u8())
+    h.push(((data_bytes >> 8u64) & 255u64).to_u8())
+    h.push(((data_bytes >> 16u64) & 255u64).to_u8())
+    h.push(((data_bytes >> 24u64) & 255u64).to_u8())
+    h
+}
+
+priv fn pack_i24_le(samples: [f32], gain: f32) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(samples.len() * 3u64)
+    for s in samples {
+        let clamped = std.f32.clamp(s * gain, -1.0f32, 1.0f32)
+        let q = std.f64.round(clamped.to_f64() * 8388607.0).to_i64()
+        let v = std.num.clamp(q, -8388608i64, 8388607i64)
+        let u = (v & 0x00ff_ffffi64).to_u64()
+        out.push((u & 255u64).to_u8())
+        out.push(((u >> 8u64) & 255u64).to_u8())
+        out.push(((u >> 16u64) & 255u64).to_u8())
+    }
+    out
+}
+
+priv fn pack_f32_le(samples: [f32]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(samples.len() * 4u64)
+    for s in samples {
+        let bits = std.f32.to_bits(s)
+        out.push((bits & 255u32).to_u8())
+        out.push(((bits >> 8u32) & 255u32).to_u8())
+        out.push(((bits >> 16u32) & 255u32).to_u8())
+        out.push(((bits >> 24u32) & 255u32).to_u8())
+    }
+    out
+}
+
+priv struct ScheduledCut {
+    start_frame: u64,
+    samples: u64,
+    cut: Cut,
+}
+
+priv struct ScheduledAudio {
+    track: str,
+    path: str,
+    start_ms: u64,
+    trim_in_ms: u64,
+    len_ms: u64,
+    pan: i64,
+    env: Vec<GainPoint>,
+}
+
+/// Streams the full multi-bus pure-Blood mix to a 24-bit 48 kHz stereo WAV file in fixed
+/// 2-second chunks (96,000 frames -> ~4 MB working RAM regardless of timeline duration).
+/// Supports full 2-pass LUFS loudness normalization and true-peak limiting via a compact temp file.
+pub fn render_blood_mix_stream_wav(
+    project: Project,
+    cuts: Vec<Cut>,
+    total_ms: u64,
+    fps: u64,
+    out_path: str,
+) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+    let p = with_overlay_audio(project)
+    let m = mixer_of(p)
+    let safe_fps = std.num.max(1u64, fps)
+    let (rate_num, rate_den) = mix_rate(p, safe_fps)
+    let expected = expected_mix_samples(cuts.view_of(), total_ms, rate_num, rate_den)
+
+    let sched_cuts: Vec<ScheduledCut> = []
+    let cursor_frames = 0u64
+    let dst_frame = 0u64
+    for c in cuts {
+        let samples = frame_to_samples_48k(cursor_frames + c.frames, rate_num, rate_den) - frame_to_samples_48k(cursor_frames, rate_num, rate_den)
+        if c.info.audio && c.volume > 0 && !c.path.is_empty() && samples > 0 {
+            sched_cuts.push(ScheduledCut { start_frame: dst_frame, samples, cut: c.clone() })
+        }
+        cursor_frames += c.frames
+        dst_frame += samples
+    }
+
+    let env_proj = env_project_for_mix(p, m)
+    let sched_audio: Vec<ScheduledAudio> = []
+    for ix in 0..p.audio_clips.len() {
+        let c = p.audio_clips[ix]
+        if c.track == "over" && !(probe_media(c.path) ?? MediaInfo {}).audio { continue }
+        let env = audio_envelope(env_proj, ix, total_ms)
+        if env.is_empty() { continue }
+        let len_ms = env[env.len() - 1u64].ms - c.start_ms
+        if len_ms == 0 { continue }
+        sched_audio.push(ScheduledAudio {
+            track: c.track.clone(),
+            path: c.path.clone(),
+            start_ms: c.start_ms,
+            trim_in_ms: c.trim_in_ms,
+            len_ms,
+            pan: clip_pan(c),
+            env,
+        })
+    }
+
+    let block_frames: u64 = 96_000u64 // 2.0 seconds at 48 kHz
+    let need_lufs = m.loudness_lufs < -1.0
+    let wav_tmp = "${out_path}.part.${std.sys.Process.pid()}.wav"
+    let raw_tmp = "${out_path}.part.${std.sys.Process.pid()}.f32"
+    remove_if_exists(wav_tmp)
+    remove_if_exists(raw_tmp)
+    defer {
+        remove_if_exists(wav_tmp)
+        remove_if_exists(raw_tmp)
+    }
+
+    let v_dsp = BusDspState.new(m.video, true)
+    let vo_dsp = BusDspState.new(m.voice, true)
+    let mu_dsp = BusDspState.new(m.music, true)
+    let fx_dsp = BusDspState.new(m.effects, true)
+    let ma_dsp = BusDspState.new(m.master, !m.master.mute)
+    let sc_dsp = SidechainState.new(m.sidechain)
+    let v_on = effective_bus_active(p, "video")
+    let vo_on = effective_bus_active(p, "voice")
+    let mu_on = effective_bus_active(p, "music")
+    let fx_on = effective_bus_active(p, "effects")
+    let meter = StreamLufsMeter {}
+
+    {
+        let out_fd = try { std.sys.Fs.open(if need_lufs { raw_tmp.clone() } else { wav_tmp.clone() }, .CreateNew)? } catch {
+            e => fail crimson_err("fs_error", "Could not open stream output: $e"),
+        }
+        defer std.sys.Fs.close_quiet(move out_fd)
+
+        if !need_lufs {
+            let hdr = wav_header_i24_48k(expected)
+            try { std.sys.Fs.write_all(out_fd, hdr.view_of())? } catch {
+                e => fail crimson_err("fs_error", "Could not write WAV header: $e"),
+            }
+        }
+
+        let pos: u64 = 0u64
+        while pos < expected {
+            let n = std.num.min(block_frames, expected - pos)
+            let win_end = pos + n
+            let video_buf = audio.Buffer.silent(48000u32, n)
+            let voice_buf = audio.Buffer.silent(48000u32, n)
+            let music_buf = audio.Buffer.silent(48000u32, n)
+            let effects_buf = audio.Buffer.silent(48000u32, n)
+
+            // Decode only the overlapping slice of each video shot cut in this 2-second window.
+            for sc in sched_cuts {
+                let c_end = sc.start_frame + sc.samples
+                if c_end <= pos || sc.start_frame >= win_end { continue }
+                let ov_start = std.num.max(pos, sc.start_frame)
+                let ov_end = std.num.min(win_end, c_end)
+                let gain = (sc.cut.volume.to_f64() / 100.0).to_f32()
+                if retimed(sc.cut.motion) && shot_retime_audio(sc.cut.motion) {
+                    let decoded = decode_shot_cut_48k(sc.cut, sc.samples, safe_fps)?
+                    for gf in ov_start..ov_end {
+                        let s_off = gf - sc.start_frame
+                        if s_off < decoded.frames() {
+                            let si = s_off * 2u64
+                            let di = (gf - pos) * 2u64
+                            video_buf.samples[di] = video_buf.samples[di] + decoded.samples[si] * gain
+                            video_buf.samples[di + 1u64] = video_buf.samples[di + 1u64] + decoded.samples[si + 1u64] * gain
+                        }
+                    }
+                } else {
+                    let offset_frames = ov_start - sc.start_frame
+                    let offset_ms = offset_frames / 48u64
+                    let sub_frames = ov_end - ov_start
+                    let sub_ms = samples_to_ms_48k(sub_frames) + 12u64
+                    let decoded = decode_audio_slice_48k(sc.cut.path, sc.cut.trim_ms + offset_ms, sub_ms)?
+                    let take = std.num.min(sub_frames, decoded.frames())
+                    for fi in 0..take {
+                        let si = fi * 2u64
+                        let di = (ov_start - pos + fi) * 2u64
+                        video_buf.samples[di] = video_buf.samples[di] + decoded.samples[si] * gain
+                        video_buf.samples[di + 1u64] = video_buf.samples[di + 1u64] + decoded.samples[si + 1u64] * gain
+                    }
+                }
+            }
+
+            // Decode only the overlapping slice of each audio clip in this 2-second window.
+            for sa in sched_audio {
+                let clip_start_f = ms_to_samples_48k(sa.start_ms)
+                let clip_end_f = ms_to_samples_48k(sa.start_ms + sa.len_ms)
+                if clip_end_f <= pos || clip_start_f >= win_end { continue }
+                let ov_start = std.num.max(pos, clip_start_f)
+                let ov_end = std.num.min(win_end, clip_end_f)
+                let off_ms = (ov_start - clip_start_f) / 48u64
+                let sub_ms = samples_to_ms_48k(ov_end - ov_start) + 12u64
+                let decoded = decode_audio_slice_48k(sa.path, sa.trim_in_ms + off_ms, sub_ms)?
+                let placed_start_ms = sa.start_ms + off_ms
+                if sa.track == "voice" { place_audio_clip_blood_window(mut voice_buf, pos, decoded, placed_start_ms, sa.env.view_of(), sa.pan) }
+                else if sa.track == "effect" { place_audio_clip_blood_window(mut effects_buf, pos, decoded, placed_start_ms, sa.env.view_of(), sa.pan) }
+                else if sa.track == "over" { place_audio_clip_blood_window(mut video_buf, pos, decoded, placed_start_ms, sa.env.view_of(), sa.pan) }
+                else { place_audio_clip_blood_window(mut music_buf, pos, decoded, placed_start_ms, sa.env.view_of(), sa.pan) }
+            }
+
+            v_dsp.process_chunk(mut video_buf)
+            vo_dsp.process_chunk(mut voice_buf)
+            mu_dsp.process_chunk(mut music_buf)
+            fx_dsp.process_chunk(mut effects_buf)
+            sc_dsp.process_chunk(mut music_buf, voice_buf)
+
+            let mix_buf = audio.Buffer.silent(48000u32, n)
+            for i in 0..(n * 2u64) {
+                let sum = 0.0f32
+                if v_on { sum = sum + video_buf.samples[i] }
+                if vo_on { sum = sum + voice_buf.samples[i] }
+                if mu_on { sum = sum + music_buf.samples[i] }
+                if fx_on { sum = sum + effects_buf.samples[i] }
+                mix_buf.samples[i] = sum
+            }
+            ma_dsp.process_chunk(mut mix_buf)
+
+            if need_lufs {
+                meter.feed(mix_buf.samples.view_of())
+                let raw_bytes = pack_f32_le(mix_buf.samples.view_of())
+                try { std.sys.Fs.write_all(out_fd, raw_bytes.view_of())? } catch {
+                    e => fail crimson_err("fs_error", "Could not write LUFS staging block: $e"),
+                }
+            } else {
+                let limited = limit_buffer_blood(mix_buf, 0.891)
+                let pcm = pack_i24_le(limited.samples.view_of(), 1.0f32)
+                try { std.sys.Fs.write_all(out_fd, pcm.view_of())? } catch {
+                    e => fail crimson_err("fs_error", "Could not write WAV audio block: $e"),
+                }
+            }
+            pos = win_end
+        }
+    }
+
+    if need_lufs {
+        let meas = meter.integrated_lufs()
+        let target = std.f64.clamp(m.loudness_lufs, -36.0, -5.0)
+        let ceil_db = std.f64.clamp(m.true_peak_db, -9.0, 0.0)
+        let ceil_lin = std.f64.pow(10.0, ceil_db / 20.0)
+        let gain_db = if meas > -69.0 { std.f64.clamp(target - meas, -24.0, 24.0) } else { 0.0 }
+        let makeup = std.f64.pow(10.0, gain_db / 20.0).to_f32()
+
+        let in_fd = try { std.sys.Fs.open(raw_tmp.clone(), .Read)? } catch {
+            e => fail crimson_err("fs_error", "Could not reopen LUFS staging file: $e"),
+        }
+        defer std.sys.Fs.close_quiet(move in_fd)
+        let wav_fd = try { std.sys.Fs.open(wav_tmp.clone(), .CreateNew)? } catch {
+            e => fail crimson_err("fs_error", "Could not open final WAV file: $e"),
+        }
+        defer std.sys.Fs.close_quiet(move wav_fd)
+        let hdr = wav_header_i24_48k(expected)
+        try { std.sys.Fs.write_all(wav_fd, hdr.view_of())? } catch {
+            e => fail crimson_err("fs_error", "Could not write final WAV header: $e"),
+        }
+
+        let raw_in = std.bytes.Bytes.with_capacity(65536u64)
+        let carry: Vec<u8> = []
+        let remaining_frames = expected
+        while remaining_frames > 0 {
+            let want_frames = std.num.min(block_frames, remaining_frames)
+            let want_bytes = want_frames * 8u64
+            let buf_bytes = Vec.with_capacity<u8>(want_bytes)
+            for b in carry { buf_bytes.push(b) }
+            carry.clear()
+            while buf_bytes.len() < want_bytes {
+                raw_in.clear()
+                let got = try { std.sys.Fs.read_some(in_fd, mut raw_in)? } catch {
+                    e => fail crimson_err("fs_error", "Could not read LUFS staging block: $e"),
+                }
+                if got == 0 { break }
+                let take = std.num.min(got, want_bytes - buf_bytes.len())
+                for i in 0..take { buf_bytes.push(raw_in.view_of()[i]) }
+                for i in take..got { carry.push(raw_in.view_of()[i]) }
+            }
+            let decoded = decode_f32le_stereo(buf_bytes.view_of())
+            for i in 0..decoded.samples.len() { decoded.samples[i] = decoded.samples[i] * makeup }
+            let limited = limit_buffer_blood(decoded, ceil_lin)
+            let pcm = pack_i24_le(limited.samples.view_of(), 1.0f32)
+            try { std.sys.Fs.write_all(wav_fd, pcm.view_of())? } catch {
+                e => fail crimson_err("fs_error", "Could not write mastered WAV block: $e"),
+            }
+            let wrote_frames = buf_bytes.len() / 8u64
+            if wrote_frames == 0 { break }
+            remaining_frames -= wrote_frames
+        }
+    }
+
+    try { std.sys.Fs.rename(wav_tmp.clone(), out_path)? } catch {
+        e => fail crimson_err("fs_error", "Could not finalize mixed WAV $out_path: $e"),
+    }
+    expected
+}
+
 @overflow(wrap)
 priv fn fnv_push(h: u64, s: str) -> u64 {
     let acc = h
@@ -468,27 +1146,33 @@ pub fn mixer_preview_fingerprint(p: Project, tl: TimelineSummary) -> str {
     h = fnv_push(h, std.json.encode(p.mixer))
     h = fnv_push(h, std.json.encode(p.muted))
     for s in p.shots {
-        h = fnv_push(h, "|s:${s.video_path}:${s.trim_in_ms}:${s.duration_ms}:${s.volume}:${retimed(s.motion)}")
+        h = fnv_push(h, "|s:${s.video_path}:${s.trim_in_ms}:${s.duration_ms}:${s.volume}:${retimed(s.motion)}:${shot_retime_audio(s.motion)}:${shot_preserve_pitch(s.motion)}")
+        if shot_retime_audio(s.motion) {
+            h = fnv_push(h, ":${std.json.encode(motion_speed_spec(s.motion))}")
+        }
     }
-    for c in p.audio_clips {
+    let with_over = with_overlay_audio(p)
+    for c in with_over.audio_clips {
         h = fnv_push(h, "|a:${c.path}:${c.track}:${c.start_ms}:${c.duration_ms}:${c.trim_in_ms}:${c.volume}:${clip_pan(c)}:${c.auto_duck}:${c.fade_in_ms}:${c.fade_out_ms}")
+        if !c.gain_keys.is_empty() {
+            h = fnv_push(h, ":gk:${std.json.encode(c.gain_keys)}")
+        }
     }
     "$h"
 }
 
-pub fn render_preview_mix_wav(p: Project, tl: TimelineSummary, out_path: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+pub fn render_preview_mix_wav(project: Project, tl: TimelineSummary, out_path: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if tl.total_frames == 0 { return false }
+    let p = with_overlay_audio(project)
     let cuts: Vec<Cut> = []
     for run in playback_runs(p, tl) {
         let s = p.shots[run.ix]
         let path = if !s.video_path.is_empty() { s.video_path.clone() } else { "" }
         let info = if path.is_empty() { MediaInfo {} } else { probe_media(path) ?? MediaInfo {} }
-        let gain = if retimed(s.motion) || p.muted.contains("video") { 0u64 } else { s.volume }
-        cuts.push(Cut { path, info, trim_ms: s.trim_in_ms, frames: run.frames, volume: gain })
+        let gain = if (retimed(s.motion) && !shot_retime_audio(s.motion)) || p.muted.contains("video") { 0u64 } else { s.volume }
+        cuts.push(Cut { path, info, trim_ms: s.trim_in_ms, frames: run.frames, volume: gain, motion: s.motion.clone() })
     }
-    let Ok(mixed) = (try render_blood_mix(p, cuts, tl.total_ms, tl.fps)) else { return false }
-    let Ok(wav) = (try audio.encode_wav_i24(mixed.mix)) else { return false }
-    (try std.sys.Fs.write_atomic(out_path, wav.view_of())).is_ok()
+    (try render_blood_mix_stream_wav(p, cuts, tl.total_ms, tl.fps, out_path)).is_ok()
 }
 
 pub fn measure_loudness(path: str) -> LoudnessReport needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
@@ -506,9 +1190,10 @@ pub fn measure_loudness(path: str) -> LoudnessReport needs { std.sys.Env, std.sy
 
 /// Exports synchronized, sample-aligned stems (`video`, `voice`, `music`, `effects`, `mix`)
 /// using the pure-Blood DSP mixer (`audio.encode_wav_i24` + `audio.measure_lufs`).
-pub fn export_stems(root: str, p: Project, out_dir: str, format: str) -> StemManifest needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
+pub fn export_stems(root: str, project: Project, out_dir: str, format: str) -> StemManifest needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CrimsonError } {
     let fmt = if format.trim().is_empty() { "wav" } else { std.text.lower(format.trim()) }
     if fmt != "wav" && fmt != "flac" { fail crimson_err("bad_format", "Choose wav or flac for stems.") }
+    let p = with_overlay_audio(project)
     let tl = compute_timeline(p)
     if tl.total_frames == 0 { fail crimson_err("empty_video", "There are no frames in this video.") }
     let dest = if out_dir.trim().is_empty() {
@@ -521,8 +1206,8 @@ pub fn export_stems(root: str, p: Project, out_dir: str, format: str) -> StemMan
         let s = p.shots[run.ix]
         let path = if !s.video_path.is_empty() { s.video_path.clone() } else { "" }
         let info = if path.is_empty() { MediaInfo {} } else { probe_media(path) ?? MediaInfo {} }
-        let gain = if retimed(s.motion) || p.muted.contains("video") { 0u64 } else { s.volume }
-        cuts.push(Cut { path, info, trim_ms: s.trim_in_ms, frames: run.frames, volume: gain })
+        let gain = if (retimed(s.motion) && !shot_retime_audio(s.motion)) || p.muted.contains("video") { 0u64 } else { s.volume }
+        cuts.push(Cut { path, info, trim_ms: s.trim_in_ms, frames: run.frames, volume: gain, motion: s.motion.clone() })
     }
     let mixed = render_blood_mix(p, cuts, tl.total_ms, tl.fps)?
     let expected_samples = mixed.expected_samples

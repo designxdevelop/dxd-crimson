@@ -1,8 +1,17 @@
 #import "crimson_viewer.h"
 #import "crimson_render.h"
 
+enum { CRIMSON_VIEWER_CACHE_MAX = 32 };
+
+typedef struct {
+    int64_t frame;
+    uint64_t stamp;
+    CVPixelBufferRef pb;
+} ViewerCacheSlot;
+
 // AVPlayer remains the sound and transport clock. Keep compositing off its callback and off
-// the main thread. Replacing an edit releases its preview as soon as the in-flight frame ends.
+// the main thread. A bounded LRU CVPixelBuffer cache makes scrubbing and looping complex
+// transitions, grades, masks, and layers instantaneous while releasing memory on edit change.
 @implementation CrimsonViewer {
     NSDictionary *_edit;
     CGSize _size;
@@ -12,6 +21,8 @@
     int64_t _submitted;
     BOOL _busy;
     CVPixelBufferRef _ready;
+    ViewerCacheSlot _cache[CRIMSON_VIEWER_CACHE_MAX];
+    uint64_t _cacheClock;
 }
 
 + (instancetype)viewerForEdit:(NSDictionary *)edit wake:(void (^)(void))wake {
@@ -27,13 +38,49 @@
     v->_wake = [wake copy];
     v->_queue = dispatch_queue_create("com.designxdevelop.crimson.viewer", DISPATCH_QUEUE_SERIAL);
     v->_submitted = -1;
+    for (int i = 0; i < CRIMSON_VIEWER_CACHE_MAX; i++) v->_cache[i].frame = -1;
     double w = [edit[@"w"] doubleValue], h = [edit[@"h"] doubleValue];
-    double scale = MIN(1, 1920.0 / MAX(1, MAX(w,h)));
+    double scale = MIN(1, 1920.0 / MAX(1, MAX(w, h)));
     v->_size = CGSizeMake(MAX(1, round(w * scale)), MAX(1, round(h * scale)));
     return v;
 }
 
-- (void)dealloc { if (_ready) CVPixelBufferRelease(_ready); }
+- (void)dealloc {
+    if (_ready) CVPixelBufferRelease(_ready);
+    for (int i = 0; i < CRIMSON_VIEWER_CACHE_MAX; i++) {
+        if (_cache[i].pb) {
+            CVPixelBufferRelease(_cache[i].pb);
+            _cache[i].pb = NULL;
+        }
+    }
+}
+
+- (CVPixelBufferRef)cacheLookupLocked:(int64_t)frame CF_RETURNS_RETAINED {
+    for (int i = 0; i < CRIMSON_VIEWER_CACHE_MAX; i++) {
+        if (_cache[i].pb && _cache[i].frame == frame) {
+            _cache[i].stamp = ++_cacheClock;
+            CVPixelBufferRetain(_cache[i].pb);
+            return _cache[i].pb;
+        }
+    }
+    return NULL;
+}
+
+- (void)cacheStoreLocked:(int64_t)frame buffer:(CVPixelBufferRef)pb {
+    if (!pb) return;
+    int victim = 0;
+    uint64_t oldest = UINT64_MAX;
+    for (int i = 0; i < CRIMSON_VIEWER_CACHE_MAX; i++) {
+        if (_cache[i].frame == frame) { victim = i; break; }
+        if (!_cache[i].pb) { victim = i; break; }
+        if (_cache[i].stamp < oldest) { oldest = _cache[i].stamp; victim = i; }
+    }
+    if (_cache[victim].pb) CVPixelBufferRelease(_cache[victim].pb);
+    CVPixelBufferRetain(pb);
+    _cache[victim].frame = frame;
+    _cache[victim].stamp = ++_cacheClock;
+    _cache[victim].pb = pb;
+}
 
 - (CVPixelBufferRef)render:(int64_t)frame CF_RETURNS_RETAINED {
     double fps = MAX(1, [_edit[@"fps"] doubleValue]);
@@ -57,6 +104,12 @@
 
 - (CVPixelBufferRef)copyFrameAt:(int64_t)frame {
     @synchronized (self) {
+        CVPixelBufferRef hit = [self cacheLookupLocked:frame];
+        if (hit) {
+            if (_ready) { CVPixelBufferRelease(_ready); _ready = NULL; }
+            _submitted = frame;
+            return hit;
+        }
         CVPixelBufferRef result = _ready;
         _ready = NULL;
         if (!_busy && _submitted != frame) {
@@ -68,6 +121,8 @@
                     @try { pb = [self render:frame]; }
                     @catch (NSException *e) { NSLog(@"Crimson preview: %@", e.reason); }
                     @synchronized (self) {
+                        if (pb) [self cacheStoreLocked:frame buffer:pb];
+                        if (self->_ready) CVPixelBufferRelease(self->_ready);
                         self->_ready = pb;
                         self->_busy = NO;
                     }

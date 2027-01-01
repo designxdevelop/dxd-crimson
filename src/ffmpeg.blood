@@ -512,7 +512,7 @@ pub fn check_export_audio(p: Project, deliveries: Vec<Delivery>) needs { std.sys
 }
 
 /// A point on a clip's gain curve: straight lines in between, timeline clock.
-@derive(std.Json, Copy)
+@derive(std.Json, std.Eq, Copy)
 pub struct GainPoint {
     pub ms: u64,
     pub gain: f64,
@@ -534,7 +534,49 @@ pub fn fades_of(c: AudioClip, ms: u64) -> (u64, u64) {
     (std.num.min(ms / 2, c.fade_in_ms ?? (if music { 30 } else { 10 })), std.num.min(ms / 2, c.fade_out_ms ?? (if music { 1200 } else { 10 })))
 }
 
-/// Volume, fades and ducking for one sound. The viewer and the export both play this
+/// Evaluates clip-local gain automation keyframes at `local_ms` (returns 1.0 when empty).
+pub fn eval_gain_keys(keys: [GainPoint], local_ms: u64) -> f64 {
+    if keys.is_empty() { return 1.0 }
+    if local_ms <= keys[0].ms { return std.f64.clamp(keys[0].gain, 0.0, 4.0) }
+    let last = keys.len() - 1u64
+    if local_ms >= keys[last].ms { return std.f64.clamp(keys[last].gain, 0.0, 4.0) }
+    for i in 1..keys.len() {
+        let a = keys[i - 1u64]
+        let b = keys[i]
+        if local_ms <= b.ms {
+            let span = b.ms - a.ms
+            if span == 0 { return std.f64.clamp(b.gain, 0.0, 4.0) }
+            let u = (local_ms - a.ms).to_f64() / span.to_f64()
+            return std.f64.clamp(a.gain + (b.gain - a.gain) * u, 0.0, 4.0)
+        }
+    }
+    std.f64.clamp(keys[last].gain, 0.0, 4.0)
+}
+
+/// Inserts or replaces a clip-local gain keyframe (snapping within 40 ms of an existing key).
+pub fn set_audio_gain_key(mut c: AudioClip, local_ms: u64, gain: f64) {
+    let clamped_ms = if c.duration_ms > 0 { std.num.min(local_ms, c.duration_ms) } else { local_ms }
+    let clamped_gain = std.f64.clamp(gain, 0.0, 4.0)
+    let replaced = false
+    for i in 0..c.gain_keys.len() {
+        let diff = if c.gain_keys[i].ms >= clamped_ms { c.gain_keys[i].ms - clamped_ms } else { clamped_ms - c.gain_keys[i].ms }
+        if diff <= 40u64 {
+            c.gain_keys[i] = GainPoint { ms: clamped_ms, gain: clamped_gain }
+            replaced = true
+            break
+        }
+    }
+    if !replaced {
+        c.gain_keys.push(GainPoint { ms: clamped_ms, gain: clamped_gain })
+    }
+    c.gain_keys.sort_by(|a, b| a.ms.cmp(b.ms))
+}
+
+pub fn clear_audio_gain_keys(mut c: AudioClip) {
+    c.gain_keys = []
+}
+
+/// Volume, fades, per-clip gain keyframes and ducking for one sound. The viewer and the export both play this
 /// curve, which is why they sound the same. Empty when the clip makes no sound.
 pub fn audio_envelope(p: Project, ix: u64, total_ms: u64) -> Vec<GainPoint> {
     let c = p.audio_clips[ix]
@@ -547,6 +589,12 @@ pub fn audio_envelope(p: Project, ix: u64, total_ms: u64) -> Vec<GainPoint> {
     if fade_out == 0 { fade_out = 1 }
 
     let at: Vec<u64> = [start, start + fade_in, end - fade_out, end]
+    let keys = c.gain_keys.clone()
+    keys.sort_by(|a, b| a.ms.cmp(b.ms))
+    for k in keys {
+        let kt = start + k.ms
+        if kt > start && kt < end { at.push(kt) }
+    }
     let voices: Vec<(u64, u64)> = []
     if music && c.auto_duck {
         for v in p.audio_clips {
@@ -558,7 +606,7 @@ pub fn audio_envelope(p: Project, ix: u64, total_ms: u64) -> Vec<GainPoint> {
         let tl = compute_timeline(p)
         for i in 0..p.shots.len() {
             let s = p.shots[i]
-            if !s.video_path.is_empty() && s.volume > 0 && !p.muted.contains("video") && !retimed(s.motion) && !spoken(p, s).is_empty() { voices.push((tl.shots[i].start_ms, tl.shots[i].end_ms)) }
+            if !s.video_path.is_empty() && s.volume > 0 && !p.muted.contains("video") && (!retimed(s.motion) || shot_retime_audio(s.motion)) && !spoken(p, s).is_empty() { voices.push((tl.shots[i].start_ms, tl.shots[i].end_ms)) }
         }
     }
     for (a, b) in voices {
@@ -579,7 +627,8 @@ pub fn audio_envelope(p: Project, ix: u64, total_ms: u64) -> Vec<GainPoint> {
             let speaking = ramp(t, if a > 200 { a - 200 } else { 0 }, a) - ramp(t, b, b + 250)
             duck = std.f64.min(duck, 1.0 - 0.7 * speaking)
         }
-        out.push(GainPoint { ms: t, gain: gain * duck * c.volume.to_f64() / 100.0 })
+        let auto_g = eval_gain_keys(keys.view_of(), if t >= start { t - start } else { 0u64 })
+        out.push(GainPoint { ms: t, gain: gain * duck * auto_g * c.volume.to_f64() / 100.0 })
     }
     out
 }
@@ -604,6 +653,7 @@ priv struct Cut {
     trim_ms: u64,
     frames: u64,
     volume: u64,
+    motion: std.json.Value = .Null,
 }
 
 /// Keep the encoded picture intact. Trim the clip sound, then mix the voice and music envelopes.
@@ -785,8 +835,8 @@ priv fn write_delivery(root: str, repo_root: str, p: Project, aspect_override: s
             let r = run_cmd(ffmpeg, ["-v", "error", "-nostdin", "-i", path.clone(), "-map", "0:v:0", "-c:v", "copy", "-tag:v", "hvc1", picture.clone()], "", 600)?
             if exit_code_of(r.status) != 0 { fail crimson_err("remux_failed", "Cannot open HEVC clip ${s.name}: ${r.stderr}") }
         }
-        let gain = if retimed(s.motion) || p.muted.contains("video") { 0u64 } else { s.volume }
-        cuts.push(Cut { path, info, trim_ms: s.trim_in_ms, frames, volume: gain })
+        let gain = if (retimed(s.motion) && !shot_retime_audio(s.motion)) || p.muted.contains("video") { 0u64 } else { s.volume }
+        cuts.push(Cut { path, info, trim_ms: s.trim_in_ms, frames, volume: gain, motion: s.motion.clone() })
         pictures.push(PictureClip { path: picture, frames, in_ms: s.trim_in_ms, motion_offset_ms: s.motion_offset_ms, motion_span_ms: s.motion_span_ms, len_ms: frames_to_ms(frames, tl.fps), fps: tl.fps, fade_ms: fade_ms(s), transition_spec: s.transition_spec.clone(), motion: s.motion.clone() })
     }
     encode_picture(PicturePlan {
@@ -807,11 +857,9 @@ priv fn write_delivery(root: str, repo_root: str, p: Project, aspect_override: s
             }
         }
         if needs_mixer_graph(cut) {
-            let mixed = render_blood_mix(cut, cuts, tl.total_ms, tl.fps)?
-            let wav_bytes = try { audio.encode_wav_i24(mixed.mix)? } catch { e => fail crimson_err("audio_err", "Could not encode mixed audio: ${e.detail}") }
             let mix_wav = std.path.join(renders, "${p.id}-mix-$stamp.wav")
             made.push(mix_wav.clone())
-            try { std.sys.Fs.write_atomic(mix_wav.clone(), wav_bytes.view_of())? } catch { e => fail crimson_err("fs_error", "Could not write mixed audio: $e") }
+            let _ = render_blood_mix_stream_wav(cut, cuts, tl.total_ms, tl.fps, mix_wav.clone())?
             let cmd: Vec<str> = ["-i", video.clone(), "-i", mix_wav, "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-map_metadata", "-1"]
             if cut.delivery.codec.starts_with("prores") {
                 cmd.append_cloned(["-c:a", "pcm_s24le"])

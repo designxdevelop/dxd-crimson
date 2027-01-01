@@ -31,7 +31,7 @@ FFMPEG, FFPROBE = shutil.which("ffmpeg"), shutil.which("ffprobe")
 RESOLVE_PYTHON = "/Applications/DaVinci Resolve/DaVinci Resolve.app/Contents/Applications/ResolvePython"
 STUBS = Path("/Library/Application Support/Blackmagic Design/DaVinci Resolve/Developer/Scripting/DaVinciResolveScript.pyi")
 RESULT_KEYS = {"ok", "connected", "version", "project_name", "timeline_name", "clips_imported",
-               "render_job_id", "message"}
+               "render_job_id", "message", "warnings", "fallback_used", "clips_missing"}
 LOOK = {"headline": "MEET CRIMSON", "subheadline": "Code-driven cinema", "primary_color": "#ff2e4c",
         "accent_color": "#f4f4f8", "bg_color": "#0b0b10", "fps": 30, "frames": 2, "samples": 4}
 
@@ -388,6 +388,9 @@ class ResolveBridgeTest(TempDir):
         self.assertEqual([i["endFrame"] for i in project.pool.clip_infos], [39, 47])
         self.assertIn("rejected the FCPXML", result["message"])
         self.assertIn("s3", result["message"])
+        self.assertTrue(result["fallback_used"])
+        self.assertEqual(result["clips_missing"], ["s3"])
+        self.assertTrue(any("FCPXML" in w for w in result["warnings"]))
 
     def test_lut_is_installed_and_applied_to_every_clip(self):
         lut = self.write("grade.cube", "LUT_3D_SIZE 2")

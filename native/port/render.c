@@ -1,6 +1,7 @@
 // The picture part of a delivery, and single pictures for the panels. Every picture is read in its own colors, put
 // together in linear Rec.2020 light and turned into the numbers of the output here; ffmpeg only packs them.
 #include "port.h"
+#include "../crimson_blood.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,7 +24,9 @@ typedef struct { Range range; bool transparent, graphics_only, draft; } Look;
 static Pic picture(const Take takes[2], const char *path, const J *motion, const J *layers, int w, int h, double local, double global, Look look) {
     const J *clip = takes[0].clip, *before = takes[1].clip;
     if (!*path) path = str(get(clip, "still"));
-    const Frame *f = reader_frame(takes[0].r, look.graphics_only ? "" : path, source_time(clip, motion, local, false), takes[0].back);
+    double src_t = source_time(clip, motion, local, false);
+    const char *interp = motion ? str(get(motion, "interp")) : "";
+    bool do_interp = !look.graphics_only && *path && motion && retimed(motion) && (!strcmp(interp, "blend") || !strcmp(interp, "optical_flow"));
     double fade = look.graphics_only ? 0 : num(get(clip, "fade_ms"), 0);
     Under under = { .motion = motion, .spec = dict(get(clip, "transition_spec")), .ms = local };
     if (local < fade) {
@@ -36,6 +39,38 @@ static Pic picture(const Take takes[2], const char *path, const J *motion, const
             under.ms = on + num(get(before, "motion_offset_ms"), 0);
         }
     }
+    if (do_interp) {
+        Media m;
+        double src_fps = media_probe(path, &m) && m.fps > 1.0 ? m.fps : fmax(1.0, num(get(clip, "fps"), 30));
+        double step = 1.0 / src_fps;
+        double t0 = floor(src_t / step) * step;
+        double alpha = limit((src_t - t0) / step, 0.0, 1.0);
+        if (alpha > 0.02 && alpha < 0.98) {
+            const Frame *f0 = reader_frame(takes[0].r, path, t0, takes[0].back);
+            Pic p0 = composite(f0, w, h, motion, layers, local + num(get(clip, "motion_offset_ms"), 0), global,
+                look.transparent || look.graphics_only, look.range, local < fade ? &under : NULL,
+                (Exposure){ takes[0].r, 1000 / fmax(1, num(get(clip, "fps"), 30)), look.draft });
+            const Frame *f1 = reader_frame(takes[0].r, path, t0 + step, takes[0].back);
+            Pic p1 = composite(f1, w, h, motion, layers, local + num(get(clip, "motion_offset_ms"), 0), global,
+                look.transparent || look.graphics_only, look.range, local < fade ? &under : NULL,
+                (Exposure){ takes[0].r, 1000 / fmax(1, num(get(clip, "fps"), 30)), look.draft });
+            reader_finish_layers(takes[0].r);
+            if (p0.px && p1.px && p0.w == p1.w && p0.h == p1.h) {
+                size_t total = (size_t)p0.w * (size_t)p0.h * 4;
+                float *blended = zalloc(total * sizeof(float));
+                if (!strcmp(interp, "optical_flow")) {
+                    crimson_blood_optical_flow_blend(blended, total, p0.px, total, p1.px, total, p0.w, p0.h, (float)alpha);
+                } else {
+                    crimson_blood_blend_frames(blended, total, p0.px, total, p1.px, total, (uint64_t)p0.w * (uint64_t)p0.h, (float)alpha);
+                }
+                free(p0.px);
+                p0.px = blended;
+            }
+            pic_free(&p1);
+            return p0;
+        }
+    }
+    const Frame *f = reader_frame(takes[0].r, look.graphics_only ? "" : path, src_t, takes[0].back);
     Pic p = composite(f, w, h, look.graphics_only ? NULL : motion, layers, local + num(get(clip, "motion_offset_ms"), 0), global,
         look.transparent || look.graphics_only, look.range, local < fade ? &under : NULL,
         (Exposure){ takes[0].r, 1000 / fmax(1, num(get(clip, "fps"), 30)), look.draft });

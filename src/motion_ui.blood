@@ -22,6 +22,16 @@ pub struct MotionUi {
     /// Raw text of fields while they are being typed, by field id.
     pub fields: Vec<(u64, str)> = [],
     pub error: str = "",
+    /// Live composited preview cache rendered via `Av.preview` right inside Motion.
+    pub preview_key: str = "",
+    pub preview_jpeg: str = "",
+    pub preview_loaded: str = "",
+    pub preview_img: ui.ImageId = ui.ImageId { raw: 0u32 },
+    pub preview_drag: bool = false,
+    pub preview_x0: f32 = 0.0,
+    pub preview_y0: f32 = 0.0,
+    pub preview_base_x: f64 = 50.0,
+    pub preview_base_y: f64 = 50.0,
 }
 
 pub const MF_HEAD: u64 = 1000u64
@@ -2434,24 +2444,136 @@ priv fn mui_layer_keys_ui(s: Studio, l: std.json.Value, local: u64, mut v: ui.Vi
     }
 }
 
+@derive(std.Json)
+priv struct MotionPreviewReq {
+    pub width: u64,
+    pub height: u64,
+    pub localMS: f64,
+    pub timeMS: f64,
+    pub layers: Vec<std.json.Value>,
+}
+
+@derive(std.Json)
+priv struct MotionPreviewClip {
+    pub path: str,
+    pub still: str,
+    pub original: str,
+    pub rendered: str,
+    pub motion_offset_ms: u64,
+    pub motion_span_ms: u64,
+    pub in_ms: u64,
+    pub len_ms: u64,
+    pub fps: u64,
+    pub motion: std.json.Value,
+}
+
+@derive(std.Json)
+priv struct MotionPreviewCall {
+    pub request: MotionPreviewReq,
+    pub clip: MotionPreviewClip,
+}
+
+@derive(std.Json)
+priv struct MotionPreviewReply {
+    pub dataURL: str = "",
+    pub note: str = "",
+    pub error: str = "",
+}
+
+/// Renders a live composited frame of the current Motion draft at `head_ms` via `Av.preview`.
+pub fn motion_refresh_preview(mut s: Studio) needs { Av } {
+    if !s.motion_ui.open { return }
+    let .Some(p) = s.motion_ui.draft.clone() else { return }
+    if p.shots.is_empty() { return }
+    let ix = std.num.min(s.motion_ui.shot, p.shots.len() - 1)
+    let tl = compute_timeline(p)
+    let sh = p.shots[ix]
+    let st_start_ms = if ix < tl.shots.len() { tl.shots[ix].start_ms } else { 0u64 }
+    let local_ms = if s.motion_ui.head_ms >= st_start_ms { s.motion_ui.head_ms - st_start_ms } else { 0u64 }
+    let pw = if p.format.width >= p.format.height { 480u64 } else { 270u64 }
+    let ph = std.num.max(120u64, pw * std.num.max(1u64, p.format.height) / std.num.max(1u64, p.format.width))
+    let photo = !sh.image_path.is_empty() && (sh.kind == "media" || sh.kind == "gemini_image") && sh.headline.is_empty() && sh.subheadline.is_empty()
+    let path = if photo && sh.motion.len() > 0 { sh.image_path.clone() } else if !sh.video_path.is_empty() { sh.video_path.clone() } else { sh.image_path.clone() }
+    let payload = std.json.encode(MotionPreviewCall {
+        request: MotionPreviewReq { width: pw, height: ph, localMS: local_ms.to_f64(), timeMS: s.motion_ui.head_ms.to_f64(), layers: p.layers.clone() },
+        clip: MotionPreviewClip {
+            path,
+            still: sh.image_path.clone(),
+            original: if photo { sh.image_path.clone() } else { "" },
+            rendered: sh.video_path.clone(),
+            motion_offset_ms: sh.motion_offset_ms,
+            motion_span_ms: sh.motion_span_ms,
+            in_ms: sh.trim_in_ms,
+            len_ms: sh.duration_ms,
+            fps: tl.fps,
+            motion: sh.motion.clone(),
+        },
+    })
+    if payload == s.motion_ui.preview_key && !s.motion_ui.preview_jpeg.is_empty() { return }
+    let room: u64 = 2_097_152
+    let raw: buf<u8> = std.buf.filled<u8>(room, 0u8)
+    let n = {
+        let dst = std.buf.slice_u8_mut(mut raw, 0u64, room)
+        Av.preview(std.bytes.of_str(payload), mut dst)
+    }
+    if n == 0 || n > room { return }
+    let body = std.buf.slice_u8(raw, 0u64, n)
+    let text = std.text.from_utf8_slice(body) ?? ""
+    let reply = std.json.decode<MotionPreviewReply>(text) ?? MotionPreviewReply {}
+    if reply.dataURL.starts_with("data:image/jpeg;base64,") {
+        s.motion_ui.preview_key = payload
+        s.motion_ui.preview_jpeg = reply.dataURL
+        s.motion_ui.preview_loaded = ""
+    }
+}
+
+/// Decodes and uploads the latest Motion live preview frame into the GPU window.
+pub fn show_motion_preview(mut s: Studio, mut sh: ui.Window) needs { ui.WindowHost } {
+    if !s.motion_ui.open || s.motion_ui.preview_jpeg.is_empty() || s.motion_ui.preview_loaded == s.motion_ui.preview_key { return }
+    let prefix = "data:image/jpeg;base64,"
+    if !s.motion_ui.preview_jpeg.starts_with(prefix) { return }
+    let b64 = s.motion_ui.preview_jpeg[prefix.len()..].clone()
+    let .Ok(data) = (try std.enc.base64_decode_vec(std.bytes.of_str(b64), .Standard)) else { return }
+    let .Ok(img) = (try image.decode(data, image.Caps { max_pixels: 720 * 720 })) else { return }
+    s.motion_ui.preview_img = sh.replace_image(s.motion_ui.preview_img, img.pixels, img.w.to_u64(), img.h.to_u64())
+    s.motion_ui.preview_loaded = s.motion_ui.preview_key.clone()
+}
+
 pub fn motion_sheet(s: Studio, mut v: ui.View<StudioMsg>) {
     let .Some(p) = s.motion_ui.draft.clone() else {
         para(mut v, "motion_no_draft", "Motion is not open. Close this sheet and open Motion again.", 13.0, ui.FACE_REGULAR, MUTED, false)
         return
     }
     let tl = compute_timeline(p)
+    let aspect = std.f32.max(0.4, std.f32.min(2.5, p.format.width.to_f32() / std.f32.max(1.0, p.format.height.to_f32())))
+    let prev_h: f32 = if s.h < 760.0 { 132.0 } else { 176.0 }
+    let prev_w: f32 = std.f32.min(340.0, prev_h * aspect)
+    let has_prev = s.motion_ui.preview_img.raw != 0u32 && !s.motion_ui.preview_jpeg.is_empty()
     v.col("motion_sheet", ui.Box { gap: 8.0 }) { mut v =>
         v.row("motion_top", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             label(mut v, "draft_info", "Draft · ${p.shots.len()} clips · ${p.layers.len()} layers")
             v.space()
+            btn(mut v, "motion_refresh", "viewfinder", "Preview", Face { tone: .Quiet, h: 30.0 }, StudioMsg.ToolAct("motion:preview"))
             btn(mut v, "motion_templates", "square.grid.2x2", "Templates", Face { tone: .Quiet, h: 30.0 }, StudioMsg.OpenTemplates)
             label(mut v, "head_caption", "Playhead ms")
-            line_field(s, mut v, "motion_head", "ms", .Tool(MF_HEAD), motion_field_text(s, MF_HEAD), pt(96.0))
+            line_field(s, mut v, "motion_head", "ms", .Tool(MF_HEAD), motion_field_text(s, MF_HEAD), pt(84.0))
             btn(mut v, "motion_head_back", "", "−0.5s", Face { tone: .Quiet, h: 30.0 }, StudioMsg.ToolAct("motion:head:back"))
             btn(mut v, "motion_head_fwd", "", "+0.5s", Face { tone: .Quiet, h: 30.0 }, StudioMsg.ToolAct("motion:head:fwd"))
         }
+        v.row("motion_stage", ui.Box { gap: 10.0, align: .Center, justify: .Center }) { mut v =>
+            let well = v.style(ui.Style { bg: .Some(rgb(0u32)), radius: 6.0, border_w: 1.0, border: .Some(rgb(LINE)), clip_children: true })
+            v.stack("motion_canvas", ui.Box { w: pt(prev_w), h: pt(prev_h), style: well }) { mut v =>
+                if has_prev {
+                    v.image("mprev", ui.Size { w: prev_w, h: prev_h }, s.motion_ui.preview_img)
+                } else {
+                    v.col("mprev_empty", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                        txt(mut v, "mprev_lbl", "Click Preview to render frame", 11.5, ui.FACE_REGULAR, MUTED)
+                    }
+                }
+            }
+        }
         if !s.motion_ui.error.is_empty() { para(mut v, "motion_error", s.motion_ui.error, 12.5, ui.FACE_MEDIUM, WARN, false) }
-        v.scroll("motion_scroll", ui.Box { h: pt(std.f32.min(680.0, s.h - 220.0)), gap: 12.0 }) { mut v =>
+        v.scroll("motion_scroll", ui.Box { h: pt(std.f32.min(500.0, s.h - prev_h - 240.0)), gap: 12.0 }) { mut v =>
             mui_shot_ui(s, p, tl, mut v)
             mui_layer_list_ui(s, p, mut v)
             mui_layer_inspector_ui(s, p, mut v)

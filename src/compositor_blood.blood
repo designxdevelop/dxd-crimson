@@ -569,3 +569,231 @@ pub fn crimson_blood_transition_rows(
         }
     }
 }
+
+/// Linearly blends two linear premultiplied RGBA float frames `a` and `b` at weight `alpha in [0, 1]`.
+@export("crimson_blood_blend_frames")
+pub fn crimson_blood_blend_frames(
+    mut dst: [f32],
+    a: [f32],
+    b: [f32],
+    pixel_count: u64,
+    alpha: f32,
+) {
+    let total = pixel_count * 4u64
+    if dst.len() < total || a.len() < total || b.len() < total { return }
+    let t = std.f32.clamp(alpha, 0.0f32, 1.0f32)
+    let inv = 1.0f32 - t
+    for i in 0..total {
+        dst[i] = a[i] * inv + b[i] * t
+    }
+}
+
+priv fn sample_bilinear_rgba(buf: [f32], w: i32, h: i32, sx: f32, sy: f32) -> (f32, f32, f32, f32) {
+    let cx = std.f32.clamp(sx, 0.0f32, (w - 1i32).to_f32())
+    let cy = std.f32.clamp(sy, 0.0f32, (h - 1i32).to_f32())
+    let x0 = std.f32.floor(cx).to_i32()
+    let y0 = std.f32.floor(cy).to_i32()
+    let x1 = std.num.min(x0 + 1i32, w - 1i32)
+    let y1 = std.num.min(y0 + 1i32, h - 1i32)
+    let fx = cx - x0.to_f32()
+    let fy = cy - y0.to_f32()
+    let wu = w.to_u64()
+    let i00 = (y0.to_u64() * wu + x0.to_u64()) * 4u64
+    let i10 = (y0.to_u64() * wu + x1.to_u64()) * 4u64
+    let i01 = (y1.to_u64() * wu + x0.to_u64()) * 4u64
+    let i11 = (y1.to_u64() * wu + x1.to_u64()) * 4u64
+    let w00 = (1.0f32 - fx) * (1.0f32 - fy)
+    let w10 = fx * (1.0f32 - fy)
+    let w01 = (1.0f32 - fx) * fy
+    let w11 = fx * fy
+    (
+        buf[i00] * w00 + buf[i10] * w10 + buf[i01] * w01 + buf[i11] * w11,
+        buf[i00 + 1u64] * w00 + buf[i10 + 1u64] * w10 + buf[i01 + 1u64] * w01 + buf[i11 + 1u64] * w11,
+        buf[i00 + 2u64] * w00 + buf[i10 + 2u64] * w10 + buf[i01 + 2u64] * w01 + buf[i11 + 2u64] * w11,
+        buf[i00 + 3u64] * w00 + buf[i10 + 3u64] * w10 + buf[i01 + 3u64] * w01 + buf[i11 + 3u64] * w11,
+    )
+}
+
+/// Pure-Blood motion-compensated bidirectional frame interpolation (`optical_flow`).
+/// Computes an 8x8 block motion field between linear RGBA frames `a` and `b`, smooths
+/// motion vectors across block boundaries, and bidirectionally warps both frames at `alpha`.
+@export("crimson_blood_optical_flow_blend")
+pub fn crimson_blood_optical_flow_blend(
+    mut dst: [f32],
+    a: [f32],
+    b: [f32],
+    w: i32,
+    h: i32,
+    alpha: f32,
+) {
+    if w <= 0i32 || h <= 0i32 { return }
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let total = wu * hu * 4u64
+    if dst.len() < total || a.len() < total || b.len() < total { return }
+    let t = std.f32.clamp(alpha, 0.0f32, 1.0f32)
+    if t <= 0.01f32 {
+        for i in 0..total { dst[i] = a[i] }
+        return
+    }
+    if t >= 0.99f32 {
+        for i in 0..total { dst[i] = b[i] }
+        return
+    }
+    if w < 16i32 || h < 16i32 {
+        crimson_blood_blend_frames(mut dst, a, b, wu * hu, t)
+        return
+    }
+
+    // Build compact luma planes for fast block SAD matching.
+    let n_px = wu * hu
+    let lum_a = Vec.with_capacity<f32>(n_px)
+    let lum_b = Vec.with_capacity<f32>(n_px)
+    for p in 0..n_px {
+        let i = p * 4u64
+        lum_a.push(0.2126f32 * a[i] + 0.7152f32 * a[i + 1u64] + 0.0722f32 * a[i + 2u64])
+        lum_b.push(0.2126f32 * b[i] + 0.7152f32 * b[i + 1u64] + 0.0722f32 * b[i + 2u64])
+    }
+
+    let blk: i32 = 8i32
+    let cols = (w + blk - 1i32) / blk
+    let rows = (h + blk - 1i32) / blk
+    let grid_n = cols.to_u64() * rows.to_u64()
+    let vx = Vec.filled<f32>(grid_n, 0.0f32)
+    let vy = Vec.filled<f32>(grid_n, 0.0f32)
+    let radius: i32 = 8i32
+
+    for by in 0i32..rows {
+        let y0 = by * blk
+        for bx in 0i32..cols {
+            let x0 = bx * blk
+            let best_dx = 0i32
+            let best_dy = 0i32
+            let best_sad = 1.0e30f32
+            // Coarse search (step 2) over [-8, +8].
+            let dy = -radius
+            while dy <= radius {
+                let dx = -radius
+                while dx <= radius {
+                    let sad = 0.0f32
+                    let py = 0i32
+                    while py < blk {
+                        let sy = std.num.clamp(y0 + py, 0i32, h - 1i32)
+                        let ty = std.num.clamp(sy + dy, 0i32, h - 1i32)
+                        let srow = sy.to_u64() * wu
+                        let trow = ty.to_u64() * wu
+                        let px = 0i32
+                        while px < blk {
+                            let sx = std.num.clamp(x0 + px, 0i32, w - 1i32)
+                            let tx = std.num.clamp(sx + dx, 0i32, w - 1i32)
+                            sad += std.f32.abs(lum_a[srow + sx.to_u64()] - lum_b[trow + tx.to_u64()])
+                            px += 2i32
+                        }
+                        py += 2i32
+                    }
+                    // Tiny zero-motion preference avoids chatter on flat regions.
+                    let penalty = (std.f32.abs(dx.to_f32()) + std.f32.abs(dy.to_f32())) * 0.002f32
+                    if sad + penalty < best_sad {
+                        best_sad = sad + penalty
+                        best_dx = dx
+                        best_dy = dy
+                    }
+                    dx += 2i32
+                }
+                dy += 2i32
+            }
+            // Refine ±1 around coarse winner.
+            let c_dx = best_dx
+            let c_dy = best_dy
+            for rdy in (c_dy - 1i32)..=(c_dy + 1i32) {
+                if rdy < -radius || rdy > radius { continue }
+                for rdx in (c_dx - 1i32)..=(c_dx + 1i32) {
+                    if rdx < -radius || rdx > radius { continue }
+                    let sad = 0.0f32
+                    let py = 0i32
+                    while py < blk {
+                        let sy = std.num.clamp(y0 + py, 0i32, h - 1i32)
+                        let ty = std.num.clamp(sy + rdy, 0i32, h - 1i32)
+                        let srow = sy.to_u64() * wu
+                        let trow = ty.to_u64() * wu
+                        let px = 0i32
+                        while px < blk {
+                            let sx = std.num.clamp(x0 + px, 0i32, w - 1i32)
+                            let tx = std.num.clamp(sx + rdx, 0i32, w - 1i32)
+                            sad += std.f32.abs(lum_a[srow + sx.to_u64()] - lum_b[trow + tx.to_u64()])
+                            px += 2i32
+                        }
+                        py += 2i32
+                    }
+                    let penalty = (std.f32.abs(rdx.to_f32()) + std.f32.abs(rdy.to_f32())) * 0.002f32
+                    if sad + penalty < best_sad {
+                        best_sad = sad + penalty
+                        best_dx = rdx
+                        best_dy = rdy
+                    }
+                }
+            }
+            let gi = by.to_u64() * cols.to_u64() + bx.to_u64()
+            vx[gi] = best_dx.to_f32()
+            vy[gi] = best_dy.to_f32()
+        }
+    }
+
+    // 3x3 box smooth on motion grid to eliminate block discontinuities.
+    let svx = Vec.filled<f32>(grid_n, 0.0f32)
+    let svy = Vec.filled<f32>(grid_n, 0.0f32)
+    for by in 0i32..rows {
+        for bx in 0i32..cols {
+            let acc_x = 0.0f32
+            let acc_y = 0.0f32
+            let cnt = 0.0f32
+            for oy in -1i32..=1i32 {
+                let ny = std.num.clamp(by + oy, 0i32, rows - 1i32)
+                for ox in -1i32..=1i32 {
+                    let nx = std.num.clamp(bx + ox, 0i32, cols - 1i32)
+                    let ni = ny.to_u64() * cols.to_u64() + nx.to_u64()
+                    acc_x += vx[ni]
+                    acc_y += vy[ni]
+                    cnt += 1.0f32
+                }
+            }
+            let gi = by.to_u64() * cols.to_u64() + bx.to_u64()
+            svx[gi] = acc_x / cnt
+            svy[gi] = acc_y / cnt
+        }
+    }
+
+    // Bidirectional warp using bilinearly interpolated block vectors.
+    let inv_t = 1.0f32 - t
+    let cols_u = cols.to_u64()
+    for y in 0i32..h {
+        let gy_f = std.f32.clamp((y.to_f32() - 3.5f32) / blk.to_f32(), 0.0f32, (rows - 1i32).to_f32())
+        let gy0 = std.f32.floor(gy_f).to_i32()
+        let gy1 = std.num.min(gy0 + 1i32, rows - 1i32)
+        let fy = gy_f - gy0.to_f32()
+        let row_out = y.to_u64() * wu * 4u64
+        for x in 0i32..w {
+            let gx_f = std.f32.clamp((x.to_f32() - 3.5f32) / blk.to_f32(), 0.0f32, (cols - 1i32).to_f32())
+            let gx0 = std.f32.floor(gx_f).to_i32()
+            let gx1 = std.num.min(gx0 + 1i32, cols - 1i32)
+            let fx = gx_f - gx0.to_f32()
+            let g00 = gy0.to_u64() * cols_u + gx0.to_u64()
+            let g10 = gy0.to_u64() * cols_u + gx1.to_u64()
+            let g01 = gy1.to_u64() * cols_u + gx0.to_u64()
+            let g11 = gy1.to_u64() * cols_u + gx1.to_u64()
+            let w00 = (1.0f32 - fx) * (1.0f32 - fy)
+            let w10 = fx * (1.0f32 - fy)
+            let w01 = (1.0f32 - fx) * fy
+            let w11 = fx * fy
+            let mvx = svx[g00] * w00 + svx[g10] * w10 + svx[g01] * w01 + svx[g11] * w11
+            let mvy = svy[g00] * w00 + svy[g10] * w10 + svy[g01] * w01 + svy[g11] * w11
+            let (ar, ag, ab, aa) = sample_bilinear_rgba(a, w, h, x.to_f32() - t * mvx, y.to_f32() - t * mvy)
+            let (br, bg, bb, ba) = sample_bilinear_rgba(b, w, h, x.to_f32() + inv_t * mvx, y.to_f32() + inv_t * mvy)
+            let oi = row_out + x.to_u64() * 4u64
+            dst[oi] = ar * inv_t + br * t
+            dst[oi + 1u64] = ag * inv_t + bg * t
+            dst[oi + 2u64] = ab * inv_t + bb * t
+            dst[oi + 3u64] = aa * inv_t + ba * t
+        }
+    }
+}
