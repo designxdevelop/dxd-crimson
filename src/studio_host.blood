@@ -33,14 +33,16 @@ priv fn studio_encoder_folder(ffmpeg: str) -> str needs { std.sys.Fs } fails { C
 }
 
 priv fn has_metal_oidn_at(lib_path: str) -> bool needs { std.sys.Fs } {
-    if !is_full_path(lib_path) || !studio_library(lib_path) { return false }
-    let dir = std.path.parent(lib_path) ?? ""
+    if !is_full_path(lib_path) { return false }
+    let resolved = real_path(lib_path)
+    if resolved.is_empty() || !studio_library(resolved) { return false }
+    let dir = std.path.parent(resolved) ?? ""
     if dir.is_empty() { return false }
     let entries = std.sys.Fs.list(dir) ?? []
     for item in entries {
-        if item.name.starts_with("libOpenImageDenoise_device_metal") && item.name.ends_with(".dylib") &&
-           studio_library("$dir/${item.name}") {
-            return true
+        if item.name.starts_with("libOpenImageDenoise_device_metal") && item.name.ends_with(".dylib") {
+            let dev = real_path("$dir/${item.name}")
+            if !dev.is_empty() && studio_library(dev) { return true }
         }
     }
     false
@@ -54,9 +56,13 @@ pub fn studio_metal_oidn_lib(bin: str) -> Option<str> needs { std.sys.Env, std.s
     if !explicit.is_empty() { candidates.push(explicit) }
     let dir = std.path.parent(bin) ?? ""
     if !dir.is_empty() { candidates.push("$dir/oidn/lib/libOpenImageDenoise.dylib") }
-    let home = home_dir()
-    if is_full_path(home) { candidates.push("$home/.local/opt/oidn/lib/libOpenImageDenoise.dylib") }
-    candidates.push("/Applications/Blender.app/Contents/Resources/lib/libOpenImageDenoise.dylib")
+    // Packaged macOS apps run with Hardened Runtime library validation and can only
+    // dlopen our bundled, Team-ID-signed OIDN dylibs (never Blender's or an external copy).
+    if !slashes(bin).contains(".app/Contents/") {
+        let home = home_dir()
+        if is_full_path(home) { candidates.push("$home/.local/opt/oidn/lib/libOpenImageDenoise.dylib") }
+        candidates.push("/Applications/Blender.app/Contents/Resources/lib/libOpenImageDenoise.dylib")
+    }
     for path in candidates {
         if has_metal_oidn_at(path) { return .Some(path.clone()) }
     }
@@ -234,6 +240,31 @@ test "Metal OIDN discovery requires the Metal device dylib and respects explicit
         let off_env = std.sys.EnvMap.empty().set("HOME", root)?.set("BLOODSHOT_DENOISE", "off")?
         provide { std.sys.Env.Fixed(move off_env) } {
             assert studio_auto_oidn(bin).is_none()
+        }
+        // Symlinked dylibs (as installed by OIDN / bundled in Crimson.app) are also resolved.
+        let app_root = "$root/Crimson.app/Contents/Resources/bridges/bloodshot"
+        let app_bin = "$app_root/crimson_studio"
+        let app_lib = "$app_root/oidn/lib"
+        std.sys.Fs.make_dir_all(app_lib)?
+        let real_oidn = "$app_lib/libOpenImageDenoise.2.5.1.dylib"
+        let link_v2 = "$app_lib/libOpenImageDenoise.2.dylib"
+        let link_oidn = "$app_lib/libOpenImageDenoise.dylib"
+        std.sys.write_text(real_oidn, "oidn")?
+        std.sys.write_text("$app_lib/libOpenImageDenoise_device_metal.2.5.1.dylib", "metal")?
+        if !(std.os.target() is .Windows) {
+            std.sys.Fs.symlink("libOpenImageDenoise.2.5.1.dylib", link_v2)?
+            std.sys.Fs.symlink("libOpenImageDenoise.2.dylib", link_oidn)?
+            let app_env = std.sys.EnvMap.empty().set("HOME", root)?
+            provide { std.sys.Env.Fixed(move app_env) } {
+                assert has_metal_oidn_at(link_oidn)
+                assert studio_metal_oidn_lib(app_bin) == .Some(link_oidn.clone())
+            }
+        }
+        // Packaged .app bundles never fall back to external third-party OIDN dylibs.
+        let bare_app_bin = "$root/Bare.app/Contents/Resources/bridges/bloodshot/crimson_studio"
+        let bare_env = std.sys.EnvMap.empty().set("HOME", root)?
+        provide { std.sys.Env.Fixed(move bare_env) } {
+            assert studio_metal_oidn_lib(bare_app_bin).is_none()
         }
     }
 }
