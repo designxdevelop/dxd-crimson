@@ -53,7 +53,7 @@ priv fn unused_name(workspace: str, suggested: str, copy: bool) -> str needs { s
 priv fn note_document(path: str, name: str) needs { Av, std.sys.Env, std.sys.Fs } {
     if std.os.target() is .MacOs {
         ask_desktop(DocumentRequest { action: "note", path: path.clone(), name: name.clone() })
-    } else if !path.is_empty() { remember("${config_dir()}/recent.json", path) }
+    } else if !path.is_empty() && !is_demo_sandbox_path(path) { remember("${config_dir()}/recent.json", path) }
 }
 
 priv fn remembered(file: str) -> Vec<str> needs { std.sys.Fs } { std.json.decode<Vec<str>>(std.sys.Fs.read_text(file) ?? "[]") ?? [] }
@@ -152,6 +152,7 @@ priv fn gather_recent(workspace: str, recent: [str]) -> Vec<RecentProject> needs
     let items: Vec<RecentProject> = []
     for path in recent {
         if items.len() >= 60 { break }
+        if is_demo_sandbox_path(path) { continue }
         if (try document_location(path)) is .Ok(pair) {
             let (root, id) = pair
             if (try load_project(root, id)) is .Ok(p) {
@@ -246,8 +247,30 @@ priv fn new_document(s: Studio, path: str, duplicate: bool) -> Project needs { s
     save_project(path, move p)?
 }
 
+priv fn open_ephemeral_demo(mut s: Studio) needs { Av, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
+    cleanup_ephemeral_demo(mut s)
+    let (dest, project) = create_demo_sandbox(s.workspace, s.repo_root)?
+    s.document = dest.clone()
+    s.root = dest
+    s.home = false
+    s.ephemeral_demo = true
+    enter(mut s, move project)
+    s.tour = TourState { active: true }
+    note_document(s.document, "${s.p.name} (Demo · Unsaved)")
+    s.wall_ms = now_ms()
+    greet(mut s)
+    say(mut s, "Opened a fresh Crimson Demo — edits are temporary and never saved. Use Duplicate Project As… to keep a copy.", false)
+}
+
 pub fn document_action(mut s: Studio, action: str, path: str, mut cmds: ui.Cmds<StudioMsg>) needs { Av, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CrimsonError } {
-    if action == "reveal" && !s.home { cmds.send(.Reveal(s.document.clone())); return }
+    if action == "reveal" && !s.home {
+        if s.ephemeral_demo {
+            say(mut s, "Demo mode runs in a temporary sandbox. Use Duplicate Project As… to save your own copy.", false)
+            return
+        }
+        cmds.send(.Reveal(s.document.clone()))
+        return
+    }
     if action == "refresh" && s.home { refresh_home(mut s); return }
     if (action == "close" || action == "duplicate" || action == "save") && s.home { return }
     if (action != "save" && s.busy()) || s.locked() || s.gesture.is_some() {
@@ -255,15 +278,25 @@ pub fn document_action(mut s: Studio, action: str, path: str, mut cmds: ui.Cmds<
     }
     s.writing = .None
     s.speed = 0
+    if action == "save" && s.ephemeral_demo {
+        s.save_at = 0
+        say(mut s, "Demo changes aren’t saved — use Duplicate Project As… to keep a copy.", false)
+        return
+    }
     if s.save_at != 0 {
-        save_now(mut s)
-        if s.save_at != 0 { return }
+        if s.ephemeral_demo && action != "duplicate" {
+            s.save_at = 0
+        } else {
+            save_now(mut s)
+            if s.save_at != 0 { return }
+        }
     }
     if action == "save" {
         say(mut s, "Project saved.", false)
         return
     }
     if action == "close" {
+        cleanup_ephemeral_demo(mut s)
         s.root = s.workspace.clone()
         s.document = ""
         s.home = true
@@ -275,15 +308,7 @@ pub fn document_action(mut s: Studio, action: str, path: str, mut cmds: ui.Cmds<
         return
     }
     if action == "demo" {
-        let (dest, project) = create_demo_project(s.workspace, s.repo_root, path)?
-        s.document = dest.clone()
-        s.root = dest
-        s.home = false
-        enter(mut s, move project)
-        s.tour = TourState { active: true }
-        note_document(s.document, s.p.name)
-        s.wall_ms = now_ms()
-        greet(mut s)
+        open_ephemeral_demo(mut s)?
         return
     }
     if action != "open" && action != "path" && action != "duplicate" && action != "new" { return }
@@ -298,8 +323,13 @@ pub fn document_action(mut s: Studio, action: str, path: str, mut cmds: ui.Cmds<
     } else {
         let (root, id) = document_location(path)?
         let p = load_project(root, last_timeline(root, id))?
+        if is_bundled_demo(p) {
+            open_ephemeral_demo(mut s)?
+            return
+        }
         (root, p)
     }
+    cleanup_ephemeral_demo(mut s)
     s.document = if is_document(root) { root.clone() } else { project_dir(root, project.id)? }
     s.root = root
     s.home = false

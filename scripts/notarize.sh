@@ -9,6 +9,7 @@ WORK="$(mktemp -d)"
 trap 'rm -rf "${WORK}"' EXIT
 ARCHIVE="${WORK}/Crimson.xcarchive"
 VERSION="$(plutil -extract CFBundleShortVersionString raw "${APP}/Contents/Info.plist")"
+BUILD="$(plutil -extract CFBundleVersion raw "${APP}/Contents/Info.plist")"
 
 mkdir -p "${ARCHIVE}/Products/Applications"
 ditto "${APP}" "${ARCHIVE}/Products/Applications/Crimson.app"
@@ -21,7 +22,7 @@ cat > "${ARCHIVE}/Info.plist" <<PLIST
     <key>Architectures</key><array><string>arm64</string></array>
     <key>CFBundleIdentifier</key><string>com.designxdevelop.crimson</string>
     <key>CFBundleShortVersionString</key><string>${VERSION}</string>
-    <key>CFBundleVersion</key><string>${VERSION}</string>
+    <key>CFBundleVersion</key><string>${BUILD}</string>
     <key>SigningIdentity</key><string>Developer ID Application</string>
     <key>Team</key><string>${TEAM}</string>
   </dict>

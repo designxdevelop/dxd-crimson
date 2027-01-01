@@ -62,6 +62,7 @@ cp scripts/crimson.desktop "$APP/share/"
 find "$APP" -name __pycache__ -type d -prune -exec rm -rf {} +
 chmod -R u=rwX,go=rX "$APP"
 "$APP/bin/crimson" --version | awk '{print $2}' > "$APP/share/VERSION"
+"$APP/bin/crimson" --build > "$APP/share/BUILD"
 
 OUT="dist/Crimson-Linux-${ARCH/aarch64/arm64}.tar.gz"
 tar -C "$STAGE" --owner=0 --group=0 --numeric-owner --sort=name -czf "$OUT" Crimson

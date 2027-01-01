@@ -33,11 +33,12 @@ if (!$studio) { throw 'Specify -StudioRoot with the Visual C++ tools and redistr
 
 try {
   $version = (Invoke-Tool bin\crimson.exe --version).Split(' ')[1]
+  $build = (Invoke-Tool bin\crimson.exe --build).Trim()
   Copy-Item bin\crimson.exe "$app\bin"
 
   # Its icon, and what Explorer and the task manager say about it.
   $rcedit = Get-Exactly https://github.com/electron/rcedit/releases/download/v2.0.0/rcedit-x64.exe 3e7801db1a5edbec91b49a24a094aad776cb4515488ea5a4ca2289c400eade2a
-  Invoke-Tool $rcedit "$app\bin\crimson.exe" --set-icon scripts\crimson.ico --set-file-version $version --set-product-version $version `
+  Invoke-Tool $rcedit "$app\bin\crimson.exe" --set-icon scripts\crimson.ico --set-file-version "$version.$build" --set-product-version "$version.$build" `
     --set-version-string ProductName Crimson --set-version-string FileDescription Crimson --set-version-string CompanyName 'Design X Develop LLC' `
     --set-version-string LegalCopyright 'Copyright (c) 2026 Design X Develop LLC. MIT License.' --set-version-string InternalName Crimson --set-version-string OriginalFilename Crimson.exe
 
@@ -76,6 +77,7 @@ try {
   Copy-Item src\bloodsynth\NOTICE.md "$app\share\Bloodsynth-NOTICE.md"
   Copy-Item src\blood_sound\NOTICE.md "$app\share\Blood-Sound-NOTICE.md"
   Set-Content "$app\share\VERSION" $version
+  Set-Content "$app\share\BUILD" $build
   Get-ChildItem $app -Recurse -Directory -Filter __pycache__ | Remove-Item -Recurse
   # Python for the bridges. Windows has none of its own.
   Expand-Archive (Get-Exactly https://www.python.org/ftp/python/3.14.11/python-3.14.11-embed-amd64.zip 52b9775fe08eb7344068fb2ea161482cd78fdccbbe921603271cd60aaaec5964) "$app\share\python"

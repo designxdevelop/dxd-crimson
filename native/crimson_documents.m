@@ -237,6 +237,7 @@ static CrimsonDocuments *documents(void) {
     id command = item.representedObject;
     if ([command isKindOfClass:NSURL.class] || [command isEqual:@"new"] || [command isEqual:@"open"] || [command isEqual:@"demo"]) return YES;
     if ([command isEqual:@"clear"]) return self.recents.count > 0;
+    if ([command isEqual:@"reveal"] && [self.current.path containsString:@"crimson-demo-sandbox-"]) return NO;
     return self.current != nil;
 }
 
@@ -337,10 +338,11 @@ void CrimsonNoteDocument(NSString *path, NSString *displayName) {
     }
     CrimsonDocuments *bridge = documents();
     NSURL *url = path.length ? existingProject([NSURL fileURLWithPath:path]) : nil;
+    BOOL ephemeral = path.length && [path containsString:@"crimson-demo-sandbox-"];
     NSWindow *window = studioWindow();
-    window.representedURL = url;
+    window.representedURL = ephemeral ? nil : url;
     window.title = url ? (displayName.length ? displayName : projectTitle(url)) : @"Crimson";
-    if (url && ![bridge.current.path isEqual:url.path])
+    if (url && !ephemeral && ![bridge.current.path isEqual:url.path])
         [NSDocumentController.sharedDocumentController noteNewRecentDocumentURL:url];
     bridge.current = url;
 }

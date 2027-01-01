@@ -255,6 +255,8 @@ pub struct Studio {
     pub workspace: str = "",
     pub home: bool = false,
     pub document: str = "",
+    /// True when the open document is a temporary Explore Demo sandbox whose edits are discarded on close/quit.
+    pub ephemeral_demo: bool = false,
     pub recents: Vec<RecentProject> = [],
     /// All timelines of the video, and when the older saves of the open one are from.
     pub timelines: Vec<TimelineRef> = [],
@@ -1822,8 +1824,29 @@ priv fn disk_time(root: str, id: str) -> i64 needs { std.sys.Fs } {
     try { std.sys.Fs.lstat(project_json_path(root, id)?)?.modified.ns } catch { CrimsonError { .. } => 0, std.sys.IoError { .. } => 0 }
 }
 
+/// Deletes the temporary sandbox directory created by Explore Demo so demo edits never persist.
+pub fn cleanup_ephemeral_demo(mut s: Studio) needs { std.sys.Fs } {
+    if !s.ephemeral_demo { return }
+    let doc = s.document.clone()
+    s.ephemeral_demo = false
+    if is_demo_sandbox_path(doc) {
+        let parent = std.path.parent(doc) ?? ""
+        if !parent.is_empty() && is_demo_sandbox_path(parent) {
+            let _ = try std.sys.Fs.remove_tree(parent)
+        } else {
+            let _ = try std.sys.Fs.remove_tree(doc)
+        }
+    }
+}
+
 pub fn save_now(mut s: Studio) needs { std.sys.Fs, std.sys.Clock } {
     if s.home || s.save_at == 0 { return }
+    // Ephemeral demo writes only into its temporary sandbox (for live preview/render/duplicate);
+    // never write back into a non-sandbox folder if marked ephemeral.
+    if s.ephemeral_demo && !is_demo_sandbox_path(s.root) {
+        s.save_at = 0
+        return
+    }
     if s.gesture.is_some() || s.locked() {
         s.save_at = s.now + 400 * MS
         return
@@ -2081,14 +2104,19 @@ pub fn on_studio(mut s: Studio, mut pool: Vec<std.sys.IoChild>, move msg: Studio
             }
             if s.recording { return }
             drop_drag(mut s, false)
-            save_now(mut s)
-            if s.save_at != 0 { return }
+            if s.ephemeral_demo {
+                s.save_at = 0
+            } else {
+                save_now(mut s)
+                if s.save_at != 0 { return }
+            }
             while pool.try_pop() is .Some(c) {
                 let pid = c.pid().to_u64()
                 end_job(move c)
                 if pool.len() < s.jobs.len() { end_blender(s.root, s.jobs[pool.len()], pid) }
             }
             s.jobs = []
+            cleanup_ephemeral_demo(mut s)
             if !s.update.is_empty() { let _ = swap_update(s.app, s.update) }
             cmds.quit()
         },
@@ -3221,6 +3249,7 @@ priv fn studio_window(work_root: str, repo_root: str, document: str, jobs: std.s
     defer { pool.drain_with({ move c => c.abort() }) }
     defer { tell_closed(work_root) }
     let s = home_studio(work_root, repo_root)
+    defer { cleanup_ephemeral_demo(mut s) }
     s.bloodshot_ready = probe_studio().available
     s.device_writer = device_ready(repo_root)
     s.preview_build = preview_bundle(app_bundle() ?? "")
@@ -3239,7 +3268,9 @@ priv fn studio_window(work_root: str, repo_root: str, document: str, jobs: std.s
         r.sh.clear()
         // A Mac has the name of the document there by itself. The first title is what Wayland knows the app by.
         let title = if s.preview_build { "Crimson Preview" }
-            else if s.home || std.os.target() is .MacOs { "Crimson" } else { "${s.p.name} - Crimson" }
+            else if s.home || std.os.target() is .MacOs { "Crimson" }
+            else if s.ephemeral_demo { "${s.p.name} (Demo · Unsaved) - Crimson" }
+            else { "${s.p.name} - Crimson" }
         r.sh.window_with(ui.app.MAIN, title, ui.app.WindowSpec {
             kind: .Standard {
                 initial_size: ui.Size.new(WIN_W, WIN_H),
@@ -3368,6 +3399,7 @@ pub fn run_desktop_headless_render(work_root: str, repo_root: str, out_png: str,
     }
     defer sh.close()
     let s = home_studio(work_root, repo_root)
+    defer { cleanup_ephemeral_demo(mut s) }
     s.bloodshot_ready = probe_studio().available
     s.device_writer = device_ready(repo_root)
     s.preview_build = preview_bundle(app_bundle() ?? "")

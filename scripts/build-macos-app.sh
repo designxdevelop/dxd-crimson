@@ -84,8 +84,9 @@ if [[ "$PREVIEW" -eq 1 ]]; then
   touch "$APP/Contents/Resources/studio-preview"
 fi
 VERSION="$("${ROOT}/bin/crimson" --version | awk '{print $2}')"
+BUILD="$("${ROOT}/bin/crimson" --build)"
 plutil -replace CFBundleShortVersionString -string "${VERSION}" "${APP}/Contents/Info.plist"
-plutil -replace CFBundleVersion -string "${VERSION}" "${APP}/Contents/Info.plist"
+plutil -replace CFBundleVersion -string "${BUILD}" "${APP}/Contents/Info.plist"
 cp "${ROOT}/LICENSE" "${APP}/Contents/Resources/LICENSE.txt"
 cp "${ROOT}/THIRD-PARTY-NOTICES.txt" "${APP}/Contents/Resources/"
 cp "${ROOT}/src/bloodsynth/NOTICE.md" "${APP}/Contents/Resources/Bloodsynth-NOTICE.md"
