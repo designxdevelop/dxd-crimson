@@ -75,8 +75,10 @@ def build(folder):
     cc = os.environ.get("CC") or shutil.which("clang") or "cc"
     more = ["-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-D_CRT_SECURE_NO_WARNINGS", *("-l" + n for n in "advapi32 dwmapi gdi32 ole32 shell32 user32 uuid ws2_32".split())] if WINDOWS \
         else ["-I/usr/include/pipewire-0.3", "-I/usr/include/spa-0.2", "-lwayland-client", "-lxcb", "-lm"]
+    sources = ("tests/test_capture.c", "tests/midi_harness_stub.c", "native/port/desk.c",
+               "native/port/sound.c", "native/port/sys.c", "native/port/json.c")
     subprocess.run([cc, "-std=c2x", "-O2", "-g", "-Wall", "-o", program,
-                    *(str(ROOT / f) for f in ("tests/test_capture.c", "native/port/desk.c", "native/port/sound.c", "native/port/sys.c", "native/port/json.c")), *more], check=True)
+                    *(str(ROOT / f) for f in sources), *more], check=True)
     return program
 
 

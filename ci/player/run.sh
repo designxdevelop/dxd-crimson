@@ -20,6 +20,7 @@ F="-std=c23 -O3 -march=x86-64-v3 -Wno-unused-parameter -I$R $(pkg-config --cflag
 for f in render strip media motion type color json sys; do clang $F -c "$R/$f.c" -o $T/$f.o; done
 clang $F -Dscreen_picture=drawn -c "$R/player.c" -o $T/player.o
 clang $F -Dplay_into=heard -c "$R/sound.c" -o $T/sound.o
+clang $F -c "$root/tests/midi_harness_stub.c" -o $T/midi_harness_stub.o
 clang $F -c "$here/play.c" -o $T/play.o
 clang $T/*.o "${blood_link[@]}" -o play $(pkg-config --libs freetype2 harfbuzz fontconfig) -lm -lpthread -ldl
 export DRAW=4
