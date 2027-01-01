@@ -2,6 +2,13 @@ This is a Blood package (`package.blood` + `.blood` files).
 Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
 Run `blood check` and `blood test` after edits (both auto-sync disk).
 
+## Verification loop
+
+- **Fast inner loop:** `blood check && blood test --skip-tag slow` (or `./scripts/build.sh --fast`). Genuine multi-second tests are tagged `@tag("slow")`; run the full `blood test --slowest 15` before committing.
+- **Model checking, properties & differential tests (`pkg/verify`):** `src/verify_models_tests.blood` (`Model<S, A>` + `explore` + `conform` + `ReachTracker` + `verify.breaks`) and `src/verify_props_tests.blood` (`verify.property` + `verify.compare` + native `(seed: u64, mut t: std.Tape)` fuzz targets).
+- **VM fuzzing & FFI sanitizers:** `blood test -k 'fuzz:' --fuzz 5s` exercises coverage-guided VM fuzzing; `blood test --ubsan`, `blood test --asan`, and `blood test --guard` verify C/Obj-C FFI and native memory safety.
+- **Exploratory desktop QA:** After building `bin/crimson`, run `python3 tests/test_qa_exploratory.py` (see [docs/qa-verification.md](docs/qa-verification.md) for implementation-blind QA and `cua-driver` GUI parity checks).
+
 ## Desktop feature parity
 
 Keep Mac, Windows and Linux at feature parity. A new editor capability needs the same project data, controls, CLI and MCP behavior on every supported desktop. Use a native equivalent when an API is platform-specific. Document any remaining gap and the hardware actually tested.

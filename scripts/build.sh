@@ -4,14 +4,35 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export PATH="${HOME}/.blood/bin:/opt/homebrew/bin:${PATH}"
 
+FAST=0
+for arg in "$@"; do
+  case "$arg" in
+    --fast) FAST=1 ;;
+    -h|--help)
+      echo "usage: ./scripts/build.sh [--fast]"
+      echo "  --fast  skip @tag(\"slow\") Blood unit tests for a faster inner loop"
+      exit 0
+      ;;
+    *)
+      echo "unknown option: $arg" >&2
+      exit 2
+      ;;
+  esac
+done
+
 cd "${ROOT}"
 mkdir -p bin
 
 echo "==> Checking Blood sources..."
 blood check
 
-echo "==> Running Blood unit tests..."
-blood test
+if [[ "$FAST" -eq 1 ]]; then
+  echo "==> Running fast Blood unit tests (--skip-tag slow)..."
+  blood test --skip-tag slow --slowest 15
+else
+  echo "==> Running Blood unit tests..."
+  blood test --slowest 15
+fi
 
 echo "==> Running Blood lint..."
 blood lint src/

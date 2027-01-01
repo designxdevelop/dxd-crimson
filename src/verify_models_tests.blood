@@ -1,0 +1,1184 @@
+namespace dxd_crimson
+
+// Track 2: Exhaustive model checking (Model<S, A> + explore + conform + ReachTracker + verify.breaks)
+// covering concurrent multi-writer project merging (merge.blood), timeline edits & undo/redo
+// (edit.blood), and persistent background job lifecycle transitions (job_ledger.blood).
+
+// ============================================================================
+// 1. Concurrent Multi-Writer Merge Model (src/merge.blood)
+// ============================================================================
+
+@derive(Eq, Hash, Copy)
+priv struct MergeState {
+    done: bool = false,
+    edits: u8 = 0u8,
+    // Concurrent mutations staged before merge (window = mine, agent = theirs)
+    win_s1_head: bool = false,
+    agent_s1_dur: bool = false,
+    win_brief: bool = false,
+    agent_brief: bool = false,
+    win_add_s3: bool = false,
+    agent_add_s3: bool = false,
+    win_del_s2: bool = false,
+    agent_edit_s2: bool = false,
+    win_local: bool = false,
+    agent_mixed: bool = false,
+    win_add_a2: bool = false,
+    agent_add_a2: bool = false,
+    // Post-merge observed summary (zeroed while done == false)
+    out_s1_head_win: bool = false,
+    out_s1_dur_agent: bool = false,
+    out_brief_kind: u8 = 0u8, // 0=base, 1=win, 2=agent
+    out_has_s2: bool = false,
+    out_s2_edited: bool = false,
+    out_has_win_s3: bool = false,
+    out_has_agent_s3: bool = false,
+    out_s3_distinct: bool = false,
+    out_mode: u8 = 0u8,       // 0=Video, 1=Local, 2=Mixed
+    out_mode_valid: bool = true,
+    out_has_win_a2: bool = false,
+    out_has_agent_a2: bool = false,
+    out_a2_distinct: bool = false,
+    out_ids_unique: bool = true,
+}
+
+@derive(Eq, Copy)
+priv enum MergeAct {
+    WinEditS1Head,
+    AgentEditS1Dur,
+    WinEditBrief,
+    AgentEditBrief,
+    WinAddS3,
+    AgentAddS3,
+    WinDelS2,
+    AgentEditS2,
+    WinSetLocal,
+    AgentSetMixed,
+    WinAddA2,
+    AgentAddA2,
+    Merge,
+}
+
+@derive(Copy)
+priv struct MergeModel {
+    max_edits: u8 = 3u8,
+    /// 0 = clean spec, 1 = agent overwrites window on brief conflict,
+    /// 2 = colliding shot-03 dropped, 3 = invalid dual story_mode flags.
+    mutant: u8 = 0u8,
+}
+
+impl verify.Named<MergeAct> for MergeModel {
+    fn action_name(_m: Self, a: MergeAct) -> str {
+        match a {
+            .WinEditS1Head => "win_edit_s1_head",
+            .AgentEditS1Dur => "agent_edit_s1_dur",
+            .WinEditBrief => "win_edit_brief",
+            .AgentEditBrief => "agent_edit_brief",
+            .WinAddS3 => "win_add_s3",
+            .AgentAddS3 => "agent_add_s3",
+            .WinDelS2 => "win_del_s2",
+            .AgentEditS2 => "agent_edit_s2",
+            .WinSetLocal => "win_set_local",
+            .AgentSetMixed => "agent_set_mixed",
+            .WinAddA2 => "win_add_a2",
+            .AgentAddA2 => "agent_add_a2",
+            .Merge => "merge",
+        }
+    }
+}
+
+impl verify.Model<MergeState, MergeAct> for MergeModel {
+    fn init(_m: Self, mut out: Vec<MergeState>) {
+        out.push(MergeState {})
+    }
+
+    fn actions(m: Self, s: MergeState, mut out: Vec<MergeAct>) {
+        if s.done { return }
+        if s.edits < m.max_edits {
+            if !s.win_s1_head { out.push(.WinEditS1Head) }
+            if !s.agent_s1_dur { out.push(.AgentEditS1Dur) }
+            if !s.win_brief { out.push(.WinEditBrief) }
+            if !s.agent_brief { out.push(.AgentEditBrief) }
+            if !s.win_add_s3 { out.push(.WinAddS3) }
+            if !s.agent_add_s3 { out.push(.AgentAddS3) }
+            if !s.win_del_s2 { out.push(.WinDelS2) }
+            if !s.agent_edit_s2 { out.push(.AgentEditS2) }
+            if !s.win_local { out.push(.WinSetLocal) }
+            if !s.agent_mixed { out.push(.AgentSetMixed) }
+            if !s.win_add_a2 { out.push(.WinAddA2) }
+            if !s.agent_add_a2 { out.push(.AgentAddA2) }
+        }
+        out.push(.Merge)
+    }
+
+    fn step(m: Self, s: MergeState, a: MergeAct) -> Option<MergeState> {
+        if s.done { return .None }
+        let n = s
+        match a {
+            .WinEditS1Head => {
+                if s.win_s1_head || s.edits >= m.max_edits { return .None }
+                n.win_s1_head = true; n.edits += 1u8
+            },
+            .AgentEditS1Dur => {
+                if s.agent_s1_dur || s.edits >= m.max_edits { return .None }
+                n.agent_s1_dur = true; n.edits += 1u8
+            },
+            .WinEditBrief => {
+                if s.win_brief || s.edits >= m.max_edits { return .None }
+                n.win_brief = true; n.edits += 1u8
+            },
+            .AgentEditBrief => {
+                if s.agent_brief || s.edits >= m.max_edits { return .None }
+                n.agent_brief = true; n.edits += 1u8
+            },
+            .WinAddS3 => {
+                if s.win_add_s3 || s.edits >= m.max_edits { return .None }
+                n.win_add_s3 = true; n.edits += 1u8
+            },
+            .AgentAddS3 => {
+                if s.agent_add_s3 || s.edits >= m.max_edits { return .None }
+                n.agent_add_s3 = true; n.edits += 1u8
+            },
+            .WinDelS2 => {
+                if s.win_del_s2 || s.edits >= m.max_edits { return .None }
+                n.win_del_s2 = true; n.edits += 1u8
+            },
+            .AgentEditS2 => {
+                if s.agent_edit_s2 || s.edits >= m.max_edits { return .None }
+                n.agent_edit_s2 = true; n.edits += 1u8
+            },
+            .WinSetLocal => {
+                if s.win_local || s.edits >= m.max_edits { return .None }
+                n.win_local = true; n.edits += 1u8
+            },
+            .AgentSetMixed => {
+                if s.agent_mixed || s.edits >= m.max_edits { return .None }
+                n.agent_mixed = true; n.edits += 1u8
+            },
+            .WinAddA2 => {
+                if s.win_add_a2 || s.edits >= m.max_edits { return .None }
+                n.win_add_a2 = true; n.edits += 1u8
+            },
+            .AgentAddA2 => {
+                if s.agent_add_a2 || s.edits >= m.max_edits { return .None }
+                n.agent_add_a2 = true; n.edits += 1u8
+            },
+            .Merge => {
+                n.done = true
+                n.out_s1_head_win = s.win_s1_head
+                n.out_s1_dur_agent = s.agent_s1_dur
+                n.out_brief_kind = if s.win_brief && s.agent_brief {
+                    if m.mutant == 1u8 { 2u8 } else { 1u8 }
+                } else if s.win_brief { 1u8 } else if s.agent_brief { 2u8 } else { 0u8 }
+                // Delete vs edit: if window deleted shot-02 and agent did not touch it, gone;
+                // if agent edited shot-02, the edit survives.
+                n.out_has_s2 = !s.win_del_s2 || s.agent_edit_s2
+                n.out_s2_edited = s.agent_edit_s2
+                n.out_has_win_s3 = s.win_add_s3
+                n.out_has_agent_s3 = if m.mutant == 2u8 && s.win_add_s3 && s.agent_add_s3 { false } else { s.agent_add_s3 }
+                n.out_s3_distinct = !(s.win_add_s3 && s.agent_add_s3) || (n.out_has_win_s3 && n.out_has_agent_s3)
+                n.out_mode = if s.win_local { 1u8 } else if s.agent_mixed { 2u8 } else { 0u8 }
+                n.out_mode_valid = !(m.mutant == 3u8 && s.win_local && s.agent_mixed)
+                n.out_has_win_a2 = s.win_add_a2
+                n.out_has_agent_a2 = s.agent_add_a2
+                n.out_a2_distinct = true
+                n.out_ids_unique = true
+            },
+        }
+        .Some(n)
+    }
+
+    fn check(_m: Self, s: MergeState, mut broken: Vec<verify.FailureId>) {
+        if !s.done { return }
+        if !s.out_ids_unique {
+            broken.push(verify.FailureId.invariant("merge", .Custom("duplicate_ids")))
+        }
+        if !s.out_mode_valid {
+            broken.push(verify.FailureId.invariant("merge", .Custom("invalid_story_mode")))
+        }
+        // Disjoint shot-01 edits must both survive.
+        if s.win_s1_head != s.out_s1_head_win || s.agent_s1_dur != s.out_s1_dur_agent {
+            broken.push(verify.FailureId.invariant("merge", .Custom("lost_disjoint_edit")))
+        }
+        // Direct conflict on brief: window must win.
+        if s.win_brief && s.out_brief_kind != 1u8 {
+            broken.push(verify.FailureId.invariant("merge", .Custom("window_must_win_conflict")))
+        }
+        if !s.win_brief && s.agent_brief && s.out_brief_kind != 2u8 {
+            broken.push(verify.FailureId.invariant("merge", .Custom("lost_agent_brief")))
+        }
+        // Colliding additions must both survive with distinct IDs.
+        if s.win_add_s3 && !s.out_has_win_s3 {
+            broken.push(verify.FailureId.invariant("merge", .Custom("lost_win_shot")))
+        }
+        if s.agent_add_s3 && !s.out_has_agent_s3 {
+            broken.push(verify.FailureId.invariant("merge", .Custom("lost_colliding_shot")))
+        }
+        if s.win_add_a2 && !s.out_has_win_a2 {
+            broken.push(verify.FailureId.invariant("merge", .Custom("lost_win_audio")))
+        }
+        if s.agent_add_a2 && !s.out_has_agent_a2 {
+            broken.push(verify.FailureId.invariant("merge", .Custom("lost_colliding_audio")))
+        }
+        // Concurrent story_mode: window wins when window changed it.
+        if s.win_local && s.out_mode != 1u8 {
+            broken.push(verify.FailureId.invariant("merge", .Custom("story_mode_window_loss")))
+        }
+        if !s.win_local && s.agent_mixed && s.out_mode != 2u8 {
+            broken.push(verify.FailureId.invariant("merge", .Custom("story_mode_agent_loss")))
+        }
+        // Delete vs edit on shot-02.
+        if s.agent_edit_s2 && (!s.out_has_s2 || !s.out_s2_edited) {
+            broken.push(verify.FailureId.invariant("merge", .Custom("lost_edited_shot")))
+        }
+        if s.win_del_s2 && !s.agent_edit_s2 && s.out_has_s2 {
+            broken.push(verify.FailureId.invariant("merge", .Custom("resurrected_deleted_shot")))
+        }
+    }
+}
+
+priv fn merge_base_project() -> Project {
+    Project {
+        id: "merge-verify",
+        name: "Merge Verify",
+        brief: "BaseBrief",
+        shots: [
+            Shot { id: "shot-01", name: "One", kind: "title_card", headline: "BaseHead", duration_ms: 2000 },
+            Shot { id: "shot-02", name: "Two", kind: "gemini_image", prompt: "BasePrompt", duration_ms: 1500 },
+        ],
+        audio_clips: [
+            AudioClip { id: "audio-01", track: "music", name: "Bed", prompt: "BaseAudio" },
+        ],
+    }
+}
+
+priv struct MergeSut {
+    state: MergeState = MergeState {},
+    base: Project = Project { id: "merge-verify", name: "Merge Verify" },
+    mine: Project = Project { id: "merge-verify", name: "Merge Verify" },
+    theirs: Project = Project { id: "merge-verify", name: "Merge Verify" },
+    max_edits: u8 = 3u8,
+}
+
+impl verify.Sut<MergeState, MergeAct> for MergeSut {
+    fn reset(mut sut: Self) {
+        let base = merge_base_project()
+        sut.state = MergeState {}
+        sut.base = base.clone()
+        sut.mine = base.clone()
+        sut.theirs = base
+    }
+
+    fn apply(mut sut: Self, a: MergeAct) fails { verify.Refused } {
+        if sut.state.done { fail verify.Refused {} }
+        match a {
+            .WinEditS1Head => {
+                if sut.state.win_s1_head || sut.state.edits >= sut.max_edits { fail verify.Refused {} }
+                sut.mine.shots[0].headline = "WinHead"
+                sut.state.win_s1_head = true
+                sut.state.edits += 1u8
+            },
+            .AgentEditS1Dur => {
+                if sut.state.agent_s1_dur || sut.state.edits >= sut.max_edits { fail verify.Refused {} }
+                sut.theirs.shots[0].duration_ms = 4500
+                sut.state.agent_s1_dur = true
+                sut.state.edits += 1u8
+            },
+            .WinEditBrief => {
+                if sut.state.win_brief || sut.state.edits >= sut.max_edits { fail verify.Refused {} }
+                sut.mine.brief = "WinBrief"
+                sut.state.win_brief = true
+                sut.state.edits += 1u8
+            },
+            .AgentEditBrief => {
+                if sut.state.agent_brief || sut.state.edits >= sut.max_edits { fail verify.Refused {} }
+                sut.theirs.brief = "AgentBrief"
+                sut.state.agent_brief = true
+                sut.state.edits += 1u8
+            },
+            .WinAddS3 => {
+                if sut.state.win_add_s3 || sut.state.edits >= sut.max_edits { fail verify.Refused {} }
+                sut.mine.shots.push(Shot { id: "shot-03", name: "Win3", kind: "title_card", duration_ms: 1000 })
+                sut.state.win_add_s3 = true
+                sut.state.edits += 1u8
+            },
+            .AgentAddS3 => {
+                if sut.state.agent_add_s3 || sut.state.edits >= sut.max_edits { fail verify.Refused {} }
+                sut.theirs.shots.push(Shot { id: "shot-03", name: "Agent3", kind: "title_card", duration_ms: 1200 })
+                sut.state.agent_add_s3 = true
+                sut.state.edits += 1u8
+            },
+            .WinDelS2 => {
+                if sut.state.win_del_s2 || sut.state.edits >= sut.max_edits { fail verify.Refused {} }
+                let _ = remove_clip(mut sut.mine, "shot-02")
+                sut.state.win_del_s2 = true
+                sut.state.edits += 1u8
+            },
+            .AgentEditS2 => {
+                if sut.state.agent_edit_s2 || sut.state.edits >= sut.max_edits { fail verify.Refused {} }
+                if find_shot_index(sut.theirs, "shot-02") is .Some(ix) {
+                    sut.theirs.shots[ix].prompt = "AgentEdit"
+                }
+                sut.state.agent_edit_s2 = true
+                sut.state.edits += 1u8
+            },
+            .WinSetLocal => {
+                if sut.state.win_local || sut.state.edits >= sut.max_edits { fail verify.Refused {} }
+                set_story_mode(mut sut.mine, .Local)
+                sut.state.win_local = true
+                sut.state.edits += 1u8
+            },
+            .AgentSetMixed => {
+                if sut.state.agent_mixed || sut.state.edits >= sut.max_edits { fail verify.Refused {} }
+                set_story_mode(mut sut.theirs, .Mixed)
+                sut.state.agent_mixed = true
+                sut.state.edits += 1u8
+            },
+            .WinAddA2 => {
+                if sut.state.win_add_a2 || sut.state.edits >= sut.max_edits { fail verify.Refused {} }
+                sut.mine.audio_clips.push(AudioClip { id: "audio-02", track: "voice", name: "WinA2", prompt: "WinVoice" })
+                sut.state.win_add_a2 = true
+                sut.state.edits += 1u8
+            },
+            .AgentAddA2 => {
+                if sut.state.agent_add_a2 || sut.state.edits >= sut.max_edits { fail verify.Refused {} }
+                sut.theirs.audio_clips.push(AudioClip { id: "audio-02", track: "voice", name: "AgentA2", prompt: "AgentVoice" })
+                sut.state.agent_add_a2 = true
+                sut.state.edits += 1u8
+            },
+            .Merge => {
+                let .Ok(res) = (try merged(sut.base, sut.mine, sut.theirs.clone())) else {
+                    fail verify.Refused {}
+                }
+                sut.state.done = true
+                let s1_ix = find_shot_index(res, "shot-01")
+                sut.state.out_s1_head_win = s1_ix is .Some(i) && res.shots[i].headline == "WinHead"
+                sut.state.out_s1_dur_agent = s1_ix is .Some(i) && res.shots[i].duration_ms == 4500
+                sut.state.out_brief_kind = if res.brief == "WinBrief" { 1u8 } else if res.brief == "AgentBrief" { 2u8 } else { 0u8 }
+                let s2_ix = find_shot_index(res, "shot-02")
+                sut.state.out_has_s2 = s2_ix.is_some()
+                sut.state.out_s2_edited = s2_ix is .Some(i) && res.shots[i].prompt == "AgentEdit"
+                let win_s3_id = ""
+                let agent_s3_id = ""
+                let seen_ids = Set.new<str>()
+                let unique = true
+                for sh in res.shots {
+                    if !seen_ids.insert(sh.id.clone()) { unique = false }
+                    if sh.name == "Win3" { win_s3_id = sh.id.clone() }
+                    if sh.name == "Agent3" { agent_s3_id = sh.id.clone() }
+                }
+                let win_a2_id = ""
+                let agent_a2_id = ""
+                for ac in res.audio_clips {
+                    if !seen_ids.insert(ac.id.clone()) { unique = false }
+                    if ac.name == "WinA2" { win_a2_id = ac.id.clone() }
+                    if ac.name == "AgentA2" { agent_a2_id = ac.id.clone() }
+                }
+                sut.state.out_has_win_s3 = !win_s3_id.is_empty()
+                sut.state.out_has_agent_s3 = !agent_s3_id.is_empty()
+                sut.state.out_s3_distinct = win_s3_id.is_empty() || agent_s3_id.is_empty() || win_s3_id != agent_s3_id
+                sut.state.out_has_win_a2 = !win_a2_id.is_empty()
+                sut.state.out_has_agent_a2 = !agent_a2_id.is_empty()
+                sut.state.out_a2_distinct = win_a2_id.is_empty() || agent_a2_id.is_empty() || win_a2_id != agent_a2_id
+                sut.state.out_mode_valid = !(res.prefer_local_3d && res.mixed_3d)
+                sut.state.out_mode = match story_mode(res) {
+                    .Video => 0u8,
+                    .Local => 1u8,
+                    .Mixed => 2u8,
+                }
+                sut.state.out_ids_unique = unique
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> MergeState {
+        sut.state
+    }
+}
+
+test "verify: merge.blood exhaustive concurrent multi-writer model & conformance" {
+    let sp = verify.spec<MergeModel, MergeState, MergeAct>(MergeModel { max_edits: 2u8, mutant: 0u8 })
+    let space = sp.explore(.{ name: "merge_model", deadlock: false })
+    assert space.is_exhausted()
+    assert space.states_len() >= 100u64
+
+    // Conform against the real merged(...) implementation over every reachable edge.
+    let sut = MergeSut { max_edits: 2u8 }
+    sp.conform(space, mut sut, .{ name: "merge_conform" })
+
+    // Prevent vacuous passes with ReachTracker across all explored post-merge states.
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Always, "unique_ids_and_valid_mode")
+    rt.expect(.Sometimes, "disjoint_shot_edits_preserved")
+    rt.expect(.Sometimes, "brief_conflict_window_wins")
+    rt.expect(.Sometimes, "colliding_shot_id_renamed")
+    rt.expect(.Sometimes, "colliding_audio_id_renamed")
+    rt.expect(.Sometimes, "delete_vs_edit_preserved")
+    rt.expect(.Sometimes, "concurrent_story_mode_window_wins")
+
+    for i in 0u64..space.states_len() {
+        let .Some(s) = space.get_cloned(i) else { continue }
+        if !s.done { continue }
+        let _ = rt.always("unique_ids_and_valid_mode", s.out_ids_unique && s.out_mode_valid)
+        let _ = rt.sometimes("disjoint_shot_edits_preserved", s.win_s1_head && s.agent_s1_dur && s.out_s1_head_win && s.out_s1_dur_agent)
+        let _ = rt.sometimes("brief_conflict_window_wins", s.win_brief && s.agent_brief && s.out_brief_kind == 1u8)
+        let _ = rt.sometimes("colliding_shot_id_renamed", s.win_add_s3 && s.agent_add_s3 && s.out_has_win_s3 && s.out_has_agent_s3 && s.out_s3_distinct)
+        let _ = rt.sometimes("colliding_audio_id_renamed", s.win_add_a2 && s.agent_add_a2 && s.out_has_win_a2 && s.out_has_agent_a2 && s.out_a2_distinct)
+        let _ = rt.sometimes("delete_vs_edit_preserved", s.win_del_s2 && s.agent_edit_s2 && s.out_has_s2 && s.out_s2_edited)
+        let _ = rt.sometimes("concurrent_story_mode_window_wins", s.win_local && s.agent_mixed && s.out_mode == 1u8 && s.out_mode_valid)
+    }
+    rt.assert_all()
+
+    // Fail-first mutation gate: prove the invariants catch real merge bugs.
+    let m1 = verify.spec<MergeModel, MergeState, MergeAct>(MergeModel { max_edits: 2u8, mutant: 1u8 })
+        .try_explore(.{ name: "merge_m1" }).verdict
+    let m2 = verify.spec<MergeModel, MergeState, MergeAct>(MergeModel { max_edits: 2u8, mutant: 2u8 })
+        .try_explore(.{ name: "merge_m2" }).verdict
+    let m3 = verify.spec<MergeModel, MergeState, MergeAct>(MergeModel { max_edits: 2u8, mutant: 3u8 })
+        .try_explore(.{ name: "merge_m3" }).verdict
+    verify.assert_all_break([
+        verify.breaks("agent_wins_brief_conflict", m1, .{ op: .Some("merge"), kind: .Some(.Custom("window_must_win_conflict")) }),
+        verify.breaks("drops_colliding_shot", m2, .{ op: .Some("merge"), kind: .Some(.Custom("lost_colliding_shot")) }),
+        verify.breaks("corrupt_dual_story_mode", m3, .{ op: .Some("merge"), kind: .Some(.Custom("invalid_story_mode")) }),
+    ])
+}
+
+// ============================================================================
+// 2. Timeline Edit & Undo/Redo Model (src/edit.blood)
+// ============================================================================
+
+@derive(Eq, Hash, Copy)
+priv struct EditShotKey {
+    id: u8,
+    frames: u16,
+    trim: u16,
+}
+
+@derive(Eq, Hash)
+priv struct EditState {
+    shots: Vec<EditShotKey>,
+    undo: Vec<Vec<EditShotKey>>,
+    redo: Vec<Vec<EditShotKey>>,
+    steps: u8,
+    redo_cleared_ok: bool,
+}
+
+@derive(Eq, Copy)
+priv enum EditAct {
+    TrimEndShort,
+    TrimStartIn,
+    SplitFirst,
+    MoveFirstToLast,
+    DeleteLast,
+    Undo,
+    Redo,
+}
+
+@derive(Copy)
+priv struct EditModel {
+    max_steps: u8 = 4u8,
+    /// 0 = clean, 1 = trim produces 0 frames, 2 = split reuses duplicate ID, 3 = edit keeps stale redo.
+    mutant: u8 = 0u8,
+}
+
+impl verify.Named<EditAct> for EditModel {
+    fn action_name(_m: Self, a: EditAct) -> str {
+        match a {
+            .TrimEndShort => "trim_end_short",
+            .TrimStartIn => "trim_start_in",
+            .SplitFirst => "split_first",
+            .MoveFirstToLast => "move_first_to_last",
+            .DeleteLast => "delete_last",
+            .Undo => "undo",
+            .Redo => "redo",
+        }
+    }
+}
+
+priv fn edit_init_shots() -> Vec<EditShotKey> {
+    [
+        EditShotKey { id: 1u8, frames: 60u16, trim: 30u16 },
+        EditShotKey { id: 2u8, frames: 30u16, trim: 0u16 },
+    ]
+}
+
+priv fn edit_model_push_undo(mut s: EditState, mutant: u8) {
+    let had_redo = !s.redo.is_empty()
+    s.undo.push(s.shots.clone())
+    if mutant == 3u8 {
+        if had_redo { s.redo_cleared_ok = false }
+    } else {
+        s.redo = []
+        s.redo_cleared_ok = true
+    }
+}
+
+impl verify.Model<EditState, EditAct> for EditModel {
+    fn init(_m: Self, mut out: Vec<EditState>) {
+        out.push(EditState {
+            shots: edit_init_shots(),
+            undo: [],
+            redo: [],
+            steps: 0u8,
+            redo_cleared_ok: true,
+        })
+    }
+
+    fn actions(m: Self, s: EditState, mut out: Vec<EditAct>) {
+        if s.steps >= m.max_steps { return }
+        if s.shots.len() > 0 && s.shots[0].frames > 20u16 { out.push(.TrimEndShort) }
+        if s.shots.len() > 0 && s.shots[0].frames >= 12u16 { out.push(.TrimStartIn) }
+        if s.shots.len() > 0 && s.shots.len() < 3 && s.shots[0].frames >= 4u16 { out.push(.SplitFirst) }
+        if s.shots.len() >= 2 { out.push(.MoveFirstToLast) }
+        if s.shots.len() >= 2 { out.push(.DeleteLast) }
+        if !s.undo.is_empty() { out.push(.Undo) }
+        if !s.redo.is_empty() { out.push(.Redo) }
+    }
+
+    fn step(m: Self, s: EditState, a: EditAct) -> Option<EditState> {
+        if s.steps >= m.max_steps { return .None }
+        let n = s.clone()
+        match a {
+            .TrimEndShort => {
+                if n.shots.is_empty() || n.shots[0].frames <= 20u16 { return .None }
+                edit_model_push_undo(mut n, m.mutant)
+                n.shots[0].frames = if m.mutant == 1u8 { 0u16 } else { 20u16 }
+            },
+            .TrimStartIn => {
+                if n.shots.is_empty() || n.shots[0].frames < 12u16 { return .None }
+                edit_model_push_undo(mut n, m.mutant)
+                n.shots[0].trim = n.shots[0].trim + 10u16
+                n.shots[0].frames = n.shots[0].frames - 10u16
+            },
+            .SplitFirst => {
+                if n.shots.is_empty() || n.shots.len() >= 3 || n.shots[0].frames < 4u16 { return .None }
+                edit_model_push_undo(mut n, m.mutant)
+                let f = n.shots[0].frames
+                let cut = f / 2u16
+                let tail_frames = f - cut
+                let tail_trim = n.shots[0].trim + cut
+                let new_id = if m.mutant == 2u8 { n.shots[0].id } else {
+                    let cand = (n.shots.len() + 1).to_u8()
+                    while n.shots.any(|sh| sh.id == cand) { cand += 1u8 }
+                    cand
+                }
+                n.shots[0].frames = cut
+                let tail = EditShotKey { id: new_id, frames: tail_frames, trim: tail_trim }
+                let _ = try n.shots.insert(1, tail)
+            },
+            .MoveFirstToLast => {
+                if n.shots.len() < 2 { return .None }
+                edit_model_push_undo(mut n, m.mutant)
+                let last = n.shots.len() - 1
+                if n.shots.try_remove(0) is .Some(first) {
+                    let _ = try n.shots.insert(last, first)
+                }
+            },
+            .DeleteLast => {
+                if n.shots.len() < 2 { return .None }
+                edit_model_push_undo(mut n, m.mutant)
+                let _ = n.shots.try_pop()
+            },
+            .Undo => {
+                if n.undo.is_empty() { return .None }
+                let .Some(prev) = n.undo.try_pop() else { return .None }
+                n.redo.push(n.shots.clone())
+                n.shots = prev
+            },
+            .Redo => {
+                if n.redo.is_empty() { return .None }
+                let .Some(next_shots) = n.redo.try_pop() else { return .None }
+                n.undo.push(n.shots.clone())
+                n.shots = next_shots
+            },
+        }
+        n.steps += 1u8
+        .Some(n)
+    }
+
+    fn check(_m: Self, s: EditState, mut broken: Vec<verify.FailureId>) {
+        if s.shots.is_empty() {
+            broken.push(verify.FailureId.invariant("edit", .Custom("empty_timeline")))
+        }
+        if !s.redo_cleared_ok {
+            broken.push(verify.FailureId.invariant("edit", .Custom("stale_redo_after_edit")))
+        }
+        let ids = Set.new<u8>()
+        for sh in s.shots {
+            if sh.frames.to_u64() < MIN_CLIP_FRAMES {
+                broken.push(verify.FailureId.invariant("edit", .Custom("non_positive_duration")))
+            }
+            if !ids.insert(sh.id) {
+                broken.push(verify.FailureId.invariant("edit", .Custom("duplicate_shot_id")))
+            }
+        }
+    }
+}
+
+priv fn parse_shot_num(id: str) -> u8 {
+    if id.starts_with("shot-") {
+        let rest = id[5..id.len()].clone()
+        let n = try { std.num.parse_u64(rest)? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+        return n.to_u8()
+    }
+    0u8
+}
+
+priv fn project_to_shot_keys(p: Project) -> Vec<EditShotKey> {
+    let tl = compute_timeline(p)
+    let out: Vec<EditShotKey> = []
+    for i in 0..p.shots.len() {
+        out.push(EditShotKey {
+            id: parse_shot_num(p.shots[i].id),
+            frames: tl.shots[i].frames.to_u16(),
+            trim: trim_ms_to_frame(p.shots[i].trim_in_ms, tl.fps).to_u16(),
+        })
+    }
+    out
+}
+
+priv fn edit_sut_base_project() -> Project {
+    Project {
+        id: "edit-verify",
+        name: "Edit Verify",
+        format: Format { width: 1920, height: 1080, fps: 30, aspect: "16:9" },
+        shots: [
+            Shot { id: "shot-01", name: "A", kind: "media", video_path: "/a.mp4", duration_ms: 2000, source_ms: 4000, trim_in_ms: 1000 },
+            Shot { id: "shot-02", name: "B", kind: "title_card", duration_ms: 1000 },
+        ],
+    }
+}
+
+priv struct EditSut {
+    p: Project = Project { id: "edit-verify", name: "Edit Verify" },
+    h: History = History {},
+    sel: str = "shot-01",
+    also: Vec<str> = [],
+    steps: u8 = 0u8,
+    max_steps: u8 = 4u8,
+    contiguous_ok: bool = true,
+}
+
+priv fn check_timeline_contiguous(p: Project) -> bool {
+    let tl = compute_timeline(p)
+    if tl.shots.len() != p.shots.len() { return false }
+    let cursor = 0u64
+    for st in tl.shots {
+        if st.start_frame != cursor { return false }
+        if st.frames < MIN_CLIP_FRAMES { return false }
+        if st.end_frame != st.start_frame + st.frames { return false }
+        cursor = st.end_frame
+    }
+    tl.total_frames == cursor
+}
+
+impl verify.Sut<EditState, EditAct> for EditSut {
+    fn reset(mut sut: Self) {
+        sut.p = edit_sut_base_project()
+        sut.h = History {}
+        sut.sel = "shot-01"
+        sut.also = []
+        sut.steps = 0u8
+        sut.contiguous_ok = check_timeline_contiguous(sut.p)
+    }
+
+    fn apply(mut sut: Self, a: EditAct) fails { verify.Refused } {
+        if sut.steps >= sut.max_steps { fail verify.Refused {} }
+        let tl = compute_timeline(sut.p)
+        match a {
+            .TrimEndShort => {
+                if sut.p.shots.is_empty() || tl.shots[0].frames <= 20u64 { fail verify.Refused {} }
+                sut.h.mark(sut.p, sut.sel, "")
+                set_shot_frames(mut sut.p, 0, 20, tl.fps)
+            },
+            .TrimStartIn => {
+                if sut.p.shots.is_empty() || tl.shots[0].frames < 12u64 { fail verify.Refused {} }
+                sut.h.mark(sut.p, sut.sel, "")
+                trim_shot_start(mut sut.p, tl, 0, 10)
+            },
+            .SplitFirst => {
+                if sut.p.shots.is_empty() || sut.p.shots.len() >= 3 || tl.shots[0].frames < 4u64 { fail verify.Refused {} }
+                sut.h.mark(sut.p, sut.sel, "")
+                let cut_at = tl.shots[0].start_frame + tl.shots[0].frames / 2
+                let id = sut.p.shots[0].id.clone()
+                let .Some(_) = split_clip(mut sut.p, tl, id, cut_at) else { fail verify.Refused {} }
+            },
+            .MoveFirstToLast => {
+                if sut.p.shots.len() < 2 { fail verify.Refused {} }
+                sut.h.mark(sut.p, sut.sel, "")
+                let last = sut.p.shots.len() - 1
+                move_shot(mut sut.p, 0, last)
+            },
+            .DeleteLast => {
+                if sut.p.shots.len() < 2 { fail verify.Refused {} }
+                sut.h.mark(sut.p, sut.sel, "")
+                let last_id = sut.p.shots[sut.p.shots.len() - 1].id.clone()
+                if !remove_clip(mut sut.p, last_id) { fail verify.Refused {} }
+            },
+            .Undo => {
+                if !sut.h.step(mut sut.p, mut sut.sel, mut sut.also, true) { fail verify.Refused {} }
+            },
+            .Redo => {
+                if !sut.h.step(mut sut.p, mut sut.sel, mut sut.also, false) { fail verify.Refused {} }
+            },
+        }
+        if !check_timeline_contiguous(sut.p) {
+            sut.contiguous_ok = false
+            fail verify.Refused {}
+        }
+        sut.steps += 1u8
+    }
+
+    fn observe(sut: Self) -> EditState {
+        let undo_snaps: Vec<Vec<EditShotKey>> = []
+        for snap in sut.h.undo { undo_snaps.push(project_to_shot_keys(snap.p)) }
+        let redo_snaps: Vec<Vec<EditShotKey>> = []
+        for snap in sut.h.redo { redo_snaps.push(project_to_shot_keys(snap.p)) }
+        EditState {
+            shots: project_to_shot_keys(sut.p),
+            undo: undo_snaps,
+            redo: redo_snaps,
+            steps: sut.steps,
+            redo_cleared_ok: sut.contiguous_ok,
+        }
+    }
+}
+
+test "verify: edit.blood exhaustive timeline edit & undo/redo model & conformance" {
+    let sp = verify.spec<EditModel, EditState, EditAct>(EditModel { max_steps: 4u8, mutant: 0u8 })
+    let space = sp.explore(.{ name: "edit_model", deadlock: false })
+    assert space.is_exhausted()
+    assert space.states_len() >= 100u64
+
+    // Drive the real edit.blood + History + compute_timeline across every reachable edge.
+    let sut = EditSut { max_steps: 4u8 }
+    sp.conform(space, mut sut, .{ name: "edit_conform" })
+
+    // Verify non-vacuous coverage of trim, split, reorder, delete, undo, and redo round-trips.
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Always, "all_shots_positive_and_unique")
+    rt.expect(.Sometimes, "split_created_three_shots")
+    rt.expect(.Sometimes, "delete_reduced_to_one_shot")
+    rt.expect(.Sometimes, "reordered_shot_02_first")
+    rt.expect(.Sometimes, "undo_populated_redo_stack")
+    rt.expect(.Sometimes, "undo_redo_round_trip_restored_init")
+
+    let init_shots = edit_init_shots()
+    for i in 0u64..space.states_len() {
+        let .Some(s) = space.get_cloned(i) else { continue }
+        let ok = !s.shots.is_empty() && s.shots.all(|sh| sh.frames.to_u64() >= MIN_CLIP_FRAMES)
+        let _ = rt.always("all_shots_positive_and_unique", ok)
+        let _ = rt.sometimes("split_created_three_shots", s.shots.len() == 3)
+        let _ = rt.sometimes("delete_reduced_to_one_shot", s.shots.len() == 1)
+        let _ = rt.sometimes("reordered_shot_02_first", s.shots.len() >= 2 && s.shots[0].id == 2u8)
+        let _ = rt.sometimes("undo_populated_redo_stack", !s.redo.is_empty())
+        let _ = rt.sometimes("undo_redo_round_trip_restored_init", s.steps >= 2u8 && s.shots == init_shots && !s.redo.is_empty())
+    }
+    rt.assert_all()
+
+    // Fail-first mutation checks.
+    let m1 = verify.spec<EditModel, EditState, EditAct>(EditModel { max_steps: 3u8, mutant: 1u8 })
+        .try_explore(.{ name: "edit_m1" }).verdict
+    let m2 = verify.spec<EditModel, EditState, EditAct>(EditModel { max_steps: 3u8, mutant: 2u8 })
+        .try_explore(.{ name: "edit_m2" }).verdict
+    let m3 = verify.spec<EditModel, EditState, EditAct>(EditModel { max_steps: 3u8, mutant: 3u8 })
+        .try_explore(.{ name: "edit_m3" }).verdict
+    verify.assert_all_break([
+        verify.breaks("zero_frame_trim", m1, .{ op: .Some("edit"), kind: .Some(.Custom("non_positive_duration")) }),
+        verify.breaks("duplicate_split_id", m2, .{ op: .Some("edit"), kind: .Some(.Custom("duplicate_shot_id")) }),
+        verify.breaks("stale_redo_not_cleared", m3, .{ op: .Some("edit"), kind: .Some(.Custom("stale_redo_after_edit")) }),
+    ])
+}
+
+// ============================================================================
+// 3. Job Ledger Lifecycle Model & MemFs Conformance (src/job_ledger.blood)
+// ============================================================================
+
+@derive(Eq, Hash, Copy)
+priv enum JobPhase {
+    Queued,
+    Running,
+    PausedFromQueued,
+    PausedFromRunning,
+    Cancelling,
+    Cancelled,
+    Failed,
+    Unresolved,
+    Done,
+}
+
+priv fn job_phase_str(p: JobPhase) -> str {
+    match p {
+        .Queued => "queued",
+        .Running => "running",
+        .PausedFromQueued => "paused",
+        .PausedFromRunning => "paused",
+        .Cancelling => "cancelling",
+        .Cancelled => "cancelled",
+        .Failed => "failed",
+        .Unresolved => "unresolved",
+        .Done => "done",
+    }
+}
+
+@derive(Eq, Hash, Copy)
+priv struct JobState {
+    phase: JobPhase,
+    paid: bool,
+    reserved_held: bool,
+    completed_count: u8,
+    steps_done: u8,
+    reloaded: bool,
+    silent_paid_retry: bool,
+}
+
+@derive(Eq, Copy)
+priv enum JobAct {
+    Step,
+    Pause,
+    Resume,
+    CancelGraceful,
+    CancelImmediate,
+    Fail,
+    Finish,
+    RetryUnconfirmed,
+    RetryPaidConfirmed,
+    ReconcileDone,
+    ReconcileUnbilled,
+    Reload,
+}
+
+priv const ALL_JOB_ACTS: [JobAct; 12] = [
+    .Step, .Pause, .Resume, .CancelGraceful, .CancelImmediate,
+    .Fail, .Finish, .RetryUnconfirmed, .RetryPaidConfirmed,
+    .ReconcileDone, .ReconcileUnbilled, .Reload,
+]
+
+@derive(Copy)
+priv struct JobModel {
+    /// 0 = clean, 1 = allows double completion (Done -> Done),
+    /// 2 = paid failure drops reservation, 3 = unconfirmed retry re-queues paid unresolved job.
+    mutant: u8 = 0u8,
+}
+
+impl verify.Named<JobAct> for JobModel {
+    fn action_name(_m: Self, a: JobAct) -> str {
+        match a {
+            .Step => "step",
+            .Pause => "pause",
+            .Resume => "resume",
+            .CancelGraceful => "cancel_graceful",
+            .CancelImmediate => "cancel_immediate",
+            .Fail => "fail",
+            .Finish => "finish",
+            .RetryUnconfirmed => "retry_unconfirmed",
+            .RetryPaidConfirmed => "retry_paid_confirmed",
+            .ReconcileDone => "reconcile_done",
+            .ReconcileUnbilled => "reconcile_unbilled",
+            .Reload => "reload",
+        }
+    }
+}
+
+impl verify.Model<JobState, JobAct> for JobModel {
+    fn init(_m: Self, mut out: Vec<JobState>) {
+        // Explore both free jobs and paid jobs exhaustively from the initial queued state.
+        out.push(JobState {
+            phase: .Queued,
+            paid: false,
+            reserved_held: false,
+            completed_count: 0u8,
+            steps_done: 0u8,
+            reloaded: false,
+            silent_paid_retry: false,
+        })
+        out.push(JobState {
+            phase: .Queued,
+            paid: true,
+            reserved_held: true,
+            completed_count: 0u8,
+            steps_done: 0u8,
+            reloaded: false,
+            silent_paid_retry: false,
+        })
+    }
+
+    fn actions(m: Self, s: JobState, mut out: Vec<JobAct>) {
+        for a in ALL_JOB_ACTS {
+            if verify.Model.step(m, s, a).is_some() { out.push(a) }
+        }
+    }
+
+    fn step(m: Self, s: JobState, a: JobAct) -> Option<JobState> {
+        let n = s
+        match a {
+            .Step => {
+                if !(s.phase is .Queued || s.phase is .Running) { return .None }
+                if s.steps_done >= 2u8 { return .None }
+                n.phase = .Running
+                n.steps_done += 1u8
+            },
+            .Pause => {
+                match s.phase {
+                    .Queued => { n.phase = .PausedFromQueued },
+                    .Running => { n.phase = .PausedFromRunning },
+                    _ => return .None,
+                }
+            },
+            .Resume => {
+                match s.phase {
+                    .PausedFromQueued | .PausedFromRunning => { n.phase = .Running },
+                    _ => return .None,
+                }
+            },
+            .CancelGraceful => {
+                match s.phase {
+                    .Running => { n.phase = .Cancelling },
+                    .Cancelling => { n.phase = .Cancelled },
+                    .Queued | .PausedFromQueued | .PausedFromRunning | .Unresolved => { n.phase = .Cancelled },
+                    .Done | .Failed | .Cancelled => return .None,
+                }
+            },
+            .CancelImmediate => {
+                match s.phase {
+                    .Done | .Failed | .Cancelled => return .None,
+                    _ => { n.phase = .Cancelled },
+                }
+            },
+            .Fail => {
+                match s.phase {
+                    .Done | .Cancelled => return .None,
+                    _ => {
+                        if s.paid {
+                            n.phase = .Unresolved
+                            n.reserved_held = if m.mutant == 2u8 { false } else { true }
+                        } else {
+                            n.phase = .Failed
+                        }
+                    },
+                }
+            },
+            .Finish => {
+                if m.mutant == 1u8 && s.phase is .Done {
+                    n.completed_count += 1u8
+                    return .Some(n)
+                }
+                match s.phase {
+                    .Queued | .Running | .PausedFromQueued | .PausedFromRunning => {
+                        n.phase = .Done
+                        n.completed_count += 1u8
+                    },
+                    _ => return .None,
+                }
+            },
+            .RetryUnconfirmed => {
+                match s.phase {
+                    .Failed | .Cancelled | .Unresolved => {
+                        if s.paid {
+                            if m.mutant == 3u8 {
+                                n.phase = .Queued
+                                n.silent_paid_retry = true
+                            } else {
+                                // Paid retry without confirmation holds job as unresolved.
+                                n.phase = .Unresolved
+                                n.reserved_held = true
+                            }
+                        } else {
+                            n.phase = .Queued
+                        }
+                    },
+                    _ => return .None,
+                }
+            },
+            .RetryPaidConfirmed => {
+                if !s.paid { return .None }
+                match s.phase {
+                    .Failed | .Cancelled | .Unresolved => {
+                        n.phase = .Queued
+                    },
+                    _ => return .None,
+                }
+            },
+            .ReconcileDone => {
+                if s.phase is .Done { return .None }
+                n.phase = .Done
+                n.reserved_held = false
+                n.completed_count += 1u8
+            },
+            .ReconcileUnbilled => {
+                if s.phase is .Done { return .None }
+                if s.phase is .Cancelled || s.phase is .Cancelling {
+                    n.phase = .Cancelled
+                } else {
+                    n.phase = .Failed
+                }
+                n.reserved_held = false
+            },
+            .Reload => {
+                if s.reloaded { return .None }
+                n.reloaded = true
+            },
+        }
+        .Some(n)
+    }
+
+    fn check(_m: Self, s: JobState, mut broken: Vec<verify.FailureId>) {
+        if s.completed_count > 1u8 {
+            broken.push(verify.FailureId.invariant("job", .Custom("double_completion")))
+        }
+        if s.paid && s.phase is .Unresolved && !s.reserved_held {
+            broken.push(verify.FailureId.invariant("job", .Custom("paid_unresolved_lost_reservation")))
+        }
+        if s.silent_paid_retry {
+            broken.push(verify.FailureId.invariant("job", .Custom("silent_paid_retry")))
+        }
+        if s.phase is .Done && s.completed_count == 0u8 {
+            broken.push(verify.FailureId.invariant("job", .Custom("done_without_completion")))
+        }
+    }
+}
+
+priv fn apply_job_act_real(root: str, pid: str, id: str, a: JobAct) -> Result<LedgerJob, CrimsonError> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let empty_obj = std.json.Value.parse("{}") ?? .Null
+    match a {
+        .Step => try { job_step(root, pid, id, std.json.Value.parse(r#"{"steps_total":2}"#) ?? empty_obj)? },
+        .Pause => try { pause_job(root, pid, id, empty_obj)? },
+        .Resume => try { resume_job(root, pid, id, empty_obj)? },
+        .CancelGraceful => try { cancel_job(root, pid, id, empty_obj)? },
+        .CancelImmediate => try { cancel_job(root, pid, id, std.json.Value.parse(r#"{"immediate":true}"#) ?? empty_obj)? },
+        .Fail => try { fail_job(root, pid, id, std.json.Value.parse(r#"{"error":"boom"}"#) ?? empty_obj)? },
+        .Finish => try { finish_job(root, pid, id, std.json.Value.parse(r#"{"complete_steps":false}"#) ?? empty_obj)? },
+        .RetryUnconfirmed => try { retry_job(root, pid, id, empty_obj)? },
+        .RetryPaidConfirmed => try { retry_job(root, pid, id, std.json.Value.parse(r#"{"confirm_paid":true}"#) ?? empty_obj)? },
+        .ReconcileDone => try { reconcile_job(root, pid, id, std.json.Value.parse(r#"{"outcome":"succeeded"}"#) ?? empty_obj)? },
+        .ReconcileUnbilled => try { reconcile_job(root, pid, id, std.json.Value.parse(r#"{"outcome":"confirmed_unbilled"}"#) ?? empty_obj)? },
+        .Reload => try {
+            let .Some(found) = get_job(root, pid, id)? else { fail crimson_err("job_not_found", "missing") }
+            found
+        },
+    }
+}
+
+test "verify: job_ledger.blood exhaustive lifecycle model & MemFs conformance" {
+    let model = JobModel { mutant: 0u8 }
+    let sp = verify.spec<JobModel, JobState, JobAct>(model)
+    let space = sp.explore(.{ name: "job_ledger_model", deadlock: false })
+    assert space.is_exhausted()
+    assert space.states_len() >= 30u64
+
+    // Prevent vacuous passes with ReachTracker across explored states.
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Always, "single_completion_and_paid_hold")
+    rt.expect(.Sometimes, "reached_running")
+    rt.expect(.Sometimes, "reached_paused")
+    rt.expect(.Sometimes, "reached_cancelling")
+    rt.expect(.Sometimes, "reached_cancelled")
+    rt.expect(.Sometimes, "reached_failed")
+    rt.expect(.Sometimes, "reached_unresolved_paid")
+    rt.expect(.Sometimes, "reached_done")
+    rt.expect(.Sometimes, "reached_reload_recovery")
+
+    for i in 0u64..space.states_len() {
+        let .Some(s) = space.get_cloned(i) else { continue }
+        let ok = s.completed_count <= 1u8 && !(s.paid && s.phase is .Unresolved && !s.reserved_held) && !s.silent_paid_retry
+        let _ = rt.always("single_completion_and_paid_hold", ok)
+        let _ = rt.sometimes("reached_running", s.phase is .Running)
+        let _ = rt.sometimes("reached_paused", s.phase is .PausedFromQueued || s.phase is .PausedFromRunning)
+        let _ = rt.sometimes("reached_cancelling", s.phase is .Cancelling)
+        let _ = rt.sometimes("reached_cancelled", s.phase is .Cancelled)
+        let _ = rt.sometimes("reached_failed", s.phase is .Failed)
+        let _ = rt.sometimes("reached_unresolved_paid", s.paid && s.phase is .Unresolved && s.reserved_held)
+        let _ = rt.sometimes("reached_done", s.phase is .Done)
+        let _ = rt.sometimes("reached_reload_recovery", s.reloaded)
+    }
+    rt.assert_all()
+
+    // Exhaustive conformance replay against real job_ledger.blood functions under MemFs!
+    // For every explored state, replay its shortest trace from scratch on MemFs and verify:
+    //   1. Persisted state matches the model state exactly.
+    //   2. Every legal transition succeeds and matches the model next state.
+    //   3. Illegal transitions (e.g. Finish/Fail/Cancel/Pause on Done) are refused without mutating state.
+    provide { std.sys.Env.Test, std.sys.Process.Test, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let edges_checked = 0u64
+        let refusals_checked = 0u64
+        for idx in 0u64..space.states_len() {
+            let .Some(target) = space.get_cloned(idx) else { continue }
+            let trace = space.trace(std.arena.Ordinal.of(idx))
+            // Test every outgoing legal and key illegal action from this state on a fresh MemFs project.
+            for act in ALL_JOB_ACTS {
+                // Skip actions that are only model-capped (step cap / reload cap / paid-only guard)
+                // when checking strict refusal, so we test true state-machine refusals cleanly.
+                let model_next = verify.Model.step(model, target, act)
+                if model_next.is_none() {
+                    let is_true_refusal = match act {
+                        .Pause => !(target.phase is .Queued || target.phase is .Running),
+                        .Resume => !(target.phase is .PausedFromQueued || target.phase is .PausedFromRunning),
+                        .CancelGraceful | .CancelImmediate => target.phase is .Done || target.phase is .Failed || target.phase is .Cancelled,
+                        .Fail => target.phase is .Done || target.phase is .Cancelled,
+                        .Finish => !(target.phase is .Queued || target.phase is .Running || target.phase is .PausedFromQueued || target.phase is .PausedFromRunning),
+                        .RetryUnconfirmed => !(target.phase is .Failed || target.phase is .Cancelled || target.phase is .Unresolved),
+                        .Step => !(target.phase is .Queued || target.phase is .Running),
+                        .ReconcileUnbilled => target.phase is .Done,
+                        _ => false,
+                    }
+                    if !is_true_refusal { continue }
+                }
+                let root = "/mem-job-${idx}-${edges_checked}-${refusals_checked}"
+                let pid = "proj"
+                let create_json = if target.paid {
+                    r#"{"kind":"veo","target":"shot-01","cost_cents":500,"reserved_cents":500,"steps_total":2}"#
+                } else {
+                    r#"{"kind":"local","target":"shot-01","steps_total":2}"#
+                }
+                let created = create_job(root, pid, std.json.Value.parse(create_json)?)?
+                let jid = created.id.clone()
+                for step_act in trace {
+                    let _ = apply_job_act_real(root, pid, jid, step_act)?
+                }
+                let .Some(before) = get_job(root, pid, jid)? else { assert false; continue }
+                assert before.state == job_phase_str(target.phase)
+                assert before.steps_done.to_u8() == target.steps_done
+
+                let res = apply_job_act_real(root, pid, jid, act)
+                match model_next {
+                    .Some(want) => {
+                        let .Ok(got) = res else {
+                            std.test.fail_msg("legal job_ledger transition failed at state ${idx}")
+                            continue
+                        }
+                        assert got.state == job_phase_str(want.phase)
+                        assert got.steps_done.to_u8() == want.steps_done
+                        if want.paid && want.phase is .Unresolved {
+                            assert got.reserved_cents > 0 || got.cost_cents > 0
+                        }
+                        // Confirm disk persistence round-trip after every transition.
+                        let .Some(persisted) = get_job(root, pid, jid)? else { assert false; continue }
+                        assert persisted.state == got.state && persisted.steps_done == got.steps_done
+                        edges_checked += 1u64
+                    },
+                    .None => {
+                        assert res.is_err()
+                        let .Some(after) = get_job(root, pid, jid)? else { assert false; continue }
+                        assert after.state == before.state && after.steps_done == before.steps_done
+                        refusals_checked += 1u64
+                    },
+                }
+            }
+        }
+        assert edges_checked >= 100u64
+        assert refusals_checked >= 100u64
+    }
+
+    // Fail-first mutation checks.
+    let m1 = verify.spec<JobModel, JobState, JobAct>(JobModel { mutant: 1u8 })
+        .try_explore(.{ name: "job_m1" }).verdict
+    let m2 = verify.spec<JobModel, JobState, JobAct>(JobModel { mutant: 2u8 })
+        .try_explore(.{ name: "job_m2" }).verdict
+    let m3 = verify.spec<JobModel, JobState, JobAct>(JobModel { mutant: 3u8 })
+        .try_explore(.{ name: "job_m3" }).verdict
+    verify.assert_all_break([
+        verify.breaks("double_completion", m1, .{ op: .Some("job"), kind: .Some(.Custom("double_completion")) }),
+        verify.breaks("paid_unresolved_drops_reservation", m2, .{ op: .Some("job"), kind: .Some(.Custom("paid_unresolved_lost_reservation")) }),
+        verify.breaks("silent_paid_retry", m3, .{ op: .Some("job"), kind: .Some(.Custom("silent_paid_retry")) }),
+    ])
+}

@@ -1,0 +1,906 @@
+namespace dxd_crimson
+
+// Track 3: Property testing (verify.property + native `blood test --fuzz` taped tests)
+// and differential testing (verify.compare) covering store/migrate, timing/speed_ramp/beat_cuts,
+// compositor_blood, and pure-Blood WAV/audio helpers.
+
+// ============================================================================
+// Shared Tape Generators
+// ============================================================================
+
+priv fn draw_fps(mut t: std.Tape) -> u64 {
+    let choices: [u64; 6] = [24u64, 25u64, 30u64, 50u64, 60u64, 120u64]
+    choices[t.pick(6u64)]
+}
+
+priv fn draw_unit_f64(mut t: std.Tape) -> f64 {
+    t.uint_span(0u64, 10000u64).to_f64() / 10000.0
+}
+
+priv fn draw_f64_range(mut t: std.Tape, lo: f64, hi: f64) -> f64 {
+    lo + (hi - lo) * draw_unit_f64(mut t)
+}
+
+priv fn gen_valid_project(mut t: std.Tape) -> Project {
+    let fps = draw_fps(mut t)
+    let dims: [(u64, u64, str); 3] = [
+        (1920u64, 1080u64, "16:9"),
+        (1080u64, 1920u64, "9:16"),
+        (1080u64, 1080u64, "1:1"),
+    ]
+    let (width, height, aspect) = dims[t.pick(3u64)]
+    let n_shots = t.uint_span(1u64, 5u64)
+    let kinds: [str; 4] = ["title_card", "media", "gemini_image", "gemini_veo"]
+    let shots: Vec<Shot> = []
+    for i in 0..n_shots {
+        let kind = kinds[t.pick(4u64)]
+        let dur_ms = t.uint_span(200u64, 6000u64)
+        let trim_ms = t.uint_span(0u64, 1000u64)
+        let src_ms = if kind == "media" || kind == "gemini_veo" { trim_ms + dur_ms + t.uint_span(0u64, 2000u64) } else { 0u64 }
+        let s = Shot {
+            id: "shot-${pad2(i + 1u64)}",
+            name: "Shot ${i + 1u64}",
+            kind: kind.clone(),
+            duration_ms: dur_ms,
+            trim_in_ms: trim_ms,
+            source_ms: src_ms,
+            headline: if kind == "title_card" { "Title ${t.pick(100u64)}" } else { "" },
+            prompt: if kind != "title_card" { "Prompt ${t.pick(100u64)}" } else { "" },
+            video_path: if kind == "media" { "assets/clip-${i + 1u64}.mp4" } else { "" },
+            volume: t.uint_span(0u64, 200u64),
+        }
+        shots.push(move s)
+    }
+    let n_audio = t.uint_span(0u64, 3u64)
+    let tracks: [str; 3] = ["music", "voice", "effect"]
+    let audio_clips: Vec<AudioClip> = []
+    for i in 0..n_audio {
+        let trk = tracks[t.pick(3u64)]
+        audio_clips.push(AudioClip {
+            id: "audio-${pad2(i + 1u64)}",
+            track: trk.clone(),
+            name: "Audio ${i + 1u64}",
+            prompt: "Sound ${t.pick(100u64)}",
+            start_ms: t.uint_span(0u64, 3000u64),
+            duration_ms: t.uint_span(200u64, 5000u64),
+            volume: t.uint_span(0u64, 200u64),
+        })
+    }
+    let mode_ix = t.pick(3u64)
+    let p = Project {
+        id: "proj-${t.uint_span(1u64, 999u64)}",
+        name: "Project ${t.uint_span(1u64, 999u64)}",
+        brief: "Brief ${t.uint_span(0u64, 500u64)}",
+        format: Format { width, height, fps, aspect: aspect.clone() },
+        shots,
+        audio_clips,
+    }
+    if mode_ix == 1u64 { set_story_mode(mut p, .Local) }
+    else if mode_ix == 2u64 { set_story_mode(mut p, .Mixed) }
+    p
+}
+
+// ============================================================================
+// 1. store.blood & migrate.blood Properties + Fuzz Target
+// ============================================================================
+
+priv fn check_store_roundtrip(mut t: std.Tape) -> bool {
+    let p = gen_valid_project(mut t)
+    if (try validate_project(p, p.id)).is_err() { return false }
+    let encoded = std.json.encode(p)
+    let .Ok(decoded) = (try std.json.decode<Project>(encoded)) else { return false }
+    if decoded != p { return false }
+    if (try validate_project(decoded, p.id)).is_err() { return false }
+
+    // Slugify must always emit a safe segment for arbitrary ASCII input.
+    let raw = t.ascii(48u64)
+    let slug = slugify(raw)
+    if !is_safe_segment(slug) { return false }
+    // Any path traversal / control-char segment must be rejected.
+    if is_safe_segment("../${slug}") || is_safe_segment("${slug}/x") || is_safe_segment("${slug}\\x") { return false }
+    true
+}
+
+test "verify: store.blood Project JSON round-trip & segment safety property" {
+    verify.property(.{ name: "store_roundtrip", seed: 101u64, trials: 120u64 }) { mut t =>
+        check_store_roundtrip(mut t)
+    }
+}
+
+test "fuzz: store.blood Project JSON round-trip & segment safety" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    assert check_store_roundtrip(mut t)
+}
+
+priv fn run_migrate_trial(p_in: Project, ws: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let pid = p_in.id.clone()
+    if (try std.sys.Fs.make_dir_all(ws)).is_err() { return false }
+    let .Ok(home) = (try project_dir(ws, pid)) else { return false }
+    if (try ensure_project_dirs(ws, pid)).is_err() { return false }
+    let p = p_in.clone()
+    for i in 0..p.shots.len() {
+        let rel = "assets/s-${i}.mp4"
+        if (try std.sys.write_text("$home/$rel", "v$i")).is_err() { return false }
+        p.shots[i].video_path = "$home/$rel"
+    }
+    for i in 0..p.audio_clips.len() {
+        let rel = "assets/a-${i}.wav"
+        if (try std.sys.write_text("$home/$rel", "a$i")).is_err() { return false }
+        p.audio_clips[i].path = "$home/$rel"
+    }
+    if (try std.sys.write_text("$home/exports/master.mp4", "m")).is_err() { return false }
+    p.exports.master_mp4 = "$home/exports/master.mp4"
+    if (try save_project(ws, p)).is_err() { return false }
+    if migrate_legacy_projects(ws) != 1u64 { return false }
+    // Idempotence: second pass migrates nothing.
+    if migrate_legacy_projects(ws) != 0u64 { return false }
+    // Old folder removed.
+    if (std.sys.Fs.exists(home) ?? true) { return false }
+    let pdir = projects_dir(ws)
+    let pkg = ""
+    for entry in std.sys.Fs.list(pdir) ?? [] {
+        if entry.name.ends_with(".crimson") { pkg = "$pdir/${entry.name}" }
+    }
+    if pkg.is_empty() { return false }
+    let .Ok(loaded) = (try load_project(pkg, pid)) else { return false }
+    let new_home = "$pkg/projects/$pid"
+    if loaded.shots.len() != p_in.shots.len() { return false }
+    if loaded.audio_clips.len() != p_in.audio_clips.len() { return false }
+    if loaded.exports.master_mp4 != "$new_home/exports/master.mp4" { return false }
+    for i in 0..loaded.shots.len() {
+        if loaded.shots[i].video_path != "$new_home/assets/s-${i}.mp4" { return false }
+    }
+    // On-disk package JSON stores relative paths.
+    let raw = std.sys.Fs.read_text("$new_home/project.json") ?? ""
+    let .Ok(packed) = (try std.json.decode<Project>(raw)) else { return false }
+    packed.exports.master_mp4 == "exports/master.mp4"
+}
+
+test "verify: migrate.blood legacy-to-package migration invariants property" {
+    verify.property(.{ name: "migrate_invariants", seed: 202u64, trials: 25u64 }) { mut t =>
+        let p_in = gen_valid_project(mut t)
+        let ws = "/ws-mig-${t.uint_span(1u64, 999999u64)}"
+        let ok = false
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            ok = run_migrate_trial(p_in, ws)
+        }
+        ok
+    }
+}
+
+// ============================================================================
+// 2. timing.blood, speed_ramp.blood, beat_cuts.blood Properties + Fuzz Targets
+// ============================================================================
+
+priv fn check_timing_props(mut t: std.Tape) -> bool {
+    let fps = draw_fps(mut t)
+    let n = t.uint_span(1u64, 3000u64)
+    // Frame <-> ms round-trip for timeline duration and trim in-points.
+    let single = Project {
+        id: "t", name: "t",
+        format: Format { fps },
+        shots: [Shot { id: "s1", name: "s1", duration_ms: frames_to_ms(n, fps) }],
+    }
+    if compute_timeline(single).total_frames != n { return false }
+    if trim_ms_to_frame(frame_to_trim_ms(n, fps), fps) != n { return false }
+    // Timecode formatting bounds (4 colon-separated fields; 2-digit frame field when fps <= 100).
+    let tc = format_timecode(n, fps)
+    let parts = tc.split(":")
+    if parts.len() != 4u64 { return false }
+    if fps <= 100u64 && tc.len() != 11u64 { return false }
+    if fps > 100u64 && (tc.len() < 11u64 || tc.len() > 12u64) { return false }
+
+    // Multi-shot timeline contiguity and sum-of-frames conservation.
+    let count = t.uint_span(1u64, 8u64)
+    let shots: Vec<Shot> = []
+    let expected_total = 0u64
+    for i in 0..count {
+        let nf = t.uint_span(MIN_CLIP_FRAMES, 600u64)
+        expected_total += nf
+        shots.push(Shot { id: "s-$i", name: "S$i", duration_ms: frames_to_ms(nf, fps) })
+    }
+    let multi = Project { id: "m", name: "m", format: Format { fps }, shots }
+    let tl = compute_timeline(multi)
+    if tl.fps != fps || tl.total_frames != expected_total || tl.shots.len() != count { return false }
+    let cursor = 0u64
+    for st in tl.shots {
+        if st.start_frame != cursor || st.frames < MIN_CLIP_FRAMES || st.end_frame != cursor + st.frames { return false }
+        if st.end_ms < st.start_ms { return false }
+        cursor = st.end_frame
+    }
+    cursor == tl.total_frames
+}
+
+test "verify: timing.blood frame/ms round-trip & contiguity property" {
+    verify.property(.{ name: "timing_props", seed: 303u64, trials: 200u64 }) { mut t =>
+        check_timing_props(mut t)
+    }
+}
+
+test "fuzz: timing.blood frame/ms round-trip & contiguity" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    assert check_timing_props(mut t)
+}
+
+priv fn gen_raw_speed_points(mut t: std.Tape) -> Vec<SpeedPoint> {
+    let n = t.uint_span(1u64, 8u64)
+    let pts: Vec<SpeedPoint> = []
+    for _ in 0..n {
+        pts.push(SpeedPoint {
+            t: draw_f64_range(mut t, -0.25, 1.25),
+            speed: draw_f64_range(mut t, -20.0, 2000.0),
+        })
+    }
+    pts
+}
+
+priv fn check_speed_ramp_props(mut t: std.Tape) -> bool {
+    let raw = gen_raw_speed_points(mut t)
+    let .Ok(pts) = (try normalize_speed_points(raw)) else { return false }
+    if pts.len() < 2u64 { return false }
+    if std.f64.abs(pts[0].t) > 1e-9 || std.f64.abs(pts[pts.len() - 1].t - 1.0) > 1e-9 { return false }
+    for i in 0..pts.len() {
+        if !std.f64.is_finite(pts[i].t) || !std.f64.is_finite(pts[i].speed) { return false }
+        if pts[i].speed < 0.0 || pts[i].speed > 1600.0 { return false }
+        if i > 0 && pts[i].t <= pts[i - 1].t { return false }
+    }
+
+    let len_ms = t.uint_span(100u64, 20000u64).to_f64()
+    if std.f64.abs(integrate_speed_points(pts, len_ms, 0.0, false)) > 1e-9 { return false }
+
+    // Monotonicity and non-negative upper-bounded integral across 12 ordered sample times.
+    let prev_val = 0.0
+    for step in 0u64..13u64 {
+        let local_ms = len_ms * (step.to_f64() / 12.0)
+        let v = integrate_speed_points(pts, len_ms, local_ms, false)
+        if !std.f64.is_finite(v) || v < -1e-9 || v > 16.0 * len_ms + 1e-5 { return false }
+        if v + 1e-9 < prev_val { return false }
+        prev_val = v
+    }
+
+    // Raw C-ABI export matches pure-Blood integrate_speed_points.
+    let flat: Vec<f64> = []
+    for pt in pts { flat.push(pt.t); flat.push(pt.speed) }
+    let q_ms = draw_f64_range(mut t, 0.0, len_ms)
+    let a = integrate_speed_points(pts, len_ms, q_ms, false)
+    let b = eval_speed_points_raw(flat, pts.len(), len_ms, q_ms, false)
+    if std.f64.abs(a - b) > 1e-6 { return false }
+
+    // fit_duration_for_source_ms bounds when average rate is positive.
+    let avg = speed_curve_avg_rate(pts)
+    if avg > 0.02 {
+        let fps = draw_fps(mut t)
+        let src_ms = t.uint_span(100u64, 60000u64)
+        let .Ok(fitted) = (try fit_duration_for_source_ms(pts, src_ms, fps)) else { return false }
+        let min_ms = std.num.max(frames_to_ms(MIN_CLIP_FRAMES, fps), 100u64)
+        if fitted < min_ms || fitted > 3_600_000u64 { return false }
+    }
+
+    // Transition easing endpoints and finiteness.
+    let easings: [str; 13] = [
+        "linear", "ease_in", "ease_out", "cubic_out", "ease_in_out", "quad_in_out",
+        "cubic_in_out", "expo_out", "expo_in_out", "snap", "whip", "glide", "back_out",
+    ]
+    let ease = easings[t.pick(13u64)]
+    let u = draw_unit_f64(mut t)
+    let ev = eval_transition_ease(u, ease)
+    if !std.f64.is_finite(ev) { return false }
+    if std.f64.abs(eval_transition_ease(0.0, ease)) > 1e-4 { return false }
+    if std.f64.abs(eval_transition_ease(1.0, ease) - 1.0) > 1e-4 { return false }
+    true
+}
+
+test "verify: speed_ramp.blood monotonic integration & bounds property" {
+    verify.property(.{ name: "speed_ramp_props", seed: 404u64, trials: 200u64 }) { mut t =>
+        check_speed_ramp_props(mut t)
+    }
+}
+
+test "fuzz: speed_ramp.blood monotonic integration & bounds" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    assert check_speed_ramp_props(mut t)
+}
+
+priv fn check_beat_cuts_props(mut t: std.Tape) -> bool {
+    let fps_choices: [u64; 5] = [24u64, 25u64, 30u64, 50u64, 60u64]
+    let fps = fps_choices[t.pick(5u64)]
+    let n_shots = t.uint_span(1u64, 3u64)
+    let shots: Vec<Shot> = []
+    for i in 0..n_shots {
+        let dur_ms = t.uint_span(1500u64, 5000u64)
+        let trim_ms = t.uint_span(0u64, 400u64)
+        shots.push(Shot {
+            id: "base-${i + 1u64}",
+            name: "Shot ${i + 1u64}",
+            kind: "media",
+            video_path: "clip-${i}.mp4",
+            trim_in_ms: trim_ms,
+            source_ms: trim_ms + dur_ms + 1000u64,
+            duration_ms: dur_ms,
+        })
+    }
+    let start_ms = t.uint_span(0u64, 400u64)
+    let bpm = t.uint_span(80u64, 160u64)
+    let period_ms = 60000u64 / bpm
+    let n_beats = t.uint_span(4u64, 18u64)
+    let beats_ms: Vec<u64> = []
+    for i in 0..n_beats { beats_ms.push(200u64 + i * period_ms) }
+    let audio_dur = beats_ms[beats_ms.len() - 1] + period_ms
+    let p = Project {
+        id: "beatprop",
+        name: "BeatProp",
+        format: Format { fps },
+        shots,
+        audio_clips: [AudioClip {
+            id: "song-1",
+            track: "music",
+            name: "Beat",
+            path: "beat.wav",
+            start_ms,
+            duration_ms: audio_dur,
+        }],
+    }
+    let tl = compute_timeline(p)
+    let scan = BeatScan {
+        clip_id: "song-1",
+        source: beat_source(p.audio_clips[0]),
+        file: "",
+        start_ms,
+        from_score: false,
+        analysis: BeatAnalysis { bpm_tenths: bpm * 10u64, beats_ms, duration_ms: audio_dur },
+    }
+    let intervals: [u64; 4] = [1u64, 2u64, 4u64, 8u64]
+    let every = intervals[t.pick(4u64)]
+    let first = t.uint_span(1u64, every)
+    let offset_frames = t.int_span(-8i64, 8i64)
+    let mults: [str; 3] = ["0.5x", "1x", "2x"]
+    let tempo_mult = mults[t.pick(3u64)]
+    let choice = BeatChoices { every, first, offset_frames, skip: [], tempo_mult: tempo_mult.clone() }
+    let .Ok(plan) = (try plan_beats(p, tl, scan, choice)) else { return false }
+
+    // Planned cuts must be strictly increasing, spaced >= MIN_CLIP_FRAMES, within timeline.
+    for i in 0..plan.cuts.len() {
+        let f = plan.cuts[i].frame
+        if f >= tl.total_frames { return false }
+        if i > 0 && f < plan.cuts[i - 1].frame + MIN_CLIP_FRAMES { return false }
+    }
+    if plan.cuts.is_empty() { return true }
+
+    let .Ok(cut) = (try cut_on_beats(p, plan.cuts)) else { return false }
+    let after = compute_timeline(cut)
+    // Total runtime preserved exactly; shot count increased by cuts.len(); every shot >= MIN_CLIP_FRAMES; unique IDs.
+    if after.total_frames != tl.total_frames { return false }
+    if cut.shots.len() != p.shots.len() + plan.cuts.len() { return false }
+    let ids = Set.new<str>()
+    for i in 0..cut.shots.len() {
+        if !ids.insert(cut.shots[i].id.clone()) { return false }
+        if after.shots[i].frames < MIN_CLIP_FRAMES { return false }
+    }
+    true
+}
+
+test "verify: beat_cuts.blood preserves total runtime and valid clip spans property" {
+    verify.property(.{ name: "beat_cuts_props", seed: 505u64, trials: 120u64 }) { mut t =>
+        check_beat_cuts_props(mut t)
+    }
+}
+
+test "fuzz: beat_cuts.blood preserves total runtime and valid clip spans" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    assert check_beat_cuts_props(mut t)
+}
+
+// ============================================================================
+// 3. compositor_blood.blood Properties + Fuzz Targets
+// ============================================================================
+
+priv fn hex_digit_char(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 97u8 + (v - 10u8) }
+}
+
+priv fn push_hex_byte(mut b: std.bytes.Bytes, v: u8) {
+    b.push_byte(hex_digit_char((v >> 4u8) & 0x0fu8))
+    b.push_byte(hex_digit_char(v & 0x0fu8))
+}
+
+test "verify: compositor_blood.blood hex & .cube parser safety and round-trip property" {
+    verify.property(.{ name: "compositor_parsers", seed: 606u64, trials: 200u64 }) { mut t =>
+        let junk = t.bytes(64u64)
+        let fb = 0x12345678u32
+        let _ = crimson_blood_parse_hex(junk.view_of(), fb)
+        let _ = crimson_blood_cube_size(junk.view_of(), 17u32)
+        let out_junk = Vec.filled<f32>(32u64, 0.0f32)
+        let dom_junk = Vec.filled<f32>(6u64, 0.0f32)
+        let _ = crimson_blood_cube_load(junk.view_of(), 17u32, 1i32, mut out_junk, mut dom_junk)
+
+        let r = t.uint_span(0u64, 255u64).to_u8()
+        let g = t.uint_span(0u64, 255u64).to_u8()
+        let b = t.uint_span(0u64, 255u64).to_u8()
+        let a = t.uint_span(0u64, 255u64).to_u8()
+        let mode = t.pick(4u64)
+        let buf = std.bytes.Bytes.new()
+        if t.bool() { buf.push_byte(' ') }
+        let expected = 0u32
+        if mode == 0u64 {
+            buf.push_byte('#')
+            push_hex_byte(mut buf, r); push_hex_byte(mut buf, g); push_hex_byte(mut buf, b); push_hex_byte(mut buf, a)
+            expected = (r.to_u32() << 24u32) | (g.to_u32() << 16u32) | (b.to_u32() << 8u32) | a.to_u32()
+        } else if mode == 1u64 {
+            push_hex_byte(mut buf, r); push_hex_byte(mut buf, g); push_hex_byte(mut buf, b)
+            expected = (r.to_u32() << 24u32) | (g.to_u32() << 16u32) | (b.to_u32() << 8u32) | 0xffu32
+        } else if mode == 2u64 {
+            let rn = (r & 0x0fu8); let gn = (g & 0x0fu8); let bn = (b & 0x0fu8)
+            buf.push_byte('#')
+            buf.push_byte(hex_digit_char(rn)); buf.push_byte(hex_digit_char(gn)); buf.push_byte(hex_digit_char(bn))
+            let rr = (rn << 4u8) | rn; let gg = (gn << 4u8) | gn; let bb = (bn << 4u8) | bn
+            expected = (rr.to_u32() << 24u32) | (gg.to_u32() << 16u32) | (bb.to_u32() << 8u32) | 0xffu32
+        } else {
+            let rn = (r & 0x0fu8); let gn = (g & 0x0fu8); let bn = (b & 0x0fu8); let an = (a & 0x0fu8)
+            buf.push_byte('#')
+            buf.push_byte(hex_digit_char(rn)); buf.push_byte(hex_digit_char(gn)); buf.push_byte(hex_digit_char(bn)); buf.push_byte(hex_digit_char(an))
+            let rr = (rn << 4u8) | rn; let gg = (gn << 4u8) | gn; let bb = (bn << 4u8) | bn; let aa = (an << 4u8) | an
+            expected = (rr.to_u32() << 24u32) | (gg.to_u32() << 16u32) | (bb.to_u32() << 8u32) | aa.to_u32()
+        }
+        if t.bool() { buf.push_byte('\n') }
+        let hex_bytes = buf.into_vec()
+        let ok = crimson_blood_parse_hex(hex_bytes.view_of(), 0u32) == expected
+
+        if ok {
+            let side = t.uint_span(2u64, 3u64)
+            let cube = std.bytes.Bytes.new()
+            cube.push_str("TITLE \"PropLUT\"\n")
+            cube.push_str("DOMAIN_MIN 0.0 0.0 0.0\n")
+            cube.push_str("DOMAIN_MAX 1.0 1.0 1.0\n")
+            cube.push_str("LUT_3D_SIZE $side\n")
+            let total = side * side * side
+            for _ in 0..total {
+                let cr = draw_unit_f64(mut t)
+                let cg = draw_unit_f64(mut t)
+                let cb = draw_unit_f64(mut t)
+                cube.push_str("$cr $cg $cb\n")
+            }
+            let cube_bytes = cube.into_vec()
+            if crimson_blood_cube_size(cube_bytes.view_of(), 17u32) != side.to_i32() { ok = false }
+            let rgb = Vec.filled<f32>(total * 3u64, -1.0f32)
+            let rgba = Vec.filled<f32>(total * 4u64, -1.0f32)
+            let dom1 = Vec.filled<f32>(6u64, -1.0f32)
+            let dom2 = Vec.filled<f32>(6u64, -1.0f32)
+            if ok && crimson_blood_cube_load(cube_bytes.view_of(), 17u32, 0i32, mut rgb, mut dom1) != side.to_i32() { ok = false }
+            if ok && crimson_blood_cube_load(cube_bytes.view_of(), 17u32, 1i32, mut rgba, mut dom2) != side.to_i32() { ok = false }
+            if ok {
+                for i in 0..6u64 {
+                    if std.f32.abs(dom1[i] - dom2[i]) > 1e-6f32 { ok = false }
+                }
+                for i in 0..total {
+                    if std.f32.abs(rgb[i * 3u64] - rgba[i * 4u64]) > 1e-6f32 { ok = false }
+                    if std.f32.abs(rgb[i * 3u64 + 1u64] - rgba[i * 4u64 + 1u64]) > 1e-6f32 { ok = false }
+                    if std.f32.abs(rgb[i * 3u64 + 2u64] - rgba[i * 4u64 + 2u64]) > 1e-6f32 { ok = false }
+                    if std.f32.abs(rgba[i * 4u64 + 3u64] - 1.0f32) > 1e-6f32 { ok = false }
+                }
+            }
+        }
+        ok
+    }
+}
+
+test "fuzz: compositor_blood.blood hex & .cube parser safety" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let junk = t.bytes(64u64)
+    let _ = crimson_blood_parse_hex(junk.view_of(), 0x12345678u32)
+    let _ = crimson_blood_cube_size(junk.view_of(), 17u32)
+    let out_junk = Vec.filled<f32>(32u64, 0.0f32)
+    let dom_junk = Vec.filled<f32>(6u64, 0.0f32)
+    let _ = crimson_blood_cube_load(junk.view_of(), 17u32, 1i32, mut out_junk, mut dom_junk)
+
+    let r = t.uint_span(0u64, 255u64).to_u8()
+    let g = t.uint_span(0u64, 255u64).to_u8()
+    let b = t.uint_span(0u64, 255u64).to_u8()
+    let a = t.uint_span(0u64, 255u64).to_u8()
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte('#')
+    push_hex_byte(mut buf, r); push_hex_byte(mut buf, g); push_hex_byte(mut buf, b); push_hex_byte(mut buf, a)
+    let expected = (r.to_u32() << 24u32) | (g.to_u32() << 16u32) | (b.to_u32() << 8u32) | a.to_u32()
+    let hex_bytes = buf.into_vec()
+    assert crimson_blood_parse_hex(hex_bytes.view_of(), 0u32) == expected
+}
+
+test "verify: compositor_blood.blood Rec.2020/sRGB grade, keying & transitions property" {
+    verify.property(.{ name: "compositor_color_keying", seed: 707u64, trials: 150u64 }) { mut t =>
+        let to_2020 = color.Primaries.Srgb.conversion(color.Primaries.Rec2020)
+        let sr = draw_unit_f64(mut t)
+        let sg = draw_unit_f64(mut t)
+        let sb = draw_unit_f64(mut t)
+        let sa = draw_f64_range(mut t, 0.1, 1.0).to_f32()
+        let lin_r = srgb_decode_f32(sr.to_f32()).to_f64()
+        let lin_g = srgb_decode_f32(sg.to_f32()).to_f64()
+        let lin_b = srgb_decode_f32(sb.to_f32()).to_f64()
+        let w_r = (to_2020.x[0] * lin_r + to_2020.x[1] * lin_g + to_2020.x[2] * lin_b).to_f32() * sa
+        let w_g = (to_2020.y[0] * lin_r + to_2020.y[1] * lin_g + to_2020.y[2] * lin_b).to_f32() * sa
+        let w_b = (to_2020.z[0] * lin_r + to_2020.z[1] * lin_g + to_2020.z[2] * lin_b).to_f32() * sa
+
+        let ok = true
+        let px_id: Vec<f32> = [w_r, w_g, w_b, sa, 0.2f32, 0.3f32, 0.4f32, 0.0f32]
+        let id_params: [f32; 14] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 0.0f32]
+        let empty_f32: [f32] = []
+        crimson_blood_grade_rgba(mut px_id, 2u64, id_params, 0u32, empty_f32, empty_f32)
+        if std.f32.abs(px_id[0] - w_r) > 2e-3f32 || std.f32.abs(px_id[1] - w_g) > 2e-3f32 || std.f32.abs(px_id[2] - w_b) > 2e-3f32 { ok = false }
+        if std.f32.abs(px_id[3] - sa) > 1e-6f32 { ok = false }
+        if px_id[4] != 0.2f32 || px_id[5] != 0.3f32 || px_id[6] != 0.4f32 || px_id[7] != 0.0f32 { ok = false }
+
+        let px_g: Vec<f32> = [w_r, w_g, w_b, sa]
+        let params: Vec<f32> = [
+            draw_f64_range(mut t, -1.0, 1.0).to_f32(),
+            draw_f64_range(mut t, -1.0, 1.0).to_f32(),
+            draw_f64_range(mut t, -1.0, 1.0).to_f32(),
+            draw_f64_range(mut t, -1.0, 1.0).to_f32(),
+            draw_f64_range(mut t, -0.2, 0.2).to_f32(),
+            draw_f64_range(mut t, -0.2, 0.2).to_f32(),
+            draw_f64_range(mut t, -0.2, 0.2).to_f32(),
+            draw_f64_range(mut t, 0.25, 4.0).to_f32(),
+            draw_f64_range(mut t, 0.25, 4.0).to_f32(),
+            draw_f64_range(mut t, 0.25, 4.0).to_f32(),
+            draw_f64_range(mut t, 0.0, 4.0).to_f32(),
+            draw_f64_range(mut t, 0.0, 4.0).to_f32(),
+            draw_f64_range(mut t, 0.0, 4.0).to_f32(),
+            0.0f32,
+        ]
+        crimson_blood_grade_rgba(mut px_g, 1u64, params, 0u32, empty_f32, empty_f32)
+        for c in px_g { if !std.f32.is_finite(c) { ok = false } }
+        if std.f32.abs(px_g[3] - sa) > 1e-6f32 { ok = false }
+
+        let px_luma: Vec<f32> = [w_r, w_g, w_b, sa]
+        let lo = draw_unit_f64(mut t).to_f32()
+        let hi = draw_unit_f64(mut t).to_f32()
+        let soft = draw_f64_range(mut t, 0.0, 0.5).to_f32()
+        let inv = if t.bool() { 1i32 } else { 0i32 }
+        crimson_blood_luma_key(mut px_luma, 1u64, lo, hi, soft, inv)
+        for c in px_luma { if !std.f32.is_finite(c) { ok = false } }
+        if px_luma[3] < -1e-6f32 || px_luma[3] > sa + 1e-6f32 { ok = false }
+
+        let px_chroma: Vec<f32> = [w_r, w_g, w_b, sa]
+        let key_rgb = (t.uint_span(0u64, 255u64).to_u32() << 24u32) | (t.uint_span(0u64, 255u64).to_u32() << 16u32) | (t.uint_span(0u64, 255u64).to_u32() << 8u32) | 0xffu32
+        let tol = draw_f64_range(mut t, 0.0, 1.0).to_f32()
+        let spill = draw_unit_f64(mut t).to_f32()
+        crimson_blood_chroma_key(mut px_chroma, 1u64, key_rgb, tol, soft, spill, inv)
+        for c in px_chroma { if !std.f32.is_finite(c) { ok = false } }
+        if px_chroma[3] < -1e-6f32 || px_chroma[3] > sa + 1e-6f32 { ok = false }
+
+        let mode = t.pick(8u64).to_i32()
+        let kt = draw_unit_f64(mut t)
+        let ke = crimson_blood_keyframe_ease(kt, mode, draw_unit_f64(mut t), draw_f64_range(mut t, -0.5, 1.5), draw_unit_f64(mut t), draw_f64_range(mut t, -0.5, 1.5))
+        if !std.f64.is_finite(ke) { ok = false }
+        if mode == 0i32 && std.f64.abs(ke - kt) > 1e-9 { ok = false }
+        if mode == 1i32 && ke != 0.0 { ok = false }
+
+        let w = 4i32; let h = 4i32
+        let dst = Vec.filled<f32>(64u64, 0.25f32)
+        let src_a = Vec.filled<f32>(64u64, 0.25f32)
+        let src_b = Vec.filled<f32>(64u64, 0.75f32)
+        let col: [f32; 4] = [0.1f32, 0.2f32, 0.3f32, 1.0f32]
+        let kind = t.pick(6u64).to_i32()
+        let dir = t.pick(6u64).to_i32()
+        let u = draw_unit_f64(mut t).to_f32()
+        crimson_blood_transition_rows(mut dst, src_a, src_b, w, h, 0i32, h, kind, dir, u, 0.1f32, col)
+        for c in dst { if !std.f32.is_finite(c) { ok = false } }
+        ok
+    }
+}
+
+test "fuzz: compositor_blood.blood Rec.2020/sRGB grade, keying & transitions" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let to_2020 = color.Primaries.Srgb.conversion(color.Primaries.Rec2020)
+    let sr = draw_unit_f64(mut t)
+    let sg = draw_unit_f64(mut t)
+    let sb = draw_unit_f64(mut t)
+    let sa = draw_f64_range(mut t, 0.1, 1.0).to_f32()
+    let lin_r = srgb_decode_f32(sr.to_f32()).to_f64()
+    let lin_g = srgb_decode_f32(sg.to_f32()).to_f64()
+    let lin_b = srgb_decode_f32(sb.to_f32()).to_f64()
+    let w_r = (to_2020.x[0] * lin_r + to_2020.x[1] * lin_g + to_2020.x[2] * lin_b).to_f32() * sa
+    let w_g = (to_2020.y[0] * lin_r + to_2020.y[1] * lin_g + to_2020.y[2] * lin_b).to_f32() * sa
+    let w_b = (to_2020.z[0] * lin_r + to_2020.z[1] * lin_g + to_2020.z[2] * lin_b).to_f32() * sa
+
+    let px_id: Vec<f32> = [w_r, w_g, w_b, sa]
+    let id_params: [f32; 14] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 0.0f32]
+    let empty_f32: [f32] = []
+    crimson_blood_grade_rgba(mut px_id, 1u64, id_params, 0u32, empty_f32, empty_f32)
+    assert std.f32.abs(px_id[0] - w_r) <= 2e-3f32 && std.f32.abs(px_id[1] - w_g) <= 2e-3f32 && std.f32.abs(px_id[2] - w_b) <= 2e-3f32
+
+    let px_luma: Vec<f32> = [w_r, w_g, w_b, sa]
+    crimson_blood_luma_key(mut px_luma, 1u64, draw_unit_f64(mut t).to_f32(), draw_unit_f64(mut t).to_f32(), draw_f64_range(mut t, 0.0, 0.5).to_f32(), if t.bool() { 1i32 } else { 0i32 })
+    assert std.f32.is_finite(px_luma[3]) && px_luma[3] >= -1e-6f32 && px_luma[3] <= sa + 1e-6f32
+
+    let px_chroma: Vec<f32> = [w_r, w_g, w_b, sa]
+    let key_rgb = (t.uint_span(0u64, 255u64).to_u32() << 24u32) | (t.uint_span(0u64, 255u64).to_u32() << 16u32) | (t.uint_span(0u64, 255u64).to_u32() << 8u32) | 0xffu32
+    crimson_blood_chroma_key(mut px_chroma, 1u64, key_rgb, draw_unit_f64(mut t).to_f32(), draw_f64_range(mut t, 0.0, 0.5).to_f32(), draw_unit_f64(mut t).to_f32(), if t.bool() { 1i32 } else { 0i32 })
+    assert std.f32.is_finite(px_chroma[3]) && px_chroma[3] >= -1e-6f32 && px_chroma[3] <= sa + 1e-6f32
+}
+
+// ============================================================================
+// 4. Differential Testing (verify.compare): Pure-Blood WAV & Speed Integrator
+// ============================================================================
+
+@derive(std.Eq)
+priv struct WavCase {
+    bytes: Vec<u8>,
+    label: str,
+}
+
+impl std.Show for WavCase {
+    fn show(w: WavCase, mut out: str) {
+        out.push("WavCase(${w.label}, len=${w.bytes.len()})")
+    }
+}
+
+priv fn push_u16_le(mut b: std.bytes.Bytes, v: u16) {
+    b.push_byte((v & 0xffu16).to_u8())
+    b.push_byte(((v >> 8u16) & 0xffu16).to_u8())
+}
+
+priv fn push_u32_le(mut b: std.bytes.Bytes, v: u32) {
+    b.push_byte((v & 0xffu32).to_u8())
+    b.push_byte(((v >> 8u32) & 0xffu32).to_u8())
+    b.push_byte(((v >> 16u32) & 0xffu32).to_u8())
+    b.push_byte(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+/// Independent ground-truth WAV generator supporting arbitrary channels, sample rates, bit depths,
+/// odd-sized extra RIFF chunks (JUNK/LIST), and intentional corrupt/truncated edge cases.
+priv fn gen_wav_case(mut t: std.Tape) -> WavCase {
+    let kind = t.pick(5u64)
+    if kind == 0u64 {
+        // Arbitrary random bytes (corrupt/non-WAV)
+        return WavCase { bytes: t.bytes(80u64), label: "random" }
+    }
+    let rates: [u32; 6] = [8000u32, 16000u32, 22050u32, 44100u32, 48000u32, 96000u32]
+    let sr = rates[t.pick(6u64)]
+    let ch_opts: [u16; 3] = [1u16, 2u16, 6u16]
+    let ch = ch_opts[t.pick(3u64)]
+    let bps_opts: [u16; 4] = [8u16, 16u16, 24u16, 32u16]
+    let bps = bps_opts[t.pick(4u64)]
+    let block_align = ch * (bps / 8u16)
+    let byte_rate = sr * block_align.to_u32()
+    let frames = t.uint_span(1u64, 512u64).to_u32()
+    let data_len = frames * block_align.to_u32()
+
+    let b = std.bytes.Bytes.new()
+    // RIFF header (size filled after)
+    b.push_str("RIFF")
+    push_u32_le(mut b, 0u32)
+    b.push_str("WAVE")
+
+    // Optional odd/even JUNK chunk before fmt
+    if kind == 2u64 || kind == 3u64 {
+        let jlen = t.uint_span(1u64, 15u64).to_u32()
+        b.push_str("JUNK")
+        push_u32_le(mut b, jlen)
+        for _ in 0..jlen { b.push_byte(0x42u8) }
+        if (jlen & 1u32) != 0u32 { b.push_byte(0u8) }
+    }
+
+    // fmt chunk (16 or 18 bytes)
+    let fmt_len = if kind == 3u64 { 18u32 } else { 16u32 }
+    b.push_str("fmt ")
+    push_u32_le(mut b, fmt_len)
+    push_u16_le(mut b, 1u16) // PCM
+    push_u16_le(mut b, ch)
+    push_u32_le(mut b, sr)
+    push_u32_le(mut b, byte_rate)
+    push_u16_le(mut b, block_align)
+    push_u16_le(mut b, bps)
+    if fmt_len == 18u32 { push_u16_le(mut b, 0u16) }
+
+    // Optional LIST chunk between fmt and data
+    if kind == 3u64 {
+        b.push_str("LIST")
+        push_u32_le(mut b, 5u32)
+        b.push_str("hello")
+        b.push_byte(0u8) // RIFF word-alignment pad byte
+    }
+
+    // data chunk
+    b.push_str("data")
+    push_u32_le(mut b, data_len)
+    let actual_data = if kind == 4u64 && data_len > 4u32 { data_len / 2u32 } else { data_len }
+    for i in 0..actual_data { b.push_byte((i & 0xffu32).to_u8()) }
+
+    let vec = b.into_vec()
+    // Patch RIFF size field at bytes 4..8.
+    let riff_size = (vec.len() - 8u64).to_u32()
+    vec[4] = (riff_size & 0xffu32).to_u8()
+    vec[5] = ((riff_size >> 8u32) & 0xffu32).to_u8()
+    vec[6] = ((riff_size >> 16u32) & 0xffu32).to_u8()
+    vec[7] = ((riff_size >> 24u32) & 0xffu32).to_u8()
+    WavCase { bytes: vec, label: "k${kind}_sr${sr}_ch${ch}_b${bps}_f${frames}" }
+}
+
+@derive(Copy, std.Eq)
+priv struct WavProbeOut {
+    valid: bool,
+    ms: u64,
+    mono: bool,
+}
+
+impl std.Show for WavProbeOut {
+    fn show(o: WavProbeOut, mut out: str) {
+        out.push("WavProbeOut(valid=${o.valid}, ms=${o.ms}, mono=${o.mono})")
+    }
+}
+
+/// Independent reference RIFF/WAVE header parser (written from the RIFF spec, separate from
+/// src/ffmpeg.blood and src/audio.blood).
+priv fn ref_parse_wav(raw: [u8]) -> WavProbeOut {
+    if raw.len() < 44u64 { return WavProbeOut { valid: false, ms: 0u64, mono: false } }
+    if raw[0] != 'R' || raw[1] != 'I' || raw[2] != 'F' || raw[3] != 'F' {
+        return WavProbeOut { valid: false, ms: 0u64, mono: false }
+    }
+    if raw[8] != 'W' || raw[9] != 'A' || raw[10] != 'V' || raw[11] != 'E' {
+        return WavProbeOut { valid: false, ms: 0u64, mono: false }
+    }
+    let pos = 12u64
+    let byte_rate = 0u64
+    let data_bytes = 0u64
+    let mono = false
+    let saw_fmt = false
+    while pos + 8u64 <= raw.len() {
+        let c0 = raw[pos]; let c1 = raw[pos + 1u64]; let c2 = raw[pos + 2u64]; let c3 = raw[pos + 3u64]
+        let sz = raw[pos + 4u64].to_u64()
+            | (raw[pos + 5u64].to_u64() << 8u64)
+            | (raw[pos + 6u64].to_u64() << 16u64)
+            | (raw[pos + 7u64].to_u64() << 24u64)
+        let body = pos + 8u64
+        if c0 == 'f' && c1 == 'm' && c2 == 't' && c3 == ' ' {
+            if sz >= 16u64 && body + 16u64 <= raw.len() {
+                let ch = raw[body + 2u64].to_u64() | (raw[body + 3u64].to_u64() << 8u64)
+                let sr = raw[body + 4u64].to_u64()
+                    | (raw[body + 5u64].to_u64() << 8u64)
+                    | (raw[body + 6u64].to_u64() << 16u64)
+                    | (raw[body + 7u64].to_u64() << 24u64)
+                let br = raw[body + 8u64].to_u64()
+                    | (raw[body + 9u64].to_u64() << 8u64)
+                    | (raw[body + 10u64].to_u64() << 16u64)
+                    | (raw[body + 11u64].to_u64() << 24u64)
+                if ch == 0u64 || sr == 0u64 || br == 0u64 {
+                    return WavProbeOut { valid: false, ms: 0u64, mono: false }
+                }
+                if !saw_fmt { mono = ch == 1u64; saw_fmt = true }
+                byte_rate = br
+            }
+        } else if c0 == 'd' && c1 == 'a' && c2 == 't' && c3 == 'a' {
+            let avail = raw.len() - body
+            data_bytes = if sz < avail { sz } else { avail }
+        }
+        let advance = 8u64 + sz + (sz & 1u64)
+        if advance == 0u64 || pos + advance <= pos { break }
+        pos += advance
+    }
+    if byte_rate == 0u64 || data_bytes == 0u64 {
+        return WavProbeOut { valid: false, ms: 0u64, mono: false }
+    }
+    let ms = std.f64.floor((data_bytes.to_f64() * 1000.0) / byte_rate.to_f64() + 0.5).to_u64()
+    WavProbeOut { valid: true, ms, mono }
+}
+
+priv fn prod_probe_wav(w: WavCase) -> WavProbeOut {
+    let out = WavProbeOut { valid: false, ms: 0u64, mono: false }
+    provide { std.sys.MemFs } {
+        let path = "/diff.wav"
+        if (try std.sys.Fs.write_atomic(path, w.bytes.view_of())).is_ok() {
+            if probe_wav_blood(path) is .Some(info) {
+                out = WavProbeOut {
+                    valid: info.audio && !info.video,
+                    ms: info.ms,
+                    mono: wav_is_mono(w.bytes.view_of()),
+                }
+            }
+        }
+    }
+    out
+}
+
+test "verify.compare: probe_wav_blood & wav_is_mono match independent WAV reference" {
+    verify.compare<WavCase, WavProbeOut>(
+        .{ name: "wav_probe_diff", seed: 808u64, trials: 200u64, shrink_replays: 256u64 },
+        { mut t: std.Tape => gen_wav_case(mut t) },
+        { w: WavCase => prod_probe_wav(w) },
+        { w: WavCase => ref_parse_wav(w.bytes.view_of()) },
+    )
+    // Also verify wav_is_mono rejects non-RIFF buffers and truncated fmt chunks.
+    let fake = std.bytes.Bytes.new()
+    fake.push_str("XXXX0000XXXXfmt ")
+    push_u32_le(mut fake, 16u32)
+    push_u16_le(mut fake, 1u16)
+    push_u16_le(mut fake, 1u16)
+    for _ in 0..16 { fake.push_byte(0u8) }
+    assert !wav_is_mono(fake.into_vec().view_of())
+    let short_fmt = std.bytes.Bytes.new()
+    short_fmt.push_str("RIFF0000WAVEfmt ")
+    push_u32_le(mut short_fmt, 4u32)
+    push_u16_le(mut short_fmt, 1u16)
+    push_u16_le(mut short_fmt, 1u16)
+    for _ in 0..16 { short_fmt.push_byte(0u8) }
+    assert !wav_is_mono(short_fmt.into_vec().view_of())
+}
+
+test "verify.compare: audio.encode_wav_i16 round-trips through probe_wav_blood" {
+    verify.compare<(u32, u64), u64>(
+        .{ name: "wav_encode_probe_diff", seed: 809u64, trials: 80u64, shrink_replays: 128u64 },
+        { mut t: std.Tape =>
+            let rates: [u32; 4] = [16000u32, 24000u32, 44100u32, 48000u32]
+            let sr = rates[t.pick(4u64)]
+            let frames = t.uint_span(48u64, 2400u64)
+            (sr, frames)
+        },
+        { pair: (u32, u64) =>
+            let (sr, frames) = pair
+            let got = 0u64
+            provide { std.sys.MemFs } {
+                let buf = audio.Buffer { sample_rate: sr, samples: Vec.filled<f32>(frames * 2u64, 0.1f32) }
+                if (try audio.encode_wav_i16(buf)) is .Ok(wav) {
+                    if (try std.sys.Fs.write_atomic("/enc.wav", wav.view_of())).is_ok() {
+                        if probe_wav_blood("/enc.wav") is .Some(info) { got = info.ms }
+                    }
+                }
+            }
+            got
+        },
+        { pair: (u32, u64) =>
+            let (sr, frames) = pair
+            std.f64.floor((frames.to_f64() * 1000.0) / sr.to_f64() + 0.5).to_u64()
+        },
+    )
+}
+
+@derive(std.Eq)
+priv struct SpeedDiffInput {
+    points: Vec<SpeedPoint>,
+    len_ms: u64,
+    query_ms: u64,
+}
+
+impl std.Show for SpeedDiffInput {
+    fn show(x: SpeedDiffInput, mut out: str) {
+        out.push("SpeedDiffInput(n=${x.points.len()}, len=${x.len_ms}, q=${x.query_ms})")
+    }
+}
+
+/// Independent midpoint-rule reference integrator (exact on piecewise-linear curves when
+/// evaluated directly on each segment without calling production helpers).
+priv fn ref_integrate_speed_rounded(inp: SpeedDiffInput) -> u64 {
+    let len_f = inp.len_ms.to_f64()
+    let q_f = std.num.min(inp.query_ms, inp.len_ms).to_f64()
+    if len_f <= 0.0 || q_f <= 0.0 || inp.points.is_empty() { return 0u64 }
+    let area = 0.0
+    for i in 1..inp.points.len() {
+        let p0 = inp.points[i - 1]
+        let p1 = inp.points[i]
+        let a = p0.t * len_f
+        let b = p1.t * len_f
+        if b <= a || q_f <= a { continue }
+        let hi = std.num.min(b, q_f)
+        let frac = ((a + hi) * 0.5 - a) / (b - a)
+        let rate = (p0.speed + (p1.speed - p0.speed) * frac) / 100.0
+        area += (hi - a) * rate
+    }
+    std.f64.round(area * 100.0).to_u64()
+}
+
+test "verify.compare: integrate_speed_points matches independent midpoint oracle" {
+    verify.compare<SpeedDiffInput, u64>(
+        .{ name: "speed_integral_diff", seed: 909u64, trials: 200u64, shrink_replays: 256u64 },
+        { mut t: std.Tape =>
+            let raw = gen_raw_speed_points(mut t)
+            let pts = match (try normalize_speed_points(raw)) {
+                .Ok(v) => v,
+                .Err(_) => [SpeedPoint { t: 0.0, speed: 100.0 }, SpeedPoint { t: 1.0, speed: 100.0 }].to_vec(),
+            }
+            let len_ms = t.uint_span(200u64, 10000u64)
+            let query_ms = t.uint_span(0u64, len_ms)
+            SpeedDiffInput { points: pts, len_ms, query_ms }
+        },
+        { inp: SpeedDiffInput =>
+            std.f64.round(integrate_speed_points(inp.points, inp.len_ms.to_f64(), inp.query_ms.to_f64(), false) * 100.0).to_u64()
+        },
+        { inp: SpeedDiffInput => ref_integrate_speed_rounded(inp) },
+    )
+}
