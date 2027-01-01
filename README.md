@@ -4,8 +4,8 @@ Crimson is a free, open-source video studio for Mac, Windows and Linux. Direct a
 
 ## Current release
 
-- **Current version:** **2.5.3** (macOS Apple silicon) · **2.5.0** (Windows x64 & Linux x86-64 / ARM64)
-- **Highlights:** Prompt-driven 3D direction with strict Bloodshot/Baku routing (no hardcoded stock object defaults), bundled Explore Demo Project & interactive Getting Started walkthrough, 16 SPP Bloodshot defaults, beat cuts, speed ramps, transitions, smart reframing, tracking, Vision matting, color grading & `.cube` LUTs, 18 motion-graphics templates, and the pure-Blood 5-bus audio mixer.
+- **Current version:** **2.5.4** (macOS Apple silicon) · **2.5.0** (Windows x64 & Linux x86-64 / ARM64)
+- **Highlights:** Bundled Metal GPU OpenImageDenoise (OIDN) and clean-shadow Bloodshot defaults across Mac, Windows and Linux, prompt-driven 3D direction with strict Bloodshot/Baku routing (no hardcoded stock object defaults), bundled Explore Demo Project & interactive Getting Started walkthrough, beat cuts, speed ramps, transitions, smart reframing, tracking, Vision matting, color grading & `.cube` LUTs, 18 motion-graphics templates, and the pure-Blood 5-bus audio mixer.
 - See the [release notes and version history](#release-notes-and-history) at the bottom for full changelogs.
 
 **[Watch The Trouble With One Drop · 1:26](https://designxdevelop.com/tools/crimson/#theater)** · [Download Crimson](#make-your-first-video) · [Open four starter projects](https://designxdevelop.com/tools/crimson/crimson-2-starter-scenes.zip) · [Docs and prompts](https://designxdevelop.com/tools/crimson/docs/)
