@@ -174,6 +174,7 @@ Use Crimson tools to update projects. Do not write `project.json` directly while
 
 - `kind`: `website`, `title_card`, `bloodshot_3d`, `baku_3d`, `blender_3d`, `gemini_image`, `gemini_veo`, `media`
 - Use `bloodshot_3d` only when the brief literally calls for extruded lettering (`title_monolith`), a framed screen (`device_showcase`), or a standalone slab (`monolith`), lathe-turned vessel (`vessel`) or stoppered bottle (`perfume`). Never substitute a Bloodshot preset shape for an unrelated subject; use `baku_3d` with `directed` scenes for any other 3D object, connected set or local geometry. Verify availability with `crimson_doctor`.
+- When writing custom Bloodshot `.blood` scenes for `crimson film-code`, avoid blotchy shadows by using `bounces: 6–8`, `min_spp: min(samples, 16)`, `candidates: 4, neighbours: 4`, and `Temporal3D` on non-glass motion shots. On Apple silicon Macs, Crimson automatically enables Metal GPU OIDN (`BLOODSHOT_DENOISE=oidn`) whenever Metal OIDN is bundled or installed.
 - `prompt` of a `website`: the address. Several addresses with spaces between them make a wall. With one address a wall shows that site's own pages
 - `camera_motion` of a `website`: `static` holds the top of the page, `fly` swings it in, `wall` is a tilted wall of pages, anything else scrolls
 - `camera_motion` of an AI picture: `zoom_in`, `zoom_out`, `pan_left`, `pan_right`, `static`

@@ -50,7 +50,7 @@ Use a trusted, prepared copy of the [pinned release](../bridges/bloodshot/releas
   tar -xzf source.tar.gz -C source --strip-components 1
   cd source
   unset BLOOD_BIN BLOOD_STD_STORE BLOOD_DB
-  ./scripts/bloodshot setup --no-oidn
+  ./scripts/bloodshot setup
   cd ..
   mv source "$base/0.1.2"
 )
@@ -81,6 +81,8 @@ For a source build without Crimson’s managed Python, set `CRIMSON_FILM_PYTHON`
 ### Check the renderer
 
 For a different prepared folder, set `CRIMSON_BLOODSHOT_SOURCE` to its absolute path. Crimson checks the compiler pin and version, the revision of a Git checkout and the host file it adapts for your platform. This cannot authenticate a modified source tree. Crimson copies the engine, compiler and your source into a temporary directory. It uses the same Metal scheduling patch on Mac, full-resolution pose handling on Windows and Linux, and shader conversions on Linux as the packaged studio. The bridge performs no automatic installation.
+
+On Apple silicon Macs, Crimson automatically enables Bloodshot’s Metal GPU OpenImageDenoise runtime (`BLOODSHOT_DENOISE=oidn`, `BLOODSHOT_DENOISE_QUALITY=high`) whenever Metal OIDN is bundled in `Crimson.app` or installed at `~/.local/opt/oidn`. Set `BLOODSHOT_DENOISE=off` to fall back to the built-in spatial à-trous filter.
 
 On Linux and Windows, set `BLOODSHOT_GPU_INFO=1` to see the selected adapter. Windows selects Vulkan or Direct3D 12 automatically. Set `BLOODSHOT_WGPU_BACKEND` to `vulkan` or `d3d12` to choose one. Some materials and volumes require Bloodshot’s CPU tracer. Set `BLOODSHOT_TRACE=wgpu` to fail on those scenes instead of falling back, then check the adapter log to distinguish hardware from a software Vulkan driver.
 

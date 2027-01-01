@@ -99,6 +99,22 @@ cp -R "${ROOT}/.opencode" "${APP}/Contents/Resources/.opencode"
 cp -R "${ROOT}/skills" "${APP}/Contents/Resources/skills"
 find "${APP}/Contents/Resources" -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null || true
 
+# Bundle Metal-enabled OpenImageDenoise (OIDN) alongside crimson_studio when present so
+# Bloodshot renders default to GPU AI denoising out of the box on Apple silicon Macs.
+OIDN_PREFIX="${CRIMSON_OIDN_PREFIX:-${HOME}/.local/opt/oidn}"
+if [[ "$(uname -m)" == arm64 && -f "${OIDN_PREFIX}/lib/libOpenImageDenoise.dylib" ]] && \
+   compgen -G "${OIDN_PREFIX}/lib/libOpenImageDenoise_device_metal*.dylib" >/dev/null; then
+  OIDN_DEST="${APP}/Contents/Resources/bridges/bloodshot/oidn"
+  mkdir -p "${OIDN_DEST}/lib"
+  cp -a "${OIDN_PREFIX}/lib"/libOpenImageDenoise*.dylib "${OIDN_DEST}/lib/"
+  if compgen -G "${OIDN_PREFIX}/lib/libtbb*.dylib" >/dev/null; then
+    cp -a "${OIDN_PREFIX}/lib"/libtbb*.dylib "${OIDN_DEST}/lib/"
+  fi
+  if [[ -f "${OIDN_PREFIX}/doc/LICENSE.txt" ]]; then
+    cp "${OIDN_PREFIX}/doc/LICENSE.txt" "${OIDN_DEST}/LICENSE.txt"
+  fi
+fi
+
 echo "==> 3. Generating AppIcon.icns..."
 swift "${ROOT}/scripts/make-icon.swift" "${ROOT}/macos/AppIcon.svg" "${APP}/Contents/Resources/AppIcon.icns"
 
@@ -121,6 +137,13 @@ else
   for tool in "${tools[@]}"; do
     codesign --force --options runtime --timestamp --sign "${IDENTITY}" "${APP}/Contents/Resources/bridges/${tool}"
   done
+  if [[ -d "${APP}/Contents/Resources/bridges/bloodshot/oidn/lib" ]]; then
+    for dylib in "${APP}/Contents/Resources/bridges/bloodshot/oidn/lib"/*.dylib; do
+      if [[ -f "$dylib" && ! -L "$dylib" ]]; then
+        codesign --force --options runtime --timestamp --sign "${IDENTITY}" "$dylib"
+      fi
+    done
+  fi
   codesign --force --options runtime --timestamp \
     --entitlements "${ROOT}/macos/Crimson.entitlements" \
     --sign "${IDENTITY}" "${APP}/Contents/MacOS/Crimson"

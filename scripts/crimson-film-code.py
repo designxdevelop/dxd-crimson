@@ -221,14 +221,48 @@ def prepare_linux(folder):
         unit.write_text(text + "\n" + half, encoding="utf-8")
 
 
+BLENDER_OIDN = Path("/Applications/Blender.app/Contents/Resources/lib/libOpenImageDenoise.dylib")
+
+
+def has_metal_oidn(lib_path):
+    if not lib_path or not lib_path.is_file():
+        return False
+    parent = lib_path.parent
+    return any(p.is_file() for p in parent.glob("libOpenImageDenoise_device_metal*.dylib"))
+
+
+def metal_oidn_lib():
+    candidates = []
+    explicit = os.environ.get("BLOODSHOT_OIDN_LIB", "").strip()
+    if explicit:
+        candidates.append(Path(explicit))
+    candidates.append(BRIDGE / "oidn/lib/libOpenImageDenoise.dylib")
+    home = os.environ.get("HOME", "").strip()
+    if home:
+        candidates.append(Path(home) / ".local/opt/oidn/lib/libOpenImageDenoise.dylib")
+    candidates.append(BLENDER_OIDN)
+    for path in candidates:
+        if has_metal_oidn(path):
+            return path
+    return None
+
+
 def build_environment(host, source, folder, store, probe):
     keep = ("HOME", "USER", "TMPDIR", "LANG", "DEVELOPER_DIR", "BLOODSHOT_GPU_INFO",
-            "BLOODSHOT_TRACE", "BLOODSHOT_WGPU_BACKEND")
+            "BLOODSHOT_TRACE", "BLOODSHOT_WGPU_BACKEND", "BLOODSHOT_DENOISE",
+            "BLOODSHOT_DENOISE_QUALITY", "BLOODSHOT_DENOISE_AUX", "BLOODSHOT_DENOISE_F32",
+            "BLOODSHOT_OIDN_LIB", "BLOODSHOT_TEMPORAL_MERGE")
     if host == "Windows":
         keep += ("SystemRoot", "WINDIR", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "ProgramData")
     if host == "Linux":
         keep += ("XDG_RUNTIME_DIR", "XDG_CACHE_HOME", "XDG_DATA_HOME", "WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER")
     env = {k: os.environ[k] for k in keep if k in os.environ}
+    if host == "Darwin" and "BLOODSHOT_DENOISE" not in os.environ:
+        oidn = metal_oidn_lib()
+        if oidn is not None:
+            env["BLOODSHOT_DENOISE"] = "oidn"
+            env.setdefault("BLOODSHOT_OIDN_LIB", str(oidn))
+            env.setdefault("BLOODSHOT_DENOISE_QUALITY", "high")
     # The staged compiler must not switch to a different global toolchain.
     env.update(BLOOD_TOOLCHAIN="local", BLOOD_CACHE_DIR=str(folder.parent / "cache"),
                BLOOD_STD_STORE=str(folder / store), BLOODSHOT_ROOT=str(folder))

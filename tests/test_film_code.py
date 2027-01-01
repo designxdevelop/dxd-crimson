@@ -263,6 +263,32 @@ class FilmCode(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "prepared source needs"):
                         film_code.prepared_source(system)
 
+    def test_darwin_environment_auto_enables_metal_oidn_and_respects_opt_out(self):
+        oidn_dir = self.home / ".local/opt/oidn/lib"
+        oidn_dir.mkdir(parents=True)
+        oidn_lib = oidn_dir / "libOpenImageDenoise.dylib"
+        oidn_lib.write_bytes(b"oidn")
+        stage = self.home / "stage"
+        std = Path(".toolchain/std-store")
+        probe = self.home / "tools/ffprobe"
+        with patch.object(film_code, "BRIDGE", self.home / "empty-bridge"), \
+                patch.object(film_code, "BLENDER_OIDN", self.home / "no-blender/libOpenImageDenoise.dylib"):
+            # CPU-only OIDN without Metal device dylib must not enable OIDN.
+            with patch.dict(os.environ, {"HOME": str(self.home)}, clear=True):
+                env = film_code.build_environment("Darwin", self.home, stage, std, probe)
+                self.assertNotIn("BLOODSHOT_DENOISE", env)
+            # Metal device dylib enables OIDN automatically on macOS.
+            (oidn_dir / "libOpenImageDenoise_device_metal.2.5.1.dylib").write_bytes(b"metal")
+            with patch.dict(os.environ, {"HOME": str(self.home)}, clear=True):
+                env = film_code.build_environment("Darwin", self.home, stage, std, probe)
+                self.assertEqual(env["BLOODSHOT_DENOISE"], "oidn")
+                self.assertEqual(env["BLOODSHOT_OIDN_LIB"], str(oidn_lib))
+                self.assertEqual(env["BLOODSHOT_DENOISE_QUALITY"], "high")
+            # Explicit BLOODSHOT_DENOISE=off is preserved and never overridden.
+            with patch.dict(os.environ, {"HOME": str(self.home), "BLOODSHOT_DENOISE": "off"}, clear=True):
+                env = film_code.build_environment("Darwin", self.home, stage, std, probe)
+                self.assertEqual(env["BLOODSHOT_DENOISE"], "off")
+
     @unittest.skipUnless(BINARY.is_file(), "built Crimson CLI")
     def test_cli_requires_explicit_source_and_toolchain(self):
         untrusted = Path(self.env["CRIMSON_ROOT"]) / "scripts"
