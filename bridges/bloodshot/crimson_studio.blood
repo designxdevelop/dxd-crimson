@@ -1659,8 +1659,20 @@ priv struct FilmKey {
 }
 
 @derive(std.Json)
+priv struct MotionBeat {
+    t: f32 = 0.0, kind: str = "wave", side: str = "right", amount: f32 = 1.0
+}
+
+@derive(std.Json)
+priv struct FilmMotion {
+    preset: str = "walk_cycle", speed: f32 = 1.35, turn: f32 = 0.0, seed: u64 = 1, intensity: f32 = 1.0
+    events: Vec<MotionBeat> = []
+}
+
+@derive(std.Json)
 priv struct FilmActor {
     id: str, color: str, accent: str, scale: f32, style: str, keys: Vec<FilmKey>
+    motion: Option<FilmMotion> = .None
 }
 
 @derive(std.Json)
@@ -1714,14 +1726,25 @@ priv fn read_film(data: str) -> FilmData fails { bloodshot.Error } {
     for actor in book.actors {
         if !valid_rgb(actor.color) || !valid_rgb(actor.accent) || actor.keys.is_empty() || actor.keys[0].t != 0.0 ||
             actor.keys.len() > 64 || !(actor.scale >= 0.1 && actor.scale <= 5.0) ||
-            !["scout", "robot", "sprout"].any(|s| s == actor.style) { fail bad }
+            !["human", "scout", "robot", "sprout"].any(|s| s == actor.style) { fail bad }
         let previous = -1.0f32
         for key in actor.keys {
             if !valid_xyz(key.at) || !(key.t > previous && key.t >= 0.0 && key.t <= 1.0 &&
                 key.weight >= 0.0 && key.weight <= 1.0 && std.f32.abs(key.yaw) <= 720.0) ||
-                !["idle", "wave", "reach", "walk", "jump", "bow", "cheer"].any(|s| s == key.pose) ||
+                !["idle", "walk", "run", "jump", "crouch", "sit", "wave", "point", "reach", "lift", "bow", "cheer"].any(|s| s == key.pose) ||
                 !["calm", "happy", "surprised", "blink"].any(|s| s == key.face) { fail bad }
             previous = key.t
+        }
+        if actor.motion is .Some(m) {
+            if !["walk_cycle", "coordinated_run", "sprint_turn", "turn_and_wave", "dialogue_explain", "lift_and_hold",
+                  "stair_climb", "stair_descent", "vault_leap", "sit_and_look", "duck_walk", "hero_celebrate"].any(|s| s == m.preset) ||
+                !(m.speed >= 0.2 && m.speed <= 6.0 && std.f32.abs(m.turn) <= 360.0 && m.intensity >= 0.1 && m.intensity <= 2.0) ||
+                m.seed > 65535 || m.events.len() > 24 { fail bad }
+            for ev in m.events {
+                if !(ev.t >= 0.0 && ev.t <= 1.0 && ev.amount >= 0.0 && ev.amount <= 1.0) ||
+                    !["look", "weight_shift", "wave", "point", "nod", "turn", "crouch", "lift", "jump", "step"].any(|s| s == ev.kind) ||
+                    !["left", "right", "both"].any(|s| s == ev.side) { fail bad }
+            }
         }
     }
     let last = -1.0f32
@@ -1839,8 +1862,291 @@ priv fn stage_set(r: FilmRig, mut scene: bloodshot.Scene3D) {
 @derive(Copy)
 priv struct Acting {
     at: bloodshot.V3, yaw: f32
-    walk: f32, wave: f32, reach: f32, jump: f32, bow: f32, cheer: f32
+    walk: f32, run: f32, wave: f32, point: f32, reach: f32, lift: f32
+    jump: f32, bow: f32, cheer: f32, sit: f32
     happy: f32, surprise: f32, shut: f32, crouch: f32
+}
+
+priv fn motion_bell(t: f32, center: f32, width: f32) -> f32 {
+    let d = std.f32.abs(t - center) / std.f32.max(width, 0.01)
+    if d >= 1.0 { return 0.0 }
+    let u = 1.0 - d
+    u * u * (3.0 - 2.0 * u)
+}
+
+priv fn motion_smooth(u: f32) -> f32 {
+    let c = ui.clamp01(u)
+    c * c * (3.0 - 2.0 * c)
+}
+
+/// Evaluates an articulated humanoid frame (pelvis + spine + head + L/R arm & leg Euler angles)
+/// for either a procedural `FilmMotion` starting point or standard `Acting` keyframes.
+@derive(Copy)
+priv struct HumanPose {
+    at: bloodshot.V3, yaw: f32, pelvis_y: f32
+    pelvis_pitch: f32, pelvis_roll: f32
+    spine_pitch: f32, spine_yaw: f32, spine_roll: f32
+    head_pitch: f32, head_yaw: f32, head_roll: f32
+    l_arm_pitch: f32, l_arm_roll: f32, l_elbow_pitch: f32, l_elbow_roll: f32
+    r_arm_pitch: f32, r_arm_roll: f32, r_elbow_pitch: f32, r_elbow_roll: f32
+    l_thigh_pitch: f32, l_knee_pitch: f32
+    r_thigh_pitch: f32, r_knee_pitch: f32
+}
+
+priv fn solve_motion_pose(actor: FilmActor, a: Acting, clock: FilmClock) -> HumanPose {
+    let p = HumanPose {
+        at: a.at, yaw: a.yaw, pelvis_y: 0.91 + 0.54 * a.jump - 0.22 * a.crouch - 0.36 * a.sit
+        pelvis_pitch: 0.14 * a.run + 0.22 * a.crouch + 0.55 * a.bow
+        pelvis_roll: 0.0
+        spine_pitch: 0.12 * a.run + 0.20 * a.bow + 0.16 * a.crouch
+        spine_yaw: 0.0, spine_roll: 0.0
+        head_pitch: 0.22 * a.bow - 0.10 * a.surprise - 0.12 * a.cheer
+        head_yaw: 0.0, head_roll: 0.06 * a.wave + 0.04 * a.happy
+        l_arm_pitch: 0.08 - 0.95 * a.reach - 0.95 * a.lift
+        l_arm_roll: 0.16 + 2.15 * a.cheer + 0.65 * a.jump
+        l_elbow_pitch: -0.28 - 0.75 * a.lift - 0.25 * a.reach, l_elbow_roll: 0.28 * a.cheer
+        r_arm_pitch: 0.08 - 0.95 * a.reach - 1.05 * a.point - 0.95 * a.lift - 0.32 * a.wave
+        r_arm_roll: -0.16 - 1.50 * a.wave - 2.15 * a.cheer - 0.65 * a.jump
+        r_elbow_pitch: -0.28 - 0.75 * a.lift - 0.25 * a.reach - 0.35 * a.wave
+        r_elbow_roll: -(a.wave * (0.80 + 0.44 * std.f32.sin(12.0 * clock.seconds)) + 0.28 * a.cheer)
+        l_thigh_pitch: -0.58 * a.crouch - 1.38 * a.sit - 0.25 * a.jump
+        l_knee_pitch: 0.98 * a.crouch + 1.38 * a.sit + 0.48 * a.jump
+        r_thigh_pitch: -0.58 * a.crouch - 1.38 * a.sit - 0.25 * a.jump
+        r_knee_pitch: 0.98 * a.crouch + 1.38 * a.sit + 0.48 * a.jump
+    }
+    let gait = a.walk + a.run * 1.4
+    if gait > 0.01 && actor.motion.is_none() {
+        let freq = if a.run > a.walk { 2.25f32 } else { 1.45f32 }
+        let s = std.f32.sin(clock.seconds * freq * std.f32.TAU)
+        let amp = std.f32.min(1.3, gait)
+        p.pelvis_y += (1.0 - s * s) * 0.042 * amp
+        p.spine_yaw = -s * 0.12 * amp
+        p.l_thigh_pitch -= s * 0.52 * amp
+        p.r_thigh_pitch += s * 0.52 * amp
+        p.l_knee_pitch += std.f32.max(0.0, s) * (0.58 + 0.55 * a.run)
+        p.r_knee_pitch += std.f32.max(0.0, -s) * (0.58 + 0.55 * a.run)
+        p.l_arm_pitch += s * (0.48 + 0.35 * a.run)
+        p.r_arm_pitch -= s * (0.48 + 0.35 * a.run)
+        p.l_elbow_pitch -= 0.25 * a.walk + 0.95 * a.run
+        p.r_elbow_pitch -= 0.25 * a.walk + 0.95 * a.run
+    }
+    let .Some(m) = actor.motion else { return p }
+
+    let t = clock.t
+    let dur = std.f32.max(clock.span, 0.25)
+    let sec = t * dur
+    let base = actor.keys[0]
+    let x0 = base.at[0]
+    let y0 = base.at[1]
+    let z0 = base.at[2]
+    let yaw0 = base.yaw * RAD
+    let turn_rad = m.turn * RAD
+    let amp = std.f32.max(0.1, std.f32.min(2.0, m.intensity))
+    let seed_phase = (varied(m.seed, 0) * 2.0 - 1.0) * 0.12
+    let seed_cad = 1.0 + (varied(m.seed, 1) * 2.0 - 1.0) * 0.05
+    let seed_head = (varied(m.seed, 2) * 2.0 - 1.0) * 0.12
+    let breath = std.f32.sin(sec * 2.1 + seed_phase * 4.0) * 0.015 * amp
+
+    let h = HumanPose {
+        at: v(x0, y0, z0), yaw: yaw0, pelvis_y: 0.91
+        pelvis_pitch: 0.0, pelvis_roll: 0.0
+        spine_pitch: breath, spine_yaw: 0.0, spine_roll: 0.0
+        head_pitch: 0.0, head_yaw: seed_head * 0.4, head_roll: 0.0
+        l_arm_pitch: 0.06, l_arm_roll: 0.14, l_elbow_pitch: -0.24, l_elbow_roll: 0.0
+        r_arm_pitch: 0.06, r_arm_roll: -0.14, r_elbow_pitch: -0.24, r_elbow_roll: 0.0
+        l_thigh_pitch: 0.0, l_knee_pitch: 0.04, r_thigh_pitch: 0.0, r_knee_pitch: 0.04
+    }
+
+    if m.preset == "walk_cycle" || m.preset == "coordinated_run" || m.preset == "sprint_turn" || m.preset == "duck_walk" {
+        let is_run = m.preset == "coordinated_run" || m.preset == "sprint_turn"
+        let is_duck = m.preset == "duck_walk"
+        let spd = m.speed
+        let hdg = yaw0 + turn_rad * t
+        if std.f32.abs(turn_rad) < 0.001 {
+            h.at = v(x0 + std.f32.sin(yaw0) * spd * sec, y0, z0 + std.f32.cos(yaw0) * spd * sec)
+        } else {
+            let radius = spd * dur / turn_rad
+            h.at = v(x0 + radius * (std.f32.cos(yaw0) - std.f32.cos(hdg)), y0, z0 + radius * (std.f32.sin(hdg) - std.f32.sin(yaw0)))
+        }
+        h.yaw = hdg
+        let freq = if is_run { (1.45 + spd * 0.18) * seed_cad } else if is_duck { (0.95 + spd * 0.22) * seed_cad } else { (0.85 + spd * 0.35) * seed_cad }
+        let s = std.f32.sin(sec * freq * std.f32.TAU + seed_phase)
+        let bank = std.f32.max(-0.35, std.f32.min(0.35, turn_rad / dur * (if is_run { 0.28 } else { 0.10 }))) * amp
+        h.pelvis_y = 0.91 - (if is_duck { 0.24 * amp } else if is_run { 0.05 * amp } else { 0.015 }) +
+            (if is_run { (s * s) * 0.085 * amp } else { (1.0 - s * s) * 0.036 * amp })
+        h.pelvis_pitch = if is_run { 0.16 * amp } else if is_duck { 0.26 * amp } else { 0.04 }
+        h.pelvis_roll = -bank + s * 0.045 * amp
+        h.spine_pitch = (if is_run { 0.14 } else if is_duck { 0.20 } else { 0.03 }) * amp
+        h.spine_yaw = -s * (if is_run { 0.20 } else { 0.12 }) * amp
+        h.spine_roll = -bank * 0.5
+        h.head_pitch = if is_duck { -0.22 * amp } else if is_run { -0.10 * amp } else { -0.04 }
+        let leg = (if is_run { 0.78 } else if is_duck { 0.42 } else { 0.46 }) * amp
+        let kb = if is_duck { 0.85 * amp } else if is_run { 0.32 } else { 0.10 }
+        h.l_thigh_pitch = -s * leg - (if is_duck { 0.48 * amp } else { 0.0 })
+        h.r_thigh_pitch = s * leg - (if is_duck { 0.48 * amp } else { 0.0 })
+        h.l_knee_pitch = kb + std.f32.max(0.0, s) * (if is_run { 1.15 } else { 0.55 }) * amp
+        h.r_knee_pitch = kb + std.f32.max(0.0, -s) * (if is_run { 1.15 } else { 0.55 }) * amp
+        let arm = (if is_run { 0.82 } else if is_duck { 0.35 } else { 0.45 }) * amp
+        let eb = if is_run { -1.35 } else if is_duck { -0.65 } else { -0.32 }
+        h.l_arm_pitch = s * arm
+        h.r_arm_pitch = -s * arm
+        h.l_arm_roll = if is_duck { 0.45 * amp } else { 0.12 }
+        h.r_arm_roll = if is_duck { -0.45 * amp } else { -0.12 }
+        h.l_elbow_pitch = eb - std.f32.max(0.0, -s) * 0.28 * amp
+        h.r_elbow_pitch = eb - std.f32.max(0.0, s) * 0.28 * amp
+    } else if m.preset == "turn_and_wave" {
+        let shift = motion_bell(t, 0.22, 0.22) * amp
+        let pivot = motion_smooth((t - 0.08) / 0.34)
+        let hdg = yaw0 + turn_rad * pivot
+        let wave = motion_bell(t, 0.62, 0.34) * amp
+        let osc = std.f32.sin((t - 0.35) * 4.0 * std.f32.TAU + seed_phase)
+        let nod = motion_bell(t, 0.72, 0.14) * amp
+        h.at = v(x0 + 0.06 * shift * std.f32.cos(hdg), y0, z0 - 0.06 * shift * std.f32.sin(hdg))
+        h.yaw = hdg
+        h.pelvis_roll = 0.05 * shift
+        h.spine_yaw = 0.14 * pivot * amp
+        h.spine_roll = -0.06 * wave
+        h.head_pitch = 0.22 * nod
+        h.head_roll = 0.08 * wave
+        h.r_arm_pitch = -0.35 * wave
+        h.r_arm_roll = -0.14 - 1.55 * wave
+        h.r_elbow_pitch = -0.45 * wave
+        h.r_elbow_roll = -(0.85 + 0.45 * osc) * wave
+    } else if m.preset == "dialogue_explain" {
+        let sway = std.f32.sin(sec * 1.15 + seed_phase) * 0.055 * amp
+        let pt = motion_bell(t, 0.30, 0.22) * amp
+        let wide = motion_bell(t, 0.68, 0.26) * amp
+        let nod = motion_bell(t, 0.52, 0.12) * amp
+        let hdg = yaw0 + turn_rad * motion_smooth(t)
+        h.at = v(x0 + sway * std.f32.cos(hdg), y0, z0 - sway * std.f32.sin(hdg))
+        h.yaw = hdg
+        h.pelvis_roll = sway * 0.8
+        h.spine_pitch = 0.04 * (pt + wide)
+        h.spine_yaw = 0.14 * pt - 0.06 * sway
+        h.head_pitch = 0.20 * nod - 0.05 * pt
+        h.head_yaw = -0.14 * sway + seed_head
+        h.r_arm_pitch = -0.95 * pt - 0.55 * wide
+        h.r_arm_roll = -0.14 - 0.38 * wide
+        h.r_elbow_pitch = -0.42 * pt - 0.95 * wide
+        h.l_arm_pitch = -0.52 * wide - 0.18 * pt
+        h.l_arm_roll = 0.14 + 0.38 * wide
+        h.l_elbow_pitch = -0.92 * wide - 0.30
+    } else if m.preset == "lift_and_hold" {
+        let squat = motion_bell(t, 0.34, 0.30) * amp
+        let raise = motion_smooth((t - 0.38) / 0.40) * amp
+        h.yaw = yaw0 + turn_rad * motion_smooth(t)
+        h.pelvis_y = 0.91 - 0.34 * squat
+        h.pelvis_pitch = 0.28 * squat
+        h.spine_pitch = 0.34 * squat - 0.06 * raise
+        h.head_pitch = -0.18 * squat + 0.06 * raise
+        h.l_thigh_pitch = -0.95 * squat; h.r_thigh_pitch = -0.95 * squat
+        h.l_knee_pitch = 1.55 * squat; h.r_knee_pitch = 1.55 * squat
+        h.l_arm_pitch = -0.65 * squat - 1.05 * raise; h.r_arm_pitch = -0.65 * squat - 1.05 * raise
+        h.l_elbow_pitch = -0.35 * squat - 1.10 * raise; h.r_elbow_pitch = -0.35 * squat - 1.10 * raise
+    } else if m.preset == "stair_climb" || m.preset == "stair_descent" {
+        let climbing = m.preset == "stair_climb"
+        let spd = m.speed
+        let hdg = yaw0 + turn_rad * t
+        let dist = spd * 0.65 * sec
+        let elev = spd * sec * (if climbing { 0.42 } else { -0.42 }) * 0.55
+        let s = std.f32.sin(sec * (1.05 + spd * 0.28) * seed_cad * std.f32.TAU + seed_phase)
+        let lu = std.f32.max(0.0, s)
+        let ru = std.f32.max(0.0, -s)
+        h.at = v(x0 + std.f32.sin(hdg) * dist, std.f32.max(0.0, y0 + elev), z0 + std.f32.cos(hdg) * dist)
+        h.yaw = hdg
+        h.pelvis_y = 0.91 + (s * s) * 0.045 * amp
+        h.pelvis_pitch = if climbing { 0.16 * amp } else { -0.08 * amp }
+        h.spine_pitch = if climbing { 0.14 * amp } else { -0.06 * amp }
+        h.head_pitch = if climbing { -0.10 } else { 0.18 }
+        h.l_thigh_pitch = -(if climbing { 0.35 + 0.72 * lu } else { 0.25 + 0.35 * lu }) * amp
+        h.r_thigh_pitch = -(if climbing { 0.35 + 0.72 * ru } else { 0.25 + 0.35 * ru }) * amp
+        h.l_knee_pitch = (0.28 + 0.95 * lu) * amp
+        h.r_knee_pitch = (0.28 + 0.95 * ru) * amp
+        h.l_arm_pitch = s * 0.52 * amp; h.r_arm_pitch = -s * 0.52 * amp
+        h.l_arm_roll = if climbing { 0.18 } else { 0.42 * amp }
+        h.r_arm_roll = if climbing { -0.18 } else { -0.42 * amp }
+        h.l_elbow_pitch = -0.68; h.r_elbow_pitch = -0.68
+    } else if m.preset == "vault_leap" {
+        let spd = m.speed
+        let hdg = yaw0 + turn_rad * t
+        let flight = motion_bell(t, 0.52, 0.24) * amp
+        let land = motion_bell(t, 0.82, 0.14) * amp
+        let s = std.f32.sin(sec * 2.2 * seed_cad * std.f32.TAU + seed_phase) * (1.0 - flight)
+        h.at = v(x0 + std.f32.sin(hdg) * spd * sec, y0, z0 + std.f32.cos(hdg) * spd * sec)
+        h.yaw = hdg
+        h.pelvis_y = 0.91 + 0.62 * flight - 0.22 * land
+        h.pelvis_pitch = 0.34 * flight + 0.22 * land
+        h.pelvis_roll = -0.24 * flight
+        h.spine_pitch = 0.26 * flight + 0.15 * land
+        h.l_thigh_pitch = -1.10 * flight - 0.55 * land - s * 0.65
+        h.r_thigh_pitch = -0.95 * flight - 0.55 * land + s * 0.65
+        h.l_knee_pitch = 1.45 * flight + 0.95 * land + std.f32.max(0.0, s) * 0.9
+        h.r_knee_pitch = 1.35 * flight + 0.95 * land + std.f32.max(0.0, -s) * 0.9
+        h.r_arm_pitch = -0.95 * flight - s * 0.75; h.r_arm_roll = -0.45 * flight - 0.15
+        h.l_arm_pitch = -0.45 * flight + s * 0.75; h.l_arm_roll = 0.55 * flight + 0.15
+        h.l_elbow_pitch = -0.95; h.r_elbow_pitch = -0.55 * (1.0 - flight)
+    } else if m.preset == "sit_and_look" {
+        let seated = motion_smooth(t / 0.25) * amp
+        let scan = std.f32.sin(sec * 1.1 + seed_phase) * 0.45 * amp
+        h.yaw = yaw0 + turn_rad * motion_smooth(t)
+        h.pelvis_y = 0.91 - 0.38 * seated
+        h.spine_pitch = 0.08 * seated + breath
+        h.spine_yaw = scan * 0.18
+        h.head_yaw = scan
+        h.l_thigh_pitch = -1.42 * seated; h.r_thigh_pitch = -1.42 * seated
+        h.l_knee_pitch = 1.42 * seated; h.r_knee_pitch = 1.42 * seated
+        h.l_arm_pitch = -0.32 * seated; h.r_arm_pitch = -0.32 * seated
+        h.l_elbow_pitch = -0.78 * seated; h.r_elbow_pitch = -0.78 * seated
+    } else {
+        // hero_celebrate
+        let crouch = (motion_bell(t, 0.22, 0.15) + motion_bell(t, 0.78, 0.15)) * amp
+        let flight = motion_bell(t, 0.50, 0.20) * amp
+        let cheer = motion_bell(t, 0.52, 0.35) * amp
+        h.yaw = yaw0 + turn_rad * motion_smooth(t)
+        h.pelvis_y = 0.91 + 0.48 * flight - 0.20 * crouch
+        h.pelvis_pitch = 0.14 * crouch - 0.08 * flight
+        h.spine_pitch = 0.12 * crouch - 0.10 * cheer
+        h.head_pitch = -0.16 * cheer
+        h.l_thigh_pitch = -0.58 * crouch - 0.25 * flight; h.r_thigh_pitch = -0.58 * crouch - 0.25 * flight
+        h.l_knee_pitch = 0.95 * crouch + 0.48 * flight; h.r_knee_pitch = 0.95 * crouch + 0.48 * flight
+        h.l_arm_roll = 0.18 + 2.35 * cheer; h.r_arm_roll = -0.18 - 2.35 * cheer
+        h.l_elbow_roll = 0.32 * cheer; h.r_elbow_roll = -0.32 * cheer
+    }
+
+    for ev in m.events {
+        let w = motion_bell(t, ev.t, 0.16) * ev.amount * amp
+        if w <= 0.001 { continue }
+        let use_r = ev.side != "left"
+        let use_l = ev.side != "right"
+        if ev.kind == "look" {
+            let dir = if ev.side == "left" { 1.0f32 } else if ev.side == "right" { -1.0f32 } else { 0.4f32 }
+            h.head_yaw += 0.55 * dir * w
+        } else if ev.kind == "nod" {
+            h.head_pitch += 0.32 * w
+        } else if ev.kind == "weight_shift" {
+            let dir = if ev.side == "left" { -1.0f32 } else { 1.0f32 }
+            h.pelvis_roll += 0.06 * dir * w
+        } else if ev.kind == "wave" {
+            let osc = std.f32.sin((t - ev.t) * 18.0) * 0.42
+            if use_r { h.r_arm_roll -= 1.45 * w; h.r_elbow_roll -= (0.85 + osc) * w }
+            if use_l { h.l_arm_roll += 1.45 * w; h.l_elbow_roll += (0.85 + osc) * w }
+        } else if ev.kind == "point" {
+            if use_r { h.r_arm_pitch -= 1.15 * w; h.r_elbow_pitch -= 0.25 * w }
+            if use_l { h.l_arm_pitch -= 1.15 * w; h.l_elbow_pitch -= 0.25 * w }
+        } else if ev.kind == "turn" {
+            h.yaw += (if ev.side == "left" { -0.65f32 } else { 0.65f32 }) * w
+        } else if ev.kind == "crouch" {
+            h.pelvis_y = std.f32.max(0.45, h.pelvis_y - 0.25 * w)
+            h.l_thigh_pitch -= 0.65 * w; h.r_thigh_pitch -= 0.65 * w
+            h.l_knee_pitch += 1.10 * w; h.r_knee_pitch += 1.10 * w
+        } else if ev.kind == "lift" {
+            if use_r { h.r_arm_pitch -= 1.05 * w; h.r_elbow_pitch -= 0.85 * w }
+            if use_l { h.l_arm_pitch -= 1.05 * w; h.l_elbow_pitch -= 0.85 * w }
+        } else if ev.kind == "jump" {
+            h.pelvis_y += 0.42 * w
+        }
+    }
+    h
 }
 
 priv fn channel(a: str, b: str, name: str, from: f32, to: f32) -> f32 {
@@ -1887,9 +2193,14 @@ priv fn acting(actor: FilmActor, clock: FilmClock) -> Acting {
         else { channel(a.pose, b.pose, "walk", from, to) }
     Acting {
         at: xyz(a.at).lerp(xyz(b.at), u), yaw: mix(a.yaw, b.yaw, u) * RAD
-        walk: gait, wave: channel(a.pose, b.pose, "wave", from, to)
-        reach: channel(a.pose, b.pose, "reach", from, to), jump, crouch
+        walk: gait, run: channel(a.pose, b.pose, "run", from, to)
+        wave: channel(a.pose, b.pose, "wave", from, to)
+        point: channel(a.pose, b.pose, "point", from, to)
+        reach: channel(a.pose, b.pose, "reach", from, to)
+        lift: channel(a.pose, b.pose, "lift", from, to)
+        jump, crouch: std.f32.max(crouch, channel(a.pose, b.pose, "crouch", from, to))
         bow: channel(a.pose, b.pose, "bow", from, to), cheer: channel(a.pose, b.pose, "cheer", from, to)
+        sit: channel(a.pose, b.pose, "sit", from, to)
         happy: channel(a.face, b.face, "happy", 1.0 - u, u)
         surprise: channel(a.face, b.face, "surprised", 1.0 - u, u)
         shut: channel(a.face, b.face, "blink", 1.0 - u, u)
@@ -1985,7 +2296,91 @@ priv fn expression(k: FilmKit, mut s: bloodshot.Scene3D, face: bloodshot.Transfo
     }
 }
 
+/// Articulated studio humanoid mannequin rig (~1.68 m tall, +Y up, +Z forward)
+/// driven directly by the 18-joint procedural motion & keyframe solver.
+priv fn perform_human(k: FilmKit, mut s: bloodshot.Scene3D, actor: FilmActor, a: Acting, clock: FilmClock) {
+    let h = solve_motion_pose(actor, a, clock)
+    let color = rgb(actor.color)
+    let accent = rgb(actor.accent)
+    let suit = seam(color)
+    let trim = metal(accent, 0.28)
+    let joint_mat = lacquer(v(0.055, 0.064, 0.082), 0.24)
+    let skin = bloodshot.Material3D { albedo: v(0.92, 0.81, 0.68), roughness: 0.48, base_ior: 1.27 }
+    let scale = actor.scale
+
+    let root = bloodshot.Transform3D.at(h.at).yaw(h.yaw).scaled(scale, scale, scale)
+    let pelvis = banked(local(root, 0.0, h.pelvis_y, 0.0), h.pelvis_roll).pitch(h.pelvis_pitch)
+    // Pelvis block
+    s.instance(k.shell, pelvis.scaled(0.28, 0.14, 0.18), suit)
+
+    // Spine -> Chest -> Neck -> Head hierarchy
+    let spine = banked(local(pelvis, 0.0, 0.13, 0.0), h.spine_roll).yaw(h.spine_yaw * 0.5).pitch(h.spine_pitch * 0.5)
+    s.instance(k.ball, spine.scaled(0.25, 0.19, 0.17), suit)
+    let chest = local(spine, 0.0, 0.18, 0.0).yaw(h.spine_yaw * 0.5).pitch(h.spine_pitch * 0.5)
+    s.instance(k.shell, chest.scaled(0.34, 0.26, 0.20), suit)
+    s.instance(k.ball, local(chest, 0.0, 0.11, 0.0).scaled(0.36, 0.08, 0.21), trim)
+    let neck = local(chest, 0.0, 0.16, 0.0).yaw(h.head_yaw * 0.35).pitch(h.head_pitch * 0.35)
+    s.instance(k.drum, local(neck, 0.0, 0.045, 0.0).scaled(0.085, 0.11, 0.085), skin)
+    let head = banked(local(neck, 0.0, 0.165, 0.015), h.head_roll).yaw(h.head_yaw * 0.65).pitch(h.head_pitch * 0.65)
+    s.instance(k.ball, head.scaled(0.205, 0.245, 0.215), skin)
+    // Clean sculpted hair/cap crest in accent tone
+    s.instance(k.ball, local(head, 0.0, 0.055, -0.025).scaled(0.212, 0.175, 0.21), trim)
+    expression(k, mut s, local(head, 0.0, -0.012, 0.101).scaled(0.32, 0.32, 0.32), a, clock.seconds, false)
+
+    // Arms: Chest -> Shoulder -> Upper Arm -> Elbow -> Forearm -> Hand
+    for side in [-1.0f32, 1.0f32] {
+        let is_l = side > 0.0
+        let sh_p = if is_l { h.l_arm_pitch } else { h.r_arm_pitch }
+        let sh_r = if is_l { h.l_arm_roll } else { h.r_arm_roll }
+        let el_p = if is_l { h.l_elbow_pitch } else { h.r_elbow_pitch }
+        let el_r = if is_l { h.l_elbow_roll } else { h.r_elbow_roll }
+        let shoulder = banked(local(chest, side * 0.195, 0.095, 0.0), sh_r).pitch(sh_p)
+        s.instance(k.ball, shoulder.scaled(0.105, 0.105, 0.105), joint_mat)
+        s.instance(k.drum, local(shoulder, 0.0, -0.135, 0.0).scaled(0.088, 0.27, 0.088), suit)
+        let elbow = banked(local(shoulder, 0.0, -0.27, 0.0), el_r).pitch(el_p)
+        s.instance(k.ball, elbow.scaled(0.084, 0.084, 0.084), trim)
+        s.instance(k.drum, local(elbow, 0.0, -0.125, 0.0).scaled(0.074, 0.25, 0.074), suit)
+        let hand = local(elbow, 0.0, -0.26, 0.0)
+        s.instance(k.shell, hand.scaled(0.078, 0.11, 0.045), skin)
+        s.instance(k.bead, local(hand, -0.04 * side, 0.01, 0.025).scaled(0.036, 0.052, 0.032), skin)
+    }
+
+    // Legs: Pelvis -> Hip -> Thigh -> Knee -> Shin -> Ankle -> Shoe
+    for side in [-1.0f32, 1.0f32] {
+        let is_l = side > 0.0
+        let th_p = if is_l { h.l_thigh_pitch } else { h.r_thigh_pitch }
+        let kn_p = if is_l { h.l_knee_pitch } else { h.r_knee_pitch }
+        let hip = local(pelvis, side * 0.098, -0.05, 0.0).pitch(th_p)
+        s.instance(k.ball, hip.scaled(0.112, 0.112, 0.112), joint_mat)
+        s.instance(k.drum, local(hip, 0.0, -0.21, 0.0).scaled(0.122, 0.42, 0.122), suit)
+        let knee = local(hip, 0.0, -0.42, 0.0).pitch(kn_p)
+        s.instance(k.ball, knee.scaled(0.102, 0.102, 0.102), trim)
+        s.instance(k.drum, local(knee, 0.0, -0.20, 0.0).scaled(0.096, 0.40, 0.096), suit)
+        let ankle = local(knee, 0.0, -0.40, 0.0).pitch(-(th_p + kn_p) * 0.5)
+        s.instance(k.shell, local(ankle, 0.0, -0.035, 0.055).scaled(0.115, 0.088, 0.24), trim)
+        s.instance(k.shell, local(ankle, 0.0, -0.072, 0.055).scaled(0.12, 0.032, 0.25), joint_mat)
+    }
+}
+
 priv fn perform(k: FilmKit, mut s: bloodshot.Scene3D, actor: FilmActor, a: Acting, clock: FilmClock) {
+    if actor.style == "human" {
+        perform_human(k, mut s, actor, a, clock)
+        return
+    }
+    // When a procedural starting motion drives scout/robot/sprout, transfer root motion & core channels cleanly.
+    let eff = a
+    if actor.motion is .Some(_) {
+        let h = solve_motion_pose(actor, a, clock)
+        eff.at = h.at
+        eff.yaw = h.yaw
+        if h.pelvis_y > 1.02 { eff.jump = std.f32.min(1.0, (h.pelvis_y - 0.91) / 0.54) }
+        if h.pelvis_y < 0.84 { eff.crouch = std.f32.min(1.0, (0.91 - h.pelvis_y) / 0.34) }
+        if std.f32.abs(h.r_arm_roll) > 0.7 { eff.wave = std.f32.min(1.0, (std.f32.abs(h.r_arm_roll) - 0.16) / 1.45) }
+        if std.f32.abs(h.l_arm_roll) > 0.9 && std.f32.abs(h.r_arm_roll) > 0.9 { eff.cheer = 1.0 }
+        if std.f32.abs(h.l_thigh_pitch - h.r_thigh_pitch) > 0.18 { eff.walk = 1.0 }
+        if h.r_arm_pitch < -0.75 { eff.reach = 0.85 }
+    }
+    let a = eff
     let seconds = clock.seconds
     let color = rgb(actor.color)
     let accent = rgb(actor.accent)

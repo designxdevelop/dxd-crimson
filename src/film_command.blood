@@ -34,37 +34,222 @@ pub fn film_demo(mut p: Project) fails { CrimsonError } {
     p = move next
 }
 
+priv fn film_motion_apply(mut p: Project, shot_id: str, actor_id: str, preset: str, speed: Option<f64>, turn: Option<f64>, seed: Option<u64>, intensity: Option<f64>) -> str fails { CrimsonError } {
+    let .Some(ix) = find_shot_index(p, shot_id) else { fail film_error("Missing film shot ‘$shot_id’.") }
+    if !is_film_scene(p.shots[ix]) { fail film_error("‘$shot_id’ is not a character film shot.") }
+    let .Some(cfg) = p.shots[ix].bloodshot.clone() else { fail film_error("Missing film setup on ‘$shot_id’.") }
+    let .Some(f) = cfg.film.clone() else { fail film_error("Missing film setup on ‘$shot_id’.") }
+    let .Some(ai) = f.actors.find_index(|a| a.id == actor_id) else { fail film_error("Actor ‘$actor_id’ is not in shot ‘$shot_id’.") }
+    if preset == "none" || preset == "keyframes" {
+        f.actors[ai].motion = .None
+    } else {
+        if !is_motion_preset(preset) { fail film_error("Unknown motion preset ‘$preset’. Run --motion-list to see supported presets.") }
+        let m = default_film_motion(preset)
+        if speed is .Some(v) { m.speed = v }
+        if turn is .Some(v) { m.turn = v }
+        if seed is .Some(v) { m.seed = v }
+        if intensity is .Some(v) { m.intensity = v }
+        f.actors[ai].motion = .Some(m)
+    }
+    cfg.film = .Some(f)
+    let next = p.clone()
+    next.shots[ix].bloodshot = .Some(cfg)
+    check_film_project(next)?
+    p = move next
+    std.json.encode(film_sequence(p))
+}
+
+priv fn film_motion_bake(mut p: Project, shot_id: str, actor_id: str, count: u64) -> str fails { CrimsonError } {
+    let .Some(ix) = find_shot_index(p, shot_id) else { fail film_error("Missing film shot ‘$shot_id’.") }
+    let .Some(cfg) = p.shots[ix].bloodshot.clone() else { fail film_error("Missing film setup on ‘$shot_id’.") }
+    let .Some(f) = cfg.film.clone() else { fail film_error("Missing film setup on ‘$shot_id’.") }
+    let .Some(ai) = f.actors.find_index(|a| a.id == actor_id) else { fail film_error("Actor ‘$actor_id’ is not in shot ‘$shot_id’.") }
+    let dur_s = render_span(p.shots[ix]).to_f64() / 1000.0
+    f.actors[ai] = bake_motion_to_keys(f.actors[ai], dur_s, count)
+    cfg.film = .Some(f)
+    let next = p.clone()
+    next.shots[ix].bloodshot = .Some(cfg)
+    check_film_project(next)?
+    p = move next
+    std.json.encode(film_sequence(p))
+}
+
+priv fn film_motion_check(p: Project, shot_id: str, actor_id: str) -> str fails { CrimsonError } {
+    let .Some(ix) = find_shot_index(p, shot_id) else { fail film_error("Missing film shot ‘$shot_id’.") }
+    let .Some(cfg) = p.shots[ix].bloodshot else { fail film_error("Missing film setup on ‘$shot_id’.") }
+    let .Some(f) = cfg.film else { fail film_error("Missing film setup on ‘$shot_id’.") }
+    if f.actors.is_empty() { fail film_error("Shot ‘$shot_id’ has no actors.") }
+    let track = if actor_id.is_empty() {
+        f.actors[0].clone()
+    } else {
+        let .Some(found) = f.actors.find(|a| a.id == actor_id) else { fail film_error("Actor ‘$actor_id’ is not in shot ‘$shot_id’.") }
+        found.clone()
+    }
+    let dur_s = render_span(p.shots[ix]).to_f64() / 1000.0
+    std.json.encode(check_character_motion(track, dur_s, 30))
+}
+
+priv fn film_motion_export(p: Project, shot_id: str, actor_id: str, out_path: str) -> str needs { std.sys.Fs } fails { CrimsonError } {
+    let .Some(ix) = find_shot_index(p, shot_id) else { fail film_error("Missing film shot ‘$shot_id’.") }
+    let .Some(cfg) = p.shots[ix].bloodshot else { fail film_error("Missing film setup on ‘$shot_id’.") }
+    let .Some(f) = cfg.film else { fail film_error("Missing film setup on ‘$shot_id’.") }
+    let .Some(track) = f.actors.find(|a| a.id == actor_id) else { fail film_error("Actor ‘$actor_id’ is not in shot ‘$shot_id’.") }
+    let dur_s = render_span(p.shots[ix]).to_f64() / 1000.0
+    let low = std.text.lower(out_path)
+    let payload = if low.ends_with(".json") { export_ajian_json(track, dur_s, 30) } else { export_bvh(track, dur_s, 30) }
+    let parent = std.path.parent(out_path) ?? ""
+    if !parent.is_empty() { let _ = try std.sys.Fs.make_dir_all(parent) }
+    try { std.sys.Fs.write_atomic(out_path, std.bytes.of_str(payload))? } catch {
+        _ => fail film_error("Could not write character motion file ‘$out_path’."),
+    }
+    "Exported character motion for $actor_id ($shot_id) to $out_path"
+}
+
+priv fn film_motion_import(mut p: Project, shot_id: str, actor_id: str, in_path: str) -> str needs { std.sys.Fs } fails { CrimsonError } {
+    let .Some(ix) = find_shot_index(p, shot_id) else { fail film_error("Missing film shot ‘$shot_id’.") }
+    let .Some(cfg) = p.shots[ix].bloodshot.clone() else { fail film_error("Missing film setup on ‘$shot_id’.") }
+    let .Some(f) = cfg.film.clone() else { fail film_error("Missing film setup on ‘$shot_id’.") }
+    let .Some(ai) = f.actors.find_index(|a| a.id == actor_id) else { fail film_error("Actor ‘$actor_id’ is not in shot ‘$shot_id’.") }
+    let raw = try { std.sys.Fs.read_text(in_path)? } catch {
+        _ => fail film_error("Could not read Ajian Motion JSON ‘$in_path’."),
+    }
+    let (track, dur_s) = import_ajian_json(actor_id, raw)?
+    f.actors[ai] = track
+    cfg.film = .Some(f)
+    let next = p.clone()
+    next.shots[ix].duration_ms = std.num.clamp(std.f64.round(dur_s * 1000.0).to_u64(), 500u64, 60000u64)
+    next.shots[ix].bloodshot = .Some(cfg)
+    check_film_project(next)?
+    p = move next
+    std.json.encode(film_sequence(p))
+}
+
+priv fn motion_presets_json() -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for info in MOTION_PRESETS {
+        w.begin_object()
+        w.field_str("id", info.id)
+        w.field_str("label", info.label)
+        w.field_str("category", info.category)
+        w.field_str("summary", info.summary)
+        w.field("default_speed", info.default_speed)
+        w.field("default_turn", info.default_turn)
+        w.field_str("base_pose", info.base_pose)
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
 priv fn film_command(root: str, id: str, action: str, data: std.json.Value) -> str
     needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
+    if action == "motion_presets" { return motion_presets_json() }
     let p = load_project(root, id)?
-    if action != "apply" && !data.is_null() { fail film_error("Only apply accepts a sequence.") }
+    if action != "apply" && !action.starts_with("motion_") && !data.is_null() { fail film_error("Only apply accepts a sequence.") }
     if action == "read" { return std.json.encode(film_sequence(p)) }
+    if action == "motion_check" {
+        return film_motion_check(p, json_text(data, "shot_id"), json_text(data, "actor_id"))?
+    }
+    if action == "motion_export" {
+        return film_motion_export(p, json_text(data, "shot_id"), json_text(data, "actor_id"), json_text(data, "out_path"))?
+    }
     if action == "add" {
         let sid = next_shot_id(p)
         add_film_shot(mut p, sid)?
     } else if action == "demo" { film_demo(mut p)? }
     else if action == "apply" { apply_film_sequence(mut p, read_film_sequence(data)?)? }
-    else { fail film_error("Choose read, add, demo or apply.") }
+    else if action == "motion_apply" {
+        let spd: Option<f64> = match data.get_view("speed") { .Some(v) => v.as_f64(), .None => .None }
+        let trn: Option<f64> = match data.get_view("turn") { .Some(v) => v.as_f64(), .None => .None }
+        let sd: Option<u64> = match data.get_view("seed") { .Some(v) => v.as_u64(), .None => .None }
+        let it: Option<f64> = match data.get_view("intensity") { .Some(v) => v.as_f64(), .None => .None }
+        let _ = film_motion_apply(mut p, json_text(data, "shot_id"), json_text(data, "actor_id"), json_text(data, "preset"), spd, trn, sd, it)?
+    } else if action == "motion_bake" {
+        let count = match data.get_view("keys") { .Some(v) => v.as_u64() ?? 7u64, .None => 7u64 }
+        let _ = film_motion_bake(mut p, json_text(data, "shot_id"), json_text(data, "actor_id"), count)?
+    } else if action == "motion_import" {
+        let _ = film_motion_import(mut p, json_text(data, "shot_id"), json_text(data, "actor_id"), json_text(data, "path"))?
+    } else { fail film_error("Choose read, add, demo, apply, motion_presets, motion_apply, motion_bake, motion_check, motion_export or motion_import.") }
     let saved = save_project(root, move p)?
     std.json.encode(film_sequence(saved))
 }
 
 priv fn film_cli(root: str, args: [str]) -> str needs { std.sys.Fs, std.sys.Clock } fails { CrimsonError } {
-    let help = "usage: crimson film PROJECT [--add | --demo | --apply FILE.json]"
+    let help = "usage: crimson film PROJECT [--add | --demo | --apply FILE.json | --motion-list | --motion-apply SHOT ACTOR PRESET [--speed N] [--turn DEG] [--seed N] [--intensity N] | --motion-bake SHOT ACTOR | --motion-check SHOT [ACTOR] | --motion-export SHOT ACTOR OUT.bvh|OUT.json | --motion-import SHOT ACTOR AJIAN.json]"
+    if args.len() >= 2 && args[1] == "--motion-list" { return motion_presets_json() }
     if args.len() < 2 { fail crimson_err("usage", help) }
     let action = "read"
     let data = std.json.Value.Null
+    let shot_id = ""
+    let actor_id = ""
+    let preset = ""
+    let out_path = ""
+    let speed: Option<f64> = .None
+    let turn: Option<f64> = .None
+    let seed: Option<u64> = .None
+    let intensity: Option<f64> = .None
     let i = 2u64
     while i < args.len() {
         let arg = args[i]
         if arg == "--workspace" { i += 2; continue }
         if arg == "--json" { i += 1; continue }
+        if arg == "--speed" && i + 1 < args.len() {
+            speed = .Some(try { std.num.parse_f64(args[i + 1])? } catch { _ => fail crimson_err("usage", help) })
+            i += 2; continue
+        }
+        if arg == "--turn" && i + 1 < args.len() {
+            turn = .Some(try { std.num.parse_f64(args[i + 1])? } catch { _ => fail crimson_err("usage", help) })
+            i += 2; continue
+        }
+        if arg == "--seed" && i + 1 < args.len() {
+            seed = .Some(try { std.num.parse_u64(args[i + 1])? } catch { _ => fail crimson_err("usage", help) })
+            i += 2; continue
+        }
+        if arg == "--intensity" && i + 1 < args.len() {
+            intensity = .Some(try { std.num.parse_f64(args[i + 1])? } catch { _ => fail crimson_err("usage", help) })
+            i += 2; continue
+        }
         if action != "read" { fail crimson_err("usage", help) }
         if arg == "--add" { action = "add" }
         else if arg == "--demo" { action = "demo" }
+        else if arg == "--motion-list" { return motion_presets_json() }
         else if arg == "--apply" && i + 1 < args.len() { action = "apply"; i += 1; data = direction_file(args[i])? }
+        else if arg == "--motion-apply" && i + 3 < args.len() { action = "motion_apply"; shot_id = args[i + 1].clone(); actor_id = args[i + 2].clone(); preset = args[i + 3].clone(); i += 3 }
+        else if arg == "--motion-bake" && i + 2 < args.len() { action = "motion_bake"; shot_id = args[i + 1].clone(); actor_id = args[i + 2].clone(); i += 2 }
+        else if arg == "--motion-check" && i + 1 < args.len() {
+            action = "motion_check"; shot_id = args[i + 1].clone(); i += 1
+            if i + 1 < args.len() && !args[i + 1].starts_with("--") { actor_id = args[i + 1].clone(); i += 1 }
+        } else if arg == "--motion-export" && i + 3 < args.len() { action = "motion_export"; shot_id = args[i + 1].clone(); actor_id = args[i + 2].clone(); out_path = args[i + 3].clone(); i += 3 }
+        else if arg == "--motion-import" && i + 3 < args.len() { action = "motion_import"; shot_id = args[i + 1].clone(); actor_id = args[i + 2].clone(); out_path = args[i + 3].clone(); i += 3 }
         else { fail crimson_err("usage", help) }
         i += 1
+    }
+    if action == "motion_apply" {
+        let p = load_project(root, args[1])?
+        let _ = film_motion_apply(mut p, shot_id, actor_id, preset, speed, turn, seed, intensity)?
+        let saved = save_project(root, move p)?
+        return std.json.encode(film_sequence(saved))
+    }
+    if action == "motion_bake" {
+        let p = load_project(root, args[1])?
+        let _ = film_motion_bake(mut p, shot_id, actor_id, 7)?
+        let saved = save_project(root, move p)?
+        return std.json.encode(film_sequence(saved))
+    }
+    if action == "motion_check" {
+        let p = load_project(root, args[1])?
+        return film_motion_check(p, shot_id, actor_id)?
+    }
+    if action == "motion_export" {
+        let p = load_project(root, args[1])?
+        return film_motion_export(p, shot_id, actor_id, out_path)?
+    }
+    if action == "motion_import" {
+        let p = load_project(root, args[1])?
+        let _ = film_motion_import(mut p, shot_id, actor_id, out_path)?
+        let saved = save_project(root, move p)?
+        return std.json.encode(film_sequence(saved))
     }
     film_command(root, args[1], action, data)?
 }

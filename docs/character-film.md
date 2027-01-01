@@ -22,7 +22,7 @@ crimson film courtyard > courtyard.json
 
 Edit the JSON and apply it with `crimson film courtyard --apply courtyard.json`. Use `crimson film courtyard --add` to continue from the last Film shot. Run `crimson render courtyard --budget 0` for a finished silent movie in this example. Add sound, titles and other clips on the normal timeline.
 
-The matching MCP tool is `crimson_film`. Supply `project_id` and an `action` of `read`, `demo`, `add` or `apply`. The last one takes a `sequence` object in the format below. Reading returns the sequence including defaults. Use `crimson_scene` with a `patch` under `film` for a single track edit. Render with `crimson_make_clip` or `crimson_preview_film`.
+The matching MCP tool is `crimson_film`. Supply `project_id` and an `action` of `read`, `demo`, `add`, `apply`, `motion_presets`, `motion_apply`, `motion_bake`, `motion_check`, `motion_export`, or `motion_import`. Use `--motion-list`, `--motion-apply`, `--motion-bake`, `--motion-check`, `--motion-export` (`.bvh` or 51-joint Ajian `.json`), and `--motion-import` from the CLI. Reading returns the sequence including defaults. Use `crimson_scene` with a `patch` under `film` for a single track edit. Render with `crimson_make_clip` or `crimson_preview_film`.
 
 ## A small sequence
 
@@ -56,10 +56,11 @@ Positions are XYZ triples within ±100, with Y up. At zero yaw a character faces
 | --- | --- |
 | Set | `id`, `sky`, `floor`, `key`, `power` (0.1–10), `props` (up to 64) |
 | Prop | `shape` (box, sphere, cylinder or arch), `at`, `size` (full XYZ dimensions 0.01–100), `color`, `metal` (0–1), `yaw` (±720) |
-| Character | `id`, `style` (scout, sprout or robot), `color`, `accent`, `scale` (0.1–5) |
+| Character | `id`, `style` (human, scout, sprout or robot), `color`, `accent`, `scale` (0.1–5) |
 | Shot | `id`, `name`, `duration_ms` (up to 60,000 including trims), `samples` (1–64), `film` |
-| Film | `set` ID, `actors` (up to 8 tracks with an `id` and `keys`), `camera`, `effects` (up to 8), `offset` (actor clock in seconds, 0–3600) |
-| Acting key | `t`, `at`, `yaw`, `pose` (idle, walk, wave, reach, jump, bow or cheer), `weight` (0–1), `face` (calm, happy, surprised or blink) |
+| Film | `set` ID, `actors` (up to 8 tracks with an `id`, `keys`, and optional `motion` controller), `camera`, `effects` (up to 8), `offset` (actor clock in seconds, 0–3600) |
+| Starting motion | `preset` (`walk_cycle`, `coordinated_run`, `sprint_turn`, `turn_and_wave`, `dialogue_explain`, `lift_and_hold`, `stair_climb`, `stair_descent`, `vault_leap`, `sit_and_look`, `duck_walk`, `hero_celebrate`), `speed` (0.2–6 m/s), `turn` (±360°), `seed` (0–65535), `intensity` (0.1–2), `events` (up to 24 timed beats) |
+| Acting key | `t`, `at`, `yaw`, `pose` (idle, walk, run, jump, crouch, sit, wave, point, reach, lift, bow or cheer), `weight` (0–1), `face` (calm, happy, surprised or blink) |
 | Camera key | `t`, `eye`, `aim`, `lens` (12–180 mm), `focus` (0 for automatic or up to 200 units), `aperture` (0 for pinhole or f/1–32) |
 | Effect | `kind` (sparks, fire, snow, fountain or pool), `at`, `color`, `size` (0.05–10), `speed` (0.1–4), `start`, `end`, `age` (elapsed seconds, 0–3600), `count` (1–128), `seed` (0–65535) |
 
