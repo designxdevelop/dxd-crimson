@@ -447,13 +447,13 @@ static void make_pictures(void *unused) {
         atomic_store(&g_drop_next, false);
         uint64_t gen = g_edit_gen;
         Shot cached = { 0 };
-        bool hit = cache_get_locked(gen, want, 0, &cached);
+        bool hit = (rate == 0) && cache_get_locked(gen, want, 0, &cached);
         hold(e);
         unlock(g_lock);
         Shot s = hit ? cached : draw(own, e, want, way, rate);
         lock(g_lock);
-        if (!hit && s.px && g_edit_gen == gen && !atomic_load(&g_drop_next)) cache_put_locked(gen, want, 0, s);
         bool dropped = atomic_load(&g_drop_next);
+        if (!hit && s.px && !dropped && g_edit == e && g_edit_gen == gen) cache_put_locked(gen, want, 0, s);
         if (moves && !fresh) cost = cost * .8 + fmin(now_ms() - now, 200) * .2; // the first one waited for ffmpeg
         // Nothing sounds backwards, so there the clock waits for a late batch. Otherwise it leaves out what the batch is for.
         if (rate < 0 && !dropped && g_edit == e && g_serial == serial && g_rate == rate && (position() - (double)want) / (rate * e->fps) > .1) put_head((double)want + 1);
@@ -508,8 +508,11 @@ static void make_good(void *unused) {
             }
         }
         lock(g_lock);
-        if (!hit_good && s.px && g_edit_gen == gen) cache_put_locked(gen, frame, 1, s);
-        if (g_edit == e && g_asked == asked && g_rate == 0) {
+        bool dropped_good = atomic_load(&g_drop_good);
+        if (!hit_good && s.px && !dropped_good && g_edit == e && g_edit_gen == gen && g_asked == asked && g_rate == 0) {
+            cache_put_locked(gen, frame, 1, s);
+        }
+        if (g_edit == e && g_asked == asked && g_rate == 0 && !dropped_good) {
             g_fine = asked;
             wake_all(g_lock);
             if (s.px) show(s);
